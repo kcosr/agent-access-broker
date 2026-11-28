@@ -5,7 +5,7 @@ import { brokerApi } from "../api";
 import type {
   AccessKeyOptions,
   AccessKeyType,
-  AccessKeyView,
+  AccessKeysPage,
   ApplicationAccess,
   ApplicationAuthorization,
   AdminBrokerTokenRecord,
@@ -539,14 +539,15 @@ export function useOwnAccessKeysNav(enabled = true) {
   return enabled && offered.data === true && accessKeysShown(options.data);
 }
 
-/** Every access key the signed-in person owns, revoked and expired ones included. */
-export function useOwnAccessKeys(enabled = true) {
+/** One page of the signed-in person’s keys, revoked and expired ones included. */
+export function useOwnAccessKeys(enabled = true, cursor = "") {
   const { viewer, signedIn, runQuery } = useQueryAccess();
-  return useQuery<AccessKeyView[]>({
-    queryKey: portalQueryKeys.ownAccessKeys(viewer),
+  return useQuery<AccessKeysPage>({
+    queryKey: portalQueryKeys.ownAccessKeys(viewer, cursor),
+    gcTime: 0,
     enabled: signedIn && enabled,
     staleTime: 0,
-    queryFn: () => runQuery((current) => brokerApi.accessKeys(current))
+    queryFn: () => runQuery((current) => brokerApi.accessKeys(current, cursor))
   });
 }
 
@@ -562,11 +563,12 @@ export function useAdminAccessKeyTypes(enabled = true, refreshOnMount = false) {
 }
 
 /** One account's access keys, revoked and expired ones included (administrators and auditors). */
-export function useAdminPrincipalAccessKeys(principalId: string, enabled = true) {
+export function useAdminPrincipalAccessKeys(principalId: string, enabled = true, cursor = "") {
   const { viewer, admin, runQuery } = useQueryAccess();
-  return useQuery<AccessKeyView[]>({
-    queryKey: portalQueryKeys.adminAccessKeys(viewer, principalId),
+  return useQuery<AccessKeysPage>({
+    queryKey: portalQueryKeys.adminAccessKeys(viewer, principalId, cursor),
+    gcTime: 0,
     enabled: admin && enabled && Boolean(principalId),
-    queryFn: () => runQuery((current) => brokerApi.adminAccessKeys(current, principalId))
+    queryFn: () => runQuery((current) => brokerApi.adminAccessKeys(current, principalId, cursor))
   });
 }

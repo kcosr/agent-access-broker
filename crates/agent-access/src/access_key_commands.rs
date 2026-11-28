@@ -39,7 +39,7 @@ pub(crate) enum AdminAccountUsernamesCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AdminAccessKeysCommand {
-    /// List access keys with what each would resolve as now.
+    /// List one page of access keys with what each would resolve as now.
     List {
         /// Only this principal's keys.
         #[arg(long)]
@@ -48,6 +48,12 @@ pub(crate) enum AdminAccessKeysCommand {
         include_revoked: bool,
         #[arg(long)]
         include_expired: bool,
+        /// Keys per page (1 to 200; defaults to 50).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=200))]
+        limit: Option<u16>,
+        /// Continue with nextCursor from the previous result, without initial filters.
+        #[arg(long, conflicts_with_all = ["principal", "include_revoked", "include_expired"])]
+        cursor: Option<String>,
     },
     /// Issue an access key for a person or a service account, of types the
     /// owner's access key type setting allows. The key is printed once.
@@ -134,6 +140,8 @@ pub(crate) async fn run_admin_access_keys(
             principal,
             include_revoked,
             include_expired,
+            limit,
+            cursor,
         } => {
             let mut query = form_urlencoded::Serializer::new(String::new());
             if let Some(principal) = principal {
@@ -144,6 +152,12 @@ pub(crate) async fn run_admin_access_keys(
             }
             if *include_expired {
                 query.append_pair("includeExpired", "true");
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
             }
             let query = query.finish();
             let path = if query.is_empty() {

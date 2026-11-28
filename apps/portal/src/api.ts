@@ -1,5 +1,5 @@
 import type { GroupAccessKeyTypes, GroupAgentTokenIssuanceSetting, PrincipalAccessKeyTypes, PrincipalAgentTokenIssuanceSetting } from "./types";
-import type { AccessKeyIssueBody, AccessKeyOptions, AccessKeyType, AccessKeyView, AccountUsernameChange, AccountUsernameSetBody, IssuedAccessKey, PrincipalAccountUsername, RevokedAccessKey } from "./types";
+import type { AccessKeyIssueBody, AccessKeyOptions, AccessKeyType, AccessKeysPage, AccountUsernameChange, AccountUsernameSetBody, IssuedAccessKey, PrincipalAccountUsername, RevokedAccessKey } from "./types";
 import type { ImportAcceptResult, ImportActionStatus, ImportChangeBlocked, ImportClassificationChange, ImportDefinition, ImportListResult, ImportPreviewResult, ImportPurpose, ImportRecordResult, ImportResourceTypeIds, ImportSelection, ImportServiceStatus, ImportVersions } from "./import-types";
 import type { ResourceLocationService, ResourceLocationRequest, NormalizedResourceLocation, CatalogMutation, ResourceRecord, ResourceGroupRecord, ResourceWriteBody, ResourceGroupWriteBody, ResourceUsedBy, EffectiveAccessResult, GrantEffectiveAccessBody, TokenEffectiveAccessBody } from "./types";
 import type {
@@ -849,18 +849,22 @@ export const brokerApi = {
   // A person's own access keys: browser session only, not gated by self-service.
   accessKeyOptions: (session: Session) =>
     managementRequest<AccessKeyOptions>("/v1/access-keys/options", { cache: "no-store" }, session),
-  /** Every key the person owns, revoked and expired ones included. */
-  accessKeys: (session: Session) =>
-    managementRequest<{ keys: AccessKeyView[] }>("/v1/access-keys?includeRevoked=true&includeExpired=true", { cache: "no-store" }, session).then((result) => result.keys),
+  /** One page of the person's keys, including revoked and expired keys. */
+  accessKeys: (session: Session, cursor = "") => {
+    const query = new URLSearchParams(cursor ? { cursor, limit: "50" } : { includeRevoked: "true", includeExpired: "true", limit: "50" });
+    return managementRequest<AccessKeysPage>(`/v1/access-keys?${query}`, { cache: "no-store" }, session);
+  },
   issueAccessKey: (session: Session, body: AccessKeyIssueBody) =>
     managementRequest<IssuedAccessKey>("/v1/access-keys", { method: "POST", cache: "no-store", body: JSON.stringify(body) }, session),
   revokeAccessKey: (session: Session, keyId: string) =>
     managementRequest<RevokedAccessKey>(`/v1/access-keys/${enc(keyId)}`, { method: "DELETE" }, session),
   adminAccessKeyTypes: (session: Session) =>
     managementRequest<{ accessKeyTypes: AccessKeyType[] }>("/v1/admin/access-key-types", {}, session).then((result) => result.accessKeyTypes),
-  /** One account's keys, revoked and expired ones included. */
-  adminAccessKeys: (session: Session, principalId: string) =>
-    managementRequest<{ keys: AccessKeyView[] }>(`/v1/admin/access-keys?principal=${enc(principalId)}&includeRevoked=true&includeExpired=true`, { cache: "no-store" }, session).then((result) => result.keys),
+  /** One page of an account's keys. The continuation carries its owner and filters. */
+  adminAccessKeys: (session: Session, principalId: string, cursor = "") => {
+    const query = new URLSearchParams(cursor ? { cursor, limit: "50" } : { principal: principalId, includeRevoked: "true", includeExpired: "true", limit: "50" });
+    return managementRequest<AccessKeysPage>(`/v1/admin/access-keys?${query}`, { cache: "no-store" }, session);
+  },
   adminIssueAccessKey: (session: Session, principalId: string, body: AccessKeyIssueBody) =>
     managementRequest<IssuedAccessKey>(`/v1/admin/principals/${enc(principalId)}/access-keys`, { method: "POST", cache: "no-store", body: JSON.stringify(body) }, session),
   adminRevokeAccessKey: (session: Session, keyId: string) =>

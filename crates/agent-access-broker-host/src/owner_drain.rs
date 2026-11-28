@@ -6,6 +6,7 @@
 //! application access). Each holds a lease from before it can
 //! outlive its waiter until its store work and audit are done, and shutdown
 //! drains the leases before the audit writers close.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -14,6 +15,7 @@ use tokio::sync::Notify;
 pub(crate) struct OwnerDrain {
     owners: Mutex<usize>,
     changed: Notify,
+    shutting_down: AtomicBool,
 }
 
 /// One owner's place in the drain, released when the owner has finished.
@@ -27,6 +29,16 @@ impl Drop for OwnerLease {
 }
 
 impl OwnerDrain {
+    /// Stops background owners from starting another batch. Already admitted
+    /// mutations may still register and finish their store work and audit.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     /// Counts an owner. Registration never closes: an owner that starts
     /// while shutdown is under way is still waited for.
     pub(crate) fn register(self: &Arc<Self>) -> OwnerLease {
@@ -82,7 +94,11 @@ mod tests {
         assert!(!drained.is_finished());
         drop(second);
         assert_eq!(drained.await.unwrap(), 0);
-        // An owner that starts later is counted again.
+        // Waiting for owners alone does not stop future background batches.
+        assert!(!drain.is_shutting_down());
+        drain.begin_shutdown();
+        assert!(drain.is_shutting_down());
+        // An admitted mutation that starts during shutdown is counted again.
         let late = drain.register();
         assert_eq!(drain.drain(Duration::from_millis(10)).await, 1);
         drop(late);

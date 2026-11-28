@@ -68,8 +68,8 @@ export const portalQueryKeys = {
   accessKeysRoot: (viewer: string) => [...root, "access-keys", viewer] as const,
   accessKeysOffered: (viewer: string) => [...root, "access-keys", viewer, "offered"] as const,
   accessKeyOptions: (viewer: string) => [...root, "access-keys", viewer, "options"] as const,
-  ownAccessKeys: (viewer: string) => [...root, "access-keys", viewer, "keys"] as const,
+  ownAccessKeys: (viewer: string, cursor = "") => [...root, "access-keys", viewer, "keys", cursor] as const,
   adminAccessKeyTypes: (viewer: string) => [...adminRoot(viewer), "access-key-types"] as const,
-  adminAccessKeys: (viewer: string, principalId: string) => [...adminRoot(viewer), "access-keys", principalId] as const,
+  adminAccessKeys: (viewer: string, principalId: string, cursor = "") => [...adminRoot(viewer), "access-keys", principalId, cursor] as const,
   // Under the console root so token changes refresh the Activity token names.
 };

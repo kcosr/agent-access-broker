@@ -11,9 +11,9 @@ use super::common::*;
 use super::identity_access::{committed_identity_mutation, invalid_input, parse_body};
 use crate::state::AppState;
 use agent_access_core::{
-    AccessKeyListFilter, AccessKeyRefusal, AccessKeyRefused, AdministratorAccessKeyRequest,
-    BrokerRuntime, BrokerTokenHasher, IssuedAccessKey, ManagedStore, ManagedStoreError,
-    PortalAccessKeyRequest, has_broker_secret_prefix, is_access_key_id,
+    AccessKeyListFilter, AccessKeyListPosition, AccessKeyRefusal, AccessKeyRefused,
+    AdministratorAccessKeyRequest, BrokerRuntime, BrokerTokenHasher, IssuedAccessKey, ManagedStore,
+    ManagedStoreError, PortalAccessKeyRequest, has_broker_secret_prefix, is_access_key_id,
     is_valid_access_key_lifetime,
 };
 use agent_access_provider::ReasonCode;
@@ -23,7 +23,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use serde::Deserialize;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -100,17 +101,37 @@ async fn hasher_unavailable(context: &ManagementContext, operation: &str) -> Res
     .await
 }
 
-/// `includeRevoked`, `includeExpired` and, for an administrator, `principal`.
+const LIST_DEFAULT_LIMIT: usize = 50;
+const LIST_MAX_LIMIT: usize = 200;
+const CURSOR_MAX_CHARS: usize = 4096;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListCursor {
+    version: u8,
+    operation: String,
+    caller: String,
+    principal: Option<String>,
+    include_revoked: bool,
+    include_expired: bool,
+    #[serde(deserialize_with = "agent_access_core::object_only")]
+    after: AccessKeyListPosition,
+}
+
+/// A continuation carries the original selection, bound to its route and caller.
 fn list_filter(
     raw_query: Option<&str>,
     principal: Option<String>,
     principal_parameter: bool,
+    operation: &str,
+    caller: &str,
 ) -> Result<AccessKeyListFilter, String> {
     let mut filter = AccessKeyListFilter {
-        principal_id: principal,
-        include_revoked: false,
-        include_expired: false,
+        principal_id: principal.clone(),
+        ..Default::default()
     };
+    let mut cursor = None;
+    let mut limit = LIST_DEFAULT_LIMIT;
     let mut seen = Vec::new();
     for (key, value) in form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()) {
         if seen.contains(&key.to_string()) {
@@ -127,32 +148,100 @@ fn list_filter(
             "includeRevoked" => filter.include_revoked = flag(&value)?,
             "includeExpired" => filter.include_expired = flag(&value)?,
             "principal" if principal_parameter => {
-                if has_broker_secret_prefix(&value) {
+                if value.is_empty() || has_broker_secret_prefix(&value) {
                     return Err("principal must be an identifier, not a Broker secret".into());
                 }
                 filter.principal_id = Some(value.to_string());
             }
+            "limit" => {
+                limit = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|limit| (1..=LIST_MAX_LIMIT).contains(limit))
+                    .ok_or("limit must be an integer from 1 to 200")?;
+            }
+            "cursor" => cursor = Some(value.into_owned()),
             _ => return Err("query parameter is not supported".into()),
         }
         seen.push(key.to_string());
     }
+    if let Some(cursor) = cursor {
+        if seen.iter().any(|name| name != "cursor" && name != "limit") {
+            return Err("cursor may be combined only with limit".into());
+        }
+        let invalid = || "invalid access key list cursor".to_string();
+        if cursor.len() > CURSOR_MAX_CHARS {
+            return Err(invalid());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+        let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+        let body: ListCursor =
+            agent_access_core::object_only(&mut deserializer).map_err(|_| invalid())?;
+        deserializer.end().map_err(|_| invalid())?;
+        if body.version != 1
+            || body.operation != operation
+            || body.caller != caller
+            || (!principal_parameter && body.principal != principal)
+            || body
+                .principal
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 256 || has_broker_secret_prefix(id))
+            || !is_access_key_id(&body.after.key_id)
+            || body.after.created_at.len() > 64
+            || chrono::DateTime::parse_from_rfc3339(&body.after.created_at).is_err()
+        {
+            return Err(invalid());
+        }
+        filter.principal_id = body.principal;
+        filter.include_revoked = body.include_revoked;
+        filter.include_expired = body.include_expired;
+        filter.after = Some(body.after);
+    }
+    filter.limit = limit;
     Ok(filter)
 }
 
 async fn list(
     context: &ManagementContext,
     operation: &str,
-    target: Option<Value>,
     filter: AccessKeyListFilter,
 ) -> Response {
+    let target = (operation == "admin.access_keys.list")
+        .then(|| {
+            filter
+                .principal_id
+                .as_ref()
+                .map(|principal| json!({"principal": principal}))
+        })
+        .flatten();
     let runtime = context.snapshot.runtime.clone();
+    let query = filter.clone();
     match management_store_call(context, move |store| {
-        store.list_access_key_views(runtime.access_key_types(), &filter)
+        store.list_access_key_views(runtime.access_key_types(), &query)
     })
     .await
     {
-        Ok(tokens) => {
-            management_success_response(context, operation, target, json!({"keys": tokens})).await
+        Ok(page) => {
+            let next_cursor = page.next.map(|after| {
+                let body = ListCursor {
+                    version: 1,
+                    operation: operation.to_string(),
+                    caller: context.identity.principal.clone(),
+                    principal: filter.principal_id,
+                    include_revoked: filter.include_revoked,
+                    include_expired: filter.include_expired,
+                    after,
+                };
+                URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&body).expect("access key cursor serializes"))
+            });
+            management_success_response(
+                context,
+                operation,
+                target,
+                json!({"keys": page.keys, "nextCursor": next_cursor}),
+            )
+            .await
         }
         Err(error) => management_store_error_response(context, operation, target, error).await,
     }
@@ -170,8 +259,14 @@ pub(crate) async fn list_own(
         Err(response) => return *response,
     };
     let principal = context.identity.principal.clone();
-    match list_filter(query.as_deref(), Some(principal), false) {
-        Ok(filter) => list(&context, operation, None, filter).await,
+    match list_filter(
+        query.as_deref(),
+        Some(principal),
+        false,
+        operation,
+        &context.identity.principal,
+    ) {
+        Ok(filter) => list(&context, operation, filter).await,
         Err(message) => invalid_input(&context, operation, None, &message).await,
     }
 }
@@ -486,14 +581,14 @@ pub(crate) async fn admin_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match list_filter(query.as_deref(), None, true) {
-        Ok(filter) => {
-            let target = filter
-                .principal_id
-                .as_ref()
-                .map(|principal| json!({"principal": principal}));
-            list(&context, operation, target, filter).await
-        }
+    match list_filter(
+        query.as_deref(),
+        None,
+        true,
+        operation,
+        &context.identity.principal,
+    ) {
+        Ok(filter) => list(&context, operation, filter).await,
         Err(message) => invalid_input(&context, operation, None, &message).await,
     }
 }
@@ -617,4 +712,31 @@ pub(crate) async fn admin_access_key_types(
         json!({"accessKeyTypes": access_key_types}),
     )
     .await
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    #[test]
+    fn own_cursor_cannot_select_another_account_and_rejects_positional_objects() {
+        let cursor = json!({"version": 1, "operation": "access_keys.list", "caller": "alice", "principal": "bob", "includeRevoked": true, "includeExpired": true, "after": {"createdAt": "2026-01-01T00:00:00Z", "keyId": "ak_test"}});
+        let parse = |value: &Value| {
+            let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap());
+            list_filter(
+                Some(&format!("cursor={encoded}")),
+                Some("alice".into()),
+                false,
+                "access_keys.list",
+                "alice",
+            )
+        };
+        assert!(parse(&cursor).is_err());
+        let mut valid = cursor.clone();
+        valid["principal"] = json!("alice");
+        assert!(parse(&valid).is_ok());
+        valid["after"] = json!(["2026-01-01T00:00:00Z", "ak_test"]);
+        assert!(parse(&valid).is_err());
+        assert!(parse(&json!([1, "access_keys.list", "alice", "alice", true, true, {"createdAt": "2026-01-01T00:00:00Z", "keyId": "ak_test"}])).is_err());
+    }
 }

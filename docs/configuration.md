@@ -3110,8 +3110,12 @@ existing_usernames = ["alice", "bob"]
 | Key | Meaning |
 | --- | --- |
 | `email_domains` | Distinct lower-case domain names. A person in `from_email` mode whose profile email is in one of them is named by the email's local part. Subdomains are not included. |
-| `reserved_names` | Distinct usernames never given to a person, by derivation or by an administrator, and never usable by a service account. |
-| `existing_usernames` | Distinct usernames that services already use for people. A person's account that holds one cannot use it until an administrator confirms that the account is that person. A service account can never use one. A name cannot be in both lists. |
+| `reserved_names` | Distinct lower-case usernames never given to a person, by derivation or by an administrator, and never usable by a service account. |
+| `existing_usernames` | Distinct lower-case usernames that services already use for people. A person's account that holds one cannot use it until an administrator confirms that the account is that person. A service account can never use one. A name cannot be in both lists. |
+
+Both username lists require lower-case spelling because email-derived names are
+lower-cased. Manual names and service-account IDs remain case-sensitive: `Alice`
+and `alice` are distinct subjects. List entries are compared exactly.
 
 A username is 1 to 256 bytes of letters, digits and `._@+-`, compared exactly
 and case-sensitively. `anonymous` and any value starting with the Broker secret

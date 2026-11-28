@@ -296,8 +296,9 @@ pub(crate) async fn admin_confirm(
 /// it is spawned until its last batch is audited. Each batch is one store
 /// transaction under the reload fence and examines a bounded number of
 /// accounts, named or not; the fence and the store are free between
-/// batches. A later reload stops the fill, and that reload's own fill starts
-/// over. A snapshot published meanwhile for the same configuration
+/// batches. Shutdown stops the fill before its next batch, after the current
+/// batch's audit. A later reload stops the fill, and that reload's own fill
+/// starts over. A snapshot published meanwhile for the same configuration
 /// generation, as a change to an imported service publishes, starts no fill
 /// of its own: this one goes on under it. A failure is logged and audited
 /// and never stops the Broker serving: the next reload or startup tries
@@ -351,6 +352,9 @@ async fn fill_missing(
                     .await
                     .expect("account-username fill barrier");
             }
+        }
+        if state.application_owners.is_shutting_down() {
+            return;
         }
         let batch = {
             let (after, actor) = (after.clone(), actor.clone());

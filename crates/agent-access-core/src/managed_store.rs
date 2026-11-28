@@ -353,7 +353,7 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
     },
     ManagedStoreMigration {
         version: MANAGED_STORE_ACCESS_KEYS_VERSION,
-        checksum: "7d1f431605042e285dcc16ba127bf24b8aafb234fc78f0cbbfad0b86ec1ef9e8",
+        checksum: "065de1c94152594a467d2c65496114c15a587d85cfeab75d36d1aa5ea6b2794f",
         sql: include_str!("managed_store/access_keys.sql"),
         seed: None,
         structural_validation: access_keys::validate_structure,

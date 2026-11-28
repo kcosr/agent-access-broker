@@ -2084,6 +2084,20 @@ async fn resolution_failures_keep_error_and_refusal_log_levels() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
     let events = captured.take_events();
+    let cause = event_by_name_and_agent(
+        &events,
+        "access_key_resolution_store_failed",
+        "store-error-log",
+    );
+    assert_eq!(string_field(cause, "level"), Some("ERROR"));
+    assert!(
+        string_field(cause, "error")
+            .unwrap()
+            .contains("no such table: access_keys")
+    );
+    let logged = serde_json::to_string(&events).unwrap();
+    assert!(!logged.contains(&resolver.alice.key));
+    assert!(!logged.contains(RESOLVER.strip_prefix("Bearer ").unwrap()));
     for (request_id, level, reason, status) in [
         ("refusal-log", "INFO", "body_malformed", 400),
         (

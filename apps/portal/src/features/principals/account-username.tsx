@@ -131,7 +131,7 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
   return (
     <SettingsSection
       title="Username"
-      description="The name services behind the gateway know this person by. Access keys can be issued and used only while it works."
+      description="The name resolving services know this person by. Access keys can be issued and used only while it works."
       actions={<Badge tone={badge.tone}>{badge.label}</Badge>}
     >
       <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="username" onDismiss={() => setNotice(null)} />

@@ -337,7 +337,7 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
                   <div className="wb-field">
                     <span className="wb-field-label">Username</span>
                     <p className="pt-key-value wb-mono">{username}</p>
-                    <div className="wb-field-hint">Services behind the gateway know you by this name and record what the key is used for under it. It is set on your account.</div>
+                    <div className="wb-field-hint">Resolving services know you by this name and record what the key is used for under it. It is set on your account.</div>
                   </div>
                 )}
                 <FormError error={error?.message ?? null} />

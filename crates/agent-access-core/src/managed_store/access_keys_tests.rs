@@ -262,9 +262,11 @@ fn views_of(
                 principal_id: principal.map(str::to_string),
                 include_revoked,
                 include_expired,
+                ..Default::default()
             },
         )
         .unwrap()
+        .keys
 }
 
 fn resolve_at(
@@ -932,7 +934,8 @@ fn an_administrator_issues_a_token_for_a_person_and_it_is_the_person_s_own() {
                 ..Default::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .keys;
     let entry = |key_id: &str| {
         let view = listed
             .iter()
@@ -1411,6 +1414,7 @@ fn a_key_of_an_origin_no_operation_resolves_yet_is_inactive_and_listed_as_such()
             later,
         )
         .unwrap()
+        .keys
         .remove(0);
     assert_eq!(view.record.origin, AccessKeyOrigin::Application);
     assert_eq!(view.status.as_str(), "origin_unsupported");
@@ -2003,10 +2007,12 @@ fn a_listing_shows_what_each_token_would_resolve_as_and_hides_ended_tokens_unles
                     principal_id: principal.map(str::to_string),
                     include_revoked,
                     include_expired,
+                    ..Default::default()
                 },
                 later,
             )
             .unwrap()
+            .keys
             .into_iter()
             .map(|view| (view.record.key_id.clone(), view.status.as_str()))
             .collect::<BTreeMap<_, _>>()
@@ -2050,7 +2056,8 @@ fn a_listing_shows_what_each_token_would_resolve_as_and_hides_ended_tokens_unles
             },
             later,
         )
-        .unwrap();
+        .unwrap()
+        .keys;
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].record, live.record);
     assert_eq!(views[0].record.last_used_at, None);
@@ -2096,7 +2103,8 @@ fn a_listing_shows_what_each_token_would_resolve_as_and_hides_ended_tokens_unles
                 },
                 later,
             )
-            .unwrap()[0]
+            .unwrap()
+            .keys[0]
             .usable_access_key_types
             .is_empty()
     );
@@ -2149,10 +2157,12 @@ fn a_listing_names_each_type_a_key_carries_and_says_whether_the_key_still_holds_
                     principal_id: Some("usr-alice".into()),
                     include_revoked: true,
                     include_expired: true,
+                    ..Default::default()
                 },
                 later,
             )
             .unwrap()
+            .keys
             .into_iter()
             .find(|view| view.record.key_id == token.record.key_id)
             .unwrap();
@@ -2225,6 +2235,7 @@ fn a_listing_names_each_type_a_key_carries_and_says_whether_the_key_still_holds_
                     later,
                 )
                 .unwrap()
+                .keys
                 .into_iter()
                 .find(|view| view.record.key_id == both.record.key_id)
                 .unwrap()
@@ -3516,7 +3527,8 @@ fn never_expiry_is_stored_listed_counted_and_immutable_in_both_null_directions()
     let later = time(&never.record.created_at) + Duration::days(4000);
     let views = store
         .list_access_key_views_at(&types, &AccessKeyListFilter::default(), later)
-        .unwrap();
+        .unwrap()
+        .keys;
     assert_eq!(views.len(), 1);
     assert_eq!(views[0].record.key_id, never.record.key_id);
     assert_eq!(views[0].record.expires_at, None);
@@ -3724,4 +3736,265 @@ fn malformed_lifetimes_are_input_errors_before_issuance_policy_without_echoing_v
             );
         }
     }
+}
+
+#[test]
+fn planted_access_key_hashes_never_authenticate_as_broker_or_browser_tokens() {
+    let (_temp, store) = fixture();
+    let token_id = session(&store, "usr-alice");
+    // A real live browser token is also a valid Broker token. Replacing its
+    // hash plants the condition the prefix guards must independently refuse.
+    for raw in [
+        "ordinary-browser-secret",
+        "aab_ak_malformed",
+        "aab_ak_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq",
+    ] {
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE broker_tokens SET token_hash = ?1 WHERE token_id = ?2",
+                params![hasher().hash(raw).unwrap(), token_id],
+            )
+            .unwrap();
+        if raw.starts_with(ACCESS_KEY_PREFIX) {
+            assert!(matches!(
+                store.resolve_broker_token(&hasher(), raw),
+                Err(ManagedStoreError::BrokerTokenNotFound)
+            ));
+            assert!(matches!(
+                store.resolve_browser_session(&hasher(), raw),
+                Err(ManagedStoreError::BrokerTokenNotFound)
+            ));
+        } else {
+            assert!(store.resolve_broker_token(&hasher(), raw).is_ok());
+            assert!(store.resolve_browser_session(&hasher(), raw).is_ok());
+        }
+    }
+}
+
+#[test]
+fn account_live_key_cap_serializes_portal_and_administrator_mints_and_revocation_releases_it() {
+    let (_temp, store) = fixture();
+    let browser = session(&store, "usr-alice");
+    let first = mint_admin(&store, "usr-alice", &["inference"], HOUR).unwrap();
+    // Historical keys do not consume a live slot. The insert uses a distinct
+    // hash and valid timestamps, with every ordinary constraint enabled.
+    store.connection.lock().unwrap().execute(
+        "INSERT INTO access_keys (key_id, key_hash, principal_id, name, origin, username_incarnation,
+          created_at, created_by, expires_at)
+         SELECT 'ak_expired', ?1, principal_id, name, origin, username_incarnation,
+          '2020-01-01T00:00:00Z', created_by, '2020-01-02T00:00:00Z' FROM access_keys WHERE key_id = ?2",
+        params![hasher().hash("historical-expired-key").unwrap(), first.record.key_id],
+    ).unwrap();
+    store.connection.lock().unwrap().execute("INSERT INTO access_key_type_links (key_id, access_key_type, access_key_type_order) VALUES ('ak_expired', 'inference', 0)", []).unwrap();
+    for _ in 1..ACCESS_KEY_MAX_LIVE_PER_ACCOUNT - 1 {
+        mint_admin(&store, "usr-alice", &["inference"], HOUR).unwrap();
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let results = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            mint_admin(&store, "usr-alice", &["inference"], HOUR)
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            mint_portal(&store, "usr-alice", &browser, &["inference"], HOUR)
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .find_map(|result| result.as_ref().err())
+            .unwrap()
+            .refusal,
+        AccessKeyRefusal::LiveKeyLimitExceeded
+    );
+    assert_eq!(
+        mint_admin(&store, "usr-alice", &["inference"], HOUR)
+            .unwrap_err()
+            .refusal,
+        AccessKeyRefusal::LiveKeyLimitExceeded
+    );
+    assert_eq!(
+        mint_portal(&store, "usr-alice", &browser, &["inference"], HOUR)
+            .unwrap_err()
+            .refusal,
+        AccessKeyRefusal::LiveKeyLimitExceeded
+    );
+    store
+        .revoke_access_key(&first.record.key_id, None, "admin")
+        .unwrap();
+    mint_portal(&store, "usr-alice", &browser, &["inference"], HOUR).unwrap();
+    // Another account has its own capacity.
+    mint_admin(&store, "usr-bob", &["inference"], HOUR).unwrap();
+}
+
+#[test]
+fn access_key_listing_is_bounded_and_keyset_pages_equal_the_full_order() {
+    let (_temp, store) = fixture();
+    let mut expected = Vec::new();
+    for owner in ["usr-alice", "usr-bob", "robot"] {
+        for _ in 0..80 {
+            expected.push(
+                mint_admin(&store, owner, &["inference"], HOUR)
+                    .unwrap()
+                    .record,
+            );
+        }
+    }
+    expected.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then(left.key_id.cmp(&right.key_id))
+    });
+    let first = store
+        .list_access_key_views(&access_key_types(), &AccessKeyListFilter::default())
+        .unwrap()
+        .keys;
+    assert_eq!(first.len(), 50);
+    assert!(
+        store
+            .list_access_key_views(
+                &access_key_types(),
+                &AccessKeyListFilter {
+                    limit: 201,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    let mut filter = AccessKeyListFilter {
+        limit: 17,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    loop {
+        let page = store
+            .list_access_key_views(&access_key_types(), &filter)
+            .unwrap()
+            .keys;
+        assert!(page.len() <= 17);
+        let Some(last) = page.last() else { break };
+        filter.after = Some(AccessKeyListPosition {
+            created_at: last.record.created_at.clone(),
+            key_id: last.record.key_id.clone(),
+        });
+        ids.extend(page.into_iter().map(|view| view.record.key_id));
+    }
+    assert_eq!(
+        ids,
+        expected
+            .into_iter()
+            .map(|record| record.key_id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn history_filtered_pages_advance_even_when_no_keys_match() {
+    let (_temp, store) = fixture();
+    for _ in 0..5 {
+        mint_admin(&store, "usr-alice", &["inference"], HOUR).unwrap();
+    }
+    let all = views_of(&store, Some("usr-alice"), true, true);
+    for key in &all[..2] {
+        store
+            .revoke_access_key(&key.record.key_id, None, "admin")
+            .unwrap();
+    }
+    let mut filter = AccessKeyListFilter {
+        principal_id: Some("usr-alice".into()),
+        limit: 2,
+        ..Default::default()
+    };
+    let first = store
+        .list_access_key_views(&access_key_types(), &filter)
+        .unwrap();
+    assert!(first.keys.is_empty());
+    assert_eq!(first.next.as_ref().unwrap().key_id, all[1].record.key_id);
+    filter.after = first.next;
+    let second = store
+        .list_access_key_views(&access_key_types(), &filter)
+        .unwrap();
+    assert_eq!(
+        second
+            .keys
+            .iter()
+            .map(|key| &key.record.key_id)
+            .collect::<Vec<_>>(),
+        all[2..4]
+            .iter()
+            .map(|key| &key.record.key_id)
+            .collect::<Vec<_>>()
+    );
+    filter.after = second.next;
+    let third = store
+        .list_access_key_views(&access_key_types(), &filter)
+        .unwrap();
+    assert_eq!(third.keys.len(), 1);
+    assert_eq!(third.keys[0].record.key_id, all[4].record.key_id);
+    assert!(third.next.is_none());
+}
+
+#[test]
+fn key_page_and_live_count_vm_work_is_bounded_with_large_histories() {
+    use rusqlite::StatementStatus;
+    let (_temp, store) = fixture();
+    let seed = mint_admin(&store, "usr-alice", &["inference"], HOUR).unwrap();
+    let conn = store.connection.lock().unwrap();
+    // Historical rows are inserted in one statement without changing any
+    // constraint. They share a timestamp so continuation must seek by ID too.
+    conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 20000)
+        INSERT INTO access_keys (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by, expires_at)
+        SELECT printf('ak_history_%08d', i), printf('%043d', i), CASE WHEN i <= 10000 THEN 'usr-alice' ELSE 'usr-bob' END,
+          'historical', 'administrator', username_incarnation, '2020-01-01T00:00:00Z', 'admin', '2020-01-02T00:00:00Z'
+        FROM n CROSS JOIN access_keys WHERE key_id = ?1", [&seed.record.key_id]).unwrap();
+    let after = AccessKeyListPosition {
+        created_at: "2020-01-01T00:00:00Z".into(),
+        key_id: "ak_history_00009990".into(),
+    };
+    for principal in [
+        None,
+        Some("usr-alice".to_string()),
+        Some("usr-bob".to_string()),
+    ] {
+        for position in [None, Some((&after, true)), Some((&after, false))] {
+            let (sql, values) = token_candidate_query(&principal, position, 11);
+            let mut statement = conn.prepare(&sql).unwrap();
+            let found = statement
+                .query_map(rusqlite::params_from_iter(values), token_from_row)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(found.len() <= 11);
+            let steps = statement.get_status(StatementStatus::VmStep);
+            assert!(
+                steps < 1000,
+                "unbounded page query ({principal:?}, {position:?}): {steps} VM steps"
+            );
+            assert_eq!(statement.get_status(StatementStatus::Sort), 0, "{sql}");
+        }
+    }
+    let mut statement = conn.prepare(LIVE_KEY_COUNT_SQL).unwrap();
+    let live: i64 = statement
+        .query_row(
+            params![
+                "usr-alice",
+                normalized_timestamp(Utc::now()),
+                ACCESS_KEY_MAX_LIVE_PER_ACCOUNT as i64
+            ],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(live, 1);
+    let steps = statement.get_status(StatementStatus::VmStep);
+    assert!(
+        steps < 1000,
+        "live count scans expired history: {steps} VM steps"
+    );
 }

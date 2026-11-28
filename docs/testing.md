@@ -82,8 +82,12 @@ tests cover the secret's shape and stored hash, portal and administrator
 mints with every refusal, listing and revocation, the active and inactive
 resolution answers, access key type lifetime and eligibility under changed
 configuration, the five-minute last-used interval with a refused write, and
-that no broker-token path accepts an access key, including the identity
-sources (`runtime::access_keys::tests`). They also cover a person's paused identity access, both
+that no broker-token path accepts an access key, including planted matching
+hashes in live Broker/browser rows and in the static identity map
+(`runtime::access_keys::tests`). Key list tests traverse tied timestamps and
+empty filtered pages, and bound SQLite VM work against a large expired history.
+Concurrent portal/administrator mints share the 100-live-key account cap,
+revocation releases a slot, and expired history does not consume it. They also cover a person's paused identity access, both
 reservation lists against service accounts, and refusal of the access-key
 prefix by the identity-token inventory, static principal tokens and trusted
 caller credentials. Times are passed to the resolution under test; nothing
@@ -231,7 +235,9 @@ released username; that a mint's advertised sensitive pointer is where its
 response carries the key; both issue routes refusing an account whose keys
 could not resolve, with the code principal detail and the person's options
 report, while the keys already held stay as they are; and the shutdown
-drain of a cancelled access key type change. Host `tests::access_key_types` starts a stopped Broker on a
+drain of a cancelled access key type change. Username-fill shutdown tests stop
+between batches and retain the already committed batch's audit. Resolution
+failure telemetry asserts the store cause and absence of key material. Host `tests::access_key_types` starts a stopped Broker on a
 configuration without a type that settings name, through the production
 startup. Host `tests::access_key_resolve` also resolves an administrator's
 key for a person as the shared administrator-user answer, refuses every
@@ -240,8 +246,11 @@ invalid request ID inside the route's admission.
 
 The portal's `unit/access-keys.test.ts` covers when a person sees access
 keys, how listed keys, the issue form, usernames and access key type
-settings are presented from the server's members, the lifetime hint when a
-selected type is no longer offered, and the navigation and routes.
+settings are presented from the server's members; `unit/access-key-pages.test.ts`
+covers single-page API queries and opaque cursors. Browser cases cover next,
+previous and first pages, page-local filters, empty-page continuation and retry
+recovery. Unit tests also cover unavailable-type lifetime hints, navigation
+and routes.
 `tests/access-keys.spec.ts` drives the pages against mocked Broker
 contracts: a person's keys, failing closed when what decides issuing cannot
 be read, issuing for oneself, an administrator's Keys tab, each reason the

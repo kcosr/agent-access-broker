@@ -1686,13 +1686,15 @@ Migration `040_access_keys` adds the tables for
 [access keys and usernames](database.md#access-keys-and-usernames) and
 the column `principals.account_username_mode`, in which every existing person
 starts on `from_email`. The migration gives each existing service account
-its username, which is its principal ID, and names no person itself.
+its username when its principal ID is valid and outside the reserved `aab_`
+namespace, and names no person itself.
 Nothing is derived until `[usernames].email_domains` is configured. Once
 it is, the Broker names the existing people whose email is in a listed
 domain shortly after it starts or reloads, in batches beside serving, and
 writes a `account_usernames.assigned` audit record for each batch that named
 somebody; a failed fill is logged as `account_username_fill_failed`, audited, and
-tried again at the next reload or startup. Names on
+tried again at the next reload or startup. Shutdown stops the fill between
+batches after the committed batch's audit completes. Names on
 `[usernames].existing_usernames` are allocated but usable only after an
 administrator confirms each account (see the
 [administrator guide](administrator-guide.md#how-people-get-their-usernames)).

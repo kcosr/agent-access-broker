@@ -280,7 +280,7 @@ export async function routeAccessKeyApi(page: Page, session: Session, configure:
       await route.fulfill({ json: { resourceTypes: [] } });
       return;
     } else if (pathname === "/v1/access-keys/options") result = model.options;
-    else if (pathname === "/v1/access-keys" && method === "GET") result = { keys: model.keys };
+    else if (pathname === "/v1/access-keys" && method === "GET") result = { keys: model.keys, nextCursor: null };
     else if ((pathname === "/v1/access-keys" || /^\/v1\/admin\/principals\/[^/]+\/access-keys$/.test(pathname)) && method === "POST") {
       const body = request.postDataJSON() as AccessKeyIssueBody;
       model.issued.push({ pathname, body });
@@ -310,7 +310,7 @@ export async function routeAccessKeyApi(page: Page, session: Session, configure:
     } else if (pathname === "/v1/admin/access-key-types") result = { accessKeyTypes: model.types };
     else if (pathname === "/v1/admin/access-keys") {
       const owner = url.searchParams.get("principal") ?? "";
-      result = { keys: (model.adminKeys[owner] ?? []).map((item) => listed(model.accounts[owner], item)) };
+      result = { keys: (model.adminKeys[owner] ?? []).map((item) => listed(model.accounts[owner], item)), nextCursor: null };
     } else if (pathname === "/v1/admin/config/reload" && method === "POST") {
       model.reloads += 1;
       result = { identityAuthority: "managed", policyAuthority: "managed", generation: 12 + model.reloads, previousGeneration: 11 + model.reloads, loadedAt: stamp.createdAt, configHash: "fixture-reloaded", previousConfigHash: "fixture" };

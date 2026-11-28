@@ -10,7 +10,7 @@ import { PortalPage } from "../../app/top-bar";
 import { useAccessKeysOffered, useOwnAccessKeyOptions } from "../../data/queries";
 import { AccessKeyDrawer, AccessKeyTable, useAccessKeyList } from "./key-list";
 
-export const KEYS_DESCRIPTION = "For tools that reach services through the gateway in front of them, such as models and web search.";
+export const KEYS_DESCRIPTION = "For tools that use resolving services, such as model and web search services.";
 
 export function KeysPage() {
   const offered = useAccessKeysOffered(true, true);

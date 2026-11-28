@@ -669,6 +669,9 @@ async fn drain_lifecycle(
         }
     }
 
+    // Background mutation owners finish their current batch and its audit,
+    // then stop before starting another batch.
+    state.application_owners.begin_shutdown();
     // No revocation pass starts once shutdown has begun.
     state.oauth_revocations.stop();
     // Nor does a membership renewal; those that have not submitted their

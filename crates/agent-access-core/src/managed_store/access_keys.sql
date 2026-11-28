@@ -8,7 +8,8 @@ CREATE TABLE account_usernames (
   account_username TEXT PRIMARY KEY NOT NULL
     CHECK(length(CAST(account_username AS BLOB)) BETWEEN 1 AND 256
       AND account_username NOT GLOB '*[^A-Za-z0-9._@+-]*'
-      AND account_username <> 'anonymous'),
+      AND account_username <> 'anonymous'
+      AND substr(account_username, 1, 4) <> 'aab_'),
   principal_id TEXT NOT NULL UNIQUE REFERENCES principals(principal_id) ON DELETE CASCADE,
   holder_kind TEXT NOT NULL CHECK(holder_kind IN ('user', 'service_account')),
   incarnation TEXT NOT NULL UNIQUE
@@ -54,7 +55,8 @@ FROM principals
 WHERE kind = 'service_account'
   AND length(CAST(principal_id AS BLOB)) BETWEEN 1 AND 256
   AND principal_id NOT GLOB '*[^A-Za-z0-9._@+-]*'
-  AND principal_id <> 'anonymous';
+  AND principal_id <> 'anonymous'
+  AND substr(principal_id, 1, 4) <> 'aab_';
 
 CREATE TRIGGER account_usernames_service_account_id_free_on_create
 BEFORE INSERT ON principals
@@ -70,6 +72,7 @@ WHEN NEW.kind = 'service_account'
   AND length(CAST(NEW.principal_id AS BLOB)) BETWEEN 1 AND 256
   AND NEW.principal_id NOT GLOB '*[^A-Za-z0-9._@+-]*'
   AND NEW.principal_id <> 'anonymous'
+  AND substr(NEW.principal_id, 1, 4) <> 'aab_'
 BEGIN
   INSERT INTO account_usernames
     (account_username, principal_id, holder_kind, incarnation, origin, assigned_at, assigned_by)
@@ -100,6 +103,7 @@ WHEN NEW.kind = 'service_account' AND OLD.kind <> 'service_account'
   AND length(CAST(NEW.principal_id AS BLOB)) BETWEEN 1 AND 256
   AND NEW.principal_id NOT GLOB '*[^A-Za-z0-9._@+-]*'
   AND NEW.principal_id <> 'anonymous'
+  AND substr(NEW.principal_id, 1, 4) <> 'aab_'
 BEGIN
   INSERT INTO account_usernames
     (account_username, principal_id, holder_kind, incarnation, origin, assigned_at, assigned_by)
@@ -137,7 +141,9 @@ CREATE TABLE access_keys (
   CHECK((revoked_at IS NULL) = (revoked_by IS NULL))
 );
 
-CREATE INDEX idx_access_keys_principal ON access_keys(principal_id, created_at);
+CREATE INDEX idx_access_keys_principal ON access_keys(principal_id, created_at DESC, key_id);
+CREATE INDEX idx_access_keys_listing ON access_keys(created_at DESC, key_id);
+CREATE INDEX idx_access_keys_live ON access_keys(principal_id, expires_at) WHERE revoked_at IS NULL;
 
 -- A person holds the keys they create, those an application obtains for
 -- them and those an administrator issues for them; a service account holds

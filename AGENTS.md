@@ -631,7 +631,14 @@ every condition the session resolver and the portal apply
 and a usable username; an
 administrator's is for a person or a service account, belongs to that
 account, and applies every check of a person's mint except the session and
-`self_service`. A person's paused identity access
+`self_service`. Mints cap each account at 100 unrevoked, unexpired keys across origins, checked
+inside the mint transaction after type and lifetime checks. List queries bound
+SQL selection before evaluation (default 50, maximum 200 plus one continuation
+row), with keyset order `created_at DESC, key_id`; cursors bind route, caller and
+filters, and personal cursors must retain their caller as owner. Portal list
+search, filters, sorting and counts apply to the current page.
+
+A person's paused identity access
 pauses their access keys, reversibly, and a missing gate fails closed. The
 `aab_ak_` prefix, well formed or not, is reserved at every other credential
 boundary: static principal tokens, trusted caller credentials on both

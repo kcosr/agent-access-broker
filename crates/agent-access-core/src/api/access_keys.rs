@@ -39,7 +39,7 @@ fn account_username_record_schema() -> Value {
             "holderKind": {"enum": ["user", "service_account"]},
             "incarnation": {"type": "string", "description": "A new value for every allocation. Access keys minted under an earlier one no longer resolve."},
             "origin": {"enum": ["derived", "administrator", "service_account"],
-                "description": "How this name was allocated: derived from the profile email, set by an administrator, or a service account's principal ID."},
+                "description": "How this name was allocated: derived from the profile email, set by an administrator, or a service account's principal ID. This allocation provenance remains unchanged when a mode switch preserves the name and incarnation."},
             "assignedAt": date_time(),
             "assignedBy": {"type": "string"},
             "confirmedAt": nullable(date_time()),
@@ -277,8 +277,9 @@ fn revoked_schema() -> Value {
 }
 
 fn token_list_schema() -> Value {
-    json!({"type": "object", "additionalProperties": false, "required": ["keys"],
-        "properties": {"keys": {"type": "array", "items": access_key_view_schema()}}})
+    json!({"type": "object", "additionalProperties": false, "required": ["keys", "nextCursor"],
+        "properties": {"keys": {"type": "array", "maxItems": 200, "items": access_key_view_schema()},
+            "nextCursor": {"type": ["string", "null"], "description": "Opaque continuation; send only cursor and optional limit for the next page."}}})
 }
 
 fn access_key_type_schema() -> Value {
@@ -436,14 +437,35 @@ pub(super) fn route_specs() -> Vec<HttpRouteSpec> {
         &mut routes,
         "GET",
         OWN_TOKENS,
-        &["includeRevoked", "includeExpired"],
+        &["includeRevoked", "includeExpired", "limit", "cursor"],
     );
     add_query_params(
         &mut routes,
         "GET",
         ADMIN_TOKENS,
-        &["principal", "includeRevoked", "includeExpired"],
+        &[
+            "principal",
+            "includeRevoked",
+            "includeExpired",
+            "limit",
+            "cursor",
+        ],
     );
+    for route in routes.iter_mut().filter(|route| {
+        route.method == "GET" && matches!(route.route.as_str(), OWN_TOKENS | ADMIN_TOKENS)
+    }) {
+        for param in &mut route.query_params {
+            match param.name.as_str() {
+                "limit" => {
+                    param.schema = json!({"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum records examined before history filters; a short or empty page may still have nextCursor."})
+                }
+                "cursor" => {
+                    param.schema = json!({"type": "string", "minLength": 1, "maxLength": 4096, "description": "Opaque continuation bound to caller and route. May be combined only with limit; carries the initial selection."})
+                }
+                _ => {}
+            }
+        }
+    }
     set_request_body_schema(&mut routes, "POST", OWN_TOKENS, issue_body_schema());
     set_request_body_schema(&mut routes, "POST", PRINCIPAL_TOKENS, issue_body_schema());
     set_request_body_schema(

@@ -1,7 +1,7 @@
 // Access keys for the signed-in person (My access › Keys) or an account an
 // administrator opened (its Keys tab): the rows, a status filter on the
 // administrator's tab, a details drawer, and revocation.
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import type { AccessKeyView, PrincipalRecord } from "../../types";
 import { accessKeyCounts, accessKeyFilterOf, accessKeyLive, accessKeyPills, accessKeyStatusLabel, ACCESS_KEY_FILTERS, type AccessKeyFilter } from "../../lib/access-keys";
 import { identityDisplayName, modalHasOneTimeSecret } from "../../lib/helpers";
@@ -21,6 +21,7 @@ import {
   Icon,
   IconButton,
   KeyValue,
+  ListPager,
   plural,
   Seg,
   StateCell,
@@ -43,7 +44,8 @@ export const ACCESS_KEY_LIST_STATE = {
   status: urlParam.oneOf(ACCESS_KEY_FILTERS, "current"),
   sort: urlParam.sort(SORT_KEYS),
   q: urlParam.text(),
-  key: urlParam.text()
+  key: urlParam.text(),
+  cursor: urlParam.text()
 };
 
 /** The user page also lists other tabs' items; one drawer shows at a time. */
@@ -53,14 +55,28 @@ const RANK: Record<Exclude<AccessKeyFilter, "all">, number> = { current: 0, expi
 /** Rows, filter, drawer and actions for one account's access keys. */
 export function useAccessKeyList(subject: AccountSubject, enabled = true) {
   const { session } = useSession();
-  const own = useOwnAccessKeys(enabled && !subject.administered);
-  const administered = useAdminPrincipalAccessKeys(subject.principalId, enabled && subject.administered);
+  const list = useTableUrlState(ACCESS_KEY_LIST_STATE, "key", NONE);
+  const cursor = list.state.cursor;
+  const own = useOwnAccessKeys(enabled && !subject.administered, cursor);
+  const administered = useAdminPrincipalAccessKeys(subject.principalId, enabled && subject.administered, cursor);
   const query = subject.administered ? administered : own;
-  const keys = useMemo(() => query.data ?? [], [query.data]);
+  const keys = useMemo(() => query.data?.keys ?? [], [query.data]);
   const actions = useAccessKeyActions(subject);
   const principals = useAdminPrincipals(subject.administered).data;
-  const list = useTableUrlState(ACCESS_KEY_LIST_STATE, "key", NONE);
-  // The person's own page lists every key; the administrator's tab filters by status.
+  // Keep only cursor history; each query holds one bounded page of rows.
+  const scope = `${session.principal}|${subject.administered}|${subject.principalId}`;
+  const history = useRef({ scope, previous: new Map<string, string>() });
+  if (history.current.scope !== scope) history.current = { scope, previous: new Map() };
+  const changePage = (nextCursor: string) => list.setState({ cursor: nextCursor, key: "" }, { history: "push" });
+  const next = () => {
+    if (!query.data?.nextCursor || query.isFetching || query.isError) return;
+    history.current.previous.set(query.data.nextCursor, cursor);
+    changePage(query.data.nextCursor);
+  };
+  const previousCursor = history.current.previous.get(cursor);
+  const previous = previousCursor === undefined ? undefined : () => changePage(previousCursor);
+  const first = () => changePage("");
+  // Search, status filters and sorting apply to the current page only.
   const filtered = subject.administered;
   const counts = useMemo(() => accessKeyCounts(keys), [keys]);
   const shown = useMemo(() => {
@@ -83,7 +99,7 @@ export function useAccessKeyList(subject: AccountSubject, enabled = true) {
   const writable = subject.administered ? canWriteAdmin(session) : true;
   const names = useMemo(() => new Map((principals ?? []).map((principal: PrincipalRecord) => [principal.principalId, identityDisplayName(principal.displayName) || principal.principalId])), [principals]);
   const issuedBy = (principalId: string) => names.get(principalId) ?? principalId;
-  return { subject, query, keys, counts, shown, open, list, actions, writable, filtered, issuedBy, loading: query.isPending && query.fetchStatus !== "idle" };
+  return { subject, query, keys, counts, shown, open, list, actions, writable, filtered, issuedBy, cursor, next, previous, first, loading: query.isPending && query.fetchStatus !== "idle" };
 }
 
 export type AccessKeyListModel = ReturnType<typeof useAccessKeyList>;
@@ -95,7 +111,7 @@ export function AccessKeyToolbar({ model, issue }: { model: AccessKeyListModel; 
     <Toolbar>
       <ToolbarRow primary={issue}>
         <Seg
-          label="Access key status"
+          label="Access key status on this page"
           value={list.state.status}
           onChange={(status) => list.setState({ status, key: "" })}
           options={[
@@ -105,9 +121,9 @@ export function AccessKeyToolbar({ model, issue }: { model: AccessKeyListModel; 
             { value: "all", label: "All", count: counts.all }
           ]}
         />
-        <FilterInput value={list.state.q} onChange={(q) => list.setState({ q })} placeholder="Filter access keys…" debounceMs={150} />
+        <FilterInput value={list.state.q} onChange={(q) => list.setState({ q })} placeholder="Filter this page…" debounceMs={150} />
         <ToolbarSummary grow>
-          <b>{shown.length}</b> {plural(shown.length, "key")}
+          <b>{shown.length}</b> {plural(shown.length, "key")} on this page
         </ToolbarSummary>
       </ToolbarRow>
     </Toolbar>
@@ -138,7 +154,7 @@ export function AccessKeyStatusCell({ keyView }: { keyView: Pick<AccessKeyView, 
 }
 
 export function AccessKeyTable({ model, empty, label = "Access keys" }: { model: AccessKeyListModel; empty: React.ReactNode; label?: string }) {
-  const { shown, list, actions, writable, subject, query, counts, issuedBy, filtered } = model;
+  const { shown, keys, list, actions, writable, subject, query, counts, issuedBy, filtered } = model;
   const columns = useMemo<DataColumn<AccessKeyView>[]>(
     () => [
       { key: "name", header: "Name", sortable: true, truncate: true, minWidth: "16ch", title: (key) => key.name, cell: (key) => key.name },
@@ -161,29 +177,48 @@ export function AccessKeyTable({ model, empty, label = "Access keys" }: { model:
     ],
     [actions, writable, subject.administered, issuedBy]
   );
-  const searching = filtered && Boolean(list.state.q || list.state.status !== "current") && counts.all > 0;
+  const searching = filtered && counts.all > 0;
+  const paged = Boolean(model.cursor || query.data?.nextCursor);
   return (
-    <DataTable
-      label={label}
-      rows={shown}
-      rowId={(key) => key.keyId}
-      columns={columns}
-      sort={list.state.sort}
-      onSortChange={(sort) => list.setState({ sort })}
-      activeId={list.openId}
-      rowHref={(key) => list.itemHref(key.keyId)}
-      onRowFollow={(key) => list.open(key.keyId, "replace")}
-      cursorResetKey={`${list.state.status}|${list.state.q}|${list.state.sort?.key ?? ""}:${list.state.sort?.dir ?? ""}`}
-      rowDim={(key) => !accessKeyLive(key)}
-      loading={model.loading || (query.isError && query.isFetching)}
-      error={query.isError ? <ErrorState compact title="Couldn’t load access keys" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : undefined}
-      empty={searching ? (
-        <EmptyState compact icon="search" title="No matching access keys" actions={<Button onClick={() => list.setState({ q: "", status: "current" })} icon="x">Clear filters</Button>}>
-          Try another status or search.
-        </EmptyState>
-      ) : empty}
-      bleed
-    />
+    <>
+      <p className="wb-small wb-muted px-4 py-2">Pages are ordered newest first. {filtered ? "Sorting, status counts and filtering apply" : "Sorting applies"} to this page.</p>
+      <DataTable
+        label={label}
+        rows={shown}
+        rowId={(key) => key.keyId}
+        columns={columns}
+        sort={list.state.sort}
+        onSortChange={(sort) => list.setState({ sort })}
+        activeId={list.openId}
+        rowHref={(key) => list.itemHref(key.keyId)}
+        onRowFollow={(key) => list.open(key.keyId, "replace")}
+        cursorResetKey={`${model.cursor}|${list.state.status}|${list.state.q}|${list.state.sort?.key ?? ""}:${list.state.sort?.dir ?? ""}`}
+        rowDim={(key) => !accessKeyLive(key)}
+        loading={model.loading || (query.isError && query.isFetching)}
+        error={query.isError ? <ErrorState compact title="Couldn’t load access keys" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : undefined}
+        empty={searching ? (
+          <EmptyState compact icon="search" title="No matching access keys on this page" actions={<Button onClick={() => list.setState({ q: "", status: "all" })} icon="x">Clear filters</Button>}>
+            Try another status or search, or open another page.
+          </EmptyState>
+        ) : paged ? <EmptyState compact icon="key" title="No access keys on this page">Open another page to continue the list.</EmptyState> : empty}
+        bleed
+      />
+      {paged ? (
+        <nav aria-label="Access key pages" className="flex flex-wrap items-center gap-2 px-4">
+          {model.cursor ? <Button size="sm" onClick={model.first} disabled={query.isFetching}>First page</Button> : null}
+          {model.previous ? <Button size="sm" icon="chevron-left" onClick={model.previous} disabled={query.isFetching}>Previous page</Button> : null}
+          <ListPager
+            shown={keys.length}
+            noun={["key on this page", "keys on this page"]}
+            hasMore={Boolean(query.data?.nextCursor)}
+            onLoadMore={model.next}
+            loadMoreLabel="Next page"
+            updating={query.isFetching}
+            disabled={query.isFetching || query.isError}
+          />
+        </nav>
+      ) : null}
+    </>
   );
 }
 

@@ -1114,6 +1114,9 @@ export type AccessKeyRecord = {
 export type AccessKeyStatus = "active" | "revoked" | "expired" | "principal_disabled" | "identity_access_paused" | "identity_access_missing" | "origin_unsupported" | "no_account_username" | "account_username_awaiting_confirmation" | "account_username_reserved" | "username_incarnation_changed" | "group_limit_exceeded" | "no_access_key_type";
 
 /** A listed access key: its record with what it would resolve as now. */
+/** One bounded page, with an opaque continuation that keeps the initial filters. */
+export type AccessKeysPage = { keys: AccessKeyView[]; nextCursor: string | null };
+
 export type AccessKeyView = AccessKeyRecord & {
   status: AccessKeyStatus;
   usableAccessKeyTypes: { name: string; validUntil: string | null }[];

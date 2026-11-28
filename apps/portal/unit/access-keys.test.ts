@@ -357,9 +357,9 @@ describe("the issue form", () => {
 
   test("every refusal code a side can receive reads as its own sentence; a person's never names a type", () => {
     const own = ["principal_disabled", "identity_access_paused", "identity_access_missing", "owner_kind", "no_account_username", "account_username_awaiting_confirmation",
-      "account_username_reserved", "group_limit_exceeded", "access_key_type_not_eligible", "access_key_type_not_self_service", "lifetime_not_offered", "session_required"];
+      "account_username_reserved", "group_limit_exceeded", "access_key_type_not_eligible", "access_key_type_not_self_service", "lifetime_not_offered", "session_required", "live_key_limit_exceeded"];
     const administered = ["principal_disabled", "identity_access_paused", "identity_access_missing", "owner_kind", "no_account_username", "account_username_awaiting_confirmation",
-      "account_username_reserved", "group_limit_exceeded", "access_key_type_unknown", "access_key_type_not_eligible", "lifetime_not_offered"];
+      "account_username_reserved", "group_limit_exceeded", "access_key_type_unknown", "access_key_type_not_eligible", "lifetime_not_offered", "live_key_limit_exceeded"];
     for (const code of own) expect(accessKeyRefusalMessage(code, true), code).toEqual(expect.any(String));
     for (const code of administered) expect(accessKeyRefusalMessage(code, false), code).toEqual(expect.any(String));
     expect(new Set(own.map((code) => accessKeyRefusalMessage(code, true))).size).toBe(own.length);

@@ -351,7 +351,7 @@ function useKeysTabShown(principal: PrincipalDetail) {
   const holder = principal.kind === "user" || principal.kind === "service_account";
   const types = useAdminAccessKeyTypes(holder);
   const keys = useAdminPrincipalAccessKeys(principal.principalId, holder && types.data?.length === 0);
-  return holder && (Boolean(types.data?.length) || Boolean(keys.data?.length));
+  return holder && (Boolean(types.data?.length) || Boolean(keys.data?.keys.length));
 }
 
 function KeysTab(props: TabProps) {

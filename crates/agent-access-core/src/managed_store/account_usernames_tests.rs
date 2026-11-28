@@ -1547,7 +1547,8 @@ fn migration_names_existing_service_accounts_and_people_are_named_afterwards() {
             "INSERT INTO principals (principal_id, kind, email, status, created_at, updated_at, created_by, role, self_service_enabled) VALUES
              ('usr-1', 'user', 'alice@example.com', 'active', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'admin', 'user', 1),
              ('robot', 'service_account', NULL, 'active', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', 'admin', 'user', 0),
-             ('sys', 'system', NULL, 'active', '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z', 'admin', 'user', 1);",
+             ('sys', 'system', NULL, 'active', '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z', 'admin', 'user', 1),
+             ('aab_old_service', 'service_account', NULL, 'active', '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', 'admin', 'user', 0);",
         )
         .unwrap();
     let ledger = |path: &Path| {
@@ -1612,6 +1613,7 @@ fn migration_names_existing_service_accounts_and_people_are_named_afterwards() {
     // The service account holds its ID. The migration itself names no
     // person: every existing account follows its email and waits for the
     // fill after startup, or for its next sign-in.
+    assert!(name(&current, "aab_old_service").is_none());
     let robot = name(&current, "robot").unwrap();
     assert_eq!(robot.account_username, "robot");
     assert_eq!(robot.assigned_at, "2026-01-03T00:00:00Z");
@@ -1636,6 +1638,7 @@ fn migration_names_existing_service_accounts_and_people_are_named_afterwards() {
                 },
             )
             .unwrap()
+            .keys
             .is_empty()
     );
     // The fill that runs after startup names it.
@@ -1932,4 +1935,24 @@ fn broker_secrets_cannot_be_assigned_derived_or_confirmed_as_usernames() {
                     .is_none_or(|name| !name.account_username.starts_with("aab_")))
         );
     }
+}
+
+#[test]
+fn sql_allocation_reserves_the_broker_secret_prefix() {
+    let (_temp, store) = fixture();
+    let conn = store.connection.lock().unwrap();
+    conn.execute_batch("INSERT INTO principals (principal_id, kind, status, created_at, updated_at, created_by, role, self_service_enabled) VALUES
+        ('aab_created_service', 'service_account', 'active', '2026-01-01', '2026-01-01', 'test', 'user', 0),
+        ('aab_changed_service', 'system', 'active', '2026-01-01', '2026-01-01', 'test', 'user', 0);
+        UPDATE principals SET kind = 'service_account' WHERE principal_id = 'aab_changed_service';").unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM account_usernames WHERE account_username LIKE 'aab_%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(conn.execute("INSERT INTO account_usernames (account_username, principal_id, holder_kind, incarnation, origin, assigned_at, assigned_by)
+        VALUES ('aab_created_service', 'aab_created_service', 'service_account', 'newallocation', 'service_account', '2026-01-01', 'test')", []).is_err());
 }

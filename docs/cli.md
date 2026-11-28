@@ -846,10 +846,14 @@ have three command groups:
 | `admin usernames inspect` / `clear` | `PRINCIPAL` |
 | `admin usernames mode` | `PRINCIPAL from_email\|manual` |
 | `admin usernames set` / `confirm` | `PRINCIPAL NAME` |
-| `admin access-keys list` | `[--principal PRINCIPAL] [--include-revoked] [--include-expired]` |
+| `admin access-keys list` | `[--principal PRINCIPAL] [--include-revoked] [--include-expired] [--limit 1..200] [--cursor CURSOR]` |
 | `admin access-keys issue` | `PRINCIPAL --name NAME --access-key-type ID ... --ttl DURATION_OR_NEVER` |
 | `admin access-keys revoke` | `KEY_ID` |
 | `admin access-key-types list` | none |
+
+`admin access-keys list` returns one page (default 50 keys) and `nextCursor`.
+For the next page, pass `--cursor` and optionally `--limit`; do not repeat
+`--principal`, `--include-revoked` or `--include-expired`.
 
 Each command is one request and prints the management envelope. A person's
 name follows their profile email (`from_email`, the default) or is set by

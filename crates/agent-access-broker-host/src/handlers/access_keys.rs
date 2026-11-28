@@ -541,7 +541,14 @@ pub(crate) async fn resolve(
                 "broker token hash key is unavailable",
             );
         }
-        Err(_) => {
+        Err(error) => {
+            tracing::error!(
+                event = "access_key_resolution_store_failed",
+                agentRequestId = resolution.request_id.as_str(),
+                brokerRequestId = resolution.broker_request_id.as_str(),
+                error = %error,
+                "access key resolution store lookup failed"
+            );
             return resolution.unavailable(
                 ReasonCode::ManagedStoreUnavailable,
                 "managed store is unavailable",

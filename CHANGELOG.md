@@ -46,12 +46,14 @@ All notable changes to this project are documented in this file.
   (the runtime catalog's `requiredFeature` gains `applications` and
   `access_keys`, which an older CLI does not parse); rollback requires the
   matching pre-migration database and binary. The migration gives each
-  existing service account its username and changes no other row. The new
+  existing service account with a valid ID outside `aab_` its username and
+  changes no other row. The new
   `[access_key_types.<id>]` table defines a type an access key may carry (a
   display name, an optional plain `description` people see, required ordered
   `lifetime_options` and `default_lifetime`, and `self_service`; it names no
   execution contexts), and
-  `[usernames]` how people are named. With `usernames.email_domains`
+  `[usernames]` how people are named; reservation and confirmation lists require
+  lower-case entries to match email-derived names. With `usernames.email_domains`
   set, a person's name follows their profile email unless an administrator
   sets it by hand: the Broker names a person at creation, renames them when
   an administrator changes their email, names them at a sign-in while they
@@ -322,7 +324,9 @@ All notable changes to this project are documented in this file.
   problem only an administrator can remove. No key is issued for an
   account whose keys could not resolve (disabled, identity access paused,
   no usable username, more than 64 local groups): both mints refuse with
-  the code the account's keys list as their status.
+  the code the account's keys list as their status. Accounts may hold at most
+  100 unrevoked, unexpired keys across origins; both lists return bounded pages
+  with `limit` and `nextCursor`.
   See [usernames and access keys](docs/http-api.md#usernames-and-access-keys)
   and the [administrator guide](docs/administrator-guide.md#usernames-and-access-keys).
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
@@ -338,7 +342,8 @@ All notable changes to this project are documented in this file.
   revoke an account's keys on its **Keys** tab, which says why when no key of
   the account can work. Expiry sorting treats a key without expiry as latest,
   and the lifetime hint identifies a selected type that is no longer offered.
-  Refreshing a refused lifetime keeps a still-offered choice and its error;
+  List search, filters, counts and sorting apply to the current page, with
+  controls to navigate previous and next pages. Refreshing a refused lifetime keeps a still-offered choice and its error;
   selecting an available replacement clears that lifetime error.
   **Tokens** now uses a ticket
   icon. See the [portal guide](docs/portal-guide/user.md#10-issue-and-revoke-an-access-key).

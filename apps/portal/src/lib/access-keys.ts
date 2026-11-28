@@ -282,7 +282,8 @@ const OWN_ISSUE_REFUSALS: Record<string, string> = {
   access_key_type_not_self_service: "You can no longer issue one of the chosen types yourself. Reload the page and choose again.",
   access_key_type_not_eligible: "One of the chosen types is no longer allowed. Reload the page and choose again.",
   lifetime_not_offered: "The chosen lifetime is no longer offered by every access type. Choose an available lifetime.",
-  session_required: "Sign in again in this browser to issue an access key."
+  session_required: "Sign in again in this browser to issue an access key.",
+  live_key_limit_exceeded: "You already have 100 unrevoked, unexpired access keys. Revoke one before issuing another."
 };
 
 /**
@@ -306,7 +307,8 @@ const ADMIN_REFUSALS: Record<string, string> = {
   owner_kind: "This account cannot hold access keys.",
   access_key_type_unknown: "An access key type is no longer configured. Reload the page and choose again.",
   access_key_type_not_eligible: "One of the chosen types is no longer allowed. Reload the page and choose again.",
-  lifetime_not_offered: "The chosen lifetime is no longer offered by every access type. Choose an available lifetime."
+  lifetime_not_offered: "The chosen lifetime is no longer offered by every access type. Choose an available lifetime.",
+  live_key_limit_exceeded: "This account already has 100 unrevoked, unexpired access keys. Revoke one before issuing another."
 };
 
 /** A refused mint's `details.refusal`, as one sentence; null for another failure. */

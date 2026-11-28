@@ -1299,7 +1299,8 @@ pub struct LimitsConfig {
     /// presents no configured caller's credential, may hold at once.
     #[serde(default = "default_max_concurrent_access_key_resolutions_per_caller")]
     pub max_concurrent_access_key_resolutions_per_caller: u32,
-    /// Access key resolutions one trusted caller may make each minute.
+    /// Unknown keys, malformed requests and failed access-key lookups allowed
+    /// per trusted caller per minute; stored-key resolutions do not count.
     #[serde(default = "default_access_key_resolutions_per_caller")]
     pub access_key_resolutions_per_caller_per_minute: u32,
     #[serde(default = "default_max_http_body_bytes")]
@@ -4504,7 +4505,7 @@ fn validate_limits(config: &BrokerConfig, errors: &mut Vec<String>) {
         );
     } else if share > pool && pool != 0 {
         errors.push(format!(
-            "limits.max_concurrent_access_key_resolutions_per_caller ({share}) must not exceed limits.max_concurrent_access_key_resolutions ({pool})"
+            "limits.max_concurrent_access_key_resolutions_per_caller ({share}) must not exceed limits.max_concurrent_access_key_resolutions ({pool}); the per-caller default is 24, so configure both limits when lowering the pool below 24"
         ));
     } else if share == pool && resolving_callers > 1 {
         errors.push(format!(

@@ -234,6 +234,40 @@ impl Cli {
     }
 }
 
+#[test]
+fn access_key_list_rejects_invalid_paging_arguments_before_sending() {
+    let cli = Cli {
+        url: "http://127.0.0.1:1".into(),
+        token_path: "/missing-access-key-list-token".into(),
+    };
+    let refuses_argument = |args: &[&str], message: &str| {
+        let output = cli.output(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("missing-access-key-list-token"),
+            "{stderr}"
+        );
+    };
+    for limit in ["0", "201", "-1", "not-a-number"] {
+        refuses_argument(
+            &["access-keys", "list", &format!("--limit={limit}")],
+            "--limit",
+        );
+    }
+    for filters in [
+        vec!["--principal", "alice"],
+        vec!["--include-revoked"],
+        vec!["--include-expired"],
+    ] {
+        let mut args = vec!["access-keys", "list", "--cursor", "opaque-cursor"];
+        args.extend(filters);
+        refuses_argument(&args, "cannot be used with");
+    }
+}
+
 fn ids(accounts: &Value) -> Vec<&str> {
     accounts
         .as_array()
@@ -844,6 +878,44 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
             issued["record"]["keyId"].as_str().unwrap(),
         ]);
     }
+    // One command returns only one page. The opaque continuation retains all
+    // initial filters, including this owner, without sending them again.
+    let expected = cli.ok(&[
+        "access-keys",
+        "list",
+        "--principal",
+        "robot",
+        "--include-revoked",
+        "--include-expired",
+    ]);
+    assert!(expected["keys"].as_array().unwrap().len() > 1);
+    assert!(expected["nextCursor"].is_null());
+    let mut page = cli.ok(&[
+        "access-keys",
+        "list",
+        "--principal",
+        "robot",
+        "--include-revoked",
+        "--include-expired",
+        "--limit",
+        "1",
+    ]);
+    let mut collected = Vec::new();
+    loop {
+        let items = page["keys"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "the CLI must not automatically collect pages"
+        );
+        collected.extend(items.iter().cloned());
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        assert!(collected.len() < expected["keys"].as_array().unwrap().len());
+        page = cli.ok(&["access-keys", "list", "--limit", "1", "--cursor", cursor]);
+    }
+    assert_eq!(Value::Array(collected), expected["keys"]);
     broker.shutdown();
     broker.join().await.unwrap();
 }

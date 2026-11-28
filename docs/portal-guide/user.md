@@ -428,7 +428,9 @@ An administrator decides which kinds of access you may choose.
 
 1. Open **My access > Keys**. The list shows each key's name, what it gives
    access to, when it was created, when it expires (**Never** when it has no
-   expiry), when it was last used and its status.
+   expiry), when it was last used and its status. **Next page**, **Previous
+   page** and **First page** navigate the list. Sorting applies to the current
+   page; administrator search, status filters and counts also apply to that page.
 
 ![Access keys list with full, partial, no-access and expired keys](../images/portal/guide/user-access-keys-light.png)
 
@@ -464,6 +466,8 @@ Expected result: the new key is listed as active. To retire a key, choose its
 trash icon, or open it and choose **Revoke**, then confirm **Revoke access
 key**. The Broker marks it revoked immediately; the service using it stops
 accepting it when it next checks with the Broker. Revocation cannot be undone.
+Each account may hold 100 unrevoked, unexpired access keys. If issuing reaches
+that limit, revoke an existing key or wait for its expiry before trying again.
 An access key cannot be changed after it is issued; issue a replacement to
 change what it gives access to or how long it lasts. A key an administrator
 issued for you is listed too, and you can revoke it.

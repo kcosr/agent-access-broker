@@ -4593,7 +4593,7 @@ OpenAPI projection names the browser session as their security.
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
 | GET | `/v1/access-keys/options` | `access_keys.options` | `{accountUsername, refusal, accessKeyTypes, hasSelfServiceType, hasKeys, problem}` |
-| GET | `/v1/access-keys` | `access_keys.list` | `{keys: [...]}` |
+| GET | `/v1/access-keys` | `access_keys.list` | `{keys: [...], nextCursor}` |
 | POST | `/v1/access-keys` | `access_keys.issue` | `{"name":"laptop","accessKeyTypes":["inference"],"lifetime":"1d"}`; `{key, record}` |
 | DELETE | `/v1/access-keys/{key_id}` | `access_keys.revoke` | `{revoked: true, newlyRevoked, record}` |
 
@@ -4655,7 +4655,12 @@ well-formed lifetime is offered. Nothing is trimmed: one access key type
 that the person may not hold or that is not self-service refuses the request.
 A well-formed lifetime not offered by every chosen type is refused as
 `lifetime_not_offered`, with `details.accessKeyType` naming the first such
-type in request order.
+type in request order. Each account may hold at most 100 unrevoked, unexpired
+keys across all origins, including keys temporarily unusable because of account,
+username or type state. The mint checks this limit transactionally after type and
+lifetime checks. At capacity it returns `broker_access_key_denied` with
+`details.refusal: "live_key_limit_exceeded"`; revoke a key or wait for its expiry
+before issuing another. Revoked and expired historical records do not count.
 
 The portal offers only the lifetimes common to every chosen type, in the
 first chosen type's order. It preserves a manual lifetime choice while every
@@ -4693,6 +4698,16 @@ now as `{name, validUntil}`, with the same nullable `validUntil` rules as a
 [resolution answer](#access-key-resolution). Listing records no use. A revoked
 key is listed only with `includeRevoked=true`, and an expired key that
 was never revoked only with `includeExpired=true`.
+
+Both personal and administrator key lists take `limit` (1 to 200, default 50)
+and return `nextCursor`, null on the last page. The limit bounds records examined
+before revoked/expired filtering: a short or empty page can still have a
+continuation, which clients must follow to finish the selected list. Keys are ordered by `createdAt`
+descending, then `keyId` ascending. Send the opaque cursor with only an optional
+`limit` for continuation: it carries the initial filters and is bound to the
+route and caller. Each page evaluates current key state; pagination is not a
+snapshot across concurrent changes. The portal navigates these bounded pages;
+its search, status filters, counts and sorting apply to the current page.
 
 `accessKeyTypeStates` lists every type the key carries, in the key's order,
 as `{id, displayName, held}`. `displayName` is the type's configured name,
@@ -4748,6 +4763,7 @@ A refused mint answers 403 `broker_access_key_denied` with
 | `access_key_type_not_eligible` | The access key type in `details.accessKeyType` is not one the owner may hold. On a person's own request this is also the answer for a type that is not configured: a type they may not hold cannot be told from one that does not exist. |
 | `access_key_type_not_self_service` | The person may hold the type in `details.accessKeyType`, and people do not create it themselves; their options list it with `selfService: false`. |
 | `access_key_type_unknown` | An administrator's request named a type that is not configured. |
+| `live_key_limit_exceeded` | The account already holds 100 unrevoked, unexpired keys. Revoke one or wait for expiry before issuing another. |
 | `lifetime_not_offered` | The well-formed lifetime is not an option of every chosen type. `details.accessKeyType` names the first chosen type, in request order, that does not offer it. |
 
 The success audit target of a mint is `{keyId, principal, origin,
@@ -4761,7 +4777,7 @@ Administrators and auditors read; administrators change.
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
 | GET | `/v1/admin/access-key-types` | `admin.access_key_types.list` | `{accessKeyTypes: [...]}` |
-| GET | `/v1/admin/access-keys` | `admin.access_keys.list` | `{keys: [...]}` |
+| GET | `/v1/admin/access-keys` | `admin.access_keys.list` | `{keys: [...], nextCursor}` |
 | POST | `/v1/admin/principals/{principal}/access-keys` | `admin.principals.access_keys.issue` | The body of a person's mint; `{key, record}` |
 | DELETE | `/v1/admin/access-keys/{key_id}` | `admin.access_keys.revoke` | `{revoked: true, newlyRevoked, record}` |
 
@@ -4795,8 +4811,9 @@ mint. Nothing is trimmed, and the refusals are those of a person's mint
 apart from `session_required` and `access_key_type_not_self_service`. A `system`
 principal owns no access key: the route answers `owner_kind`.
 
-The list takes `principal`, `includeRevoked` and `includeExpired` and shows
-every account's keys as a person's list shows theirs. An administrator
+The list takes `principal`, `includeRevoked`, `includeExpired`, `limit` and
+`cursor`, using the same pagination as a person's list. Omitting `principal`
+selects keys across accounts. An administrator
 revokes any key.
 
 ## Administrator identity tokens

@@ -1467,6 +1467,127 @@ async fn people_who_follow_their_email_are_named_after_a_reload_in_bounded_batch
 }
 
 #[tokio::test]
+async fn shutdown_stops_the_username_fill_between_batches_after_its_committed_audit() {
+    struct ReleaseFill(Arc<crate::state::McpBlockingBarrier>);
+    impl Drop for ReleaseFill {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let (m, mut config) = reloadable(|config| config.usernames.email_domains.clear()).await;
+    for (principal, email) in [
+        ("aaa-first", "first@example.com"),
+        ("zzz-second", "second@example.com"),
+        ("zzz-third", "third@example.com"),
+    ] {
+        m.create_principal(json!({"principalId": principal, "kind": "user", "email": email}))
+            .await;
+    }
+    m.settled().await;
+    assert!(fill_records(&m).is_empty());
+
+    *m.fixture
+        .state
+        .account_username_fill_batch_size
+        .lock()
+        .unwrap() = Some(1);
+    let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
+    let _release_fill = ReleaseFill(barrier.clone());
+    *m.fixture
+        .state
+        .account_username_fill_barrier
+        .lock()
+        .unwrap() = Some(barrier.clone());
+    config.usernames.email_domains = vec!["example.com".into()];
+    m.fixture._broker.reload_config(&config).await;
+    tokio::time::timeout(Duration::from_secs(10), barrier.reached.notified())
+        .await
+        .expect("the fill commits and audits its first batch before waiting");
+    assert_eq!(
+        m.store
+            .principal_account_username("aaa-first")
+            .unwrap()
+            .name
+            .unwrap()
+            .account_username,
+        "first"
+    );
+    for principal in ["zzz-second", "zzz-third"] {
+        assert!(
+            m.store
+                .principal_account_username(principal)
+                .unwrap()
+                .name
+                .is_none()
+        );
+    }
+    let records = fill_records(&m);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["decision"], "allow");
+    assert_eq!(
+        records[0]["providerAudit"]["accountUsernames"]["assigned"][0]["principal"],
+        "aaa-first"
+    );
+
+    let Management { fixture, store, .. } = m;
+    let BrowserRateFixture {
+        _broker: broker,
+        app,
+        state,
+        ingress,
+        audit_path,
+        store_path,
+        ..
+    } = fixture;
+    let owners = state.application_owners.clone();
+    drop((app, state, ingress, store));
+    let stopping = tokio::spawn(broker.stop());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !owners.is_shutting_down() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the lifecycle signals shutdown to background owners");
+    assert!(
+        !stopping.is_finished(),
+        "the fill still owns its drain lease"
+    );
+    barrier.release();
+    let report = tokio::time::timeout(Duration::from_secs(30), stopping)
+        .await
+        .expect("shutdown completes without walking the remaining accounts")
+        .unwrap();
+    assert_eq!(report.unfinished_application_owners(), 0);
+    assert!(report.is_clean(), "{report:?}");
+
+    // No later batch ran after shutdown began. The committed name and its
+    // audit remain, and the remaining names wait for the next startup.
+    let connection = rusqlite::Connection::open(&store_path).unwrap();
+    let mut statement = connection
+        .prepare(
+            "SELECT principal_id, account_username FROM account_usernames \
+             WHERE principal_id IN ('aaa-first', 'zzz-second', 'zzz-third') \
+             ORDER BY principal_id",
+        )
+        .unwrap();
+    let assigned = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(assigned, [("aaa-first".to_string(), "first".to_string())]);
+    let persisted = read_audit_records(&audit_path)
+        .into_iter()
+        .filter(|record| record["action"] == "account_usernames.assigned")
+        .collect::<Vec<_>>();
+    assert_eq!(persisted, records);
+}
+
+#[tokio::test]
 async fn the_fill_goes_on_when_an_imported_service_change_publishes_between_its_batches() {
     use agent_access_core::ImportedServiceStatus;
     const PEOPLE: [&str; 4] = ["admin", "alice", "bob", "charlie"];
@@ -3569,9 +3690,11 @@ fn alice_tokens(m: &Management) -> Vec<agent_access_core::AccessKeyView> {
                 principal_id: Some("alice".to_string()),
                 include_revoked: true,
                 include_expired: true,
+                ..Default::default()
             },
         )
         .unwrap()
+        .keys
 }
 
 #[tokio::test]
@@ -4745,4 +4868,104 @@ async fn issuance_routes_accept_offered_lifetime_strings_and_keep_null_expiry_in
         assert_eq!(envelope["details"]["refusal"], "lifetime_not_offered");
         assert_eq!(envelope["details"]["accessKeyType"], "inference");
     }
+}
+
+#[tokio::test]
+async fn access_key_pages_preserve_selection_and_reject_other_callers_and_routes() {
+    let m = management().await;
+    m.admin_ok(
+        Method::PUT,
+        "/v1/admin/principals/alice/account-username",
+        "paging-name",
+        Some(json!({"mode": "manual", "accountUsername": "alice"})),
+    )
+    .await;
+    for index in 0..3 {
+        m.alice_ok(
+            Method::POST,
+            "/v1/access-keys",
+            &format!("paging-mint-{index}"),
+            issue_body("paged key", &["inference"], 3600),
+        )
+        .await;
+    }
+    let first = m
+        .alice_ok(
+            Method::GET,
+            "/v1/access-keys?includeRevoked=true&includeExpired=true&limit=1",
+            "paging-first",
+            None,
+        )
+        .await;
+    assert_eq!(first["keys"].as_array().unwrap().len(), 1);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let next_uri = format!("/v1/access-keys?cursor={cursor}&limit=2");
+    let next = m
+        .alice_ok(Method::GET, &next_uri, "paging-next", None)
+        .await;
+    assert_eq!(next["keys"].as_array().unwrap().len(), 2);
+    assert_ne!(first["keys"][0]["keyId"], next["keys"][0]["keyId"]);
+    assert!(next["nextCursor"].is_null());
+    for query in [
+        "limit=0",
+        "limit=201",
+        "limit=no",
+        "limit=1&limit=2",
+        "cursor=bad",
+        "cursor=bad&includeRevoked=true",
+    ] {
+        let (status, _) = m
+            .alice(
+                Method::GET,
+                &format!("/v1/access-keys?{query}"),
+                "paging-invalid",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let (status, _) = m
+        .admin(
+            Method::GET,
+            &format!("/v1/admin/access-keys?cursor={cursor}"),
+            "paging-wrong-route",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let first = m
+        .admin_ok(
+            Method::GET,
+            "/v1/admin/access-keys?principal=alice&limit=1",
+            "paging-admin",
+            None,
+        )
+        .await;
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let (status, _) = m
+        .send(
+            As::Auditor,
+            Method::GET,
+            &format!("/v1/admin/access-keys?cursor={cursor}"),
+            "paging-wrong-caller",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let next = m
+        .admin_ok(
+            Method::GET,
+            &format!("/v1/admin/access-keys?cursor={cursor}&limit=200"),
+            "paging-admin-next",
+            None,
+        )
+        .await;
+    assert_eq!(next["keys"].as_array().unwrap().len(), 2);
+    assert!(
+        next["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|key| key["principalId"] == "alice")
+    );
 }

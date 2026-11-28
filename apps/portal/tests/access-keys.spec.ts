@@ -52,6 +52,99 @@ async function expectKeyNowhere(page: Page) {
   expect(await page.evaluate(() => document.documentElement.outerHTML)).not.toContain(KEY_SECRET);
 }
 
+for (const administered of [false, true]) {
+  test(`${administered ? "administered" : "personal"} access keys can continue after an empty page`, async ({ page }) => {
+    await routeAccessKeyApi(page, administered ? ADMIN() : PERSON());
+    const pathname = administered ? "/v1/admin/access-keys" : "/v1/access-keys";
+    await page.route((url) => url.pathname === pathname, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const continuation = new URL(route.request().url()).searchParams.has("cursor");
+      await route.fulfill({ json: { ok: true, result: { keys: continuation ? [key("older-page-key", [])] : [], nextCursor: continuation ? null : "after-empty-page" } } });
+    });
+    await page.goto(`${baseUrl}${administered ? `/ui/admin/principals/${ALICE}/keys` : "/ui/keys"}`);
+    await expect(page.getByText("No access keys on this page", { exact: true })).toBeVisible();
+    const pager = page.getByRole("navigation", { name: "Access key pages" });
+    await expect(pager).toContainText("0 keys on this page");
+    await pager.getByRole("button", { name: "Next page", exact: true }).click();
+    await expect(row(page, "older-page-key")).toBeVisible();
+    await expect(pager).toContainText("1 key on this page");
+  });
+
+  test(`${administered ? "administered" : "personal"} access keys navigate bounded pages without collecting rows`, async ({ page }) => {
+    await routeAccessKeyApi(page, administered ? ADMIN() : PERSON());
+    const items = Array.from({ length: 52 }, (_, index) => key(`page-key-${index + 1}`, [{ id: "inference", displayName: "Model inference", held: true }], { createdDaysAgo: index, keyId: `ak_page_${index + 1}` }));
+    const cursor = "opaque+/=&?page-two";
+    const requests: Record<string, string>[] = [];
+    const pathname = administered ? "/v1/admin/access-keys" : "/v1/access-keys";
+    await page.route((url) => url.pathname === pathname, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const params = new URL(route.request().url()).searchParams;
+      requests.push(Object.fromEntries(params));
+      const continuation = params.get("cursor");
+      if (continuation) expect(continuation).toBe(cursor);
+      await route.fulfill({ json: { ok: true, result: { keys: continuation ? items.slice(50) : items.slice(0, 50), nextCursor: continuation ? null : cursor } } });
+    });
+    await page.goto(`${baseUrl}${administered ? `/ui/admin/principals/${ALICE}/keys` : "/ui/keys"}`);
+    await expect(row(page, "page-key-1")).toBeVisible();
+    await expect(row(page, "page-key-51")).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({ ...(administered ? { principal: ALICE } : {}), includeRevoked: "true", includeExpired: "true", limit: "50" });
+    const pager = page.getByRole("navigation", { name: "Access key pages" });
+    await expect(pager).toContainText("50 keys on this page");
+    await row(page, "page-key-1").getByRole("rowheader", { name: "page-key-1", exact: true }).click();
+    await expect(page.getByRole("complementary", { name: "Access key page-key-1", exact: true })).toBeVisible();
+    // Drawer dismissal lets the page navigation be reached on narrow layouts too.
+    await page.keyboard.press("Escape");
+    await pager.getByRole("button", { name: "Next page", exact: true }).click();
+    await expect(row(page, "page-key-51")).toBeVisible();
+    await expect(row(page, "page-key-1")).toHaveCount(0);
+    await expect(pager).toContainText("2 keys on this page");
+    await expect(pager.getByRole("button", { name: "Next page", exact: true })).toHaveCount(0);
+    expect(requests.at(-1)).toEqual({ cursor, limit: "50" });
+    expect(new URL(page.url()).searchParams.get("cursor")).toBe(cursor);
+    expect(new URL(page.url()).searchParams.has("key")).toBe(false);
+    if (administered) {
+      await expect(page.getByText("Pages are ordered newest first. Sorting, status counts and filtering apply to this page.")).toBeVisible();
+      await page.getByPlaceholder("Filter this page…").fill("page-key-1");
+      await expect(page.getByText("No matching access keys on this page", { exact: true })).toBeVisible();
+      await pager.getByRole("button", { name: "Previous page", exact: true }).click();
+      await expect(row(page, "page-key-1")).toBeVisible();
+      await page.getByPlaceholder("Filter this page…").fill("");
+    } else {
+      await pager.getByRole("button", { name: "Previous page", exact: true }).click();
+      await expect(row(page, "page-key-1")).toBeVisible();
+    }
+    await pager.getByRole("button", { name: "Next page", exact: true }).click();
+    await expect(row(page, "page-key-51")).toBeVisible();
+    await page.reload();
+    await expect(row(page, "page-key-51")).toBeVisible();
+    await pager.getByRole("button", { name: "First page", exact: true }).click();
+    await expect(row(page, "page-key-1")).toBeVisible();
+  });
+}
+
+test("a failed access key continuation offers retry and a return to the first page", async ({ page }) => {
+  await routeAccessKeyApi(page, PERSON());
+  let fail = true;
+  await page.route((url) => url.pathname === "/v1/access-keys", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const continuation = new URL(route.request().url()).searchParams.has("cursor");
+    if (continuation && fail) return route.fulfill({ status: 503, json: { ok: false, error: { message: "Store unavailable" }, reasonCode: "managed_store_unavailable" } });
+    return route.fulfill({ json: { ok: true, result: { keys: [key(continuation ? "second-page" : "first-page", [])], nextCursor: continuation ? null : "next" } } });
+  });
+  await page.goto(`${baseUrl}/ui/keys`);
+  const pager = page.getByRole("navigation", { name: "Access key pages" });
+  await pager.getByRole("button", { name: "Next page", exact: true }).click();
+  await expect(page.getByText("Couldn’t load access keys", { exact: true })).toBeVisible();
+  await expect(row(page, "first-page")).toHaveCount(0);
+  await expect(pager.getByRole("button", { name: "First page", exact: true })).toBeEnabled();
+  fail = false;
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(row(page, "second-page")).toBeVisible();
+  await pager.getByRole("button", { name: "First page", exact: true }).click();
+  await expect(row(page, "first-page")).toBeVisible();
+});
+
 test.describe("a person's access keys", () => {
   test("the Keys page lists what each key gives access to, with partial and no-access labels from the server", async ({ page }) => {
     const model = await routeAccessKeyApi(page, PERSON());
@@ -61,7 +154,7 @@ test.describe("a person's access keys", () => {
     await expect(nav(page).getByRole("link")).toHaveText(["Access", "Tokens", "Keys", "Credentials"]);
     const list = main(page, "Access keys");
     await expect(list.getByRole("heading", { name: "Access keys", level: 1 })).toBeVisible();
-    await expect(list.getByText("For tools that reach services through the gateway in front of them, such as models and web search.")).toBeVisible();
+    await expect(list.getByText("For tools that use resolving services, such as model and web search services.")).toBeVisible();
     await expect(list.getByRole("link", { name: "Issue access key", exact: true })).toBeVisible();
     await expect(row(page, "research-notebook")).toContainText("Model inference");
     await expect(row(page, "research-notebook")).toContainText("Web search · no longer available");

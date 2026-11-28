@@ -74,7 +74,8 @@ mod tests {
 
     /// The broker-token identity source claims every `aab_` token, looks it
     /// up in the Broker token table only, and so refuses an access key as
-    /// an unknown Broker token. A static source knows only its own tokens.
+    /// an unknown Broker token. The static source refuses the access-key
+    /// namespace even when its token map contains the supplied value.
     #[test]
     fn identity_sources_refuse_a_live_access_key() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -157,11 +158,33 @@ mod tests {
             Err(IdentityFailure::BrokerTokenNotFound)
         ));
         let static_principals = StaticPrincipalsSource {
-            tokens: BTreeMap::new(),
+            tokens: [
+                issued.key.as_str(),
+                "aab_ak_malformed",
+                "static-principal-token",
+            ]
+            .into_iter()
+            .map(|token| {
+                (
+                    token.to_string(),
+                    StaticPrincipalIdentity {
+                        principal: "robot".into(),
+                    },
+                )
+            })
+            .collect(),
             store: Some(store),
         };
         assert!(matches!(
+            static_principals.resolve("static-principal-token"),
+            Ok(SourceResolution::Resolved(identity)) if identity.principal == "robot"
+        ));
+        assert!(matches!(
             static_principals.resolve(&issued.key),
+            Ok(SourceResolution::NoMatch)
+        ));
+        assert!(matches!(
+            static_principals.resolve("aab_ak_malformed"),
             Ok(SourceResolution::NoMatch)
         ));
     }

@@ -18,6 +18,10 @@ pub const ACCESS_KEY_PREFIX: &str = "aab_ak_";
 pub const ACCESS_KEY_LAST_USED_INTERVAL_SECONDS: i64 = 5 * 60;
 /// The longest name a person may give a token.
 pub const ACCESS_KEY_NAME_MAX_BYTES: usize = 128;
+/// Unrevoked, unexpired keys one account may hold, across all origins.
+pub const ACCESS_KEY_MAX_LIVE_PER_ACCOUNT: usize = 100;
+/// Maximum records evaluated by one page; one extra row detects continuation.
+pub const ACCESS_KEY_LIST_MAX_RECORDS: usize = 200;
 /// Groups a resolution may return.
 pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 64;
 /// The largest resolution answer, in bytes.
@@ -218,6 +222,8 @@ pub enum AccessKeyRefusal {
     AccessKeyTypeNotEligible,
     /// A requested access key type does not offer the lifetime.
     LifetimeNotOffered,
+    /// The account already holds the maximum number of live keys.
+    LiveKeyLimitExceeded,
 }
 
 impl AccessKeyRefusal {
@@ -236,6 +242,7 @@ impl AccessKeyRefusal {
             Self::AccessKeyTypeNotSelfService => "access_key_type_not_self_service",
             Self::AccessKeyTypeNotEligible => "access_key_type_not_eligible",
             Self::LifetimeNotOffered => "lifetime_not_offered",
+            Self::LiveKeyLimitExceeded => "live_key_limit_exceeded",
         }
     }
 }
@@ -303,6 +310,9 @@ impl AccessKeyRefused {
             }
             AccessKeyRefusal::AccessKeyTypeNotEligible => {
                 "a requested access key type is not one the account may hold"
+            }
+            AccessKeyRefusal::LiveKeyLimitExceeded => {
+                "the account already holds 100 unrevoked, unexpired access keys; revoke one before issuing another"
             }
             AccessKeyRefusal::LifetimeNotOffered => {
                 "a requested access key type does not offer this lifetime"
@@ -380,12 +390,42 @@ pub struct AccessKeyView {
 }
 
 /// Which tokens a listing returns.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccessKeyListPosition {
+    pub created_at: String,
+    pub key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessKeyListFilter {
     /// Only this principal's tokens.
     pub principal_id: Option<String>,
     pub include_revoked: bool,
     pub include_expired: bool,
+    /// At most 200 candidate records, before revocation and expiry filtering.
+    pub limit: usize,
+    pub after: Option<AccessKeyListPosition>,
+}
+
+impl Default for AccessKeyListFilter {
+    fn default() -> Self {
+        Self {
+            principal_id: None,
+            include_revoked: false,
+            include_expired: false,
+            limit: 50,
+            after: None,
+        }
+    }
+}
+
+/// A bounded scan of access-key records. Filters may leave a short or empty
+/// page with a continuation; `next` advances past the last examined record.
+#[derive(Debug, Clone)]
+pub struct AccessKeyListPage {
+    pub keys: Vec<AccessKeyView>,
+    pub next: Option<AccessKeyListPosition>,
 }
 
 /// What a signed-in person may hold and create for themselves now.
@@ -733,28 +773,73 @@ fn token_by(
     Ok(Some(record))
 }
 
-fn tokens_where(
-    conn: &Connection,
-    condition: &str,
-    values: &[&dyn rusqlite::ToSql],
-) -> Result<Vec<AccessKeyRecord>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {TOKEN_COLUMNS} FROM access_keys WHERE {condition}
-             ORDER BY created_at DESC, key_id"
-        ))
-        .map_err(sql_unavailable)?;
-    let mut records = collect_rows(
-        statement
-            .query_map(values, token_from_row)
-            .map_err(sql_unavailable)?,
-    )?
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
-    for record in &mut records {
-        load_access_key_types(conn, record)?;
+fn token_candidate_query(
+    principal: &Option<String>,
+    position: Option<(&AccessKeyListPosition, bool)>,
+    limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    let mut clauses = Vec::new();
+    let mut values = Vec::new();
+    if let Some(principal) = &principal {
+        clauses.push("principal_id = ?");
+        values.push(Value::Text(principal.clone()));
     }
-    Ok(records)
+    if let Some((after, same_timestamp)) = position {
+        if same_timestamp {
+            clauses.push("created_at = ? AND key_id > ?");
+            values.push(Value::Text(after.created_at.clone()));
+            values.push(Value::Text(after.key_id.clone()));
+        } else {
+            clauses.push("created_at < ?");
+            values.push(Value::Text(after.created_at.clone()));
+        }
+    }
+    let condition = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    values.push(Value::Integer(limit as i64));
+    (
+        format!(
+            "SELECT {TOKEN_COLUMNS} FROM access_keys {condition} ORDER BY created_at DESC, key_id LIMIT ?"
+        ),
+        values,
+    )
+}
+
+/// Each branch is an index seek on the exact owner and keyset bounds. Split
+/// the equal timestamp from older timestamps to preserve mixed-direction order
+/// without scanning earlier keys in a large same-second allocation batch.
+fn token_candidates(
+    conn: &Connection,
+    filter: &AccessKeyListFilter,
+) -> Result<Vec<AccessKeyRecord>, ManagedStoreError> {
+    let fetch = |position: Option<(&AccessKeyListPosition, bool)>,
+                 limit: usize|
+     -> Result<Vec<AccessKeyRecord>, ManagedStoreError> {
+        let (sql, values) = token_candidate_query(&filter.principal_id, position, limit);
+        let mut statement = conn.prepare(&sql).map_err(sql_unavailable)?;
+        collect_rows(
+            statement
+                .query_map(rusqlite::params_from_iter(values), token_from_row)
+                .map_err(sql_unavailable)?,
+        )?
+        .into_iter()
+        .collect()
+    };
+    let limit = filter.limit + 1;
+    match &filter.after {
+        None => fetch(None, limit),
+        Some(after) => {
+            let mut records = fetch(Some((after, true)), limit)?;
+            if records.len() < limit {
+                records.extend(fetch(Some((after, false)), limit - records.len())?);
+            }
+            Ok(records)
+        }
+    }
 }
 
 /// The groups `principal_id` holds by active local membership, by group ID.
@@ -952,6 +1037,13 @@ fn validate_mint_request(
     Ok(())
 }
 
+const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM (
+    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND revoked_at IS NULL AND expires_at IS NULL
+    UNION ALL
+    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND revoked_at IS NULL AND expires_at > ?2
+    LIMIT ?3
+)";
+
 struct Mint<'a> {
     principal_id: &'a str,
     name: &'a str,
@@ -1018,6 +1110,24 @@ fn mint(
         ),
         AccessKeyLifetime::Never => None,
     };
+    // The enclosing mint transaction serializes the count with insertion.
+    // Count even keys whose account, username or type is temporarily unusable.
+    let live: i64 = conn
+        .query_row(
+            LIVE_KEY_COUNT_SQL,
+            params![
+                request.principal_id,
+                normalized_timestamp(now),
+                ACCESS_KEY_MAX_LIVE_PER_ACCOUNT as i64
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_unavailable)?;
+    if live >= ACCESS_KEY_MAX_LIVE_PER_ACCOUNT as i64 {
+        return Ok(Err(AccessKeyRefused::new(
+            AccessKeyRefusal::LiveKeyLimitExceeded,
+        )));
+    }
     let token = generate_access_key();
     let key_id = format!("{ACCESS_KEY_ID_PREFIX}{}", Uuid::new_v4().simple());
     conn.execute(
@@ -1391,7 +1501,7 @@ impl ManagedStore {
         &self,
         access_key_types: &AccessKeyTypes,
         filter: &AccessKeyListFilter,
-    ) -> Result<Vec<AccessKeyView>, ManagedStoreError> {
+    ) -> Result<AccessKeyListPage, ManagedStoreError> {
         self.list_access_key_views_at(access_key_types, filter, Utc::now())
     }
 
@@ -1400,9 +1510,20 @@ impl ManagedStore {
         access_key_types: &AccessKeyTypes,
         filter: &AccessKeyListFilter,
         now: DateTime<Utc>,
-    ) -> Result<Vec<AccessKeyView>, ManagedStoreError> {
+    ) -> Result<AccessKeyListPage, ManagedStoreError> {
         if let Some(principal_id) = &filter.principal_id {
             validate_principal_id(principal_id)?;
+        }
+        if !(1..=ACCESS_KEY_LIST_MAX_RECORDS).contains(&filter.limit) {
+            return Err(input_invalid(
+                "access key list limit must be between 1 and 200",
+            ));
+        }
+        if let Some(after) = &filter.after
+            && (!is_access_key_id(&after.key_id)
+                || DateTime::parse_from_rfc3339(&after.created_at).is_err())
+        {
+            return Err(input_invalid("invalid access key list position"));
         }
         let policy = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
@@ -1412,22 +1533,34 @@ impl ManagedStore {
         {
             return Err(ManagedStoreError::PrincipalNotFound);
         }
-        // A revoked token is selected only on request; an expired one that
-        // was never revoked likewise. Neither is evaluated otherwise.
-        let records = tokens_where(
-            &tx,
-            "(?1 IS NULL OR principal_id = ?1)
-             AND ((revoked_at IS NOT NULL AND ?2)
-               OR (revoked_at IS NULL AND (?3 OR expires_at IS NULL OR expires_at > ?4)))",
-            &[
-                &filter.principal_id,
-                &filter.include_revoked,
-                &filter.include_expired,
-                &normalized_timestamp(now),
-            ],
-        )?;
+        let mut records = token_candidates(&tx, filter)?;
+        let has_more = records.len() > filter.limit;
+        records.truncate(filter.limit);
+        let next = has_more
+            .then(|| {
+                records.last().map(|record| AccessKeyListPosition {
+                    created_at: record.created_at.clone(),
+                    key_id: record.key_id.clone(),
+                })
+            })
+            .flatten();
+        let now_text = normalized_timestamp(now);
         let mut views = Vec::with_capacity(records.len());
-        for record in records {
+        for mut record in records {
+            // Apply history filters only after bounding the scanned records.
+            // Advance past excluded records too, including an all-excluded page.
+            if if record.revoked_at.is_some() {
+                !filter.include_revoked
+            } else {
+                !filter.include_expired
+                    && record
+                        .expires_at
+                        .as_ref()
+                        .is_some_and(|expiry| expiry <= &now_text)
+            } {
+                continue;
+            }
+            load_access_key_types(&tx, &mut record)?;
             let (status, usable_access_key_types) =
                 match evaluate(&tx, &policy, access_key_types, &record, now)? {
                     AccessKeyResolution::Active(facts) => {
@@ -1467,7 +1600,7 @@ impl ManagedStore {
             });
         }
         tx.commit().map_err(sql_unavailable)?;
-        Ok(views)
+        Ok(AccessKeyListPage { keys: views, next })
     }
 
     /// What the person `principal_id` may hold and create for themselves

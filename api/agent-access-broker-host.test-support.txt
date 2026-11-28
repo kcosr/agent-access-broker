@@ -1118,6 +1118,7 @@ pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::GroupLimitE
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::IdentityAccessMissing
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::IdentityAccessPaused
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::LifetimeNotOffered
+pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::LiveKeyLimitExceeded
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::NoAccountUsername
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::OwnerKind
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::PrincipalDisabled

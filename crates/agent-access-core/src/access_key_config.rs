@@ -46,13 +46,16 @@ pub(crate) enum AccessKeyLifetime {
 }
 
 /// Whether a requested access key lifetime is a positive duration of at most
-/// 3650 days, or the literal `never`. Offering that lifetime is a separate
-/// per-type issuance check.
+/// 3650 days, or the literal `never`, without surrounding whitespace.
+/// Offering that lifetime is a separate per-type issuance check.
 pub fn is_valid_access_key_lifetime(value: &str) -> bool {
     parse_access_key_lifetime(value).is_some()
 }
 
 pub(crate) fn parse_access_key_lifetime(value: &str) -> Option<AccessKeyLifetime> {
+    if value.trim() != value {
+        return None;
+    }
     if value == "never" {
         Some(AccessKeyLifetime::Never)
     } else {
@@ -69,11 +72,11 @@ pub struct AccountUsernamesConfig {
     /// Email domains whose addresses name their account by local part.
     #[serde(default)]
     pub email_domains: Vec<String>,
-    /// Names never given to a person.
+    /// Lower-case names never given to a person.
     #[serde(default)]
     pub reserved_names: Vec<String>,
-    /// IDs that services already use for people: a person holding one cannot use
-    /// it until an administrator confirms the account is that person.
+    /// Lower-case IDs that services already use for people: a person holding one
+    /// cannot use it until an administrator confirms the account is that person.
     #[serde(default)]
     pub existing_usernames: Vec<String>,
 }
@@ -188,24 +191,24 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
             .push("usernames.email_domains must list distinct lower-case domain names".to_string());
     }
     let mut reserved = BTreeSet::new();
-    if names
-        .reserved_names
-        .iter()
-        .any(|name| !is_safe_principal(name) || !reserved.insert(name))
-    {
+    if names.reserved_names.iter().any(|name| {
+        !is_safe_principal(name)
+            || name.bytes().any(|byte| byte.is_ascii_uppercase())
+            || !reserved.insert(name)
+    }) {
         errors.push(
-            "usernames.reserved_names must list distinct usernames of 1 to 256 letters, digits and ._@+-"
+            "usernames.reserved_names must list distinct usernames of 1 to 256 lower-case letters, digits and ._@+-; use lower-case names to match email-derived usernames"
                 .to_string(),
         );
     }
     let mut existing = BTreeSet::new();
-    if names
-        .existing_usernames
-        .iter()
-        .any(|name| !is_valid_account_username(name) || !existing.insert(name))
-    {
+    if names.existing_usernames.iter().any(|name| {
+        !is_valid_account_username(name)
+            || name.bytes().any(|byte| byte.is_ascii_uppercase())
+            || !existing.insert(name)
+    }) {
         errors.push(
-            "usernames.existing_usernames must list distinct usernames of 1 to 256 letters, digits and ._@+-"
+            "usernames.existing_usernames must list distinct usernames of 1 to 256 lower-case letters, digits and ._@+-; use lower-case names to match email-derived usernames"
                 .to_string(),
         );
     }
@@ -403,6 +406,82 @@ impl AccessKeyTypes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> BrokerConfig {
+        crate::tests::parse_test_config(include_str!(
+            "../../../agent-access-broker.production.sample.toml"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn access_key_lifetimes_reject_surrounding_whitespace_in_requests_and_configuration() {
+        for value in ["8h", "never"] {
+            assert!(is_valid_access_key_lifetime(value));
+            for whitespace in [" ", "\t", "\n", "\u{00a0}"] {
+                for padded in [
+                    format!("{whitespace}{value}"),
+                    format!("{value}{whitespace}"),
+                    format!("{whitespace}{value}{whitespace}"),
+                ] {
+                    assert!(!is_valid_access_key_lifetime(&padded), "{padded:?}");
+                    let mut config = config();
+                    config.access_key_types.insert(
+                        "inference".into(),
+                        AccessKeyTypeConfig {
+                            display_name: "Inference".into(),
+                            description: None,
+                            lifetime_options: vec![padded.clone()],
+                            default_lifetime: value.into(),
+                            self_service: false,
+                        },
+                    );
+                    let error = AccessKeyTypes::from_config(&config)
+                        .unwrap_err()
+                        .errors()
+                        .join("; ");
+                    assert!(error.contains("lifetime_options entries"), "{error}");
+                    let kind = config.access_key_types.get_mut("inference").unwrap();
+                    kind.lifetime_options = vec![value.into()];
+                    kind.default_lifetime = padded;
+                    let error = AccessKeyTypes::from_config(&config)
+                        .unwrap_err()
+                        .errors()
+                        .join("; ");
+                    assert!(error.contains("default_lifetime must match"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn account_username_lists_reject_upper_case_entries_instead_of_missing_derived_names() {
+        for name in ["Admin", "MLee", "UPPER"] {
+            for field in ["reserved_names", "existing_usernames"] {
+                let mut config = config();
+                let names = match field {
+                    "reserved_names" => &mut config.usernames.reserved_names,
+                    _ => &mut config.usernames.existing_usernames,
+                };
+                *names = vec![name.into()];
+                let error = AccountUsernamePolicy::from_config(&config)
+                    .unwrap_err()
+                    .errors()
+                    .join("; ");
+                assert!(error.contains(&format!("usernames.{field}")), "{error}");
+                assert!(error.contains("lower-case"), "{error}");
+                assert!(error.contains("email-derived usernames"), "{error}");
+            }
+        }
+
+        let mut config = config();
+        config.usernames.email_domains = vec!["example.com".into()];
+        config.usernames.reserved_names = vec!["admin".into()];
+        config.usernames.existing_usernames = vec!["mlee".into()];
+        let policy = AccountUsernamePolicy::from_config(&config).unwrap();
+        assert!(policy.is_reserved(&policy.candidate(Some("Admin@example.com")).unwrap()));
+        assert!(policy.requires_confirmation(&policy.candidate(Some("MLee@example.com")).unwrap()));
+    }
 
     #[test]
     fn candidate_is_the_lower_cased_local_part_of_a_listed_domain() {
