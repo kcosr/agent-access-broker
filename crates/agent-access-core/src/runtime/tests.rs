@@ -4752,6 +4752,7 @@ fn install_test_callers(runtime: &mut BrokerRuntime, fixed: bool, forwarding: bo
                 .then(|| vec!["external".into(), "internal".into()]),
             allow_forwarded_identity: forwarding,
             allow_access_key_resolution: false,
+            allow_identity_token_resolution: false,
         },
     );
     config.execution_context = Some(crate::ExecutionContextConfig {
@@ -8833,6 +8834,7 @@ pub(super) fn base_fake_config() -> BrokerConfig {
         applications: Default::default(),
         access_key_types: Default::default(),
         usernames: Default::default(),
+        local_socket: Default::default(),
         deployment,
         network: crate::NetworkConfig::default(),
         identity: IdentityConfig {
@@ -10164,6 +10166,7 @@ fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding(
         allowed_execution_contexts: None,
         allow_forwarded_identity: false,
         allow_access_key_resolution: false,
+        allow_identity_token_resolution: false,
     };
     config
         .identity

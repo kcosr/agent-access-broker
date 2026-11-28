@@ -376,7 +376,7 @@ contract. Pause responses do not promise cancellation.
 Pause/resume, disable/enable, read-only changes, delete/recreate and
 caller-security changes invalidate old attested sessions even if values are later
 restored. A binding's Enabled or Read-only change ends only that binding's
-sessions. Inventory churn and identity-token Enabled or Read-only changes
+sessions. Inventory churn and identity-token Broker tools (`enabled`) or Read-only changes
 invalidate fingerprint sessions but leave username sessions intact. An update that
 changes nothing ends no session. An unchanged reload
 preserves sessions; identity-configuration changes can invalidate all MCP sessions,

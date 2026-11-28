@@ -3464,6 +3464,7 @@ pub(super) fn test_forwarding_config(
         applications: Default::default(),
         access_key_types: Default::default(),
         usernames: Default::default(),
+        local_socket: Default::default(),
         deployment: DeploymentConfig::default(),
         network: NetworkConfig::default(),
         execution_context: None,

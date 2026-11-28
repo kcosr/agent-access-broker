@@ -879,37 +879,37 @@ fn access_key_types_and_account_usernames_validate_their_settings_and_prerequisi
     fn inference(config: &mut BrokerConfig) -> &mut AccessKeyTypeConfig {
         config.access_key_types.get_mut("inference").unwrap()
     }
-    // An access key type or a username setting under TOML identity authority,
-    // or without the store and token key the tokens need, is refused with
-    // the reason.
-    let prerequisites = "access_key_types and usernames require identity.authority = \"managed\", [managed_store] and [broker_tokens]: access keys and usernames exist only for managed accounts";
+    // Each configured feature names its own missing prerequisites.
     invalid(
         &|config| config.identity.authority = "toml".into(),
-        prerequisites,
+        "access_key_types requires identity.authority = \"managed\"",
     );
     invalid(
-        &|config| {
-            config.identity.authority = "toml".into();
-            config.access_key_types.clear();
-            config.usernames.reserved_names = vec!["root".into()];
-        },
-        prerequisites,
+        &|config| config.identity.authority = "toml".into(),
+        "usernames requires identity.authority = \"managed\"",
     );
     invalid(
-        &|config| {
-            config.identity.authority = "toml".into();
-            config.usernames = Default::default();
-        },
-        prerequisites,
+        &|config| config.managed_store = None,
+        "access_key_types requires [managed_store]",
     );
-    invalid(&|config| config.broker_tokens = None, prerequisites);
     invalid(
-        &|config| {
-            config.access_key_types.clear();
-            config.broker_tokens = None;
-        },
-        prerequisites,
+        &|config| config.managed_store = None,
+        "usernames requires [managed_store]",
     );
+    invalid(
+        &|config| config.broker_tokens = None,
+        "access_key_types requires [broker_tokens]",
+    );
+    let mut names_only = config.clone();
+    names_only.access_key_types.clear();
+    names_only.broker_tokens = None;
+    names_only.identity.sources.clear();
+    names_only.identity.mode = "anonymous".into();
+    names_only.deployment.allow_production_anonymous = true;
+    names_only.browser_auth.enabled = false;
+    names_only.browser_auth.local_password.enabled = false;
+    names_only.portal.enabled = false;
+    validate_broker_config(&names_only).unwrap();
     for id in ["Inference", "9lives", "has.dot", ""] {
         invalid(
             &|config| {
@@ -1108,6 +1108,7 @@ fn access_key_resolution_capability_and_limits_validate() {
             allowed_execution_contexts: None,
             allow_forwarded_identity: false,
             allow_access_key_resolution: true,
+            allow_identity_token_resolution: false,
         },
     );
     validate_broker_config(&config).unwrap();
@@ -1132,13 +1133,18 @@ fn access_key_resolution_capability_and_limits_validate() {
     );
     // A caller is granted access key resolution only under managed identity
     // authority, with the store and token key the tokens need.
-    let prerequisites = "identity.trusted_callers.proxy.allow_access_key_resolution requires identity.authority = \"managed\", [managed_store] and [broker_tokens]: access keys exist only for managed accounts";
     invalid(
         &|config| config.identity.authority = "toml".into(),
-        prerequisites,
+        "identity.trusted_callers.proxy.allow_access_key_resolution requires identity.authority = \"managed\"",
     );
-    invalid(&|config| config.broker_tokens = None, prerequisites);
-    invalid(&|config| config.managed_store = None, prerequisites);
+    invalid(
+        &|config| config.broker_tokens = None,
+        "identity.trusted_callers.proxy.allow_access_key_resolution requires [broker_tokens]",
+    );
+    invalid(
+        &|config| config.managed_store = None,
+        "identity.trusted_callers.proxy.allow_access_key_resolution requires [managed_store]",
+    );
     invalid(
         &|config| config.limits.max_concurrent_access_key_resolutions = 0,
         "limits.max_concurrent_access_key_resolutions must be non-zero",
@@ -1188,7 +1194,7 @@ fn access_key_resolution_capability_and_limits_validate() {
                 .trusted_callers
                 .insert("second".into(), second);
         },
-        "limits.max_concurrent_access_key_resolutions_per_caller (32) must be less than limits.max_concurrent_access_key_resolutions (32) when more than one trusted caller has allow_access_key_resolution: no caller may be able to hold the whole pool",
+        "limits.max_concurrent_access_key_resolutions_per_caller (32) must be less than limits.max_concurrent_access_key_resolutions (32) when more than one trusted caller has a resolution capability: no caller may be able to hold the whole pool",
     );
     assert_eq!(config.limits.max_concurrent_access_key_resolutions, 32);
     assert_eq!(
@@ -1221,6 +1227,365 @@ fn access_key_resolution_capability_and_limits_validate() {
     );
     assert!(raw("allow_access_key_resolution = \"yes\"").is_err());
     assert!(raw("allow_resolution = true").is_err());
+}
+
+#[test]
+fn identity_token_resolution_and_username_prerequisites_are_independent_of_broker_tokens() {
+    let mut base = access_key_config();
+    base.access_key_types.clear();
+    base.broker_tokens = None;
+    base.identity.sources.clear();
+    base.identity.mode = "anonymous".into();
+    base.deployment.allow_production_anonymous = true;
+    base.browser_auth.enabled = false;
+    base.browser_auth.local_password.enabled = false;
+    base.portal.enabled = false;
+    base.identity.trusted_callers.insert(
+        "lookup".into(),
+        TrustedCallerConfig {
+            credential_ref: "file:/run/secrets/lookup-caller".into(),
+            credential_transport: TrustedCallerCredentialTransport::CallerAuthorization,
+            username_namespace: None,
+            context_mode: TrustedCallerContextMode::Fixed,
+            execution_context: Some("default".into()),
+            allowed_execution_contexts: None,
+            allow_forwarded_identity: false,
+            allow_access_key_resolution: false,
+            allow_identity_token_resolution: true,
+        },
+    );
+    validate_broker_config(&base).unwrap();
+    for managed in [false, true] {
+        for store in [false, true] {
+            for encryption in [false, true] {
+                let mut config = base.clone();
+                if !managed {
+                    config.identity.authority = "toml".into();
+                }
+                if !store {
+                    config.managed_store = None;
+                }
+                if !encryption {
+                    config.credential_encryption = None;
+                }
+                let errors = match validate_broker_config(&config) {
+                    Ok(()) => Vec::new(),
+                    result => validation_errors(result),
+                };
+                let capability_errors: Vec<_> = errors
+                    .iter()
+                    .filter(|message| message.contains("allow_identity_token_resolution"))
+                    .collect();
+                assert_eq!(
+                    capability_errors.is_empty(),
+                    managed && store && encryption,
+                    "managed={managed}, store={store}, encryption={encryption}: {errors:?}"
+                );
+                let names_errors: Vec<_> = errors
+                    .iter()
+                    .filter(|message| message.starts_with("usernames requires"))
+                    .collect();
+                assert_eq!(
+                    names_errors.is_empty(),
+                    managed && store,
+                    "managed={managed}, store={store}, encryption={encryption}: {errors:?}"
+                );
+            }
+        }
+    }
+    let mut wrong_transport = base.clone();
+    let caller = wrong_transport
+        .identity
+        .trusted_callers
+        .get_mut("lookup")
+        .unwrap();
+    caller.credential_transport = TrustedCallerCredentialTransport::AuthorizationUser;
+    caller.username_namespace = Some("example".into());
+    assert_contains(
+        &validation_errors(validate_broker_config(&wrong_transport)),
+        "identity.trusted_callers.lookup.allow_identity_token_resolution requires credential_transport = \"caller_authorization\"",
+    );
+    let mut key_capability = base.clone();
+    key_capability
+        .identity
+        .trusted_callers
+        .get_mut("lookup")
+        .unwrap()
+        .allow_access_key_resolution = true;
+    assert!(
+        validation_errors(validate_broker_config(&key_capability))
+            .iter()
+            .any(|error| error.contains("allow_access_key_resolution")
+                && error.contains("broker_tokens"))
+    );
+    let mut second_caller = base.clone();
+    second_caller
+        .limits
+        .max_concurrent_access_key_resolutions_per_caller =
+        second_caller.limits.max_concurrent_access_key_resolutions;
+    second_caller.identity.trusted_callers.insert(
+        "second".into(),
+        base.identity.trusted_callers["lookup"].clone(),
+    );
+    assert!(validation_errors(validate_broker_config(&second_caller)).iter()
+        .any(|error| error.contains("more than one trusted caller has a resolution capability")));
+}
+
+#[test]
+fn local_socket_configuration_validates_prerequisites_and_effective_path() {
+    let mut base = access_key_config();
+    base.access_key_types.clear();
+    base.identity.sources.clear();
+    base.identity.mode = "anonymous".into();
+    base.deployment.allow_production_anonymous = true;
+    base.browser_auth.enabled = false;
+    base.browser_auth.local_password.enabled = false;
+    base.portal.enabled = false;
+    base.local_socket = LocalSocketConfig {
+        path: Some("/run/agent-access-broker/local.sock".into()),
+        operations: vec!["identity_token".into()],
+        refused_os_accounts: vec!["automation".into()],
+    };
+    for managed in [false, true] {
+        for store in [false, true] {
+            for encryption in [false, true] {
+                for broker_tokens in [false, true] {
+                    let mut config = base.clone();
+                    if !managed {
+                        config.identity.authority = "toml".into();
+                    }
+                    if !store {
+                        config.managed_store = None;
+                    }
+                    if !encryption {
+                        config.credential_encryption = None;
+                    }
+                    if !broker_tokens {
+                        config.broker_tokens = None;
+                    }
+                    let errors = match validate_broker_config(&config) {
+                        Ok(()) => Vec::new(),
+                        result => validation_errors(result),
+                    };
+                    for (present, prerequisite) in [
+                        (managed, "identity.authority = \"managed\""),
+                        (store, "[managed_store]"),
+                        (encryption, "[credential_encryption]"),
+                    ] {
+                        assert_eq!(
+                            errors.contains(&format!(
+                                "local_socket.operations identity_token requires {prerequisite}"
+                            )),
+                            !present,
+                            "managed={managed}, store={store}, encryption={encryption}, broker_tokens={broker_tokens}: {errors:?}"
+                        );
+                    }
+                    assert!(!errors.iter().any(|error| error.starts_with("local_socket")
+                        && error.contains("broker_tokens")));
+                    if managed && store && encryption && cfg!(target_os = "linux") {
+                        assert!(errors.is_empty(), "{errors:?}");
+                    }
+                }
+            }
+        }
+    }
+    // The operator may leave the path for serve --local-socket to supply.
+    base.local_socket.path = None;
+    validate_broker_config(&base).unwrap();
+    let mut missing_operation = base.clone();
+    missing_operation.local_socket.path = Some("local.sock".into());
+    missing_operation.local_socket.operations.clear();
+    assert_contains(
+        &validation_errors(validate_broker_config(&missing_operation)),
+        "local_socket.operations must be nonempty when a socket path is set",
+    );
+    for operation in ["", "IdentityToken", "unknown"] {
+        let mut invalid = base.clone();
+        invalid.local_socket.operations = vec![operation.into()];
+        assert_contains(
+            &validation_errors(validate_broker_config(&invalid)),
+            "local_socket.operations accepts only identity_token",
+        );
+    }
+    for path in ["", "local\0.sock"] {
+        let mut invalid = base.clone();
+        invalid.local_socket.path = Some(path.into());
+        assert_contains(
+            &validation_errors(validate_broker_config(&invalid)),
+            "local_socket.path must be a nonempty path without NUL",
+        );
+    }
+}
+
+#[test]
+fn local_socket_configuration_is_an_object_with_no_aliases() {
+    use serde_json::json;
+    let default: LocalSocketConfig = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default, LocalSocketConfig::default());
+    let configured: LocalSocketConfig = serde_json::from_value(json!({
+        "path": "/run/agent-access-broker/local.sock", "operations": ["identity_token"],
+        "refused_os_accounts": ["automation"]
+    }))
+    .unwrap();
+    assert_eq!(configured.operations, ["identity_token"]);
+    assert_eq!(configured.refused_os_accounts, ["automation"]);
+    for value in [
+        json!(["local.sock", ["identity_token"], []]),
+        json!(null),
+        json!({"local_operations": ["identity_token"]}),
+        json!({"operations": "identity_token"}),
+        json!({"refused_os_accounts": "automation"}),
+        json!({"unknown": false}),
+    ] {
+        assert!(serde_json::from_value::<LocalSocketConfig>(value).is_err());
+    }
+}
+
+#[test]
+fn runtime_usernames_and_identity_token_resolution_work_without_broker_tokens() {
+    use sha2::Digest as _;
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let key_path = temp.path().join("encryption.key");
+    fs::write(
+        &key_path,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([17_u8; 32]),
+    )
+    .unwrap();
+    let caller_path = temp.path().join("caller.key");
+    fs::write(&caller_path, "synthetic-lookup-caller-credential").unwrap();
+    let raw = format!(
+        r#"
+[identity]
+mode = "anonymous"
+authority = "managed"
+[identity.trusted_callers.lookup]
+credential_ref = "file:{}"
+context_mode = "fixed"
+execution_context = "default"
+allow_identity_token_resolution = true
+[managed_store]
+type = "sqlite"
+path = "{}"
+auto_migrate = true
+[credential_encryption]
+active_key = "fixture"
+[[credential_encryption.keys]]
+id = "fixture"
+provider = "file"
+path = "{}"
+[usernames]
+email_domains = ["example.com"]
+existing_usernames = ["alice"]
+[local_socket]
+operations = ["identity_token"]
+[policy]
+authority = "toml"
+default_decision = "deny"
+[limits]
+upload_spool_dir = "{}"
+"#,
+        caller_path.display(),
+        temp.path().join("managed.sqlite").display(),
+        key_path.display(),
+        temp.path().join("spool").display()
+    );
+    let runtime = BrokerRuntime::new(parse_test_config(&raw).unwrap()).unwrap();
+    assert!(runtime.broker_token_hasher().is_none());
+    let store = runtime.managed_store().unwrap();
+    let create = |id: &str, email: &str| {
+        store
+            .create_principal(
+                PrincipalWriteRequest {
+                    principal_id: id.into(),
+                    kind: "user".into(),
+                    display_name: None,
+                    email: Some(email.into()),
+                    external_subject: None,
+                    created_by: "admin".into(),
+                    role: PrincipalRole::User,
+                    self_service_enabled: Some(false),
+                    agent_token_issuance: PrincipalAgentTokenIssuanceSetting::new(
+                        PrincipalAgentTokenIssuance::Disabled,
+                        vec![],
+                    )
+                    .unwrap(),
+                },
+                runtime.execution_context_registry(),
+            )
+            .unwrap();
+    };
+    create("usr-alice", "alice@example.com");
+    let name = store
+        .principal_account_username("usr-alice")
+        .unwrap()
+        .name
+        .unwrap();
+    assert_eq!(name.account_username, "alice");
+    assert!(!name.is_usable());
+    store
+        .confirm_account_username("usr-alice", "alice", "admin")
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .principal_account_username("usr-alice")
+            .unwrap()
+            .name
+            .unwrap()
+            .is_usable()
+    );
+    // A stored person predating the policy is filled after it becomes configured.
+    store.configure_account_usernames(AccountUsernamePolicy::default());
+    create("usr-bob", "bob@example.com");
+    store
+        .configure_account_usernames(AccountUsernamePolicy::from_config(runtime.config()).unwrap());
+    store
+        .fill_missing_account_usernames(None, 10, "system")
+        .unwrap();
+    assert_eq!(
+        store
+            .principal_account_username("usr-bob")
+            .unwrap()
+            .name
+            .unwrap()
+            .account_username,
+        "bob"
+    );
+    store
+        .set_account_username_setting(
+            "usr-bob",
+            &AccountUsernameSetting::ManualName("robert".into()),
+            "admin",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store
+            .principal_account_username("usr-bob")
+            .unwrap()
+            .name
+            .unwrap()
+            .account_username,
+        "robert"
+    );
+    let token = "synthetic-identity-token-0123456789abcdef";
+    store
+        .set_identity_token("usr-alice", token, runtime.credential_key_ring().unwrap())
+        .unwrap();
+    let fingerprint = format!("sha256:{:x}", sha2::Sha256::digest(token.as_bytes()));
+    let IdentityTokenResolution::Active(facts) = runtime
+        .resolve_identity_token_fingerprint(&fingerprint)
+        .unwrap()
+    else {
+        panic!("stored identity token must resolve without a Broker-token key")
+    };
+    assert_eq!(facts.subject.id, "alice");
+    assert_eq!(facts.principal_id, "usr-alice");
 }
 
 #[test]
@@ -8216,6 +8581,7 @@ execution_context = "default"
             TrustedCallerConfig {
                 allow_forwarded_identity: true,
                 allow_access_key_resolution: false,
+                allow_identity_token_resolution: false,
                 ..direct.clone()
             },
             "forbids allow_forwarded_identity",

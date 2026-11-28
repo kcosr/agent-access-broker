@@ -1,0 +1,1 @@
+{"version":1,"operation":"POST /v1/local/identity-token","requestBody":"absent","answers":[{"file":"success.json","status":200},{"file":"refused.json","status":403},{"file":"invalid.json","status":400},{"file":"unavailable.json","status":503}]}

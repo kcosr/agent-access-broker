@@ -761,6 +761,8 @@
           </ul>
         </div>
       </div>
+      <p>A dedicated caller can also resolve a human’s <b>identity token</b> by fingerprint with <code>allow_identity_token_resolution</code>. The answer gives the current username and local groups, without key types or expiry. Both forms apply account standing; only the bare unknown answer counts against the unknown-value rate. The identity token’s <b>Broker tools</b> and <b>Read-only</b> settings restrict Broker access, while pause also makes resolution inactive.</p>
+      <p>The optional Linux <b>local socket</b> returns a human’s stored identity token to a program running as the matching OS user. Kernel peer credentials and an exact account-name/UID round trip select the person. Root, the Broker account and configured service accounts are refused. Every local outcome is audited without the secret. Any program can use <code>agent-access identity-token</code> as its credential helper; see <a href="operator-guide.md#local-peer-credential-socket">local operation setup</a>.</p>
       <p>See <a href="http-api.md#access-key-resolution">access key resolution</a>, <a href="trusted-callers.md#access-key-resolution">the caller capability</a> and the <a href="security-model.md#access-keys-for-a-resolving-service">security model</a> for details.</p>
     </div>
   </section>

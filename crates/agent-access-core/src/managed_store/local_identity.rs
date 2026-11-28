@@ -1,0 +1,96 @@
+//! Local human identity-token reads after kernel peer identification.
+use super::*;
+
+/// The result of an exact local account lookup. Secrets have no Debug or
+/// serialization implementation; only the local listener may release them.
+pub enum LocalIdentityToken {
+    Found {
+        principal_id: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    Refused {
+        principal_id: Option<String>,
+        reason: &'static str,
+    },
+}
+
+impl ManagedStore {
+    /// Read the token of the human with exactly this OS login name. Matching,
+    /// account standing and decryption share one transaction. The caller must
+    /// identify the OS peer independently; headers and body input cannot do so.
+    pub fn local_identity_token(
+        &self,
+        account_name: &str,
+        ring: &CredentialKeyRing,
+    ) -> Result<LocalIdentityToken, ManagedStoreError> {
+        let policy = self.account_username_policy();
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_unavailable)?;
+        let principal: Option<String> = tx
+            .query_row(
+                "SELECT n.principal_id FROM account_usernames n
+             JOIN principals p ON p.principal_id = n.principal_id
+             WHERE n.account_username = ?1 COLLATE BINARY AND p.kind = 'user'",
+                [account_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_unavailable)?;
+        let Some(principal_id) = principal else {
+            return Ok(LocalIdentityToken::Refused {
+                principal_id: None,
+                reason: "no_matching_account",
+            });
+        };
+        let known_principal = principal_id.clone();
+        let result: Result<LocalIdentityToken, ManagedStoreError> = (|| {
+            match identity_resolution::identity_token_standing(&tx, &policy, &principal_id)? {
+                IdentityTokenResolution::Active(_) => {}
+                IdentityTokenResolution::Inactive { reason, .. } => {
+                    return Ok(LocalIdentityToken::Refused {
+                        principal_id: Some(principal_id),
+                        reason: reason.as_str(),
+                    });
+                }
+                IdentityTokenResolution::Unknown => {
+                    unreachable!("standing is for a stored account")
+                }
+            }
+            let encrypted: Option<(String, Vec<u8>, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT key_id, nonce, ciphertext FROM principal_identity_tokens
+             WHERE principal_id = ?1 AND fingerprint IS NOT NULL",
+                    [&principal_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(sql_unavailable)?;
+            let Some((key, nonce, ciphertext)) = encrypted else {
+                return Ok(LocalIdentityToken::Refused {
+                    principal_id: Some(principal_id),
+                    reason: "identity_token_unavailable",
+                });
+            };
+            let token = zeroize::Zeroizing::new(identity_tokens::decrypt(
+                ring,
+                &principal_id,
+                &key,
+                &nonce,
+                &ciphertext,
+            )?);
+            tx.commit().map_err(sql_unavailable)?;
+            Ok(LocalIdentityToken::Found {
+                principal_id,
+                token,
+            })
+        })();
+        Ok(result.unwrap_or(LocalIdentityToken::Refused {
+            principal_id: Some(known_principal),
+            reason: "unavailable",
+        }))
+    }
+}
+
+#[cfg(test)]
+#[path = "local_identity_tests.rs"]
+mod tests;

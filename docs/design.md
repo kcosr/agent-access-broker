@@ -1471,6 +1471,24 @@ holds its snapshot's state locks until it returns, even when runtime shutdown
 drops the task waiting for it (see
 [Single-node deployment contract](#single-node-deployment-contract)).
 
+## Local identity-token operation
+
+The optional Linux `[local_socket]` listener hosts named local operations;
+`identity_token` is its only supported operation. `serve --local-socket` overrides
+the configured path. Settings are restart-only and require managed identity,
+managed storage and credential encryption, independently of Broker tokens.
+`POST /v1/local/identity-token` is absent from the TCP routers and discovery.
+It accepts no body and uses the connection’s kernel peer credentials, ignoring
+identity headers and cookies. Blocking account-database lookups run off async
+workers under a small concurrency cap. UID 0, the Broker’s own UID and configured
+refused accounts cannot use it. A UID-to-name-to-UID round trip must agree before
+an exact stored username can select a human. Account standing is checked before
+reading the existing encrypted token; no token is created or replaced. Every
+outcome is audited without the token, and audit success precedes delivery.
+`agent-access identity-token` provides the bounded local credential-helper
+interface, with credential-only stdout and plain failure messages on stderr.
+
+
 ## Trusted human identity and MCP admission
 
 `X-Agent-Access-User` selects one typed username ingress mode before ordinary
@@ -1482,9 +1500,10 @@ user header. The shared human gate controls both usernames and fingerprints,
 independently of token inventory, issued tokens and browser sign-in.
 
 Each path also has its own settings: a username binding has Enabled and
-Read-only, and the identity token, one record per human, has Enabled and
-Read-only. A disabled binding or token resolves like an unknown name or
-fingerprint. Both identity sources converge on one attested identity with
+Read-only, and the identity token, one record per human, has Broker tools
+(`enabled`) and Read-only. A disabled binding or token resolves like an unknown
+name or fingerprint for Broker invocation. Credential resolution and local
+retrieval ignore the identity token’s two settings and apply account standing. Both identity sources converge on one attested identity with
 synthetic `agent_invoke` caveats for every configured context, and the admitted
 path's read-only setting travels with it as `identitySource.readOnlyAccess`
 (serialized into invocation audit and bound into discovery cursors, but never
@@ -1796,17 +1815,18 @@ flowchart TD
     Evaluate -->|not active| Inactive[200 with key ID, owner and reason]
 ```
 
-The caller is a trusted caller with `allow_access_key_resolution`, which is
-part of the caller's security contract, and its credential is checked
+The caller is a trusted caller with `allow_access_key_resolution` for a key
+or `allow_identity_token_resolution` for a token fingerprint. Both are part of
+the caller’s security contract, and its credential is checked
 before any of the body is read. The route's capacity is its own: it takes
 no shared, anonymous-body, per-source or per-principal capacity, spends no
 authentication budget and never waits for a membership renewal. Every
 request runs in the route's pool, which alone bounds a lookup for a stored
-key, so a resolving service's rechecks never fail on rate. One caller entry
+credential, so a resolving service’s rechecks never fail on rate. One caller entry
 holds at most its share of the pool at once, so a caller whose requests
 stall cannot keep the others out. The per-caller
-rate counts only what cannot be tied to a stored key: a well-formed key no
-store holds, a malformed request (a request abandoned while its body was
+rate counts only what cannot be tied to a stored credential: a well-formed key
+or fingerprint no store holds, a malformed request (a request abandoned while its body was
 being read is one) and a lookup that failed. Beyond it the
 answer is 429, as is a request the pool turns away.
 
@@ -1832,6 +1852,16 @@ current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
 never returns fewer groups than the subject holds: beyond 64 the key is
 inactive instead.
+
+The identity-token request has exactly `identityTokenFingerprint`, a lowercase
+`sha256:` fingerprint; requests with both it and `key`, neither, duplicates or
+extra members are refused. The active answer is `active`, a user `subject`,
+`usernameIncarnation` and `groups`. Stored inactive answers have `active`,
+`owner` and `reason`, without key members; only the bare inactive answer is
+unknown and charged to the unknown-value rate. Resolution shares the access-key
+account-standing checks and ignores the token’s Broker tools and Read-only
+settings. It does not update last-used time. The route keeps its existing
+capacity, size limits, discovery exclusion and unaudited outcomes.
 
 | Change | Effect on a key at its next resolution |
 | --- | --- |

@@ -2048,6 +2048,7 @@ async fn mcp_sessions_bind_trusted_caller_and_loaded_secret_revision() {
                     allowed_execution_contexts: None,
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: false,
+                    allow_identity_token_resolution: false,
                 },
             );
         }
@@ -2156,6 +2157,7 @@ async fn http_caller_admission_envelopes_prove_zero_provider_invocations() {
                     allowed_execution_contexts: Some(vec!["default".into()]),
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: false,
+                    allow_identity_token_resolution: false,
                 },
             );
         },

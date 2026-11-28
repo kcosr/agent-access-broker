@@ -35,13 +35,43 @@ enum IngressIdentity {
     },
 }
 
-/// A refused caller of access key resolution.
+/// The credential form selected by the resolution request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionKind {
+    AccessKey,
+    IdentityToken,
+}
+
+/// A caller authenticated before the bounded resolution body is read. Its
+/// form-specific capability is checked after the body selects a credential kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessKeyResolutionCallerRefusal {
-    pub failure: IdentityFailure,
-    /// The configured caller whose credential was presented, when only the
-    /// capability is missing. A missing or unknown credential names nobody.
-    pub caller: Option<String>,
+pub struct ResolutionCaller {
+    name: String,
+    access_keys: bool,
+    identity_tokens: bool,
+}
+
+impl ResolutionCaller {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn has_any_capability(&self) -> bool {
+        self.access_keys || self.identity_tokens
+    }
+
+    pub fn authorize(&self, kind: ResolutionKind) -> Result<(), IdentityFailure> {
+        match kind {
+            ResolutionKind::AccessKey => self
+                .access_keys
+                .then_some(())
+                .ok_or(IdentityFailure::CallerAccessKeyResolutionDenied),
+            ResolutionKind::IdentityToken => self
+                .identity_tokens
+                .then_some(())
+                .ok_or(IdentityFailure::CallerIdentityTokenResolutionDenied),
+        }
+    }
 }
 
 /// Authenticated caller attributes resolved against a single runtime snapshot.
@@ -180,7 +210,8 @@ pub(super) fn load_trusted_callers(
             caller.execution_context,
             caller.allowed_execution_contexts,
             caller.allow_forwarded_identity,
-            caller.allow_access_key_resolution
+            caller.allow_access_key_resolution,
+            caller.allow_identity_token_resolution
         ])
         .to_string();
         let mut digest = Sha256::new();
@@ -289,28 +320,20 @@ impl BrokerRuntime {
         Ok(())
     }
 
-    /// Authenticates the trusted caller of an access key resolution and
+    /// Authenticates the trusted caller of a credential resolution and
     /// nothing else: no principal, context or forwarded identity is admitted.
-    /// The caller presents its `caller_authorization` credential and must
-    /// have `allow_access_key_resolution`. Returns the caller's configured name.
-    /// A refusal names the configured caller too, when the credential was
-    /// one's and only the capability is missing.
-    pub fn authenticate_access_key_resolution_caller(
+    /// The returned caller checks the capability for the body-selected form.
+    pub fn authenticate_resolution_caller(
         &self,
         headers: &HeaderMap,
-    ) -> Result<String, AccessKeyResolutionCallerRefusal> {
-        let unmatched = |failure| AccessKeyResolutionCallerRefusal {
-            failure,
-            caller: None,
-        };
-        self.validate_ingress_security_headers(headers, false)
-            .map_err(unmatched)?;
+    ) -> Result<ResolutionCaller, IdentityFailure> {
+        self.validate_ingress_security_headers(headers, false)?;
         let mut credentials = headers.get_all(CALLER_AUTHORIZATION_HEADER).iter();
         let Some(raw) = credentials.next() else {
-            return Err(unmatched(IdentityFailure::CallerAuthenticationRequired));
+            return Err(IdentityFailure::CallerAuthenticationRequired);
         };
         if credentials.next().is_some() {
-            return Err(unmatched(IdentityFailure::CallerAuthenticationInvalid));
+            return Err(IdentityFailure::CallerAuthenticationInvalid);
         }
         let caller = raw
             .to_str()
@@ -322,14 +345,12 @@ impl BrokerRuntime {
                     TrustedCallerCredentialTransport::CallerAuthorization,
                 )
             })
-            .ok_or_else(|| unmatched(IdentityFailure::CallerAuthenticationInvalid))?;
-        if !caller.config.allow_access_key_resolution {
-            return Err(AccessKeyResolutionCallerRefusal {
-                failure: IdentityFailure::CallerAccessKeyResolutionDenied,
-                caller: Some(caller.name),
-            });
-        }
-        Ok(caller.name)
+            .ok_or(IdentityFailure::CallerAuthenticationInvalid)?;
+        Ok(ResolutionCaller {
+            name: caller.name,
+            access_keys: caller.config.allow_access_key_resolution,
+            identity_tokens: caller.config.allow_identity_token_resolution,
+        })
     }
 
     /// The header an access key resolution request may not carry, when it
@@ -497,14 +518,7 @@ impl BrokerRuntime {
             if values.next().is_some() {
                 return Err(IdentityFailure::Invalid);
             }
-            let hex = value
-                .strip_prefix("sha256:")
-                .ok_or(IdentityFailure::Invalid)?;
-            if hex.len() != 64
-                || !hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !crate::is_identity_token_fingerprint(value) {
                 return Err(IdentityFailure::Invalid);
             }
             IngressIdentity::Fingerprint(value.to_owned())

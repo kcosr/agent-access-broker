@@ -53,6 +53,8 @@ pub enum ReasonCode {
     ApplicationAccessNotFound,
     /// The trusted caller may not resolve access keys.
     BrokerCallerAccessKeyResolutionDenied,
+    /// The trusted caller may not resolve identity-token fingerprints.
+    BrokerCallerIdentityTokenResolutionDenied,
     /// A username is held by another principal, or changed since it was read.
     BrokerAccountUsernameConflict,
     /// A username operation is not allowed for this principal or name.
@@ -204,6 +206,9 @@ impl ReasonCode {
             Self::ApplicationAccessNotFound => "application_access_not_found",
             Self::BrokerCallerAccessKeyResolutionDenied => {
                 "broker_caller_access_key_resolution_denied"
+            }
+            Self::BrokerCallerIdentityTokenResolutionDenied => {
+                "broker_caller_identity_token_resolution_denied"
             }
             Self::BrokerAccountUsernameConflict => "broker_account_username_conflict",
             Self::BrokerAccountUsernameDenied => "broker_account_username_denied",
@@ -377,6 +382,7 @@ impl ReasonCode {
             Self::ServiceActionDenied
             | Self::ApplicationAccessDenied
             | Self::BrokerCallerAccessKeyResolutionDenied
+            | Self::BrokerCallerIdentityTokenResolutionDenied
             | Self::BrokerAccountUsernameDenied
             | Self::BrokerAccessKeyDenied
             | Self::CallerUserAssertionDenied
@@ -479,6 +485,7 @@ impl ReasonCode {
             Self::ApplicationAccessDenied,
             Self::ApplicationAccessNotFound,
             Self::BrokerCallerAccessKeyResolutionDenied,
+            Self::BrokerCallerIdentityTokenResolutionDenied,
             Self::BrokerAccountUsernameConflict,
             Self::BrokerAccountUsernameDenied,
             Self::BrokerAccountUsernameNotFound,

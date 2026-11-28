@@ -1,5 +1,5 @@
-//! `POST /v1/access-keys/resolve`: a trusted caller asks whose access key a
-//! value is. The route has its own admission: the caller's credential is
+//! `POST /v1/access-keys/resolve`: a trusted caller resolves an access key or
+//! identity-token fingerprint. The route has its own admission: the caller's credential is
 //! checked before any of the body is read, every request runs in a pool of
 //! this route's own, and the requests no stored key answers for are counted
 //! in rates of this route's own, so it neither spends the sign-in budgets
@@ -11,12 +11,12 @@
 //! `limits.max_concurrent_access_key_resolutions_per_caller`, so one caller
 //! that stalls cannot keep the others out.
 //!
-//! A lookup for a stored key, whatever the key's state, is bounded by the
+//! A lookup for a stored credential, whatever its state, is bounded by the
 //! pool alone: no rate ever refuses it. The rate of a caller counts what
-//! the Broker cannot tie to a stored key: a well-formed key that no store
-//! holds, a malformed request (one abandoned while its body was being read
-//! is one), and a lookup that failed. Beyond the rate the answer is 429.
-//! Resolution identifies a key; the resolving service logs its own decisions.
+//! the Broker cannot tie to a stored credential: an unknown key or fingerprint,
+//! a malformed request (including one abandoned while its body was being read),
+//! and a lookup that failed. Beyond the rate the answer is 429.
+//! The resolving service logs its own decisions.
 //! This route writes no audit records, including on refusal or failure.
 use crate::handlers::auth::valid_request_id;
 use crate::handlers::common::{emit_request_limited, envelope_response};
@@ -25,8 +25,9 @@ use crate::ingress::source::auth_source_key;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
     ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES, AccessKeyResolution, BrokerResponse, BrokerRuntime,
-    IdentityContext, LimitsConfig, ManagedStoreError, OperationContext, SourceContext,
-    is_access_key, new_broker_request_id,
+    IdentityContext, IdentityTokenResolution, LimitsConfig, ManagedStoreError, OperationContext,
+    ResolutionKind, SourceContext, is_access_key, is_identity_token_fingerprint,
+    new_broker_request_id,
 };
 use agent_access_provider::{ProviderError, REQUEST_ID_HEADER, ReasonCode};
 use axum::extract::{ConnectInfo, Request, State};
@@ -49,10 +50,43 @@ const REQUEST_BODY_CAP: usize = 4 * 1024;
 /// by then.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The request body: a JSON object with exactly the member `key`. Only an
+/// The request body: exactly one credential member in a JSON object. Only an
 /// object is one; an array of the same values is not.
-struct ResolveRequest {
-    key: String,
+enum ResolveRequest {
+    AccessKey(String),
+    IdentityToken(String),
+}
+
+impl ResolveRequest {
+    fn kind(&self) -> ResolutionKind {
+        match self {
+            Self::AccessKey(_) => ResolutionKind::AccessKey,
+            Self::IdentityToken(_) => ResolutionKind::IdentityToken,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::AccessKey(key) => is_access_key(key),
+            Self::IdentityToken(fingerprint) => is_identity_token_fingerprint(fingerprint),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum ResolvedCredential {
+    AccessKey(AccessKeyResolution),
+    IdentityToken(IdentityTokenResolution),
+}
+
+impl ResolvedCredential {
+    fn is_unknown(&self) -> bool {
+        match self {
+            Self::AccessKey(answer) => answer.is_unknown(),
+            Self::IdentityToken(answer) => matches!(answer, IdentityTokenResolution::Unknown),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ResolveRequest {
@@ -63,7 +97,7 @@ impl<'de> Deserialize<'de> for ResolveRequest {
             type Value = ResolveRequest;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an object with exactly the member key")
+                formatter.write_str("an object with exactly one of key or identityTokenFingerprint")
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -71,18 +105,27 @@ impl<'de> Deserialize<'de> for ResolveRequest {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 use serde::de::Error;
-                let mut key = None;
+                let mut selected = None;
                 while let Some(member) = map.next_key::<String>()? {
-                    if member != "key" {
-                        return Err(A::Error::unknown_field(&member, &["key"]));
+                    if selected.is_some() {
+                        return Err(A::Error::custom(
+                            "exactly one credential member is required",
+                        ));
                     }
-                    if key.is_some() {
-                        return Err(A::Error::duplicate_field("key"));
-                    }
-                    key = Some(map.next_value::<String>()?);
+                    selected = Some(match member.as_str() {
+                        "key" => ResolveRequest::AccessKey(map.next_value::<String>()?),
+                        "identityTokenFingerprint" => {
+                            ResolveRequest::IdentityToken(map.next_value::<String>()?)
+                        }
+                        _ => {
+                            return Err(A::Error::unknown_field(
+                                &member,
+                                &["key", "identityTokenFingerprint"],
+                            ));
+                        }
+                    });
                 }
-                key.map(|key| ResolveRequest { key })
-                    .ok_or_else(|| A::Error::missing_field("key"))
+                selected.ok_or_else(|| A::Error::custom("a credential member is required"))
             }
         }
 
@@ -359,12 +402,9 @@ pub(crate) async fn resolve(
     let snapshot = state.reloadable.current();
     let limits = snapshot.runtime.limits().clone();
     // The caller's credential, before any of the body is read.
-    let caller = match snapshot
-        .runtime
-        .authenticate_access_key_resolution_caller(&headers)
-    {
+    let caller = match snapshot.runtime.authenticate_resolution_caller(&headers) {
         Ok(caller) => caller,
-        Err(refusal) => {
+        Err(failure) => {
             // A refused caller is refused by this route, within this route's
             // capacity: it takes nothing from the shared pool and spends none
             // of its source's sign-in budget. It is counted in a window of
@@ -372,22 +412,17 @@ pub(crate) async fn resolve(
             // a caller that lacks only the capability as that caller, and
             // any other request as its peer address. Beyond that number
             // nothing is audited.
-            crate::observability::record_execution_context_failure(
-                refusal.failure.reason_code().as_str(),
-            );
+            crate::observability::record_execution_context_failure(failure.reason_code().as_str());
             let (request_id, source) =
                 crate::router::admission_failure_correlation(&headers, Some(remote));
-            let payer = match &refusal.caller {
-                Some(caller) => Payer::WithoutCapability(caller.clone()),
-                None => Payer::Unauthenticated(auth_source_key(&source)),
-            };
+            let payer = Payer::Unauthenticated(auth_source_key(&source));
             let refused = Resolution {
                 charge: Charge::new(&state, &limits, payer),
                 snapshot,
                 request_id,
                 broker_request_id: new_broker_request_id(),
                 source,
-                caller: refusal.caller,
+                caller: None,
             };
             let _permit = match refused.slot() {
                 Ok(permit) => permit,
@@ -399,7 +434,7 @@ pub(crate) async fn resolve(
             return crate::router::admission_response_headers(failure_response(
                 BrokerRuntime::access_key_resolution_caller_error_response(
                     refused.operation(),
-                    refusal.failure,
+                    failure,
                 ),
             ));
         }
@@ -417,13 +452,18 @@ pub(crate) async fn resolve(
     crate::observability::record_agent_request_id(&request_id);
     let mut source = snapshot.source_resolver.source_context(remote, &headers);
     source.agent_request_id_generated = Some(!matches!(supplied, Ok(Some(_))));
-    let resolution = Resolution {
-        charge: Charge::new(&state, &limits, Payer::Resolver(caller.clone())),
+    let payer = if caller.has_any_capability() {
+        Payer::Resolver(caller.name().to_string())
+    } else {
+        Payer::WithoutCapability(caller.name().to_string())
+    };
+    let mut resolution = Resolution {
+        charge: Charge::new(&state, &limits, payer),
         source,
         snapshot,
         request_id,
         broker_request_id,
-        caller: Some(caller),
+        caller: Some(caller.name().to_string()),
     };
     // The route's pool, before anything is awaited: every answer below
     // is given within it.
@@ -469,18 +509,31 @@ pub(crate) async fn resolve(
             );
         }
     };
-    let token = match serde_json::from_slice::<ResolveRequest>(&body) {
-        Ok(request) if is_access_key(&request.key) => request.key,
-        Ok(_) => {
-            return resolution.refuse(ReasonCode::InputInvalid, "key is not an access key");
-        }
+    let credential = match serde_json::from_slice::<ResolveRequest>(&body) {
+        Ok(request) => request,
         Err(_) => {
             return resolution.refuse(
                 ReasonCode::BodyMalformed,
-                "request body must be a JSON object with exactly the member key",
+                "request body must be a JSON object with exactly one of key or identityTokenFingerprint",
             );
         }
     };
+    if let Err(failure) = caller.authorize(credential.kind()) {
+        crate::observability::record_execution_context_failure(failure.reason_code().as_str());
+        resolution.charge.payer = Payer::WithoutCapability(caller.name().to_string());
+        if let Err(error) = resolution.charge.apply() {
+            return resolution.limited(error);
+        }
+        return crate::router::admission_response_headers(failure_response(
+            BrokerRuntime::access_key_resolution_caller_error_response(
+                resolution.operation(),
+                failure,
+            ),
+        ));
+    }
+    if !credential.valid() {
+        return resolution.refuse(ReasonCode::InputInvalid, "credential value is malformed");
+    }
     let runtime = resolution.snapshot.runtime.clone();
     // The lookup runs in a blocking task that outlives a cancelled request,
     // so it holds the route's capacity itself until it returns.
@@ -500,18 +553,23 @@ pub(crate) async fn resolve(
             if let Some(barrier) = &barrier {
                 barrier.wait();
             }
-            // One keyed hash and one indexed read tell whether a store
-            // holds the key. A key that none holds is read no further and
-            // nothing is written for it here.
-            let resolved = runtime.resolve_access_key(&token);
+            // Access keys use their keyed hash; identity tokens arrive as
+            // fingerprints. An indexed read locates either credential,
+            // and resolution does not write any identity-token state.
+            let resolved = match credential {
+                ResolveRequest::AccessKey(token) => runtime
+                    .resolve_access_key(&token)
+                    .map(ResolvedCredential::AccessKey),
+                ResolveRequest::IdentityToken(fingerprint) => runtime
+                    .resolve_identity_token_fingerprint(&fingerprint)
+                    .map(ResolvedCredential::IdentityToken),
+            };
             // A key no store holds, and a lookup that failed, is a request
             // no stored key answers for. The lookup counts it itself,
             // inside the pool, so that the count does not depend on the
             // request still being there. A stored key is never counted.
             let charged = match &resolved {
-                Ok(AccessKeyResolution::Inactive(inactive)) if inactive.key_id.is_none() => {
-                    charge.apply()
-                }
+                Ok(answer) if answer.is_unknown() => charge.apply(),
                 Err(_) => charge.apply(),
                 Ok(_) => Ok(()),
             };

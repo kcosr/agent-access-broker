@@ -17,8 +17,9 @@ They are unrelated structs. The broker config has no listen-address or
 
 ## Listener transport
 
-Listener addresses and inbound TLS are `agent-access-broker serve` options,
-not TOML fields. The main listener always binds `--listen` (default
+TCP listener addresses and inbound TLS are `agent-access-broker serve` options,
+not TOML fields. The local peer-credential listener uses
+[`[local_socket]`](#local_socket). The main listener always binds `--listen` (default
 `127.0.0.1:8787`); the gateway listener binds only with `--gateway-listen`.
 Each independently serves HTTP when its TLS pair is absent or HTTPS when both
 paths are present:
@@ -55,7 +56,7 @@ Sections fall into three categories:
 | --- | --- | --- |
 | Mandatory | `identity`, `policy`, `limits` | parse error; an omitted `[limits]` is reported as its missing `upload_spool_dir` |
 | Optional | `execution_context`, `managed_store`, `credential_encryption`, `broker_tokens`, `audit` | feature-specific behavior described below; audit is disabled without `[audit]` |
-| Defaulted | `deployment`, `network`, `credentials`, `imports`, `command_imports`, `oauth`, `applications`, `access_key_types`, `usernames`, `management`, `browser_auth`, `portal`, `mcp`, `providers`, `gateways`, `attribution` | filled with built-in defaults |
+| Defaulted | `deployment`, `network`, `credentials`, `imports`, `command_imports`, `oauth`, `applications`, `access_key_types`, `usernames`, `local_socket`, `management`, `browser_auth`, `portal`, `mcp`, `providers`, `gateways`, `attribution` | filled with built-in defaults |
 
 ### Conditional requirements
 
@@ -85,15 +86,52 @@ These cross-section rules are enforced by validation (not by the parser):
   `[managed_store]`, `[broker_tokens]` with a `broker_tokens` identity source,
   `browser_auth.enabled = true` with `browser_auth.public_origin`, and
   `management.enabled = true`. See [Applications](#applications).
-- Any `[access_key_types.<id>]` entry, and any non-empty `[usernames]` list,
-  requires managed identity authority, `[managed_store]` and
-  `[broker_tokens]`. See [Access key types](#access-key-types) and
-  [Usernames](#usernames).
+- Any non-empty `[usernames]` list requires managed identity authority and
+  `[managed_store]`; username allocation, fill, confirmation and sign-in
+  derivation do not require `[broker_tokens]`.
+- Any `[access_key_types.<id>]` entry or `allow_access_key_resolution` requires
+  managed identity authority, `[managed_store]` and `[broker_tokens]`.
+- The local socket’s `identity_token` operation and
+  `allow_identity_token_resolution` require managed identity authority,
+  `[managed_store]` and `[credential_encryption]`, not `[broker_tokens]`.
 
 Validation runs `deployment`, `identity`, `execution_context`, `network`, managed sections,
 `credentials`, `providers`, `gateways`, `policy`,
 `attribution`, `limits`, and `audit` checks and returns the full list of
 errors at once.
+
+## `[local_socket]`
+
+The optional Linux local listener serves operations for the calling OS user.
+It is independent of the public HTTP listeners and uses kernel peer credentials,
+not Broker tokens, cookies or identity headers.
+
+```toml
+[local_socket]
+path = "/run/agent-access-broker/local.sock"
+operations = ["identity_token"]
+refused_os_accounts = ["example-service"]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `path` | Socket path; absent by default. `serve --local-socket <path>` overrides it. An empty path or NUL is invalid. |
+| `operations` | Enabled local operations; empty by default. Only `identity_token` is supported. A configured or command-line path requires a nonempty list. Unknown operation names are refused. |
+| `refused_os_accounts` | Exact OS account names to refuse, empty by default. UID 0 and the Broker’s own UID are always refused. |
+
+Operations may be configured without a path for use with `--local-socket`.
+Setting a path starts the socket; enabling `identity_token` requires managed
+identity authority, `[managed_store]` and `[credential_encryption]`. It does
+not require `[broker_tokens]`. Effective socket settings are restart-only: a
+reload that changes the effective path, operations or refused accounts is
+refused. `--local-socket` remains in force through reloads, so editing a TOML
+path that it overrides does not change the effective listener.
+Configure `[audit]` to use the operation: requests return 503 `unavailable`
+when no audit sink is configured or the required record cannot be written.
+This is a runtime delivery requirement, not an extra configuration prerequisite.
+See [local socket operation](operator-guide.md#local-peer-credential-socket)
+for filesystem permissions and account lifecycle, and the
+[wire contract](http-api.md#local-identity-token).
 
 ## `[deployment]`
 
@@ -2504,20 +2542,20 @@ Its assembly is bounded by the smaller of `request_body_timeout_ms` and 15 secon
 from ingress. [Access key resolution](http-api.md#access-key-resolution)
 has a pool of its own, capped by `max_concurrent_access_key_resolutions`,
 in which every request to the route runs and which alone bounds a lookup
-for a key the store holds, whatever the key's state.
+for a key or identity-token fingerprint the store holds, whatever its state.
 `max_concurrent_access_key_resolutions_per_caller` is the most of that pool
 one trusted caller entry may hold at once, and one peer address that
 presents no configured caller's credential; a request beyond it answers 429
 and is not audited. It must not exceed the pool, and must be less than the
-pool when more than one trusted caller has `allow_access_key_resolution`, so
+pool when more than one trusted caller has either resolution capability, so
 that no caller can keep the others out. The default leaves a quarter of the
 default pool to the other callers.
 `access_key_resolutions_per_caller_per_minute` is a fixed one-minute window,
 for each trusted caller entry, of the requests the Broker cannot tie to a
-stored key: well-formed keys that no store holds, malformed requests
+stored credential: well-formed keys or fingerprints that no store holds, malformed requests
 (a request abandoned while its body was being read is one) and
 lookups the store could not complete. Beyond it such a request answers 429
-and is not audited; a stored key is never refused by it. No resolution outcome
+and is not audited; a stored key or identity token is never refused by it. No resolution outcome
 writes an audit record; the resolving service records its own decisions and
 refusals. A request with no
 configured caller's credential, and a caller without the capability, is
@@ -2875,8 +2913,8 @@ identity-token record; new humans also receive encrypted UUID v4 identity-token
 inventory in that record during manual, bootstrap and OIDC creation when
 encryption is configured. Service accounts receive neither. Login never recreates
 removed inventory. Username access is independent of whether inventory exists.
-Per-path Enabled and Read-only settings are managed-store data, not
-configuration; see [access path controls](managed-identity.md#access-path-controls).
+Per-path Enabled (called Broker tools for the identity token) and Read-only
+settings are managed-store data, not configuration; see [access path controls](managed-identity.md#access-path-controls).
 
 ```toml
 [identity.trusted_callers.managed_client]
@@ -2908,6 +2946,12 @@ A dedicated caller can permit both representations; a request cannot combine the
 to false, requires managed identity, `[managed_store]` and `[broker_tokens]`,
 is refused on an `authorization_user` caller, and gives the caller no way to
 assert an identity. See [access key resolution](trusted-callers.md#access-key-resolution).
+
+`allow_identity_token_resolution = true` enables the identity-token fingerprint
+form of that same route. It defaults to false, accepts only the
+`caller_authorization` transport and requires managed identity authority,
+`[managed_store]` and `[credential_encryption]`, not `[broker_tokens]`.
+The two capabilities are independent; each permits only its own request form.
 
 Caller credentials must be unique. No caller credential starts with `aab_ak_`.
 Direct caller credentials cannot match static
@@ -3095,10 +3139,9 @@ for a subject with a 256-byte name and 64 groups with 128-byte IDs, is
 A person is known at a resolving service by a username stored on their Broker
 account; a service account is known by its principal ID. `[usernames]` holds
 the operator's settings for people's names. Every key is optional and
-defaults to an empty list. A table with any entry has the same requirements
-as [access key types](#access-key-types): managed identity authority,
-`[managed_store]` and `[broker_tokens]`; under TOML identity authority it is
-refused when the configuration is loaded.
+defaults to an empty list. A non-empty list requires managed identity authority
+and `[managed_store]`; under TOML identity authority it is refused when the
+configuration is loaded. Usernames do not require `[broker_tokens]`.
 
 ```toml
 [usernames]

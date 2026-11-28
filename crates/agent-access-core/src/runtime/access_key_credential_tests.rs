@@ -43,6 +43,7 @@ fn trusted_caller_credentials_cannot_use_the_access_key_prefix_on_either_transpo
                     allowed_execution_contexts: None,
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: false,
+                    allow_identity_token_resolution: false,
                 },
             );
             let error = load_error(config);
@@ -69,7 +70,7 @@ fn static_principal_tokens_cannot_use_the_access_key_prefix() {
 
 #[test]
 fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_holder() {
-    let build = |allow_access_key_resolution: bool| {
+    let build = |allow_access_key_resolution: bool, allow_identity_token_resolution: bool| {
         let directory = directory();
         let mut config = managed_policy_fake_config(&directory.path().join("managed.sqlite"));
         config.identity.mode = "required".into();
@@ -85,6 +86,15 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
         config.broker_tokens = Some(BrokerTokensConfig {
             hash_key_ref: format!("file:{}", hash_key.display()),
             ..Default::default()
+        });
+        config.credential_encryption = Some(crate::CredentialEncryptionConfig {
+            active_key: "test".into(),
+            keys: vec![crate::CredentialEncryptionKeyConfig {
+                id: "test".into(),
+                provider: "file".into(),
+                path: Some(hash_key.display().to_string()),
+                env: None,
+            }],
         });
         // Two identity sources under headers of the operator's choosing.
         config.identity.sources = ["X-Agent-Token", "X-Example-Agent-Credential"]
@@ -118,18 +128,29 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
                     allowed_execution_contexts: None,
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: capable,
+                    allow_identity_token_resolution: name == "proxy"
+                        && allow_identity_token_resolution,
                 },
             );
         }
         (BrokerRuntime::new(config).unwrap(), directory)
     };
-    let (with, _with_directory) = build(true);
-    let (without, _without_directory) = build(false);
+    let (with, _with_directory) = build(true, false);
+    let (without, _without_directory) = build(false, false);
+    let (identity_only, _identity_directory) = build(false, true);
     // Granting or withdrawing the capability changes the caller's contract,
     // which advances the caller security epoch at publication.
     assert_ne!(
         with.caller_security_binding(),
         without.caller_security_binding()
+    );
+    assert_ne!(
+        identity_only.caller_security_binding(),
+        without.caller_security_binding()
+    );
+    assert_ne!(
+        identity_only.caller_security_binding(),
+        with.caller_security_binding()
     );
 
     let headers = |pairs: &[(&str, &str)]| {
@@ -143,11 +164,30 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
         headers
     };
     let caller = "x-agent-access-caller-authorization";
+    let identity_caller = identity_only
+        .authenticate_resolution_caller(&headers(&[(
+            caller,
+            "Bearer proxy-caller-credential-0123456789",
+        )]))
+        .unwrap();
+    assert!(identity_caller.has_any_capability());
     assert_eq!(
-        with.authenticate_access_key_resolution_caller(&headers(&[(
+        identity_caller.authorize(ResolutionKind::IdentityToken),
+        Ok(())
+    );
+    assert_eq!(
+        identity_caller.authorize(ResolutionKind::AccessKey),
+        Err(IdentityFailure::CallerAccessKeyResolutionDenied)
+    );
+    assert_eq!(
+        with.authenticate_resolution_caller(&headers(&[(
             caller,
             "Bearer proxy-caller-credential-0123456789"
-        )])),
+        )]))
+        .map(|caller| {
+            caller.authorize(ResolutionKind::AccessKey).unwrap();
+            caller.name().to_string()
+        }),
         Ok("proxy".to_string())
     );
     // A refusal names a configured caller only when its credential was
@@ -192,23 +232,32 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
             None,
         ),
     ] {
-        assert_eq!(
-            with.authenticate_access_key_resolution_caller(&headers(&pairs)),
-            Err(AccessKeyResolutionCallerRefusal {
-                failure,
-                caller: matched.map(str::to_string),
-            })
-        );
+        match with.authenticate_resolution_caller(&headers(&pairs)) {
+            Ok(caller) => {
+                assert_eq!(Some(caller.name()), matched);
+                assert_eq!(caller.authorize(ResolutionKind::AccessKey), Err(failure));
+            }
+            Err(error) => {
+                assert_eq!(error, failure);
+                assert_eq!(matched, None);
+            }
+        }
     }
-    assert_eq!(
-        without.authenticate_access_key_resolution_caller(&headers(&[(
+    let caller_without = without
+        .authenticate_resolution_caller(&headers(&[(
             caller,
-            "Bearer proxy-caller-credential-0123456789"
-        )])),
-        Err(AccessKeyResolutionCallerRefusal {
-            failure: IdentityFailure::CallerAccessKeyResolutionDenied,
-            caller: Some("proxy".to_string()),
-        })
+            "Bearer proxy-caller-credential-0123456789",
+        )]))
+        .unwrap();
+    assert_eq!(caller_without.name(), "proxy");
+    assert!(!caller_without.has_any_capability());
+    assert_eq!(
+        caller_without.authorize(ResolutionKind::AccessKey),
+        Err(IdentityFailure::CallerAccessKeyResolutionDenied)
+    );
+    assert_eq!(
+        caller_without.authorize(ResolutionKind::IdentityToken),
+        Err(IdentityFailure::CallerIdentityTokenResolutionDenied)
     );
     // Every header under which the configuration accepts or asserts an
     // identity is forbidden: the identity sources it configures, read from

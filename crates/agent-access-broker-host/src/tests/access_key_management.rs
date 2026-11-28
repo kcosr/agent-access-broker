@@ -64,6 +64,7 @@ fn configure(config: &mut BrokerConfig, resolver_secret: &Path) {
             allowed_execution_contexts: None,
             allow_forwarded_identity: false,
             allow_access_key_resolution: true,
+            allow_identity_token_resolution: false,
         },
     );
 }
@@ -4289,9 +4290,13 @@ async fn the_catalog_lists_the_routes_for_those_who_may_use_them() {
             .chain(&writes)
             .all(|operation| admin.contains(*operation))
     );
-    // Resolution uses its own trusted-caller protocol, outside generic discovery.
-    assert!(!admin.contains("access_keys.resolve"));
-    assert!(openapi["paths"].get("/v1/access-keys/resolve").is_none());
+    // Resolution and local operations stay outside generic discovery.
+    for operation in ["access_keys.resolve", "local.identity_token"] {
+        assert!(!admin.contains(operation));
+    }
+    for path in ["/v1/access-keys/resolve", "/v1/local/identity-token"] {
+        assert!(openapi["paths"].get(path).is_none());
+    }
     let (status, send_schema) = m
         .send(
             As::Admin,
@@ -4302,7 +4307,9 @@ async fn the_catalog_lists_the_routes_for_those_who_may_use_them() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(!send_schema.to_string().contains("access_keys.resolve"));
+    for operation in ["access_keys.resolve", "local.identity_token"] {
+        assert!(!send_schema.to_string().contains(operation));
+    }
 
     // The published shape of the two mint routes marks the secret, and the
     // request body they document is the one they accept.

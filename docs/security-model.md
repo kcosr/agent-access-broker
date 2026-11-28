@@ -2,7 +2,8 @@
 
 For trusted username authentication on HTTP MCP, registered fingerprint identity
 on existing invocation surfaces, explicit managed bindings, shared
-identity-access pause and per-path Enabled and Read-only controls, see
+identity-access pause and per-path controls (Broker tools for identity tokens,
+Enabled for bindings, and Read-only), see
 [managed identity](managed-identity.md). Named callers
 authenticate attesters; Broker resolves humans and applies current permissions.
 Issued Broker tokens retain their independent authorization boundaries.
@@ -19,6 +20,16 @@ database and encryption model, see [database.md](database.md). For configuration
 keys, see [configuration.md](configuration.md). For operational setup, see
 [operator-guide.md](operator-guide.md). For provider-specific behavior, see
 [providers.md](providers.md).
+
+The optional Linux [local socket](operator-guide.md#local-peer-credential-socket)
+returns only the calling OS user’s human identity token, after kernel peer
+credentials, an account-name/UID round trip and account standing are checked.
+Any process running as that OS user can obtain the token; protect the host user
+namespace, runtime directory and OS account lifecycle accordingly. Every outcome
+is audited without the secret. The separate fingerprint-resolution capability
+discloses ownership and groups to a dedicated resolving service; knowledge of a
+fingerprint is sufficient for that lookup, so its caller credential must remain
+private. Neither mechanism changes ordinary Broker invocation authorization.
 
 ## Executive summary
 

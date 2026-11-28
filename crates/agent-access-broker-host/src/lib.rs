@@ -13,6 +13,8 @@ mod identity;
 mod ingress;
 mod lifecycle;
 mod listener_tls;
+#[cfg(target_os = "linux")]
+mod local_socket;
 mod mcp;
 mod membership_renewal;
 mod oauth_revocations;

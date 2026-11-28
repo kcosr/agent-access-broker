@@ -39,6 +39,7 @@ mod import_names;
 pub mod imports;
 mod imports_config;
 mod invocation_limits;
+mod local_socket_config;
 mod managed_store;
 pub mod mcp;
 mod mcp_config;
@@ -71,6 +72,7 @@ pub use gateway_token_auth::{GatewayUpstreamTokenAuth, gateway_upstream_authoriz
 pub use import_names::*;
 pub use imports_config::*;
 pub use invocation_limits::*;
+pub use local_socket_config::LocalSocketConfig;
 pub use managed_store::*;
 pub use mcp_config::*;
 pub use network::{
@@ -592,6 +594,9 @@ pub struct BrokerConfig {
     /// `[usernames]`: how people are named at that service.
     #[serde(default)]
     pub usernames: AccountUsernamesConfig,
+    /// `[local_socket]`: Linux local operations authenticated by peer UID.
+    #[serde(default)]
+    pub local_socket: LocalSocketConfig,
     pub managed_store: Option<ManagedStoreConfig>,
     pub credential_encryption: Option<CredentialEncryptionConfig>,
     #[serde(default)]
@@ -757,6 +762,9 @@ pub struct TrustedCallerConfig {
     /// Whether the caller may ask whose access key a value is.
     #[serde(default)]
     pub allow_access_key_resolution: bool,
+    /// Whether the caller may resolve a stored human identity-token fingerprint.
+    #[serde(default)]
+    pub allow_identity_token_resolution: bool,
 }
 
 deserialize_object_only!(TrustedCallerConfig);
@@ -1839,14 +1847,22 @@ pub fn validate_broker_config(config: &BrokerConfig) -> Result<(), ConfigError> 
                 "{label}.allow_access_key_resolution requires credential_transport = \"caller_authorization\""
             ));
         }
-        if caller.allow_access_key_resolution
-            && (config.identity.authority != "managed"
-                || config.managed_store.is_none()
-                || config.broker_tokens.is_none())
-        {
-            errors.push(format!(
-                "{label}.allow_access_key_resolution requires identity.authority = \"managed\", [managed_store] and [broker_tokens]: access keys exist only for managed accounts"
-            ));
+        if caller.allow_access_key_resolution {
+            if config.identity.authority != "managed" {
+                errors.push(format!(
+                    "{label}.allow_access_key_resolution requires identity.authority = \"managed\""
+                ));
+            }
+            if config.managed_store.is_none() {
+                errors.push(format!(
+                    "{label}.allow_access_key_resolution requires [managed_store]"
+                ));
+            }
+            if config.broker_tokens.is_none() {
+                errors.push(format!(
+                    "{label}.allow_access_key_resolution requires [broker_tokens]"
+                ));
+            }
         }
         if caller.allow_forwarded_identity
             && (config.identity.authority != "managed"
@@ -1854,6 +1870,19 @@ pub fn validate_broker_config(config: &BrokerConfig) -> Result<(), ConfigError> 
                 || config.credential_encryption.is_none())
         {
             errors.push(format!("{label}.allow_forwarded_identity requires managed identity, managed_store, and credential_encryption"));
+        }
+        if caller.allow_identity_token_resolution {
+            if caller.credential_transport != TrustedCallerCredentialTransport::CallerAuthorization
+            {
+                errors.push(format!(
+                    "{label}.allow_identity_token_resolution requires credential_transport = \"caller_authorization\""
+                ));
+            }
+            local_socket_config::validate_identity_token_prerequisites(
+                config,
+                &format!("{label}.allow_identity_token_resolution"),
+                &mut errors,
+            );
         }
         let contexts = match caller.context_mode {
             TrustedCallerContextMode::Fixed => {
@@ -1914,6 +1943,7 @@ pub fn validate_broker_config(config: &BrokerConfig) -> Result<(), ConfigError> 
     mcp_config::validate(config, &mut errors);
     applications_config::validate(config, &mut errors);
     access_key_config::validate(config, &mut errors);
+    local_socket_config::validate(config, &mut errors);
     // Imported types live in the managed store, and configuration cannot
     // reference them, so offline validation sees the composition's types.
     let effective_types = runtime::EffectiveResourceTypes::composition(config.providers.registry());
@@ -4497,7 +4527,9 @@ fn validate_limits(config: &BrokerConfig, errors: &mut Vec<String>) {
         .identity
         .trusted_callers
         .values()
-        .filter(|caller| caller.allow_access_key_resolution)
+        .filter(|caller| {
+            caller.allow_access_key_resolution || caller.allow_identity_token_resolution
+        })
         .count();
     if share == 0 {
         errors.push(
@@ -4509,7 +4541,7 @@ fn validate_limits(config: &BrokerConfig, errors: &mut Vec<String>) {
         ));
     } else if share == pool && resolving_callers > 1 {
         errors.push(format!(
-            "limits.max_concurrent_access_key_resolutions_per_caller ({share}) must be less than limits.max_concurrent_access_key_resolutions ({pool}) when more than one trusted caller has allow_access_key_resolution: no caller may be able to hold the whole pool"
+            "limits.max_concurrent_access_key_resolutions_per_caller ({share}) must be less than limits.max_concurrent_access_key_resolutions ({pool}) when more than one trusted caller has a resolution capability: no caller may be able to hold the whole pool"
         ));
     }
     if limits.access_key_resolutions_per_caller_per_minute == 0 {

@@ -98,6 +98,8 @@ mod input_explanations;
 mod invocation_limits;
 mod jira_plain_schemas;
 mod lingering_close;
+#[cfg(target_os = "linux")]
+mod local_identity_socket;
 mod local_login_methods;
 mod login_lockout;
 mod management_read_audit;
@@ -16717,6 +16719,7 @@ fn fake_config(audit_file: &str) -> BrokerConfig {
         applications: Default::default(),
         access_key_types: Default::default(),
         usernames: Default::default(),
+        local_socket: Default::default(),
         deployment: DeploymentConfig {
             enable_fake_service: true,
             ..DeploymentConfig::default()
@@ -16917,6 +16920,7 @@ fn install_context_caller(config: &mut BrokerConfig) {
             ),
             allow_forwarded_identity: false,
             allow_access_key_resolution: false,
+            allow_identity_token_resolution: false,
         },
     );
 }

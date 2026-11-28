@@ -586,6 +586,14 @@ impl AccessKeyResolution {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Active(_))
     }
+
+    /// Whether no stored credential answers for this value. A known inactive
+    /// credential is never charged to the unknown-value rate bound.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Inactive(inactive) if matches!(
+            inactive.reason, AccessKeyInactiveReason::Unknown | AccessKeyInactiveReason::Malformed
+        ))
+    }
 }
 
 /// Active facts, stored-key identity and reason, or bare `{"active":false}`
@@ -844,7 +852,7 @@ fn token_candidates(
 
 /// The groups `principal_id` holds by active local membership, by group ID.
 /// Membership that comes only from directory evidence is not included.
-fn active_local_groups(
+pub(super) fn active_local_groups(
     conn: &Connection,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
@@ -861,12 +869,15 @@ fn active_local_groups(
     )
 }
 
-struct Owner {
+pub(super) struct Owner {
     kind: String,
     active: bool,
 }
 
-fn owner(conn: &Connection, principal_id: &str) -> Result<Option<Owner>, ManagedStoreError> {
+pub(super) fn owner(
+    conn: &Connection,
+    principal_id: &str,
+) -> Result<Option<Owner>, ManagedStoreError> {
     conn.query_row(
         "SELECT kind, status FROM principals WHERE principal_id = ?1",
         [principal_id],
@@ -900,7 +911,7 @@ fn identity_access_paused(
 /// A state of an account in which no access key of it resolves, whatever
 /// the key. A mint is refused for it, with the same code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AccountProblem {
+pub(super) enum AccountProblem {
     PrincipalDisabled,
     IdentityAccessPaused,
     IdentityAccessMissing,
@@ -912,7 +923,7 @@ enum AccountProblem {
 
 impl AccountProblem {
     /// The reason a resolution of a key of the account records.
-    const fn reason(self) -> AccessKeyInactiveReason {
+    pub(super) const fn reason(self) -> AccessKeyInactiveReason {
         match self {
             Self::PrincipalDisabled => AccessKeyInactiveReason::PrincipalDisabled,
             Self::IdentityAccessPaused => AccessKeyInactiveReason::IdentityAccessPaused,
@@ -957,7 +968,7 @@ impl AccountProblem {
 /// only for an account in good standing, so that none is issued that could
 /// not work; [`evaluate`] makes the same decisions for a stored key, among
 /// those that depend on the key.
-fn account_standing(
+pub(super) fn account_standing(
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     owner: &Owner,

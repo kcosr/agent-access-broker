@@ -69,16 +69,16 @@ export function IdentityTokenSection({ principalId }: { principalId: string }) {
       title: action === "remove" ? "Remove identity token?" : action === "generate" ? "Generate a new identity token?" : "Save this identity token?",
       body:
         action === "remove"
-          ? "Fingerprint access stops until an administrator sets a token again. The token’s Enabled and Read-only settings, username bindings, the shared identity pause, and issued Broker tokens remain unchanged."
-          : "Update clients that present this identity token to use the matching value. The token’s Enabled and Read-only settings, username bindings, and the shared identity pause remain unchanged.",
+          ? "Fingerprint and resolving-service access stop until an administrator sets a token again. The token’s Broker tools and Read-only settings, username bindings, the shared identity pause, and issued Broker tokens remain unchanged."
+          : "Update clients that present this identity token to use the matching value. The token’s Broker tools and Read-only settings, username bindings, and the shared identity pause remain unchanged.",
       confirmLabel: action === "remove" ? "Remove token" : action === "generate" ? "Generate token" : "Save token",
       tone: action === "remove" ? "danger" : "primary",
       onConfirm: () => change(action)
     });
 
   const status = metadata ? (metadata.configured ? "Configured" : "Not configured") : null;
-  // Its Enabled and Read-only settings are the identity token row of Access paths above.
-  const disabledNote = metadata && !metadata.enabled ? <p className="pt-prose">This identity token is disabled in Access paths. Fingerprint access is denied while the secret is kept.</p> : null;
+  // Its Broker tools and Read-only settings are the identity token row of Access paths above.
+  const disabledNote = metadata && !metadata.enabled ? <p className="pt-prose">Broker tools is off. This setting does not stop access through resolving services.</p> : null;
   if (query.isError) return <SettingsSection title="Identity token"><ErrorState title="Couldn’t load identity token" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /></SettingsSection>;
   if (!canWriteAdmin(session)) return <SettingsSection title="Identity token" description="Workspace identity metadata. Secret values require Administrator access." actions={status ? <Badge>{status}</Badge> : null}>
     {metadata ? <><p className="pt-prose">{status} · Updated <Time value={metadata.updatedAt} format="datetime" /></p>{disabledNote}</> : <SkeletonBlock lines={2} />}
@@ -86,7 +86,7 @@ export function IdentityTokenSection({ principalId }: { principalId: string }) {
   return (
     <SettingsSection
       title="Identity token"
-      description="Administrator-managed secret for trusted fingerprint access. Its Enabled and Read-only settings are in Access paths above and are kept when the secret changes. Issued Broker tokens are managed on the Tokens tab."
+      description="Administrator-managed secret for trusted fingerprint access. Its Broker tools and Read-only settings are in Access paths above and are kept when the secret changes. Issued Broker tokens are managed on the Tokens tab."
       actions={status ? <Badge tone={!metadata?.configured ? "neutral" : "success"}>{status}</Badge> : null}
     >
       {isPending || !metadata ? (

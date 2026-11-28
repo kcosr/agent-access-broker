@@ -17,11 +17,12 @@ use agent_access_core::{
     CredentialEncryptionKeyConfig, CredentialsConfig, DeploymentConfig, ExecutionContextConfig,
     GatewayConfig, GatewayUpstreamTokenAuth, IdentityConfig, IdentityGroupConfig,
     IdentitySourceConfig, ImportsConfig, InitialAdminConfig, InvocationLimitConfig,
-    InvocationLimitsConfig, LimitsConfig, LocalPasswordConfig, ManagedStoreConfig,
-    ManagementConfig, McpConfig, MicrosoftOidcConfig, NetworkConfig, OAuthConfig, OidcConfig,
-    OutboundTlsConfig, OutboundTlsTrustMode, PolicyConfig, PolicyGrantConfig, PortalConfig,
-    PrincipalInvocationLimitConfig, ProvidersConfig, ResourceDefinition, ResourceGroupDefinition,
-    ResourceSelection, StaticPrincipalConfig, TrustedCallerConfig, TrustedCallerContextMode,
+    InvocationLimitsConfig, LimitsConfig, LocalPasswordConfig, LocalSocketConfig,
+    ManagedStoreConfig, ManagementConfig, McpConfig, MicrosoftOidcConfig, NetworkConfig,
+    OAuthConfig, OidcConfig, OutboundTlsConfig, OutboundTlsTrustMode, PolicyConfig,
+    PolicyGrantConfig, PortalConfig, PrincipalInvocationLimitConfig, ProvidersConfig,
+    ResourceDefinition, ResourceGroupDefinition, ResourceSelection, StaticPrincipalConfig,
+    TrustedCallerConfig, TrustedCallerContextMode,
 };
 use agent_access_fake::{FakeProviderConfig, OAuthStubProviderConfig};
 use agent_access_gitlab::{
@@ -112,6 +113,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
         applications,
         access_key_types,
         usernames,
+        local_socket,
         managed_store,
         credential_encryption,
         management,
@@ -147,6 +149,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
             keyed(access_key_types, access_key_type_value),
         )
         .put("usernames", usernames_value(usernames))
+        .put("local_socket", local_socket_value(local_socket))
         .opt(
             "managed_store",
             managed_store.as_ref().map(managed_store_value),
@@ -279,6 +282,7 @@ fn trusted_caller_value(caller: &TrustedCallerConfig) -> Value {
         allowed_execution_contexts,
         allow_forwarded_identity,
         allow_access_key_resolution,
+        allow_identity_token_resolution,
     } = caller;
     let context_mode = match context_mode {
         TrustedCallerContextMode::Fixed => "fixed",
@@ -296,6 +300,10 @@ fn trusted_caller_value(caller: &TrustedCallerConfig) -> Value {
         )
         .put("allow_forwarded_identity", *allow_forwarded_identity)
         .put("allow_access_key_resolution", *allow_access_key_resolution)
+        .put(
+            "allow_identity_token_resolution",
+            *allow_identity_token_resolution,
+        )
         .value()
 }
 
@@ -352,6 +360,23 @@ fn usernames_value(usernames: &AccountUsernamesConfig) -> Value {
         .put("email_domains", strings(email_domains))
         .put("reserved_names", strings(reserved_names))
         .put("existing_usernames", strings(existing_usernames))
+        .value()
+}
+
+fn local_socket_value(local: &LocalSocketConfig) -> Value {
+    let LocalSocketConfig {
+        path,
+        operations,
+        refused_os_accounts,
+    } = local;
+    Fields::default()
+        .opt(
+            "path",
+            path.as_ref()
+                .map(|path| path.to_str().expect("configuration path is UTF-8")),
+        )
+        .put("operations", strings(operations))
+        .put("refused_os_accounts", strings(refused_os_accounts))
         .value()
 }
 

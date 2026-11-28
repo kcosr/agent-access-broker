@@ -57,10 +57,14 @@ pub(crate) async fn start_reloadable_state(
     reload_timeout: Duration,
     shutdown_timeout: Duration,
     listener_tls_files: ListenerTlsFiles,
+    local_socket_override: Option<PathBuf>,
     #[cfg_attr(not(test), allow(unused_mut))] mut hooks: StartupHooks,
 ) -> anyhow::Result<Arc<ReloadableState>> {
     validate_reload_timeout(reload_timeout)?;
-    let (config, raw) = load_broker_config_with_raw(&config_path, &backends)?;
+    let (mut config, raw) = load_broker_config_with_raw(&config_path, &backends)?;
+    if let Some(path) = &local_socket_override {
+        config.local_socket.path = Some(path.clone());
+    }
     let startup_body_limit = config
         .limits
         .max_http_body_bytes
@@ -142,6 +146,7 @@ pub(crate) async fn start_reloadable_state(
         audit_registry,
     );
     state.listener_tls_files = listener_tls_files;
+    state.local_socket_override = local_socket_override;
     #[cfg(test)]
     let state = hooks.customize_state(state);
     let state = Arc::new(state);
@@ -162,6 +167,7 @@ struct CandidateAdmission {
     state_locks: Arc<StateLockSet>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_candidate_config(
     config_path: &FsPath,
     backends: &Arc<BackendRegistry>,
@@ -169,10 +175,14 @@ fn admit_candidate_config(
     body_hard_cap: usize,
     live_locks: &[Arc<StateLockSet>],
     previous_runtime: &BrokerRuntime,
+    local_socket_override: Option<&FsPath>,
     deadline: &ReloadDeadline,
 ) -> Result<CandidateAdmission, ReloadFailure> {
     deadline.check()?;
-    let (config, hash) = load_candidate_config(config_path, backends)?;
+    let (mut config, hash) = load_candidate_config(config_path, backends)?;
+    if let Some(path) = local_socket_override {
+        config.local_socket.path = Some(path.to_owned());
+    }
     deadline.set_candidate_config_hash(hash.clone());
     deadline.check_with_hash(Some(hash.clone()))?;
     validate_broker_config(&config).map_err(|error| {
@@ -228,7 +238,7 @@ fn admit_candidate_config(
     })
 }
 
-/// Rejects changes that only a restart may make: the audit backend type
+/// Rejects changes that only a restart may make: the local socket, audit backend type
 /// (including enabling or disabling audit) and the effective node ID. Returns
 /// the candidate's effective node ID.
 fn admit_restart_only_settings(
@@ -236,6 +246,9 @@ fn admit_restart_only_settings(
     candidate: &BrokerConfig,
 ) -> Result<String, Vec<String>> {
     let mut errors = Vec::new();
+    if previous.config().local_socket != candidate.local_socket {
+        errors.push("changing local_socket requires a restart".to_string());
+    }
     let previous_type = previous.config().audit.as_ref().map(|audit| audit.kind);
     let candidate_type = candidate.audit.as_ref().map(|audit| audit.kind);
     if previous_type != candidate_type {
@@ -1601,6 +1614,7 @@ impl ReloadableState {
         let backends = Arc::clone(&self.backends);
         let build_status = Arc::clone(&self.build_status);
         let listener_tls_files = self.listener_tls_files.clone();
+        let local_socket_override = self.local_socket_override.clone();
         // The build reports to the dispatcher the reload runs under.
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let mut build = tokio::task::spawn_blocking(move || {
@@ -1612,6 +1626,7 @@ impl ReloadableState {
                     body_hard_cap,
                     &live_locks,
                     &previous_runtime,
+                    local_socket_override.as_deref(),
                     &build_deadline,
                 )?;
                 build_candidate_runtime(
@@ -1860,6 +1875,44 @@ impl ReloadableState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_local_socket_setting_requires_restart_even_without_a_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(agent_access_core::BackendRegistry::new([]).unwrap());
+        let config = agent_access_core::parse_broker_config_raw(
+            "reload-test.toml",
+            &format!(
+                r#"
+[identity]
+mode = "anonymous"
+authority = "toml"
+[policy]
+authority = "toml"
+default_decision = "deny"
+[limits]
+upload_spool_dir = "{}"
+"#,
+                temp.path().join("spool").display()
+            ),
+            &registry,
+        )
+        .unwrap();
+        let previous = BrokerRuntime::new(config.clone()).unwrap();
+        assert!(admit_restart_only_settings(&previous, &config).is_ok());
+        let mut path = config.clone();
+        path.local_socket.path = Some("local.sock".into());
+        let mut operations = config.clone();
+        operations.local_socket.operations = vec!["identity_token".into()];
+        let mut refused = config;
+        refused.local_socket.refused_os_accounts = vec!["automation".into()];
+        for changed in [path, operations, refused] {
+            assert_eq!(
+                admit_restart_only_settings(&previous, &changed).unwrap_err(),
+                ["changing local_socket requires a restart"]
+            );
+        }
+    }
 
     #[test]
     fn reload_timeout_failure_is_rejected_event() {

@@ -9,10 +9,14 @@ pub use access_key_types::*;
 mod access_keys;
 pub use access_keys::*;
 mod identity_access;
+mod identity_resolution;
 mod identity_tokens;
 pub use identity_access::{
     AttestedIdentityProof, IdentityAccessRecord, ResolvedAttestedIdentity, UsernameBindingRecord,
     UsernameBindingUpdate,
+};
+pub use identity_resolution::{
+    IdentityTokenFacts, IdentityTokenResolution, is_identity_token_fingerprint,
 };
 mod principal_access;
 pub use principal_access::*;
@@ -30,6 +34,8 @@ mod imported_resource_types;
 pub use imported_resource_types::{
     DeletedResourceAttributes, ImportedTypeEffects, ImportedTypeTransaction,
 };
+mod local_identity;
+pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
 mod microsoft_enrollments;
 pub use microsoft_enrollments::*;

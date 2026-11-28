@@ -4233,9 +4233,11 @@ configuration accepts or asserts an identity is refused with 400. Those are
 the header of each configured [identity source](configuration.md#identity),
 `Authorization`, `Cookie`, `X-AW-Identity-Token-SHA256`,
 `X-Agent-Access-User` and `X-Agent-Access-Context`. The body is at most 4,096
-bytes, a JSON object with exactly the member `key`, given once, whose value
-is the string `aab_ak_` followed by 43 characters of `[A-Za-z0-9_-]`. Any
-other JSON value, an array included, is refused. `X-Agent-Access-Request-Id`
+bytes, a JSON object with exactly one request member, given once: `key`, whose
+value is `aab_ak_` followed by 43 characters of `[A-Za-z0-9_-]`, or the
+[`identityTokenFingerprint` form](#identity-token-resolution) below. Both or
+neither member, duplicate members, unknown members and non-object roots are
+refused with 400. `X-Agent-Access-Request-Id`
 is optional; when present it is one valid request ID. The route is not in the
 runtime catalog, OpenAPI projection or generic send schema.
 
@@ -4323,7 +4325,7 @@ username changes retain their existing audits.
 | --- | --- | --- |
 | 400 | `body_malformed`, `input_invalid`, `request_id_invalid`, `identity_assertion_invalid` | A body that is not the object above, larger than 4,096 bytes or not received in time; a value that is not an access key; a refused header; a request ID that is not one valid value |
 | 401 | `caller_authentication_required`, `caller_authentication_invalid` | No caller credential, or one that is not a configured `caller_authorization` credential |
-| 403 | `broker_caller_access_key_resolution_denied` | The caller lacks `allow_access_key_resolution` |
+| 403 | `broker_caller_access_key_resolution_denied`, `broker_caller_identity_token_resolution_denied` | The caller lacks the capability for the request form it sent |
 | 429 | `concurrency_limited`, `rate_limited` | The route's pool is full or the caller holds its share of it, or the rate that counts this request is spent |
 | 503 | `managed_store_unavailable`, `encryption_key_missing`, `broker_access_key_answer_too_large` | The Broker cannot answer |
 
@@ -4409,6 +4411,92 @@ An answer never exceeds 16 KiB and no part of a larger one is given. The
 largest answer the [limits](configuration.md#access-key-types) allow is
 10,755 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
 operation.
+
+### Identity-token resolution
+
+The same `POST /v1/access-keys/resolve` route accepts this alternative body:
+
+```json
+{"identityTokenFingerprint":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+```
+
+The fingerprint is exactly `sha256:` followed by 64 lowercase hexadecimal
+characters. Never send the raw token. The caller needs
+`allow_identity_token_resolution = true`; `allow_access_key_resolution` alone
+does not permit this form, and the identity-token capability alone does not
+permit the key form. Missing authority for the selected form is 403 with
+`broker_caller_identity_token_resolution_denied` or
+`broker_caller_access_key_resolution_denied`, respectively.
+
+An active stored token returns exactly:
+
+```json
+{"active":true,"subject":{"kind":"user","id":"alice"},"usernameIncarnation":"example-incarnation","groups":["platform"]}
+```
+
+The subject is always a human user’s current stored username. The same username
+incarnation and complete local group bounds apply as for keys. There are no
+key-only members: no `keyId`, `types`, `origin`, `application` or `expiresAt`.
+The Broker checks account standing in the same order as for access keys:
+enabled human, present and unpaused identity access, usable confirmed username,
+and at most 64 active local groups. The identity token’s **Broker tools**
+(`enabled`) and **Read-only** settings do not affect this lookup.
+
+A stored token whose owner fails those checks returns exactly `active`, `owner`
+and `reason`, for example:
+
+```json
+{"active":false,"owner":{"kind":"user","id":"alice"},"reason":"identity_access_paused"}
+```
+
+`owner` is the current usable username or null, as for access keys. The reasons
+are `principal_disabled`, `identity_access_missing`, `identity_access_paused`,
+`no_account_username`, `account_username_reserved`,
+`account_username_awaiting_confirmation` and `group_limit_exceeded`.
+An unknown fingerprint returns exactly `{"active":false}`. Only that bare
+inactive form is unknown for the route’s rate bound; the absence of a `keyId`
+does not make a stored inactive token unknown. Stored active and inactive tokens
+are bounded by capacity alone. Malformed requests and failed lookups remain
+rate-counted as above. The same unaudited behavior, 4 KiB request limit,
+16 KiB response limit, deadlines and exclusion from discovery apply to both
+forms. Identity-token lookup writes no last-used time.
+
+## Local identity token
+
+On the separately configured Linux [local socket](configuration.md#local_socket),
+`POST /v1/local/identity-token` returns the calling OS user’s stored token.
+This route is absent from the public TCP listeners, runtime catalog, OpenAPI
+and generic send schema. It accepts one HTTP/1 request per connection, with an
+8 KiB head, at most 32 headers and a five-second head deadline; the connection
+closes after the response. It takes no request body and ignores Broker tokens,
+cookies and identity headers; those values cannot select another person.
+
+Identification uses the Unix connection’s kernel peer UID. UID 0, the Broker’s
+own UID and configured `refused_os_accounts` are refused. An account-name lookup
+must succeed, and looking the name up again must return that same UID. The
+stored username must match the OS login name byte for byte, including case,
+and must belong to a human `user`, not a service account. Checks then apply
+account standing as in [identity-token resolution](#identity-token-resolution),
+and finally require a stored token. Enabled/Broker tools and Read-only are
+ignored here too.
+
+| Status | Body |
+| --- | --- |
+| 200 | `{"identityToken":"<credential>"}` |
+| 403 | `{"error":"<code>","message":"<plain message>"}` |
+| 400 | `{"error":"request_invalid","message":"<plain message>"}` |
+| 503 | `{"error":"unavailable","message":"<plain message>"}` |
+
+Refusal codes are `os_account_refused`, `os_account_unknown` (failed lookup
+or UID/name round trip), `no_matching_account`, the account-standing reasons
+above, and `identity_token_unavailable` for missing inventory. A body or
+malformed request is refused; internal failure, an absent audit sink or a failed
+required audit write is 503 `unavailable`. Configure `[audit]` to use this
+operation.
+Every success and refusal is audited with the UID, account name and person
+when known, and outcome, never the token. A successful audit is required before
+secret delivery. Responses must not be cached. Use
+[`agent-access identity-token`](cli.md#identity-token) as a credential helper.
 
 ## Usernames and access keys
 
@@ -4845,8 +4933,10 @@ writes a success audit record whose `before` equals `after`. Its audit preflight
 target is `{principal}`; its success target is `{principal, before, after}` with
 `{enabled, readOnly, revision}` read inside the transaction. Set, generation and
 removal keep both settings, and their success records' `after` includes
-`configured`, `enabled`, `readOnly` and `revision`. A disabled token is denied
-like an unknown fingerprint and keeps its secret, so reveal, replace, generate
+`configured`, `enabled`, `readOnly` and `revision`. The portal labels `enabled`
+**Broker tools**. A disabled token is denied like an unknown fingerprint for
+Broker invocation, while resolution and local retrieval ignore both settings.
+It keeps its secret, so reveal, replace, generate
 and remove still work. Inventory operations preserve the separate
 identity-access gate and username bindings.
 The runtime catalog and send schema mark import `/body/token` as sensitive and

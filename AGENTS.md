@@ -546,8 +546,8 @@ windows at `limits.auth_requests_per_source_per_minute`, never through
 `admission_failure_response`. The store lookup runs in a blocking task that
 outlives a cancelled request, so it holds a clone of the permit until it
 returns. An unknown key costs one indexed read and no write. Keep the 4 KiB body bound and its deadline, accept only an object
-with the one member `key` (the hand-written map-only `Deserialize`; a
-derived one accepts an array), and keep the route out of the runtime catalog,
+with exactly one member, `key` or `identityTokenFingerprint` (the hand-written
+map-only `Deserialize`; a derived one accepts an array), and keep the route out of the runtime catalog,
 OpenAPI and generic send schema. Unknown keys answer exactly `{"active":false}`;
 the core resolver uses the same bare form for malformed values, while the HTTP
 handler rejects malformed key strings with 400. A stored inactive key answers
@@ -814,6 +814,48 @@ the local sign-in's completing transaction runs under the reload fence
 derivation never applies a retired generation's settings. The principal
 PATCH that can rename runs in `committed_identity_mutation` for the same
 reason.
+
+## Local identity-token operation and resolution
+
+`[local_socket]` is a Linux peer-credential listener for explicitly enabled local
+operations. Keep the effective `path`, `operations` and `refused_os_accounts`
+restart-only; `serve --local-socket` overrides the path for the process, including
+reloads, so a changed overridden TOML path does not change the effective listener. Only `identity_token`
+is supported. A path requires enabled operations, managed identity authority,
+managed storage and credential encryption, not Broker tokens. Usernames require
+managed authority and storage only; access key types and key resolution still
+need Broker tokens for keyed hashing. Test those prerequisites independently.
+
+`POST /v1/local/identity-token` is local-only, bodyless and absent from catalog,
+OpenAPI and send. Extract Linux kernel peer credentials on each Unix connection;
+run blocking name lookups off async workers under bounded concurrency. Refuse
+UID 0, the Broker’s own UID, configured names, failed lookup and failed UID/name
+round trips. Match the stored username by exact bytes, human users only. Apply
+the shared access-key account-standing checks before retrieving the encrypted
+token; ignore its Enabled/Broker tools and Read-only settings. Audit every outcome
+with UID, account name, person and outcome when known, never token material, and
+require audit success before release. An absent audit sink or failed append
+returns 503 `unavailable` and withholds the token, without adding a configuration
+validation prerequisite. Keep socket request parsing and admission
+bounded. Tests use the process’s current OS account dynamically, never a real
+account name in source. The helper `agent-access identity-token` reads no input
+and uses `--socket` or `/run/agent-access-broker/local.sock`, independently of
+ordinary CLI credentials/config. Success emits only the token and one newline;
+failure emits only a plain message on stderr and a nonzero exit.
+
+The same resolution route also accepts exactly `identityTokenFingerprint`, a
+`sha256:` prefix and 64 lowercase hexadecimal characters, gated by the independent
+`allow_identity_token_resolution` caller capability. It requires managed
+identity/store/encryption, not Broker tokens. Check capability for the selected
+form; both or neither request members are malformed. Active identity-token
+answers contain only `active`, user `subject`, `usernameIncarnation`, `groups`;
+stored inactive answers only `active`, `owner`, `reason`. Unknown is the bare
+inactive form. Charge unknown values by that explicit distinction (absence of
+`reason`), never by absence of a key ID. Keep the route’s own capacity, caller
+bounds, unaudited outcomes and discovery exclusion for both forms. Share account
+standing with access keys and local retrieval; Broker tools and Read-only do not
+affect resolution. The portal labels the identity-token Enabled setting
+**Broker tools**, with no new control or changed invocation semantics.
 
 ## Microsoft membership renewal
 
@@ -1667,7 +1709,8 @@ inventory; a row without a secret is not configured. Preserve gate pause across
 inventory set/remove/generate. Username bindings and inventory revisions are
 independent; never recreate removed inventory on login, and never recreate or
 repair a missing identity-token row. Each binding and the identity token carry
-their own Enabled and Read-only settings; secret set/generate/remove keep them.
+their own Enabled and Read-only settings (the portal calls the token’s Enabled
+setting Broker tools); secret set/generate/remove keep them.
 Every actual settings change advances the binding version or inventory revision
 once (a no-op writes nothing), and the attested proof includes the read-only
 value. Gate incarnation/version, binding ID/version and inventory revision
@@ -1675,8 +1718,8 @@ prevent old sessions from regaining authority when values are restored. A
 disabled binding or token resolves exactly like an unknown name or fingerprint.
 Reject kind changes to/from human. Missing gate or identity-token rows fail
 closed. Identity inventory remains encrypted; ordinary reads and audit must not
-expose plaintext or fingerprints. Only explicit administrator reveal returns
-plaintext. Shared pause belongs to identity-access administration, independently
+expose plaintext or fingerprints. Only explicit administrator reveal and the authenticated local identity-token
+operation return plaintext. Shared pause belongs to identity-access administration, independently
 of issued Broker token pause and browser login.
 
 Read-only is a per-path class ceiling, not a person setting and not a grant

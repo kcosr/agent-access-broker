@@ -1,0 +1,8 @@
+{
+  "active": false,
+  "owner": {
+    "kind": "user",
+    "id": "alice"
+  },
+  "reason": "principal_disabled"
+}

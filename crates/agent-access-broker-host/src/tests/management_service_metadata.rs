@@ -422,6 +422,7 @@ async fn token_options_offer_no_mcp_endpoint_when_tokens_are_not_bearer_credenti
                 allowed_execution_contexts: None,
                 allow_forwarded_identity: true,
                 allow_access_key_resolution: false,
+                allow_identity_token_resolution: false,
             },
         );
     })

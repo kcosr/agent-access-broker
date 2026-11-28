@@ -92,6 +92,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
             allowed_execution_contexts: None,
             allow_forwarded_identity: true,
             allow_access_key_resolution: false,
+            allow_identity_token_resolution: false,
         },
     );
     config.identity.sources = vec![IdentitySourceConfig {
@@ -774,6 +775,7 @@ async fn trusted_caller_gateway_rejection_is_audited_and_rate_limited_without_ch
                 allowed_execution_contexts: None,
                 allow_forwarded_identity: true,
                 allow_access_key_resolution: false,
+                allow_identity_token_resolution: false,
             },
         );
         config

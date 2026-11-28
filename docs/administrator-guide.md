@@ -307,9 +307,10 @@ Unavailable namespaces remain visible for review. Auditors can inspect metadata;
 only administrators can mutate it.
 
 The **Access paths** table lists the human's identity token first, then each
-username binding, each with **Enabled** and **Read-only** settings. Disable a
-path to stop it without affecting the others; disabling the identity token keeps
-its secret. Make a path read-only when an agent connection should only read: it
+username binding. Bindings have **Enabled** and **Read-only** settings; the
+identity token calls its Enabled switch **Broker tools**. Turning it off keeps
+the secret and access through resolving services, while stopping Broker
+fingerprint access. Make a path read-only when an agent connection should only read: it
 can then list and call only actions classified as reads, within the person's
 grants, and Git push through the identity token is refused. Browser sign-in and
 issued Broker tokens do not inherit the path's setting; tokens retain their
@@ -317,8 +318,9 @@ own stored read-only and other restrictions. Imported actions stay writes
 until you review them as reads, so they are hidden from read-only paths until
 then.
 
-**Pause identity access** blocks trusted usernames and fingerprints together while
-leaving browser sign-in and separately issued Broker tokens available. **Identity
+**Pause identity access** blocks trusted usernames and fingerprints together,
+and makes token and key resolution inactive at the resolving service’s next
+check, while leaving browser sign-in and separately issued Broker tokens available. **Identity
 token** inventory is separate: removing or replacing it affects fingerprint access,
 not username bindings or the pause gate, and keeps the token's settings. Principal
 disable blocks all principal identity methods. Pause, binding and identity-token
@@ -326,6 +328,22 @@ changes take effect at final admission and do not cancel already admitted
 operations. Changing a path's settings ends its open MCP sessions; reinitialize
 MCP after an identity transition. Use [managed identity](managed-identity.md) for
 exact CLI commands, version checks and caller setup.
+
+### Local OS account access
+
+The optional Linux [local socket](operator-guide.md#local-peer-credential-socket)
+returns a human’s existing identity token to programs running as their OS user.
+Before enabling it, confirm that each stored username belongs to that OS user;
+use `usernames.existing_usernames` and per-account confirmation for existing
+names. Only exact username matches work, and service accounts never match.
+Review token inventory so that only people intended to use resolving services
+have a token. **Broker tools** and **Read-only** do not restrict local retrieval
+or credential resolution; pause or disable the person to stop both.
+
+Disable a departing person no later than removing the OS account. Before
+reusing a login name or UID, change the former holder’s stored username and end
+their OS processes. Keep service identities in `local_socket.refused_os_accounts`;
+UID 0 and the Broker’s own UID are always refused.
 
 ## Review application access
 
@@ -1070,8 +1088,8 @@ Periodically review active administrators, auditors, service managers/assignment
 service accounts and their owners, credential rights and expiry, enabled grants,
 resource-group membership, connected applications and their per-person settings,
 trusted username bindings and namespace availability,
-shared identity-access pause state, each identity path's Enabled and Read-only
-settings, read-only classifications of granted imported actions, nonexpiring
+shared identity-access pause state, each identity path’s Enabled (Broker tools
+for the identity token) and Read-only settings, read-only classifications of granted imported actions, nonexpiring
 tokens, unused credentials,
 stored tokens the configuration no longer selects, and principal-specific limits. Review
 retained grants/credentials/assignments before restoring a removed service name:

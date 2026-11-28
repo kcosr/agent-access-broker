@@ -268,7 +268,18 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- **Access key resolution.** A trusted caller with the new
+- **Local identity-token helper.** Linux deployments can enable the
+  `[local_socket]` peer-credential listener with `operations = ["identity_token"]`.
+  `agent-access identity-token` returns only the calling OS user’s human identity
+  token; UID/name round trips, exact stored usernames and account standing are
+  checked, and every outcome is audited without the secret. Configure a
+  Broker-owned runtime directory and review OS account offboarding before
+  enabling it. All socket settings require restart; `serve --local-socket`
+  overrides its path. The helper’s `--socket` overrides
+  `/run/agent-access-broker/local.sock`. See
+  [local operations](docs/operator-guide.md#local-peer-credential-socket).
+
+- **Credential resolution.** A trusted caller with the new
   `allow_access_key_resolution` capability asks whose access key a value is with
   `POST /v1/access-keys/resolve` and receives the subject, local groups and
   access key types of an active token. A stored inactive key returns its ID,
@@ -283,11 +294,18 @@ All notable changes to this project are documented in this file.
   Resolution identifies a key and decides nothing about a request: no outcome
   writes an audit record or depends on audit-store availability. The resolving
   service logs its decisions and refusals; issue, revoke, settings and username
-  changes stay audited, and coarse last-used updates remain. Operational logging
+  changes stay audited, and coarse access-key last-used updates remain. The
+  independent `allow_identity_token_resolution` capability accepts an identity
+  token fingerprint on the same route and returns its human username and local
+  groups, or a stored-inactive owner and reason without key fields. Only the
+  bare inactive answer counts as unknown. Identity-token resolution requires
+  managed identity/storage and credential encryption, not `[broker_tokens]`.
+  Operational logging
   keeps Broker failures at ERROR and ordinary refusals at INFO. Each
   type in the answer is exactly `{name, validUntil}`.
-  `TrustedCallerConfig` and `LimitsConfig` have new fields, and the SDK
-  `ReasonCode` gains `broker_caller_access_key_resolution_denied`,
+  `BrokerConfig`, `TrustedCallerConfig` and `LimitsConfig` have new fields, and the SDK
+  `ReasonCode` gains `broker_caller_identity_token_resolution_denied`,
+  `broker_caller_access_key_resolution_denied`,
   `broker_account_username_conflict`, `broker_account_username_denied`,
   `broker_account_username_not_found`, `broker_access_key_denied`,
   `broker_access_key_not_found` and `broker_access_key_answer_too_large`. See
@@ -678,6 +696,14 @@ All notable changes to this project are documented in this file.
   ([#85](https://github.com/kcosr/agent-access-broker/pull/85))
 
 ### Changed
+
+- **Identity-token controls and usernames.** The identity-token Enabled switch
+  is now labelled **Broker tools**: its invocation meaning and Read-only behavior
+  are unchanged, and neither setting restricts local retrieval or credential
+  resolution. Pause also makes token resolution inactive. `[usernames]` requires
+  managed identity authority and storage but no longer `[broker_tokens]`; access
+  key types and access-key resolution retain that requirement. See
+  [managed identity](docs/managed-identity.md#access-path-controls).
 
 - CLI JSON responses, receipts and structured errors now use compact JSON with
   a trailing newline on stdout, stderr and in local files, including stdio MCP

@@ -102,8 +102,11 @@ production router from the vendored shared fixtures in
 `tests/fixtures/access-key-resolution/` (a byte-identical copy of the set a
 resolving service uses; `index.json` names what each side must do with each file): every
 request the index says answers 400 does, and every 200 the Broker emits
-satisfies one of the three forms: active, bare inactive, or stored-key inactive
-with its key ID, owner and reason. It also covers a
+satisfies its credential-kind form: active, bare inactive, or stored inactive
+with owner and reason (and `keyId` only for access keys). Identity-token requests
+use fingerprints, require their own capability and share account-standing
+checks. Cases cover both/neither request members, capability refusals in both
+directions, and stored inactive tokens staying outside the unknown-value rate. It also covers a
 caller without the capability, the refused headers, inactive state reasons,
 the route's own pool and per-caller rate beside saturated shared capacity
 and a small sign-in budget, a stalled and an oversized body, and a
@@ -125,7 +128,8 @@ no capability while the shared pool is full, and show that their refusals are
 bounded by the route's own windows at the unauthenticated number and leave
 the sign-in budget unspent;
 refuse a forbidden header only inside the pool and the caller's rate; refuse
-every body that is not an object with one `key` member, an array included,
+every body that is not an object with exactly one `key` or
+`identityTokenFingerprint` member, an array included,
 without a lookup; and
 answer 503 with no part of an answer that exceeds a
 lowered size limit. Active and inactive answers, unknown keys, malformed
@@ -1417,13 +1421,23 @@ writes, and assignment/membership revocation. Token tests confirm an assignment
 alone does not satisfy the effective-grant prerequisite for self-issued
 `agent_invoke` tokens.
 
+The local identity-token suites exercise kernel peer credentials separately
+from TCP connection metadata, UID/name round trips, exact username matching,
+user-only retrieval, account-standing refusals, missing inventory, body limits,
+audit outcomes and helper output discipline. Peer tests derive the current OS
+account at run time. Portal `access-roles.spec.ts` checks the **Broker tools**
+label/help and unchanged revision-bearing writes with mocked HTTP responses;
+`portal.spec.ts` covers the control through its isolated real Broker fixture.
+These tests do not validate deployment mounts or a production OS-account setup.
+
 Trusted username acceptance is Broker standalone coverage using controlled callers:
 exercise direct and relayed aggregate/service MCP, strict field parsing and route
 rejection, binding and shared-gate administration, migration preservation, and
 session/final-admission races. Include username operation without inventory,
 fingerprint and ordinary-token regressions, all MCP trailer rejection, stale
 session pruning at the cap, and completion of already admitted work. Path-control
-coverage exercises per-binding and identity-token Enabled and Read-only settings on
+coverage exercises per-binding Enabled and identity-token Broker tools (`enabled`)
+and Read-only settings on
 every surface each path reaches, including filtered discovery, refused writes
 before provider work, Git push refusal, unchanged grant precedence and session
 invalidation. These

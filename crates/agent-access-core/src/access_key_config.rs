@@ -114,19 +114,26 @@ fn is_plain_text(text: &str, max: usize) -> bool {
 
 pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
     let names = &config.usernames;
-    let configured = !config.access_key_types.is_empty()
-        || !names.email_domains.is_empty()
+    let names_configured = !names.email_domains.is_empty()
         || !names.reserved_names.is_empty()
         || !names.existing_usernames.is_empty();
-    if configured
-        && (config.identity.authority != "managed"
-            || config.managed_store.is_none()
-            || config.broker_tokens.is_none())
-    {
-        errors.push(
-            "access_key_types and usernames require identity.authority = \"managed\", [managed_store] and [broker_tokens]: access keys and usernames exist only for managed accounts"
-                .to_string(),
-        );
+    for (feature, configured) in [
+        ("usernames", names_configured),
+        ("access_key_types", !config.access_key_types.is_empty()),
+    ] {
+        if configured {
+            if config.identity.authority != "managed" {
+                errors.push(format!(
+                    "{feature} requires identity.authority = \"managed\""
+                ));
+            }
+            if config.managed_store.is_none() {
+                errors.push(format!("{feature} requires [managed_store]"));
+            }
+        }
+    }
+    if !config.access_key_types.is_empty() && config.broker_tokens.is_none() {
+        errors.push("access_key_types requires [broker_tokens]".to_string());
     }
     for (id, access_key_type) in &config.access_key_types {
         let label = format!("access_key_types.{id}");

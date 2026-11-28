@@ -1,7 +1,7 @@
 mod trusted_callers;
 pub use trusted_callers::{
-    AccessKeyResolutionCallerRefusal, AdmittedIdentity, CALLER_AUTHORIZATION_HEADER,
-    CallerSecurityBinding, IngressAdmission, USER_HEADER, parse_assertion_bearer,
+    AdmittedIdentity, CALLER_AUTHORIZATION_HEADER, CallerSecurityBinding, IngressAdmission,
+    ResolutionCaller, ResolutionKind, USER_HEADER, parse_assertion_bearer,
 };
 use trusted_callers::{ResolvedTrustedCaller, load_trusted_callers};
 mod action_eligibility;
@@ -618,6 +618,8 @@ pub enum IdentityFailure {
     CallerUserAssertionDenied,
     /// The caller lacks `allow_access_key_resolution`.
     CallerAccessKeyResolutionDenied,
+    /// The caller lacks `allow_identity_token_resolution`.
+    CallerIdentityTokenResolutionDenied,
     AssertionInvalid,
     AssertionUnsupported,
     AssertionDenied,
@@ -651,6 +653,7 @@ impl IdentityFailure {
             | Self::CallerIdentityForwardingDenied
             | Self::CallerUserAssertionDenied
             | Self::CallerAccessKeyResolutionDenied
+            | Self::CallerIdentityTokenResolutionDenied
             | Self::ExecutionContextRequired
             | Self::ExecutionContextInvalid
             | Self::ExecutionContextDenied => "caller.authenticate",
@@ -667,6 +670,9 @@ impl IdentityFailure {
             Self::CallerUserAssertionDenied => ReasonCode::CallerUserAssertionDenied,
             Self::CallerAccessKeyResolutionDenied => {
                 ReasonCode::BrokerCallerAccessKeyResolutionDenied
+            }
+            Self::CallerIdentityTokenResolutionDenied => {
+                ReasonCode::BrokerCallerIdentityTokenResolutionDenied
             }
             Self::AssertionInvalid => ReasonCode::IdentityAssertionInvalid,
             Self::AssertionUnsupported => ReasonCode::IdentityAssertionUnsupported,
@@ -693,6 +699,7 @@ impl IdentityFailure {
             Self::CallerIdentityForwardingDenied => "caller may not forward identity",
             Self::CallerUserAssertionDenied => "caller may not assert a user identity",
             Self::CallerAccessKeyResolutionDenied => "caller may not resolve access keys",
+            Self::CallerIdentityTokenResolutionDenied => "caller may not resolve identity tokens",
             Self::AssertionInvalid => "identity assertion is invalid",
             Self::AssertionUnsupported => "identity assertion is unsupported on this route",
             Self::AssertionDenied => "identity assertion is denied",

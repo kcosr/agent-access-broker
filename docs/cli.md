@@ -192,6 +192,24 @@ raw or Bearer` and exits `3`. `Bearer` sends the token as `Bearer <token>`; `raw
 
 Every command below targets the broker over HTTP except `config validate`,
 `auth token ...`, and `auth git-credential ...`, which run entirely locally.
+`identity-token` uses the Broker’s local Unix socket instead of a TCP endpoint.
+
+### `identity-token`
+
+`agent-access identity-token [--socket <path>]` is a Linux credential helper
+that any local program can run as its OS user. It sends a bodyless
+`POST /v1/local/identity-token` to the specified Unix socket, defaulting to
+`/run/agent-access-broker/local.sock`. It reads no input and does not use ordinary
+client configuration or Broker credentials. The server identifies the user from
+kernel peer credentials; the local OS name must match a human’s stored username
+exactly and pass the [local operation’s checks](http-api.md#local-identity-token).
+
+Success exits 0 and writes exactly the token followed by one newline to stdout.
+Failure exits nonzero, writes a plain message to stderr and leaves stdout empty.
+The helper uses one ten-second deadline and a 16 KiB response-body cap. It
+validates the answer and never writes a token file or
+mixes diagnostics with the credential. Capture stdout directly in the calling
+program rather than displaying or logging it.
 
 ### `auth`
 
@@ -805,9 +823,11 @@ Managed human identity has three command groups:
 | `admin principals identity-token update` | `PRINCIPAL [--enabled BOOL] [--read-only BOOL] --expected-revision N` |
 
 Identity-access pause gates trusted username and fingerprint invocation together;
-it does not pause issued Broker tokens or browser login. Bindings are exact
+it also makes token and key resolution inactive, but does not pause issued
+Broker tokens or browser login. Bindings are exact
 namespace/name mappings to humans. Each binding and the identity token has its
-own Enabled and Read-only settings; the two `update` commands require at least
+own Enabled (Broker tools in the token’s portal row) and Read-only settings;
+the two `update` commands require at least
 one of `--enabled` and `--read-only`, each taking `true` or `false`, while
 `identity-bindings create --read-only` is a flag without a value. A read-only
 path can use only actions classified as reads. Read the current version or

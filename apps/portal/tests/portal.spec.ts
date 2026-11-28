@@ -1140,7 +1140,7 @@ test("local browser login supports administration, self-service credentials, tok
     const tokenPath = accessPaths.getByRole("row").nth(1);
     await expect(tokenPath).toHaveAccessibleName(/^Identity token/);
     await expect(tokenPath.getByRole("button")).toHaveCount(0);
-    const tokenEnabled = tokenPath.getByRole("switch", { name: "Identity token enabled", exact: true });
+    const tokenEnabled = tokenPath.getByRole("switch", { name: "Broker tools", exact: true });
     const tokenReadOnly = tokenPath.getByRole("switch", { name: "Identity token read-only", exact: true });
     await expect(tokenEnabled).toBeChecked();
     await expect(tokenReadOnly).not.toBeChecked();
@@ -1150,7 +1150,7 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(tokenEnabled).not.toBeChecked();
     const tokenMetadataPath = `/v1/admin/principals/${principalId}/identity-token`;
     expect(await browserManagementRequest(page, tokenMetadataPath)).toMatchObject({ configured: true, enabled: false, readOnly: true });
-    await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("This identity token is disabled in Access paths.");
+    await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
     // A disabled token keeps its secret.
     await page.getByRole("button", { name: "Reveal identity token", exact: true }).click();
     await expect(identityInput).toHaveValue(generatedIdentity);

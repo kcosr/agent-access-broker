@@ -53,12 +53,12 @@ export function IdentityAccessSection({ principalId, principalActive }: { princi
   return (
     <SettingsSection
       title="Identity access"
-      description="Pause trusted username and fingerprint access together, or control each access path below. Independently valid issued Broker tokens and browser sign-in remain available."
+      description="Pause trusted username, fingerprint and resolved identity-token access together. Issued Broker tokens and browser sign-in remain available."
       actions={access ? <Badge tone={access.paused ? "warning" : "neutral"}>{access.paused ? "Paused" : "Not paused"}</Badge> : null}
     >
       {query.isError ? <ErrorState title="Couldn’t load identity access" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : access ? (
         <>
-          <SettingsRow label="Shared pause" group help="Applies even when no identity token is configured. It does not stop work already admitted or access authorized by other services.">
+          <SettingsRow label="Shared pause" group help="Resolving services apply the pause at their next check. Work already admitted can finish.">
             <AdminButton icon={access.paused ? "play" : "pause"} pending={pending} disabled={query.isFetching} onClick={() => void togglePause()}>
               {access.paused ? "Resume identity access" : "Pause identity access"}
             </AdminButton>
@@ -172,9 +172,10 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
     <div className="mt-6">
       <h3 className="wb-settings-sec-title">Access paths</h3>
       <p className="pt-prose">
-        Each path has its own Enabled and Read-only settings. A read-only path can list and call only actions classified as reads, within this person’s grants. Changing a
+        Each path has its own controls. A read-only path can list and call only actions classified as reads, within this person’s grants. Changing a
         setting ends the path’s open MCP sessions.
       </p>
+      <p className="pt-prose mt-2">Broker tools controls Broker access only. Resolving services ignore this switch and Read-only.</p>
       <p className="pt-prose mt-2">Usernames match exactly, including case. Disabled bindings reserve their names. To rename or reassign a name, delete its binding and create a new one.</p>
       {applications?.length ? (
         <p className="pt-prose mt-2">
@@ -205,7 +206,10 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
                   </th>
                   <td><Badge tone={token.configured ? "success" : "neutral"}>{token.configured ? "Configured" : "Not configured"}</Badge></td>
                   <td>
-                    <PathSetting writable={writable} label="Identity token enabled" checked={token.enabled} on="Enabled" off="Disabled" disabled={busy} onChange={(enabled) => void updateToken(token, { enabled })} />
+                    <span className="pt-identity-path">
+                      <span className="wb-small wb-muted">Broker tools</span>
+                      <PathSetting writable={writable} label="Broker tools" checked={token.enabled} on="On" off="Off" disabled={busy} onChange={(enabled) => void updateToken(token, { enabled })} />
+                    </span>
                   </td>
                   <td>
                     <PathSetting writable={writable} label="Identity token read-only" checked={token.readOnly} on="Read-only" off="Full access" disabled={busy} onChange={(value) => void updateToken(token, { readOnly: value })} />

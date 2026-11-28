@@ -306,14 +306,16 @@ User role and self-service disabled. Plan the credential mode in
 ## Configure managed identity
 
 In the human's identity controls, **Identity access** pauses both trusted username
-and fingerprint invocation. It leaves independently issued Broker tokens and
+and fingerprint invocation, and makes credential resolution inactive at a
+resolving service’s next check. It leaves independently issued Broker tokens and
 browser sign-in available.
 
 Below it, the **Access paths** table has one row for the built-in identity token,
 always first and never deletable, with its configured state, then one row for each
 username binding with its exact namespace, name and namespace availability. Each
-row has **Enabled** and **Read-only** toggles. A disabled row stops that path
-only; a disabled identity token keeps its secret. A read-only row can list and
+row has **Read-only** and an **Enabled** toggle, labelled **Broker tools** for
+the identity token. Turning Broker tools off stops Broker fingerprint access
+and keeps the secret; it does not stop access through resolving services. A read-only row can list and
 call only actions classified as reads, within the person's grants. A toggle
 change is checked against the row's current version or revision; a conflict
 requires refreshing the record before retrying. To create a binding, use the
@@ -327,12 +329,12 @@ The table also has one row for each
 after the username bindings.
 
 **Identity token** retains reveal/copy, set, generate and remove controls. Removing
-inventory disables fingerprint access but leaves username bindings, shared pause
-and the token's Enabled and Read-only settings unchanged. Clients must initialize
+inventory stops fingerprint and resolving-service access but leaves username
+bindings, shared pause and the token’s Broker tools and Read-only settings unchanged. Clients must initialize
 a fresh MCP session after an identity transition, including any toggle change.
 See [managed identity](../managed-identity.md) for lifecycle and CLI commands.
-These controls affect Broker; independently authorized access through other
-services has its own controls.
+Resolving services ignore the token’s Broker tools and Read-only settings.
+Services that authorize independently of Broker resolution have their own controls.
 
 ## If the result differs
 

@@ -8,6 +8,9 @@ use agent_access_core::{
     TrustedCallerConfig, TrustedCallerContextMode,
 };
 
+#[path = "identity_token_resolve.rs"]
+mod identity_tokens;
+
 const CALLER_HEADER: &str = "x-agent-access-caller-authorization";
 const RESOLVER: &str = "Bearer resolver-caller-credential-0123456789";
 const OTHER_CALLER: &str = "Bearer other-caller-credential-0123456789";
@@ -47,6 +50,7 @@ fn caller(path: &Path, allow_access_key_resolution: bool) -> TrustedCallerConfig
         allowed_execution_contexts: None,
         allow_forwarded_identity: false,
         allow_access_key_resolution,
+        allow_identity_token_resolution: false,
     }
 }
 
@@ -2732,7 +2736,7 @@ async fn a_wrong_method_on_the_resolution_path_is_refused_at_once_and_reaches_no
 }
 
 #[tokio::test]
-async fn only_an_object_with_one_key_member_is_a_request() {
+async fn only_an_object_with_one_credential_member_is_a_request() {
     let resolver = resolver().await;
     let token = &resolver.alice.key;
     for (request_id, body) in [
@@ -2758,10 +2762,10 @@ async fn only_an_object_with_one_key_member_is_a_request() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{request_id}: {answer}");
         assert_eq!(answer["reasonCode"], "body_malformed", "{request_id}");
         assert!(answer.get("active").is_none(), "{request_id}");
-        // The refusal names the one member the body takes.
+        // The refusal names both choices and their exclusive shape.
         assert_eq!(
             answer["error"]["message"],
-            "request body must be a JSON object with exactly the member key",
+            "request body must be a JSON object with exactly one of key or identityTokenFingerprint",
             "{request_id}"
         );
         assert_eq!(resolver.records(request_id), Vec::<Value>::new());

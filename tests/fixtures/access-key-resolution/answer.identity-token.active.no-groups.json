@@ -1,0 +1,9 @@
+{
+  "active": true,
+  "subject": {
+    "kind": "user",
+    "id": "alice"
+  },
+  "usernameIncarnation": "n1-7b0c2f",
+  "groups": []
+}

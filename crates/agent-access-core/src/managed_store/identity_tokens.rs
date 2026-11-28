@@ -240,7 +240,7 @@ fn encrypt(
         ciphertext,
     })
 }
-fn decrypt(
+pub(super) fn decrypt(
     ring: &CredentialKeyRing,
     principal: &str,
     key: &str,

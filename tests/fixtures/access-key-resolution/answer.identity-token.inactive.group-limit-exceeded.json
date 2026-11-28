@@ -1,0 +1,8 @@
+{
+  "active": false,
+  "owner": {
+    "kind": "user",
+    "id": "alice"
+  },
+  "reason": "group_limit_exceeded"
+}

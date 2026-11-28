@@ -9,7 +9,7 @@
 # agent-access-broker.production.sample.toml and docs/operator-guide.md.
 # That template uses required identity, managed broker tokens, deny-by-default
 # policy, and dedicated broker-owned state directories.
-# Listener transport is selected with serve flags, not TOML. HTTP is the default.
+# HTTP listener transport is selected with serve flags, not TOML. HTTP is the default.
 # To enable HTTPS on --listen, provide --tls-cert-chain and --tls-private-key.
 # The optional --gateway-listen uses its own --gateway-tls-cert-chain and
 # --gateway-tls-private-key pair. See docs/operator-guide.md#listener-tls.
@@ -1161,6 +1161,10 @@ durability = "write" # write | sync_data | sync_all
 # their access keys. It follows the profile email's local part for the
 # listed domains, or an administrator sets it by hand. See
 # docs/configuration.md#usernames.
+# Usernames require managed identity authority and [managed_store], not
+# [broker_tokens]; access key types still require [broker_tokens].
+# The same stored username identifies a human for identity-token resolution
+# and the local peer-credential socket.
 # [usernames]
 # email_domains = ["example.com"]
 # reserved_names = ["root", "admin"]        # never given to a person
@@ -1248,3 +1252,22 @@ durability = "write" # write | sync_data | sync_all
 # service = "gmail"
 # actions = ["account.view", "label.list", "message.search", "message.view", "thread.view", "message.archive", "thread.archive", "message.trash", "thread.trash", "message.restore", "thread.restore"]
 # credential_mode = "per_user"
+
+# Optional Linux local operations for the calling OS user. Requires managed
+# identity authority, [managed_store] and [credential_encryption], not
+# [broker_tokens]. All fields require restart; --local-socket overrides path.
+# Put the socket in a Broker-owned 0755 runtime directory; the socket is 0666.
+# [local_socket]
+# path = "/run/agent-access-broker/local.sock"
+# operations = ["identity_token"]
+# refused_os_accounts = ["example-service"]
+# UID 0 and the Broker's own UID are always refused. See docs/operator-guide.md.
+
+# Optional dedicated identity-token resolving caller. This capability permits
+# lookup by fingerprint; it does not permit the access-key form or an assertion.
+# Requires managed identity/store/encryption, not [broker_tokens].
+# [identity.trusted_callers.identity_resolver]
+# credential_ref = "file:/run/secrets/identity-resolver-caller"
+# context_mode = "fixed"
+# execution_context = "internal"
+# allow_identity_token_resolution = true

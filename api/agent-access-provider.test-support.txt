@@ -1877,6 +1877,7 @@ pub agent_access_provider::ReasonCode::BrokerAccountUsernameConflict
 pub agent_access_provider::ReasonCode::BrokerAccountUsernameDenied
 pub agent_access_provider::ReasonCode::BrokerAccountUsernameNotFound
 pub agent_access_provider::ReasonCode::BrokerCallerAccessKeyResolutionDenied
+pub agent_access_provider::ReasonCode::BrokerCallerIdentityTokenResolutionDenied
 pub agent_access_provider::ReasonCode::BrokerProviderContractFailed
 pub agent_access_provider::ReasonCode::BrokerTokenClassDenied
 pub agent_access_provider::ReasonCode::BrokerTokenExpired

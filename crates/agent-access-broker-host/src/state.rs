@@ -40,6 +40,8 @@ pub(crate) struct ReloadableState {
     pub(crate) config_path: PathBuf,
     /// Listener paths are fixed at startup; reload rereads their contents.
     pub(crate) listener_tls_files: ListenerTlsFiles,
+    /// The command-line path overrides the file at startup and every reload.
+    pub(crate) local_socket_override: Option<PathBuf>,
     /// Backends this process links; every reload parses with them.
     pub(crate) backends: Arc<BackendRegistry>,
     /// The linking assembly's build status, served at `/v1/broker/status`.
@@ -794,6 +796,7 @@ impl ReloadableState {
         Self {
             config_path,
             listener_tls_files: ListenerTlsFiles::default(),
+            local_socket_override: None,
             backends,
             build_status: Arc::new(build_status),
             active: ArcSwap::from(Arc::clone(&snapshot)),

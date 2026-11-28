@@ -345,13 +345,13 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
 }
 
 /// Without a subcommand the broker serves with default settings.
 impl Default for Command {
     fn default() -> Self {
-        Self::Serve(ServeArgs::default())
+        Self::Serve(Box::default())
     }
 }
 
@@ -373,6 +373,9 @@ struct ServeArgs {
     listen: SocketAddr,
     #[arg(long)]
     gateway_listen: Option<SocketAddr>,
+    /// Local peer-credential socket path; overrides [local_socket].path.
+    #[arg(long)]
+    local_socket: Option<PathBuf>,
     /// PEM server certificate chain for the public listener, leaf first.
     #[arg(long, requires = "tls_private_key")]
     tls_cert_chain: Option<PathBuf>,
@@ -398,6 +401,7 @@ impl Default for ServeArgs {
         Self {
             listen: DEFAULT_LISTEN.parse().expect("default listen address"),
             gateway_listen: None,
+            local_socket: None,
             tls_cert_chain: None,
             tls_private_key: None,
             gateway_tls_cert_chain: None,
@@ -415,6 +419,7 @@ impl ServeArgs {
             config_path,
             listen: self.listen,
             gateway_listen: self.gateway_listen,
+            local_socket: self.local_socket,
             listener_tls_files: ListenerTlsFiles {
                 public: self.tls_cert_chain.zip(self.tls_private_key).map(
                     |(cert_chain, private_key)| TlsIdentityFiles {
@@ -496,7 +501,7 @@ default_decision = "deny"
         let Some(Command::Serve(explicit)) = explicit else {
             panic!("expected serve command");
         };
-        assert_eq!(explicit, ServeArgs::default());
+        assert_eq!(*explicit, ServeArgs::default());
         assert_eq!(explicit.shutdown_timeout_ms, 30_000);
         assert!(
             application

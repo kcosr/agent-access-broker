@@ -5,6 +5,7 @@ mod credential_input;
 mod discovery;
 mod gitlab_provisioning;
 mod gitlab_search;
+mod identity_token;
 mod import_commands;
 mod mcp;
 mod output;
@@ -133,6 +134,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print the calling OS user's identity token through the local credential socket.
+    IdentityToken {
+        /// Local peer-credential socket (Linux only; no Broker configuration is read).
+        #[arg(long, value_name = "PATH", default_value = identity_token::DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
     /// Expose broker provider actions to local MCP clients.
     Mcp {
         #[command(subcommand)]
@@ -5020,6 +5027,18 @@ enum McpCommand {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::IdentityToken { socket } = &cli.command {
+        let result = if cli.output.is_some() {
+            Err("identity-token writes only to stdout; --output is not supported")
+        } else {
+            identity_token::run(socket).await
+        };
+        if let Err(message) = result {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     require_cli_input(reject_retired_environment());
     require_cli_input(validate_output_command(&cli));
     let config = cli.config.clone().unwrap_or_else(default_config_path);
@@ -5290,6 +5309,7 @@ fn reject_literal_identity_token_for_management_command(cli: &Cli, command: &Com
 
 async fn run_cli_command(ctx: &CliContext<'_>, command: &Command) -> Result<()> {
     match command {
+        Command::IdentityToken { .. } => unreachable!("handled before resolved CLI dispatch"),
         Command::Mcp { .. } => unreachable!("handled before resolved CLI dispatch"),
         Command::Auth {
             command: AuthCommand::Status,

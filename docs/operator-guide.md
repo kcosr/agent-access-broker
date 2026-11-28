@@ -599,6 +599,70 @@ reload semantics. Connections accepted after successful publication use the new
 identity; established connections continue normally. Changing bind addresses,
 enabling or disabling TLS, or changing either file path requires restart.
 
+### Local peer-credential socket
+
+The Linux local listener serves operations performed as the calling OS user.
+Configure `[local_socket]` with a path, `operations = ["identity_token"]` and
+any service account names in `refused_os_accounts`. `serve --local-socket <path>`
+overrides the configured path through reloads. Changes to effective local-socket
+settings require restart; editing an overridden TOML path has no effect.
+Managed identity authority, `[managed_store]` and `[credential_encryption]`
+are required; `[broker_tokens]` is not.
+
+Run the Broker in the host’s user namespace. Use a runtime directory owned by
+its service account that local users may traverse, for example these unit settings:
+
+```ini
+RuntimeDirectory=agent-access-broker
+RuntimeDirectoryMode=0755
+```
+
+Set `local_socket.path = "/run/agent-access-broker/local.sock"` to match. The
+socket is mode 0666: access is decided from kernel peer credentials, not the
+filesystem’s user identity. Keep the directory owned by the Broker service and
+not writable by other users, and outside every workload mount. Inspect all
+mount paths when enabling this operation. Do not grant another account write
+access to the directory just to let it connect.
+
+The server refuses UID 0, its own UID and listed accounts. It resolves the peer
+UID to an OS name off the async workers under a bounded concurrency limit, then
+requires that name to resolve back to the same UID. Only a human account with
+that exact stored username can receive its existing token. Check
+[username confirmation and offboarding](administrator-guide.md#local-os-account-access)
+before enabling the listener. A missing token, paused or disabled account,
+unconfirmed or reserved username, or more than 64 local groups is refused.
+The token’s **Broker tools** and **Read-only** settings do not affect this read.
+
+A client can use `agent-access identity-token`, or override its socket with
+`--socket <path>`. Success writes the credential and one newline to stdout;
+failure writes a plain message to stderr and exits nonzero. Treat stdout as a
+credential: pass it directly to the program that needs it, without logging or
+printing it for inspection. The helper does not create or update token files.
+Configure `[audit]` before using the local operation. Without an audit sink,
+or when the required record cannot be written, it returns 503 `unavailable`
+and withholds the token. Action `local.identity_token`
+and `source.listener: "local"` identify the operation.
+`providerAudit.localOperation` contains `uid`, `accountName`, `principalId` and
+`outcome`; unknown identity fields are null. `reasonCode` is the wire refusal
+code and is absent on success. Never put the token in a record. Audit emission
+precedes token delivery; required-audit failure withholds the token.
+See the [wire contract](http-api.md#local-identity-token).
+
+The directory must already exist. Relative socket paths resolve from the
+process working directory; parent traversal components (`..`) are refused.
+The server refuses symlink components and unsafe ownership or write permissions; ancestors must belong to root or the
+Broker, with no group/other write access except a root-owned sticky ancestor.
+The final directory must not be group/other writable. Startup never removes a
+preexisting socket path: inspect and remove an abandoned path before restarting.
+Shutdown removes only the socket inode this process created.
+
+The listener has a 32-connection pool and permits four concurrent blocking
+account lookups. It handles overload refusals serially. It accepts one bodyless
+HTTP/1 request per connection, closes the connection after its response, and
+bounds the head to 8 KiB, 32 headers and five seconds. Response writes have a
+separate five-second bound. These limits are fixed and separate from the public
+HTTP listener’s admission pools.
+
 ### Process limits
 
 Optional `serve` flags tune request, reload, and shutdown behavior:

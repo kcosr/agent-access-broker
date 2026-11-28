@@ -80,6 +80,10 @@ scheme = "Bearer"
 # description = "Point your tool at https://gateway.example.com/v1."
 # lifetime_options = ["1h", "7d", "30d", "never"] # required; offered choices
 # default_lifetime = "30d"                  # required; one offered choice
+# Usernames require managed identity authority and [managed_store], not
+# [broker_tokens]; access key types still require [broker_tokens].
+# The same stored username identifies a human for identity-token resolution
+# and the local peer-credential socket.
 # [usernames]
 # email_domains = ["example.com"]
 # reserved_names = ["root", "admin"]
@@ -193,3 +197,22 @@ default = { requests = 100, window = "1m", max_wait = "0s" }
 # [limits.invocations.aggregate.jira]
 # requests = 200
 # window = "1m"
+
+# Optional Linux local operations for the calling OS user. Requires managed
+# identity authority, [managed_store] and [credential_encryption], not
+# [broker_tokens]. All fields require restart; --local-socket overrides path.
+# Put the socket in a Broker-owned 0755 runtime directory; the socket is 0666.
+# [local_socket]
+# path = "/run/agent-access-broker/local.sock"
+# operations = ["identity_token"]
+# refused_os_accounts = ["example-service"]
+# UID 0 and the Broker's own UID are always refused. See docs/operator-guide.md.
+
+# Optional dedicated identity-token resolving caller. This capability permits
+# lookup by fingerprint; it does not permit the access-key form or an assertion.
+# Requires managed identity/store/encryption, not [broker_tokens].
+# [identity.trusted_callers.identity_resolver]
+# credential_ref = "file:/run/secrets/identity-resolver-caller"
+# context_mode = "fixed"
+# execution_context = "default"
+# allow_identity_token_resolution = true

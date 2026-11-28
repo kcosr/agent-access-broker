@@ -1,8 +1,22 @@
-//! Access key resolution against one runtime generation.
+//! Credential resolution against one runtime generation.
 use super::*;
 use crate::AccessKeyResolution;
 
 impl BrokerRuntime {
+    /// Resolve a human identity-token fingerprint using only this generation's
+    /// managed identity authority. No Broker-token signing key is required.
+    pub fn resolve_identity_token_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<crate::IdentityTokenResolution, ManagedStoreError> {
+        let store = self.managed_store().ok_or_else(|| {
+            ManagedStoreError::Unavailable(
+                "identity-token resolution requires managed_store".into(),
+            )
+        })?;
+        store.resolve_identity_token_fingerprint(fingerprint)
+    }
+
     /// Whose access key `raw_token` is under this generation's access key types
     /// and username settings. See `ManagedStore::resolve_access_key`.
     pub fn resolve_access_key(
