@@ -24,6 +24,8 @@ struct SocketFixture {
     _directory: tempfile::TempDir,
     path: PathBuf,
     force: CancellationToken,
+    connections: Arc<tokio::sync::Semaphore>,
+    lookups: Arc<tokio::sync::Semaphore>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
@@ -38,6 +40,14 @@ impl SocketFixture {
         allow_current_user: bool,
         audit_enabled: bool,
         accounts: Option<Arc<dyn crate::local_socket::Accounts>>,
+    ) -> Self {
+        Self::start_options(allow_current_user, audit_enabled, accounts, None).await
+    }
+    async fn start_options(
+        allow_current_user: bool,
+        audit_enabled: bool,
+        accounts: Option<Arc<dyn crate::local_socket::Accounts>>,
+        accept_error: Option<std::io::Error>,
     ) -> Self {
         let fixture = browser_rate_fixture_with(test_limits(), |config| {
             if !audit_enabled {
@@ -78,6 +88,11 @@ impl SocketFixture {
             Some(accounts) => socket.with_test_accounts(accounts),
             None => socket,
         };
+        let socket = match accept_error {
+            Some(error) => socket.with_test_accept_error(error),
+            None => socket,
+        };
+        let (connections, lookups) = socket.test_capacity();
         let (shutdown, wait) = tokio::sync::oneshot::channel();
         let state = fixture.state.clone();
         let force = CancellationToken::new();
@@ -93,6 +108,8 @@ impl SocketFixture {
             _directory: directory,
             path,
             force,
+            connections,
+            lookups,
             shutdown: Some(shutdown),
             task: Some(task),
         }
@@ -220,13 +237,6 @@ async fn malformed_heads_and_bodies_use_the_json_contract_and_one_audit_each() {
         )
         .into_bytes(),
     );
-    inputs.push(
-        format!(
-            "POST /v1/local/identity-token HTTP/1.1\r\nX-Test: {}",
-            "x".repeat(8192)
-        )
-        .into_bytes(),
-    );
     for input in &inputs {
         let (status, body) = socket.raw(input).await;
         assert_eq!(status, 400);
@@ -286,7 +296,7 @@ async fn a_local_token_is_never_released_without_a_configured_audit_sink() {
 }
 
 #[tokio::test]
-async fn forced_shutdown_while_waiting_for_headers_keeps_one_audited_owner() {
+async fn forced_shutdown_while_waiting_for_headers_writes_no_operation_audit() {
     let mut socket = SocketFixture::start(true).await;
     let stream = UnixStream::connect(&socket.path).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -309,8 +319,7 @@ async fn forced_shutdown_while_waiting_for_headers_keeps_one_audited_owner() {
         0
     );
     let records = socket.records();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["reasonCode"], "request_invalid");
+    assert!(records.is_empty());
     assert!(!socket.path.exists());
     drop(stream);
 }
@@ -366,15 +375,9 @@ async fn blocking_account_lookups_are_capped_off_worker_and_hold_capacity_after_
         streams.push(stream);
     }
     // The only async worker remains responsive while all four NSS jobs block.
-    let (status, body) = socket.raw(request).await;
-    assert_eq!(status, 503);
-    assert_eq!(body, wire_fixture("unavailable.json"));
+    assert_closed_without_response(&socket.path).await;
     drop(streams.pop());
-    let (status, _) = socket.raw(request).await;
-    assert_eq!(
-        status, 503,
-        "disconnect must not release a running NSS permit"
-    );
+    assert_closed_without_response(&socket.path).await;
     assert!(waits.try_recv().is_err());
     assert_eq!(socket.fixture.state.application_owners.count(), 4);
     drop(release);
@@ -388,7 +391,7 @@ async fn blocking_account_lookups_are_capped_off_worker_and_hold_capacity_after_
         0
     );
     let records = socket.records();
-    assert_eq!(records.len(), 6);
+    assert_eq!(records.len(), 4);
     assert_eq!(
         records
             .iter()
@@ -401,8 +404,345 @@ async fn blocking_account_lookups_are_capped_off_worker_and_hold_capacity_after_
             .iter()
             .filter(|record| record["reasonCode"] == "unavailable")
             .count(),
-        2
+        0
     );
     drop(streams);
     socket.stop().await;
+}
+
+const LOCAL_REQUEST: &[u8] = b"POST /v1/local/identity-token HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+async fn assert_closed_without_response(path: &Path) {
+    let mut stream = UnixStream::connect(path).await.unwrap();
+    let mut byte = [0; 1];
+    let result = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+        .await
+        .expect("excess connection closes immediately");
+    assert!(matches!(result, Ok(0)) || result.is_err());
+}
+
+async fn await_connections(socket: &SocketFixture, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while socket.connections.available_permits() != 32 - count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn forged_identity_headers_cannot_replace_an_otherwise_served_peer() {
+    let socket = SocketFixture::start(true).await;
+    let (status, body) = socket.raw(b"POST /v1/local/identity-token HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer forged-identity-secret\r\nCookie: aab_session=forged-session\r\nX-Agent-Access-User: somebody-else\r\nX-AW-Identity-Token-SHA256: sha256:0000\r\n\r\n").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, wire_fixture("success.json"));
+    let records = socket.records();
+    let (uid, name) = test_process_account();
+    assert_eq!(
+        records[0]["providerAudit"]["localOperation"],
+        json!({
+            "uid": uid, "accountName": name, "principalId": "alice", "outcome": "success"
+        })
+    );
+    let text = serde_json::to_string(&records).unwrap();
+    for supplied in [
+        "forged-identity-secret",
+        "forged-session",
+        "somebody-else",
+        "sha256:0000",
+    ] {
+        assert!(!text.contains(supplied));
+    }
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn socket_accept_errors_retry_without_stopping_the_listener() {
+    let socket = SocketFixture::start_options(
+        true,
+        true,
+        None,
+        Some(std::io::Error::from_raw_os_error(libc::EMFILE)),
+    )
+    .await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), socket.raw(LOCAL_REQUEST))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, wire_fixture("success.json"));
+    assert!(!socket.task.as_ref().unwrap().is_finished());
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn idle_connections_are_capped_per_uid_and_release_capacity_without_audit() {
+    let socket = SocketFixture::start(true).await;
+    let mut idle = Vec::new();
+    for _ in 0..4 {
+        idle.push(UnixStream::connect(&socket.path).await.unwrap());
+    }
+    await_connections(&socket, 4).await;
+    assert_closed_without_response(&socket.path).await;
+    assert_eq!(socket.connections.available_permits(), 28);
+    drop(idle.pop());
+    await_connections(&socket, 3).await;
+    assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
+    drop(idle);
+    await_connections(&socket, 0).await;
+    assert_eq!(socket.records().len(), 1);
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn incomplete_disconnects_and_head_timeouts_are_not_audited_or_rate_charged() {
+    let socket = SocketFixture::start(false).await;
+    for request in [
+        b"".as_slice(),
+        b"POST /v1/local/identity-token HTTP/1.1\r\nHost: local".as_slice(),
+    ]
+    .into_iter()
+    .cycle()
+    .take(20)
+    {
+        let mut stream = UnixStream::connect(&socket.path).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+    let mut oversized = UnixStream::connect(&socket.path).await.unwrap();
+    oversized.write_all(&[b'x'; 8 * 1024]).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), oversized.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let mut timed_out = UnixStream::connect(&socket.path).await.unwrap();
+    timed_out
+        .write_all(b"POST /v1/local/identity-token HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(6), timed_out.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(socket.records().is_empty());
+    for _ in 0..10 {
+        assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 403);
+    }
+    assert_eq!(socket.records().len(), 10);
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn completed_refusals_are_rate_limited_per_uid_without_additional_audits() {
+    let socket = SocketFixture::start(false).await;
+    for _ in 0..10 {
+        let (status, body) = socket.raw(LOCAL_REQUEST).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"], "os_account_refused");
+    }
+    for _ in 0..4 {
+        let (status, body) = socket.raw(LOCAL_REQUEST).await;
+        assert_eq!(status, 429);
+        assert_eq!(body["error"], "rate_limited");
+        assert_eq!(
+            body["message"],
+            "Too many local identity-token requests; try again in a minute."
+        );
+    }
+    assert_eq!(socket.records().len(), 10);
+    assert!(
+        socket
+            .records()
+            .iter()
+            .all(|record| record["reasonCode"] == "os_account_refused")
+    );
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn global_connection_overload_does_not_wait_for_a_request_or_write_an_audit() {
+    let socket = SocketFixture::start(true).await;
+    assert_eq!(socket.connections.available_permits(), 32);
+    let held = socket
+        .connections
+        .clone()
+        .acquire_many_owned(32)
+        .await
+        .unwrap();
+    // No request bytes: overload must not enter the five-second intake path.
+    let (status, body) = tokio::time::timeout(Duration::from_secs(1), socket.raw(b""))
+        .await
+        .unwrap();
+    assert_eq!(status, 503);
+    assert_eq!(body, wire_fixture("unavailable.json"));
+    assert!(socket.records().is_empty());
+    assert_eq!(socket.fixture.state.application_owners.count(), 0);
+    drop(held);
+    assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn global_account_lookup_overload_is_audited_and_does_not_release_a_token() {
+    let socket = SocketFixture::start(true).await;
+    assert_eq!(socket.lookups.available_permits(), 4);
+    let held = socket.lookups.clone().acquire_many_owned(4).await.unwrap();
+    let (status, body) = socket.raw(LOCAL_REQUEST).await;
+    assert_eq!(status, 503);
+    assert_eq!(body, wire_fixture("unavailable.json"));
+    assert_eq!(socket.records().len(), 1);
+    assert_eq!(socket.records()[0]["reasonCode"], "unavailable");
+    drop(held);
+    assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
+    socket.stop().await;
+}
+
+struct UnknownAccount;
+impl crate::local_socket::Accounts for UnknownAccount {
+    fn name(&self, _: u32) -> Option<String> {
+        None
+    }
+    fn uid(&self, _: &str) -> Option<u32> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn unknown_os_account_is_refused_over_the_wire() {
+    let socket =
+        SocketFixture::start_with_accounts(true, true, Some(Arc::new(UnknownAccount))).await;
+    let (status, body) = socket.raw(LOCAL_REQUEST).await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"], "os_account_unknown");
+    assert_eq!(
+        socket.records()[0]["providerAudit"]["localOperation"]["principalId"],
+        Value::Null
+    );
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
+    for expected in [
+        "no_matching_account",
+        "identity_token_unavailable",
+        "principal_disabled",
+        "identity_access_paused",
+        "identity_access_missing",
+        "account_username_awaiting_confirmation",
+        "account_username_reserved",
+        "group_limit_exceeded",
+        "unavailable",
+    ] {
+        let socket = SocketFixture::start(true).await;
+        let runtime = socket.fixture.state.current().runtime.clone();
+        let store = runtime.managed_store().unwrap();
+        match expected {
+            "no_matching_account" => {
+                store
+                    .set_account_username_setting(
+                        "alice",
+                        &agent_access_core::AccountUsernameSetting::ManualNone,
+                        "admin",
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            "identity_token_unavailable" => {
+                store.remove_identity_token("alice").unwrap();
+            }
+            "principal_disabled" => {
+                store.set_principal_enabled("alice", false).unwrap();
+            }
+            "identity_access_paused" => {
+                let version = store.identity_access("alice").unwrap().version;
+                store
+                    .set_identity_access_paused("alice", true, version, "admin")
+                    .unwrap();
+            }
+            "identity_access_missing" => {
+                rusqlite::Connection::open(&socket.fixture.store_path)
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM principal_identity_access WHERE principal_id = 'alice'",
+                        [],
+                    )
+                    .unwrap();
+            }
+            "account_username_awaiting_confirmation" | "account_username_reserved" => {
+                let (_, name) = test_process_account();
+                let mut config = runtime.config().clone();
+                if expected == "account_username_reserved" {
+                    config.usernames.reserved_names = vec![name];
+                } else {
+                    config.usernames.existing_usernames = vec![name];
+                }
+                store.configure_account_usernames(
+                    agent_access_core::AccountUsernamePolicy::from_config(&config).unwrap(),
+                );
+            }
+            "group_limit_exceeded" => {
+                let contexts =
+                    agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
+                for n in 0..65 {
+                    let group = format!("local-group-{n}");
+                    store
+                        .create_group(
+                            agent_access_core::GroupWriteRequest {
+                                group_id: group.clone(),
+                                display_name: None,
+                                description: None,
+                                auto_enroll_new_microsoft_users: false,
+                                agent_token_issuance: Default::default(),
+                                created_by: "admin".into(),
+                            },
+                            &contexts,
+                        )
+                        .unwrap();
+                    store.add_group("alice", &group, "admin").unwrap();
+                }
+            }
+            "unavailable" => {
+                rusqlite::Connection::open(&socket.fixture.store_path).unwrap().execute("UPDATE principal_identity_tokens SET ciphertext = X'00' WHERE principal_id = 'alice'", []).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let (status, body) = socket.raw(LOCAL_REQUEST).await;
+        assert_eq!(
+            status,
+            if expected == "unavailable" { 503 } else { 403 },
+            "{expected}"
+        );
+        assert_eq!(body["error"], expected);
+        assert!(body.get("identityToken").is_none());
+        let records = socket.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0]["providerAudit"]["localOperation"]["outcome"],
+            expected
+        );
+        assert_eq!(
+            records[0]["providerAudit"]["localOperation"]["principalId"],
+            if expected == "no_matching_account" {
+                Value::Null
+            } else {
+                json!("alice")
+            }
+        );
+        assert!(
+            !serde_json::to_string(&records).unwrap().contains(
+                wire_fixture("success.json")["identityToken"]
+                    .as_str()
+                    .unwrap()
+            )
+        );
+        socket.stop().await;
+    }
 }

@@ -1728,6 +1728,82 @@ fn stalled_body() -> (Body, Arc<std::sync::atomic::AtomicBool>) {
     (body, polled)
 }
 
+#[tokio::test]
+async fn caller_without_either_capability_is_refused_before_body_intake_and_charged() {
+    let resolver = resolver_with(LimitsConfig {
+        auth_requests_per_source_per_minute: 3,
+        ..test_limits()
+    })
+    .await;
+    for (number, body) in ["[]", r#"{"key":"x","identityTokenFingerprint":"x"}"#]
+        .into_iter()
+        .enumerate()
+    {
+        let (status, bytes) = resolver
+            .send(resolve_request(
+                &format!("no-capability-malformed-{number}"),
+                &[(CALLER_HEADER, OTHER_CALLER)],
+                body,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["reasonCode"],
+            "broker_caller_access_key_resolution_denied"
+        );
+    }
+    let (body, polled) = stalled_body();
+    let (status, bytes) = resolver
+        .send(resolve_request(
+            "no-capability-unread",
+            &[(CALLER_HEADER, OTHER_CALLER)],
+            body,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["reasonCode"],
+        "broker_caller_access_key_resolution_denied"
+    );
+    assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    let (body, polled) = stalled_body();
+    let (status, _) = resolver
+        .send(resolve_request(
+            "no-capability-rate",
+            &[(CALLER_HEADER, OTHER_CALLER)],
+            body,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        resolver
+            .fixture
+            .state
+            .access_key_resolution_ingress
+            .global_in_flight_requests(),
+        0
+    );
+    for id in [
+        "no-capability-malformed-0",
+        "no-capability-malformed-1",
+        "no-capability-unread",
+        "no-capability-rate",
+    ] {
+        assert!(resolver.records(id).is_empty());
+    }
+    assert_eq!(
+        resolver
+            .resolve_raw(
+                "capable-stored-after-refusals",
+                json!({"key": resolver.alice.key}).to_string()
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
 /// Waits until the Broker is reading the body `polled` belongs to.
 async fn body_is_being_read(polled: &std::sync::atomic::AtomicBool) {
     tokio::time::timeout(Duration::from_secs(10), async {

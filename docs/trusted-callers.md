@@ -90,7 +90,9 @@ what the Broker cannot tie to a stored key, so a lookup for a stored key is
 never refused by it; both are described with the
 [route](http-api.md#access-key-resolution). A configured caller without the
 capability is refused with 403 and counted against its own entry at the
-small number an unauthenticated source has; no refusal on this route spends
+small number an unauthenticated source has. A caller with neither resolution
+capability is refused before its body is read or parsed, using
+`broker_caller_access_key_resolution_denied`; no refusal on this route spends
 a sign-in budget. The route writes no audit records for any outcome.
 
 ### Identity-token resolution

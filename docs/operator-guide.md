@@ -653,15 +653,32 @@ process working directory; parent traversal components (`..`) are refused.
 The server refuses symlink components and unsafe ownership or write permissions; ancestors must belong to root or the
 Broker, with no group/other write access except a root-owned sticky ancestor.
 The final directory must not be group/other writable. Startup never removes a
-preexisting socket path: inspect and remove an abandoned path before restarting.
-Shutdown removes only the socket inode this process created.
+preexisting socket path. Verify no Broker is using it before removing a stale
+socket left by a stopped process, then restart. A preserved systemd runtime
+directory (`RuntimeDirectoryPreserve=restart` or `yes`) can retain such a path
+after a crash. Shutdown removes only the socket inode this process created.
 
-The listener has a 32-connection pool and permits four concurrent blocking
-account lookups. It handles overload refusals serially. It accepts one bodyless
-HTTP/1 request per connection, closes the connection after its response, and
-bounds the head to 8 KiB, 32 headers and five seconds. Response writes have a
-separate five-second bound. These limits are fixed and separate from the public
-HTTP listener’s admission pools.
+The listener permits 32 concurrent connections globally, at most four per kernel
+UID, and four concurrent blocking account lookups. Excess connections for one
+UID are closed immediately. Global connection overload receives a best-effort
+503 response without waiting for request bytes or a slow reader. Connection-level
+accept errors retry immediately. Other accept failures are logged and retried
+with a one-second backoff that shutdown can interrupt.
+
+Each UID may send ten complete requests per fixed one-minute window. Further
+requests receive 429 `rate_limited`, without an operation audit record; one
+`local_socket_uid_rate_limited` warning is logged per window. The first ten
+operations retain their audits, including root and own-UID refusals. The server
+tracks at most 1,024 UID windows, expires idle windows after a minute, and closes
+connections for new UIDs if that bound is full. Idle connections do not consume
+request rate or retain a window after they close.
+
+The listener accepts one bodyless HTTP/1 request per connection, closes it after
+the response, and bounds the head to 8 KiB, 32 headers and five seconds. A head
+that never completes before disconnect, timeout, shutdown or its byte bound
+produces no operation or audit. Response writes have a separate five-second
+bound. These limits are fixed and separate from the public HTTP listener’s
+admission pools.
 
 ### Process limits
 

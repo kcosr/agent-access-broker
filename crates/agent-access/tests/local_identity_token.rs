@@ -109,6 +109,12 @@ fn consumes_the_broker_owned_local_operation_fixtures() {
             "",
             "local credential socket is unavailable\n",
         ),
+        (
+            429,
+            r#"{"error":"rate_limited","message":"Try again later."}"#,
+            "",
+            "too many local credential requests; try again in a minute\n",
+        ),
     ] {
         let (output, _) = run(response(status, body), |_| {});
         assert_eq!(output.status.success(), status == 200);

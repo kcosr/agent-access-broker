@@ -1424,8 +1424,20 @@ alone does not satisfy the effective-grant prerequisite for self-issued
 The local identity-token suites exercise kernel peer credentials separately
 from TCP connection metadata, UID/name round trips, exact username matching,
 user-only retrieval, account-standing refusals, missing inventory, body limits,
-audit outcomes and helper output discipline. Peer tests derive the current OS
-account at run time. Portal `access-roles.spec.ts` checks the **Broker tools**
+audit outcomes and helper output discipline. They also check per-UID connection
+and completed-request limits, bounded limiter state, unaudited incomplete intake,
+accept-error recovery, global overload and forged identity headers on a served
+peer. Peer tests derive the current OS account at run time. The real-executable
+socket smoke covers `serve --local-socket`, production listener wiring, override
+persistence through SIGUSR2 reload, own-UID refusal and shutdown cleanup:
+
+```bash
+cargo test --locked -p agent-access-broker --test local_socket
+```
+
+Its Broker and client share a UID, so successful retrieval and store refusals
+are exercised by the host wire fixtures with a test-only simulated Broker UID,
+not by the production executable smoke. Portal `access-roles.spec.ts` checks the **Broker tools**
 label/help and unchanged revision-bearing writes with mocked HTTP responses;
 `portal.spec.ts` covers the control through its isolated real Broker fixture.
 These tests do not validate deployment mounts or a production OS-account setup.

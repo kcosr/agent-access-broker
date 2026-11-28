@@ -403,8 +403,17 @@ pub(crate) async fn resolve(
     let limits = snapshot.runtime.limits().clone();
     // The caller's credential, before any of the body is read.
     let caller = match snapshot.runtime.authenticate_resolution_caller(&headers) {
-        Ok(caller) => caller,
-        Err(failure) => {
+        Ok(caller) if caller.has_any_capability() => caller,
+        result => {
+            let (failure, caller_name) = match result {
+                Ok(caller) => (
+                    caller
+                        .authorize(ResolutionKind::AccessKey)
+                        .expect_err("caller has no resolution capability"),
+                    Some(caller.name().to_owned()),
+                ),
+                Err(failure) => (failure, None),
+            };
             // A refused caller is refused by this route, within this route's
             // capacity: it takes nothing from the shared pool and spends none
             // of its source's sign-in budget. It is counted in a window of
@@ -415,14 +424,17 @@ pub(crate) async fn resolve(
             crate::observability::record_execution_context_failure(failure.reason_code().as_str());
             let (request_id, source) =
                 crate::router::admission_failure_correlation(&headers, Some(remote));
-            let payer = Payer::Unauthenticated(auth_source_key(&source));
+            let payer = caller_name.as_ref().map_or_else(
+                || Payer::Unauthenticated(auth_source_key(&source)),
+                |name| Payer::WithoutCapability(name.clone()),
+            );
             let refused = Resolution {
                 charge: Charge::new(&state, &limits, payer),
                 snapshot,
                 request_id,
                 broker_request_id: new_broker_request_id(),
                 source,
-                caller: None,
+                caller: caller_name,
             };
             let _permit = match refused.slot() {
                 Ok(permit) => permit,
@@ -452,11 +464,7 @@ pub(crate) async fn resolve(
     crate::observability::record_agent_request_id(&request_id);
     let mut source = snapshot.source_resolver.source_context(remote, &headers);
     source.agent_request_id_generated = Some(!matches!(supplied, Ok(Some(_))));
-    let payer = if caller.has_any_capability() {
-        Payer::Resolver(caller.name().to_string())
-    } else {
-        Payer::WithoutCapability(caller.name().to_string())
-    };
+    let payer = Payer::Resolver(caller.name().to_string());
     let mut resolution = Resolution {
         charge: Charge::new(&state, &limits, payer),
         source,

@@ -832,9 +832,17 @@ run blocking name lookups off async workers under bounded concurrency. Refuse
 UID 0, the Broker’s own UID, configured names, failed lookup and failed UID/name
 round trips. Match the stored username by exact bytes, human users only. Apply
 the shared access-key account-standing checks before retrieving the encrypted
-token; ignore its Enabled/Broker tools and Read-only settings. Audit every outcome
+token; ignore its Enabled/Broker tools and Read-only settings. Cap connections
+at four per kernel UID and complete requests at ten per UID per minute, beside
+the global 32-connection and four-account-lookup caps. Keep UID bookkeeping
+bounded. Close excess connections immediately; answer excess complete requests
+with 429 and one log per UID window, without per-request audit. Incomplete,
+disconnected or timed-out heads are not operations and produce no audit record.
+Audit every admitted complete operation, including root and own-UID refusals,
 with UID, account name, person and outcome when known, never token material, and
-require audit success before release. An absent audit sink or failed append
+require audit success before release. Retry connection-level accept errors
+immediately; log other accept errors and retry with a bounded, shutdown-aware
+backoff. An absent audit sink or failed append
 returns 503 `unavailable` and withholds the token, without adding a configuration
 validation prerequisite. Keep socket request parsing and admission
 bounded. Tests use the process’s current OS account dynamically, never a real
@@ -846,7 +854,9 @@ failure emits only a plain message on stderr and a nonzero exit.
 The same resolution route also accepts exactly `identityTokenFingerprint`, a
 `sha256:` prefix and 64 lowercase hexadecimal characters, gated by the independent
 `allow_identity_token_resolution` caller capability. It requires managed
-identity/store/encryption, not Broker tokens. Check capability for the selected
+identity/store/encryption, not Broker tokens. A caller with neither resolution
+capability is refused before body intake with the access-key capability refusal
+and its existing caller accounting. Otherwise check capability for the selected
 form; both or neither request members are malformed. Active identity-token
 answers contain only `active`, user `subject`, `usernameIncarnation`, `groups`;
 stored inactive answers only `active`, `owner`, `reason`. Unknown is the bare

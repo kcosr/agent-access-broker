@@ -272,12 +272,15 @@ All notable changes to this project are documented in this file.
   `[local_socket]` peer-credential listener with `operations = ["identity_token"]`.
   `agent-access identity-token` returns only the calling OS user’s human identity
   token; UID/name round trips, exact stored usernames and account standing are
-  checked, and every outcome is audited without the secret. Configure a
-  Broker-owned runtime directory and review OS account offboarding before
-  enabling it. All socket settings require restart; `serve --local-socket`
+  checked. Admitted complete operations are audited without the secret;
+  per-UID connection and request bounds reject excess load without audit floods,
+  and incomplete connections write no operation record. Accept failures retry
+  without stopping the Broker. Configure a Broker-owned runtime directory and
+  review OS account offboarding before enabling it. All socket settings require restart; `serve --local-socket`
   overrides its path. The helper’s `--socket` overrides
   `/run/agent-access-broker/local.sock`. See
-  [local operations](docs/operator-guide.md#local-peer-credential-socket).
+  [local operations](docs/operator-guide.md#local-peer-credential-socket), including
+  recovery when a crash leaves a stale socket.
 
 - **Credential resolution.** A trusted caller with the new
   `allow_access_key_resolution` capability asks whose access key a value is with

@@ -4486,6 +4486,7 @@ ignored here too.
 | 403 | `{"error":"<code>","message":"<plain message>"}` |
 | 400 | `{"error":"request_invalid","message":"<plain message>"}` |
 | 503 | `{"error":"unavailable","message":"<plain message>"}` |
+| 429 | `{"error":"rate_limited","message":"<plain message>"}` |
 
 Refusal codes are `os_account_refused`, `os_account_unknown` (failed lookup
 or UID/name round trip), `no_matching_account`, the account-standing reasons
@@ -4493,8 +4494,14 @@ above, and `identity_token_unavailable` for missing inventory. A body or
 malformed request is refused; internal failure, an absent audit sink or a failed
 required audit write is 503 `unavailable`. Configure `[audit]` to use this
 operation.
-Every success and refusal is audited with the UID, account name and person
-when known, and outcome, never the token. A successful audit is required before
+Each UID has at most four concurrent connections and ten complete requests per
+minute; excess connections close immediately and excess complete requests
+return 429 without an operation audit. A connection that ends or times out before
+its complete request head produces no operation audit. See the
+[listener bounds](operator-guide.md#local-peer-credential-socket) for global
+capacity and overload behavior. Every admitted complete operation is audited
+with the UID, account name and person when known, and outcome, never the token;
+this includes root and own-UID refusals. A successful audit is required before
 secret delivery. Responses must not be cached. Use
 [`agent-access identity-token`](cli.md#identity-token) as a credential helper.
 

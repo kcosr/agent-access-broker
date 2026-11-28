@@ -19,6 +19,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::instrument::WithSubscriber;
 
+#[path = "local_socket_limits.rs"]
+mod limits;
+use limits::{UidConnections, UidPermit};
+
 const MAX_CONNECTIONS: usize = 32;
 const MAX_ACCOUNT_LOOKUPS: usize = 4;
 const MAX_HEADERS: usize = 32;
@@ -33,8 +37,12 @@ pub(crate) struct BoundLocalSocket {
     path: SocketPath,
     config: LocalSocketConfig,
     broker_uid: u32,
+    connections: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
     #[cfg(test)]
     accounts: Arc<dyn Accounts>,
+    #[cfg(test)]
+    accept_errors: std::sync::Mutex<std::collections::VecDeque<std::io::Error>>,
 }
 
 struct SocketPath {
@@ -75,8 +83,9 @@ impl BoundLocalSocket {
         // SAFETY: geteuid has no preconditions and reads this process's UID.
         let broker_uid = unsafe { libc::geteuid() };
         validate_directory(parent, broker_uid)?;
-        let listener = UnixListener::bind(path)
-            .context("cannot bind local socket; its path must be unused")?;
+        let listener = UnixListener::bind(path).context(
+            "cannot bind local socket; verify no Broker is using this path, remove any stale socket left by a stopped Broker, then restart; never remove a live socket",
+        )?;
         let meta = std::fs::symlink_metadata(path)?;
         let path = SocketPath {
             path: path.clone(),
@@ -89,8 +98,12 @@ impl BoundLocalSocket {
             path,
             config,
             broker_uid,
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            lookups: Arc::new(Semaphore::new(MAX_ACCOUNT_LOOKUPS)),
             #[cfg(test)]
             accounts: Arc::new(SystemAccounts),
+            #[cfg(test)]
+            accept_errors: std::sync::Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -106,6 +119,25 @@ impl BoundLocalSocket {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_accept_error(self, error: std::io::Error) -> Self {
+        self.accept_errors.lock().unwrap().push_back(error);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_capacity(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        (self.connections.clone(), self.lookups.clone())
+    }
+
+    async fn accept(&self) -> std::io::Result<(UnixStream, tokio::net::unix::SocketAddr)> {
+        #[cfg(test)]
+        if let Some(error) = self.accept_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        self.listener.accept().await
+    }
+
     pub(crate) async fn serve(
         self,
         state: Arc<ReloadableState>,
@@ -113,25 +145,49 @@ impl BoundLocalSocket {
         force: CancellationToken,
     ) -> Result<()> {
         let tasks = TaskTracker::new();
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let lookups = Arc::new(Semaphore::new(MAX_ACCOUNT_LOOKUPS));
+        let connections = self.connections.clone();
+        let lookups = self.lookups.clone();
+        let users = Arc::new(UidConnections::default());
         let mut shutdown = std::pin::pin!(shutdown);
         let stop = force.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
-        let mut failure = None;
         loop {
-            let (stream, _) = tokio::select! {
+            let accepted = tokio::select! {
                 biased;
                 () = &mut shutdown => break,
                 () = stop.cancelled() => break,
-                next = self.listener.accept() => match next {
-                    Ok(connection) => connection,
-                    Err(error) => { failure = Some(error); break; }
-                },
+                next = self.accept() => next,
+            };
+            let (stream, _) = match accepted {
+                Ok(connection) => connection,
+                Err(error) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::warn!(event = "local_socket_accept_failed", error = %error, "local socket accept failed; retrying");
+                        tokio::select! {
+                            biased;
+                            () = &mut shutdown => break,
+                            () = stop.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_secs(1)) => {},
+                        }
+                    }
+                    continue;
+                }
             };
             let uid = stream.peer_cred().ok().map(|credentials| credentials.uid());
-            let permit = connections.clone().try_acquire_owned().ok().map(Arc::new);
-            let saturated = permit.is_none();
+            let Some(user) = users.try_acquire(uid) else {
+                // Excess connections are closed before intake, account lookup,
+                // snapshot retention or audit work.
+                continue;
+            };
+            let Ok(permit) = connections.clone().try_acquire_owned() else {
+                refuse_overload(stream);
+                continue;
+            };
             let context = Arc::new(LocalContext {
                 snapshot: state.active.load_full(),
                 _lease: state.application_owners.register(),
@@ -141,28 +197,22 @@ impl BoundLocalSocket {
                 accounts: self.accounts.clone(),
                 refused: self.config.refused_os_accounts.clone(),
                 lookups: lookups.clone(),
-                permit,
+                _permit: permit,
+                user,
             });
-            let work = serve_connection(stream, context, stop.clone());
-            // Saturation is decided by this acquisition, not another task's
-            // later permit count. Refusal work stays bounded by the accept task.
-            if saturated {
-                work.await;
-            } else {
-                tasks.spawn(work.with_current_subscriber());
-            }
+            tasks.spawn(
+                serve_connection(stream, context, stop.clone(), force.clone())
+                    .with_current_subscriber(),
+            );
         }
         drop(self.listener);
-        if failure.is_some() {
-            stop.cancel();
-        }
+        // Idle or partial heads are not operations. Completed operations keep
+        // their owner and may finish normally unless shutdown is forced.
+        stop.cancel();
         tasks.close();
         tasks.wait().await;
         drop(self.path);
-        match failure {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -315,7 +365,8 @@ struct LocalContext {
     #[cfg(test)]
     accounts: Arc<dyn Accounts>,
     // Held through every detached lookup and its required audit.
-    permit: Option<Arc<OwnedSemaphorePermit>>,
+    _permit: OwnedSemaphorePermit,
+    user: UidPermit,
 }
 
 impl LocalContext {
@@ -325,9 +376,6 @@ impl LocalContext {
             name: None,
             refusal: Some("unavailable"),
         };
-        if self.permit.is_none() {
-            return fallback;
-        }
         let Ok(permit) = self.lookups.clone().try_acquire_owned() else {
             return fallback;
         };
@@ -356,10 +404,16 @@ impl LocalContext {
         // header intake. The owner retains it and capacity through final audit.
         tokio::spawn(
             async move {
-                let peer = self.identify().await;
                 if malformed {
+                    // A malformed operation needs no account-database work.
+                    let peer = Peer {
+                        uid: self.uid,
+                        name: None,
+                        refusal: None,
+                    };
                     return finish(&self.snapshot, &peer, None, Err("request_invalid")).await;
                 }
+                let peer = self.identify().await;
                 if let Some(reason) = peer.refusal {
                     return finish(&self.snapshot, &peer, None, Err(reason)).await;
                 }
@@ -395,59 +449,95 @@ async fn serve_connection(
     mut stream: UnixStream,
     context: Arc<LocalContext>,
     stop: CancellationToken,
+    force: CancellationToken,
 ) {
-    let valid = tokio::select! {
-        result = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)) => matches!(result, Ok(Ok(true))),
-        () = stop.cancelled() => false,
+    let complete = tokio::select! {
+        result = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)) => result.ok().and_then(Result::ok).flatten(),
+        () = stop.cancelled() => None,
     };
-    let owner = context.clone().own_request(!valid);
-    let response = tokio::select! {
-        result = owner => result.unwrap_or_else(|_| refusal("unavailable")),
-        () = stop.cancelled() => return,
+    let Some(valid) = complete else {
+        tracing::debug!(
+            event = "local_socket_request_incomplete",
+            uid = context.uid,
+            "local socket closed before a complete request"
+        );
+        return;
+    };
+    let response = if context.user.allow_request() {
+        let owner = context.clone().own_request(!valid);
+        tokio::select! {
+            result = owner => result.unwrap_or_else(|_| refusal("unavailable")),
+            () = force.cancelled() => return,
+        }
+    } else {
+        refusal("rate_limited")
     };
     // A slow or disconnected reader cannot hold connection capacity forever.
-    // The outcome has already been audited before any response bytes are sent.
+    // An admitted operation has already been audited. Rate refusals deliberately
+    // bypass account/store work and operation audit.
     tokio::select! {
         _ = tokio::time::timeout(REQUEST_TIMEOUT, write_response(&mut stream, response)) => {},
-        () = stop.cancelled() => {},
+        () = force.cancelled() => {},
     }
 }
 
-async fn read_request(stream: &mut UnixStream) -> std::io::Result<bool> {
+async fn read_request(stream: &mut UnixStream) -> std::io::Result<Option<bool>> {
     let mut buffer = [0u8; MAX_REQUEST_BYTES];
     let mut used = 0;
     loop {
         if used == buffer.len() {
-            return Ok(false);
+            return Ok(None);
         }
         let read = stream.read(&mut buffer[used..]).await?;
         if read == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         used += read;
+        if !buffer[..used].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            continue;
+        }
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&buffer[..used]) {
-            Ok(httparse::Status::Partial) => continue,
+            Ok(httparse::Status::Partial) => return Ok(Some(false)),
             Ok(httparse::Status::Complete(end)) => {
-                return Ok(end == used
-                    && request.method == Some("POST")
-                    && request.path == Some("/v1/local/identity-token")
-                    && matches!(request.version, Some(0 | 1))
-                    && !request.headers.iter().any(|header| {
-                        header.name.eq_ignore_ascii_case("transfer-encoding")
-                            || (header.name.eq_ignore_ascii_case("content-length")
-                                && header.value != b"0")
-                    })
-                    && request
-                        .headers
-                        .iter()
-                        .filter(|header| header.name.eq_ignore_ascii_case("content-length"))
-                        .count()
-                        <= 1);
+                return Ok(Some(
+                    end == used
+                        && request.method == Some("POST")
+                        && request.path == Some("/v1/local/identity-token")
+                        && matches!(request.version, Some(0 | 1))
+                        && !request.headers.iter().any(|header| {
+                            header.name.eq_ignore_ascii_case("transfer-encoding")
+                                || (header.name.eq_ignore_ascii_case("content-length")
+                                    && header.value != b"0")
+                        })
+                        && request
+                            .headers
+                            .iter()
+                            .filter(|header| header.name.eq_ignore_ascii_case("content-length"))
+                            .count()
+                            <= 1,
+                ));
             }
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(Some(false)),
         }
+    }
+}
+
+fn refuse_overload(stream: UnixStream) {
+    // This socket remains nonblocking. A small best-effort response is written
+    // without awaiting a client or allocating another worker beyond the global
+    // connection cap; a reader that cannot accept it is simply disconnected.
+    use std::io::Write;
+    let body = br#"{"error":"unavailable","message":"The local identity-token operation is unavailable."}"#;
+    let headers = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if let Ok(mut stream) = stream.into_std() {
+        let _ = stream
+            .write_all(headers.as_bytes())
+            .and_then(|()| stream.write_all(body));
     }
 }
 
@@ -494,11 +584,13 @@ fn refusal(reason: &'static str) -> Response<Body> {
     let status = match reason {
         "request_invalid" => StatusCode::BAD_REQUEST,
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::FORBIDDEN,
     };
     let message = match reason {
         "request_invalid" => "Send a bodyless POST to the local identity-token operation.",
         "unavailable" => "The local identity-token operation is unavailable.",
+        "rate_limited" => "Too many local identity-token requests; try again in a minute.",
         "os_account_refused" => "This OS account may not use the local identity-token operation.",
         "os_account_unknown" => "The OS account could not be identified.",
         "no_matching_account" => "No human account has this OS account name.",

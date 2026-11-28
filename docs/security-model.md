@@ -25,9 +25,11 @@ The optional Linux [local socket](operator-guide.md#local-peer-credential-socket
 returns only the calling OS user’s human identity token, after kernel peer
 credentials, an account-name/UID round trip and account standing are checked.
 Any process running as that OS user can obtain the token; protect the host user
-namespace, runtime directory and OS account lifecycle accordingly. Every outcome
-is audited without the secret. The separate fingerprint-resolution capability
-discloses ownership and groups to a dedicated resolving service; knowledge of a
+namespace, runtime directory and OS account lifecycle accordingly. Per-UID
+connection and completed-request bounds limit one account’s load. Admitted
+complete operations are audited without the secret; incomplete intake and
+rate-limit refusals do not write operation audits. The separate fingerprint-resolution
+capability discloses ownership and groups to a dedicated resolving service; knowledge of a
 fingerprint is sufficient for that lookup, so its caller credential must remain
 private. Neither mechanism changes ordinary Broker invocation authorization.
 

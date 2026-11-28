@@ -133,6 +133,7 @@ fn parse_answer(status: reqwest::StatusCode, body: &[u8]) -> Result<String, &'st
         (403, "group_limit_exceeded") => "the user account exceeds the group limit",
         (403, "identity_token_unavailable") => "the user account has no identity token",
         (400, "request_invalid") => "the local credential request was refused as invalid",
+        (429, "rate_limited") => "too many local credential requests; try again in a minute",
         (503, "unavailable") => UNAVAILABLE,
         _ => return Err(MALFORMED),
     };
