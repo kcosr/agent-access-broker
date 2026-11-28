@@ -1788,17 +1788,23 @@ fn a_key_no_store_holds_costs_one_indexed_read_and_no_write() {
     let now = time(&issued.record.created_at) + Duration::minutes(1);
     // Trace the statements the production resolver actually executes. Explain
     // that captured lookup, rather than a second hand-written query.
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::RefCell;
     thread_local! { static QUERIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
     QUERIES.with(|queries| queries.borrow_mut().clear());
-    store.connection.lock().unwrap().trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event| {
-            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
-                QUERIES.with(|queries| queries.borrow_mut().push(sql.to_string()));
-            }
-        }),
-    );
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    QUERIES.with(|queries| queries.borrow_mut().push(sql.to_string()));
+                }
+            }),
+        )
+        .unwrap();
     // Resolving a well-formed key that no store holds changes nothing in
     // the store, however often it is asked for.
     let unknown = format!("{ACCESS_KEY_PREFIX}{}", "A".repeat(43));
@@ -1830,7 +1836,8 @@ fn a_key_no_store_holds_costs_one_indexed_read_and_no_write() {
         .connection
         .lock()
         .unwrap()
-        .trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     let queries = QUERIES.with(|queries| std::mem::take(&mut *queries.borrow_mut()));
     let selects: Vec<_> = queries
         .iter()
