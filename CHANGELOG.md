@@ -274,9 +274,12 @@ All notable changes to this project are documented in this file.
   token; UID/name round trips, exact stored usernames and account standing are
   checked. Admitted complete operations are audited without the secret;
   per-UID connection and request bounds reject excess load without audit floods,
-  and incomplete connections write no operation record. Accept failures retry
-  without stopping the Broker. Configure a Broker-owned runtime directory and
-  review OS account offboarding before enabling it. All socket settings require restart; `serve --local-socket`
+  and incomplete connections write no operation record. Global connection-pool
+  and UID-table saturation each log at most one secret-free warning per minute.
+  The budgets apply per kernel UID; operators must review multi-UID delegation.
+  Accept failures retry without stopping the Broker. Configure a Broker-owned
+  runtime directory and review OS account offboarding before enabling it. All
+  socket settings require restart; `serve --local-socket`
   overrides its path. The helper’s `--socket` overrides
   `/run/agent-access-broker/local.sock`. See
   [local operations](docs/operator-guide.md#local-peer-credential-socket), including

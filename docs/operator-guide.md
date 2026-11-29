@@ -661,7 +661,8 @@ after a crash. Shutdown removes only the socket inode this process created.
 The listener permits 32 concurrent connections globally, at most four per kernel
 UID, and four concurrent blocking account lookups. Excess connections for one
 UID are closed immediately. Global connection overload receives a best-effort
-503 response without waiting for request bytes or a slow reader. Connection-level
+503 response without waiting for request bytes or a slow reader, with at most one
+`local_socket_connections_full` warning per minute. Connection-level
 accept errors retry immediately. Other accept failures are logged and retried
 with a one-second backoff that shutdown can interrupt.
 
@@ -670,8 +671,19 @@ requests receive 429 `rate_limited`, without an operation audit record; one
 `local_socket_uid_rate_limited` warning is logged per window. The first ten
 operations retain their audits, including root and own-UID refusals. The server
 tracks at most 1,024 UID windows, expires idle windows after a minute, and closes
-connections for new UIDs if that bound is full. Idle connections do not consume
-request rate or retain a window after they close.
+connections for new UIDs without a response if that bound is full, with at most
+one `local_socket_uid_table_full` warning per minute. Existing UIDs retain their
+budgets. These two warnings have independent windows and contain no peer,
+account, request or token values. Neither refusal writes an operation audit.
+Idle connections do not consume request rate or retain a window after they close.
+
+These budgets apply to each kernel UID seen by the Broker, not to each actor or
+login account. An account allowed to connect under multiple host UIDs, including
+delegated subordinate-UID ranges, can consume a separate budget for each UID.
+Such an actor can fill the global connection pool or UID table and deny other
+local users service; its admitted requests can also produce audits across those
+UIDs. Review host UID delegation and local socket reachability before enabling
+this listener. The per-UID bounds do not isolate an actor with several UIDs.
 
 The listener accepts one bodyless HTTP/1 request per connection, closes it after
 the response, and bounds the head to 8 KiB, 32 headers and five seconds. A head

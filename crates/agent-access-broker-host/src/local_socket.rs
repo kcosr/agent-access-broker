@@ -21,7 +21,7 @@ use tracing::instrument::WithSubscriber;
 
 #[path = "local_socket_limits.rs"]
 mod limits;
-use limits::{UidConnections, UidPermit};
+use limits::{ConnectionRefusal, UidConnections, UidPermit, WarningWindow};
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_ACCOUNT_LOOKUPS: usize = 4;
@@ -39,6 +39,7 @@ pub(crate) struct BoundLocalSocket {
     broker_uid: u32,
     connections: Arc<Semaphore>,
     lookups: Arc<Semaphore>,
+    users: Arc<UidConnections>,
     #[cfg(test)]
     accounts: Arc<dyn Accounts>,
     #[cfg(test)]
@@ -100,6 +101,7 @@ impl BoundLocalSocket {
             broker_uid,
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             lookups: Arc::new(Semaphore::new(MAX_ACCOUNT_LOOKUPS)),
+            users: Arc::new(UidConnections::default()),
             #[cfg(test)]
             accounts: Arc::new(SystemAccounts),
             #[cfg(test)]
@@ -130,6 +132,12 @@ impl BoundLocalSocket {
         (self.connections.clone(), self.lookups.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_full_uid_table(self, excluded_uid: u32) -> Self {
+        self.users.fill_windows_except(excluded_uid);
+        self
+    }
+
     async fn accept(&self) -> std::io::Result<(UnixStream, tokio::net::unix::SocketAddr)> {
         #[cfg(test)]
         if let Some(error) = self.accept_errors.lock().unwrap().pop_front() {
@@ -147,7 +155,8 @@ impl BoundLocalSocket {
         let tasks = TaskTracker::new();
         let connections = self.connections.clone();
         let lookups = self.lookups.clone();
-        let users = Arc::new(UidConnections::default());
+        let mut uid_table_warning = WarningWindow::default();
+        let mut connection_warning = WarningWindow::default();
         let mut shutdown = std::pin::pin!(shutdown);
         let stop = force.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
@@ -179,12 +188,27 @@ impl BoundLocalSocket {
                 }
             };
             let uid = stream.peer_cred().ok().map(|credentials| credentials.uid());
-            let Some(user) = users.try_acquire(uid) else {
-                // Excess connections are closed before intake, account lookup,
-                // snapshot retention or audit work.
-                continue;
+            let user = match self.users.try_acquire(uid) {
+                Ok(user) => user,
+                Err(refusal) => {
+                    if refusal == ConnectionRefusal::TableFull && uid_table_warning.should_warn() {
+                        tracing::warn!(
+                            event = "local_socket_uid_table_full",
+                            "local socket UID table is full; connections from new UIDs are closed without an operation audit"
+                        );
+                    }
+                    // Excess connections are closed before intake, account lookup,
+                    // snapshot retention or audit work.
+                    continue;
+                }
             };
             let Ok(permit) = connections.clone().try_acquire_owned() else {
+                if connection_warning.should_warn() {
+                    tracing::warn!(
+                        event = "local_socket_connections_full",
+                        "local socket connection pool is full; excess connections receive a best-effort unavailable response without an operation audit"
+                    );
+                }
                 refuse_overload(stream);
                 continue;
             };

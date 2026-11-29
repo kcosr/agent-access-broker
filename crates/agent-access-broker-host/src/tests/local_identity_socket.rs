@@ -6,6 +6,7 @@ use agent_access_core::LocalSocketConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 fn wire_fixture(name: &str) -> Value {
     serde_json::from_slice(
@@ -41,13 +42,14 @@ impl SocketFixture {
         audit_enabled: bool,
         accounts: Option<Arc<dyn crate::local_socket::Accounts>>,
     ) -> Self {
-        Self::start_options(allow_current_user, audit_enabled, accounts, None).await
+        Self::start_options(allow_current_user, audit_enabled, accounts, None, false).await
     }
     async fn start_options(
         allow_current_user: bool,
         audit_enabled: bool,
         accounts: Option<Arc<dyn crate::local_socket::Accounts>>,
         accept_error: Option<std::io::Error>,
+        full_uid_table: bool,
     ) -> Self {
         let fixture = browser_rate_fixture_with(test_limits(), |config| {
             if !audit_enabled {
@@ -92,17 +94,26 @@ impl SocketFixture {
             Some(error) => socket.with_test_accept_error(error),
             None => socket,
         };
+        let socket = if full_uid_table {
+            socket.with_test_full_uid_table(uid)
+        } else {
+            socket
+        };
         let (connections, lookups) = socket.test_capacity();
         let (shutdown, wait) = tokio::sync::oneshot::channel();
         let state = fixture.state.clone();
         let force = CancellationToken::new();
-        let task = tokio::spawn(socket.serve(
-            state,
-            async {
-                let _ = wait.await;
-            },
-            force.clone(),
-        ));
+        let task = tokio::spawn(
+            socket
+                .serve(
+                    state,
+                    async {
+                        let _ = wait.await;
+                    },
+                    force.clone(),
+                )
+                .in_current_span(),
+        );
         Self {
             fixture,
             _directory: directory,
@@ -464,6 +475,7 @@ async fn socket_accept_errors_retry_without_stopping_the_listener() {
         true,
         None,
         Some(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        false,
     )
     .await;
     let (status, body) = tokio::time::timeout(Duration::from_secs(5), socket.raw(LOCAL_REQUEST))
@@ -568,7 +580,8 @@ async fn completed_refusals_are_rate_limited_per_uid_without_additional_audits()
 
 #[tokio::test]
 async fn global_connection_overload_does_not_wait_for_a_request_or_write_an_audit() {
-    let socket = SocketFixture::start(true).await;
+    let captured = install_trace_capture().start();
+    let socket = captured.run(SocketFixture::start(true)).await;
     assert_eq!(socket.connections.available_permits(), 32);
     let held = socket
         .connections
@@ -577,15 +590,64 @@ async fn global_connection_overload_does_not_wait_for_a_request_or_write_an_audi
         .await
         .unwrap();
     // No request bytes: overload must not enter the five-second intake path.
-    let (status, body) = tokio::time::timeout(Duration::from_secs(1), socket.raw(b""))
-        .await
-        .unwrap();
-    assert_eq!(status, 503);
-    assert_eq!(body, wire_fixture("unavailable.json"));
+    for _ in 0..5 {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(1), socket.raw(b""))
+            .await
+            .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(body, wire_fixture("unavailable.json"));
+    }
     assert!(socket.records().is_empty());
     assert_eq!(socket.fixture.state.application_owners.count(), 0);
+    let warnings = captured
+        .take_events()
+        .into_iter()
+        .filter(|event| event["event"] == "local_socket_connections_full")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        [json!({
+            "level": "WARN",
+            "event": "local_socket_connections_full",
+            "message": "local socket connection pool is full; excess connections receive a best-effort unavailable response without an operation audit"
+        })],
+        "one fixed-text warning, with no peer, account, request or secret fields"
+    );
     drop(held);
     assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
+    socket.stop().await;
+}
+
+#[tokio::test]
+async fn full_uid_table_closes_new_peers_before_intake_and_warns_once_without_audit() {
+    let captured = install_trace_capture().start();
+    let socket = captured
+        .run(SocketFixture::start_options(true, true, None, None, true))
+        .await;
+    // Seeded windows belong to 1,024 other UIDs. These real connections still
+    // use kernel peer credentials, without a request head or account lookup.
+    for _ in 0..5 {
+        assert_closed_without_response(&socket.path).await;
+    }
+    assert_eq!(socket.connections.available_permits(), 32);
+    assert_eq!(socket.lookups.available_permits(), 4);
+    assert_eq!(socket.fixture.state.application_owners.count(), 0);
+    assert!(socket.records().is_empty());
+    assert!(!socket.task.as_ref().unwrap().is_finished());
+    let warnings = captured
+        .take_events()
+        .into_iter()
+        .filter(|event| event["event"] == "local_socket_uid_table_full")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        [json!({
+            "level": "WARN",
+            "event": "local_socket_uid_table_full",
+            "message": "local socket UID table is full; connections from new UIDs are closed without an operation audit"
+        })],
+        "one fixed-text warning, with no peer, account, request or secret fields"
+    );
     socket.stop().await;
 }
 

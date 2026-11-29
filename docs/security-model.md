@@ -25,8 +25,15 @@ The optional Linux [local socket](operator-guide.md#local-peer-credential-socket
 returns only the calling OS user’s human identity token, after kernel peer
 credentials, an account-name/UID round trip and account standing are checked.
 Any process running as that OS user can obtain the token; protect the host user
-namespace, runtime directory and OS account lifecycle accordingly. Per-UID
-connection and completed-request bounds limit one account’s load. Admitted
+namespace, runtime directory and OS account lifecycle accordingly. Connection
+and completed-request budgets apply per kernel UID seen by the Broker. An actor
+that can connect under multiple host UIDs, including a delegated subordinate-UID
+range, can consume multiple budgets, fill the global connection pool or UID table
+and deny other local users service. Its admitted requests can also produce audits
+across those UIDs. Review host UID delegation and socket reachability; these
+bounds do not isolate actors with multiple UIDs. Global connection-pool and
+UID-table saturation each emit at most one fixed-text warning per minute,
+without peer, account, request or token values. Admitted
 complete operations are audited without the secret; incomplete intake and
 rate-limit refusals do not write operation audits. The separate fingerprint-resolution
 capability discloses ownership and groups to a dedicated resolving service; knowledge of a

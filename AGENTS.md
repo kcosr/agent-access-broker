@@ -836,8 +836,13 @@ token; ignore its Enabled/Broker tools and Read-only settings. Cap connections
 at four per kernel UID and complete requests at ten per UID per minute, beside
 the global 32-connection and four-account-lookup caps. Keep UID bookkeeping
 bounded. Close excess connections immediately; answer excess complete requests
-with 429 and one log per UID window, without per-request audit. Incomplete,
-disconnected or timed-out heads are not operations and produce no audit record.
+with 429 and one log per UID window, without per-request audit. A full global
+connection pool returns a best-effort 503; a full UID table closes the connection
+without a response. Warn at most once per condition per minute using fixed-size
+state and no peer, account, request or secret fields. Per-UID budgets do not
+isolate an actor with multiple host UIDs, including delegated subordinate-UID
+ranges. Incomplete, disconnected or timed-out heads are not operations and
+produce no audit record.
 Audit every admitted complete operation, including root and own-UID refusals,
 with UID, account name, person and outcome when known, never token material, and
 require audit success before release. Retry connection-level accept errors

@@ -11,6 +11,30 @@ const MAX_UID_WINDOWS: usize = 1024;
 #[derive(Default)]
 pub(super) struct UidConnections(Mutex<HashMap<Option<u32>, Entry>>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ConnectionRefusal {
+    UidFull,
+    TableFull,
+}
+
+/// Fixed-size warning state; rejected connections never allocate log buckets.
+#[derive(Default)]
+pub(super) struct WarningWindow(Option<Instant>);
+
+impl WarningWindow {
+    pub(super) fn should_warn(&mut self) -> bool {
+        self.should_warn_at(Instant::now())
+    }
+
+    fn should_warn_at(&mut self, now: Instant) -> bool {
+        if self.0.is_some_and(|last| now.duration_since(last) < WINDOW) {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     connections: usize,
@@ -33,11 +57,18 @@ impl Entry {
 }
 
 impl UidConnections {
-    pub(super) fn try_acquire(self: &Arc<Self>, uid: Option<u32>) -> Option<UidPermit> {
+    pub(super) fn try_acquire(
+        self: &Arc<Self>,
+        uid: Option<u32>,
+    ) -> Result<UidPermit, ConnectionRefusal> {
         self.try_acquire_at(uid, Instant::now())
     }
 
-    fn try_acquire_at(self: &Arc<Self>, uid: Option<u32>, now: Instant) -> Option<UidPermit> {
+    fn try_acquire_at(
+        self: &Arc<Self>,
+        uid: Option<u32>,
+        now: Instant,
+    ) -> Result<UidPermit, ConnectionRefusal> {
         let mut entries = self
             .0
             .lock()
@@ -47,17 +78,28 @@ impl UidConnections {
             entry.connections > 0 || entry.window.is_some()
         });
         if entries.len() == MAX_UID_WINDOWS && !entries.contains_key(&uid) {
-            return None;
+            return Err(ConnectionRefusal::TableFull);
         }
         let entry = entries.entry(uid).or_default();
         if entry.connections == CONNECTIONS_PER_UID {
-            return None;
+            return Err(ConnectionRefusal::UidFull);
         }
         entry.connections += 1;
-        Some(UidPermit {
+        Ok(UidPermit {
             limits: Arc::clone(self),
             uid,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fill_windows_except(self: &Arc<Self>, excluded_uid: u32) {
+        for uid in (0..=MAX_UID_WINDOWS as u32)
+            .filter(|uid| *uid != excluded_uid)
+            .take(MAX_UID_WINDOWS)
+        {
+            assert!(self.try_acquire(Some(uid)).unwrap().allow_request());
+        }
+        assert_eq!(self.0.lock().unwrap().len(), MAX_UID_WINDOWS);
     }
 }
 
@@ -126,10 +168,13 @@ mod tests {
         let mut first = (0..CONNECTIONS_PER_UID)
             .map(|_| limits.try_acquire(Some(1)).unwrap())
             .collect::<Vec<_>>();
-        assert!(limits.try_acquire(Some(1)).is_none());
+        assert!(matches!(
+            limits.try_acquire(Some(1)),
+            Err(ConnectionRefusal::UidFull)
+        ));
         let other = limits.try_acquire(Some(2)).unwrap();
         drop(first.pop());
-        assert!(limits.try_acquire(Some(1)).is_some());
+        assert!(limits.try_acquire(Some(1)).is_ok());
         drop(first);
         drop(other);
         assert!(
@@ -146,11 +191,10 @@ mod tests {
             let permit = limits.try_acquire_at(Some(uid), now).unwrap();
             assert!(permit.allow_request_at(now));
         }
-        assert!(
-            limits
-                .try_acquire_at(Some(MAX_UID_WINDOWS as u32), now)
-                .is_none()
-        );
+        assert!(matches!(
+            limits.try_acquire_at(Some(MAX_UID_WINDOWS as u32), now),
+            Err(ConnectionRefusal::TableFull)
+        ));
         let permit = limits.try_acquire_at(Some(0), now).unwrap();
         for _ in 1..REQUESTS_PER_WINDOW {
             assert!(permit.allow_request_at(now));
@@ -163,5 +207,22 @@ mod tests {
             .unwrap();
         assert_eq!(limits.0.lock().unwrap().len(), 2);
         assert!(other.allow_request_at(now + WINDOW));
+    }
+
+    #[test]
+    fn overload_warnings_have_independent_bounded_one_minute_windows() {
+        let now = Instant::now();
+        let mut connections = WarningWindow::default();
+        let mut table = WarningWindow::default();
+        assert!(connections.should_warn_at(now));
+        assert!(table.should_warn_at(now + Duration::from_secs(1)));
+        for _ in 0..100 {
+            assert!(!connections.should_warn_at(now + WINDOW - Duration::from_nanos(1)));
+            assert!(!table.should_warn_at(now + WINDOW));
+        }
+        assert!(connections.should_warn_at(now + WINDOW));
+        assert!(!connections.should_warn_at(now + WINDOW));
+        assert!(table.should_warn_at(now + WINDOW + Duration::from_secs(1)));
+        assert!(!table.should_warn_at(now + WINDOW + Duration::from_secs(1)));
     }
 }
