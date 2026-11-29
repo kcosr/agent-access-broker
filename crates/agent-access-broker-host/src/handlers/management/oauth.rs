@@ -9,7 +9,8 @@ use super::connections;
 use crate::state::AppState;
 use agent_access_core::{
     BrokerRuntime, IdentityContext, OAuthBinding, OAuthConnectIntent, OAuthConnection,
-    OAuthConnectionStatus, OAuthError, OAuthManagementAdmission, OAuthReturnPath, RemoteRevocation,
+    OAuthConnectionStatus, OAuthError, OAuthManagementAdmission, OAuthReturnPath, ObjectOnly,
+    RemoteRevocation,
 };
 use agent_access_provider::{CorrelationContext, ReasonCode, host::with_correlation_context};
 use axum::Json;
@@ -507,7 +508,7 @@ pub(crate) async fn connect(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<ConnectBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<ConnectBody>>,
 ) -> Response {
     let operation = "oauth.connections.connect";
     let context = match browser_context(&state, remote, &headers, operation).await {

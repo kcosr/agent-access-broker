@@ -3035,6 +3035,10 @@ error responses use `ManagementEnvelope`.
 Management successes return HTTP 200. There is no 201 or 204: created
 principals, tokens, and credentials all return 200.
 
+Management request bodies, and the login and password-change bodies, are
+JSON objects: an array of the members' values in order gets the route's usual
+invalid-body answer.
+
 ### Management audit
 
 Every management call is audited, including denials and failures, except

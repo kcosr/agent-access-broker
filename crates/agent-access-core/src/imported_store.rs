@@ -955,8 +955,12 @@ fn preview(conn: &Connection, service: &str) -> Result<Option<ImportedPreview>, 
         )
         .optional()
         .map_err(sql_unavailable)?;
-    json.map(|v| serde_json::from_str(&v).map_err(|_| invalid_data()))
-        .transpose()
+    json.map(|v| {
+        serde_json::from_str(&v)
+            .map(|crate::ObjectOnly(preview)| preview)
+            .map_err(|_| invalid_data())
+    })
+    .transpose()
 }
 /// The imported-service columns of a schema. A structural validator of an
 /// earlier migration runs before later migrations add columns, so it reads
@@ -1055,13 +1059,13 @@ fn service_record_at(
     };
     let accepted_metadata = accepted_metadata
         .map(|json| {
-            let metadata: ImportedServiceMetadata =
+            let crate::ObjectOnly(metadata): crate::ObjectOnly<ImportedServiceMetadata> =
                 serde_json::from_str(&json).map_err(|_| invalid_data())?;
             metadata.validate().map_err(|_| invalid_data())?;
             Ok::<_, ManagedStoreError>(metadata)
         })
         .transpose()?;
-    let definition: ImportedServiceDefinition =
+    let crate::ObjectOnly(definition): crate::ObjectOnly<ImportedServiceDefinition> =
         serde_json::from_str(&definition).map_err(|_| invalid_data())?;
     // Evolving adapter/config validation must not make retained records unreadable.
     // The runtime marks unsupported records unavailable; administrators can retire them.
@@ -1084,7 +1088,9 @@ fn service_record_at(
         .into_iter()
         .map(|(definition, status, version, definition_hash)| {
             Ok(ImportedActionRecord {
-                definition: serde_json::from_str(&definition).map_err(|_| invalid_data())?,
+                definition: serde_json::from_str(&definition)
+                    .map(|crate::ObjectOnly(definition)| definition)
+                    .map_err(|_| invalid_data())?,
                 status: serde_json::from_value(Value::String(status))
                     .map_err(|_| invalid_data())?,
                 version,

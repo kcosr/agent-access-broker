@@ -81,7 +81,7 @@ pub use network::{
 };
 pub use node_identity::*;
 pub use oauth::*;
-pub use object_only::object_only;
+pub use object_only::{ObjectOnly, object_only};
 pub use resource_policy::*;
 pub use runtime::*;
 pub use state_lock::*;
@@ -245,8 +245,9 @@ impl AgentInvokeTokenCaveats {
     }
 
     fn parse(scopes: &serde_json::Value) -> Result<Self, AgentInvokeTokenCaveatError> {
-        let wire = serde_json::from_value::<AgentInvokeTokenCaveatsWire>(scopes.clone())
-            .map_err(|error| AgentInvokeTokenCaveatError::Malformed(error.to_string()))?;
+        let ObjectOnly(wire) =
+            serde_json::from_value::<ObjectOnly<AgentInvokeTokenCaveatsWire>>(scopes.clone())
+                .map_err(|error| AgentInvokeTokenCaveatError::Malformed(error.to_string()))?;
         let mut caveats = Self {
             read_only: wire.read_only,
             allowed_services: wire.allowed_services,
@@ -395,17 +396,18 @@ struct AgentInvokeTokenCaveatsWire {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct AgentTokenServiceRestrictionWire {
     actions: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_present_selection")]
     resources: Option<ResourceSelection>,
 }
+deserialize_object_only!(AgentTokenServiceRestrictionWire);
 
 fn deserialize_present_selection<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<ResourceSelection>, D::Error> {
-    ResourceSelection::deserialize(deserializer).map(Some)
+    crate::object_only(deserializer).map(Some)
 }
 
 fn deserialize_present_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>

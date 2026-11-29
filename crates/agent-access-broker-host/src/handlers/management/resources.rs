@@ -14,8 +14,8 @@ use super::policy::{
 use crate::state::{AppState, ReloadableState};
 use agent_access_core::{
     AgentInvokeTokenCaveats, CreateResourceGroupRequest, CreateResourceRequest,
-    DeleteResourceRequest, ExecutionContext, PatchResourceGroupRequest, PatchResourceRequest,
-    PolicyReadScope, ResourceSelection,
+    DeleteResourceRequest, ExecutionContext, ObjectOnly, PatchResourceGroupRequest,
+    PatchResourceRequest, PolicyReadScope, ResourceSelection,
 };
 use agent_access_provider::{ReasonCode, ResourceAttributes, ResourceSelector, ResourceType};
 use axum::body::Bytes;
@@ -137,8 +137,8 @@ async fn parse_resource_json_body<T: serde::de::DeserializeOwned>(
     operation: &str,
     body: Bytes,
 ) -> Result<T, Box<Response>> {
-    match serde_json::from_slice(&body) {
-        Ok(body) => Ok(body),
+    match serde_json::from_slice::<ObjectOnly<T>>(&body) {
+        Ok(ObjectOnly(body)) => Ok(body),
         Err(_) => Err(Box::new(
             management_context_error_response(
                 context,
@@ -964,6 +964,7 @@ struct PolicyEffectiveAccessBody {
     credential_mode: String,
     actions: Vec<String>,
     execution_contexts: Vec<ExecutionContext>,
+    #[serde(deserialize_with = "agent_access_core::object_only")]
     resources: ResourceSelection,
 }
 pub(crate) async fn admin_policy_effective_access(

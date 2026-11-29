@@ -1314,7 +1314,9 @@ fn decrypt_flow_payload(
             },
         )
         .map_err(|_| ())?;
-    let payload: EncryptedFlowPayload = serde_json::from_slice(&plaintext).map_err(|_| ())?;
+    let agent_access_core::ObjectOnly(payload): agent_access_core::ObjectOnly<
+        EncryptedFlowPayload,
+    > = serde_json::from_slice(&plaintext).map_err(|_| ())?;
     if !valid_secret(&payload.nonce) || !valid_secret(&payload.verifier) {
         return Err(());
     }

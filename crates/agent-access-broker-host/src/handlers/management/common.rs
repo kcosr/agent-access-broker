@@ -137,8 +137,9 @@ pub(super) struct AgentTokenIssueBody {
     pub(super) service_restrictions: Option<BTreeMap<String, AgentTokenServiceRestrictionBody>>,
 }
 
+/// A restriction is an object: an array of its members in order is not one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AgentTokenServiceRestrictionBody {
     pub(super) actions: Vec<String>,
     #[serde(
@@ -148,6 +149,14 @@ pub(super) struct AgentTokenServiceRestrictionBody {
     )]
     pub(super) resources: Option<ResourceSelection>,
 }
+agent_access_core::deserialize_object_only!(AgentTokenServiceRestrictionBody);
+
+impl Serialize for AgentTokenServiceRestrictionBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The inherent function of the `remote = "Self"` derive.
+        AgentTokenServiceRestrictionBody::serialize(self, serializer)
+    }
+}
 
 fn deserialize_token_resources<'de, D>(
     deserializer: D,
@@ -155,7 +164,7 @@ fn deserialize_token_resources<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    ResourceSelection::deserialize(deserializer).map(Some)
+    agent_access_core::object_only(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Copy)]

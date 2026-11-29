@@ -2727,6 +2727,35 @@ fn agent_invoke_caveats_require_an_explicit_boolean_read_only_ceiling() {
 }
 
 #[test]
+fn agent_invoke_caveats_and_their_restrictions_are_objects_only() {
+    let restrictions = |restriction| {
+        serde_json::json!({"readOnly": true, "allowedServices": ["fake"],
+            "allowedExecutionContexts": ["default"],
+            "serviceRestrictions": {"fake": restriction}})
+    };
+    assert!(
+        AgentInvokeTokenCaveats::parse_stored(&restrictions(
+            serde_json::json!({"actions": ["read"], "resources": {"resourceIds": ["item"]}})
+        ))
+        .is_ok()
+    );
+    for positional in [
+        serde_json::json!([true, ["fake"], ["default"]]),
+        restrictions(serde_json::json!([["read"]])),
+        restrictions(serde_json::json!({"actions": ["read"], "resources": [["item"]]})),
+    ] {
+        assert!(
+            AgentInvokeTokenCaveats::parse_stored(&positional).is_err(),
+            "{positional}"
+        );
+        assert!(
+            AgentInvokeTokenCaveats::parse_issuance(&positional, None).is_err(),
+            "{positional}"
+        );
+    }
+}
+
+#[test]
 fn stored_agent_invoke_caveats_require_context_binding() {
     assert!(
         AgentInvokeTokenCaveats::parse_stored(

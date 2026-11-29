@@ -9,6 +9,7 @@ use crate::state::AppState;
 use agent_access_core::{
     ManagedStoreError, MicrosoftEnrollmentCancelRequest, MicrosoftEnrollmentCreate,
     MicrosoftEnrollmentCreateRequest, MicrosoftEnrollmentRecord, MicrosoftEnrollmentUpdateRequest,
+    ObjectOnly,
 };
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, RawQuery, State};
@@ -101,7 +102,7 @@ pub(crate) async fn create(
     Path(principal): Path<String>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<MicrosoftEnrollmentCreate>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<MicrosoftEnrollmentCreate>>,
 ) -> Response {
     write(state, principal, remote, headers, Mutation::Create(body)).await
 }
@@ -111,7 +112,7 @@ pub(crate) async fn update(
     Path(principal): Path<String>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<UpdateBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<UpdateBody>>,
 ) -> Response {
     write(state, principal, remote, headers, Mutation::Update(body)).await
 }

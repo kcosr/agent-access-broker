@@ -8499,7 +8499,7 @@ fn policy_grant_from_row(
     let actions = serde_json::from_str(&row.actions_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
     })?;
-    let resources = serde_json::from_str(&row.resources_json).map_err(|_| {
+    let crate::ObjectOnly(resources) = serde_json::from_str(&row.resources_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant resource scopes are malformed".to_string())
     })?;
     Ok(ManagedPolicyGrantRecord {

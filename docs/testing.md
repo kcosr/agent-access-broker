@@ -169,6 +169,11 @@ from text and from a value tree, and host
 sends the positional forms, nested and at the root, to the principal access
 PATCH and to group create and update and checks that nothing changed. The
 resolution request has its own cases in `tests::access_key_resolve`.
+Host `tests::object_bodies` sends the positional form of its body to every
+other management route and to sign-in and password change, at the root and
+for token restrictions and resource selections, and checks that each is
+refused with the route's usual invalid-body answer and changes nothing; it
+also refuses a positional audit list cursor and positional cursor filters.
 `tests::access_key_types_and_account_usernames_validate_their_settings_and_prerequisites`
 and `tests::access_key_resolution_capability_and_limits_validate` check that an
 access key type, a username setting and the resolution capability are each

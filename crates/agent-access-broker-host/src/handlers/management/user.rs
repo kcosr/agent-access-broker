@@ -13,7 +13,7 @@ use crate::handlers::management::credentials::{
     verify_connection_credential,
 };
 use crate::state::AppState;
-use agent_access_core::SelfAgentTokenIssueRequest;
+use agent_access_core::{ObjectOnly, SelfAgentTokenIssueRequest};
 use agent_access_provider::ReasonCode;
 use axum::Json;
 use axum::body::Bytes;
@@ -132,8 +132,8 @@ pub(crate) async fn user_token_issue(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    let body = match serde_json::from_value::<AgentTokenIssueBody>(raw_body) {
-        Ok(body) => body,
+    let body = match serde_json::from_value::<ObjectOnly<AgentTokenIssueBody>>(raw_body) {
+        Ok(ObjectOnly(body)) => body,
         Err(error) => {
             return management_context_error_response(
                 &context,
@@ -696,7 +696,7 @@ pub(crate) async fn user_credentials_put(
     Path(connection): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<CredentialPutBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<CredentialPutBody>>,
 ) -> impl IntoResponse {
     let operation = "credentials.put";
     let context = match personal_context(&state, remote_addr, &headers, operation).await {

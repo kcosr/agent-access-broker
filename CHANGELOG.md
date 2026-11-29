@@ -890,10 +890,12 @@ All notable changes to this project are documented in this file.
   with a prompt to copy it by hand.
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
 
-- **The principal access and group request bodies are JSON objects only.**
-  `PATCH /v1/admin/principals/{principal}/access`, `POST /v1/admin/groups`
-  and `PATCH /v1/admin/groups/{group}` no longer read a JSON array as the
-  body's members in order; send the documented object.
+- **Management and sign-in request bodies are JSON objects only.** Every
+  management body, the local sign-in and password-change bodies, and the
+  token restrictions, import selections and resource selections inside them
+  no longer read a JSON array as the members in order; send the documented
+  object. An array gets the route's usual invalid-body answer. Audit list
+  cursors are read from objects only too.
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
 
 - **Dependency upgrades clear published security advisories.** Updated bundled

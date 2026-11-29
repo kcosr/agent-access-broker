@@ -500,7 +500,11 @@ where
     let stored = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
     Ok(stored
         .into_iter()
-        .filter_map(|(state, flow)| Some((state, serde_json::from_value::<Flow>(flow).ok()?)))
+        .filter_map(|(state, flow)| {
+            let crate::ObjectOnly(flow): crate::ObjectOnly<Flow> =
+                serde_json::from_value(flow).ok()?;
+            Some((state, flow))
+        })
         .collect())
 }
 

@@ -694,7 +694,10 @@ principal access and group bodies that carry them, the principal create and
 profile PATCH bodies (whose email names or renames a person), the
 agent-token issuance settings beside them, every body of the
 account-username and access-key routes, and the `[access_key_types.<id>]`,
-`[usernames]`, trusted-caller and limits tables are read this way. The role and
+`[usernames]`, trusted-caller and limits tables are read this way. Every
+other management or sign-in body is read as `Json<ObjectOnly<T>>` or through
+`ObjectOnly`, and so is the root of every document the Broker stores and
+reads back. The role and
 the agent-token issuance mode in those bodies, and the trusted-caller transport and context
 mode, are read from strings only. Give
 every new body or stored document the same treatment and a test that sends

@@ -20,7 +20,7 @@ use agent_access_core::{
     BrokerTokenRecord, DEFAULT_EXECUTION_CONTEXT, EffectiveGroupMembershipRecord,
     ExternalGroupBindingCreateRequest, GroupAccessKeyTypes, GroupMemberRecord, GroupPatchRequest,
     GroupRecord, GroupWriteRequest, IdentityContext, LocalPasswordWriteRequest, LoginMethodRecord,
-    ManagedPolicyGrantRecord, ManagedStoreError, OidcLoginMethodLinkRequest,
+    ManagedPolicyGrantRecord, ManagedStoreError, ObjectOnly, OidcLoginMethodLinkRequest,
     OidcMembershipRenewalRecord, PrincipalAccessPatchRequest, PrincipalPatchRequest,
     PrincipalRecord, PrincipalRole, PrincipalWriteRequest, RightGrantRequest,
     broker_token_ttl_options_allow_never, broker_token_ttl_options_allow_ttl,
@@ -1184,7 +1184,7 @@ pub(crate) async fn admin_groups_create(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<GroupCreateBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<GroupCreateBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.groups.create";
     let context = match management_context(
@@ -1267,7 +1267,7 @@ pub(crate) async fn admin_groups_patch(
     Path(group): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<GroupPatchBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<GroupPatchBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.groups.patch";
     let context = match management_context(
@@ -1513,7 +1513,7 @@ pub(crate) async fn admin_external_group_binding_create(
     Path(group): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<ExternalGroupBindingCreateBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<ExternalGroupBindingCreateBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.groups.external_group_bindings.create";
     let context = match management_context(
@@ -1562,7 +1562,7 @@ pub(crate) async fn admin_external_group_binding_patch(
     Path((group, binding)): Path<(String, String)>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<ExternalGroupBindingPatchBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<ExternalGroupBindingPatchBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.groups.external_group_bindings.patch";
     let context = match management_context(
@@ -1750,7 +1750,7 @@ pub(crate) async fn admin_principals_create(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<PrincipalCreateBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<PrincipalCreateBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.create";
     let context = match management_context(
@@ -2142,7 +2142,7 @@ pub(crate) async fn admin_principals_patch(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<PrincipalPatchBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<PrincipalPatchBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.patch";
     let context = match management_context(
@@ -2242,7 +2242,7 @@ pub(crate) async fn admin_principal_access_patch(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<PrincipalAccessBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<PrincipalAccessBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.access.patch";
     let context = match management_context(
@@ -2524,7 +2524,7 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<MicrosoftOidcLinkBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<MicrosoftOidcLinkBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.login_methods.oidc.microsoft.link";
     let context = match management_context(
@@ -2624,7 +2624,7 @@ pub(crate) async fn admin_principal_local_password_reset(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<LocalPasswordResetBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<LocalPasswordResetBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.local_password.reset";
     let context = match management_context(
@@ -2694,7 +2694,7 @@ pub(crate) async fn admin_principal_local_password_enable(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<LocalPasswordEnableBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<LocalPasswordEnableBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.local_password.enable";
     let context = match management_context(
@@ -2886,7 +2886,7 @@ pub(crate) async fn admin_rights_grant(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<RightGrantBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<RightGrantBody>>,
 ) -> impl IntoResponse {
     let operation = crate::handlers::management::audit_actions::ADMIN_RIGHTS_GRANT;
     let context = match management_context(
@@ -2986,7 +2986,7 @@ pub(crate) async fn admin_principal_token_issue(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<TokenIssueBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<TokenIssueBody>>,
 ) -> impl IntoResponse {
     let operation = super::audit_actions::ADMIN_TOKENS_ISSUE;
     let context = match management_context(
@@ -3309,8 +3309,8 @@ pub(crate) async fn admin_principal_agent_token_issue(
     if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
         return *response;
     }
-    let body = match serde_json::from_value::<AgentTokenIssueBody>(raw_body) {
-        Ok(body) => body,
+    let body = match serde_json::from_value::<ObjectOnly<AgentTokenIssueBody>>(raw_body) {
+        Ok(ObjectOnly(body)) => body,
         Err(error) => {
             return management_context_error_response(
                 &context,
@@ -3943,7 +3943,7 @@ pub(crate) async fn admin_principal_credential_put(
     Path((principal, connection)): Path<(String, String)>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<CredentialPutBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<CredentialPutBody>>,
 ) -> impl IntoResponse {
     let operation = crate::handlers::management::audit_actions::ADMIN_CREDENTIALS_PUT;
     let context = match management_context(
@@ -4213,7 +4213,7 @@ pub(crate) async fn admin_credentials_rewrap(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<RewrapBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<RewrapBody>>,
 ) -> impl IntoResponse {
     let operation = "admin.credentials.rewrap";
     let context = match management_context(

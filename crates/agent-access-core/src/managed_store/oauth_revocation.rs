@@ -194,8 +194,9 @@ fn decrypt(
             },
         )
         .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
-    let material: RevocationMaterial = serde_json::from_slice(&plaintext)
-        .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
+    let crate::ObjectOnly(material): crate::ObjectOnly<RevocationMaterial> =
+        serde_json::from_slice(&plaintext)
+            .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
     if !material.well_formed() {
         return Err(ManagedStoreError::CredentialDecryptFailed);
     }

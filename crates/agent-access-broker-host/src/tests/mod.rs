@@ -111,6 +111,7 @@ mod membership_renewal;
 mod microsoft_enrollments;
 mod microsoft_oidc;
 mod oauth;
+mod object_bodies;
 mod openapi_gateway;
 mod principal_access;
 mod rate_wait;

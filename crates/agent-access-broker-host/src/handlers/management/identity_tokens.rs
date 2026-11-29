@@ -2,7 +2,9 @@ use super::admin::deserialize_present;
 use super::common::*;
 use super::identity_access::{committed_identity_mutation, invalid_input, parse_body};
 use crate::state::AppState;
-use agent_access_core::{IdentityTokenMetadata, IdentityTokenSettingsUpdate, ManagedStoreError};
+use agent_access_core::{
+    IdentityTokenMetadata, IdentityTokenSettingsUpdate, ManagedStoreError, ObjectOnly,
+};
 use axum::{
     Json,
     body::Bytes,
@@ -162,7 +164,7 @@ pub(crate) async fn set(
     Path(principal): Path<String>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<TokenBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<TokenBody>>,
 ) -> Response {
     execute(state, principal, remote, headers, "set", Some(body.token)).await
 }

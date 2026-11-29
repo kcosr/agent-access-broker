@@ -10,9 +10,9 @@ use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
     AuditRecord, BrokerConfig, BrokerTokenClass, DEFAULT_MAX_SELF_ISSUED_AGENT_INVOKE_TTL,
     ErrorBody, IdentityContext, IdentityFailure, IdentitySourceAudit, LocalPasswordChangeRequest,
-    LocalPasswordVerifyRequest, ManagedStoreError, PolicyReadScope, PrincipalRole, RuntimeError,
-    SignInMethods, SourceContext, broker_token_ttl_option_for_ttl, new_broker_request_id,
-    parse_ttl_seconds,
+    LocalPasswordVerifyRequest, ManagedStoreError, ObjectOnly, PolicyReadScope, PrincipalRole,
+    RuntimeError, SignInMethods, SourceContext, broker_token_ttl_option_for_ttl,
+    new_broker_request_id, parse_ttl_seconds,
 };
 use agent_access_provider::{Decision, REQUEST_ID_HEADER, ReasonCode, ResourceScopes};
 use axum::Json;
@@ -258,7 +258,7 @@ pub(crate) async fn auth_local_login(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<LocalLoginBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<LocalLoginBody>>,
 ) -> impl IntoResponse {
     let operation = AUTH_LOCAL_LOGIN;
     let (request_id, broker_request_id) = match auth_request_ids(&headers, operation) {
@@ -606,7 +606,7 @@ pub(crate) async fn auth_password_change(
     State(state): State<AppState>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<PasswordChangeBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<PasswordChangeBody>>,
 ) -> impl IntoResponse {
     let operation = AUTH_LOCAL_PASSWORD_CHANGE;
     let (request_id, broker_request_id) = match auth_request_ids(&headers, operation) {
