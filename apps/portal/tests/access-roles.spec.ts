@@ -48,6 +48,7 @@ async function fixture(page: Page, role: PrincipalRole, selfServiceEnabled: bool
     else if (pathname.endsWith("/application-access")) result = { access: [] };
     else if (pathname === "/v1/admin/policy/status") result = { ...config, writable: true, policyGeneration: 1, counts: { active: 1, disabled: 0, deleted: 0 }, managementScope: { kind: "global" } };
     else if (pathname === "/v1/admin/policy/catalog") result = catalog;
+    else if (pathname === "/v1/admin/access-key-types") result = { accessKeyTypes: [] };
     else if (pathname === "/v1/admin/policy/grants") result = [grant];
     else if (pathname.endsWith("/effective-access")) result = { policyGeneration: 1, access: [] };
     else if (pathname.endsWith("/tokens/options") || pathname.endsWith("/agent-tokens/options")) result = options;
@@ -102,12 +103,12 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   await expect(page.getByText("This grant is read-only.", { exact: true }).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Save grant", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
-  await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("This identity token is disabled in Access paths.");
+  await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
   // Auditors see every access path and its settings, without controls.
   const paths = page.getByRole("table", { name: "Access paths", exact: true });
   await expect(paths.getByRole("row")).toHaveCount(3);
   await expect(paths.getByRole("row").nth(1)).toHaveAccessibleName(/^Identity token/);
-  await expect(paths.getByRole("row", { name: /^Identity token/ })).toContainText(/Configured\s*Disabled\s*Read-only\s*1/);
+  await expect(paths.getByRole("row", { name: /^Identity token/ })).toContainText(/Configured\s*Broker tools\s*Off\s*Read-only\s*1/);
   await expect(paths.getByRole("row", { name: /^retired_namespace\/Alice/ })).toContainText(/Namespace unavailable\s*Enabled\s*Full access\s*3/);
   await expect(paths.getByRole("switch")).toHaveCount(0);
   for (const name of ["Pause identity access", "Add binding", "Delete binding retired_namespace/Alice", "Reveal identity token", "Copy identity token", "Save access", "Reset local password", "Disable user", "Save profile"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
@@ -218,7 +219,7 @@ test("identity pause works without inventory and a stale gate refreshes without 
   await expect(identity.getByRole("button", { name: "Resume identity access", exact: true })).toBeVisible();
   expect(writes).toEqual([{ paused: true, expectedVersion: 4 }, { paused: true, expectedVersion: 5 }]);
   await expect(inventory).toContainText("Not configured");
-  await expect(identity).toContainText("Independently valid issued Broker tokens and browser sign-in remain available.");
+  await expect(identity).toContainText("Issued Broker tokens and browser sign-in remain available.");
 });
 
 test("username bindings preserve exact names, namespace availability, read-only creation and version checks", async ({ page }) => {
@@ -369,24 +370,26 @@ test("the identity token is the first, undeletable access path and its toggles s
   const row = paths.getByRole("row").nth(1);
   await expect(row).toHaveAccessibleName(/^Identity token Built-in/);
   await expect(row.getByRole("button")).toHaveCount(0);
-  const enabled = row.getByRole("switch", { name: "Identity token enabled", exact: true });
+  const enabled = row.getByRole("switch", { name: "Broker tools", exact: true });
   const readOnly = row.getByRole("switch", { name: "Identity token read-only", exact: true });
   await expect(enabled).toBeChecked();
   await expect(readOnly).not.toBeChecked();
-  await expect(row).toContainText(/Configured\s*4$/);
+  await expect(row).toContainText("Broker tools");
+  await expect(identity).toContainText("Resolving services ignore this switch and Read-only.");
+  await expect(row).toContainText(/Configured[\s\S]*4$/);
   await enabled.click();
   await expect(identity.getByRole("alert")).toHaveText("Identity settings changed. Review the refreshed state before trying again.");
   await expect(readOnly).toBeChecked();
   await expect(enabled).toBeChecked();
-  await expect(row).toContainText(/Configured\s*5$/);
+  await expect(row).toContainText(/Configured[\s\S]*5$/);
   expect(writes).toEqual([{ enabled: false, expectedRevision: 4 }]);
   await enabled.click();
   await expect(enabled).not.toBeChecked();
   await expect(identity.getByRole("alert")).toHaveCount(0);
-  await expect(secret).toContainText("This identity token is disabled in Access paths. Fingerprint access is denied while the secret is kept.");
+  await expect(secret).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
   await readOnly.click();
   await expect(readOnly).not.toBeChecked();
-  await expect(row).toContainText(/Configured\s*7$/);
+  await expect(row).toContainText(/Configured[\s\S]*7$/);
   expect(writes).toEqual([{ enabled: false, expectedRevision: 4 }, { enabled: false, expectedRevision: 5 }, { readOnly: false, expectedRevision: 6 }]);
   // Secret management stays in the identity-token section, whatever the path settings.
   await expect(secret.getByRole("button", { name: "Reveal identity token", exact: true })).toBeEnabled();

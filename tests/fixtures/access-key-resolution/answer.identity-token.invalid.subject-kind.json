@@ -1,0 +1,11 @@
+{
+  "active": true,
+  "subject": {
+    "kind": "service_account",
+    "id": "robot"
+  },
+  "usernameIncarnation": "n1-7b0c2f",
+  "groups": [
+    "platform"
+  ]
+}

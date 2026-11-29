@@ -70,6 +70,10 @@ mod broker;
 mod cloudbees_plain_schemas;
 mod config_render;
 pub(crate) use broker::{ConfigDoc, TestBroker, TestProvider, with_provider_instances};
+mod access_key_management;
+mod access_key_resolve;
+mod access_key_types;
+mod account_usernames;
 mod confluence_plain_schemas;
 mod confluence_read_presentation;
 mod conformance;
@@ -94,6 +98,8 @@ mod input_explanations;
 mod invocation_limits;
 mod jira_plain_schemas;
 mod lingering_close;
+#[cfg(target_os = "linux")]
+mod local_identity_socket;
 mod local_login_methods;
 mod login_lockout;
 mod management_read_audit;
@@ -16711,6 +16717,9 @@ fn fake_config(audit_file: &str) -> BrokerConfig {
         command_imports: Default::default(),
         oauth: Default::default(),
         applications: Default::default(),
+        access_key_types: Default::default(),
+        usernames: Default::default(),
+        local_socket: Default::default(),
         deployment: DeploymentConfig {
             enable_fake_service: true,
             ..DeploymentConfig::default()
@@ -16910,6 +16919,8 @@ fn install_context_caller(config: &mut BrokerConfig) {
                     .clone(),
             ),
             allow_forwarded_identity: false,
+            allow_access_key_resolution: false,
+            allow_identity_token_resolution: false,
         },
     );
 }

@@ -599,6 +599,99 @@ reload semantics. Connections accepted after successful publication use the new
 identity; established connections continue normally. Changing bind addresses,
 enabling or disabling TLS, or changing either file path requires restart.
 
+### Local peer-credential socket
+
+The Linux local listener serves operations performed as the calling OS user.
+Configure `[local_socket]` with a path, `operations = ["identity_token"]` and
+any service account names in `refused_os_accounts`. `serve --local-socket <path>`
+overrides the configured path through reloads. Changes to effective local-socket
+settings require restart; editing an overridden TOML path has no effect.
+Managed identity authority, `[managed_store]` and `[credential_encryption]`
+are required; `[broker_tokens]` is not.
+
+Run the Broker in the host’s user namespace. Use a runtime directory owned by
+its service account that local users may traverse, for example these unit settings:
+
+```ini
+RuntimeDirectory=agent-access-broker
+RuntimeDirectoryMode=0755
+```
+
+Set `local_socket.path = "/run/agent-access-broker/local.sock"` to match. The
+socket is mode 0666: access is decided from kernel peer credentials, not the
+filesystem’s user identity. Keep the directory owned by the Broker service and
+not writable by other users, and outside every workload mount. Inspect all
+mount paths when enabling this operation. Do not grant another account write
+access to the directory just to let it connect.
+
+The server refuses UID 0, its own UID and listed accounts. It resolves the peer
+UID to an OS name off the async workers under a bounded concurrency limit, then
+requires that name to resolve back to the same UID. Only a human account with
+that exact stored username can receive its existing token. Check
+[username confirmation and offboarding](administrator-guide.md#local-os-account-access)
+before enabling the listener. A missing token, paused or disabled account,
+unconfirmed or reserved username, or more than 64 local groups is refused.
+The token’s **Broker tools** and **Read-only** settings do not affect this read.
+
+A client can use `agent-access identity-token`, or override its socket with
+`--socket <path>`. Success writes the credential and one newline to stdout;
+failure writes a plain message to stderr and exits nonzero. Treat stdout as a
+credential: pass it directly to the program that needs it, without logging or
+printing it for inspection. The helper does not create or update token files.
+Configure `[audit]` before using the local operation. Without an audit sink,
+or when the required record cannot be written, it returns 503 `unavailable`
+and withholds the token. Action `local.identity_token`
+and `source.listener: "local"` identify the operation.
+`providerAudit.localOperation` contains `uid`, `accountName`, `principalId` and
+`outcome`; unknown identity fields are null. `reasonCode` is the wire refusal
+code and is absent on success. Never put the token in a record. Audit emission
+precedes token delivery; required-audit failure withholds the token.
+See the [wire contract](http-api.md#local-identity-token).
+
+The directory must already exist. Relative socket paths resolve from the
+process working directory; parent traversal components (`..`) are refused.
+The server refuses symlink components and unsafe ownership or write permissions; ancestors must belong to root or the
+Broker, with no group/other write access except a root-owned sticky ancestor.
+The final directory must not be group/other writable. Startup never removes a
+preexisting socket path. Verify no Broker is using it before removing a stale
+socket left by a stopped process, then restart. A preserved systemd runtime
+directory (`RuntimeDirectoryPreserve=restart` or `yes`) can retain such a path
+after a crash. Shutdown removes only the socket inode this process created.
+
+The listener permits 32 concurrent connections globally, at most four per kernel
+UID, and four concurrent blocking account lookups. Excess connections for one
+UID are closed immediately. Global connection overload receives a best-effort
+503 response without waiting for request bytes or a slow reader, with at most one
+`local_socket_connections_full` warning per minute. Connection-level
+accept errors retry immediately. Other accept failures are logged and retried
+with a one-second backoff that shutdown can interrupt.
+
+Each UID may send ten complete requests per fixed one-minute window. Further
+requests receive 429 `rate_limited`, without an operation audit record; one
+`local_socket_uid_rate_limited` warning is logged per window. The first ten
+operations retain their audits, including root and own-UID refusals. The server
+tracks at most 1,024 UID windows, expires idle windows after a minute, and closes
+connections for new UIDs without a response if that bound is full, with at most
+one `local_socket_uid_table_full` warning per minute. Existing UIDs retain their
+budgets. These two warnings have independent windows and contain no peer,
+account, request or token values. Neither refusal writes an operation audit.
+Idle connections do not consume request rate or retain a window after they close.
+
+These budgets apply to each kernel UID seen by the Broker, not to each actor or
+login account. An account allowed to connect under multiple host UIDs, including
+delegated subordinate-UID ranges, can consume a separate budget for each UID.
+Such an actor can fill the global connection pool or UID table and deny other
+local users service; its admitted requests can also produce audits across those
+UIDs. Review host UID delegation and local socket reachability before enabling
+this listener. The per-UID bounds do not isolate an actor with several UIDs.
+
+The listener accepts one bodyless HTTP/1 request per connection, closes it after
+the response, and bounds the head to 8 KiB, 32 headers and five seconds. A head
+that never completes before disconnect, timeout, shutdown or its byte bound
+produces no operation or audit. Response writes have a separate five-second
+bound. These limits are fixed and separate from the public HTTP listener’s
+admission pools.
+
 ### Process limits
 
 Optional `serve` flags tune request, reload, and shutdown behavior:
@@ -1682,6 +1775,30 @@ newer ledger; rollback requires the matching pre-migration database,
 configuration, keys and binary. See
 [application access storage](database.md#application-access).
 
+Migration `040_access_keys` adds the tables for
+[access keys and usernames](database.md#access-keys-and-usernames) and
+the column `principals.account_username_mode`, in which every existing person
+starts on `from_email`. The migration gives each existing service account
+its username when its principal ID is valid and outside the reserved `aab_`
+namespace, and names no person itself.
+Nothing is derived until `[usernames].email_domains` is configured. Once
+it is, the Broker names the existing people whose email is in a listed
+domain shortly after it starts or reloads, in batches beside serving, and
+writes a `account_usernames.assigned` audit record for each batch that named
+somebody; a failed fill is logged as `account_username_fill_failed`, audited, and
+tried again at the next reload or startup. Shutdown stops the fill between
+batches after the committed batch's audit completes. Names on
+`[usernames].existing_usernames` are allocated but usable only after an
+administrator confirms each account (see the
+[administrator guide](administrator-guide.md#how-people-get-their-usernames)).
+Once a person holds a username, a service account cannot be created under
+that ID. It also adds
+the tables for [access key types](roles.md#access-key-types), empty: no
+account or group may hold any access key type until an administrator allows
+it. Back up before startup with `auto_migrate = true`. Older binaries reject
+the newer ledger; rollback requires the matching pre-migration database,
+configuration, keys and binary.
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained
@@ -2014,6 +2131,38 @@ reload preserves the runtime, registry and aggregate invocation limiter state.
 Changing issuance policy alone leaves existing tokens usable; removing a context
 from configuration can invalidate existing tokens that name it. Plan replacements
 before registry removal.
+
+### Access key type retirement
+
+Before removing an `[access_key_types.<id>]` table, have an administrator take
+the ID out of every account's and every group's
+[access key types](roles.md#access-key-types), `allow` and `deny`
+lists alike, through the ordinary account and group controls; the
+administrator guide gives the
+[procedure](administrator-guide.md#retire-an-access-key-type). Do not edit
+database rows or rely on startup to trim them. Startup and candidate reload
+check every account's saved references, including disabled accounts, and
+every group's, including disabled groups, against the candidate's
+access key types. This is the rule that saved agent-token issuance policies
+follow for a context removed from the registry.
+
+The refusal is the configuration's. For each type it names the ID, the
+number of account settings and of group settings that still name it, with
+up to ten principal IDs and ten group IDs, and the number of unexpired,
+unrevoked access keys that carry it, including keys without expiry. A reload answers 503
+`config_admission_failed` with that text and preserves the running
+generation. Startup prints it and exits with status 3, the status of an
+invalid configuration, without serving. Offline `config validate` does not
+open the managed store, so it cannot detect these references and passes on
+the same file.
+
+Access keys never block a retirement. Removing an access key type stops the
+keys that carry only that access key type at the reload, without revoking
+them. Restoring the same ID later makes them
+usable again, subject to each key's own expiry, if any, and the type's
+current maximum, for accounts that are allowed it then: no saved setting
+names the restored ID, so it is on for nobody until an
+administrator allows it again.
 
 ### Read-only token backfill and collision recovery
 
@@ -2640,9 +2789,12 @@ loaded with their client secrets at startup and reload.
 - Shutdown waits, within `--shutdown-timeout-ms`, for token requests,
   revocations and a reload's reconciliation that are still completing, so
   that their audit records are written before the audit store closes, also
-  when their caller has disconnected. One that does not finish in time is
-  logged as `application_owner_shutdown_unfinalized`: its store change may
-  have committed without its audit record.
+  when their caller has disconnected. The same wait covers a completing
+  sign-in, an access key being created, and an administrator's change to a
+  username, an access key, identity access or application access. One
+  that does not finish in time is logged as
+  `application_owner_shutdown_unfinalized`: its store change may have
+  committed without its audit record.
 - Removing a redirect URI invalidates the pending approval requests and
   unexchanged codes issued for it.
 - A reload fences token requests: one admitted under the previous generation

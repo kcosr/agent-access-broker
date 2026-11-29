@@ -35,6 +35,45 @@ enum IngressIdentity {
     },
 }
 
+/// The credential form selected by the resolution request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionKind {
+    AccessKey,
+    IdentityToken,
+}
+
+/// A caller authenticated before the bounded resolution body is read. Its
+/// form-specific capability is checked after the body selects a credential kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolutionCaller {
+    name: String,
+    access_keys: bool,
+    identity_tokens: bool,
+}
+
+impl ResolutionCaller {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn has_any_capability(&self) -> bool {
+        self.access_keys || self.identity_tokens
+    }
+
+    pub fn authorize(&self, kind: ResolutionKind) -> Result<(), IdentityFailure> {
+        match kind {
+            ResolutionKind::AccessKey => self
+                .access_keys
+                .then_some(())
+                .ok_or(IdentityFailure::CallerAccessKeyResolutionDenied),
+            ResolutionKind::IdentityToken => self
+                .identity_tokens
+                .then_some(())
+                .ok_or(IdentityFailure::CallerIdentityTokenResolutionDenied),
+        }
+    }
+}
+
 /// Authenticated caller attributes resolved against a single runtime snapshot.
 /// The private binding must only be used in a keyed session-owner signature.
 #[derive(Clone)]
@@ -147,6 +186,13 @@ pub(super) fn load_trusted_callers(
                 ),
             });
         }
+        if crate::has_access_key_prefix(&credential) {
+            return Err(RuntimeError::ManagedStore {
+                message: format!(
+                    "trusted caller {name} credential uses the reserved access-key prefix"
+                ),
+            });
+        }
         if callers
             .iter()
             .any(|other| bool::from(credential.as_bytes().ct_eq(other.credential.as_bytes())))
@@ -163,7 +209,9 @@ pub(super) fn load_trusted_callers(
             caller.context_mode == TrustedCallerContextMode::Fixed,
             caller.execution_context,
             caller.allowed_execution_contexts,
-            caller.allow_forwarded_identity
+            caller.allow_forwarded_identity,
+            caller.allow_access_key_resolution,
+            caller.allow_identity_token_resolution
         ])
         .to_string();
         let mut digest = Sha256::new();
@@ -270,6 +318,64 @@ impl BrokerRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Authenticates the trusted caller of a credential resolution and
+    /// nothing else: no principal, context or forwarded identity is admitted.
+    /// The returned caller checks the capability for the body-selected form.
+    pub fn authenticate_resolution_caller(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<ResolutionCaller, IdentityFailure> {
+        self.validate_ingress_security_headers(headers, false)?;
+        let mut credentials = headers.get_all(CALLER_AUTHORIZATION_HEADER).iter();
+        let Some(raw) = credentials.next() else {
+            return Err(IdentityFailure::CallerAuthenticationRequired);
+        };
+        if credentials.next().is_some() {
+            return Err(IdentityFailure::CallerAuthenticationInvalid);
+        }
+        let caller = raw
+            .to_str()
+            .ok()
+            .and_then(|raw| raw.strip_prefix("Bearer "))
+            .and_then(|credential| {
+                self.match_caller(
+                    credential,
+                    TrustedCallerCredentialTransport::CallerAuthorization,
+                )
+            })
+            .ok_or(IdentityFailure::CallerAuthenticationInvalid)?;
+        Ok(ResolutionCaller {
+            name: caller.name,
+            access_keys: caller.config.allow_access_key_resolution,
+            identity_tokens: caller.config.allow_identity_token_resolution,
+        })
+    }
+
+    /// The header an access key resolution request may not carry, when it
+    /// carries one: any header under which this configuration accepts or
+    /// asserts an identity. That is every configured identity source's
+    /// header, `Authorization`, a browser session's `Cookie`, a forwarded
+    /// identity fingerprint, an asserted username and an execution
+    /// context. The caller of a resolution speaks for itself only. The name
+    /// is returned in lower case.
+    pub fn access_key_resolution_forbidden_header(&self, headers: &HeaderMap) -> Option<String> {
+        [
+            "authorization",
+            "cookie",
+            IDENTITY_HEADER,
+            USER_HEADER,
+            crate::EXECUTION_CONTEXT_HEADER,
+        ]
+        .into_iter()
+        .chain(
+            self.identity_sources
+                .iter()
+                .map(|source| source.audit.token_header.as_str()),
+        )
+        .find(|name| headers.contains_key(*name))
+        .map(str::to_ascii_lowercase)
     }
 
     pub fn admit_ingress(&self, headers: &HeaderMap) -> Result<IngressAdmission, IdentityFailure> {
@@ -412,14 +518,7 @@ impl BrokerRuntime {
             if values.next().is_some() {
                 return Err(IdentityFailure::Invalid);
             }
-            let hex = value
-                .strip_prefix("sha256:")
-                .ok_or(IdentityFailure::Invalid)?;
-            if hex.len() != 64
-                || !hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !crate::is_identity_token_fingerprint(value) {
                 return Err(IdentityFailure::Invalid);
             }
             IngressIdentity::Fingerprint(value.to_owned())

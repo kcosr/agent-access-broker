@@ -22,6 +22,11 @@ pub(crate) const OIDC_MEMBERSHIP_RENEWAL_FAILED: &str = "oidc.membership.renewal
 pub(crate) const OAUTH_CONNECTIONS_CALLBACK: &str = "oauth.connections.callback";
 pub(crate) const APPLICATIONS_AUTHORIZE_REFUSED: &str = "applications.authorize.refused";
 pub(crate) const APPLICATIONS_TOKENS_RECONCILED: &str = "applications.tokens.reconciled";
+/// The fill of missing usernames after startup or reload named somebody,
+/// or failed.
+pub(crate) const ACCOUNT_USERNAMES_ASSIGNED: &str = "account_usernames.assigned";
+/// A complete operation on the local peer-credential socket.
+pub(crate) const LOCAL_IDENTITY_TOKEN: &str = "local.identity_token";
 pub(crate) const APPLICATIONS_TOKEN_ISSUED: &str = "applications.token.issued";
 pub(crate) const APPLICATIONS_TOKEN_REFUSED: &str = "applications.token.refused";
 pub(crate) const APPLICATIONS_TOKEN_REVOKED: &str = "applications.token.revoked";
@@ -152,6 +157,8 @@ const NON_MANAGEMENT_ACTIONS: &[&str] = &[
     APPLICATIONS_TOKEN_ISSUED,
     APPLICATIONS_TOKEN_REFUSED,
     APPLICATIONS_TOKEN_REVOKED,
+    ACCOUNT_USERNAMES_ASSIGNED,
+    LOCAL_IDENTITY_TOKEN,
 ];
 
 /// Only these operations currently supply a service or grantRef target.
@@ -248,5 +255,6 @@ mod tests {
         assert!(global.contains(&OIDC_LOGIN_SUCCEEDED.to_string()));
         assert!(global.contains(&OIDC_MEMBERSHIP_RENEWED.to_string()));
         assert!(global.contains(&OIDC_MEMBERSHIP_RENEWAL_FAILED.to_string()));
+        assert!(global.contains(&LOCAL_IDENTITY_TOKEN.to_string()));
     }
 }

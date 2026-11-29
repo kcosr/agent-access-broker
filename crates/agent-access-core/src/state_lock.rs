@@ -1096,6 +1096,9 @@ mod tests {
             command_imports: Default::default(),
             oauth: Default::default(),
             applications: Default::default(),
+            access_key_types: Default::default(),
+            usernames: Default::default(),
+            local_socket: Default::default(),
             deployment: DeploymentConfig {
                 enable_fake_service: true,
                 ..DeploymentConfig::default()

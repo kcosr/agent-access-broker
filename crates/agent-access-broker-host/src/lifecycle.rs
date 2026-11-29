@@ -31,6 +31,7 @@ pub(crate) struct ServeOptions {
     pub(crate) config_path: PathBuf,
     pub(crate) listen: SocketAddr,
     pub(crate) gateway_listen: Option<SocketAddr>,
+    pub(crate) local_socket: Option<PathBuf>,
     pub(crate) listener_tls_files: ListenerTlsFiles,
     pub(crate) body_hard_cap: Option<u64>,
     pub(crate) reload_timeout: Duration,
@@ -383,6 +384,7 @@ async fn run_service(
         config_path,
         listen,
         gateway_listen,
+        local_socket,
         listener_tls_files,
         body_hard_cap,
         reload_timeout,
@@ -404,6 +406,7 @@ async fn run_service(
         reload_timeout,
         shutdown_timeout,
         listener_tls_files,
+        local_socket,
         startup,
     )
     .await?;
@@ -414,6 +417,14 @@ async fn run_service(
     };
     #[cfg(not(any(test, feature = "test-support")))]
     let (public_listener, gateway_listener) = bind_listeners(listen, gateway_listen).await?;
+    #[cfg(target_os = "linux")]
+    let local_config = state.active.load().runtime.config().local_socket.clone();
+    #[cfg(target_os = "linux")]
+    let local_listener = if local_config.path.is_some() {
+        Some(crate::local_socket::BoundLocalSocket::bind(local_config)?)
+    } else {
+        None
+    };
     // Its first pass resumes the revocations a previous process left pending.
     state.oauth_revocations.start(&state);
 
@@ -480,6 +491,10 @@ async fn run_service(
             gateway_tls,
             "gateway",
         );
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(listener) = local_listener {
+        servers.serve_local(listener, state.clone(), coordinator.clone());
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(listening) = listening {
@@ -610,6 +625,30 @@ impl Servers {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn serve_local(
+        &mut self,
+        listener: crate::local_socket::BoundLocalSocket,
+        state: Arc<ReloadableState>,
+        coordinator: ShutdownCoordinator,
+    ) {
+        let force = self.force.clone();
+        self.tasks.spawn(
+            async move {
+                listener
+                    .serve(
+                        state,
+                        async move {
+                            let _ = coordinator.wait().await;
+                        },
+                        force,
+                    )
+                    .await
+            }
+            .with_current_subscriber(),
+        );
+    }
+
     /// Cancels the connections still open and waits until every server
     /// task, and with it every connection task and the broker state it
     /// held, has ended.
@@ -669,6 +708,9 @@ async fn drain_lifecycle(
         }
     }
 
+    // Background mutation owners finish their current batch and its audit,
+    // then stop before starting another batch.
+    state.application_owners.begin_shutdown();
     // No revocation pass starts once shutdown has begun.
     state.oauth_revocations.stop();
     // Nor does a membership renewal; those that have not submitted their
@@ -792,8 +834,9 @@ async fn drain_lifecycle(
         .admission_owners
         .drain(remaining.max(SHUTDOWN_DRAIN_FLOOR))
         .await;
-    // Application token owners have no preflight record: their completion
-    // audit is the only one, so they finish before the audit writers close.
+    // Detached mutation owners (application tokens, sign-ins, access key
+    // mints and the management mutations that hold a lease) finish before
+    // the audit writers close: a mint's completion audit is its only record.
     let unfinished_application_owners = state
         .application_owners
         .drain(
@@ -1538,6 +1581,7 @@ path="{}"
             Duration::from_secs(1),
             Duration::from_secs(2),
             ListenerTlsFiles::default(),
+            None,
             StartupHooks::default(),
         )
         .await
@@ -1975,6 +2019,7 @@ upload_spool_dir = "{}"
             Duration::from_secs(1),
             Duration::from_secs(1),
             ListenerTlsFiles::default(),
+            None,
             StartupHooks::default(),
         )
         .await

@@ -86,6 +86,7 @@ impl Fixture {
             timeout,
             WAIT,
             tls_files,
+            None,
             StartupHooks {
                 provider_fixtures: Some(providers),
                 ..StartupHooks::default()

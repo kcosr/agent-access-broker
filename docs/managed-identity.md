@@ -63,11 +63,11 @@ username binding (any number, HTTP MCP only). Each path has its own controls:
 
 | Level | Control | Effect |
 | --- | --- | --- |
-| Person | **Pause identity access** | Stops every trusted-identity path of the person |
+| Person | **Pause identity access** | Stops every trusted-identity path and makes credential resolution inactive |
 | Each username binding | **Enabled** | A disabled binding is denied like an unknown name and keeps the name reserved |
 | Each username binding | **Read-only** | That binding can use only actions classified as reads |
-| Identity token | **Enabled** | A disabled token is denied like an unknown fingerprint and keeps its secret |
-| Identity token | **Read-only** | Fingerprint access can use only actions classified as reads |
+| Identity token | **Broker tools** | Off denies Broker fingerprint access and keeps the secret; resolving-service access is unchanged |
+| Identity token | **Read-only** | Broker fingerprint access can use only actions classified as reads; resolving-service access is unchanged |
 
 New paths are enabled and not read-only until an administrator changes them.
 Upgrading keeps each existing binding's Enabled setting, enables existing
@@ -143,7 +143,7 @@ rejected as usual. Pause is the only person-level control.
 
 ### Changing a setting
 
-Changing **Enabled** or **Read-only** advances that binding's version or the
+Changing **Enabled** (**Broker tools** for the token) or **Read-only** advances that binding’s version or the
 identity token's revision once and ends the path's open MCP sessions at their
 next request; clients initialize a new session. An update that changes nothing
 stores nothing, advances nothing and ends no session; it is still audited, with
@@ -174,7 +174,7 @@ agent-access admin principals identity-access resume alice --expected-version 2
 | Pause identity access | Denied | Denied | Unchanged | Unchanged |
 | Disable one username binding | That binding denied | Unchanged | Unchanged | Unchanged |
 | Make one username binding read-only | That binding reads only | Unchanged | Unchanged | Unchanged |
-| Disable identity token | Unchanged | Denied, secret kept | Unchanged | Unchanged |
+| Turn identity-token Broker tools off | Unchanged | Denied, secret kept | Unchanged | Unchanged |
 | Make identity token read-only | Unchanged | Reads only | Unchanged | Unchanged |
 | Remove identity-token inventory | Unchanged | Denied | Unchanged | Unchanged |
 | Pause/revoke one issued token | Unchanged | Unchanged | That token denied | Unchanged |
@@ -182,14 +182,38 @@ agent-access admin principals identity-access resume alice --expected-version 2
 
 Identity inventory changes preserve the gate and bindings. Username access works
 without inventory. Pause leaves each path's Enabled and Read-only settings in
-place, so resuming restores them as they were. Broker identity-access pause
-affects Broker admission only; other services that authorize the person
-independently need their own controls.
+place, so resuming restores them as they were. Pause also makes stored-token
+and access-key resolution inactive; a resolving service applies that answer at
+its next check. Services that authorize the person independently need their
+own controls.
+
+## Resolution and local retrieval
+
+A trusted resolving service with `allow_identity_token_resolution` can look up
+an identity token by fingerprint through the
+[credential-resolution route](http-api.md#identity-token-resolution). Holding a
+token permits that service to recognize its owner while account standing is
+valid; removing it ends recognition, and generating one restores it. Turning
+**Broker tools** off stops Broker fingerprint access, while resolution remains
+active. **Read-only** likewise limits Broker actions only. Pause, principal
+disable, an unusable username or excessive local groups makes resolution
+inactive. Changes are observed when the service next checks the token.
+
+On Linux, an operator may enable the [local peer-credential
+socket](operator-guide.md#local-peer-credential-socket). Any program running as
+a permitted OS user can run `agent-access identity-token` to receive that human’s
+stored token. The OS login must match the stored account username exactly and
+round-trip to the same UID. Service accounts cannot use this operation. This
+local read does not provision, generate or replace inventory and has no effect
+on its settings. It is audited without the secret.
 
 ## Identity-token inventory
 
 Broker-generated identity tokens are random lowercase hyphenated UUID v4 values.
 Administrators can import existing bearers of 32–4096 ASCII HTTP token characters.
+A value that starts with `aab_ak_`, the access-key prefix, is refused. A
+stored value with that prefix fails store readiness until it is removed or
+replaced, so it is never accepted by fingerprint.
 Input is exact: no whitespace or trailing newline is stripped. Broker stores the
 recoverable value encrypted and a unique SHA-256 fingerprint for lookup. Ingress
 verifies possession of the original bearer and forwards only its fingerprint;
@@ -202,8 +226,9 @@ is `{principalId, configured, enabled, readOnly, revision, updatedAt}`; the
 fingerprint, ciphertext and plaintext never appear in ordinary reads.
 
 The **Identity token** section supports inspect, reveal/copy, import/replace,
-generate and remove. Only explicit reveal returns plaintext; ordinary reads and
-generation return metadata. Users cannot manage their own inventory through
+generate and remove. Administrative plaintext access requires explicit reveal;
+ordinary reads and generation return metadata. The separately enabled local
+socket returns only the calling OS user’s own token. Users cannot manage their own inventory through
 personal routes. New human users receive generated inventory at creation when
 encryption is configured, including manual, bootstrap and OIDC provisioning.
 Existing users need explicit import or generation, and login never recreates
@@ -225,9 +250,10 @@ authenticates the administrator. Inventory revision advances on every set,
 generation, removal or settings change. `update` takes at least one of
 `--enabled BOOL` and `--read-only BOOL` and the revision from the last read; a
 stale revision is a version conflict. Setting, generating, replacing and removing
-the secret keep the Enabled and Read-only settings. A disabled token keeps its
-secret: reveal, replace, generate and remove still work, and enabling it again
-restores access with the same secret. Removing/replacing inventory or changing a
+the secret keep the Broker tools (`enabled`) and Read-only settings. With Broker
+tools off, reveal, replace, generate and remove still work; turning it on again
+restores Broker fingerprint access with the same secret. Resolution and local
+retrieval ignore that setting. Removing/replacing inventory or changing a
 setting invalidates the fingerprint's MCP sessions; it leaves username sessions
 and shared pause unchanged.
 

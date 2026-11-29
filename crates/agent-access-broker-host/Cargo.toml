@@ -26,6 +26,7 @@ chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
+httparse = "1.10.1"
 hyper.workspace = true
 hyper-util.workspace = true
 hmac = "0.12"
