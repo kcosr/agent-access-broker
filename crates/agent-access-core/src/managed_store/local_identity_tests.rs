@@ -83,6 +83,7 @@ fn reason(
             principal_id,
             reason,
         } => (reason, principal_id),
+        LocalIdentityToken::Unavailable { principal_id, .. } => ("unavailable", Some(principal_id)),
         LocalIdentityToken::Found { .. } => panic!("expected refusal"),
     }
 }
@@ -240,4 +241,12 @@ fn unavailable_decryption_retains_the_matched_principal_for_audit() {
         reason(&store, &ring, "alice"),
         ("unavailable", Some(PERSON.into()))
     );
+    // The cause reaches the listener for its log.
+    assert!(matches!(
+        store.local_identity_token("alice", &ring).unwrap(),
+        LocalIdentityToken::Unavailable {
+            error: ManagedStoreError::CredentialDecryptFailed,
+            ..
+        }
+    ));
 }

@@ -12,6 +12,12 @@ pub enum LocalIdentityToken {
         principal_id: Option<String>,
         reason: &'static str,
     },
+    /// Reading or decrypting the matched person's token failed. The caller
+    /// audits the person and answers `unavailable`; the error holds no secret.
+    Unavailable {
+        principal_id: String,
+        error: ManagedStoreError,
+    },
 }
 
 impl ManagedStore {
@@ -84,10 +90,12 @@ impl ManagedStore {
                 token,
             })
         })();
-        Ok(result.unwrap_or(LocalIdentityToken::Refused {
-            principal_id: Some(known_principal),
-            reason: "unavailable",
-        }))
+        Ok(
+            result.unwrap_or_else(|error| LocalIdentityToken::Unavailable {
+                principal_id: known_principal,
+                error,
+            }),
+        )
     }
 }
 

@@ -94,6 +94,12 @@ These cross-section rules are enforced by validation (not by the parser):
 - The local socket’s `identity_token` operation and
   `allow_identity_token_resolution` require managed identity authority,
   `[managed_store]` and `[credential_encryption]`, not `[broker_tokens]`.
+- Under managed identity authority the only identity source is
+  `broker_tokens`. Without `[broker_tokens]`, `identity.mode = "required"` or
+  `"optional"` therefore also needs a trusted caller with
+  `allow_forwarded_identity` or `username_namespace`; otherwise only
+  `identity.mode = "anonymous"` validates, which production permits only with
+  `deployment.allow_production_anonymous = true`.
 
 Validation runs `deployment`, `identity`, `execution_context`, `network`, managed sections,
 `credentials`, `providers`, `gateways`, `policy`,
@@ -122,7 +128,8 @@ refused_os_accounts = ["example-service"]
 Operations may be configured without a path for use with `--local-socket`.
 Setting a path starts the socket; enabling `identity_token` requires managed
 identity authority, `[managed_store]` and `[credential_encryption]`. It does
-not require `[broker_tokens]`. Effective socket settings are restart-only: a
+not require `[broker_tokens]`; without it, the identity mode must still meet the
+[conditional requirements](#conditional-requirements). Effective socket settings are restart-only: a
 reload that changes the effective path, operations or refused accounts is
 refused. `--local-socket` remains in force through reloads, so editing a TOML
 path that it overrides does not change the effective listener.
@@ -2950,7 +2957,9 @@ assert an identity. See [access key resolution](trusted-callers.md#access-key-re
 `allow_identity_token_resolution = true` enables the identity-token fingerprint
 form of that same route. It defaults to false, accepts only the
 `caller_authorization` transport and requires managed identity authority,
-`[managed_store]` and `[credential_encryption]`, not `[broker_tokens]`.
+`[managed_store]` and `[credential_encryption]`, not `[broker_tokens]`; without
+it, the identity mode must still meet the
+[conditional requirements](#conditional-requirements).
 The two capabilities are independent; each permits only its own request form.
 
 Caller credentials must be unique. No caller credential starts with `aab_ak_`.

@@ -260,7 +260,7 @@ result. The reserved combinations are:
 | --- | --- | --- | --- | --- |
 | `identity.authenticate` | `identity_assertion_invalid`, `identity_assertion_unsupported` | 400 | `deny` | No |
 | `caller.authenticate` | `caller_authentication_required`, `caller_authentication_invalid` | 401 | `deny` | No |
-| `caller.authenticate` | `caller_user_assertion_denied`, `caller_identity_forwarding_denied`, `broker_caller_access_key_resolution_denied`, `execution_context_required`, `execution_context_invalid`, `execution_context_denied` | 403 | `deny` | No |
+| `caller.authenticate` | `caller_user_assertion_denied`, `caller_identity_forwarding_denied`, `broker_caller_access_key_resolution_denied`, `broker_caller_identity_token_resolution_denied`, `execution_context_required`, `execution_context_invalid`, `execution_context_denied` | 403 | `deny` | No |
 | `identity.authenticate` | `identity_assertion_denied` | 403 | `deny` | No |
 | `identity.authenticate` | `identity_required`, `identity_invalid`, `broker_token_not_found`, `broker_token_expired`, `broker_token_paused`, `broker_token_revoked` | 401 | `deny` | No |
 | `identity.authenticate` | `principal_required`, `principal_disabled` | 403 | `deny` | No |

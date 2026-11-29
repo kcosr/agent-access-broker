@@ -38,7 +38,8 @@ import {
   USERNAME_STATE_BADGE,
   usernameStateBadge,
   usernameChangeSummary,
-  usernameChangeWarning
+  usernameChangeWarning,
+  usernameSectionShown
 } from "../src/lib/access-keys";
 import { accessDraft, accessDraftPatch, refreshAccessDraft } from "../src/lib/access-draft";
 import { isPortalPath, paths, ROUTE } from "../src/app/paths";
@@ -389,6 +390,16 @@ describe("the issue form", () => {
 });
 
 describe("usernames", () => {
+  test("the Username section shows for every person with a reported username, without access key types or a held name", () => {
+    const none = username({ name: null, state: "none", reason: "domain_not_listed", liveKeys: 0, fromEmail: { accountUsername: null, reason: "domain_not_listed", conflict: null } });
+    expect(usernameSectionShown({ kind: "user", accountUsername: none })).toBe(true);
+    expect(usernameSectionShown({ kind: "user", accountUsername: username({ name: null, state: "conflict", liveKeys: 0 }) })).toBe(true);
+    expect(usernameSectionShown({ kind: "user", accountUsername: username() })).toBe(true);
+    expect(usernameSectionShown({ kind: "user", accountUsername: null })).toBe(false);
+    expect(usernameSectionShown({ kind: "user" })).toBe(false);
+    expect(usernameSectionShown({ kind: "service_account", accountUsername: username({ holderKind: "service_account" }) })).toBe(false);
+  });
+
   test("the state badge reads from the server's state", () => {
     expect(USERNAME_STATE_BADGE.usable.label).toBe("Working");
     expect(USERNAME_STATE_BADGE.awaiting_confirmation.label).toBe("Awaiting confirmation");

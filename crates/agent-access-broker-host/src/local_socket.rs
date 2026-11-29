@@ -452,17 +452,39 @@ impl LocalContext {
                     .snapshot
                     .managed_store_call(move |store| store.local_identity_token(&name, &ring))
                     .await;
-                match lookup {
+                let (principal_id, error) = match lookup {
                     Ok(LocalIdentityToken::Found {
                         principal_id,
                         token,
-                    }) => finish(&self.snapshot, &peer, Some(&principal_id), Ok(token)).await,
+                    }) => {
+                        return finish(&self.snapshot, &peer, Some(&principal_id), Ok(token)).await;
+                    }
                     Ok(LocalIdentityToken::Refused {
                         principal_id,
                         reason,
-                    }) => finish(&self.snapshot, &peer, principal_id.as_deref(), Err(reason)).await,
-                    Err(_) => finish(&self.snapshot, &peer, None, Err("unavailable")).await,
-                }
+                    }) => {
+                        return finish(&self.snapshot, &peer, principal_id.as_deref(), Err(reason))
+                            .await;
+                    }
+                    Ok(LocalIdentityToken::Unavailable {
+                        principal_id,
+                        error,
+                    }) => (Some(principal_id), error),
+                    Err(error) => (None, error),
+                };
+                tracing::error!(
+                    event = "local_operation_store_failed",
+                    operation = "identity_token",
+                    error = %error,
+                    "local identity-token store read failed"
+                );
+                finish(
+                    &self.snapshot,
+                    &peer,
+                    principal_id.as_deref(),
+                    Err("unavailable"),
+                )
+                .await
             }
             .with_current_subscriber(),
         )
@@ -653,7 +675,7 @@ async fn audit(
         principal_subject: None,
         groups: vec![],
         service: "broker".into(),
-        action: "local.identity_token".into(),
+        action: crate::handlers::management::audit_actions::LOCAL_IDENTITY_TOKEN.into(),
         resource_scopes: ResourceScopes::new(),
         matched_grant: None,
         credential_mode: None,

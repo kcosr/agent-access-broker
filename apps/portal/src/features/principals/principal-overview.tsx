@@ -8,7 +8,7 @@ import { useModal } from "../../app/modal";
 import type { AccessKeyType, PrincipalAccessKeyTypes, PrincipalRecord, PrincipalRole } from "../../types";
 import { AccountUsernameSection, UsernameChangeNotice, type UsernameNotice } from "./account-username";
 import { PrincipalAccessKeyTypeTable } from "./access-key-type-settings";
-import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary } from "../../lib/access-keys";
+import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary, usernameSectionShown } from "../../lib/access-keys";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { useAccessDraft } from "./use-access-draft";
 import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
@@ -64,9 +64,7 @@ export function PrincipalOverview({
   const [notice, setNotice] = useState<UsernameNotice>(null);
   // The email warning and its result read the account's own username, whatever the type list does.
   const username = principal.kind === "user" ? principal.accountUsername ?? null : null;
-  // The Username section shows while a type is configured, when the type list could not be read, or
-  // while the person holds a name or live keys.
-  const usernameShown = Boolean(username) && (keysShown || types.isError || Boolean(username?.name) || (username?.liveKeys ?? 0) > 0);
+  const usernameShown = usernameSectionShown(principal);
   return (
     <SettingsPage>
       <ProfileSection principal={principal} username={username} notice={notice} onUsernameChange={setNotice} />

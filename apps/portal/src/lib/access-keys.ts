@@ -384,6 +384,14 @@ export const USERNAME_STATE_BADGE: Record<AccountUsernameState, { label: string;
   none: { label: "None", tone: "muted" }
 };
 
+/**
+ * Whether a person's Overview shows the Username section: whenever the server reports their username, with or
+ * without access key types, because local operations and identity-token resolution also know people by it.
+ */
+export function usernameSectionShown(account: Pick<PrincipalDetail, "kind" | "accountUsername">) {
+  return account.kind === "user" && Boolean(account.accountUsername);
+}
+
 /** The Username section's badge for the server's state; a state this portal does not know reads as a neutral Unknown. */
 export function usernameStateBadge(state: AccountUsernameState) {
   return Object.hasOwn(USERNAME_STATE_BADGE, state) ? USERNAME_STATE_BADGE[state] : { label: "Unknown", tone: "neutral" as Tone };

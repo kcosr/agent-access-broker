@@ -1236,7 +1236,8 @@ test.describe("usernames", () => {
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(page.getByText("Profile saved")).toBeVisible();
     await expect(page.getByText("Username after the change")).toHaveCount(0);
-    await expect(page.getByRole("region", { name: "Username", exact: true })).toHaveCount(0);
+    // Without access key types or a held name, the Username section still lets an administrator set one.
+    await expect(page.getByRole("region", { name: "Username", exact: true })).toContainText("None");
   });
 
   test("every later save replaces the username notice: a release, then an email change involving no name, leaves no notice", async ({ page }) => {

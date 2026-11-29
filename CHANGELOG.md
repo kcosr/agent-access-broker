@@ -275,7 +275,8 @@ All notable changes to this project are documented in this file.
   checked. Admitted complete operations are audited without the secret;
   per-UID connection and request bounds reject excess load without audit floods,
   and incomplete connections write no operation record. Global connection-pool
-  and UID-table saturation each log at most one secret-free warning per minute.
+  and UID-table saturation each log at most one secret-free warning per minute;
+  store and decryption failures answer 503 and log a secret-free error.
   The budgets apply per kernel UID; operators must review multi-UID delegation.
   Accept failures retry without stopping the Broker. Configure a Broker-owned
   runtime directory and review OS account offboarding before enabling it. All
@@ -304,8 +305,12 @@ All notable changes to this project are documented in this file.
   independent `allow_identity_token_resolution` capability accepts an identity
   token fingerprint on the same route and returns its human username and local
   groups, or a stored-inactive owner and reason without key fields. Only the
-  bare inactive answer counts as unknown. Identity-token resolution requires
-  managed identity/storage and credential encryption, not `[broker_tokens]`.
+  bare inactive answer counts as unknown. Identity-token resolution and the
+  local helper require managed identity/storage and credential encryption, not
+  `[broker_tokens]`; without it, `identity.mode = "required"` or `"optional"`
+  still needs a trusted caller that forwards or asserts identity, otherwise the
+  Broker must run in anonymous mode (see
+  [conditional requirements](docs/configuration.md#conditional-requirements)).
   Operational logging
   keeps Broker failures at ERROR and ordinary refusals at INFO. Each
   type in the answer is exactly `{name, validUntil}`.

@@ -181,7 +181,7 @@ use that path.
 
 Services behind the gateway know a person by the **username** stored on their
 account, and an access key works only while it is usable. The **Username**
-section of a person's **Overview** appears while an access key type is
+section of a person's **Overview** appears whether or not an access key type is
 configured. Its badge reads **Working**, **Awaiting confirmation**,
 **Reserved**, **Conflict** or **None**, as the Broker reports it.
 
