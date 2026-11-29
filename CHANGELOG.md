@@ -871,6 +871,7 @@ All notable changes to this project are documented in this file.
   targeted by its own secret stays unchanged, as before. Well-formed
   identifiers keep their answers. See
   [management audit](docs/http-api.md#management-audit).
+  ([#132](https://github.com/kcosr/agent-access-broker/pull/132))
 
 - Access key revocation rejects a pasted secret before constructing an audit
   target, including a secret prefixed with `ak_`. Access key and username
@@ -880,7 +881,7 @@ All notable changes to this project are documented in this file.
   and access-key issue names cannot start with it. List-query errors no longer
   echo unrecognized parameter names. Invalid key IDs return the existing 404
   without the supplied target.
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#132](https://github.com/kcosr/agent-access-broker/pull/132))
 - Trusted-caller and limits configuration accepts objects only, and trusted-caller
   transport and context modes accept strings only. Portal profile submission
   ignores unchanged and pending saves, malformed access-key options fail closed,
@@ -900,7 +901,7 @@ All notable changes to this project are documented in this file.
   no longer read a JSON array as the members in order; send the documented
   object. An array gets the route's usual invalid-body answer. Audit list
   cursors are read from objects only too.
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#132](https://github.com/kcosr/agent-access-broker/pull/132))
 
 - **Dependency upgrades clear published security advisories.** Updated bundled
   SQLite, MCP, QUIC, URL and filesystem dependencies. Release qualification requires an online
