@@ -888,6 +888,9 @@ All notable changes to this project are documented in this file.
   body's members in order; send the documented object.
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
 
+- A dependency update clears RUSTSEC-2026-0620 in `curve25519-dalek` (now 5.1.0,
+  through `openidconnect`).
+
 - **Dependency upgrades clear published security advisories.** Updated bundled
   SQLite, MCP, QUIC, URL and filesystem dependencies. Release qualification requires an online
   dependency audit; the same audit runs on pushes, pull requests and weekly.
