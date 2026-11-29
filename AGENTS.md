@@ -752,14 +752,17 @@ token reports why it does not resolve (`status`); the resolution route returns
 that reason with the stored key's ID and current owner. Validate a revoke path
 as a key ID before constructing any audit target or preflight: `ak_` plus
 1 to 60 characters of `[A-Za-z0-9_-]`, with no `aab_` prefix in the remainder.
-Invalid IDs answer the existing 404 without the supplied target. Reject the
-Broker secret namespace `aab_` in identifier fields of the access-key and
-username routes, and principal/group create, inspect and update routes that
-carry these settings, before audit or storage. Every other management route
-checks the principal, group and token IDs it takes with `check_ids`
-(`handlers/management/common.rs`) before it builds a target. The same
-reservation applies to access-key issue names and to usernames (manual,
-derived, confirmed or service-account IDs). Keep username refusal `name_invalid` value-free and
+Invalid IDs answer the existing 404 without the supplied target. Every
+management route checks the principal, group and token IDs it takes with
+`check_ids` (`handlers/management/common.rs`) before it builds a target, and
+the access-key list checks its `principal` parameter and cursor with the same
+`is_identifier`: an ID in the Broker secret namespace `aab_` is read only when
+it names an existing principal or group (a managed row, or a configured group
+under TOML identity authority), and is otherwise refused without being
+recorded. A failed lookup refuses; never look up an ID outside the namespace.
+Principal and group creation refuse the namespace outright, and so do
+access-key issue names and usernames (manual, derived, confirmed or
+service-account IDs). Keep username refusal `name_invalid` value-free and
 never echo unknown list-query parameter names. Keep the personal
 routes behind `RouteFeature::AccessKeys` and marked `browser_session_only`, so the
 catalog offers them only while an access key type is configured and only to

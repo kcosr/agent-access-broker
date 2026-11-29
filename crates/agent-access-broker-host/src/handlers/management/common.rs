@@ -2182,17 +2182,54 @@ pub(crate) async fn management_context_error_response(
 }
 
 /// An identifier a management route takes from its path or body. A
-/// principal or group ID is never a value in the Broker secret namespace
-/// `aab_`; a Broker token ID is a UUID.
+/// principal or group ID in the Broker secret namespace `aab_` is read only
+/// when it names a principal or group that exists now; a Broker token ID is
+/// a UUID.
 pub(super) enum Id<'a> {
     /// The route's `{principal}` path segment.
     Principal(&'a str),
     /// The route's `{group}` path segment.
     Group(&'a str),
-    /// A principal or group ID in the body member it names.
-    Member(&'static str, &'a str),
+    /// A principal ID in the body member it names.
+    PrincipalMember(&'static str, &'a str),
     /// The route's `{token_id}` path segment.
     Token(&'a str),
+}
+
+/// What a principal or group ID position names.
+#[derive(Clone, Copy)]
+pub(super) enum IdKind {
+    Principal,
+    Group,
+}
+
+/// Whether `value`, in a principal or group ID position, is read as an ID:
+/// any value outside the Broker secret namespace `aab_`, and one inside it
+/// only when it names a principal or group that exists now, so that a Broker
+/// secret pasted in its place is never recorded or echoed. A principal is a
+/// managed store row, which every principal route reads under either
+/// identity authority. A group is a configured group under TOML identity
+/// authority, which the group reads use there, or a managed store row,
+/// which the binding routes read under either. A lookup that fails reads
+/// nothing as an ID, and the lookup records nothing.
+pub(super) async fn is_identifier(context: &ManagementContext, kind: IdKind, value: &str) -> bool {
+    if !agent_access_core::has_broker_secret_prefix(value) {
+        return true;
+    }
+    let config = context.snapshot.runtime.config();
+    if matches!(kind, IdKind::Group)
+        && config.identity.authority == "toml"
+        && super::admin::toml_group_record(config, value).is_some()
+    {
+        return true;
+    }
+    let id = value.to_string();
+    management_store_call(context, move |store| match kind {
+        IdKind::Principal => store.principal(&id).map(|_| ()),
+        IdKind::Group => store.group(&id).map(|_| ()),
+    })
+    .await
+    .is_ok()
 }
 
 /// Checks a route's identifiers before any audit target, log field or error
@@ -2204,15 +2241,22 @@ pub(super) async fn check_ids(
     operation: &str,
     identifiers: &[Id<'_>],
 ) -> Result<(), Box<axum::response::Response>> {
-    use agent_access_core::{has_broker_secret_prefix as secret, is_broker_token_id};
     let refused = |name: &str| format!("{name} must be an identifier, not a Broker secret");
     for identifier in identifiers {
         let message = match *identifier {
-            Id::Principal(value) if secret(value) => refused("principal"),
-            Id::Group(value) if secret(value) => refused("group"),
-            Id::Member(name, value) if secret(value) => refused(name),
-            Id::Token(value) if !is_broker_token_id(value) => "tokenId is invalid".to_string(),
-            _ => continue,
+            Id::Principal(value) => (!is_identifier(context, IdKind::Principal, value).await)
+                .then(|| refused("principal")),
+            Id::Group(value) => {
+                (!is_identifier(context, IdKind::Group, value).await).then(|| refused("group"))
+            }
+            Id::PrincipalMember(name, value) => {
+                (!is_identifier(context, IdKind::Principal, value).await).then(|| refused(name))
+            }
+            Id::Token(value) => (!agent_access_core::is_broker_token_id(value))
+                .then(|| "tokenId is invalid".to_string()),
+        };
+        let Some(message) = message else {
+            continue;
         };
         return Err(Box::new(
             management_context_error_response(

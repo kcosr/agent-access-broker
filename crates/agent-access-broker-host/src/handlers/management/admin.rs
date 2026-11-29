@@ -485,7 +485,7 @@ fn toml_group_records(config: &BrokerConfig) -> Vec<GroupRecord> {
     groups
 }
 
-fn toml_group_record(config: &BrokerConfig, group_id: &str) -> Option<GroupRecord> {
+pub(super) fn toml_group_record(config: &BrokerConfig, group_id: &str) -> Option<GroupRecord> {
     toml_group_records(config)
         .into_iter()
         .find(|group| group.group_id == group_id)
@@ -964,14 +964,8 @@ pub(crate) async fn admin_groups_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&group) {
-        return super::identity_access::invalid_input(
-            &context,
-            operation,
-            None,
-            "group must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
     }
     let target = Some(json!({"group": group}));
     if context.snapshot.runtime.config().identity.authority == "toml" {
@@ -1282,14 +1276,8 @@ pub(crate) async fn admin_groups_patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&group) {
-        return super::identity_access::invalid_input(
-            &context,
-            operation,
-            None,
-            "group must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
     }
     let target = Some(group_write_audit_target(
         &group,
@@ -1890,14 +1878,8 @@ pub(crate) async fn admin_principals_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return super::identity_access::invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     let managed_policy = context.snapshot.runtime.config().policy.authority == "managed";
@@ -2157,14 +2139,8 @@ pub(crate) async fn admin_principals_patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return super::identity_access::invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     if body.display_name.is_none() && body.email.is_none() && body.status.is_none() {
@@ -2257,14 +2233,8 @@ pub(crate) async fn admin_principal_access_patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return super::identity_access::invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     if body.role.is_none()
@@ -2904,7 +2874,7 @@ pub(crate) async fn admin_rights_grant(
     if let Err(response) = check_ids(
         &context,
         operation,
-        &[Id::Member("principalId", &body.principal_id)],
+        &[Id::PrincipalMember("principalId", &body.principal_id)],
     )
     .await
     {

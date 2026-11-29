@@ -13,7 +13,7 @@ use crate::state::{AppState, ReloadableState, RuntimeSnapshot};
 use agent_access_core::{
     ACCOUNT_USERNAME_FILL_BATCH_SIZE, AccountUsernameFillBatch, AccountUsernameRefused,
     AccountUsernameSetting, AuditRecord, ManagedStoreError, PrincipalAccountUsername,
-    SourceContext, has_broker_secret_prefix,
+    SourceContext,
 };
 use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
 use axum::{
@@ -121,14 +121,8 @@ pub(crate) async fn admin_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     match management_store_call(&context, move |store| {
@@ -193,14 +187,8 @@ pub(crate) async fn admin_set(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     let Some(setting) = parse_body::<SetBody>(&body).and_then(SetBody::setting) else {
@@ -252,14 +240,8 @@ pub(crate) async fn admin_confirm(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     let Some(ConfirmBody { account_username }) = parse_body(&body) else {

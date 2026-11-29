@@ -212,7 +212,13 @@ personal routes offered only while an access key type is configured; and every
 route that reads a body refusing the positional array form without changing
 anything. A Broker secret sent as the principal, group or token ID of every
 other management route that takes one is refused, leaves every token as it
-was, and appears in no response, audit record or log event. In core,
+was, and appears in no response, audit record or log event, also beside a
+principal and a group with other IDs in that namespace. Such a principal and
+group, written to the store directly, are inspected, updated, joined and left,
+and their access keys listed page by page, under their IDs; under TOML
+identity authority a configured group with such an ID is read, and so is a
+stored one on its binding routes; and a failed lookup refuses an existing one
+without recording it. In core,
 `managed_store::account_usernames::tests` covers the fill and its per-request
 limit, `managed_store::access_keys::tests` the token listing and a
 person's options, and

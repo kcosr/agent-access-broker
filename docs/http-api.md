@@ -3055,9 +3055,12 @@ the broker logs the correlated completion failure instead of inviting a retry.
 Other post-execution failures preserve their documented operation-outcome
 evidence; an audit error does not prove that a mutation was unapplied.
 A principal or group ID taken from the path or body that starts with the
-Broker secret prefix `aab_`, and a token ID that is not a UUID, answer 400
-`input_invalid` naming the member, with no target, before any audit record is
-written.
+Broker secret prefix `aab_` is read as an ID only when it names a principal or
+group that exists: a managed principal, or a managed group or, under TOML
+identity authority, a configured one. Otherwise it answers 400
+`input_invalid` naming the member, and neither the response nor any audit
+record carries the value or a target; a token ID that is not a UUID answers
+the same way. A new principal or group cannot take an ID with that prefix.
 
 #### Resource and resource-group change records
 
@@ -4831,11 +4834,14 @@ Revocation takes a key ID, never the secret. A key ID is `ak_` followed by
 1 to 60 characters of `[A-Za-z0-9_-]`; the part after `ak_` must not start
 with `aab_`. An invalid key ID returns 404 without echoing the supplied
 target or recording it in audit. Access key and username management, and
-the principal/group create, inspect and update routes carrying these settings,
-reject identifiers beginning with the Broker secret prefix `aab_` before
-constructing audit targets. Access-key issue names must not start with that
-prefix either. Manual and confirmation usernames in that namespace are
-refused with `input_invalid` and `details.refusal: name_invalid`.
+the principal/group inspect and update routes carrying these settings,
+refuse a principal or group ID beginning with the Broker secret prefix `aab_`
+that names no existing principal or group (in the path, the list's
+`principal` parameter or its cursor) before constructing audit targets; see
+[management audit](#management-audit). Principal and group creation, and
+access-key issue names, refuse that prefix outright. Manual and confirmation
+usernames in that namespace are refused with `input_invalid` and
+`details.refusal: name_invalid`.
 
 Revocation is final. Revoking a revoked key changes nothing and answers
 `newlyRevoked: false`. A key that is unknown or another principal's answers

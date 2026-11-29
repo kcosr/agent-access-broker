@@ -42,7 +42,9 @@ pub fn is_access_key(value: &str) -> bool {
 }
 
 /// Whether `value` starts with the namespace reserved for Broker secrets.
-/// Management identifiers must never carry these values to audit or storage.
+/// New principals, groups, usernames and access-key names never take it, and
+/// a value with it is recorded as a principal or group ID only when that
+/// identity exists.
 pub fn has_broker_secret_prefix(value: &str) -> bool {
     value.starts_with("aab_")
 }
