@@ -362,7 +362,7 @@ test("accepted resource types reach the resource editor without a reload", async
   await drawer.getByRole("button", { name: "Save resource", exact: true }).click();
   await expect(page.getByText("Resource added", { exact: true })).toBeVisible();
   expect(api.createdResources).toEqual([
-    { resourceType: "ticketing_project", selector: { kind: "exact", value: "OPS" }, displayName: null, allowedExecutionContexts: ["internal"], enabled: true, attributes: { region: "eu-1" } }
+    { resourceType: "ticketing_project", selector: { kind: "exact", value: "OPS" }, displayName: null, allowedExecutionContexts: ["internal"], enabled: true, browserUrl: null, attributes: { region: "eu-1" } }
   ]);
 
   // A metadata-only acceptance of the `v2` refresh adds an attribute and
