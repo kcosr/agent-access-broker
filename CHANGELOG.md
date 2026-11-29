@@ -285,6 +285,7 @@ All notable changes to this project are documented in this file.
   `/run/agent-access-broker/local.sock`. See
   [local operations](docs/operator-guide.md#local-peer-credential-socket), including
   recovery when a crash leaves a stale socket.
+  ([#129](https://github.com/kcosr/agent-access-broker/pull/129))
 
 - **Credential resolution.** A trusted caller with the new
   `allow_access_key_resolution` capability asks whose access key a value is with
@@ -321,7 +322,7 @@ All notable changes to this project are documented in this file.
   `broker_account_username_not_found`, `broker_access_key_denied`,
   `broker_access_key_not_found` and `broker_access_key_answer_too_large`. See
   [access key resolution](docs/http-api.md#access-key-resolution).
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#129](https://github.com/kcosr/agent-access-broker/pull/129))
 
 - **Username and access key administration.** Administrators view each
   account's username, choose whether it follows the email or is set by
@@ -715,6 +716,7 @@ All notable changes to this project are documented in this file.
   managed identity authority and storage but no longer `[broker_tokens]`; access
   key types and access-key resolution retain that requirement. See
   [managed identity](docs/managed-identity.md#access-path-controls).
+  ([#129](https://github.com/kcosr/agent-access-broker/pull/129))
 
 - CLI JSON responses, receipts and structured errors now use compact JSON with
   a trailing newline on stdout, stderr and in local files, including stdio MCP
