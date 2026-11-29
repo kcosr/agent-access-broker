@@ -1,7 +1,8 @@
 //! Pending Microsoft identity reservations, separate from established login methods.
 use super::common::{
-    ManagementAccess, ManagementContext, management_committed_write_audit_completion,
-    management_context, management_pre_audited_success_response, management_store_call,
+    Id, ManagementAccess, ManagementContext, check_ids,
+    management_committed_write_audit_completion, management_context,
+    management_pre_audited_success_response, management_store_call,
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
 use crate::state::AppState;
@@ -63,6 +64,9 @@ pub(crate) async fn inspect(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
     match management_store_call(&context, move |store| {
         store.microsoft_enrollment(&principal)
@@ -132,6 +136,9 @@ pub(crate) async fn cancel(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -205,6 +212,9 @@ async fn write(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     // Neither preflight nor completion carries the match email or supplied claims.
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
     if let Err(response) =

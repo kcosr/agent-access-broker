@@ -1,5 +1,5 @@
 use crate::handlers::management::common::{
-    ManagementAccess, management_context, management_context_error_response,
+    Id, ManagementAccess, check_ids, management_context, management_context_error_response,
     management_pre_audited_success_response, management_store_call,
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
@@ -738,6 +738,9 @@ pub(crate) async fn admin_policy_service_manager_grant(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "service": service,
         "principalId": principal_id,
@@ -816,6 +819,9 @@ pub(crate) async fn admin_policy_service_manager_revoke(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "service": service,
         "principalId": principal_id,

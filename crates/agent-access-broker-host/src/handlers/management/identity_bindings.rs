@@ -108,6 +108,9 @@ pub(crate) async fn list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let namespaces = configured_namespaces(context.snapshot.runtime.config());
     match management_store_call(&context, move |store| {
@@ -155,6 +158,9 @@ pub(crate) async fn create(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let body: CreateBody = match parse_body(&body) {
         Some(body) => body,
@@ -236,6 +242,9 @@ pub(crate) async fn patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "bindingId": binding}));
     let body: PatchBody = match parse_body(&body) {
         Some(body) => body,
@@ -304,6 +313,9 @@ pub(crate) async fn delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "bindingId": binding}));
     let expected_version = match expected_version_query(query.as_deref()).and_then(|version| {
         version

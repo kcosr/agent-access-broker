@@ -861,6 +861,14 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- **A Broker secret pasted as a principal, group or token ID is no longer
+  audited or echoed.** Management routes refuse a principal or group ID from
+  the path or body that starts with `aab_`, and a token ID that is not a UUID,
+  with 400 `input_invalid` before building an audit target; the answer names
+  the member without its value or a target. A token targeted by its own secret
+  stays unchanged, as before. Well-formed identifiers keep their answers. See
+  [management audit](docs/http-api.md#management-audit).
+
 - Access key revocation rejects a pasted secret before constructing an audit
   target, including a secret prefixed with `ak_`. Access key and username
   management, and the principal/group routes that carry these settings, reject

@@ -2172,6 +2172,54 @@ pub(crate) async fn management_context_error_response(
     management_audited_response(context, status, envelope).await
 }
 
+/// An identifier a management route takes from its path or body. A
+/// principal or group ID is never a value in the Broker secret namespace
+/// `aab_`; a Broker token ID is a UUID.
+pub(super) enum Id<'a> {
+    /// The route's `{principal}` path segment.
+    Principal(&'a str),
+    /// The route's `{group}` path segment.
+    Group(&'a str),
+    /// A principal or group ID in the body member it names.
+    Member(&'static str, &'a str),
+    /// The route's `{token_id}` path segment.
+    Token(&'a str),
+}
+
+/// Checks a route's identifiers before any audit target, log field or error
+/// body is built from them, so that a Broker secret pasted in place of one
+/// is refused without being recorded or echoed: 400 `input_invalid`, naming
+/// the member and never the value, with no target.
+pub(super) async fn check_ids(
+    context: &ManagementContext,
+    operation: &str,
+    identifiers: &[Id<'_>],
+) -> Result<(), Box<axum::response::Response>> {
+    use agent_access_core::{has_broker_secret_prefix as secret, is_broker_token_id};
+    let refused = |name: &str| format!("{name} must be an identifier, not a Broker secret");
+    for identifier in identifiers {
+        let message = match *identifier {
+            Id::Principal(value) if secret(value) => refused("principal"),
+            Id::Group(value) if secret(value) => refused("group"),
+            Id::Member(name, value) if secret(value) => refused(name),
+            Id::Token(value) if !is_broker_token_id(value) => "tokenId is invalid".to_string(),
+            _ => continue,
+        };
+        return Err(Box::new(
+            management_context_error_response(
+                context,
+                StatusCode::BAD_REQUEST,
+                operation,
+                ReasonCode::InputInvalid,
+                &message,
+                None,
+            )
+            .await,
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn management_store_error_response(
     context: &ManagementContext,
     operation: &str,

@@ -4708,6 +4708,376 @@ async fn broker_secrets_are_not_management_identifiers_or_usernames() {
     }
 }
 
+/// Every other management route that takes a principal, group or token ID
+/// checks it before building an audit target: a Broker secret pasted in its
+/// place is refused with 400 `input_invalid`, is in no response, audit record
+/// or log event, and the token it was meant to change keeps its state.
+#[tokio::test]
+async fn broker_secrets_pasted_as_principal_group_or_token_ids_leave_no_trace() {
+    let m = management().await;
+    m.set_name("alice", "alice", "pasted-id-name").await;
+    let issued = m
+        .alice_ok(
+            Method::POST,
+            "/v1/access-keys",
+            "pasted-id-issue",
+            issue_body("notebook", &["inference"], 600),
+        )
+        .await;
+    let key = issued["key"].as_str().unwrap();
+    let tokens = |store: &agent_access_core::ManagedStore| {
+        let mut tokens = store.list_broker_tokens_for_principal("alice").unwrap();
+        tokens.extend(store.list_broker_tokens_for_principal("admin").unwrap());
+        tokens
+            .into_iter()
+            .map(|token| (token.token_id, token.revoked_at, token.paused_at))
+            .collect::<Vec<_>>()
+    };
+    let before = tokens(&m.store);
+    let uuid = "00000000-0000-4000-8000-000000000000";
+    let captured = install_trace_capture().start();
+    for (n, secret) in [
+        key,
+        &m.fixture.agent_tokens[0],
+        &m.fixture.management_token,
+        &m.fixture.admin_token,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = secret;
+        let principal = format!("/v1/admin/principals/{s}");
+        let body = |value: Value| Some(value);
+        let personal = [
+            (Method::GET, format!("/v1/tokens/{s}"), None),
+            (Method::DELETE, format!("/v1/tokens/{s}"), None),
+            (Method::POST, format!("/v1/tokens/{s}/pause"), None),
+            (Method::POST, format!("/v1/tokens/{s}/resume"), None),
+        ];
+        let admin = [
+            (Method::GET, format!("/v1/admin/tokens/{s}"), None),
+            (Method::DELETE, format!("/v1/admin/tokens/{s}"), None),
+            (Method::POST, format!("/v1/admin/tokens/{s}/pause"), None),
+            (Method::POST, format!("/v1/admin/tokens/{s}/resume"), None),
+            (
+                Method::GET,
+                format!("/v1/admin/principals/alice/agent-tokens/{s}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/admin/principals/alice/agent-tokens/{s}"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("/v1/admin/principals/alice/agent-tokens/{s}/pause"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("/v1/admin/principals/alice/agent-tokens/{s}/resume"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/agent-tokens/{uuid}"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/agent-tokens"), None),
+            (
+                Method::POST,
+                format!("{principal}/agent-tokens"),
+                body(json!({"name": "pasted"})),
+            ),
+            (
+                Method::GET,
+                format!("{principal}/agent-token-options"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{principal}/agent-token-effective-access"),
+                body(json!({})),
+            ),
+            (
+                Method::POST,
+                format!("{principal}/tokens"),
+                body(json!({"name": "pasted", "tokenClass": "agent_invoke"})),
+            ),
+            (Method::GET, format!("{principal}/services"), None),
+            (Method::GET, format!("{principal}/credentials"), None),
+            (
+                Method::GET,
+                format!("{principal}/credentials/targets"),
+                None,
+            ),
+            (Method::PUT, format!("{principal}/groups/research"), None),
+            (Method::DELETE, format!("{principal}/groups/research"), None),
+            (
+                Method::PUT,
+                format!("/v1/admin/groups/research/members/{s}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/admin/groups/research/members/{s}"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/login-methods"), None),
+            (
+                Method::PUT,
+                format!("{principal}/login-methods/oidc/microsoft"),
+                body(json!({"userObjectId": uuid})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/login-methods/oidc/microsoft"),
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("{principal}/login-methods/local-password"),
+                body(json!({"password": "pasted-password"})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/login-methods/local-password"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{principal}/login-methods/local-password/enable"),
+                body(json!({"password": "pasted-password"})),
+            ),
+            (
+                Method::POST,
+                format!("{principal}/login-methods/local-password/unlock"),
+                None,
+            ),
+            (
+                Method::GET,
+                format!("{principal}/login-methods/oidc/microsoft/enrollment"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{principal}/login-methods/oidc/microsoft/enrollment"),
+                body(json!({"email": "pasted@example.com"})),
+            ),
+            (
+                Method::PATCH,
+                format!("{principal}/login-methods/oidc/microsoft/enrollment"),
+                body(json!({"enrollmentId": uuid, "expectedRevision": 1,
+                    "email": "pasted@example.com"})),
+            ),
+            (
+                Method::DELETE,
+                format!(
+                    "{principal}/login-methods/oidc/microsoft/enrollment\
+                     ?enrollmentId={uuid}&expectedRevision=1"
+                ),
+                None,
+            ),
+            (Method::GET, format!("{principal}/service-limits"), None),
+            (
+                Method::PUT,
+                format!("{principal}/service-limits/fake"),
+                body(json!({})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/service-limits/fake"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/oauth/connections"), None),
+            (
+                Method::DELETE,
+                format!("{principal}/oauth/connections/registration"),
+                None,
+            ),
+            (
+                Method::GET,
+                format!("{principal}/credentials/connections/fake"),
+                None,
+            ),
+            (
+                Method::PUT,
+                format!("{principal}/credentials/connections/fake"),
+                body(json!({"secret": "pasted-credential"})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/credentials/connections/fake"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{principal}/credentials/connections/fake/verify"),
+                None,
+            ),
+            (
+                Method::GET,
+                format!("{principal}/credentials/connections/fake/input-schema"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/identity-token"), None),
+            (
+                Method::PUT,
+                format!("{principal}/identity-token"),
+                body(json!({"token": "pasted-identity-token"})),
+            ),
+            (
+                Method::PATCH,
+                format!("{principal}/identity-token"),
+                body(json!({})),
+            ),
+            (Method::DELETE, format!("{principal}/identity-token"), None),
+            (
+                Method::POST,
+                format!("{principal}/identity-token/reveal"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("{principal}/identity-token/generate"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/identity-access"), None),
+            (
+                Method::PATCH,
+                format!("{principal}/identity-access"),
+                body(json!({})),
+            ),
+            (Method::GET, format!("{principal}/identity-bindings"), None),
+            (
+                Method::POST,
+                format!("{principal}/identity-bindings"),
+                body(json!({})),
+            ),
+            (
+                Method::PATCH,
+                format!("{principal}/identity-bindings/binding"),
+                body(json!({})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/identity-bindings/binding"),
+                None,
+            ),
+            (Method::GET, format!("{principal}/application-access"), None),
+            (
+                Method::PATCH,
+                format!("{principal}/application-access/access"),
+                body(json!({})),
+            ),
+            (
+                Method::DELETE,
+                format!("{principal}/application-access/access"),
+                None,
+            ),
+            (
+                Method::POST,
+                "/v1/admin/rights".to_string(),
+                body(json!({"principalId": s, "right": "credential.manage"})),
+            ),
+            (
+                Method::PUT,
+                format!("/v1/admin/policy/services/fake/managers/{s}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/admin/policy/services/fake/managers/{s}"),
+                None,
+            ),
+            (Method::GET, format!("/v1/admin/groups/{s}/members"), None),
+            (
+                Method::PUT,
+                format!("/v1/admin/groups/{s}/members/alice"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/admin/groups/{s}/members/alice"),
+                None,
+            ),
+            (
+                Method::GET,
+                format!("/v1/admin/groups/{s}/external-group-bindings"),
+                None,
+            ),
+            (
+                Method::POST,
+                format!("/v1/admin/groups/{s}/external-group-bindings"),
+                body(json!({"externalGroupId": uuid})),
+            ),
+            (
+                Method::PATCH,
+                format!("/v1/admin/groups/{s}/external-group-bindings/binding"),
+                body(json!({"status": "active"})),
+            ),
+            (
+                Method::DELETE,
+                format!("/v1/admin/groups/{s}/external-group-bindings/binding"),
+                None,
+            ),
+        ];
+        let user_manage = As::Token(&m.fixture.management_token);
+        let cases = personal
+            .into_iter()
+            .map(|case| (user_manage, case))
+            .chain(admin.into_iter().map(|case| (As::Admin, case)));
+        for (i, (who, (method, uri, body))) in cases.enumerate() {
+            let (status, response) = captured
+                .run(m.send(who, method, &uri, &format!("pasted-id-{n}-{i}"), body))
+                .await;
+            let case = format!("class {n}, case {i}: {}", uri.replace(s, "<secret>"));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert_eq!(response["reasonCode"], "input_invalid", "{case}");
+            assert!(response.get("target").is_none_or(Value::is_null), "{case}");
+            assert!(!response.to_string().contains(s), "{case}");
+        }
+        assert!(
+            !serde_json::to_string(&read_audit_records(&m.fixture.audit_path))
+                .unwrap()
+                .contains(s)
+        );
+        assert!(
+            !serde_json::to_string(&captured.take_events())
+                .unwrap()
+                .contains(s)
+        );
+    }
+    // Nothing was revoked, paused or resumed, and the key still resolves.
+    assert_eq!(tokens(&m.store), before);
+    assert_eq!(m.resolve("pasted-id-key", key).await["active"], true);
+    // A well-formed token ID keeps its answer and target; another malformed
+    // one keeps its status and reason without being echoed.
+    let (status, response) = m
+        .admin(
+            Method::GET,
+            &format!("/v1/admin/tokens/{uuid}"),
+            "pasted-id-unknown",
+            None,
+        )
+        .await;
+    assert_ne!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["reasonCode"], "broker_token_not_found");
+    assert_eq!(response["target"]["tokenId"], uuid);
+    let (status, response) = m
+        .admin(
+            Method::GET,
+            "/v1/admin/tokens/not-a-token-id",
+            "pasted-id-malformed",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["reasonCode"], "input_invalid");
+    assert!(response.get("target").is_none_or(Value::is_null));
+}
+
 #[tokio::test]
 async fn access_key_id_wrapping_a_broker_secret_is_not_echoed_or_audited() {
     let m = management().await;

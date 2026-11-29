@@ -69,6 +69,9 @@ async fn execute(
         Ok(c) => c,
         Err(r) => return *r,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal":principal}));
     // Changes and reveal are audited before they run (reveal before plaintext
     // is decrypted), using only the principal target. The metadata inspect is
@@ -187,6 +190,9 @@ pub(crate) async fn patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let body: SettingsBody = match parse_body(&body) {
         Some(body) => body,

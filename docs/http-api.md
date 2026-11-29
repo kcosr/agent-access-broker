@@ -3050,6 +3050,10 @@ response preserves the completed outcome and any cookie or issued password;
 the broker logs the correlated completion failure instead of inviting a retry.
 Other post-execution failures preserve their documented operation-outcome
 evidence; an audit error does not prove that a mutation was unapplied.
+A principal or group ID taken from the path or body that starts with the
+Broker secret prefix `aab_`, and a token ID that is not a UUID, answer 400
+`input_invalid` naming the member, with no target, before any audit record is
+written.
 
 #### Resource and resource-group change records
 

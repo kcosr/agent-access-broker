@@ -752,9 +752,11 @@ as a key ID before constructing any audit target or preflight: `ak_` plus
 Invalid IDs answer the existing 404 without the supplied target. Reject the
 Broker secret namespace `aab_` in identifier fields of the access-key and
 username routes, and principal/group create, inspect and update routes that
-carry these settings, before audit or storage. The same reservation applies
-to access-key issue names and to usernames (manual, derived, confirmed or
-service-account IDs). Keep username refusal `name_invalid` value-free and
+carry these settings, before audit or storage. Every other management route
+checks the principal, group and token IDs it takes with `check_ids`
+(`handlers/management/common.rs`) before it builds a target. The same
+reservation applies to access-key issue names and to usernames (manual,
+derived, confirmed or service-account IDs). Keep username refusal `name_invalid` value-free and
 never echo unknown list-query parameter names. Keep the personal
 routes behind `RouteFeature::AccessKeys` and marked `browser_session_only`, so the
 catalog offers them only while an access key type is configured and only to

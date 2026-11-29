@@ -205,7 +205,9 @@ audited; a mint held across a reload, refused; and what the
 catalog lists for an administrator, an auditor and a person, with the
 personal routes offered only while an access key type is configured; and every
 route that reads a body refusing the positional array form without changing
-anything. In core,
+anything. A Broker secret sent as the principal, group or token ID of every
+other management route that takes one is refused, leaves every token as it
+was, and appears in no response, audit record or log event. In core,
 `managed_store::account_usernames::tests` covers the fill and its per-request
 limit, `managed_store::access_keys::tests` the token listing and a
 person's options, and

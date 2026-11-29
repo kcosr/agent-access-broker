@@ -1,7 +1,7 @@
 use crate::handlers::management::common::{
-    AgentTokenIssueBody, CredentialPutBody, ManagementAccess, ManagementContext,
+    AgentTokenIssueBody, CredentialPutBody, Id, ManagementAccess, ManagementContext,
     admin_agent_token_issue_expires_at, agent_token_boundary_audit, agent_token_issue_scopes,
-    agent_token_list_query, credential_input_schema_query, default_token_ttl_seconds,
+    agent_token_list_query, check_ids, credential_input_schema_query, default_token_ttl_seconds,
     management_committed_write_audit_completion, management_context,
     management_context_error_response, management_pre_audited_success_response,
     management_store_call, management_store_error_response, management_success_response,
@@ -1051,6 +1051,9 @@ pub(crate) async fn admin_group_members_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
+    }
     let target = Some(json!({"group": group}));
     if context.snapshot.runtime.config().identity.authority == "toml" {
         let Some(members) = toml_group_members(context.snapshot.runtime.config(), &group) else {
@@ -1359,6 +1362,15 @@ pub(crate) async fn admin_group_member_add(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Group(&group), Id::Principal(&principal)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({"group": group, "principal": principal}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -1413,6 +1425,15 @@ pub(crate) async fn admin_group_member_delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Group(&group), Id::Principal(&principal)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({"group": group, "principal": principal}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -1469,6 +1490,9 @@ pub(crate) async fn admin_external_group_bindings_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
+    }
     let target = Some(json!({"group": group}));
     let group_for_store = group.clone();
     match management_store_call(&context, move |store| {
@@ -1504,6 +1528,9 @@ pub(crate) async fn admin_external_group_binding_create(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "group": group,
         "externalGroupId": body.external_group_id,
@@ -1550,6 +1577,9 @@ pub(crate) async fn admin_external_group_binding_patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
+    }
     let target = Some(json!({"group": group, "binding": binding}));
     let enabled = match body.status.as_str() {
         "active" => true,
@@ -1614,6 +1644,9 @@ pub(crate) async fn admin_external_group_binding_delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
+        return *response;
+    }
     let target = Some(json!({"group": group, "binding": binding}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -1977,6 +2010,9 @@ pub(crate) async fn admin_principal_services(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
     let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
@@ -2023,6 +2059,9 @@ pub(crate) async fn admin_principal_credentials_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
     let (principal_record, policy_groups, rows) =
@@ -2064,6 +2103,9 @@ pub(crate) async fn admin_principal_credential_targets(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
     let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
@@ -2315,6 +2357,15 @@ pub(crate) async fn admin_principal_group_add(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Group(&group)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "group": group}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -2369,6 +2420,15 @@ pub(crate) async fn admin_principal_group_delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Group(&group)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "group": group}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -2425,6 +2485,9 @@ pub(crate) async fn admin_principal_login_methods_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
     match management_store_call(&context, move |store| {
@@ -2476,6 +2539,9 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "provider": "microsoft",
@@ -2528,6 +2594,9 @@ pub(crate) async fn admin_principal_microsoft_oidc_unlink(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -2570,6 +2639,9 @@ pub(crate) async fn admin_principal_local_password_reset(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
     let Some(hasher) = context.snapshot.runtime.local_password_hasher().cloned() else {
         return management_context_error_response(
@@ -2637,6 +2709,9 @@ pub(crate) async fn admin_principal_local_password_enable(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
     if !body.acknowledge_separate_sign_in {
         return management_context_error_response(
@@ -2718,6 +2793,9 @@ pub(crate) async fn admin_principal_local_password_disable(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -2757,6 +2835,9 @@ pub(crate) async fn admin_principal_local_password_unlock(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "method": "local_password"}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -2820,6 +2901,15 @@ pub(crate) async fn admin_rights_grant(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Member("principalId", &body.principal_id)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({
         "principal": body.principal_id,
         "service": body.service,
@@ -2911,6 +3001,9 @@ pub(crate) async fn admin_principal_token_issue(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "tokenClass": body.token_class.as_str(),
@@ -3093,6 +3186,9 @@ pub(crate) async fn admin_principal_agent_tokens_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "tokenClass": "agent_invoke"}));
     let query = match agent_token_list_query(raw_query.as_deref()) {
         Ok(query) => query,
@@ -3144,6 +3240,9 @@ pub(crate) async fn admin_principal_agent_token_options(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "tokenClass": "agent_invoke"}));
     let principal_for_store = principal.clone();
     let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
@@ -3207,6 +3306,9 @@ pub(crate) async fn admin_principal_agent_token_issue(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let body = match serde_json::from_value::<AgentTokenIssueBody>(raw_body) {
         Ok(body) => body,
         Err(error) => {
@@ -3368,6 +3470,15 @@ pub(crate) async fn admin_principal_agent_token_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Token(&token_id)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "tokenClass": "agent_invoke",
@@ -3404,6 +3515,15 @@ pub(crate) async fn admin_principal_agent_token_revoke(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Token(&token_id)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "tokenClass": "agent_invoke",
@@ -3448,6 +3568,15 @@ pub(crate) async fn admin_principal_agent_token_pause(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Token(&token_id)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "tokenClass": "agent_invoke",
@@ -3498,6 +3627,15 @@ pub(crate) async fn admin_principal_agent_token_resume(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[Id::Principal(&principal), Id::Token(&token_id)],
+    )
+    .await
+    {
+        return *response;
+    }
     let target = Some(json!({
         "principal": principal,
         "tokenClass": "agent_invoke",
@@ -3606,6 +3744,9 @@ pub(crate) async fn admin_token_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({"tokenId": token_id}));
     let token_id_for_store = token_id.clone();
     match management_store_call(&context, move |store| {
@@ -3639,6 +3780,9 @@ pub(crate) async fn admin_token_revoke(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({"tokenId": token_id}));
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
@@ -3680,6 +3824,9 @@ pub(crate) async fn admin_token_pause(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "tokenId": token_id,
         "tokenClass": "agent_invoke",
@@ -3725,6 +3872,9 @@ pub(crate) async fn admin_token_resume(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "tokenId": token_id,
         "tokenClass": "agent_invoke",
@@ -3782,6 +3932,9 @@ pub(crate) async fn admin_principal_credential_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     get_connection_credential(context, operation, admin_request(principal, connection)).await
 }
 
@@ -3805,6 +3958,9 @@ pub(crate) async fn admin_principal_credential_put(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     put_connection_credential(
         &state,
         context,
@@ -3835,6 +3991,9 @@ pub(crate) async fn admin_principal_credential_input_schema(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let query = match credential_input_schema_query(raw_query.as_deref()) {
         Ok(query) => query,
         Err(message) => {
@@ -3878,6 +4037,9 @@ pub(crate) async fn admin_principal_credential_delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     delete_connection_credential(context, operation, admin_request(principal, connection)).await
 }
 
@@ -3901,6 +4063,9 @@ pub(crate) async fn admin_principal_credential_verify(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let body = match connection_verify_body(body) {
         Ok(body) => body,
         Err(message) => {

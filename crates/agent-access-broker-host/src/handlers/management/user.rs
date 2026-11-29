@@ -1,6 +1,6 @@
 use crate::handlers::management::common::{
-    AgentTokenIssueBody, CredentialPutBody, ManagementAccess, ManagementContext,
-    agent_token_boundary_audit, agent_token_issue_scopes, agent_token_list_query,
+    AgentTokenIssueBody, CredentialPutBody, Id, ManagementAccess, ManagementContext,
+    agent_token_boundary_audit, agent_token_issue_scopes, agent_token_list_query, check_ids,
     credential_input_schema_query, is_broker_user_manage_context, management_context,
     management_context_error_response, management_pre_audited_success_response,
     management_store_call, management_store_error_response, management_success_response,
@@ -283,6 +283,9 @@ pub(crate) async fn user_token_get(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principalId": context.identity.principal.clone(),
         "tokenClass": "agent_invoke",
@@ -330,6 +333,9 @@ pub(crate) async fn user_token_revoke(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principalId": context.identity.principal.clone(),
         "tokenClass": "agent_invoke",
@@ -385,6 +391,9 @@ pub(crate) async fn user_token_pause(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principalId": context.identity.principal.clone(),
         "tokenClass": "agent_invoke",
@@ -446,6 +455,9 @@ pub(crate) async fn user_token_resume(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Token(&token_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "principalId": context.identity.principal.clone(),
         "tokenClass": "agent_invoke",
