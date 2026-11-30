@@ -2043,6 +2043,45 @@ test("local browser login supports administration, self-service credentials, tok
   expect(pageErrors).toEqual([]);
 });
 
+test("principal Limits distinguish default, service, and override sources", async ({ page }) => {
+  const pageErrors = watchPageErrors(page);
+  await signInAsAdmin(page);
+  await page.goto(`${baseUrl}/ui/admin/principals`);
+  const principalId = "limit-sources";
+  await browserManagementRequest(page, "/v1/admin/principals", {
+    method: "POST", body: { principalId, kind: "user", displayName: "Limit Sources" }
+  });
+  await page.goto(`${baseUrl}/ui/admin/principals/${principalId}/limits`);
+
+  const limits = page.locator("table.service-limits");
+  const defaultRow = limits.getByRole("row").filter({ has: page.getByRole("button", { name: "Edit jira limit", exact: true }) });
+  const editService = page.getByRole("button", { name: "Edit confluence limit", exact: true });
+  const serviceRow = limits.getByRole("row").filter({ has: editService });
+  const resetDefault = defaultRow.getByRole("button", { name: "Reset jira limit to default", exact: true });
+  const resetService = serviceRow.getByRole("button", { name: "Reset confluence limit to default", exact: true });
+  const defaultSource = await columnCell(defaultRow, "Source");
+  const serviceSource = await columnCell(serviceRow, "Source");
+  // An explicit service limit can have the same rate as the configured default.
+  await expect(await columnCell(defaultRow, "Limit")).toHaveText("1000 requests per 1m");
+  await expect(await columnCell(serviceRow, "Limit")).toHaveText("1000 requests per 1m");
+  await expect(defaultSource).toHaveText("Default");
+  await expect(serviceSource).toHaveText("Service");
+  await expect(resetDefault).toBeDisabled();
+  await expect(resetService).toBeDisabled();
+
+  await editService.click();
+  const editor = page.getByRole("dialog", { name: "Edit confluence limit", exact: true });
+  await editor.getByRole("button", { name: "Save override", exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await expect(serviceSource).toHaveText("Override");
+  await expect(resetService).toBeEnabled();
+  await resetService.click();
+  await confirmDialog(page, "Reset to the default limit?", "Reset limit");
+  await expect(serviceSource).toHaveText("Service");
+  await expect(resetService).toBeDisabled();
+  expect(pageErrors).toEqual([]);
+});
+
 test("catalog shared service caps are read-only for admins and auditors", async ({ page, browser }, testInfo) => {
   const pageErrors = watchPageErrors(page);
   await signInAsAdmin(page);
@@ -3171,6 +3210,10 @@ upload_spool_dir = ${tomlString(path.join(root, "upload-spool"))}
 
 [limits.invocations]
 default = { requests = 1000, window = "1m" }
+
+[limits.invocations.services.confluence]
+requests = 1000
+window = "1m"
 
 [limits.invocations.aggregate.jira]
 requests = 20000

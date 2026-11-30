@@ -97,13 +97,17 @@ creation, by an email change and at a local sign-in, that a sign-in whose
 waiter is cancelled at a barrier before its store completion still commits
 and audits, and that a sign-in held across a reload is refused instead of
 deriving under the retired settings. `tests::microsoft_oidc::enrollment` checks the same audit fact and
-cancellation for Microsoft sign-in. Host `tests::access_key_resolve` drives `POST /v1/access-keys/resolve` through the
-production router from the vendored shared fixtures in
-`tests/fixtures/access-key-resolution/` (a byte-identical copy of the set a
-resolving service uses; `index.json` names what each side must do with each file): every
-request the index says answers 400 does, and every 200 the Broker emits
-satisfies its credential-kind form: active, bare inactive, or stored inactive
-with owner and reason (and `keyId` only for access keys). Identity-token requests
+cancellation for Microsoft sign-in. Host `tests::access_key_resolve` drives
+`POST /v1/access-keys/resolve` through the production router using this
+repository's [resolution conformance examples](../tests/fixtures/access-key-resolution/).
+A resolving service can run its parser against the same answer fixtures using
+[`index.json`](../tests/fixtures/access-key-resolution/index.json), which lists
+valid requests and requests expected to return 400, the endpoint's inactive
+answer forms, and expected caller outcomes for the answer fixtures.
+The host tests check that each indexed 400 case receives that status and that
+each 200 answer satisfies the form for its credential kind: active, bare
+inactive, or stored inactive with owner and reason (and `keyId` only for access
+keys). Identity-token requests
 use fingerprints, require their own capability and share account-standing
 checks. Cases cover both/neither request members, capability refusals in both
 directions, and stored inactive tokens staying outside the unknown-value rate. It also covers a

@@ -99,11 +99,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration as StdDuration, Instant};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
 pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_ACCESS_KEYS_VERSION;
 const MANAGED_STORE_ACCESS_KEYS_VERSION: &str = "040_access_keys";
@@ -880,7 +883,8 @@ impl ManagedStore {
             ))
         })?;
         connection
-            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .busy_timeout(MANAGED_STORE_BUSY_TIMEOUT)
+            .and_then(|()| connection.execute_batch("PRAGMA foreign_keys = ON;"))
             .map_err(|error| {
                 ManagedStoreError::Unavailable(format!(
                     "failed to initialize managed store connection: {error}"
@@ -896,12 +900,11 @@ impl ManagedStore {
                 matches!(mode, ManagedStoreOpenMode::Startup) && config.auto_migrate,
                 registry,
             )?;
-            conn.execute_batch("PRAGMA journal_mode = WAL;")
-                .map_err(|error| {
-                    ManagedStoreError::Unavailable(format!(
-                        "failed to enable managed store WAL mode: {error}"
-                    ))
-                })?;
+            enable_wal(&conn).map_err(|error| {
+                ManagedStoreError::Unavailable(format!(
+                    "failed to enable managed store WAL mode: {error}"
+                ))
+            })?;
             applied
         };
         let store = Self {
@@ -5503,6 +5506,26 @@ impl From<SqliteAdmissionError> for ManagedStoreError {
             SqliteAdmissionError::Unavailable(message) => Self::Unavailable(message),
             SqliteAdmissionError::MigrationRequired => Self::MigrationRequired,
             SqliteAdmissionError::SchemaInvalid(message) => Self::SchemaInvalid(message),
+        }
+    }
+}
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + MANAGED_STORE_BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Ok(()) => return conn.busy_timeout(MANAGED_STORE_BUSY_TIMEOUT),
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                // SQLite can skip the busy handler on a lock upgrade. Retry the
+                // standalone statement after it has released its locks.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(StdDuration::from_millis(10)));
+                conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            }
+            Err(error) => return Err(error),
         }
     }
 }

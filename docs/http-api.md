@@ -3755,17 +3755,18 @@ service (provider services and gateway service names):
 
 ```json
 [
-  {"service": "gitlab_git", "requests": 100, "windowSeconds": 60, "overridden": false},
-  {"service": "jira", "requests": 10, "windowSeconds": 60, "overridden": true}
+  {"service": "gitlab_git", "requests": 100, "windowSeconds": 60, "source": "default"},
+  {"service": "jira", "requests": 10, "windowSeconds": 60, "source": "principal"}
 ]
 ```
 
-`overridden` is true when the principal's override supplies the limit. `PUT`
-accepts exactly `{"requests":N,"windowSeconds":S}`, with `requests` from 1 to
-1,000,000 and `windowSeconds` from 1 to 86,400, and returns the new effective
-item (`overridden = true`). `DELETE` accepts no body, removes the override if
-there is one, and returns the effective item that now applies (the service
-limit or default, `overridden = false`); it is idempotent. Changes apply to the
+`source` is `principal` for a principal override, `service` for a configured or
+managed imported service limit, and `default` for the configured global or
+built-in default. `PUT` accepts exactly `{"requests":N,"windowSeconds":S}`, with
+`requests` from 1 to 1,000,000 and `windowSeconds` from 1 to 86,400, and returns
+the new effective item with `source: "principal"`. `DELETE` accepts no body,
+removes the override if present, and returns the effective item with
+`source: "service"` or `source: "default"`. It is idempotent. Changes apply to the
 principal's next counted request and reforecast affected pending requests without
 a reload, including other principals' queued requests when a shared cap applies.
 A changed forecast can refuse a queued request with 429; deadlines never extend.
@@ -4251,6 +4252,13 @@ neither member, duplicate members, unknown members and non-object roots are
 refused with 400. `X-Agent-Access-Request-Id`
 is optional; when present it is one valid request ID. The route is not in the
 runtime catalog, OpenAPI projection or generic send schema.
+
+The [resolution conformance examples](../tests/fixtures/access-key-resolution/)
+cover access keys and identity-token fingerprints. A resolving service can run
+its parser against the answer fixtures using
+[`index.json`](../tests/fixtures/access-key-resolution/index.json), which lists
+valid requests and requests expected to return 400, the endpoint's inactive
+answer forms, and expected caller outcomes for the answer fixtures.
 
 An active key answers 200 with its facts, at most 16 KiB:
 

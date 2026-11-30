@@ -630,8 +630,8 @@ export type MicrosoftMembership = {
 
 /** Admin view of a principal's effective limit for one configured service. */
 export type ServiceLimit = SelfServiceLimit & {
-  /** True when the principal has a managed-store override for this service. */
-  overridden: boolean;
+  /** The configuration tier supplying the effective rate. */
+  source: "principal" | "service" | "default";
 };
 
 export type ServiceLimitInput = {
