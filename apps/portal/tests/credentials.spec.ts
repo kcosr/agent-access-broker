@@ -340,7 +340,7 @@ for (const role of ["admin", "auditor"] as const) {
     await expect(badge).toBeVisible();
     await expect(badge).toHaveAttribute(
       "title",
-      "The provider may still hold a token. morgan or a provider administrator must revoke the broker's access at the provider. " +
+      "The provider may still hold a token. Ask morgan or a provider administrator to revoke the broker's access at the provider. " +
         "Revoking there also ends this connection if it uses the same account."
     );
     await expect(gitlab).not.toContainText("The provider may still hold a token.");

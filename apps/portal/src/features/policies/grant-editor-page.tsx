@@ -508,7 +508,7 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
         ) : null}
         {commandChecked ? (
           <p id={caveatId} className="pt-prose wb-small">
-            {COMMAND_CHECK_CAVEAT}
+            <b>Resources checked by: Command.</b> {COMMAND_CHECK_CAVEAT}
           </p>
         ) : null}
         <Field label="Credential mode" hint="per_user uses each caller's credential; service uses the shared one.">

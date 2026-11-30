@@ -64,10 +64,12 @@ function deliveryLabel(binding: ImportBinding | undefined) {
 }
 
 function discoveryText(data: ImportPreviewResult) {
-  const discovery = data.service.definition.discovery;
-  if (data.service.definition.adapterKind === COMMAND_KIND) return "No credentials";
-  if (isOpenApiImport(data.service.definition.adapterKind) && openApiDocumentSource(data.service.definition.connectionSettings) === "upload") return "Discovery reads the stored uploaded document without a discovery credential.";
-  if (discovery.kind === "anonymous") return "The public definition document is loaded without credentials.";
+  const { adapterKind, connectionSettings, discovery } = data.service.definition;
+  if (
+    adapterKind === COMMAND_KIND ||
+    (isOpenApiImport(adapterKind) && openApiDocumentSource(connectionSettings) === "upload") ||
+    discovery.kind === "anonymous"
+  ) return "No credentials";
   if (discovery.kind === "execution") return "Shared execution credential";
   if (discovery.kind === "slot") return "Separate discovery credential";
   return `Personal credentials of ${discovery.principal}`;

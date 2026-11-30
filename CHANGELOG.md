@@ -866,7 +866,9 @@ All notable changes to this project are documented in this file.
 
 - The grant editor explains when the account lacks permission to edit a
   managed grant. Configuration-owned grants show their own read-only message.
-- Secret dialogs keep keyboard focus and Escape handling when a details drawer opens behind them.
+
+- Secret dialogs keep keyboard focus and Escape handling when a details drawer
+  opens behind them.
 
 - **A Broker secret pasted as a principal, group or token ID is no longer
   audited or echoed.** Management routes refuse a principal or group ID from

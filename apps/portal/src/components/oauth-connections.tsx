@@ -97,7 +97,7 @@ export function oauthAccountLabel(target: AdminOAuthConnectionTarget) {
 export function oauthRemoteRevocation(target: Pick<AdminOAuthConnectionTarget, "remoteRevocation" | "connection">, principal?: string) {
   const state = target.remoteRevocation;
   const states = principal
-    ? remoteRevocationStates(`${principal} or a provider administrator must revoke the broker's access at the provider.`)
+    ? remoteRevocationStates(`Ask ${principal} or a provider administrator to revoke the broker's access at the provider.`)
     : REMOTE_REVOCATION;
   const revocation = state && state !== "not_requested" ? states[state] ?? null : null;
   if (!revocation) return null;
