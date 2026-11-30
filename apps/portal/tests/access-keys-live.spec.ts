@@ -213,7 +213,7 @@ async function issueFromForm(page: Page, name: string, types: string[], lifetime
   if (lifetime) await editor(page).getByRole("combobox", { name: "Lifetime", exact: true }).selectOption(lifetime);
   await issueButton(page).click();
   const dialog = page.getByRole("dialog", { name: "Access key created" });
-  await expect(dialog).toContainText("It cannot be shown again after you close this dialog.");
+  await expect(dialog).toContainText("Shown once. Copy it now.");
   if (lifetime === "never") await expect(dialog).toContainText("ExpiresNever");
   const secret = (await dialog.getByLabel("Access key", { exact: true }).textContent()) ?? "";
   expect(secret).toMatch(/^aab_ak_[A-Za-z0-9_-]{43}$/);
@@ -256,7 +256,8 @@ test("the administrator's per-type setting changes what the person may issue", a
   await admin.goto(`${baseUrl}/ui/admin/principals/${PERSON}`);
   const username = admin.getByRole("region", { name: "Username", exact: true });
   await expect(username).toContainText("Working");
-  await expect(username).toContainText("Given by the saved email, alice@example.com.");
+  await expect(username.getByRole("button", { name: "From email", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(username.getByText("alice", { exact: true })).toBeVisible();
   const table = admin.getByRole("table", { name: "Access key types" });
   await expect(table.getByRole("row", { name: /Model inference/ })).toContainText("Allowed · from group ml-team");
   await expect(table.getByRole("row", { name: /Web search/ })).toContainText("Not allowed");
@@ -289,8 +290,7 @@ test("an administrator issues keys for the person and for a service account from
   await admin.getByRole("radio", { name: /All/ }).or(admin.getByRole("button", { name: /^All/ })).click();
   await expect(keyRow(admin, "laptop-models")).toContainText("Revoked");
   await admin.getByRole("link", { name: "Issue access key", exact: true }).click();
-  await expect(editor(admin)).toContainText("People cannot issue it themselves.");
-  await expect(editor(admin)).toContainText("Not offered, because Alice Example is not allowed them: Model inference.");
+  await expect(editor(admin)).toContainText("Not allowed for Alice Example: Model inference.");
   await issueFromForm(admin, "ci-cache", ["Package downloads"]);
   await expect(keyRow(admin, "ci-cache")).toContainText("Package downloads");
   await expect(keyRow(admin, "ci-cache")).toContainText("admin");
@@ -298,7 +298,8 @@ test("an administrator issues keys for the person and for a service account from
   await admin.goto(`${baseUrl}/ui/admin/principals/${SERVICE}/keys`);
   await admin.getByRole("link", { name: "Issue access key", exact: true }).click();
   await expect(editor(admin)).toContainText(`For ${SERVICE}`);
-  await expect(editor(admin)).toContainText(`services will know it as ${SERVICE}.`);
+  const summary = editor(admin).getByRole("complementary", { name: "Access key summary" });
+  await expect(summary.locator('dt:text-is("Username") + dd')).toHaveText(SERVICE);
   await issueFromForm(admin, "nightly-packages", ["Package downloads"]);
   await expect(keyRow(admin, "nightly-packages")).toContainText("Package downloads");
   await admin.close();
@@ -316,7 +317,7 @@ test("an email change tells the administrator what happened to the username and 
   await admin.getByRole("textbox", { name: "Email" }).fill("alice.example@example.com");
   await admin.getByRole("button", { name: "Save profile", exact: true }).click();
   const dialog = admin.getByRole("alertdialog").or(admin.getByRole("dialog"));
-  await expect(dialog).toContainText("may change it. If it changes, their 1 active access key stops working");
+  await expect(dialog).toContainText("Saving this email may change Alice Example’s username; their 1 active key would stop working.");
   await dialog.getByRole("button", { name: "Save email", exact: true }).click();
   // The result is reported where the email was saved.
   await expect(admin.getByRole("region", { name: "Profile", exact: true })).toContainText("The username changed from alice to alice.example. 1 access key ended.");

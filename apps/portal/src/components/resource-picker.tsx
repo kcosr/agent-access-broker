@@ -40,26 +40,30 @@ export function ResourceChoices({
   const hidden = purpose === "exclude" && resources.some((resource) => !supportsResourceExclusions(types, resource.resourceType));
   return (
     <div className="flex flex-col gap-2">
-      {hidden ? <p className="pt-prose wb-small">Only resources whose types support exclusions are offered here. Other resources can still be included.</p> : null}
+      {hidden ? <p className="pt-prose wb-small">Types that can't be excluded aren't listed.</p> : null}
       <FilterInput value={search} onChange={setSearch} placeholder="Filter resources…" label={label} hotkey={null} />
       <div className="pt-checks pt-checks--scroll">
-        {matches.map((resource) => (
+        {matches.map((resource) => {
+          const type = resourceTypeLabel(types, resource.resourceType);
+          const issue = purpose === "exclude" ? resourceExclusionIssue(types, resource.resourceType, savedSelection.includes(resource.id)) : null;
+          return (
           <Checkbox
             key={resource.id}
             label={resourceLabel(types, resource)}
             description={purpose === "exclude"
-              ? `${resourceTypeLabel(types, resource.resourceType)} · ${resourceExclusionIssue(types, resource.resourceType, savedSelection.includes(resource.id)) ?? "Exclusion applies regardless of enabled state or execution context"}`
+              ? issue ? `${type} · ${issue}` : type
               : `${resourceTypeLabel(types, resource.resourceType)} · ${resource.allowedExecutionContexts.join(", ")}${resource.enabled ? "" : " · Disabled"}`}
             checked={selected.includes(resource.id)}
             disabled={disabled}
             onChange={(event) => onChange(event.target.checked ? [...selected, resource.id] : selected.filter((id) => id !== resource.id))}
           />
-        ))}
+          );
+        })}
         {matches.length === 0 ? <span className="wb-small wb-muted">No matching resources.</span> : null}
         {selected
           .filter((id) => !resources.some((resource) => resource.id === id))
           .map((id) => (
-            <Checkbox key={id} label={id} description={purpose === "exclude" && savedSelection.includes(id) ? "Saved exclusion. Resource details are unavailable; the broker validates this membership when saving." : "Not in the current catalog"} checked disabled={disabled} onChange={() => onChange(selected.filter((value) => value !== id))} />
+            <Checkbox key={id} label={id} description={purpose === "exclude" && savedSelection.includes(id) ? "Saved exclusion; details unavailable." : "Not in the current catalog"} checked disabled={disabled} onChange={() => onChange(selected.filter((value) => value !== id))} />
           ))}
       </div>
     </div>
@@ -125,7 +129,6 @@ export function ResourcePicker({
           {catalog.resourceGroups.length === 0 ? <span className="wb-small wb-muted">No resource groups.</span> : null}
         </div>
       </div>
-      <p className="pt-prose">Groups use current membership. Exclusions from any selected group apply across this selection.</p>
     </fieldset>
   );
 }
@@ -187,7 +190,7 @@ export function GrantResourcePicker({
         : resourceTypeLabel(types, resource.resourceType),
       identity ? resource.selector.kind === "subtree" ? "Includes nested content" : identity.kind === "blog" ? "This blog post only" : "This page only" : null,
       identity && !browserUrl ? identity.siteOrigin.slice("https://".length) : null,
-      exclusion ? "Exclusion applies regardless of enabled state or execution context" : resource.allowedExecutionContexts.join(", "),
+      !exclusion ? resource.allowedExecutionContexts.join(", ") : null,
       !exclusion && !resource.enabled ? "Disabled" : null,
       unavailable ? "Not available in selected contexts" : null,
       service && !choices.compatible(resource) ? `Not used by ${service.service}` : null
@@ -222,7 +225,6 @@ export function GrantResourcePicker({
 
   return (
     <div className="flex flex-col gap-3">
-      {service ? <p className="pt-prose">Showing resource types used by {service.service}. Existing selections remain until you remove them.</p> : null}
       <FilterInput value={search} onChange={setSearch} placeholder="Filter resources…" label="Filter resources" hotkey={null} />
       <div className="pt-checks pt-checks--scroll" role="group" aria-label="Resources">
         {matches.map((resource) => (
@@ -284,20 +286,11 @@ export function GrantResourcePicker({
           ))}
         {choices.groups.length === 0 ? <span className="wb-small wb-muted">No matching resource groups.</span> : null}
       </div>
-      <p className="pt-prose">
-        Groups use current membership. Exclusions from any selected group apply across this selection, even when the excluded resource is disabled or
-        unavailable in a selected context.
-      </p>
       {choices.hasMismatch ? (
-        <Banner tone="warning" slim>
-          Some selected resources or groups are not used by {service?.service}. Selections stay unchanged until you remove them.
-        </Banner>
+        <Banner tone="warning" slim>Some selections aren't used by {service?.service}.</Banner>
       ) : null}
       {service && executionContexts.length > 0 && (selection.resourceIds.length > 0 || selection.resourceGroupIds.length > 0) && !choices.hasEligibleInclusions ? (
-        <Banner tone="warning" slim>
-          No eligible inclusions for the selected service and execution contexts. This is a catalog check; review Effective access for current coverage. You
-          can still save this selection.
-        </Banner>
+        <Banner tone="warning" slim>No selected resource applies to this service and context.</Banner>
       ) : null}
     </div>
   );

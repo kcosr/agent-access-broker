@@ -66,8 +66,8 @@ test("account access reviews issuance overrides and displays their resolved sour
   await section.getByRole("combobox", { name: "Agent token issuance", exact: true }).selectOption("disabled");
   await section.getByRole("button", { name: "Save access", exact: true }).click();
   const review = page.getByRole("alertdialog", { name: "Update account access?", exact: true });
-  await expect(review).toContainText("agent token issuance set to Disabled");
-  await expect(review).toContainText("Existing token restrictions stay unchanged");
+  await expect(review).toBeVisible();
+  expect(model.writes).toEqual([]);
   await review.getByRole("button", { name: "Update access", exact: true }).click();
   await expect(section.getByText("Current saved policy: Disabled, explicit account override", { exact: true })).toBeVisible();
   expect(model.writes).toEqual([{ path: "/v1/admin/principals/alice/access", body: { agentTokenIssuance: { mode: "disabled", allowedExecutionContexts: [] } } }]);
@@ -79,8 +79,9 @@ test("group issuance saves independently and disabled groups retain their inacti
   model.group.status = "disabled";
   await page.goto(`${assets.baseUrl}/ui/admin/groups/readers`);
   const section = page.getByRole("region", { name: "Token issuance", exact: true });
-  await expect(section).toContainText("Disabled does not override permission from another group");
-  await expect(section).toContainText("contribution is inactive");
+  await expect(section).toBeVisible();
+  await expect(section).toContainText("Disabled doesn't block permission from other groups.");
+  await expect(section).toContainText("Inactive while the group is disabled.");
   await expect(section.getByRole("combobox", { name: "Agent token issuance", exact: true })).toHaveValue("read_only");
   await section.getByRole("combobox", { name: "Agent token issuance", exact: true }).selectOption("write_capable");
   await section.getByRole("button", { name: "Save token issuance", exact: true }).click();
@@ -95,9 +96,8 @@ test("TOML groups expose no editable or active issuance contribution", async ({ 
   const model = await fixture(page, "admin", "toml");
   await page.goto(`${assets.baseUrl}/ui/admin/groups/readers`);
   const section = page.getByRole("region", { name: "Token issuance", exact: true });
-  await expect(section).toContainText("Group token issuance is unavailable under toml identity authority.");
-  await expect(section.getByRole("combobox")).toHaveCount(0);
-  await expect(section.getByRole("button")).toHaveCount(0);
+  await expect(page.getByText("Read-only: identity authority is toml.", { exact: true })).toBeVisible();
+  await expect(section).toHaveCount(0);
   expect(model.writes).toEqual([]);
 });
 
@@ -115,12 +115,13 @@ test("auditors can read issuance controls but cannot save them", async ({ page }
   expect(model.writes).toEqual([]);
 });
 
-test("service accounts explain why a policy selector cannot enable self-issuance", async ({ page }) => {
+test("service accounts cannot set self-issuance policy", async ({ page }) => {
   const model = await fixture(page);
   model.principal.kind = "service_account";
   model.principal.selfServiceEnabled = false;
   await page.goto(`${assets.baseUrl}/ui/admin/principals/alice`);
-  await expect(page.getByText(/Self-issuance is unavailable for service accounts/)).toBeVisible();
+  const signIn = page.getByRole("region", { name: "Sign-in", exact: true });
+  await expect(signIn).toContainText("Can't sign in.");
   await expect(page.getByRole("combobox", { name: "Agent token issuance", exact: true })).toHaveCount(0);
 });
 
@@ -169,7 +170,7 @@ for (const authority of ["managed", "toml"]) {
     await expect.poll(() => model.writes.length).toBe(1);
     expect(model.writes[0].body).toEqual({ agentTokenIssuance: { mode: "write_capable", allowedExecutionContexts: ["build-2"] } });
     await section.getByLabel("Agent token issuance", { exact: true }).selectOption("inherit");
-    await expect(section).toContainText("The inherited result appears after saving and refreshing.");
+    await expect(section).toContainText("The inherited result shows after saving.");
     await expect(section).toContainText("build-2: Write-capable, explicit account override");
     await section.getByLabel("Agent token issuance", { exact: true }).selectOption("read_only");
     await expect(contexts.getByLabel("build-2", { exact: true })).not.toBeChecked();
@@ -188,7 +189,6 @@ test("a contexts-only edit adopts a concurrent role and self-service change with
   model.principal.selfServiceEnabled = false;
   await section.getByRole("button", { name: "Save access", exact: true }).click();
   const review = page.getByRole("alertdialog");
-  await expect(review).toContainText("Auditor role and self-service disabled");
   await expect(review).not.toContainText("tokens for this account will be revoked");
   await confirmAccess(page);
   await expect.poll(() => model.writes.length).toBe(1);
@@ -224,7 +224,7 @@ for (const choice of ["Keep my draft", "Discard draft"]) {
       await expect(section.getByLabel("Role", { exact: true })).toHaveValue("auditor");
       await expect(section.getByRole("button", { name: "Save access", exact: true })).toBeDisabled();
     } else {
-      await expect(section).toContainText("Your next save replaces the edited values");
+      await expect(section).toContainText("Saving overwrites the newer saved values.");
       await section.getByRole("button", { name: "Save access", exact: true }).click();
       await expect(page.getByRole("alertdialog")).toContainText("administrative API tokens for this account will be revoked");
       await confirmAccess(page);

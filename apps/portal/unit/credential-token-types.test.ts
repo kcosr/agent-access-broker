@@ -190,7 +190,6 @@ describe("the token form", () => {
       ["git-basic-api-token", "git-basic-api-token"]
     ]);
     expect(select).not.toContain("aria-invalid");
-    expect(form(html)).toContain("The fields to fill in follow the token type.");
     expect(submitButton(html)).toContain("Save credential");
     expect(submitButton(html)).toMatch(/disabled=""/);
   });
@@ -279,8 +278,8 @@ describe("token type labels", () => {
     expect(text(tableRow(html, "conformance"))).toContain("Routed token");
     expect(text(/<div class="wb-drawer-meta">[\s\S]*?<\/div>/.exec(drawer(html))?.[0] ?? "")).toContain("API token");
     expect(keyValue(html, "Token type")).toBe("API token api_token");
-    expect(text(drawer(html))).toContain("its connection no longer accepts its token type from this account");
-    expect(text(drawer(html))).toContain("A token kept for its type is used again, without re-entry, once its connection accepts that type again.");
+    expect(text(drawer(html))).toContain("No service uses it now.");
+    expect(text(drawer(html))).toContain("It is used again, without re-entry, if its connection accepts it again.");
     expect(html).toMatch(/Not used[\s\S]*?>1</);
     // Without a label, the profile.
     const unlabeled = render(rows, "retained:credential-old-git", { retained: [retained("git", gitBasic)] });

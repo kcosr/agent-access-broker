@@ -79,10 +79,7 @@ function McpSetupSection({ url, snippets: { clients, environment } }: { url: str
       <h3 id={heading} className="pt-section-title">
         Connect an MCP client
       </h3>
-      <p className="pt-prose">
-        Clients send the token as a Bearer credential from the <span className="wb-mono">{MCP_TOKEN_ENV}</span> environment variable. The commands and
-        configuration below refer only to that variable.
-      </p>
+      <p className="pt-prose">The commands below read the token from <span className="wb-mono">{MCP_TOKEN_ENV}</span>.</p>
       <div className="pt-mcp-item">
         <span className="pt-mcp-label">Server URL</span>
         <CopyBlock wrap text={url} label="Copy server URL" />
@@ -112,7 +109,7 @@ function McpSetupSection({ url, snippets: { clients, environment } }: { url: str
           ) : (
             <div className="pt-mcp-item">
               <span className="pt-mcp-label">
-                Command{client.commandNote ? <span className="pt-mcp-note"> ({client.commandNote})</span> : null}
+                Command
               </span>
               <CopyBlock wrap text={client.command} label={`Copy the ${client.label} command`} />
             </div>

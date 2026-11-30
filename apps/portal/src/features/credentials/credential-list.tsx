@@ -7,7 +7,7 @@
 import { canWriteSubject } from "../../lib/capabilities";
 import { useSession } from "../../app/session";
 import { useEffect, useMemo, useState } from "react";
-import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialMetadata, CredentialTarget, CredentialTokenProfile, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
+import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialTarget, CredentialTokenProfile, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
 import { credentialStatus, credentialTone, errorMessage } from "../../lib/helpers";
 import {
   chosenTokenType,
@@ -58,7 +58,6 @@ import { useCredentialActions } from "../../mutations/credentials";
 import { CredentialFields } from "../../components/credential-fields";
 import { FormError } from "../../components/form";
 import {
-  AUTHORIZATION_TAB_NOTICE,
   OAuthConnectionButtons,
   OAuthConnectionDetails,
   oauthAccountLabel,
@@ -386,7 +385,7 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
           }
           if (row.kind === "retained" && writable) {
             return (
-              <Button size="sm" variant="danger-ghost" icon="trash" onClick={() => confirmRetainedDelete(confirm, row.credential, () => actions.removeRetained(row.credential))}>
+              <Button size="sm" variant="danger-ghost" icon="trash" onClick={() => confirmRetainedDelete(confirm, () => actions.removeRetained(row.credential))}>
                 Delete
               </Button>
             );
@@ -401,10 +400,10 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
     <>
       {connections.pending ? (
         <p className="wb-small wb-muted">
-          Finish or close the open authorization tab before connecting another account. {AUTHORIZATION_TAB_NOTICE}
+          Finish or close the open authorization tab first.
         </p>
       ) : null}
-      {subject.administered && rows.some((row) => row.kind === "oauth") ? <p className="wb-small wb-muted">Only the user can connect or reconnect an OAuth account. Administrators can disconnect it; auditors can view its status.</p> : null}
+      {subject.administered && rows.some((row) => row.kind === "oauth") ? <p className="wb-small wb-muted">Only the user can connect an OAuth account.</p> : null}
       <DataTable
         label="Credentials"
         rows={shown}
@@ -436,11 +435,7 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
               }
             />
           ) : (
-            <EmptyState compact icon="lock" title="No credential connections">
-              {subject.administered
-                ? "No service this principal is granted needs a credential the principal can store."
-                : "No service you are granted needs a credential from you. Services that do appear here."}
-            </EmptyState>
+            <EmptyState compact icon="lock" title="No credential connections" />
           )
         }
         bleed
@@ -451,10 +446,10 @@ export function CredentialRows({ model }: { model: CredentialListModel }) {
   );
 }
 
-function confirmRetainedDelete(confirm: ReturnType<typeof useModal>["confirm"], credential: CredentialMetadata, onConfirm: () => Promise<void>) {
+function confirmRetainedDelete(confirm: ReturnType<typeof useModal>["confirm"], onConfirm: () => Promise<void>) {
   confirm({
     title: "Delete stored credential?",
-    body: `Delete the stored ${credential.service}/${credential.name} credential? No service uses it under the current configuration. Its upstream secret is not revoked.`,
+    body: "Its upstream secret is not revoked.",
     confirmLabel: "Delete credential",
     onConfirm
   });
@@ -509,7 +504,7 @@ function DrawerActions({ model, row }: { model: CredentialListModel; row: Creden
   if (row.kind === "oauth") return <OAuthConnectionButtons target={row.oauth} connections={connections} subject={subject} />;
   if (row.kind === "retained") {
     return writable ? (
-      <Button variant="danger-ghost" icon="trash" onClick={() => confirmRetainedDelete(confirm, row.credential, () => actions.removeRetained(row.credential))}>
+      <Button variant="danger-ghost" icon="trash" onClick={() => confirmRetainedDelete(confirm, () => actions.removeRetained(row.credential))}>
         Delete
       </Button>
     ) : null;
@@ -532,7 +527,7 @@ function DrawerActions({ model, row }: { model: CredentialListModel; row: Creden
         onClick={() =>
           confirm({
             title: "Delete credential?",
-            body: `Delete the stored ${connection.displayName} credential? ${services ? `${services} can no longer use it` : "No service can use it"} until a new one is saved. Its upstream secret is not revoked.`,
+            body: `${services ? `${services} ${connection.consumers.length + connection.otherConsumers === 1 ? "stops" : "stop"} working` : "No service can use it"} until a new one is saved. Its upstream secret is not revoked.`,
             confirmLabel: "Delete credential",
             onConfirm: () => actions.remove(connection.connection)
           })
@@ -544,8 +539,7 @@ function DrawerActions({ model, row }: { model: CredentialListModel; row: Creden
   );
 }
 
-function UsedBy({ consumers, otherConsumers, administered }: Pick<CredentialConnection, "consumers" | "otherConsumers"> & { administered: boolean }) {
-  const holder = administered ? "this account is" : "you are";
+function UsedBy({ consumers, otherConsumers }: Pick<CredentialConnection, "consumers" | "otherConsumers">) {
   return (
     <DrawerSection title="Used by">
       {consumers.length ? (
@@ -557,15 +551,15 @@ function UsedBy({ consumers, otherConsumers, administered }: Pick<CredentialConn
           ))}
         </ul>
       ) : (
-        <p className="wb-small wb-muted">No service {holder} granted uses this connection now.</p>
+        <p className="wb-small wb-muted">No granted service uses it.</p>
       )}
-      {otherConsumers ? <p className="wb-small wb-muted">Also used by {otherConsumers} other {otherConsumers === 1 ? "service" : "services"} {holder} not granted.</p> : null}
+      {otherConsumers ? <p className="wb-small wb-muted">Also used by {otherConsumers} ungranted {otherConsumers === 1 ? "service" : "services"}.</p> : null}
     </DrawerSection>
   );
 }
 
 function DrawerBody({ model, row }: { model: CredentialListModel; row: CredentialRow }) {
-  const { subject, connections } = model;
+  const { subject } = model;
   const actions = useCredentialActions(subject);
   const writable = canWriteSubject(useSession().session, subject);
   if (row.kind === "oauth") {
@@ -573,16 +567,9 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
     return (
       <>
         <DrawerSection title="Account">
-          <OAuthConnectionDetails target={target} pending={connections.pending === target.registration} principal={subject.administered ? subject.principalId : undefined} />
+          <OAuthConnectionDetails target={target} principal={subject.administered ? subject.principalId : undefined} />
         </DrawerSection>
-        <UsedBy consumers={target.consumers} otherConsumers={target.otherConsumers} administered={subject.administered} />
-        <DrawerSection title="How this works">
-          <p className="wb-small wb-fg-2">
-            {subject.administered ? "Only the user can connect or reconnect this account. Administrators can disconnect it. " : null}
-            Connecting authorizes the broker for every service using this connection. Disconnecting removes the broker’s copy for all of them. Where the provider supports it, the broker
-            also revokes the disconnected tokens there; otherwise consent at the provider is not removed.
-          </p>
-        </DrawerSection>
+        <UsedBy consumers={target.consumers} otherConsumers={target.otherConsumers} />
       </>
     );
   }
@@ -591,11 +578,7 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
     return (
       <>
         <DrawerSection title="Not used">
-          <p className="wb-small wb-fg-2">
-            The configuration no longer selects this stored credential: its connection no longer accepts its token type from this account, its service now uses
-            another connection, its name is retired, or its connection uses OAuth for this account. No service reads it. A token kept for its type is used again,
-            without re-entry, once its connection accepts that type again. Delete it when it is no longer needed.
-          </p>
+          <p className="wb-small wb-fg-2">No service uses it now. It is used again, without re-entry, if its connection accepts it again.</p>
         </DrawerSection>
         <DrawerSection title="Stored credential">
           <KeyValue
@@ -615,9 +598,9 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
     return (
       <>
         <DrawerSection title="Unavailable">
-          <p className="wb-small wb-fg-2">This connection offers no personal credential for this kind of account, so its services cannot run with personal credentials for it.</p>
+          <p className="wb-small wb-fg-2">No personal credential for this kind of account.</p>
         </DrawerSection>
-        <UsedBy consumers={row.connection.consumers} otherConsumers={row.connection.otherConsumers} administered={subject.administered} />
+        <UsedBy consumers={row.connection.consumers} otherConsumers={row.connection.otherConsumers} />
       </>
     );
   }
@@ -640,7 +623,7 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
           />
         </DrawerSection>
       ) : null}
-      <UsedBy consumers={connection.consumers} otherConsumers={connection.otherConsumers} administered={subject.administered} />
+      <UsedBy consumers={connection.consumers} otherConsumers={connection.otherConsumers} />
       {writable && credential ? <RepositoryVerification connection={connection} onVerify={(service, repository) => actions.verify(connection.connection, { service, repository })} /> : null}
       {writable && row.target ? (
         <DrawerSection title={credential ? "Replace secret" : "Save a credential"}>
@@ -685,7 +668,7 @@ function RepositoryVerification({ connection, onVerify }: { connection: Credenti
             </Select>
           </Field>
         ) : null}
-        <Field label="Repository" hint={`A repository the credential should reach through ${gateways.find((gateway) => gateway.service === service)?.displayName ?? "the Git gateway"}, as namespace/repository.`}>
+        <Field label="Repository" hint={`A repository it should reach through ${gateways.find((gateway) => gateway.service === service)?.displayName ?? "the Git gateway"}.`}>
           <Input mono value={repository} onChange={(event) => setRepository(event.target.value)} placeholder="namespace/repository" autoCapitalize="none" spellCheck={false} />
         </Field>
         <Button type="submit" icon="shield-check" disabled={!repository.trim()} pending={runner.isPending("verify-repository")}>
@@ -731,10 +714,7 @@ function CredentialForm({
   const [error, setError] = useState<string | null>(null);
   const ready = tokenFormReady(type, values);
   const typeError = choosing && !type && typeTouched ? "Choose a token type." : undefined;
-  const typeHint =
-    stored && type && type.profile !== stored.profile
-      ? `Saving replaces the stored token, of type ${tokenTypeName(stored)}, with a token of this type.`
-      : "The fields to fill in follow the token type.";
+  const typeHint = stored && type && type.profile !== stored.profile ? `Replaces the stored ${tokenTypeName(stored)} token.` : undefined;
   return (
     <form
       className="wb-form-stack"

@@ -40,7 +40,7 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
     toast(
       input
         ? `Override saved: ${result.service} is limited to ${formatServiceLimit(result)}.`
-        : `Override removed: ${result.service} uses the default limit of ${formatServiceLimit(result)}.`,
+        : "Override removed.",
       { tone: "success" }
     );
   }
@@ -48,18 +48,14 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
   if (identityAuthority === "unknown") return <SkeletonRows rows={4} compact />;
   if (!managed) {
     return (
-      <Banner tone="info" title="Limits are configured in the broker">
-        Per-principal service limits are managed in the broker configuration (<code>limits.invocations.principal_overrides</code>) under {identityAuthority} identity
-        authority.
-      </Banner>
+      <Banner tone="info" title="Limits are configured in the broker">Set in <code>limits.invocations.principal_overrides</code>.</Banner>
     );
   }
   if (query.isPending) return <SkeletonRows rows={4} compact />;
   if (query.isError) return <ErrorState title="Couldn’t load service limits" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} />;
-  if (query.data.length === 0) return <EmptyState icon="package" title="No services configured">Configure a service on the broker to manage its invocation limits.</EmptyState>;
+  if (query.data.length === 0) return <EmptyState icon="package" title="No services configured" />;
   return (
     <>
-      <p className="pt-prose">Invocations this principal may make to each service within a rolling window. An override replaces the service default for this principal only.</p>
       <div className="wb-table-card">
         <table className="wb-table service-limits">
           <thead>
@@ -88,13 +84,12 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
                     <AdminIconButton
                       size="sm"
                       icon="refresh"
-                      label={`Reset ${limit.service} limit to default`}
+                      label={`Remove ${limit.service} limit override`}
                       disabled={limit.source !== "principal"}
                       onClick={() =>
                         confirm({
-                          title: "Reset to the default limit?",
-                          body: `Remove the override for ${limit.service}? The service default applies to this principal's next invocations.`,
-                          confirmLabel: "Reset limit",
+                          title: "Remove override?",
+                          confirmLabel: "Remove override",
                           onConfirm: () => apply(limit.service, null)
                         })
                       }
@@ -156,7 +151,7 @@ function LimitEditor({ limit, onClose, onSave }: { limit: ServiceLimit; onClose:
             <Input mono autoComplete="off" placeholder="1m" value={draft.window} onChange={(event) => setDraft({ ...draft, window: event.target.value })} />
           </Field>
         </div>
-        <p className="pt-prose">From 1 to 1,000,000 requests per window. Windows use s, m, h, or d, from 1s to 1d: for example 30s, 1m, 2h, or 1d.</p>
+        <p className="pt-prose">1–1,000,000 requests; window 1s–1d, such as 30s, 1m or 2h.</p>
         <FormError error={error} />
       </div>
     </Modal>

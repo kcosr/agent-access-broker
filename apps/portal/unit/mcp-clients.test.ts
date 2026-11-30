@@ -74,7 +74,6 @@ describe("MCP client snippets", () => {
       id: "claude",
       label: "Claude Code",
       command: `claude mcp add --scope user --transport http agent_access ${MCP_URL} --header 'Authorization: Bearer \${AGENT_ACCESS_TOKEN}'`,
-      commandNote: "adds it for all your projects",
       configFile: null
     });
     expect(mcpClients(MCP_URL).filter((client) => !client.configFile).map((client) => client.id)).toEqual(["claude"]);

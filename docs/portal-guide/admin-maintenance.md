@@ -117,7 +117,7 @@ Review the breadth of the delegation before saving it. Use the
    Delete unused rows by ID.
    A person's OAuth connections show their current status and connected account,
    one row per registration, with the services using it. Administrators can
-   select **Disconnect** and confirm the person and affected services, just as
+   select **Disconnect** and review the affected services, just as
    in the personal Credentials view. Auditors can inspect but cannot disconnect.
    Only the person can connect or reconnect; disconnecting does not change their
    permissions to do so. An administrator can disconnect even when the person's

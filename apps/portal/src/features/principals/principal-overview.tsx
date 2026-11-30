@@ -76,11 +76,8 @@ export function PrincipalOverview({
       ) : null}
       {serviceAccount ? (
         <>
-          <SettingsSection title="Sign-in" description="Service accounts are noninteractive.">
-            <p className="pt-prose">
-              Service accounts cannot use passwords, Microsoft sign-in, browser sessions, setup tokens, or admin tokens. Administrators assign grants,
-              credentials, groups, and agent-token boundaries on the other tabs. Self-issuance is unavailable for service accounts.
-            </p>
+          <SettingsSection title="Sign-in">
+            <p className="pt-prose">Can't sign in.</p>
           </SettingsSection>
           {keysShown && principal.accessKeyTypes ? <ServiceAccountAccessKeyTypes key={`keys:${principal.principalId}`} principal={principal} types={keyTypes} refreshTypes={refreshTypes} /> : null}
         </>
@@ -140,10 +137,9 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
           // Only a held name or live keys can be ended; the account's own username data says which.
           if (username?.mode === "from_email" && (username.name || username.liveKeys > 0) && email !== (principal.email ?? "")) {
             const who = identityDisplayName(principal.displayName) || principal.principalId;
-            const held = username.name?.accountUsername;
             confirm({
               title: "Change the email?",
-              body: emailChangeWarning(who, held, email, username.liveKeys),
+              body: emailChangeWarning(who, email, username.liveKeys),
               confirmLabel: "Save email",
               onConfirm: save
             });
@@ -152,13 +148,13 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
           await save().catch(() => undefined);
         }}
       >
-        <SettingsRow label="Principal ID" help="The stable identifier; it cannot change.">
+        <SettingsRow label="Principal ID">
           <span className="wb-num">{principal.principalId}</span>
         </SettingsRow>
-        <SettingsRow label="Display name" help={principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
+        <SettingsRow label="Display name" help={principal.kind === "user" ? "Microsoft sign-in may overwrite this name." : undefined}>
           <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />
         </SettingsRow>
-        <SettingsRow label="Email" help={principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
+        <SettingsRow label="Email" help={principal.microsoftEnrollment ? "Doesn't change the pending Microsoft match email." : undefined}>
           <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />
         </SettingsRow>
         <SettingsRow label="History">
@@ -225,11 +221,15 @@ function RoleSection({ principal, keyTypes, refreshTypes }: { principal: Princip
           const refreshed = await assignmentsQuery.refetch({ throwOnError: true });
           const scopes = (refreshed.data ?? []).filter((assignment) => assignment.principalId === principal.principalId).map((assignment) => assignment.service);
           scopeWarning = ` Direct management assignments will be removed: ${scopes.join(", ") || "none"}.`;
-        } else scopeWarning = " Any stored direct management assignments will be removed. Assignment names are unavailable while policy is file-owned.";
+        } else scopeWarning = "Any direct management assignments will be removed.";
       }
       confirm({
         title: "Update account access?",
-        body: `${principal.principalId} will have the ${ROLE_LABELS[values.role]} role and self-service ${values.selfServiceEnabled ? "enabled" : "disabled"}, with agent token issuance set to ${AGENT_TOKEN_ISSUANCE_LABELS[values.agentTokenIssuance.mode]}${values.agentTokenIssuance.allowedExecutionContexts.length ? ` in ${values.agentTokenIssuance.allowedExecutionContexts.join(", ")}` : ""}. Existing token restrictions stay unchanged.${roleChanged ? " All administrative API tokens for this account will be revoked." : ""}${scopeWarning}${accessKeyTypesSettingEqual(values.accessKeyTypes, next.base.accessKeyTypes) ? "" : " Access key types change as chosen: a type this person may no longer hold stops working in their existing keys, which keep working for their other access."}`,
+        body: [
+          roleChanged ? "All administrative API tokens for this account will be revoked." : "",
+          scopeWarning.trim(),
+          accessKeyTypesSettingEqual(values.accessKeyTypes, next.base.accessKeyTypes) ? "" : "Existing keys stop giving access to types no longer allowed."
+        ].filter(Boolean).join(" "),
         confirmLabel: "Update access", tone: "primary",
         onConfirm: async () => {
           try {
@@ -251,7 +251,7 @@ function RoleSection({ principal, keyTypes, refreshTypes }: { principal: Princip
     finally { setPending(false); }
   };
   return (
-    <SettingsSection title="Account access" description="One administrative role, with independent access to personal tokens, credentials and connections.">
+    <SettingsSection title="Account access">
       <SettingsRow label="Role" help={self ? "You cannot change your own role here." : undefined}>
         {writable ? <Select aria-label="Role" value={role} disabled={self} onChange={(event) => draft.edit({ ...draft.value, role: event.target.value as PrincipalRole })} options={roles.map(([value, label]) => ({ value, label }))} /> : <span>{ROLE_LABELS[principal.role]}</span>}
       </SettingsRow>
@@ -262,15 +262,13 @@ function RoleSection({ principal, keyTypes, refreshTypes }: { principal: Princip
         <div className="wb-form-stack">
           {writable ? <TokenIssuanceControls value={agentTokenIssuance} registry={registry} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, agentTokenIssuance: value })} /> : <span>{AGENT_TOKEN_ISSUANCE_LABELS[principal.agentTokenIssuance.mode]}</span>}
           <p className="wb-field-hint">Current saved policy: {agentTokenIssuanceDescription(principal.agentTokenIssuancePolicy, groups)}</p>
-          {agentTokenIssuance.mode === "inherit" && principal.agentTokenIssuance.mode !== "inherit" ? <p className="wb-field-hint">The inherited result appears after saving and refreshing.</p> : null}
+          {agentTokenIssuance.mode === "inherit" && principal.agentTokenIssuance.mode !== "inherit" ? <p className="wb-field-hint">The inherited result shows after saving.</p> : null}
         </div>
       </SettingsRow>
       {keysShown && accessKeyTypes ? (
         <div className="wb-settings-row wb-settings-row--top pt-key-setting">
           <div className="wb-form-stack">
             <h3 className="pt-key-setting-title">Access key types</h3>
-            <p className="pt-prose">Which access key types this person may hold, chosen separately for each type. Inherit from groups allows a type when any of their groups allows it. Allow and Deny apply to this account alone and leave the other types inheriting.</p>
-            <p className="pt-prose">Removing permission also stops this person’s existing keys giving that access; they keep working for their other access.</p>
             <PrincipalAccessKeyTypeTable types={keyTypes} value={accessKeyTypes} saved={principal.accessKeyTypes!} policy={principal.accessKeyTypePolicy} serviceAccount={false} writable={writable} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, accessKeyTypes: value })} />
           </div>
         </div>
@@ -318,9 +316,7 @@ function ServiceAccountAccessKeyTypes({ principal, types, refreshTypes }: { prin
     }
   }
   return (
-    <SettingsSection title="Access key types" description="A service account does not issue its own keys: an administrator issues them on its Keys tab, for the types allowed here.">
-      <p className="pt-prose">Which access key types this service account may hold, chosen separately for each type. Inherit from groups allows a type when any of its groups allows it. Allow and Deny apply to this account alone and leave the other types inheriting.</p>
-      <p className="pt-prose">Removing permission also stops this service account’s existing keys giving that access; they keep working for their other access.</p>
+    <SettingsSection title="Access key types">
       <PrincipalAccessKeyTypeTable types={types} value={draft.value.accessKeyTypes as PrincipalAccessKeyTypes} saved={principal.accessKeyTypes ?? { allow: [], deny: [] }} policy={principal.accessKeyTypePolicy} serviceAccount writable={writable} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, accessKeyTypes: value })} />
       <AccessDraftConflict conflict={draft.conflicts.length > 0} kept={draft.kept} discard={() => { draft.discard(); setError(null); }} keep={() => { draft.keep(); setError(null); }} />
       <FormError error={error} />
@@ -345,14 +341,13 @@ function ManagedServicesSection({ principal }: { principal: PrincipalDetail }) {
   const services = [...new Set([...(catalog.data?.services ?? []).map((item) => item.service), ...current])].sort();
   const writable = canWriteAdmin(session);
   if (!config.isSuccess || !assignmentsAvailable) return <SettingsSection title="Managed services">
-    {config.isError ? <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} /> : config.isPending ? <SkeletonBlock lines={2} /> : <p className="pt-prose">Service management assignments are available only when identity and policy are managed.</p>}
+    {config.isError ? <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} /> : config.isPending ? <SkeletonBlock lines={2} /> : <p className="pt-prose">Requires managed identity and policy.</p>}
   </SettingsSection>;
   if (!catalog.isSuccess || !assignments.isSuccess) return <SettingsSection title="Managed services">
     {assignments.isError ? <ErrorState error={assignments.error} onRetry={() => void assignments.refetch()} retrying={assignments.isFetching} /> : catalog.isError ? <ErrorState error={catalog.error} onRetry={() => void catalog.refetch()} retrying={catalog.isFetching} /> : <SkeletonBlock lines={2} />}
   </SettingsSection>;
-  return <SettingsSection title="Managed services" description="This account can manage every grant for the selected services. Group membership does not grant management authority.">
+  return <SettingsSection title="Managed services" description="Can manage every grant for the selected services.">
     {services.map((service) => <Checkbox key={service} label={catalog.data?.services.find((item) => item.service === service)?.displayName ?? service} checked={selected.includes(service)} disabled={!writable || pending} onChange={(event) => setSelected((values) => event.target.checked ? [...values, service] : values.filter((value) => value !== service))} />)}
-    {!current.length ? <p className="pt-prose">No services assigned.</p> : null}
     <FormError error={error} />
     <AdminOnly><AdminButton disabled={assignments.isPending || catalog.isPending || JSON.stringify([...selected].sort()) === key} pending={pending} onClick={async () => {
       setPending(true); setError(null);
@@ -392,8 +387,8 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   }, [principal.principalId]);
   const canLink = !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
   return (
-    <SettingsSection title="Sign-in methods" description="Enrollment is separate from user status and broker-wide sign-in availability.">
-      {session.loginOptions?.localPassword?.enabled === false ? <p className="pt-prose">Local password sign-in is disabled for this broker. Enrolled methods are retained.</p> : null}
+    <SettingsSection title="Sign-in methods">
+      {session.loginOptions?.localPassword?.enabled === false ? <p className="pt-prose">Local password sign-in is off for this broker.</p> : null}
       {enableOpen ? (
         <Modal
           open
@@ -420,7 +415,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             </>
           }
         >
-          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password is generated and must be changed at first local sign-in.</p>
+          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password will be shown once.</p>
           <Checkbox label={LOCAL_SIGN_IN_ACKNOWLEDGMENT} checked={enableAcknowledged} onChange={(event) => setEnableAcknowledged(event.target.checked)} disabled={enablePending} />
           <FormError error={enableError} />
         </Modal>
@@ -434,9 +429,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             <>
               Set <Time value={localPassword.passwordSetAt} />
             </>
-          ) : localPassword ? undefined : (
-            "No local password sign-in is configured."
-          )
+          ) : undefined
         }
       >
         <Badge tone={localPassword?.status === "active" ? "success" : "neutral"}>{localPassword ? localPassword.status : "not configured"}</Badge>
@@ -453,7 +446,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
         </> : <AdminButton icon="key" onClick={() => { setEnableAcknowledged(false); setEnableError(null); setEnableOpen(true); }}>{enableLabel}</AdminButton>}
 
       </SettingsRow>
-      <SettingsRow label="Microsoft" alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
+      <SettingsRow label="Microsoft" alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>{enrollment ? "Awaiting first Microsoft sign-in" : microsoft?.status ?? "not linked"}</Badge>
@@ -504,7 +497,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 }
               }}
             >
-              {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
+              {localActive ? <p className="pt-prose">Local password sign-in stays enabled.</p> : null}
               <div className="pt-form-row">
                 <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />
                 <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />

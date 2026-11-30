@@ -82,7 +82,7 @@ describe("own Microsoft groups", () => {
     for (const state of ["active", "retrying"] as const) {
       expect(ownMicrosoftMembershipStatus(membership(state), NOW)).toEqual({
         tone: "success",
-        text: `Renew automatically while you or your agents use the Broker; ${until}`
+        text: `Renew automatically; ${until}`
       });
     }
   });
@@ -90,7 +90,7 @@ describe("own Microsoft groups", () => {
   test("point a blocked renewal at the administrator", () => {
     expect(ownMicrosoftMembershipStatus(membership("blocked"), NOW)).toEqual({
       tone: "warning",
-      text: `Automatic renewal is blocked; ask your administrator if group access is missing; ${until}`
+      text: `Renewal blocked; ask your administrator if access is missing; ${until}`
     });
   });
 

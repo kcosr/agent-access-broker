@@ -160,7 +160,7 @@ export function usePrincipalActions() {
     function confirmResetPassword(principalId: string) {
       confirm({
         title: "Reset local password?",
-        body: `Generate a new temporary password for ${principalId}? Their local-password browser sessions end, and they must change it at next local sign-in. Microsoft sessions remain active.`,
+        body: `Generate a new temporary password for ${principalId}? Their local-password sessions end.`,
         confirmLabel: "Reset local password",
         onConfirm: () => resetPassword(principalId)
       });
@@ -178,7 +178,7 @@ export function usePrincipalActions() {
     function confirmDisablePassword(principalId: string) {
       confirm({
         title: "Disable local password?",
-        body: `${principalId} can no longer sign in with a password until an administrator explicitly re-enables local password sign-in.`,
+        body: `${principalId} can't sign in with a password until it is re-enabled.`,
         confirmLabel: "Disable local password sign-in",
         onConfirm: () => updateLoginMethod(principalId, "disable")
       });
@@ -221,7 +221,7 @@ export function usePrincipalActions() {
     function confirmUnlinkMicrosoft(principalId: string) {
       confirm({
         title: "Unlink Microsoft login?",
-        body: "Its OIDC browser sessions end and Microsoft-derived groups are removed. Other tokens, local roles, local groups, and direct grants remain.",
+        body: "Microsoft sessions end and Microsoft-derived groups are removed.",
         confirmLabel: "Unlink Microsoft login",
         onConfirm: () => unlinkMicrosoft(principalId)
       });

@@ -87,7 +87,7 @@ export function usePolicyActions() {
         const groups = groupDerivedGroups.length ? groupDerivedGroups.join(", ") : "active group membership";
         confirm({
           title: "Add direct grant subject?",
-          body: `This user already reaches ${policyGrantKey(grant)} through ${groups}. Add ${subject} as a direct subject anyway?`,
+          body: `${subject} already reaches ${policyGrantKey(grant)} through ${groups}.`,
           confirmLabel: "Add direct subject",
           tone: "primary",
           onConfirm: () => addSubject(grant, subject)
@@ -109,7 +109,7 @@ export function usePolicyActions() {
       confirm({
         title: final ? "Remove and disable grant?" : "Remove grant subject?",
         body: final
-          ? `Remove ${subject} from ${policyGrantKey(reference)}? This is the last subject, so the grant will be disabled.`
+          ? `${subject} is the last subject of ${policyGrantKey(reference)}.`
           : `Remove ${subject} from ${policyGrantKey(reference)}?`,
         confirmLabel: final ? "Remove and disable" : "Remove subject",
         onConfirm: () => removeSubject(reference, subject, final ? "disable_grant" : "reject")
@@ -126,7 +126,7 @@ export function usePolicyActions() {
     function confirmDelete(grant: GrantLike, onDeleted?: () => void) {
       confirm({
         title: "Delete policy grant?",
-        body: `Delete ${policyGrantKey(grant)}? It stops applying to requests immediately.`,
+        body: "Stops applying at once; can't be undone.",
         confirmLabel: "Delete grant",
         onConfirm: async () => {
           await remove(grant);
@@ -150,7 +150,7 @@ export function usePolicyActions() {
     function confirmRevokeManager(service: string, principalId: string) {
       confirm({
         title: "Revoke service policy manager?",
-        body: `Revoke ${principalId}'s policy management authority for ${service}? Grants they created stay in place.`,
+        body: `Revoke ${principalId} as manager of ${service}? Their grants stay in place.`,
         confirmLabel: "Revoke manager",
         onConfirm: () => revokeManager(service, principalId)
       });

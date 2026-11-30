@@ -183,7 +183,7 @@ for (const gateway of [false, true]) for (const failure of ["reject", "lost"] as
     await dialog.getByLabel("Choose specification JSON file").setInputFiles(file());
     await dialog.getByRole("button", { name: "Create draft" }).click();
     const retry = page.getByRole("dialog", { name: "Upload definition", exact: true });
-    await expect(retry).toContainText("The upload was not confirmed");
+    await expect(retry).toContainText("Upload not confirmed. Reload before retrying.");
     await expect(retry.getByRole("button", { name: "Open draft" })).toBeVisible();
     await expect(retry.getByRole("button", { name: "Upload and review" })).toBeDisabled();
     expect(api.created).toHaveLength(1);
@@ -198,7 +198,7 @@ for (const gateway of [false, true]) for (const failure of ["reject", "lost"] as
     await expect(retry).toContainText("Current state reloaded");
     if (gateway) {
       await expect(retry).toContainText("Upstream authentication: Anonymous");
-      await expect(retry).not.toContainText("This service no longer permits document uploads");
+      await expect(retry).not.toContainText("This service no longer accepts uploads.");
       expect(api.created[0].connectionSettings).toEqual({ definitionSource: "upload", executionAuthentication: "anonymous" });
     }
     if (failure === "lost") await expect(retry.getByLabel("Stored definition document")).toContainText("inventory.json");
@@ -312,7 +312,7 @@ test("reloading a concurrently changed source prevents an upload into a URL impo
   api.current!.service.version++;
   await retry.getByRole("button", { name: "Reload current state" }).click();
   await expect(retry).toContainText("Definition source: From URL");
-  await expect(retry).toContainText("This service no longer permits document uploads");
+  await expect(retry).toContainText("This service no longer accepts uploads.");
   await expect(retry.getByRole("button", { name: "Upload and review" })).toBeDisabled();
   expect(api.created).toHaveLength(1);
   expect(api.uploads).toHaveLength(1);

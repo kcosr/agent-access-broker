@@ -32,7 +32,7 @@ export function useRuntimeActions() {
     function confirmReload() {
       confirm({
         title: "Reload broker configuration?",
-        body: "The broker validates the configuration on disk and switches to it if it is valid. In-flight requests finish on the current generation.",
+        body: "Applies the configuration file if it is valid.",
         confirmLabel: "Reload config",
         tone: "primary",
         onConfirm: reload

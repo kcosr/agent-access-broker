@@ -6,7 +6,7 @@ import { ApiError, brokerApi } from "../../api";
 import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { useApplicationsRegistered, useOwnApplicationAccess } from "../../data/queries";
-import { applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState } from "../../lib/applications";
+import { applicationAccessLevel, applicationAccessName, applicationAccessState } from "../../lib/applications";
 import type { ApplicationAccess } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
 
@@ -24,7 +24,7 @@ export function ApplicationsSection() {
     const name = applicationAccessName(item);
     confirm({
       title: "Remove application?",
-      body: `Remove ${name}? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.${applicationAccessRestricted(item) ? " The restriction an administrator set stays in place if you connect it again." : ""}`,
+      body: "Its tokens stop working at once; it must ask for approval again.",
       confirmLabel: "Remove application",
       onConfirm: async () => {
         try {
@@ -41,15 +41,13 @@ export function ApplicationsSection() {
   }
 
   return (
-    <SettingsSection title="Applications" description="Applications you approved to act as you through the broker. Each obtains its own short-lived tokens, which are not listed with your tokens.">
+    <SettingsSection title="Applications">
       {query.isError ? (
         <ErrorState compact title="Couldn’t load your applications" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} />
       ) : !access ? (
         <SkeletonBlock lines={2} />
       ) : access.length === 0 ? (
-        <EmptyState compact icon="link" title="No applications connected">
-          An application asks for your approval the first time it needs the broker.
-        </EmptyState>
+        <EmptyState compact icon="link" title="No applications connected" />
       ) : (
         <ApplicationAccessTable access={access} busy={query.isFetching} onRemove={remove} />
       )}

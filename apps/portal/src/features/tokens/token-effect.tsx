@@ -2,7 +2,7 @@ import { Badge, Button, Checkbox } from "../../workbench";
 
 /** Only the stored Boolean or explicit draft choice describes a token's ceiling. */
 export function TokenEffect({ readOnly, quiet = false }: { readOnly: unknown; quiet?: boolean }) {
-  if (readOnly === false) return <Badge tone="warning" icon="pencil" title="May use granted write actions">Write-capable</Badge>;
+  if (readOnly === false) return <Badge tone="warning" icon="pencil">Write-capable</Badge>;
   if (!quiet) return null;
   return <span className="wb-muted">{readOnly === true ? "Read-only" : "Restriction unavailable"}</span>;
 }
@@ -12,9 +12,9 @@ export function TokenReadOnlyControl({ readOnly, required, disabled, onChange }:
   if (required) return <>
     <div>
       <p className="m-0">Read-only</p>
-      <p className="wb-field-hint">Required by your account’s token issuance policy</p>
+      <p className="wb-field-hint">Required for your account.</p>
     </div>
     {!readOnly ? <Button disabled={disabled} onClick={() => onChange(true)}>Apply read-only restriction</Button> : null}
   </>;
-  return <Checkbox label="Read-only" checked={readOnly} disabled={disabled} onChange={(event) => onChange(event.target.checked)} description="Allow only actions the current catalog classifies as reads. Write grants remain blocked." />;
+  return <Checkbox label="Read-only" checked={readOnly} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />;
 }

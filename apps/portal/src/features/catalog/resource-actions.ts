@@ -78,11 +78,11 @@ export function useResourceActions() {
       return result.record;
     }
 
-    function confirmDelete(kind: ResourceKind, record: ResourceRecord | ResourceGroupRecord, label: string, onDeleted: () => void) {
+    function confirmDelete(kind: ResourceKind, record: ResourceRecord | ResourceGroupRecord, onDeleted: () => void) {
       const noun = kind === "resources" ? "resource" : "resource group";
       confirm({
         title: `Delete ${noun}?`,
-        body: `Delete ${label}? Grants and token restrictions can no longer reference it.`,
+        body: "This can't be undone.",
         confirmLabel: `Delete ${noun}`,
         onConfirm: async () => {
           await attempt((current) => brokerApi.deleteResourceEntry(current, kind, record.id, record.version));

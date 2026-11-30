@@ -1,5 +1,5 @@
 {
-  "commit": "461a9069ebcde4b1e126b7a74b4cf73b1c2394cd",
+  "commit": "12cfdb7a1149fb794a81e35f8b683ac978d74ea5",
   "files": {
     ".gitattributes": "b204f987d9c4231fe20681f6c0c36db0f558a3ff0b4e9a1072881864c43ade29",
     "components/AppShell.tsx": "95657907934bf6a639b013af3ab65a08125d6156e23ff1706fccc35835874b99",
@@ -9,7 +9,7 @@
     "components/CommandPalette.tsx": "119af3a96cbae758a9121fbef9299db3ebec0aece303f6871c477db654f8ebc2",
     "components/ContextPanel.tsx": "a581781de551a96237268a26d96412c517d4697785622cf650d2cb0bdd0b4a63",
     "components/CopyBlock.tsx": "3e17e7a4572ebd858e87cf61c3d650a6c3f10e19d4a6aabc766dc990f995370a",
-    "components/Drawer.tsx": "aa0c8a2ff64f6aee92a660c003fa27978414a648dd736ffed4e20ca40154ee22",
+    "components/Drawer.tsx": "f7e0886a51d2c92242af61cb2e0c98702dcd0d624101638d37fc7af69aa61e9e",
     "components/ExpandableTextarea.tsx": "de7e10a4a99859327c97210ea1f3b313a9c6e932e0a02e275d4807ffbcdd12ef",
     "components/FilterInput.tsx": "601e9c43a2a7f97d20f024661fd4ba71124d66ba908a100a18a03b325090eaab",
     "components/Form.tsx": "80281e12e669534515501d5615c14949a090c7e6c38c58faa99925ea8f2efa8a",
@@ -93,7 +93,7 @@
     "lib/cx.ts": "7be38149804698a31f9d7af44453d59cfdfdf18b9dbbbd4912e0635d6ea25c7c",
     "lib/dom.ts": "12ba6bf1b07bb4da1f0ccea12799a5bdd5acc3683c29caf8abe50859f63450a9",
     "lib/hotkeys.ts": "fd01e3995ec189afc9876e47174bcd91a368fb9b99607f4c79eeb1f48fd836a4",
-    "lib/layers.ts": "5a5b0357c157fbd69742be9eb42cbda9b9ca9ea02c97c0382078f6c57545c381",
+    "lib/layers.ts": "6c4d05e81a60e807a04decce5206f332c700016f321534a7c002897e26c227cc",
     "lib/listCursor.ts": "37892ca5dcb51320ff203ace77e2902d3527c83b8a47d56d65ce431861c3731c",
     "lib/media.ts": "39cc68da2abb5fa430f2e1ca88ee7d3aca9147ab47ac2f350707a5e3ead4da7f",
     "lib/paletteSearch.ts": "cf671e6c27ae114e55b406b92f21a6ec7fbff3c64a38c82b939e97e67a08c9f0",

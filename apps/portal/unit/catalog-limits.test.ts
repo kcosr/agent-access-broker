@@ -34,10 +34,9 @@ describe("catalog shared service caps", () => {
     const html = render(value);
     expect(html).toContain("Shared service cap");
     expect(html).toContain("200 requests per 1m");
-    expect(html).toContain("across all principals in this Broker process");
     expect(html).toContain("Broker TOML");
     expect(html).toContain("[limits.invocations.aggregate.jira]");
-    expect(html).toContain("How many requests each principal may make to Jira");
+    expect(html).toContain("Set in the configuration file");
     expect(html).not.toMatch(/<(input|select|textarea)\b/);
     expect(html).not.toContain("No shared cap");
   });
@@ -66,7 +65,7 @@ describe("catalog shared service caps", () => {
     expect(html).toContain("7 requests per 90s");
     expect(html).toContain("300 requests per 1m");
     expect(html).toContain("Edit in import configuration");
-    expect(html).toContain("It applies to each principal per service");
+    expect(html).toContain("Applies to each principal.");
     expect(html).toContain("[limits.invocations.aggregate.ticketing]");
     expect(html).not.toMatch(/<(input|select|textarea)\b/);
   });

@@ -104,7 +104,7 @@ for (const administered of [false, true]) {
     expect(new URL(page.url()).searchParams.get("cursor")).toBe(cursor);
     expect(new URL(page.url()).searchParams.has("key")).toBe(false);
     if (administered) {
-      await expect(page.getByText("Pages are ordered newest first. Sorting, status counts and filtering apply to this page.")).toBeVisible();
+      await expect(page.getByPlaceholder("Filter this page…")).toBeVisible();
       await page.getByPlaceholder("Filter this page…").fill("page-key-1");
       await expect(page.getByText("No matching access keys on this page", { exact: true })).toBeVisible();
       await pager.getByRole("button", { name: "Previous page", exact: true }).click();
@@ -154,7 +154,7 @@ test.describe("a person's access keys", () => {
     await expect(nav(page).getByRole("link")).toHaveText(["Access", "Tokens", "Keys", "Credentials"]);
     const list = main(page, "Access keys");
     await expect(list.getByRole("heading", { name: "Access keys", level: 1 })).toBeVisible();
-    await expect(list.getByText("For tools that use resolving services, such as model and web search services.")).toBeVisible();
+    await expect(list.getByText("For services such as model and web search.")).toBeVisible();
     await expect(list.getByRole("link", { name: "Issue access key", exact: true })).toBeVisible();
     await expect(row(page, "research-notebook")).toContainText("Model inference");
     await expect(row(page, "research-notebook")).toContainText("Web search · no longer available");
@@ -171,7 +171,7 @@ test.describe("a person's access keys", () => {
     await page.goto(`${baseUrl}/ui/keys`);
     await row(page, "laptop-models").getByRole("button", { name: "Revoke laptop-models", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
-    await expect(dialog).toContainText("Revoke laptop-models? Tools using this access key lose access immediately. This cannot be undone.");
+    await expect(dialog).toContainText("Tools using laptop-models lose access at once. This can’t be undone.");
     expect(model.revoked).toEqual([]);
     await dialog.getByRole("button", { name: "Revoke access key", exact: true }).click();
     await expect.poll(() => model.revoked).toEqual([`/v1/access-keys/${model.keys.find((key) => key.name === "laptop-models")!.keyId}`]);
@@ -477,7 +477,7 @@ for (const administered of [false, true]) {
       const lifetime = editor(page).getByRole("combobox", { name: "Lifetime", exact: true });
       await expect(lifetime).toBeDisabled();
       await expect(lifetime.locator("option")).toHaveCount(0);
-      await expect(editor(page)).toContainText("Choose access to see its lifetime options.");
+      await expect(editor(page)).toContainText("Choose access first.");
       // Premium is first even though it is second in the server's type list.
       await editor(page).getByRole("checkbox", { name: "Premium models" }).check();
       await expect(lifetime).toHaveValue("48h");
@@ -574,7 +574,6 @@ test.describe("issuing a key for yourself", () => {
     // A type people cannot issue themselves is not offered to them.
     await expect(editor(page).getByRole("checkbox")).toHaveCount(1);
     await expect(editor(page)).toContainText("Call the hosted models through the gateway.");
-    await expect(editor(page)).toContainText("Lifetimes: 1 day, 7 days, 14 days, 30 days. Default: 7 days.");
     await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("laptop-models");
     await expect(issueButton(page)).toBeDisabled();
     await expect(editor(page).getByRole("status")).toContainText("1 issue · Choose what this key gives access to.");
@@ -584,7 +583,10 @@ test.describe("issuing a key for yourself", () => {
     await expect(summary).not.toContainText("Used at");
     await expect(summary).toContainText("alice");
     await inference.check();
-    await expect(editor(page).getByRole("status")).toContainText("Ready to issue. An access key cannot be edited after it is issued.");
+    const lifetime = editor(page).getByRole("combobox", { name: "Lifetime", exact: true });
+    await expect(lifetime.locator("option")).toHaveText(["1 day", "7 days", "14 days", "30 days"]);
+    await expect(lifetime).toHaveValue("7d");
+    await expect(editor(page).getByRole("status")).toContainText("Ready to issue; keys can’t be edited later.");
     await expect(issueButton(page)).toBeEnabled();
     expect(model.issued).toEqual([]);
     noErrors(model);
@@ -601,7 +603,7 @@ test.describe("issuing a key for yourself", () => {
     await editor(page).getByRole("combobox", { name: "Lifetime", exact: true }).selectOption({ label: "14 days" });
     await issueButton(page).click();
     const dialog = page.getByRole("dialog", { name: "Access key created" });
-    await expect(dialog).toContainText("Copy this access key now. It cannot be shown again after you close this dialog.");
+    await expect(dialog).toContainText("Shown once. Copy it now.");
     await expect(dialog.getByLabel("Access key", { exact: true })).toHaveText(KEY_SECRET);
     await expect(dialog).toContainText("Model inference");
     await expect(dialog).toContainText("Premium models");
@@ -690,7 +692,7 @@ test.describe("issuing a key for yourself", () => {
   });
 
   for (const administered of [false, true]) {
-    test(`${administered ? "an administrator's" : "a person's"} new key's details wait behind its dialog, which keeps focus and Escape`, async ({ page }) => {
+    test(`${administered ? "an administrator's" : "a person's"} new key's details mount behind its dialog, which keeps focus and Escape`, async ({ page }) => {
       const model = await routeAccessKeyApi(page, administered ? ADMIN() : PERSON());
       await page.goto(administered ? `${baseUrl}/ui/admin/principals/${ALICE}/keys/new` : `${baseUrl}/ui/keys/new`);
       await editor(page).getByRole("checkbox", { name: "Model inference" }).check();
@@ -698,7 +700,9 @@ test.describe("issuing a key for yourself", () => {
       await issueButton(page).click();
       const dialog = page.getByRole("dialog", { name: "Access key created" });
       await expect(dialog.getByLabel("Access key", { exact: true })).toHaveText(KEY_SECRET);
-      // The list's refresh has brought the new key in behind the dialog.
+      // The refresh mounts the details drawer while the secret dialog is open.
+      const details = page.getByRole("complementary", { name: "Access key laptop-models-2", includeHidden: true });
+      await expect(details).toBeAttached();
       await expect(row(page, "laptop-models-2")).toBeAttached();
       await expect(page).toHaveURL(/\/keys\?key=ak_/);
       await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("[role=dialog]")?.textContent?.includes("Access key created")))).toBe(true);
@@ -706,7 +710,8 @@ test.describe("issuing a key for yourself", () => {
       await expect(dialog).toBeVisible();
       await expect(page).toHaveURL(/\/keys\?key=ak_/);
       await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("[role=dialog]")?.textContent?.includes("Access key created")))).toBe(true);
-      // Done ends the dialog, and the key's details open.
+      await expect(details).toBeAttached();
+      // Done reveals the mounted drawer.
       await dialog.getByRole("button", { name: "Done", exact: true }).click();
       await expect(dialog).toHaveCount(0);
       await expect(page).toHaveURL(/\/keys\?key=ak_/);
@@ -779,7 +784,7 @@ test.describe("issuing a key for yourself", () => {
     await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("laptop-models-2");
     expect(await leaving()).toBe(false);
     await issueButton(page).click();
-    await expect(editor(page).getByRole("status")).toContainText("Issuing the access key.");
+    await expect(editor(page).getByRole("status")).toContainText("Issuing… stay on this page.");
     expect(await leaving()).toBe(true);
     release();
     await expect(page.getByRole("dialog", { name: "Access key created" })).toBeVisible();
@@ -814,13 +819,16 @@ test.describe("issuing a key for yourself", () => {
     await issueButton(page).click();
     await expect(editor(page).getByRole("alert")).toHaveText("One of the chosen types is no longer allowed. Reload the page and choose again.");
     await expect(editor(page).getByRole("status")).toContainText("Remove access that is no longer offered.");
-    await expect(editor(page)).toContainText("Remove access that is no longer offered before choosing a lifetime.");
+    const lifetime = editor(page).getByRole("combobox", { name: "Lifetime", exact: true });
+    await expect(lifetime).toBeDisabled();
     await expect(editor(page)).not.toContainText("The chosen access types have no lifetime in common.");
+    await expect(editor(page)).not.toContainText("These types share no lifetime.");
     const gone = editor(page).getByRole("checkbox", { name: "Premium models" });
     await expect(gone).toBeChecked();
-    await expect(editor(page)).toContainText("No longer offered to you. Remove it to issue this key.");
+    await expect(editor(page)).toContainText("No longer offered; untick it to issue.");
     // Unticking removes it from the draft, and with it the row.
     await gone.click();
+    await expect(lifetime).toHaveValue("7d");
     await expect(editor(page).getByRole("checkbox", { name: "Premium models" })).toHaveCount(0);
     await expect(editor(page).getByRole("checkbox", { name: "Model inference" })).toBeChecked();
     await expect(editor(page).getByRole("textbox", { name: "Name", exact: true })).toHaveValue("desk-workstation");
@@ -876,13 +884,16 @@ test.describe("an administrator's Keys tab", () => {
     for (const name of ["Model inference", "Package downloads", "Premium models", "Web search"]) {
       await expect(editor(page).getByRole("checkbox", { name })).not.toBeChecked();
     }
-    await expect(editor(page)).toContainText("Lifetimes: 1 day, 7 days. Default: 7 days. People cannot issue it themselves.");
     // Dana is allowed every type, so none is named as not offered (see the next tests for one that is not).
-    await expect(editor(page)).not.toContainText("Not offered");
+    await expect(editor(page)).not.toContainText("Not allowed for Dana Example");
     await expect(editor(page).getByRole("status")).toContainText("2 issues · Choose what this key gives access to.");
     await editor(page).getByRole("checkbox", { name: "Package downloads" }).check();
+    const lifetime = editor(page).getByRole("combobox", { name: "Lifetime", exact: true });
+    await expect(lifetime.locator("option")).toHaveText(["1 day", "7 days"]);
+    await expect(lifetime).toHaveValue("7d");
     await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("ci-cache");
-    await expect(editor(page)).toContainText("services will know it as dana.");
+    const summary = editor(page).getByRole("complementary", { name: "Access key summary" });
+    await expect(summary.locator('dt:text-is("Username") + dd')).toHaveText("dana");
     await issueButton(page).click();
     const dialog = page.getByRole("dialog", { name: "Access key created" });
     await expect(dialog.getByLabel("Access key", { exact: true })).toHaveText(KEY_SECRET);
@@ -921,8 +932,8 @@ test.describe("an administrator's Keys tab", () => {
     await routeAccessKeyApi(page, ADMIN());
     await page.goto(`${baseUrl}/ui/admin/principals/${ALICE}/keys/new`);
     await expect(editor(page).getByRole("checkbox")).toHaveCount(2);
-    await expect(editor(page)).toContainText("Not offered, because Alice Example is not allowed them: Package downloads, Premium models.");
-    await expect(editor(page).getByRole("link", { name: "Open the Access key types setting on the Overview tab" })).toHaveAttribute("href", `/ui/admin/principals/${ALICE}`);
+    await expect(editor(page)).toContainText("Not allowed for Alice Example: Package downloads, Premium models.");
+    await expect(editor(page).getByRole("link", { name: "Change on Overview" })).toHaveAttribute("href", `/ui/admin/principals/${ALICE}`);
   });
 
   test("an account that cannot hold keys is told so, with no fix link; one allowed no type is sent to its Overview", async ({ page }) => {
@@ -936,7 +947,7 @@ test.describe("an administrator's Keys tab", () => {
     await expect(editor(page).getByRole("link", { name: "Back to keys", exact: true })).toBeVisible();
     for (const name of ["Open Overview", "Open Groups"]) await expect(editor(page).getByRole("link", { name, exact: true })).toHaveCount(0);
     await page.goto(`${baseUrl}/ui/admin/principals/${DANA}/keys/new`);
-    await expect(editor(page).getByText("This account is not allowed any access key type. Allow one in Access key types on the Overview tab.", { exact: true })).toBeVisible();
+    await expect(editor(page).getByText("No access key type allowed; allow one on Overview.", { exact: true })).toBeVisible();
     await expect(editor(page).getByRole("link", { name: "Open Overview", exact: true })).toHaveAttribute("href", `/ui/admin/principals/${DANA}`);
     noErrors(model);
   });
@@ -950,7 +961,8 @@ test.describe("an administrator's Keys tab", () => {
     await expect(editor(page).getByRole("checkbox")).toHaveCount(1);
     await packages.check();
     await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("ci-cache");
-    await expect(editor(page)).toContainText(`services will know it as ${SERVICE}.`);
+    const summary = editor(page).getByRole("complementary", { name: "Access key summary" });
+    await expect(summary.locator('dt:text-is("Username") + dd')).toHaveText(SERVICE);
     await issueButton(page).click();
     await expect(page.getByRole("dialog", { name: "Access key created" })).toContainText(SERVICE);
     expect(model.issued).toEqual([{ pathname: `/v1/admin/principals/${SERVICE}/access-keys`, body: { name: "ci-cache", accessKeyTypes: ["package-downloads"], lifetime: "7d" } }]);
@@ -960,12 +972,12 @@ test.describe("an administrator's Keys tab", () => {
     const model = await routeAccessKeyApi(page, ADMIN());
     expect(model.accounts[CAROL]!.accessKeyProblem).toBe("no_account_username");
     await page.goto(`${baseUrl}/ui/admin/principals/${CAROL}/keys`);
-    await expect(page.getByText("This account has no username: the one its email gives belongs to someone else. Set one by hand on the Overview tab.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Its email’s username is taken; set one by hand on Overview.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Issue access key", exact: true })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Issue access key", exact: true })).toHaveCount(0);
     await page.goto(`${baseUrl}/ui/admin/principals/${CAROL}/keys/new`);
     await expect(editor(page).getByRole("checkbox")).toHaveCount(0);
-    await expect(editor(page)).toContainText("belongs to someone else");
+    await expect(editor(page)).toContainText("Its email’s username is taken; set one by hand on Overview.");
   });
 });
 
@@ -988,10 +1000,10 @@ test.describe("why no key of an account can work (accessKeyProblem)", () => {
       model.accounts[ALICE]!.accountUsername = { ...model.accounts[ALICE]!.accountUsername, state: "reserved", name: allocation(ALICE, "alice", { state: "reserved" }) };
     } },
     { problem: "group_limit_exceeded", principal: ALICE, reason: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first.", fix: "Open Groups" },
-    { problem: "account_username_reserved", principal: SERVICE, reason: "This service account’s ID is a username the operator reserved. Ask the operator to change the username settings.", fix: null, setup: (model) => {
+    { problem: "account_username_reserved", principal: SERVICE, reason: "This ID is a reserved username; ask the operator.", fix: null, setup: (model) => {
       model.accounts[SERVICE]!.accountUsername = { ...model.accounts[SERVICE]!.accountUsername, state: "reserved", name: allocation(SERVICE, SERVICE, { holderKind: "service_account", origin: "service_account", state: "reserved" }) };
     } },
-    { problem: "no_account_username", principal: SERVICE, reason: "This service account’s ID cannot be used as a username. Issue keys for a service account whose ID can be.", fix: null, setup: (model) => {
+    { problem: "no_account_username", principal: SERVICE, reason: "This ID can’t be a username, so keys can’t work.", fix: null, setup: (model) => {
       model.accounts[SERVICE]!.accountUsername = { ...model.accounts[SERVICE]!.accountUsername, state: "none", reason: "id_unusable", name: null };
     } }
   ];
@@ -1163,12 +1175,11 @@ test.describe("one account seen from both sides", () => {
 test.describe("usernames", () => {
   const section = (page: Page) => page.getByRole("region", { name: "Username", exact: true });
 
-  test("From email shows the server's value for the saved email and what an email change may do", async ({ page }) => {
+  test("From email shows the server’s saved username and key history", async ({ page }) => {
     await routeAccessKeyApi(page, ADMIN());
     await page.goto(`${baseUrl}/ui/admin/principals/${ALICE}`);
     await expect(section(page)).toContainText("Working");
-    await expect(section(page)).toContainText("Given by the saved email, alice@example.com.");
-    await expect(section(page)).toContainText("Changing the email may change this person’s username; if it does, their access keys end and their usage starts under the new username.");
+    await expect(section(page).getByText("alice", { exact: true })).toBeVisible();
     await expect(section(page)).toContainText("3 active");
     await expect(section(page)).toContainText("Not required");
     await expect(section(page).getByRole("button", { name: "Save username" })).toBeDisabled();
@@ -1183,7 +1194,7 @@ test.describe("usernames", () => {
     const badge = section(page).locator(".wb-badge");
     await expect(badge).toHaveText("Unknown");
     await expect(badge).toHaveClass(/wb-tone-neutral/);
-    await expect(section(page)).toContainText("Given by the saved email, alice@example.com.");
+    await expect(section(page).getByText("alice", { exact: true })).toBeVisible();
     await expect(page.getByRole("region", { name: "Profile", exact: true })).toBeVisible();
     noErrors(model);
   });
@@ -1197,7 +1208,7 @@ test.describe("usernames", () => {
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
     await expect(dialog).toContainText("Change the email?");
-    await expect(dialog).toContainText("Alice Example’s username, alice, is set from email, so saving alice.example@example.com may change it. If it changes, their 3 active access keys stop working and their usage starts under the new username.");
+    await expect(dialog).toContainText("Saving this email may change Alice Example’s username; their 3 active keys would stop working.");
     expect(model.profilePatches).toEqual([]);
     await dialog.getByRole("button", { name: "Save email", exact: true }).click();
     await expect.poll(() => model.profilePatches.length).toBe(1);
@@ -1214,7 +1225,7 @@ test.describe("usernames", () => {
     await page.getByRole("textbox", { name: "Email" }).fill("alice.example@example.com");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
-    await expect(dialog).toContainText("Alice Example’s username, alice, is set from email, so saving alice.example@example.com may change it. If it changes, their 3 active access keys stop working and their usage starts under the new username.");
+    await expect(dialog).toContainText("Saving this email may change Alice Example’s username; their 3 active keys would stop working.");
     expect(model.profilePatches).toEqual([]);
     await dialog.getByRole("button", { name: "Save email", exact: true }).click();
     await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("The username changed from alice to alice.example. 3 access keys ended.");
@@ -1249,7 +1260,7 @@ test.describe("usernames", () => {
     await page.getByRole("textbox", { name: "Email" }).fill("alice@example.org");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     await page.getByRole("button", { name: "Save email", exact: true }).click();
-    await expect(profile).toContainText("The username alice was released; the account has no username now.");
+    await expect(profile).toContainText("alice was released; no username now.");
     await expect(profile).toContainText("3 access keys ended.");
     // A second email that gives no name either: nothing to report, and the earlier report is gone.
     model.nextChange = { previousMode: "from_email", mode: "from_email", before: null, after: null, renamed: false, endedKeys: 0, reason: "domain_not_listed", conflict: null };
@@ -1269,7 +1280,7 @@ test.describe("usernames", () => {
     await page.getByRole("textbox", { name: "Email" }).fill("Bob@example.com");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     await page.getByRole("button", { name: "Save email", exact: true }).click();
-    await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("The username stayed bob. No access keys ended.");
+    await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("Username unchanged; no keys ended.");
     await page.getByRole("region", { name: "Username", exact: true }).getByRole("button", { name: "Confirm", exact: true }).click();
     await page.getByRole("button", { name: "Confirm username", exact: true }).click();
     await expect(page.getByRole("region", { name: "Username", exact: true })).toContainText("Working");
@@ -1284,7 +1295,7 @@ test.describe("usernames", () => {
     await page.getByRole("textbox", { name: "Email" }).fill("Alice@example.com");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
     await page.getByRole("button", { name: "Save email", exact: true }).click();
-    await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("The username stayed alice. No access keys ended.");
+    await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("Username unchanged; no keys ended.");
     expect(model.profilePatches).toEqual([{ principalId: ALICE, body: { displayName: "Alice Example", email: "Alice@example.com" } }]);
   });
 
@@ -1295,11 +1306,10 @@ test.describe("usernames", () => {
     await page.goto(`${baseUrl}/ui/admin/principals/${DANA}`);
     const name = section(page).getByRole("textbox", { name: "Username set by hand" });
     await expect(name).toHaveValue("dana");
-    await expect(section(page)).toContainText("From email would give dana.example, from the saved email.");
     await name.fill("dana.e");
     await section(page).getByRole("button", { name: "Save username", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
-    await expect(dialog).toContainText("This may change Dana Example’s username. If it changes, their 1 active access key stops working and their usage starts under the new username.");
+    await expect(dialog).toContainText("If Dana Example’s username changes, their 1 active key stops working.");
     await dialog.getByRole("button", { name: "Save username", exact: true }).click();
     await expect.poll(() => model.usernameSets).toEqual([{ principalId: DANA, body: { mode: "manual", accountUsername: "dana.e" } }]);
     await expect(section(page)).toContainText("The username changed from dana to dana.e. 1 access key ended.");
@@ -1311,7 +1321,7 @@ test.describe("usernames", () => {
     });
     await page.goto(`${baseUrl}/ui/admin/principals/${DANA}`);
     await section(page).getByRole("button", { name: "From email", exact: true }).or(section(page).getByRole("radio", { name: "From email" })).click();
-    await expect(section(page)).toContainText("Switching to From email may change this person’s username");
+    await expect(section(page).getByText("dana.example", { exact: true })).toBeVisible();
     await section(page).getByRole("button", { name: "Save username", exact: true }).click();
     await page.getByRole("alertdialog").or(page.getByRole("dialog")).getByRole("button", { name: "Save username", exact: true }).click();
     await expect.poll(() => model.usernameSets).toEqual([{ principalId: DANA, body: { mode: "from_email" } }]);
@@ -1321,7 +1331,7 @@ test.describe("usernames", () => {
     const model = await routeAccessKeyApi(page, ADMIN());
     await page.goto(`${baseUrl}/ui/admin/principals/${BOB}`);
     await expect(section(page)).toContainText("Awaiting confirmation");
-    await expect(section(page)).toContainText("bob is on the operator’s list of usernames that services already use.");
+    await expect(section(page)).toContainText("bob is already known to services; confirm only if Bob Example is that person.");
     await expect(section(page)).toContainText("None; issuing is blocked");
     await section(page).getByRole("button", { name: "Confirm", exact: true }).click();
     await page.getByRole("button", { name: "Confirm username", exact: true }).click();
@@ -1332,8 +1342,8 @@ test.describe("usernames", () => {
     await routeAccessKeyApi(page, ADMIN());
     await page.goto(`${baseUrl}/ui/admin/principals/${CAROL}`);
     await expect(section(page)).toContainText("Conflict");
-    await expect(section(page)).toContainText("carol, from this account’s email, already belongs to Carol Example (carol@example.com), who held it first and keeps it.");
-    await expect(section(page)).toContainText("The saved email, carol@example.org, gives carol, which is taken.");
+    await expect(section(page)).toContainText("carol belongs to Carol Example (carol@example.com). Set another name by hand.");
+    await expect(section(page).getByText("None", { exact: true })).toBeVisible();
     await expect(section(page)).toContainText("Never set");
     await expect(section(page).getByRole("link", { name: "Carol Example" })).toBeVisible();
   });
@@ -1348,10 +1358,10 @@ test.describe("access key type settings", () => {
     await expect(table.getByRole("row", { name: /Package downloads/ })).toContainText("Not allowed · none of their groups allows it");
     await table.getByRole("combobox", { name: "Premium models setting" }).selectOption("allow");
     await table.getByRole("combobox", { name: "Web search setting" }).selectOption("deny");
-    await expect(table.getByRole("row", { name: /Premium models/ })).toContainText("the change applies after saving");
+    await expect(table.getByRole("row", { name: /Premium models/ })).toContainText("Applies after saving.");
     await page.getByRole("button", { name: "Save access", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
-    await expect(dialog).toContainText("Access key types change as chosen");
+    await expect(dialog).toContainText("Existing keys stop giving access to types no longer allowed.");
     await dialog.getByRole("button", { name: "Update access", exact: true }).click();
     await expect.poll(() => model.accessPatches).toEqual([{ principalId: ALICE, body: { accessKeyTypes: { allow: ["premium-models"], deny: ["web-search"] } } }]);
   });
@@ -1360,7 +1370,7 @@ test.describe("access key type settings", () => {
     const model = await routeAccessKeyApi(page, ADMIN());
     await page.goto(`${baseUrl}/ui/admin/principals/${SERVICE}`);
     const settings = page.getByRole("region", { name: "Access key types", exact: true });
-    await expect(settings).toContainText("A service account does not issue its own keys: an administrator issues them on its Keys tab, for the types allowed here.");
+    await expect(settings.getByRole("heading", { name: "Access key types", exact: true })).toBeVisible();
     await expect(settings.getByRole("row", { name: /Model inference/ })).toContainText("none of its groups allows it");
     await settings.getByRole("combobox", { name: "Model inference setting" }).selectOption("allow");
     await settings.getByRole("button", { name: "Save access", exact: true }).click();
@@ -1373,7 +1383,7 @@ test.describe("access key type settings", () => {
     const checks = page.getByRole("group", { name: "Access key types this group allows" });
     await expect(checks.getByRole("checkbox", { name: "Model inference" })).toBeChecked();
     await expect(checks.getByRole("checkbox", { name: "Premium models" })).not.toBeChecked();
-    await expect(checks).toContainText("issued by administrators only");
+    await expect(checks.getByRole("checkbox", { name: "Package downloads", exact: true })).toHaveAccessibleDescription("package-downloads");
     await expect(page.getByRole("combobox", { name: /setting$/ })).toHaveCount(0);
     await checks.getByRole("checkbox", { name: "Premium models" }).check();
     await checks.getByRole("checkbox", { name: "Web search" }).uncheck();
@@ -1407,10 +1417,10 @@ test.describe("access key type settings", () => {
     await expect(table.getByRole("combobox", { name: "Premium models setting" })).toHaveCount(0);
     const save = page.getByRole("button", { name: "Save access", exact: true });
     await expect(save).toBeDisabled();
-    await expect(page.getByText("Remove access key types that are no longer configured.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Remove unconfigured types to save.", { exact: true })).toBeVisible();
     await removed.getByRole("button", { name: "Remove Premium models setting", exact: true }).click();
     await expect(removed).toHaveCount(0);
-    await expect(page.getByText("Remove access key types that are no longer configured.", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Remove unconfigured types to save.", { exact: true })).toHaveCount(0);
     await expect(table.getByRole("combobox", { name: "Web search setting" })).toHaveValue("deny");
     await save.click();
     await page.getByRole("alertdialog").or(page.getByRole("dialog")).getByRole("button", { name: "Update access", exact: true }).click();
@@ -1428,7 +1438,7 @@ test.describe("access key type settings", () => {
     await expect(removed).toContainText("No longer configured");
     const save = settings.getByRole("button", { name: "Save access", exact: true });
     await expect(save).toBeDisabled();
-    await expect(settings.getByText("Remove access key types that are no longer configured.", { exact: true })).toBeVisible();
+    await expect(settings.getByText("Remove unconfigured types to save.", { exact: true })).toBeVisible();
     await removed.getByRole("button", { name: "Remove Premium models setting", exact: true }).click();
     await expect(removed).toHaveCount(0);
     await save.click();
@@ -1447,7 +1457,7 @@ test.describe("access key type settings", () => {
     await expect(removed).toHaveAccessibleDescription("premium-models · no longer configured");
     const save = page.getByRole("button", { name: "Save token issuance", exact: true });
     await expect(save).toBeDisabled();
-    await expect(checks.getByText("Remove access key types that are no longer configured.", { exact: true })).toBeVisible();
+    await expect(checks.getByText("Remove unconfigured types to save.", { exact: true })).toBeVisible();
     // Unticking removes it from the draft, and with it the checkbox.
     await removed.click();
     await expect(removed).toHaveCount(0);
@@ -1573,7 +1583,7 @@ test.describe("access key type settings", () => {
     await expect(table.getByRole("row", { name: /Package downloads/ })).toContainText("package-downloadsNever expires, 90 minutes, 1 dayNever expiresNo");
     await expect(table.getByRole("row", { name: /Premium models/ })).toContainText("Call the larger hosted models for evaluation work.");
     await expect(page.getByText("4 types", { exact: true })).toBeVisible();
-    await expect(page.getByText("Access key types are defined in the broker’s configuration file and are read-only here", { exact: false })).toBeVisible();
+    await expect(page.getByText("Defined in the configuration file; read-only here.", { exact: false })).toBeVisible();
     await expect(page.getByRole("main", { name: "Access key types" }).getByRole("button", { name: /Save|Edit|Delete/ })).toHaveCount(0);
   });
 });

@@ -19,9 +19,8 @@ export function openApiExposureLabel(kind: OpenApiExposure): string {
   return kind === OPENAPI_GATEWAY_KIND ? "HTTP gateway" : "Actions/tools";
 }
 
-export const GATEWAY_AUTHORITY_NOTICE = "Whole-action access: a grant permits every parameter value allowed by the operation and the selected upstream credential. Path parameters do not restrict access to individual resources.";
-export const GATEWAY_BODY_NOTICE = "Body schema not validated by gateway. The Broker checks body presence, media type and transfer limits; JSON and form fields are documentation only.";
-export const GATEWAY_TEMPLATE_NOTICE = "Include backend paths that take precedence over accepted templates, even when you do not accept those operations. The Broker retains source-derived denial guards; it cannot discover an undeclared backend route.";
+export const GATEWAY_AUTHORITY_NOTICE = "Grants cover whole operations; path parameters don't limit access.";
+export const GATEWAY_BODY_NOTICE = "The gateway doesn't validate request bodies.";
 
 /** Broker ingress authentication is independent of the document's upstream scheme. */
 export function gatewayIngressLabel(binding: ImportGatewayBinding): string {

@@ -47,13 +47,13 @@ export function importReviewRows(data: ImportPreviewResult): ImportReviewRow[] {
     const retired = old?.status === "retired";
     const changed = old && behaviorChanged(old.definition, tool.definition);
     const metadataChanged = old && (old.definition.description !== tool.definition.description || importSourceKey(old.definition.annotations) !== importSourceKey(tool.definition.annotations));
-    const reason = tool.unsupportedReason || (retired ? "Review this action under a new action name. Its retired identity and grants remain unchanged." : undefined);
+    const reason = tool.unsupportedReason || (retired ? "Accept it under a new action name." : undefined);
     const change = tool.unsupportedReason ? "Unsupported" : retired ? "Retired – new identity required" : !old ? "New" : changed ? "Changed" : metadataChanged ? "Metadata changed" : "Unchanged";
     return { key, tool, existing: old, change, reason, scopedMcpWarning: warnings.get(toolIndex), selectable: !tool.unsupportedReason, selected: !tool.unsupportedReason && old?.status === "enabled" && !changed, action: !retired && old ? old.definition.action : tool.definition.action, label: (!retired && old ? old.definition.label : tool.definition.label) ?? "", readOnly: !retired && !changed && old?.definition.readOnly === true };
   });
   for (const old of data.service.actions) {
     const retired = old.status === "retired";
-    if (retired || !seen.has(importSourceKey(old.definition.source))) rows.push({ key: `retained:${old.definition.action}`, tool: { definition: old.definition, unsupportedReason: null, readOnlyHint: null }, existing: old, change: retired ? "Retired" : "Removed", reason: retired ? "This identity is permanently retired. Its grants do not transfer to a replacement action." : "Absent from this complete discovery. Its identity and grants are retained.", selectable: false, selected: false, action: old.definition.action, label: old.definition.label ?? "", readOnly: old.definition.readOnly });
+    if (retired || !seen.has(importSourceKey(old.definition.source))) rows.push({ key: `retained:${old.definition.action}`, tool: { definition: old.definition, unsupportedReason: null, readOnlyHint: null }, existing: old, change: retired ? "Retired" : "Removed", reason: retired ? "Grants don't transfer to a replacement." : "Missing from this discovery; its grants are kept.", selectable: false, selected: false, action: old.definition.action, label: old.definition.label ?? "", readOnly: old.definition.readOnly });
   }
   return rows;
 }

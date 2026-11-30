@@ -20,6 +20,7 @@ import {
   principalIdentityLabel,
   uniqueSortedOptions
 } from "../../lib/helpers";
+import { COMMAND_CHECK_CAVEAT } from "../../lib/import-command";
 import {
   Banner,
   Button,
@@ -47,7 +48,6 @@ import { FieldGroup, FormError } from "../../components/form";
 import { DiscardChangesDialog } from "../../components/discard-changes-dialog";
 import { EffectiveAccessPanel } from "../../components/effective-access";
 import { GrantActionSelector, WriteCapability } from "../../components/grant-actions";
-import { COMMAND_CHECK_CAVEAT } from "../../lib/import-command";
 import { GrantResourcePicker } from "../../components/resource-picker";
 import { paths, portalReturnTo } from "../../app/paths";
 import { useSession } from "../../app/session";
@@ -122,9 +122,7 @@ export function GrantEditorPage() {
                 Back to Policies
               </Button>
             }
-          >
-            {source} does not exist or is outside the services you manage.
-          </EmptyState>
+          />
         </List>
       </Main>
     );
@@ -174,7 +172,15 @@ function GrantEditor({
   const saved = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const current = useSectionSpy(scrollRef);
-  const readonly = !canWritePolicies(session, draft.service) || draft.mode === "inspect" || !draft.writable || !writableAuthority;
+  const canEdit = canWritePolicies(session, draft.service);
+  const readonly = !canEdit || draft.mode === "inspect" || !draft.writable || !writableAuthority;
+  const readOnlyMessage = draft.grantRef?.startsWith("toml:")
+    ? "Defined in the configuration file; read-only here."
+    : !canEdit
+      ? "Read-only: you cannot edit grants."
+      : !writableAuthority
+        ? `Read-only: policy authority is ${policyAuthority}.`
+        : "Read-only: this grant cannot be edited.";
   const lockService = policyServiceLocked(session, draft.mode);
   const service = policyService(catalog, draft.service);
   const { body, messages, preview } = policyGrantBody(draft, catalog);
@@ -235,12 +241,7 @@ function GrantEditor({
   const attention = !readonly && (shownMessages.length > 0 || Boolean(saveError));
   const footer = (
     <div className={attention ? "wb-draftbar" : "wb-draftbar wb-draftbar--neutral"} role="region" aria-label="Save grant">
-      {readonly ? (
-        <div className="pt-validation">
-          <Icon name="lock" />
-          <span>{draft.writable && !writableAuthority ? `Read-only while policy authority is ${policyAuthority}.` : "This grant is read-only."}</span>
-        </div>
-      ) : shownMessages.length ? (
+      {readonly ? null : shownMessages.length ? (
         <div className="pt-validation" role="status">
           <Icon name="alert-circle" />
           <span>
@@ -253,7 +254,7 @@ function GrantEditor({
       ) : (
         <div className="pt-validation" role="status">
           <Icon name="circle-check" />
-          <span>{dirty || draft.mode !== "edit" ? "Ready to save. The broker validates the grant again when you save." : "No changes."}</span>
+          <span>{dirty || draft.mode !== "edit" ? "Ready to save." : "No changes."}</span>
         </div>
       )}
       <div className="wb-draftbar-actions">
@@ -299,16 +300,14 @@ function GrantEditor({
           <div className="pt-editor-form">
             {readonly ? (
               <Banner tone="info" slim>
-                {draft.writable && !writableAuthority
-                  ? `Policy grants are read-only while policy authority is ${policyAuthority}.`
-                  : "This grant comes from the broker configuration and cannot be edited here."}
+                {readOnlyMessage}
               </Banner>
             ) : null}
             <SubjectsSection draft={draft} catalog={catalog} readonly={readonly} update={update} messages={shownMessages} />
             <ServiceSection draft={draft} catalog={catalog} readonly={readonly} lockService={lockService} update={update} messages={shownMessages} />
             <ContextsSection draft={draft} catalog={catalog} readonly={readonly} update={update} messages={shownMessages} />
             {!service || Object.keys(service.resourceScopes).length > 0 ? (
-              <Card title="Resources" subtitle="Which resource entries and groups the actions may reach." id={sectionElementId("resources")}>
+              <Card title="Resources" id={sectionElementId("resources")}>
                 <div className="pt-card-body">
                   <GrantResourcePicker
                     selection={draft.resources}
@@ -325,18 +324,16 @@ function GrantEditor({
             <SettingsSection draft={draft} readonly={readonly} update={update} messages={shownMessages} />
           </div>
           <aside className="pt-editor-aside" aria-label="Preview">
-            <Card title="Effective access" subtitle="What the grant allows now, as the broker evaluates it.">
+            <Card title="Effective access">
               <LivePreview draft={draft} />
             </Card>
-            <Card title="Request body" subtitle="Sent to the policy API on save.">
+            <Card title="Request body">
               <pre className="wb-code">{preview}</pre>
             </Card>
           </aside>
         </div>
       </Main>
-      <DiscardChangesDialog blocker={blocker}>
-        <p>Your changes to this grant have not been saved.</p>
-      </DiscardChangesDialog>
+      <DiscardChangesDialog blocker={blocker} />
     </PortalPage>
   );
 }
@@ -394,7 +391,7 @@ function SubjectsSection({ draft, catalog, readonly, update, messages }: Section
     update({ ...draft, subjects: [...draft.subjects, subject], subjectId: "" });
   };
   return (
-    <Card title="Subjects" subtitle="Users and groups the grant applies to." id={sectionElementId("subjects")}>
+    <Card title="Subjects" id={sectionElementId("subjects")}>
       <div className="pt-card-body">
         <div className="flex flex-wrap gap-2" aria-label="Grant subjects" role="list">
           {draft.subjects.length === 0 ? <span className="wb-small wb-muted">No subjects yet.</span> : null}
@@ -426,7 +423,7 @@ function SubjectsSection({ draft, catalog, readonly, update, messages }: Section
               />
             </FieldGroup>
             {draft.subjectKind === "group" || draft.subjectKind === "user" ? (
-              <Field label={draft.subjectKind === "group" ? "Group" : "User"} hint="Choosing one adds it to the grant.">
+              <Field label={draft.subjectKind === "group" ? "Group" : "User"}>
                 <Combobox
                   value={null}
                   onChange={(value) => {
@@ -491,12 +488,11 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
   return (
     <Card
       title="Service and actions"
-      subtitle="The service, the actions granted on it, and the credential they use."
       id={sectionElementId("service")}
       actions={service ? <WriteCapability available={service.actions} selected={draft.actions} /> : undefined}
     >
       <div className="pt-card-body">
-        <Field label="Service" hint={lockService ? "Service policy managers cannot move a grant to another service." : undefined}>
+        <Field label="Service" hint={lockService ? "Managers can't change a grant's service." : undefined}>
           <Select value={draft.service} onChange={(event) => changeService(event.target.value)} disabled={readonly || lockService}>
             <option value="">Choose a service</option>
             {draft.service && !service ? <option value={draft.service}>{draft.service} (not configured)</option> : null}
@@ -509,15 +505,13 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
         </Field>
         {service ? (
           <GrantActionSelector key={service.service} available={service.actions} selected={draft.actions} disabled={readonly} commandCaveatId={commandChecked ? caveatId : undefined} onChange={setActions} />
-        ) : (
-          <p className="pt-prose">Choose a service to select its actions.</p>
-        )}
+        ) : null}
         {commandChecked ? (
           <p id={caveatId} className="pt-prose wb-small">
             <b>Resources checked by: Command.</b> {COMMAND_CHECK_CAVEAT}
           </p>
         ) : null}
-        <Field label="Credential mode" hint="Whose upstream credential the actions use: each caller's own (per_user) or the service's shared one (service).">
+        <Field label="Credential mode" hint="per_user uses each caller's credential; service uses the shared one.">
           <Select
             value={draft.credentialMode}
             onChange={(event) => update({ ...draft, credentialMode: event.target.value })}
@@ -542,7 +536,7 @@ function ContextsSection({ draft, catalog, readonly, update, messages }: Section
   const configured = catalog?.executionContexts.allowedValues ?? [];
   const options = [...configured, ...draft.executionContexts.filter((context) => !configured.includes(context))];
   return (
-    <Card title="Execution contexts" subtitle="Where requests may run. A request's context must match both the grant and any token restriction." id={sectionElementId("contexts")}>
+    <Card title="Execution contexts" id={sectionElementId("contexts")}>
       <div className="pt-card-body">
         <div className="pt-checks" role="group" aria-label="Execution contexts">
           {options.map((context) => (
@@ -578,11 +572,11 @@ function SettingsSection({ draft, readonly, update, messages }: SectionProps) {
     <Card title="Settings" id={sectionElementId("settings")}>
       <div className="pt-card-body">
         {draft.mode !== "edit" && draft.mode !== "inspect" ? (
-          <Field label="Grant ID" optional hint="A safe slug; leave empty to generate one. It cannot change later.">
+          <Field label="Grant ID" optional hint="Leave empty to generate one. It can't be changed later.">
             <Input mono value={draft.grantId} onChange={(event) => update({ ...draft, grantId: event.target.value })} placeholder="jira-read-platform" disabled={readonly} />
           </Field>
         ) : null}
-        <FieldGroup label="Status" hint={draft.mode === "duplicate" ? "Duplicates start disabled so you can review them first." : undefined}>
+        <FieldGroup label="Status">
           <Seg
             label="Status"
             value={draft.status === "disabled" ? "disabled" : "active"}
@@ -593,7 +587,7 @@ function SettingsSection({ draft, readonly, update, messages }: SectionProps) {
             ]}
           />
         </FieldGroup>
-        <Field label="Priority" optional hint="Higher priorities win when grants overlap. Leave empty for the default.">
+        <Field label="Priority" optional hint="Higher wins when grants overlap.">
           <Input numeric value={draft.priority} onChange={(event) => update({ ...draft, priority: event.target.value })} placeholder="default" disabled={readonly} inputMode="numeric" />
         </Field>
         <Field label="Description" optional>
@@ -610,7 +604,7 @@ function LivePreview({ draft }: { draft: PolicyGrantDraft }) {
   const settled = useDeferredValue(draft);
   if (settled.status === "disabled") return <p className="pt-prose">No access currently: the grant is disabled.</p>;
   if (!settled.service || !settled.credentialMode || settled.actions.length === 0 || settled.executionContexts.length === 0) {
-    return <p className="pt-prose">Choose a service, credential mode, at least one action, and an execution context to preview access.</p>;
+    return <p className="pt-prose">Complete the grant to preview access.</p>;
   }
   return (
     <EffectiveAccessPanel

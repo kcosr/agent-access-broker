@@ -7,7 +7,7 @@ import { useState, type ReactNode } from "react";
 import type { ImportAuthentication, ImportDefinition, ImportGatewayBinding, ImportPreviewResult } from "../../import-types";
 import { importSourceKey } from "../../lib/imports";
 import { importAuthenticationFor, importCredentialBindings, importOAuthError, matchingImportRegistrations, retainedImportBinding, type ImportPersonalAuth } from "../../lib/import-credentials";
-import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, GATEWAY_TEMPLATE_NOTICE, OPENAPI_ACTIONS_KIND, OPENAPI_GATEWAY_KIND, gatewayConnectionSettings, gatewayIngressLabel, isAnonymousOpenApi, isOpenApiImport, openApiBindings, openApiConnectionSettings, openApiDelivery, openApiDocumentSource, openApiExposureLabel, openApiSchemeLabel, openApiSecuritySchemes, type OpenApiExposure } from "../../lib/import-openapi";
+import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, OPENAPI_ACTIONS_KIND, OPENAPI_GATEWAY_KIND, gatewayConnectionSettings, gatewayIngressLabel, isAnonymousOpenApi, isOpenApiImport, openApiBindings, openApiConnectionSettings, openApiDelivery, openApiDocumentSource, openApiExposureLabel, openApiSchemeLabel, openApiSecuritySchemes, type OpenApiExposure } from "../../lib/import-openapi";
 import type { OpenApiDocumentFile } from "../../lib/import-document";
 import { COMMAND_KIND, CREDENTIAL_KIND_LABEL, commandBindings, commandEndpoint, commandName, credentialModesText } from "../../lib/import-command";
 import { errorMessage } from "../../lib/helpers";
@@ -120,7 +120,7 @@ function LimitFields({
 }) {
   return (
     <div className="pt-catalog-row">
-      <Field label="Invocation limit" optional hint="Requests per window for each principal; blank uses the broker default." error={issues.requests}>
+      <Field label="Invocation limit" optional hint="Per principal; blank uses the default." error={issues.requests}>
         <Input type="number" inputMode="numeric" min={1} max={1000000} value={requests} disabled={disabled} onChange={(event) => onRequests(event.target.value)} />
       </Field>
       <Field label="Window in seconds" error={issues.windowSeconds}>
@@ -157,7 +157,7 @@ export function ImportEditor(props: ImportEditorProps) {
   const families = [...new Set(availableKinds.map((value) => isOpenApiImport(value) ? "openapi" : value))];
   const family = isOpenApiImport(kind) ? "openapi" : kind;
   const kindPicker = (disabled: boolean) => (
-    <Field label="Import type" hint={old ? "The import type is fixed after creation." : undefined}>
+    <Field label="Import type" hint={old ? "Fixed after creation." : undefined}>
       <Select value={family} disabled={disabled || Boolean(old)} onChange={(event) => setKind(event.target.value === "openapi" ? availableKinds.includes(OPENAPI_ACTIONS_KIND) ? OPENAPI_ACTIONS_KIND : OPENAPI_GATEWAY_KIND : event.target.value)}>
         {!kind ? <option value="">No import types enabled</option> : null}
         {old && !families.includes(family) ? <option value={family}>{isOpenApiImport(kind) ? "OpenAPI / Swagger" : kind} (unavailable)</option> : null}
@@ -270,7 +270,7 @@ function McpImportForm({
       ) : null}
       {kindPicker(busy)}
       <div className="pt-catalog-row">
-        <Field label="Service ID" hint={old ? "Fixed after creation." : "Lowercase; used in grants and agent calls."} error={shown.name}>
+        <Field label="Service ID" hint={old ? "Fixed after creation." : "Lowercase; fixed after creation."} error={shown.name}>
           <Input mono required maxLength={63} value={name} disabled={Boolean(old) || busy} onChange={(event) => setName(event.target.value)} autoComplete="off" spellCheck={false} />
         </Field>
         <Field label="Display name" error={shown.label}>
@@ -279,15 +279,13 @@ function McpImportForm({
       </div>
       <Field
         label="HTTP MCP endpoint"
-        hint="The endpoint must be allowed by operator configuration. Service ID and endpoint are fixed after creation; credential delivery is fixed after accepting actions."
+        hint="Must be allowed by the operator; fixed after creation."
         error={shown.endpoint}
       >
         <Input mono required type="url" placeholder="https://mcp.example.test/mcp" value={endpoint} disabled={Boolean(old) || busy} onChange={(event) => setEndpoint(event.target.value)} spellCheck={false} />
       </Field>
       {old && mutable ? (
-        <Banner tone="warning" slim>
-          Changing token delivery removes stored execution and discovery tokens. Set them again after saving. Existing personal credentials must be removed first.
-        </Banner>
+        <Banner tone="warning" slim>Changing token delivery deletes stored tokens; remove personal credentials first.</Banner>
       ) : null}
       <fieldset className="pt-fieldset">
         <legend>Execution credentials</legend>
@@ -320,7 +318,7 @@ function McpImportForm({
                 {retainable ? <option value="retained">{`Retain unavailable binding${personalBinding?.adapterId ? ` (${personalBinding.adapterId})` : ""}`}</option> : null}
               </Select>
             </Field>
-            {!mutable && raw ? <p className="pt-prose wb-small">OAuth requires Bearer delivery. Create a new service identity to change this header destination.</p> : null}
+            {!mutable && raw ? <p className="pt-prose wb-small">OAuth needs Bearer delivery, which is fixed for this service.</p> : null}
             {oauth ? (
               <>
                 <div className="pt-catalog-row">
@@ -372,9 +370,6 @@ function McpImportForm({
             ) : null}
           </>
         ) : null}
-        <p className="pt-prose wb-small">
-          Grants select one supported mode. Personal credentials never fall back to a shared token. Each user connects their own OAuth account from Credentials.
-        </p>
         <div className="pt-catalog-row">
           <Field label="Credential delivery">
             <Select
@@ -418,7 +413,7 @@ function McpImportForm({
       {discovery === "per_user" ? (
         <Field
           label="Discovery principal ID"
-          hint={`Save the draft, then ${oauth ? "connect your OAuth account" : "set your personal token"} to discover tools before granting access.`}
+          hint={`After saving, ${oauth ? "connect your OAuth account" : "set your personal token"}.`}
           error={shown.principal}
         >
           <Input mono required readOnly value={discoveryPrincipal} disabled={busy} />
@@ -514,14 +509,14 @@ function OpenApiImportForm({
         </Banner>
       ) : null}
       {kindPicker(busy)}
-      <Field label="Exposure" hint={old ? "Fixed after creation. Create a separate service to use the other mode." : "Choose how clients use this API. This cannot change after creation."}>
+      <Field label="Exposure" hint="Fixed after creation.">
         <Select value={kind} disabled={busy || Boolean(old)} onChange={(event) => { if (isOpenApiImport(event.target.value)) onKind(event.target.value); }}>
           {[OPENAPI_ACTIONS_KIND, OPENAPI_GATEWAY_KIND].map((mode) => <option key={mode} value={mode} disabled={!availableKinds.includes(mode)}>{openApiExposureLabel(mode as OpenApiExposure)}{!availableKinds.includes(mode) ? " (unavailable)" : ""}</option>)}
         </Select>
       </Field>
       {gateway ? <>
         <Banner tone="info" slim>{GATEWAY_AUTHORITY_NOTICE}</Banner>
-        <Field label="Approved gateway binding" hint="The operator reserves the service ID, gateway hosts and upstream API base URL." error={shown.binding}>
+        <Field label="Approved gateway binding" hint="Sets the service ID, gateway hosts and API base URL." error={shown.binding}>
           <Select value={name} disabled={busy || Boolean(old)} onChange={(event) => {
             const selected = gatewayBindings.find((candidate) => candidate.service === event.target.value && candidate.available);
             setName(selected?.service ?? "");
@@ -533,19 +528,19 @@ function OpenApiImportForm({
           </Select>
         </Field>
         {!old ? gatewayBindings.filter((candidate) => !candidate.available && candidate.unavailableReason).map((candidate) => <p key={candidate.service} className="pt-prose wb-small"><span className="wb-mono">{candidate.service}</span>: {candidate.unavailableReason}</p>) : null}
-        {!old && !gatewayBindings.some((candidate) => candidate.available) ? <p className="pt-catalog-warn">No unused gateway binding is available. Ask the operator to reserve an identity, gateway hostname and approved API destination.</p> : null}
-        {old && !binding ? <p className="pt-catalog-warn">The operator binding is unavailable. The import and its grants are retained, but requests cannot execute.</p> : null}
-        {binding ? <p className="pt-prose wb-small">Broker ingress: {gatewayIngressLabel(binding)}. Native clients use {binding.brokerHosts.join(", ")}; the API authentication below is presented only to the upstream.</p> : null}
+        {!old && !gatewayBindings.some((candidate) => candidate.available) ? <p className="pt-catalog-warn">No gateway binding is available; ask the operator to add one.</p> : null}
+        {old && !binding ? <p className="pt-catalog-warn">The operator binding is unavailable, so requests can't run.</p> : null}
+        {binding ? <p className="pt-prose wb-small">Broker ingress: {gatewayIngressLabel(binding)} · Hosts: {binding.brokerHosts.join(", ")}</p> : null}
       </> : null}
       <div className="pt-catalog-row">
-        <Field label="Service ID" hint={gateway ? "Reserved by the selected gateway binding." : old ? "Fixed after creation." : "Lowercase; used in grants and agent calls."} error={shown.name}>
+        <Field label="Service ID" hint={gateway ? undefined : old ? "Fixed after creation." : "Lowercase; fixed after creation."} error={shown.name}>
           <Input mono required maxLength={63} value={name} disabled={gateway || Boolean(old) || busy} onChange={(event) => setName(event.target.value)} autoComplete="off" spellCheck={false} />
         </Field>
         <Field label="Display name" error={shown.label}>
           <Input required maxLength={256} value={label} disabled={busy} onChange={(event) => setLabel(event.target.value)} />
         </Field>
       </div>
-      <Field label="API base URL" hint="API calls go here. This destination must be allowed by your operator." error={shown.endpoint}>
+      <Field label="API base URL" hint="Must be allowed by the operator; fixed after creation." error={shown.endpoint}>
         <Input mono required type="url" placeholder="https://api.example.test/v1" value={endpoint} disabled={gateway || Boolean(old) || busy} onChange={(event) => setEndpoint(event.target.value)} spellCheck={false} />
       </Field>
       <fieldset className="pt-fieldset">
@@ -557,7 +552,7 @@ function OpenApiImportForm({
         {source === "url" ? <>
           <Field
             label="OpenAPI / Swagger definition URL"
-            hint="This document URL must also be allowed by your operator. OpenAPI 3.1 and Swagger 2.0 JSON are supported."
+            hint="OpenAPI 3.1 or Swagger 2.0 JSON; must be allowed by the operator."
             error={shown.definitionUrl}
           >
             <Input mono required type="url" placeholder="https://docs.example.test/openapi.json" value={definitionUrl} disabled={!mutable || busy} onChange={(event) => setDefinitionUrl(event.target.value)} spellCheck={false} />
@@ -577,29 +572,24 @@ function OpenApiImportForm({
               </Field>
             ) : null}
           </div>
-          <p className="pt-prose wb-small">{documentAuth === "none" ? "Loading this document sends no credentials." : "Save the draft, then set its discovery credential. It only reads the definition document."}</p>
-          {old && openApiDocumentSource(old.connectionSettings) === "upload" ? <p className="pt-catalog-warn">Saving this source change removes the stored uploaded document.</p> : null}
+          {documentAuth !== "none" ? <p className="pt-prose wb-small">Set the discovery credential after saving.</p> : null}
+          {old && openApiDocumentSource(old.connectionSettings) === "upload" ? <p className="pt-catalog-warn">Saving deletes the uploaded document.</p> : null}
         </> : !old ? <ImportDocumentFile value={documentFile} disabled={busy} missing={Boolean(shown.documentFile)} /> : <>
           {data.service.document ? <ImportDocumentSummary document={data.service.document} /> : null}
-          <p className="pt-prose wb-small">{data.service.document ? "The uploaded definition is retained. Upload a replacement from Discovery and review to refresh its operations." : "Save configuration, then upload a specification from Discovery and review."}</p>
-          <p className="pt-prose wb-small wb-muted">No document URL or discovery credential needed.</p>
         </>}
       </fieldset>
       {old && mutable ? (
-        <Banner tone="warning" slim>
-          Changing definition settings or API credential delivery removes stored execution and discovery credentials. Set them again after saving. Existing personal credentials must be
-          removed first.
-        </Banner>
+        <Banner tone="warning" slim>Changing these settings deletes stored credentials; remove personal credentials first.</Banner>
       ) : null}
       <fieldset className="pt-fieldset">
         <legend>Upstream API authentication</legend>
-        <Field label="Upstream authentication" hint="Broker ingress still requires an authenticated caller and grants.">
+        <Field label="Upstream authentication">
           <Select value={authentication} disabled={busy || !mutable} onChange={(event) => setAuthentication(event.target.value as "anonymous" | "static")}>
             <option value="static">Static credential</option>
             <option value="anonymous">Anonymous upstream</option>
           </Select>
         </Field>
-        {anonymous ? <p className="pt-prose wb-small">No upstream credential is sent. Accept only operations whose definition permits anonymous access; grants use service mode. Broker tokens and trusted identity remain local to the Broker.</p> : <>
+        {anonymous ? null : <>
         <Checkbox
           label="Shared service credential"
           checked={shared}
@@ -612,9 +602,6 @@ function OpenApiImportForm({
           disabled={busy || old?.executionBindings.some((binding) => binding.ownerMode === "per_user")}
           onChange={(event) => setPersonal(event.target.checked)}
         />
-        <p className="pt-prose wb-small">
-          API calls use static credentials. Grants select shared or personal credentials. Personal credentials never fall back to a shared credential. Existing credential modes are retained.
-        </p>
         <Field label="API security scheme">
           <Select value={securityScheme} disabled={busy || !mutable || !schemes.length} onChange={(event) => setSecurityScheme(event.target.value)}>
             <option value="">{schemes.length ? "Select a scheme from the definition" : "Load the definition to discover schemes"}</option>
@@ -627,25 +614,16 @@ function OpenApiImportForm({
           </Select>
         </Field>
         {securityScheme ? (
-          <p className="pt-prose wb-small">
-            Credential delivery: {delivery.kind === "raw_header" ? delivery.name : delivery.kind === "basic" ? "Authorization: Basic" : "Authorization: Bearer"}.{mutable ? " Save changes, then refresh the definition to review operations." : ""}
-          </p>
-        ) : (
-          <p className="pt-prose wb-small">Create the draft and load its definition first. Operations remain unavailable until you select an API security scheme and refresh.</p>
-        )}
+          <p className="pt-prose wb-small">Credential delivery: {delivery.kind === "raw_header" ? delivery.name : delivery.kind === "basic" ? "Authorization: Basic" : "Authorization: Bearer"}.</p>
+        ) : null}
         {!mutable && selectedScheme && importSourceKey(delivery) !== importSourceKey(openApiDelivery(selectedScheme)) ? (
-          <Banner tone="warning" slim>
-            The discovered scheme now uses different credential delivery. Create a new service to use that destination.
-          </Banner>
+          <Banner tone="warning" slim>The scheme's delivery changed; create a new service to use it.</Banner>
         ) : null}
         </>}
-        {!mutable ? <p className="pt-prose wb-small">The definition settings and credential delivery are fixed after accepting actions. Create a new service to change them.</p> : null}
-        {gateway ? <p className="pt-prose wb-small">This gateway import has no active credential verification probe. Static credential storage and compatibility checks still apply; delegated OAuth is not supported for OpenAPI imports.</p> : null}
+        {!mutable ? <p className="pt-prose wb-small">Fixed after accepting actions.</p> : null}
       </fieldset>
       {gateway ? <>
         <Banner tone="warning" slim>{GATEWAY_BODY_NOTICE}</Banner>
-        <p className="pt-prose wb-small">{GATEWAY_TEMPLATE_NOTICE}</p>
-        <p className="pt-prose wb-small">Administrators supply the gateway address and authentication setup to native clients. This service is not advertised in ordinary agent discovery or exposed as MCP tools.</p>
       </> : null}
       <LimitFields requests={requests} windowSeconds={windowSeconds} onRequests={setRequests} onWindow={setWindowSeconds} disabled={busy} issues={shown} />
       <AffectedGrantsCheck count={affected.length} checked={confirmed} onChange={setConfirmed} disabled={busy} />
@@ -736,12 +714,10 @@ function CommandImportForm({
           Imports are disabled by operator configuration.
         </Banner>
       ) : !old && !commandImports.length ? (
-        <Banner tone="warning" slim title="No approved commands">
-          An operator approves each command in Broker configuration under <span className="wb-mono">[command_imports.&lt;name&gt;]</span>, then reloads.
-        </Banner>
+        <Banner tone="warning" slim title="No approved commands">Add one under <span className="wb-mono">[command_imports.&lt;name&gt;]</span> in the configuration, then reload.</Banner>
       ) : null}
       {kindPicker(busy)}
-      <Field label="Command" hint={old ? "Fixed after creation." : "Commands the operator approved by name. The Broker runs the configured executable; its path is not shown."} error={shown.command}>
+      <Field label="Command" hint="Fixed after creation." error={shown.command}>
         <Select
           value={command}
           disabled={Boolean(old) || busy || !commandImports.length}
@@ -761,12 +737,10 @@ function CommandImportForm({
         </Select>
       </Field>
       {old && !approved ? (
-        <Banner tone="warning" slim>
-          Operator configuration no longer approves this command. Its definitions, grants and credentials are retained, but it cannot run.
-        </Banner>
+        <Banner tone="warning" slim>This command is no longer approved, so it can't run.</Banner>
       ) : null}
       <div className="pt-catalog-row">
-        <Field label="Service ID" hint={old ? "Fixed after creation." : "Lowercase; used in grants and agent calls."} error={shown.name}>
+        <Field label="Service ID" hint={old ? "Fixed after creation." : "Lowercase; fixed after creation."} error={shown.name}>
           <Input
             mono
             required
@@ -788,21 +762,19 @@ function CommandImportForm({
       <fieldset className="pt-fieldset">
         <legend>Execution credentials</legend>
         {accepted && !modes ? (
-          <p className="pt-prose wb-small">The accepted manifest declares no credential. Grants use service mode, and calls carry no credential.</p>
+          <p className="pt-prose wb-small">The command takes no credential.</p>
         ) : (
           <>
             <Checkbox label="Shared service credential" checked={shared} disabled={busy || !offered("service")} onChange={(event) => setShared(event.target.checked)} />
             <Checkbox label="Personal credentials for each user" checked={personal} disabled={busy || !offered("per_user")} onChange={(event) => setPersonal(event.target.checked)} />
             <p className="pt-prose wb-small">
               {declared === null
-                ? "The command's manifest declares no credential: clear both modes."
+                ? "The command takes no credential; clear both modes."
                 : declared
-                  ? `The command's manifest declares a ${CREDENTIAL_KIND_LABEL[declared.kind].toLowerCase()} credential in ${credentialModesText(declared.modes)} mode.${
-                      modes ? " Existing credential modes are retained; only declared modes can be added." : ""
-                    }`
+                  ? `The command takes a ${CREDENTIAL_KIND_LABEL[declared.kind].toLowerCase()} credential (${credentialModesText(declared.modes)}).`
                   : shared || personal
-                    ? "Choose the modes the command's manifest declares; discovery fails otherwise. Personal credentials never fall back to a shared credential."
-                    : "No credential: for a command that needs none. Grants then use service mode and calls carry no credential."}
+                    ? "Choose the modes the command declares."
+                    : "None selected: the command gets no credential."}
             </p>
             {undeclared.length ? (
               <Banner tone="warning" slim>
@@ -812,7 +784,6 @@ function CommandImportForm({
             ) : null}
           </>
         )}
-        <p className="pt-prose wb-small">Credentials reach the command only in the request on its stdin, never in arguments or its environment.</p>
       </fieldset>
       <LimitFields requests={requests} windowSeconds={windowSeconds} onRequests={setRequests} onWindow={setWindowSeconds} disabled={busy} issues={shown} />
       <AffectedGrantsCheck count={affected.length} checked={confirmed} onChange={setConfirmed} disabled={busy} />

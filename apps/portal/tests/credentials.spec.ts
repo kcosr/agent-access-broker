@@ -205,7 +205,7 @@ test("one row per connection names the services it serves and verifies through a
   await gitlab.getByRole("link", { name: "GitLab", exact: true }).click();
   await expect(page).toHaveURL(/\/ui\/credentials\?credential=gitlab$/);
   const drawer = page.getByRole("complementary", { name: "GitLab credential", exact: true });
-  await expect(drawer.getByText("Also used by 1 other service you are not granted.")).toBeVisible();
+  await expect(drawer.getByText("Also used by 1 ungranted service.")).toBeVisible();
   // GitLab REST has an identity probe, so plain Verify lets the broker choose; Git needs a repository.
   await expect(drawer.getByRole("button", { name: "Verify", exact: true })).toHaveCount(2);
   await drawer.getByRole("textbox", { name: "Repository" }).fill("team/project");
@@ -269,7 +269,6 @@ test("OAuth connections are one row per registration and disconnect names every 
   await gmail.getByRole("button", { name: "Disconnect", exact: true }).click();
   const confirm = page.getByRole("alertdialog", { name: "Disconnect account?", exact: true });
   await expect(confirm).toContainText("Gmail and 1 other service stop using this account.");
-  await expect(confirm).toContainText("Where the provider supports it, the broker also revokes the account's tokens there.");
   await confirm.getByRole("button", { name: "Disconnect", exact: true }).click();
   await expect.poll(() => writes.map((write) => write.request)).toContain("DELETE /v1/oauth/connections/google");
   await expect(page.getByText("Account disconnected. Access through the broker has ended, and the provider revoked every token the broker held for the account.")).toBeVisible();
@@ -285,13 +284,13 @@ test("an OAuth connection's unconfirmed remote revocation shows in its status, w
   const badge = status.getByText("Revocation unconfirmed", { exact: true });
   await expect(badge).toBeVisible();
   // The state concerns the connection the broker ended, not current access.
-  await expect(badge).toHaveAttribute("title", /outcome was lost for an ended connection.*Preferences › Applications › Authorized applications/);
-  await expect(gitlab).not.toContainText("outcome was lost");
+  await expect(badge).toHaveAttribute("title", /The provider may still hold a token\..*Preferences › Applications › Authorized applications/);
+  await expect(gitlab).not.toContainText("The provider may still hold a token.");
   await expect(row(page, "Gmail")).not.toContainText("Revocation");
   await expect(page.getByRole("group", { name: "Credential status" }).getByRole("button", { name: /^Needs attention/ })).toContainText("1");
   await gitlab.getByRole("link", { name: "GitLab account", exact: true }).click();
   const drawer = page.getByRole("complementary", { name: "GitLab account credential", exact: true });
-  await expect(drawer).toContainText("Revocation unconfirmed. A token renewal's outcome was lost for an ended connection");
+  await expect(drawer).toContainText("Revocation unconfirmed. The provider may still hold a token.");
   await expect(drawer).toContainText("Preferences › Applications › Authorized applications");
   expect(errors).toEqual([]);
 });
@@ -319,8 +318,8 @@ test("an administrator sees a principal's active token after it lost every grant
   await expect(jira).toContainText("atlassian-api-token");
   await jira.getByRole("link", { name: "Jira", exact: true }).click();
   const drawer = page.getByRole("complementary", { name: "Jira credential", exact: true });
-  await expect(drawer.getByText("No service this account is granted uses this connection now.")).toBeVisible();
-  await expect(drawer.getByText("Also used by 1 other service this account is not granted.")).toBeVisible();
+  await expect(drawer.getByText("No granted service uses it.")).toBeVisible();
+  await expect(drawer.getByText("Also used by 1 ungranted service.")).toBeVisible();
   // Verification needs a grant on a consuming service; no token form without a target.
   await expect(drawer.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
   await expect(drawer.getByRole("button", { name: /credential$/ })).toHaveCount(0);
@@ -339,8 +338,12 @@ for (const role of ["admin", "auditor"] as const) {
     await expect(gitlab).toContainText("OAuth · Morgan upstream");
     const badge = statusCell(page, "GitLab").getByText("Revocation unconfirmed", { exact: true });
     await expect(badge).toBeVisible();
-    await expect(badge).toHaveAttribute("title", /outcome was lost for an ended connection.*The user morgan must revoke.*Preferences › Applications › Authorized applications/);
-    await expect(gitlab).not.toContainText("outcome was lost");
+    await expect(badge).toHaveAttribute(
+      "title",
+      "The provider may still hold a token. Ask morgan or a provider administrator to revoke the broker's access at the provider. " +
+        "Revoking there also ends this connection if it uses the same account."
+    );
+    await expect(gitlab).not.toContainText("The provider may still hold a token.");
     await expect(row(page, "Gmail")).not.toContainText("Revocation");
     const cleanup = row(page, "GitLab Ops");
     await expect(cleanup).toContainText("No current grants");
@@ -357,8 +360,8 @@ for (const role of ["admin", "auditor"] as const) {
     const drawer = page.getByRole("complementary", { name: "GitLab credential", exact: true });
     await expect(drawer).toContainText("OAuth registration gitlab");
     await expect(drawer).toContainText("Morgan upstream");
-    await expect(drawer).toContainText("Revocation unconfirmed. A token renewal's outcome was lost for an ended connection");
-    await expect(drawer).toContainText("Only the user can connect or reconnect this account. Administrators can disconnect it.");
+    await expect(drawer).toContainText("Revocation unconfirmed. The provider may still hold a token.");
+    await expect(drawer.getByRole("button", { name: /^(Connect account|Reconnect)$/ })).toHaveCount(0);
     await expect(drawer.getByText("GitLab Git", { exact: false })).toBeVisible();
     await expect(drawer.getByRole("button", { name: "Disconnect", exact: true })).toHaveCount(role === "admin" ? 1 : 0);
     await page.screenshot({ path: testInfo.outputPath(`credentials-administered-oauth-${role}-drawer.png`), fullPage: true });
@@ -369,14 +372,12 @@ for (const role of ["admin", "auditor"] as const) {
   });
 }
 
-test("an administrator disconnects through the same confirmation, naming the user and refreshing their status", async ({ page }) => {
+test("an administrator disconnects through the shared confirmation, naming affected services and refreshing the user's status", async ({ page }) => {
   const { writes, errors } = await fixture(page, "admin", "/ui/admin/principals/morgan/credentials");
   const gitlab = row(page, "GitLab");
   await gitlab.getByRole("button", { name: "Disconnect", exact: true }).click();
   const confirm = page.getByRole("alertdialog", { name: "Disconnect account?", exact: true });
-  await expect(confirm).toContainText("Disconnect morgan's GitLab connection from the broker?");
   await expect(confirm).toContainText("GitLab REST and GitLab Git stop using this account.");
-  await expect(confirm).toContainText("The user can connect again while permitted by their account settings and grants.");
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
   expect(writes).toEqual([]);
   await gitlab.getByRole("button", { name: "Disconnect", exact: true }).click();
@@ -521,9 +522,9 @@ test("a connection accepting several token types asks for one, and its fields an
   const replace = drawer.getByRole("button", { name: "Replace credential", exact: true });
   await expect(type).toHaveValue("git-basic-api-token");
   await expect(type.locator("option")).toHaveText(["git-bearer-token", "git-basic-api-token"]);
-  await expect(drawer.getByText("The fields to fill in follow the token type.", { exact: true })).toBeVisible();
+  await expect(drawer.getByLabel("Git username", { exact: true })).toBeVisible();
   await type.selectOption("git-bearer-token");
-  await expect(type).toHaveAccessibleDescription("Saving replaces the stored token, of type git-basic-api-token, with a token of this type.");
+  await expect(type).toHaveAccessibleDescription("Replaces the stored git-basic-api-token token.");
   await expect(drawer.getByLabel("Git username", { exact: true })).toHaveCount(0);
   await drawer.getByLabel("Git bearer token", { exact: true }).fill("synthetic-bearer-token");
   await page.screenshot({ path: testInfo.outputPath("credentials-token-type-replace.png"), fullPage: true });
@@ -568,7 +569,7 @@ test("stored tokens show their type's label, and a token of a type no longer acc
 
   await notUsed.getByRole("link", { name: "alerts/default", exact: true }).click();
   const retainedDrawer = page.getByRole("complementary", { name: "alerts/default credential", exact: true });
-  await expect(retainedDrawer).toContainText("its connection no longer accepts its token type from this account");
+  await expect(retainedDrawer).toContainText("No service uses it now. It is used again, without re-entry, if its connection accepts it again.");
   await expect(retainedDrawer.getByRole("definition").filter({ hasText: "API token" })).toHaveText("API token api_token");
   await expect(retainedDrawer.getByRole("combobox")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("credentials-token-type-not-used.png"), fullPage: true });

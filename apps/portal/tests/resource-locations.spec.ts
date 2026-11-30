@@ -136,7 +136,7 @@ for (const [path, label, coverage, type, id] of [
     if (id) await expect(editor).toContainText(`ID: ${id}`);
     else {
       await expect(editor).toContainText("Space key to save: ENG");
-      await expect(editor).toContainText("Browser URLs may contain aliases");
+      await expect(editor).toContainText("If the URL uses an alias, use By space key.");
     }
     expect(model.requests).toEqual([]);
     await save(editor);
@@ -416,7 +416,7 @@ test("space URL explicitly displays the unverified key and by-key mode starts em
   await editor.getByRole("button", { name: "From space URL", exact: true }).click();
   await prepare(editor, "https://example.atlassian.net/wiki/spaces/VECTOR/overview");
   await expect(editor).toContainText("Space key to save: VECTOR");
-  await expect(editor).toContainText("Browser URLs may contain aliases. Enter the canonical key using By space key.");
+  await expect(editor).toContainText("If the URL uses an alias, use By space key.");
   await editor.getByRole("button", { name: "By space key", exact: true }).click();
   await expect(editor.getByLabel("Space key", { exact: true })).toHaveValue("");
   await expect(editor.getByLabel(/^Display name/)).toHaveValue("Runbooks");
@@ -579,7 +579,7 @@ test("switching to another resource type restores its canonical editor", async (
   expect(model.requests).toEqual([]);
 });
 for (const projectionStatus of ["complete", "too_complex"] as const) {
-  test(`grant editor retains conditional move-root visibility without the generic rules banner with ${projectionStatus} coverage`, async ({ page }) => {
+  test(`grant editor shows the move boundary without the generic rules banner with ${projectionStatus} coverage`, async ({ page }) => {
     const model = await fixture(page);
     model.api.resources = [
       { id: "space", displayName: "Engineering", resourceType: "confluence_space", selector: { kind: "exact", value: "ENG" }, allowedExecutionContexts: ["internal"], enabled: true, version: 1 },
@@ -607,12 +607,12 @@ for (const projectionStatus of ["complete", "too_complex"] as const) {
     await expect(page.getByText(/Locations grant no actions by themselves/)).toHaveCount(0);
     await expect(page.getByText(/the space still permits the selected write actions throughout that space/)).toHaveCount(0);
     const preview = page.getByRole("complementary", { name: "Preview", exact: true });
-    if (projectionStatus === "too_complex") await expect(preview).toContainText("Coverage preview unavailable");
-    await expect(preview).toContainText("Moves require runtime visibility of relevant excluded roots");
-    await expect(preview).toContainText("This offline preview does not check whether those roots are current or readable");
-    await expect(preview).toContainText("can block moves throughout the site");
-    await expect(preview).toContainText("selected user legitimately lacks access");
-    await expect(preview).toContainText("administrator can inspect protected diagnostics");
+    const move = preview.getByRole("row").filter({ hasText: "page.move" });
+    if (projectionStatus === "too_complex") {
+      await expect(move).toContainText("Coverage preview unavailable.");
+    } else {
+      await expect(move).toContainText("(ENG except (Folder 12 · example.atlassian.net · root and descendants))");
+    }
     await expect.poll(() => previews.at(-1)).toMatchObject({ service: "confluence", credentialMode: "per_user", actions: ["page.move"], resources: { resourceIds: ["space", "folder"], resourceGroupIds: [] } });
     await expect(resources.getByRole("checkbox", { name: /^Runbooks ·/ })).toBeChecked();
     expect(model.api.errors).toEqual([]);

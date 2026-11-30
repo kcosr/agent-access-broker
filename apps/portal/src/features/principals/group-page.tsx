@@ -95,9 +95,7 @@ export function GroupPage() {
                     Back to groups
                   </Button>
                 }
-              >
-                {groupId} does not exist.
-              </EmptyState>
+              />
             )}
           </List>
         </Main>
@@ -206,9 +204,7 @@ function OverviewTab(props: TabProps) {
     <GroupFrame {...props} tint>
       <SettingsPage>
         {!groupWritesEnabled && identityAuthority !== "unknown" ? (
-          <Banner tone="warning" slim>
-            Group writes are unavailable while identity authority is {identityAuthority}.
-          </Banner>
+          <Banner tone="warning" slim>Read-only: identity authority is {identityAuthority}.</Banner>
         ) : null}
         <SettingsSection title="Profile">
           <AdminForm
@@ -226,7 +222,7 @@ function OverviewTab(props: TabProps) {
               }
             }}
           >
-            <SettingsRow label="Group ID" help="The stable identifier grants refer to.">
+            <SettingsRow label="Group ID">
               <span className="wb-num">{group.groupId}</span>
             </SettingsRow>
             <SettingsRow label="Display name">
@@ -246,7 +242,7 @@ function OverviewTab(props: TabProps) {
             </div>
           </AdminForm>
         </SettingsSection>
-        <GroupTokenIssuance key={group.groupId} group={group} enabled={groupWritesEnabled} identityAuthority={identityAuthority} />
+        {groupWritesEnabled ? <GroupTokenIssuance key={group.groupId} group={group} /> : null}
         <SettingsSection title="History">
           <KeyValue
             items={[
@@ -477,20 +473,11 @@ function MicrosoftTab(props: TabProps) {
   return (
     <GroupFrame {...props} toolbar={toolbar}>
       <div className="pt-header-banners">
-        <Banner tone="warning" slim>
-          Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants.
-        </Banner>
-        {group.autoEnrollNewMicrosoftUsers && rows.length > 0 ? (
-          <Banner tone="warning" slim>
-            Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership.
-          </Banner>
-        ) : null}
+        <Banner tone="warning" slim>Enabled mappings give matching Microsoft sign-ins this group and its grants.</Banner>
       </div>
       <List full>
         {identityAuthority !== "managed" ? (
-          <EmptyState icon="users" title="Mappings need managed identity">
-            Microsoft group mappings are available when identity authority is managed.
-          </EmptyState>
+          <EmptyState icon="users" title="Mappings need managed identity" />
         ) : (
           <DataTable
             label="Microsoft group mappings"
@@ -558,9 +545,7 @@ function MicrosoftTab(props: TabProps) {
               ) : undefined
             }
             empty={
-              <EmptyState compact icon="link" title="No Microsoft group mappings">
-                Create a mapping with a Microsoft group Object ID.
-              </EmptyState>
+              <EmptyState compact icon="link" title="No Microsoft group mappings" />
             }
             bleed
           />
@@ -570,7 +555,7 @@ function MicrosoftTab(props: TabProps) {
   );
 }
 
-function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: GroupRecord; enabled: boolean; identityAuthority: string }) {
+function GroupTokenIssuance({ group }: { group: GroupRecord }) {
   const actions = useGroupActions();
   // The access key types this group allows, while a type is configured; saved with token issuance.
   // A failed read shows its error, never choices from a stale list.
@@ -586,8 +571,8 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  return <SettingsSection title="Token issuance" description="Disabled does not override permission from another group. A user’s explicit setting wins.">
-    {enabled ? <AdminForm onSubmit={async (event) => {
+  return <SettingsSection title="Token issuance" description="Disabled doesn't block permission from other groups.">
+    <AdminForm onSubmit={async (event) => {
       event.preventDefault();
       if (pending || policyError || keyTypeError || draft.conflicts.length || !draft.changed) return;
       setPending(true); setError(null);
@@ -605,7 +590,7 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
       // A refused save may name a type a reload elsewhere removed: reading the list again shows it for removal.
       catch (failure) { setError(errorMessage(failure)); void registry.query.refetch(); void record.refetch(); if (keysShown) void types.refetch(); } finally { setPending(false); }
     }}>
-      <SettingsRow label="Agent token issuance" alignTop help={group.status !== "active" ? "This group’s contribution is inactive while the group is disabled. Its setting is retained." : "The most permissive active group contributes the inherited permission."}>
+      <SettingsRow label="Agent token issuance" alignTop help={group.status !== "active" ? "Inactive while the group is disabled." : undefined}>
         <TokenIssuanceControls group value={draft.value.agentTokenIssuance} registry={registry} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, agentTokenIssuance: value as GroupAgentTokenIssuanceSetting })} />
       </SettingsRow>
       {types.isError ? (
@@ -613,10 +598,9 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
           <ErrorState compact title="Couldn’t load access key types" error={types.error} onRetry={() => void types.refetch()} retrying={types.isFetching} />
         </SettingsRow>
       ) : keysShown && draft.value.accessKeyTypes ? (
-        <SettingsRow label="Access key types" group alignTop help="A group allows a type or says nothing about it; it cannot deny one. Only local membership, held in the broker, counts: membership that comes only from a Microsoft group mapping does not.">
+        <SettingsRow label="Access key types" group alignTop>
           <div className="wb-form-stack">
             <GroupAccessKeyTypeChecks types={keyTypes} value={draft.value.accessKeyTypes as GroupAccessKeyTypes} saved={group.accessKeyTypes!} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, accessKeyTypes: value })} />
-            <p className="wb-field-hint">A member may hold a type when any of their groups allows it, unless their own account says Allow or Deny. Unticking a type stops members left without permission from using it through their existing keys.</p>
           </div>
         </SettingsRow>
       ) : null}
@@ -624,6 +608,6 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
       {record.isError ? <ErrorState compact title="Couldn’t refresh saved group settings" error={record.error} onRetry={() => void record.refetch()} /> : null}
       <FormError error={error} />
       <div className="wb-settings-actions"><AdminButton type="submit" variant="primary" pending={pending} disabled={!draft.changed || draft.conflicts.length > 0 || Boolean(policyError) || Boolean(keyTypeError)}>Save token issuance</AdminButton></div>
-    </AdminForm> : <p className="pt-prose">Group token issuance is unavailable under {identityAuthority} identity authority.</p>}
+    </AdminForm>
   </SettingsSection>;
 }

@@ -24,7 +24,7 @@ describe("Broker-derived credential fields", () => {
     expect(html).toContain('value=" opérateur "');
     expect(html).toContain('value=" päss word: "');
     expect(html).toContain("Password or API token");
-    expect(html).toContain("including spaces");
+    expect(html).toContain("spaces count");
   });
   test("token header readiness preserves whitespace-only rejection without choosing fields by kind", () => {
     if (TOKEN_INPUT.state !== "ready" || COMMAND_INPUT.state !== "ready") throw new Error("ready fixture");
@@ -33,7 +33,7 @@ describe("Broker-derived credential fields", () => {
     const html = renderToStaticMarkup(createElement(CredentialFields, { descriptor: COMMAND_INPUT, values: {}, onChange: () => {} }));
     expect(html).toContain("Username");
     expect(html).not.toContain("Password or API token");
-    expect(html).not.toContain("including spaces");
+    expect(html).not.toContain("spaces count");
   });
   test("command import slots reject blanks and trim only the username", () => {
     if (COMMAND_INPUT.state !== "ready") throw new Error("ready fixture");

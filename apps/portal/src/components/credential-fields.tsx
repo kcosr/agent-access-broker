@@ -13,7 +13,7 @@ export function CredentialFields({ descriptor, values, onChange, disabled = fals
 }) {
   const [visible, setVisible] = useState<Record<string, boolean>>({});
   return <>
-    {descriptor.inputPolicy === "http_basic" ? <p className="pt-prose wb-small">Enter the username and password or API token exactly, including spaces. Existing values cannot be revealed.</p> : descriptor.inputPolicy === "token_header" ? <p className="pt-prose wb-small">Paste the token value without a Bearer prefix. Existing values cannot be revealed.</p> : null}
+    {descriptor.inputPolicy === "http_basic" ? <p className="pt-prose wb-small">Enter values exactly; spaces count.</p> : descriptor.inputPolicy === "token_header" ? <p className="pt-prose wb-small">Paste the token without the Bearer prefix.</p> : null}
     {descriptor.fields.map((field) => {
       const hidden = field.secret && !visible[field.name];
       return <Field key={field.name} label={field.prompt} hint={field.description} optional={!field.required}>

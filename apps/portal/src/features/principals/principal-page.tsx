@@ -82,9 +82,7 @@ export function PrincipalPage() {
                     Back to Principals
                   </Button>
                 }
-              >
-                {principalId} does not exist.
-              </EmptyState>
+              />
             )}
           </List>
         </Main>
@@ -209,7 +207,7 @@ function PrincipalFrame({
   function confirmDisable() {
     confirm({
       title: serviceAccount ? "Disable service account?" : "Disable user?",
-      body: `${principal.principalId} can no longer sign in or use its tokens until it is enabled again. Grants, groups, and tokens are kept.`,
+      body: `${principal.principalId} can't sign in or use its tokens until enabled again; nothing is deleted.`,
       confirmLabel: serviceAccount ? "Disable service account" : "Disable user",
       onConfirm: () => principals.patch(principal.principalId, { status: "disabled" })
     });
@@ -386,7 +384,7 @@ function KeysTab(props: TabProps) {
         <AccessKeyTable
           model={model}
           label="Access keys"
-          empty={<EmptyState compact icon="key" title="No access keys">{principal.kind === "service_account" ? "A service account does not issue its own keys: issue one here for the types it is allowed." : "Keys this person issues, and keys issued for them here, appear with what each one gives access to."}</EmptyState>}
+          empty={<EmptyState compact icon="key" title="No access keys" />}
         />
         {model.shown.length > 0 ? <ListFooter /> : null}
       </List>

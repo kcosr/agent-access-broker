@@ -190,7 +190,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         header: "Services",
         priority: 3,
         hug: "32ch",
-        title: (token) => tokenAllowedServiceItems(token)?.join(", ") ?? "Every service the owner's grants allow",
+        title: (token) => tokenAllowedServiceItems(token)?.join(", "),
         cell: (token) =>
           tokenAllowedServiceItems(token)
             ?.map((service) => names.get(service) ?? service)
@@ -270,9 +270,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
             Clear filters
           </Button>
         }
-      >
-        Try another status or search.
-      </EmptyState>
+      />
     ) : (
       <EmptyState
         compact
@@ -287,8 +285,8 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         }
       >
         {options.options && options.options.executionContexts.length === 0
-          ? "An active grant is needed before an execution-context-bound token can be issued."
-          : "Agents authenticate to the broker with a token bound to the contexts and access you choose."}
+          ? "Issuing a token needs an active grant."
+          : null}
       </EmptyState>
     );
   return (
@@ -423,7 +421,7 @@ function AgentTokenDrawer({
           ]}
         />
         {record.tokenClass === "agent_invoke" && live ? (
-          <p className="pt-prose">Pausing blocks the token temporarily. If its secret may be exposed, revoke it instead.</p>
+          <p className="pt-prose">If its secret may be exposed, revoke it instead.</p>
         ) : null}
       </DrawerSection>
       {record.tokenClass === "agent_invoke" ? (

@@ -10,8 +10,10 @@ Choose an exposure when importing **OpenAPI / Swagger**:
 Exposure is fixed at creation. Import a document under separate service identities
 to use both modes. Gateway actions remain policy identities for administration,
 credentials, token restrictions and audit; they are omitted from ordinary agent
-service/action discovery. Administrators supply native clients with the gateway
-address and Broker authentication setup.
+service/action discovery and are unavailable as MCP tools. Administrators supply
+native clients with the gateway address and Broker authentication setup. Gateway
+responses use native HTTP without a Broker invocation envelope or JSON output
+conversion.
 
 The [HTTP gateway setup guide](http-gateway-setup.md) covers approved bindings,
 anonymous and static upstream authentication, document authoring, route guards,

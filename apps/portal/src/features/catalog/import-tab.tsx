@@ -11,7 +11,7 @@ import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ImportCredentialInput, ImportBinding, ImportListResult, ImportPreviewResult, ImportPurpose } from "../../import-types";
 import { errorMessage } from "../../lib/helpers";
 import { importItemNoun } from "../../lib/imports";
-import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, GATEWAY_TEMPLATE_NOTICE, OPENAPI_GATEWAY_KIND, gatewayIngressLabel, isAnonymousOpenApi, isOpenApiImport, openApiDocumentSource, openApiExposureLabel } from "../../lib/import-openapi";
+import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, OPENAPI_GATEWAY_KIND, gatewayIngressLabel, isAnonymousOpenApi, isOpenApiImport, openApiDocumentSource, openApiExposureLabel } from "../../lib/import-openapi";
 import { COMMAND_KIND, commandCredentialText, commandName } from "../../lib/import-command";
 import { formatServiceLimit } from "../../lib/service-limits";
 import {
@@ -64,13 +64,15 @@ function deliveryLabel(binding: ImportBinding | undefined) {
 }
 
 function discoveryText(data: ImportPreviewResult) {
-  const discovery = data.service.definition.discovery;
-  if (data.service.definition.adapterKind === COMMAND_KIND) return "Discovery runs the command's describe without credentials.";
-  if (isOpenApiImport(data.service.definition.adapterKind) && openApiDocumentSource(data.service.definition.connectionSettings) === "upload") return "Discovery reads the stored uploaded document without a discovery credential.";
-  if (discovery.kind === "anonymous") return "The public definition document is loaded without credentials.";
-  if (discovery.kind === "execution") return "Discovery uses the shared execution credential.";
-  if (discovery.kind === "slot") return "Discovery uses a separate discovery credential.";
-  return `Discovery uses the personal credentials belonging to ${discovery.principal}.`;
+  const { adapterKind, connectionSettings, discovery } = data.service.definition;
+  if (
+    adapterKind === COMMAND_KIND ||
+    (isOpenApiImport(adapterKind) && openApiDocumentSource(connectionSettings) === "upload") ||
+    discovery.kind === "anonymous"
+  ) return "No credentials";
+  if (discovery.kind === "execution") return "Shared execution credential";
+  if (discovery.kind === "slot") return "Separate discovery credential";
+  return `Personal credentials of ${discovery.principal}`;
 }
 
 /** Whether the signed-in administrator is this draft's per-user discovery principal with a given personal mechanism. */
@@ -83,11 +85,9 @@ function ownDiscovery(data: ImportPreviewResult, principal: string | undefined, 
   );
 }
 
-const STATUS_TEXT: Record<ImportPreviewResult["service"]["status"], string> = {
-  draft: "A draft cannot execute. Configure credentials, discover and accept actions, then enable it.",
-  enabled: "Enabled actions execute for grants that select a configured credential mode.",
-  disabled: "No action executes. Definitions, credentials and grants remain for later review.",
-  retired: "Retired permanently. Action identities and grant references remain, but nothing executes."
+const STATUS_TEXT: Partial<Record<ImportPreviewResult["service"]["status"], string>> = {
+  draft: "Accept actions, then enable it to run.",
+  retired: "Retirement is permanent."
 };
 
 export function ImportTab({
@@ -174,7 +174,7 @@ export function ImportTab({
             <Badge tone={configured ? "success" : "warning"} variant="dot">
               {configured ? "Configured" : "Missing"}
             </Badge>
-            {!used ? " Retained, not selected by the configuration." : null}
+            {!used ? " Not used by this configuration." : null}
             {descriptor?.state === "unavailable" && used ? ` ${descriptor.reason}` : null}
           </>
         }
@@ -196,18 +196,14 @@ export function ImportTab({
   return (
     <SettingsPage>
       {imports && !imports.operatorEnabled ? (
-        <Banner tone="warning" slim>
-          Imports are disabled by operator configuration. Retained services can be inspected, disabled or retired, and stored credentials can be deleted.
-        </Banner>
+        <Banner tone="warning" slim>Imports are disabled by operator configuration.</Banner>
       ) : null}
       {record.status === "enabled" && data.available === false ? (
         <Banner tone="warning" title="Service unavailable">
-          {data.unavailableReason ?? "This service cannot currently execute. Existing grants and definitions are retained."}
+          {data.unavailableReason}
         </Banner>
       ) : !data.operatorAllowed ? (
-        <Banner tone="warning" title="Blocked by operator configuration">
-          Operator configuration currently blocks this service. Existing grants and definitions are retained.
-        </Banner>
+        <Banner tone="warning" title="Blocked by operator configuration" />
       ) : null}
 
       <SettingsSection
@@ -255,22 +251,13 @@ export function ImportTab({
         />
         {record.actions.some((action) => action.status === "quarantined") ? (
           <div className="pt-catalog-stack">
-            <p className="pt-catalog-warn">Quarantined actions require a new discovery review before they can be enabled.</p>
+            <p className="pt-catalog-warn">Quarantined actions need a new review before enabling.</p>
           </div>
         ) : null}
       </SettingsSection>
 
       <SettingsSection
         title="Definition"
-        description={
-          gateway
-            ? "Native HTTP clients use the gateway hosts; the Broker forwards accepted operations to the approved API base URL."
-            : openapi
-            ? "The OpenAPI or Swagger document describes operations; agent calls go to the API base URL."
-            : command
-              ? "Each agent call runs the approved command once, with the request on its stdin. Service ID and command are fixed after creation."
-              : "Agent calls go to this HTTP MCP endpoint. Service ID and endpoint are fixed after creation."
-        }
         actions={
           <AdminButton icon="pencil" disabled={!allowed} onClick={() => onDialog({ kind: "edit", data })}>
             Edit configuration
@@ -337,7 +324,7 @@ export function ImportTab({
               : null,
             {
               label: "Execution credentials",
-              value: anonymous ? "None; authenticated Broker callers still require service-mode grants" : definition.executionBindings.length ? definition.executionBindings.map(bindingLabel).join(", ") : <span className="wb-muted">None</span>
+              value: anonymous ? "None (anonymous upstream)" : definition.executionBindings.length ? definition.executionBindings.map(bindingLabel).join(", ") : <span className="wb-muted">None</span>
             },
             gateway ? { label: "Active credential verification", value: "Not supported by this gateway import" } : null,
             command
@@ -368,15 +355,13 @@ export function ImportTab({
         {gateway ? <div className="pt-catalog-stack">
           <p className="pt-prose wb-small">{GATEWAY_AUTHORITY_NOTICE}</p>
           <p className="pt-prose wb-small">{GATEWAY_BODY_NOTICE}</p>
-          <p className="pt-prose wb-small">{GATEWAY_TEMPLATE_NOTICE}</p>
-          <p className="pt-prose wb-small">Configure native clients with the gateway address and Broker authentication supplied by your administrator. This service is omitted from ordinary agent service/action discovery and MCP tools. DNS, listener and TLS setup are operator responsibilities.</p>
-          {gatewayBinding?.brokerHosts[0] ? <p className="pt-prose wb-small">Gateway address example: <code>https://{gatewayBinding.brokerHosts[0]}/&lt;operation-path&gt;</code>. Confirm the external scheme and port with your operator; the upstream base path is added by the Broker.</p> : null}
+          {gatewayBinding?.brokerHosts[0] ? <p className="pt-prose wb-small">Client address: <code>https://{gatewayBinding.brokerHosts[0]}/&lt;operation-path&gt;</code></p> : null}
         </div> : null}
       </SettingsSection>
 
       <SettingsSection
         title="Discovery and review"
-        description={uploaded ? "Upload a replacement to refresh operations, or load the stored document again. New or changed actions need review; existing grant action lists do not expand." : "Discovery is manual. New or changed actions need review before use; existing grant action lists do not expand."}
+        description="New actions aren't added to existing grants."
         actions={
           <span className="wb-btn-group">
             <Button icon="eye" disabled={!data.preview} onClick={() => onDialog({ kind: "review", data })}>
@@ -415,7 +400,7 @@ export function ImportTab({
         </div>
       </SettingsSection>
 
-      <SettingsSection className="pt-catalog-credentials" title="Credentials" description={<>Execution credentials are used for agent calls. {discoveryText(data)} Secrets are never displayed after saving.</>}>
+      <SettingsSection className="pt-catalog-credentials" title="Credentials">
         {credentialRows}
         {personalToken ? (
           <SettingsRow label="Your personal discovery token" help={<span className="wb-num">{session.principal}</span>} group>
@@ -425,7 +410,7 @@ export function ImportTab({
           </SettingsRow>
         ) : null}
         {!credentialRows.length && !personalToken ? (
-          <p className="pt-prose">{anonymous ? "Upstream access is anonymous. No execution credential is stored or presented; Broker ingress and grants are still required." : command && !definition.executionBindings.length ? "This command takes no credential." : "This configuration uses no service-owned credentials."}</p>
+          <p className="pt-prose">{anonymous ? "None: upstream access is anonymous." : command && !definition.executionBindings.length ? "This command takes no credential." : "No shared credentials."}</p>
         ) : null}
       </SettingsSection>
 
@@ -456,7 +441,7 @@ function DiscoveryConnection({ service, registration }: { service: string; regis
   let content: ReactNode;
   if (query.isPending && query.fetchStatus !== "idle") content = <SkeletonBlock lines={2} />;
   else if (query.isError) content = <ErrorState compact error={query.error} title="OAuth connections could not be loaded." onRetry={() => void query.refetch()} retrying={query.isFetching} />;
-  else if (!target) content = <EmptyState compact icon="link" title="No connection target">The broker does not offer an OAuth connection for this service yet.</EmptyState>;
+  else if (!target) content = <EmptyState compact icon="link" title="No connection target" />;
   else
     content = (
       <Rows label="Connected account">
@@ -466,7 +451,6 @@ function DiscoveryConnection({ service, registration }: { service: string; regis
   return (
     <SettingsSection
       title="Connected account"
-      description="Discovery uses your own OAuth connection. Authorization opens in a new tab, keeping this page and your edits in place."
     >
       {content}
     </SettingsSection>

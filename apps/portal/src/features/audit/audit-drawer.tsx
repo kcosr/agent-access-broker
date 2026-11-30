@@ -158,7 +158,7 @@ function RecordSummary({ record, principalNames, groupNames, tokenNames, tokenHr
           label: "Matched grant",
           value:
             grantRef && canOpenGrant ? (
-              <AppLink className="wb-link wb-mono" href={paths.grant(grantRef)} title="Open this grant in Policies">
+              <AppLink className="wb-link wb-mono" href={paths.grant(grantRef)}>
                 {auditGrantName(grant)}
               </AppLink>
             ) : (
@@ -353,7 +353,7 @@ function RequestTimeline({ records, selectedId, onSelect }: { records: AuditReco
                   ) : null}
                 </span>
               </span>
-              <span className="pt-timeline-gap" title={gap === null ? "First record of the request" : "Time since the previous record"}>
+              <span className="pt-timeline-gap" title={gap === null ? undefined : "Time since the previous record"}>
                 {gap === null ? "start" : formatAuditGap(gap)}
               </span>
             </button>
@@ -417,7 +417,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
       <Drawer label="Audit record" title={missing ? "Request not found" : timeline.query.isError ? "Record unavailable" : "Loading record…"} onClose={onClose} returnFocus={returnFocus} resetKey={open.request}>
         {missing ? (
           <EmptyState compact icon="search" title="No records to show">
-            {timeline.valid ? "No audit records you can see have this request ID." : "This is not a broker request ID."}
+            {timeline.valid ? null : "This is not a broker request ID."}
           </EmptyState>
         ) : timeline.timedOut ? (
           <div className="pt-audit-drawer-pad">
@@ -542,7 +542,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
         </>
       }
     >
-      {missingCompletion ? <div className="pt-audit-drawer-pad"><Banner tone="warning" title="Completion not recorded">No completion or failure is present in the visible request timeline. The operation may still be running, or its final record may be unavailable; its outcome is unknown.</Banner></div> : null}
+      {missingCompletion ? <div className="pt-audit-drawer-pad"><Banner tone="warning" title="Completion not recorded">The outcome is unknown; it may still be running.</Banner></div> : null}
       <Tabs
         label="Record details"
         value={tab}
@@ -557,7 +557,6 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
           <RecordSummary record={record} principalNames={principalNames} groupNames={groupNames} tokenNames={tokenNames} tokenHref={tokenHref} canOpenGrant={canOpenGrant} />
         ) : tab === "timeline" ? (
           <DrawerSection title="Request timeline" count={timeline.query.isSuccess ? records.length : undefined}>
-            <p className="pt-prose pt-audit-note">Every record of this broker request that you can see, oldest first.</p>
             {timeline.timedOut ? (
               <Banner tone="warning" live>
                 {AUDIT_TIMEOUT_MESSAGE}
@@ -567,7 +566,7 @@ export function AuditDrawer({ scope, open, onSelect, onClose, returnFocus, princ
             ) : records.length ? (
               <RequestTimeline records={records} selectedId={record.auditId} onSelect={onSelect} />
             ) : timeline.notFound ? (
-              <p className="pt-prose">No other records of this request are visible to you.</p>
+              <p className="pt-prose">No other visible records.</p>
             ) : (
               <SkeletonBlock lines={3} />
             )}

@@ -80,7 +80,7 @@ export function UsedBySection({ query }: { query: UseQueryResult<ResourceUsedBy>
       ) : query.isError ? (
         <ErrorState compact error={query.error} title="References could not be loaded." onRetry={() => void query.refetch()} retrying={query.isFetching} />
       ) : references.length === 0 ? (
-        <p className="pt-prose">No references. This entry can be deleted.</p>
+        <p className="pt-prose">No references.</p>
       ) : (
         <div className="pt-catalog-flow">
           <ul className="pt-catalog-refs">
@@ -88,9 +88,7 @@ export function UsedBySection({ query }: { query: UseQueryResult<ResourceUsedBy>
               <Reference key={`${reference.kind}:${reference.id}:${reference.viaGroupId ?? ""}:${index}`} reference={reference} />
             ))}
           </ul>
-          <p className="pt-prose wb-small">
-            Remove references manually before deleting. Revoke live tokens to remove their blocking references; paused tokens still count.
-          </p>
+          <p className="pt-prose wb-small">Paused tokens count too; revoke them to delete.</p>
         </div>
       )}
     </DrawerSection>

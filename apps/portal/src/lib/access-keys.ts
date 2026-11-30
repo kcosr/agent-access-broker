@@ -70,7 +70,7 @@ const OWN_REASONS: Record<AccessKeyProblem | AccessKeyRefusal, string> = {
 export function ownAccessKeyBlocker(options: Pick<AccessKeyOptions, "refusal" | "problem">) {
   const code = options.problem ?? options.refusal;
   if (code === null) return null;
-  return Object.hasOwn(OWN_REASONS, code) ? OWN_REASONS[code] : "You cannot issue access keys now. Ask an administrator for help.";
+  return Object.hasOwn(OWN_REASONS, code) ? OWN_REASONS[code] : "You can’t issue access keys now; ask an administrator.";
 }
 
 /** The types a person may issue themselves, in the server's order. */
@@ -83,16 +83,16 @@ export type AccessKeyStatusLabel = { label: string; tone: Tone; quiet: boolean; 
 const STATUS_LABELS: Record<Exclude<AccessKeyStatus, "active">, AccessKeyStatusLabel> = {
   revoked: { label: "Revoked", tone: "neutral", quiet: false },
   expired: { label: "Expired", tone: "muted", quiet: false },
-  no_access_key_type: { label: "No access left", tone: "warning", quiet: false, title: "The key gives access to nothing its owner may hold now." },
-  username_incarnation_changed: { label: "Username changed", tone: "muted", quiet: false, title: "The username changed after the key was issued, so the key no longer works." },
-  no_account_username: { label: "No username", tone: "warning", quiet: false, title: "The owner has no username. An administrator sets one." },
-  account_username_awaiting_confirmation: { label: "Username unconfirmed", tone: "warning", quiet: false, title: "The owner’s username is waiting for an administrator to confirm it." },
-  account_username_reserved: { label: "Username reserved", tone: "warning", quiet: false, title: "The owner’s username is one the operator reserved." },
-  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false, title: "The owner is in too many groups for access keys to work." },
-  identity_access_paused: { label: "Access paused", tone: "warning", quiet: false, title: "The owner’s access is paused." },
-  identity_access_missing: { label: "Access unavailable", tone: "warning", quiet: false, title: "The owner’s access is unavailable." },
-  principal_disabled: { label: "Account disabled", tone: "muted", quiet: false, title: "The owner’s account is disabled." },
-  origin_unsupported: { label: "Not usable", tone: "muted", quiet: false, title: "Keys of this origin do not work." }
+  no_access_key_type: { label: "No access left", tone: "warning", quiet: false, title: "Its owner may hold none of its types now." },
+  username_incarnation_changed: { label: "Username changed", tone: "muted", quiet: false, title: "Issued under an earlier username; no longer works." },
+  no_account_username: { label: "No username", tone: "warning", quiet: false },
+  account_username_awaiting_confirmation: { label: "Username unconfirmed", tone: "warning", quiet: false },
+  account_username_reserved: { label: "Username reserved", tone: "warning", quiet: false },
+  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false },
+  identity_access_paused: { label: "Access paused", tone: "warning", quiet: false },
+  identity_access_missing: { label: "Access unavailable", tone: "warning", quiet: false },
+  principal_disabled: { label: "Account disabled", tone: "muted", quiet: false },
+  origin_unsupported: { label: "Not usable", tone: "muted", quiet: false, title: "Keys issued this way don’t work." }
 };
 
 /**
@@ -103,7 +103,7 @@ const STATUS_LABELS: Record<Exclude<AccessKeyStatus, "active">, AccessKeyStatusL
 export function accessKeyStatusLabel(key: Pick<AccessKeyView, "status" | "access">): AccessKeyStatusLabel {
   if (key.status === "active") {
     return key.access === "partial"
-      ? { label: "Partial access", tone: "warning", quiet: false, title: "Some of what this key gives access to is no longer available." }
+      ? { label: "Partial access", tone: "warning", quiet: false }
       : { label: "Active", tone: "success", quiet: true };
   }
   return Object.hasOwn(STATUS_LABELS, key.status) ? STATUS_LABELS[key.status] : { label: "Not working", tone: "warning", quiet: false };
@@ -201,10 +201,10 @@ export function offeredAccessKeyLifetime(choices: readonly string[], lifetime: s
 
 /** The lifetime hint follows the chosen types' common options. */
 export function accessKeyLifetimeHint(types: readonly AccessKeyType[], chosen: readonly string[]) {
-  if (!chosen.length) return "Choose access to see its lifetime options.";
-  if (!chosenAccessKeyTypes(types, chosen).length) return "Remove access that is no longer offered before choosing a lifetime.";
-  if (!accessKeyLifetimeChoices(types, chosen).length) return "The chosen access types have no lifetime in common.";
-  return "These lifetimes are offered by every chosen access type.";
+  if (!chosen.length) return "Choose access first.";
+  if (!chosenAccessKeyTypes(types, chosen).length) return undefined;
+  if (!accessKeyLifetimeChoices(types, chosen).length) return "These types share no lifetime.";
+  return undefined;
 }
 
 export type AccessKeyDraft = { name: string; accessKeyTypes: string[]; lifetime: string | null; lifetimeManuallyChosen: boolean };
@@ -344,15 +344,15 @@ export function accessKeyAccountProblem(account: Pick<PrincipalDetail, "kind" | 
     case "identity_access_missing":
       return reason(null);
     case "no_account_username":
-      if (serviceAccount) return { text: "This service account’s ID cannot be used as a username. Issue keys for a service account whose ID can be.", fix: null };
+      if (serviceAccount) return { text: "This ID can’t be a username, so keys can’t work.", fix: null };
       return account.accountUsername?.state === "conflict"
-        ? { text: "This account has no username: the one its email gives belongs to someone else. Set one by hand on the Overview tab.", fix: "overview" }
+        ? { text: "Its email’s username is taken; set one by hand on Overview.", fix: "overview" }
         : reason("overview");
     case "account_username_awaiting_confirmation":
       return reason("overview");
     case "account_username_reserved":
       return serviceAccount
-        ? { text: "This service account’s ID is a username the operator reserved. Ask the operator to change the username settings.", fix: null }
+        ? { text: "This ID is a reserved username; ask the operator.", fix: null }
         : reason("overview");
     case "group_limit_exceeded":
       return reason("groups");
@@ -370,7 +370,7 @@ export function accessKeyAccountProblem(account: Pick<PrincipalDetail, "kind" | 
  */
 export function administeredIssueBlocker(input: { kind: string; offered: number }): { text: string; fix: AccessKeyProblemFix } | null {
   if (input.kind !== "user" && input.kind !== "service_account") return { text: "This account cannot hold access keys.", fix: null };
-  if (input.offered === 0) return { text: "This account is not allowed any access key type. Allow one in Access key types on the Overview tab.", fix: "overview" };
+  if (input.offered === 0) return { text: "No access key type allowed; allow one on Overview.", fix: "overview" };
   return null;
 }
 
@@ -398,18 +398,17 @@ export function usernameStateBadge(state: AccountUsernameState) {
 }
 
 /** Why the saved email gives no username, or why none is held, as the end of a sentence. */
-export function usernameReasonText(reason: AccountUsernameReason | null | undefined, email: string | null | undefined) {
+export function usernameReasonText(reason: AccountUsernameReason | null | undefined, email?: string | null) {
   const saved = email ? `The saved email, ${email},` : "The saved email";
   switch (reason) {
-    case "no_email": return "The account has no saved email, so it gives no username.";
-    case "email_unusable": return `${saved} cannot give a username.`;
-    case "domain_not_listed": return `${saved} is not in a domain the operator lists for usernames, so it gives none.`;
-    case "name_invalid": return `${saved} does not give a valid username.`;
-    case "name_reserved": return `${saved} gives a name the operator reserved, so it gives none.`;
+    case "no_email": return "No saved email.";
+    case "email_unusable": return "The email can’t give a username.";
+    case "domain_not_listed": return "The email’s domain isn’t listed for usernames.";
+    case "name_invalid": return "The email gives no valid username.";
+    case "name_reserved": return "The email gives a reserved name.";
     case "name_taken": return `${saved} gives a name someone else holds.`;
-    case "not_set": return "No username is set by hand.";
-    case "not_yet_assigned": return "The saved email gives a free username, assigned at the person’s next sign-in or the next startup or reload.";
-    case "id_unusable": return "This service account’s ID is not a valid username.";
+    case "not_yet_assigned": return "Assigned at the next sign-in, startup or reload.";
+    case "id_unusable": return "This ID isn’t a valid username.";
     default: return "";
   }
 }
@@ -419,9 +418,9 @@ export function fromEmailExplanation(username: Pick<PrincipalAccountUsername, "e
   const from = username.fromEmail;
   if (!from) return "";
   const held = username.name?.accountUsername ?? null;
-  if (from.accountUsername !== null && from.accountUsername === held) return `Given by the saved email, ${username.email}.`;
-  if (from.accountUsername !== null) return `The saved email, ${username.email}, gives ${from.accountUsername}.`;
-  if (from.reason === "name_taken" && from.conflict) return `The saved email, ${username.email}, gives ${from.conflict.accountUsername}, which is taken.`;
+  if (from.accountUsername !== null && from.accountUsername === held) return "";
+  if (from.accountUsername !== null) return `The email gives ${from.accountUsername}.`;
+  if (from.reason === "name_taken" && from.conflict) return "";
   return usernameReasonText(from.reason, username.email);
 }
 
@@ -430,17 +429,16 @@ export function fromEmailExplanation(username: Pick<PrincipalAccountUsername, "e
  * username, and what follows if it does. `liveKeys` is the server's count.
  */
 export function usernameChangeWarning(who: string, liveKeys: number) {
-  return `This may change ${who}’s username. ${usernameChangeConsequence(liveKeys)}`;
+  return `If ${who}’s username changes, ${usernameKeyCount(liveKeys)} ${liveKeys === 1 ? "stops" : "stop"} working.`;
 }
 
 /** The same statement before an email is saved for a person whose username follows it. */
-export function emailChangeWarning(who: string, held: string | null | undefined, email: string, liveKeys: number) {
-  return `${who}’s username${held ? `, ${held},` : ""} is set from email, so saving ${email || "no email"} may change it. ${usernameChangeConsequence(liveKeys)}`;
+export function emailChangeWarning(who: string, email: string, liveKeys: number) {
+  return `Saving ${email ? "this email" : "without an email"} may change ${who}’s username; ${usernameKeyCount(liveKeys)} would stop working.`;
 }
 
-function usernameChangeConsequence(liveKeys: number) {
-  const keys = liveKeys === 0 ? "any access keys they hold stop working" : `their ${liveKeys} active access ${liveKeys === 1 ? "key stops" : "keys stop"} working`;
-  return `If it changes, ${keys} and their usage starts under the new username.`;
+function usernameKeyCount(liveKeys: number) {
+  return liveKeys === 0 ? "any keys they hold" : `their ${liveKeys} active ${liveKeys === 1 ? "key" : "keys"}`;
 }
 
 /** What the server says a saved change did to the username: old and new, and how many keys ended. */
@@ -448,12 +446,12 @@ export function usernameChangeSummary(change: AccountUsernameChange) {
   const before = change.before?.accountUsername ?? null;
   const after = change.after?.accountUsername ?? null;
   const ended = change.endedKeys === 0 ? "No access keys ended." : `${change.endedKeys} access ${change.endedKeys === 1 ? "key" : "keys"} ended.`;
-  if (!change.renamed) return { changed: false, text: after ? `The username stayed ${after}. No access keys ended.` : "The account still has no username. No access keys ended." };
+  if (!change.renamed) return { changed: false, text: after ? "Username unchanged; no keys ended." : "Still no username; no keys ended." };
   if (after === null) {
-    const why = change.reason === "name_taken" && change.conflict ? ` The name the email gives, ${change.conflict.accountUsername}, belongs to someone else.` : change.reason ? ` ${usernameReasonText(change.reason, null)}` : "";
-    return { changed: true, text: `The username ${before ?? ""} was released; the account has no username now.${why} ${ended}`.replace("  ", " ") };
+    const why = change.reason === "name_taken" && change.conflict ? ` ${change.conflict.accountUsername} belongs to someone else.` : change.reason ? ` ${usernameReasonText(change.reason, null)}` : "";
+    return { changed: true, text: `${before ?? ""} was released; no username now.${why} ${ended}`.replace("  ", " ") };
   }
-  return { changed: true, text: before === null ? `The username is now ${after}. ${ended}` : before === after ? `The username ${after} was given again, so earlier keys no longer work. ${ended}` : `The username changed from ${before} to ${after}. ${ended}` };
+  return { changed: true, text: before === null ? `The username is now ${after}. ${ended}` : before === after ? `${after} was given again; earlier keys no longer work. ${ended}` : `The username changed from ${before} to ${after}. ${ended}` };
 }
 
 // ---------- access key type settings
@@ -497,7 +495,7 @@ export function unconfiguredAccessKeyTypes(value: PrincipalAccessKeyTypes | Grou
 
 /** Why a settings draft cannot be saved yet: it names a type that is no longer configured. Null otherwise. */
 export function accessKeyTypeSettingBlocker(value: PrincipalAccessKeyTypes | GroupAccessKeyTypes, saved: PrincipalAccessKeyTypes | GroupAccessKeyTypes | undefined, types: readonly AccessKeyType[]) {
-  return unconfiguredAccessKeyTypes(value, saved, types).length ? "Remove access key types that are no longer configured." : null;
+  return unconfiguredAccessKeyTypes(value, saved, types).length ? "Remove unconfigured types to save." : null;
 }
 
 export function accessKeyTypesSettingEqual(a: PrincipalAccessKeyTypes | GroupAccessKeyTypes | undefined, b: PrincipalAccessKeyTypes | GroupAccessKeyTypes | undefined) {

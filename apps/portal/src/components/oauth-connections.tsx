@@ -23,40 +23,36 @@ const STATUS: Record<string, { label: string; tone: Tone }> = {
 };
 export const OTHER_AUTHORIZATION_OPEN = "Finish or close the other authorization tab before connecting this account.";
 const CONNECT_UNAVAILABLE = {
-  no_personal_access: { reason: "Reconnect requires an active grant for your personal account.", disconnect: "You can still disconnect this account." },
-  service_unavailable: { reason: "This service is unavailable for connection.", disconnect: "You can still disconnect an existing account." },
-  login_binding_required: {
-    reason: "Connecting requires a Microsoft sign-in linked to your Broker account. Ask an administrator to link it.",
-    disconnect: "You can still disconnect an existing account."
-  }
+  no_personal_access: "Needs an active grant for your account.",
+  service_unavailable: "This service is unavailable for connection.",
+  login_binding_required: "Needs a linked Microsoft sign-in; ask an administrator."
 };
-export const AUTHORIZATION_TAB_NOTICE = "Closing the authorization tab may leave consent pending for up to five minutes.";
 const PROVIDER_APPLICATIONS = "in GitLab: Preferences › Applications › Authorized applications";
 // A registration's remote revocation concerns token families the broker
 // ended: disconnected, replaced by a reconnect or another account, or ended
 // by a lost renewal. It never describes the current connection, which may
 // use another account.
-const REVOKE_ENDED = `Revoke the broker application's access at the provider, signed in to the account that connection used (${PROVIDER_APPLICATIONS}).`;
+const REVOKE_ENDED = "Revoke the broker's access at the provider (GitLab: Preferences › Applications › Authorized applications).";
 function administeredProviderCleanup(principal: string) {
   return `The user ${principal} must revoke the broker application's access at the provider, signed in to the account that connection used (${PROVIDER_APPLICATIONS}), or a provider administrator must revoke it.`;
 }
-function remoteRevocationStates(revokeEnded: string): Record<Exclude<RemoteRevocation, "not_requested">, { label: string; tone: Tone; message: string }> {
+function remoteRevocationStates(revokeEnded: string): Record<Exclude<RemoteRevocation, "not_requested">, { label: string; tone: Tone; message?: string }> {
   return {
     pending: {
       label: "Revocation pending",
       tone: "warning",
-      message: "The broker is still revoking the tokens of an ended connection at the provider and retries while the provider is unavailable."
+      message: "Still revoking at the provider; retrying."
     },
-    revoked: { label: "Revoked at provider", tone: "success", message: "The provider revoked the tokens of the connections the broker ended." },
+    revoked: { label: "Revoked at provider", tone: "success" },
     failed: {
       label: "Revocation failed",
       tone: "danger",
-      message: `The provider did not revoke every token of an ended connection. ${revokeEnded}`
+      message: revokeEnded
     },
     unconfirmed: {
       label: "Revocation unconfirmed",
       tone: "danger",
-      message: `A token renewal's outcome was lost for an ended connection, so the provider may hold a token the broker never received. ${revokeEnded}`
+      message: `The provider may still hold a token. ${revokeEnded}`
     }
   };
 }
@@ -71,13 +67,11 @@ function disconnectRevocation(revokeAtProvider: string): Record<Exclude<RemoteRe
     unconfirmed: `Access through the broker has ended, but a token renewal's outcome was lost, so the provider may hold a token the broker never received. ${revokeAtProvider}`
   };
 }
-const IDENTITY_UNAVAILABLE = "Upstream account identity unavailable; reconnecting asks to confirm replacing the connection.";
+const IDENTITY_UNAVAILABLE = "Upstream account identity unavailable.";
 
-/** Why Connect is unavailable; it offers disconnect only when there is an owned connection to disconnect. */
+/** Why Connect is unavailable. */
 export function oauthConnectUnavailableMessage(target: OAuthConnectionTarget) {
-  const unavailable = target.connectUnavailableReason ? CONNECT_UNAVAILABLE[target.connectUnavailableReason] : null;
-  if (!unavailable) return null;
-  return target.canDisconnect ? `${unavailable.reason} ${unavailable.disconnect}` : unavailable.reason;
+  return target.connectUnavailableReason ? CONNECT_UNAVAILABLE[target.connectUnavailableReason] : null;
 }
 
 export function oauthConnectionStatus(target: AdminOAuthConnectionTarget) {
@@ -102,15 +96,14 @@ export function oauthAccountLabel(target: AdminOAuthConnectionTarget) {
  */
 export function oauthRemoteRevocation(target: Pick<AdminOAuthConnectionTarget, "remoteRevocation" | "connection">, principal?: string) {
   const state = target.remoteRevocation;
-  const states = principal ? remoteRevocationStates(administeredProviderCleanup(principal)) : REMOTE_REVOCATION;
+  const states = principal
+    ? remoteRevocationStates(`Ask ${principal} or a provider administrator to revoke the broker's access at the provider.`)
+    : REMOTE_REVOCATION;
   const revocation = state && state !== "not_requested" ? states[state] ?? null : null;
   if (!revocation) return null;
   if (!oauthConnected(target) || target.connection?.status !== "ready") return revocation;
-  const current =
-    state === "failed" || state === "unconfirmed"
-      ? `The current connection keeps working, but revoking at the provider ends it too when it uses the same account; ${principal ? "the user must reconnect afterwards" : "reconnect afterwards"}.`
-      : "The current connection is not affected.";
-  return { ...revocation, message: `${revocation.message} ${current}` };
+  if (state !== "failed" && state !== "unconfirmed") return revocation;
+  return { ...revocation, message: `${revocation.message} Revoking there also ends this connection if it uses the same account.` };
 }
 
 /** Whether a registration's ended connections need provider-side cleanup: their revocation failed or is unconfirmed. */
@@ -141,7 +134,7 @@ export function oauthScopeEvidence(target: AdminOAuthConnectionTarget) {
 /** What connecting allows; none for a cleanup-only row, whose profile is unknown. */
 export function oauthConnectionPermissions(target: AdminOAuthConnectionTarget) {
   if (target.scopeMode === null) return null;
-  if (target.scopeMode === "explicit") return target.connectionDescription ?? "Permissions are shown during connection.";
+  if (target.scopeMode === "explicit") return target.connectionDescription ?? null;
   const evidence = oauthScopeEvidence(target);
   return `Server-default permissions${evidence ? ` · ${evidence}` : ""}`;
 }
@@ -200,7 +193,7 @@ export function useOAuthConnectionActions(returnPath: OAuthReturnPath, importedS
       if (target.connection?.connectionId && !target.connection.subjectId) {
         confirm({
           title: "Replace this connection?",
-          body: `The authorization server does not identify the upstream account. The new authorization may belong to a different account and will replace the stored connection. ${affectedServices(target)}`,
+          body: "The new authorization may be a different account and replaces this connection.",
           confirmLabel: "Replace connection",
           tone: "primary",
           onConfirm: () => start(target, true)
@@ -214,7 +207,7 @@ export function useOAuthConnectionActions(returnPath: OAuthReturnPath, importedS
       if (!writable) return;
       confirm({
         title: "Disconnect account?",
-        body: `Disconnect ${principal ? `${principal}'s ${target.displayName} connection` : target.displayName} from the broker? ${affectedServices(target)} Where the provider supports it, the broker also revokes the account's tokens there.${principal ? " The user can connect again while permitted by their account settings and grants." : ""}`,
+        body: affectedServices(target),
         confirmLabel: "Disconnect",
         onConfirm: async () => {
           const result = await attempt((current) =>
@@ -248,7 +241,7 @@ export function OAuthConnectionButtons({ target, connections, subject }: { targe
           size="sm"
           variant={connected ? "default" : "primary"}
           disabled={otherPending || (!pending && !ownerTarget.canConnect)}
-          title={pending ? "Return to the open authorization tab" : otherPending ? OTHER_AUTHORIZATION_OPEN : oauthConnectUnavailableMessage(ownerTarget) ?? "Opens in a new tab"}
+          title={pending ? undefined : otherPending ? OTHER_AUTHORIZATION_OPEN : oauthConnectUnavailableMessage(ownerTarget) ?? "Opens in a new tab"}
           onClick={() => connections.connect(ownerTarget)}
         >
           {pending ? "Return to authorization tab" : connected ? "Reconnect" : "Connect account"}
@@ -269,7 +262,7 @@ export function OAuthConnectionRow({ target, connections }: { target: OAuthConne
   const unavailable = oauthConnectUnavailableMessage(target);
   const identity = oauthIdentityNote(target);
   const revocation = oauthRemoteRevocation(target);
-  const pending = connections.pending === target.registration;
+  const description = [oauthConnectionPermissions(target), identity, unavailable, revocation?.message].filter(Boolean).join(" ");
   return (
     <ListRow
       itemId={`oauth:${target.registration}`}
@@ -293,22 +286,14 @@ export function OAuthConnectionRow({ target, connections }: { target: OAuthConne
           ) : null}
         </>
       }
-      description={
-        <>
-          {oauthConnectionPermissions(target)}
-          {identity ? ` ${identity}` : ""}
-          {unavailable ? ` ${unavailable}` : ""}
-          {revocation ? ` ${revocation.message}` : ""}
-          {pending ? ` ${AUTHORIZATION_TAB_NOTICE}` : ""}
-        </>
-      }
+      description={description || undefined}
       side={<OAuthConnectionButtons target={target} connections={connections} />}
     />
   );
 }
 
 /** Account, permissions and availability of one registration (the Credentials drawer). */
-export function OAuthConnectionDetails({ target, pending, principal }: { target: OAuthConnectionTarget | AdminOAuthConnectionTarget; pending: boolean; principal?: string }) {
+export function OAuthConnectionDetails({ target, principal }: { target: OAuthConnectionTarget | AdminOAuthConnectionTarget; principal?: string }) {
   const unavailable = !principal && "canConnect" in target ? oauthConnectUnavailableMessage(target) : null;
   const identity = principal ? (oauthConnected(target) && !target.connection?.subjectId ? "Upstream account identity unavailable." : null) : oauthIdentityNote(target);
   const permissions = oauthConnectionPermissions(target);
@@ -317,12 +302,11 @@ export function OAuthConnectionDetails({ target, pending, principal }: { target:
     <KeyValue
       items={[
         { label: "Account", value: oauthAccountLabel(target) },
-        revocation ? { label: "Remote revocation", value: `${revocation.label}. ${revocation.message}` } : null,
+        revocation ? { label: "Remote revocation", value: revocation.message ? `${revocation.label}. ${revocation.message}` : revocation.label } : null,
         target.connection?.reason ? { label: "Reason", value: target.connection.reason.replaceAll("_", " ") } : null,
         permissions ? { label: "Permissions", value: permissions } : null,
         identity ? { label: "Identity", value: identity } : null,
-        unavailable ? { label: "Connect", value: unavailable } : null,
-        pending ? { label: "Authorization", value: AUTHORIZATION_TAB_NOTICE } : null
+        unavailable ? { label: "Connect", value: unavailable } : null
       ]}
     />
   );

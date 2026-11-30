@@ -30,9 +30,7 @@ export function AccessPage() {
                   Open credentials
                 </Button>
               }
-            >
-              {attention === 1 ? "1 credential is" : `${attention} credentials are`} not verified. Actions that use them may fail until they are.
-            </Banner>
+            >{attention === 1 ? "1 credential is" : `${attention} credentials are`} not verified.</Banner>
             </div>
           ) : null
         }

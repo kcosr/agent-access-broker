@@ -23,8 +23,8 @@ describe("resource group exclusion choices", () => {
     const excluded = render("exclude");
     expect(excluded).not.toContain("Inclusion-only project");
     expect(excluded).toContain("Private repository");
-    expect(excluded).toContain("Exclusion applies regardless of enabled state or execution context");
-    expect(excluded).toContain("Other resources can still be included.");
+    expect(excluded).toContain("Git repository");
+    expect(excluded).toContain("Types that can&#x27;t be excluded aren&#x27;t listed.");
     expect(excluded).not.toContain('disabled=""');
   });
 
@@ -38,12 +38,12 @@ describe("resource group exclusion choices", () => {
 
   test("unknown type metadata cannot enable exclusions and unknown selections remain removable", () => {
     expect(supportsResourceExclusions(types, "unknown")).toBe(false);
-    expect(resourceExclusionIssue(types, "unknown")).toContain("metadata is unavailable");
+    expect(resourceExclusionIssue(types, "unknown")).toContain("Type details unavailable; refresh resource types.");
     expect(resourceExclusionIssue(types, "git_repository")).toBeNull();
     const entries = [{ ...resources[0]!, resourceType: "unknown" }];
     expect(render("exclude", [], entries)).not.toContain("Inclusion-only project");
     const html = render("exclude", ["project", "missing"], entries);
-    expect(html).toContain("metadata is unavailable");
+    expect(html).toContain("Type details unavailable; refresh resource types.");
     expect(html).toContain("Not in the current catalog");
     expect(html).not.toContain("Remove");
     expect(html).not.toContain('disabled=""');
@@ -51,7 +51,7 @@ describe("resource group exclusion choices", () => {
 
   test("cached opt-outs cannot invalidate server-stored exclusions", () => {
     const html = render("exclude", ["project"], resources, ["project"]);
-    expect(html).toContain("Saved exclusion. The broker validates this membership when saving.");
+    expect(html).toContain("Saved exclusion.");
     expect(html).toContain("Inclusion-only project");
     expect(html).toContain('checked=""');
     expect(html).not.toContain("Remove");
@@ -61,8 +61,8 @@ describe("resource group exclusion choices", () => {
   test("missing metadata and missing resource details never suggest removing stored exclusions", () => {
     const entries = [{ ...resources[0]!, resourceType: "unknown" }];
     const html = render("exclude", ["project", "missing"], entries, ["project", "missing"]);
-    expect(html).toContain("Saved exclusion. The broker validates this membership when saving.");
-    expect(html).toContain("Saved exclusion. Resource details are unavailable");
+    expect(html).toContain("Saved exclusion.");
+    expect(html).toContain("Saved exclusion; details unavailable.");
     expect(html).not.toContain("Remove");
     expect(html).not.toContain('disabled=""');
   });

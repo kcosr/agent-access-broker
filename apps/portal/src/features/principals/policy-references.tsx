@@ -27,7 +27,7 @@ export function GrantReferencesToolbar({ subject, writable, policyAuthority, cou
           icon="plus"
           href={paths.grantNew({ subject, returnTo: `${location.pathname}${location.search}` })}
           disabled={!writable}
-          title={writable ? undefined : `Policy grants are read-only while policy authority is ${policyAuthority}.`}
+          title={writable ? undefined : `Read-only: policy authority is ${policyAuthority}.`}
         >
           Create grant
         </AdminButton>
@@ -248,7 +248,7 @@ export function GrantReferences({
       ) : null}
       {emptySections.map((section) => (
         <ListNote key={sectionKey(section)}>
-          <b>{sectionTitle(section)}</b> · {emptyReferenceText(section)}
+          <b>{sectionTitle(section)}</b> · None.
         </ListNote>
       ))}
       {manageableSections.map((section) => (
@@ -267,14 +267,6 @@ function sectionTitle(section: PolicyReferenceSection) {
       : section.kind === "direct_user"
         ? "Direct user grants"
         : section.title;
-}
-
-function emptyReferenceText(section: PolicyReferenceSection) {
-  return section.kind === "group_derived"
-    ? "No grants reach this subject through its groups."
-    : section.kind === "direct_group"
-      ? "No grants name this group directly."
-      : "No grants name this user directly.";
 }
 
 /** Adds the section's subject to an existing managed grant. */

@@ -70,9 +70,7 @@ export function ServicePage() {
                 All services
               </Button>
             }
-          >
-            <span className="wb-num">{serviceId}</span> is not a built-in or imported service.
-          </EmptyState>
+          />
         )}
       </List>
     );

@@ -22,7 +22,7 @@ test.each(invalidPolicies)("invalid policy %j never enables personal issuance bu
 test("missing TTL and target options still block administrators", () => {
   expect(tokenIssuanceBlocker({ authenticated: true, tokenIssuancePolicy: {} }, true, options)).toBe("Token issuance policy is unavailable.");
   expect(tokenIssuanceBlocker(session, true, null)).toBe("Token issuance policy is unavailable.");
-  expect(tokenIssuanceBlocker(session, true, { ...options, executionContexts: [] })).toContain("active policy grant");
+  expect(tokenIssuanceBlocker(session, true, { ...options, executionContexts: [] })).toBe("An active policy grant is required before a token can be issued.");
 });
 
 test("disabled creation has no effect on administrator issuance", () => {
@@ -40,7 +40,6 @@ test("policy labels retain per-context provenance", () => {
 test("token warnings describe only an explicit stored false; missing values never guess", () => {
   const badge = renderToStaticMarkup(createElement(TokenEffect, { readOnly: false }));
   expect(badge).toContain("Write-capable");
-  expect(badge).toContain("May use granted write actions");
   for (const readOnly of [true, undefined, null, "false", 0]) expect(renderToStaticMarkup(createElement(TokenEffect, { readOnly }))).toBe("");
   expect(renderToStaticMarkup(createElement(TokenEffect, { readOnly: true, quiet: true }))).toContain("Read-only");
   expect(renderToStaticMarkup(createElement(TokenEffect, { readOnly: undefined, quiet: true }))).toContain("Restriction unavailable");
@@ -50,7 +49,7 @@ test.each([true, false])("required read-only policy is plain text for a draft wi
   const changes: boolean[] = [];
   const markup = renderToStaticMarkup(createElement(TokenReadOnlyControl, { readOnly, required: true, disabled: false, onChange: (value) => changes.push(value) }));
   expect(markup).toContain("Read-only");
-  expect(markup).toContain("Required by your account’s token issuance policy");
+  expect(markup).toContain("Required for your account.");
   expect(markup).not.toContain("<input");
   expect(markup.includes("Apply read-only restriction")).toBe(!readOnly);
   expect(changes).toEqual([]);

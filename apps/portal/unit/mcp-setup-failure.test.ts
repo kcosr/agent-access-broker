@@ -21,7 +21,7 @@ describe("a failing MCP setup", () => {
       createElement(SecretRevealBody, { secretLabel: "Token", secret: TOKEN }, createElement(McpSetup, { url: "https://broker.example.com/mcp", token: TOKEN }))
     );
     expect(markup).toContain(`aria-label="Token" tabindex="0">${TOKEN}</pre>`);
-    expect(markup).toContain("Copy this token now.");
+    expect(markup).toContain("Shown once. Copy it now.");
     expect(markup).not.toContain("Connect an MCP client");
     expect(markup).not.toContain("AGENT_ACCESS_TOKEN");
   });

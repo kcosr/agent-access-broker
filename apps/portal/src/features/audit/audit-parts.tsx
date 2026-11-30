@@ -1,6 +1,6 @@
 // Small presentation pieces shared by the audit list, drawer, and user tab.
 import type { AuditRecord } from "../../types";
-import { auditManagement, auditTokenLabel, type AuditDecision, type AuditScope, type AuditSessionRange } from "../../lib/audit";
+import { auditManagement, auditTokenLabel, type AuditDecision, type AuditSessionRange } from "../../lib/audit";
 import { Badge, Time, type IconName, type Tone } from "../../workbench";
 
 export const DECISIONS: Record<AuditDecision, { label: string; filterLabel: string; tone: Tone; icon: IconName }> = {
@@ -19,13 +19,6 @@ export const DECISION_FILTERS: { value: "" | AuditDecision; label: string; icon:
   { value: "deny", label: DECISIONS.deny.filterLabel, icon: DECISIONS.deny.icon, tone: DECISIONS.deny.tone },
   { value: "error", label: DECISIONS.error.filterLabel, icon: DECISIONS.error.icon, tone: DECISIONS.error.tone }
 ];
-
-/** Scope sentence for the view: what this viewer can see. */
-export function auditScopeDescription(scope: AuditScope, managedServices: string[] | null) {
-  if (scope === "self") return "Your own broker activity, including requests made with your agent tokens.";
-  if (managedServices) return `Audit records for the services you manage: ${managedServices.join(", ")}.`;
-  return "Every broker audit record.";
-}
 
 /** The resolved bounds of the current paging session: "from …", "from … to …", "before …", or "all time". */
 export function RangeSentence({ range }: { range: AuditSessionRange }) {

@@ -492,7 +492,8 @@ credential failures after authorization and before provider dispatch.
 
 Native search chooses the global highest subject-rank and priority band from
 nonempty, context-eligible grant candidates, requires one usable credential mode,
-then unions its resource clauses and intersects the token boundary. An empty
+then unions its resource clauses and intersects the token boundary. Query filters
+apply within that boundary and never select a lower band. An empty
 token intersection or unavailable selected credential never exposes a lower band.
 Disabled or context-ineligible positive entries contribute no authority, while
 exclusions remain effective. Each clause is included selectors minus exclusions;

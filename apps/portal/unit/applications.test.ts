@@ -11,7 +11,6 @@ import { ApplicationAccessRow } from "../src/features/principals/identity-access
 import {
   applicationAccessLevel,
   applicationAccessName,
-  applicationAccessRestricted,
   applicationAccessState,
   applicationDenialMessage,
   applicationLevelLabel,
@@ -62,10 +61,10 @@ describe("authorization requests", () => {
   test("each denial reason has one plain sentence, and unknown reasons a general one", () => {
     expect(applicationDenialMessage("connecting_disabled")).toBe("Connecting this application is turned off on this broker.");
     expect(applicationDenialMessage("access_disabled")).toBe("An administrator disabled your access for this application.");
-    expect(applicationDenialMessage("not_human")).toBe("Only a person’s account can connect an application, and this is a service account.");
+    expect(applicationDenialMessage("not_human")).toBe("Service accounts can't connect applications.");
     expect(applicationDenialMessage("account_disabled")).toBe("Your broker account is disabled.");
     for (const reason of ["new_reason", "", null, undefined, "constructor", "toString"]) {
-      expect(applicationDenialMessage(reason), String(reason)).toBe("The broker does not allow this account to connect the application.");
+      expect(applicationDenialMessage(reason), String(reason)).toBe("This account can't connect the application.");
     }
   });
 
@@ -105,11 +104,8 @@ describe("the approval page", () => {
   test("names the application, the fixed level and the signed-in account, and offers Approve and Cancel", () => {
     const markup = card();
     expect(markup).toContain(">Connect Example Runner?</h1>");
-    expect(markup).toContain("Example Runner is asking to act as you through the Agent Access Broker.");
-    expect(markup).toContain("it can use what you are already allowed to use, at the access level below, and nothing more.");
+    expect(markup).toContain("It can use what you can use, at the access level below.");
     expect(markup).toContain("<strong>Read and write</strong>");
-    expect(markup).toContain("It can read and make changes, as you can.");
-    expect(markup).toContain("An administrator sets the access level; you cannot change it here.");
     expect(markup).toContain("Alex Example · ");
     expect(markup).toContain(">alex</span>");
     expect(markup.match(/<button/g)).toHaveLength(3);
@@ -120,7 +116,6 @@ describe("the approval page", () => {
   test("states a read-only level plainly", () => {
     const markup = card({ request: { ...request, connect: "read_only", readOnly: true } });
     expect(markup).toContain("<strong>Read-only</strong>");
-    expect(markup).toContain("It can read what you can read, and cannot make changes.");
     expect(markup).not.toContain("Read and write");
   });
 
@@ -136,16 +131,16 @@ describe("the approval page", () => {
   test.each(["connecting_disabled", "access_disabled", "not_human", "account_disabled", "new_reason"])("a person who may not connect (%s) is told why and can only return", (reason) => {
     const markup = card({ request: { ...request, canConnect: false }, denial: reason });
     expect(markup).toContain(">You can’t connect Example Runner</h1>");
-    expect(markup).toContain(applicationDenialMessage(reason));
+    expect(markup).toContain(applicationDenialMessage(reason).replaceAll("'", "&#x27;"));
     expect(markup).toContain("Return to Example Runner</");
     expect(markup).not.toContain("Approve");
     expect(markup).not.toContain("Access level");
     expect(markup).toContain(">alex</span>");
   });
 
-  test("says when nothing was sent and the answer is needed again", () => {
-    const changed = card({ request: { ...request, principal: "sam" }, session: { ...session, principal: "sam", displayName: "Sam Example" }, notice: { tone: "warning", text: "You are now signed in as a different account than this page showed." } });
-    expect(changed).toMatch(/<div class="wb-banner[^"]*" role="status">.*You are now signed in as a different account than this page showed\./s);
+  test("announces an account switch and shows the new signed-in account", () => {
+    const changed = card({ request: { ...request, principal: "sam" }, session: { ...session, principal: "sam", displayName: "Sam Example" }, notice: { tone: "warning", text: "You are now signed in as a different account. Check “Signed in as” before you answer." } });
+    expect(changed).toMatch(/<div class="wb-banner[^"]*" role="status">.*You are now signed in as a different account\. Check “Signed in as” before you answer\./s);
     expect(changed).toContain("Sam Example · ");
     expect(changed).toContain(">sam</span>");
     expect(card()).not.toContain("wb-banner");
@@ -161,7 +156,7 @@ describe("the approval page", () => {
   test("an invalid request offers no way onward", () => {
     const markup = renderToStaticMarkup(createElement(InvalidRequest));
     expect(markup).toContain("This request is no longer valid");
-    expect(markup).toContain("It has expired, was already answered, or does not exist.");
+    expect(markup).toContain("Go back to the application and start again.");
     expect(markup).not.toMatch(/<a |<button|href=/);
   });
 
@@ -194,7 +189,6 @@ describe("application access", () => {
     expect(applicationAccessLevel({ applicationAvailable: true, effectiveReadOnly: true })).toBe("Read-only");
     expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: false })).toBeNull();
     expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: true })).toBeNull();
-    expect([applicationAccessRestricted(access), applicationAccessRestricted({ enabled: false, readOnly: false }), applicationAccessRestricted({ enabled: true, readOnly: true })]).toEqual([false, true, true]);
     expect([liveTokenSummary(0), liveTokenSummary(1), liveTokenSummary(2)]).toEqual(["0 live tokens", "1 live token", "2 live tokens"]);
     expect(applicationAccessName(access)).toBe("Example Runner");
     expect(applicationAccessName({ applicationName: null, applicationId: "example-runner" })).toBe("example-runner");

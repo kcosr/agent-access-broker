@@ -77,7 +77,7 @@ export function SignInPage() {
           <h1 className="pt-auth-title" id="sign-in-title">
             Sign in
           </h1>
-          <p className="pt-auth-lede">{approving ? "Sign in to review an application’s request to act as you." : "Scoped, audited access for your agents."}</p>
+          {approving ? <p className="pt-auth-lede">Sign in to answer an application's request.</p> : null}
           {signInNotice ? (
             <Banner tone={signInNotice.tone} live>
               {signInNotice.text}

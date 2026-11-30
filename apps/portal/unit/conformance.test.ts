@@ -79,7 +79,7 @@ describe("a backend the portal was not written for", () => {
     const configured = render(true);
     expect(configured).toContain("Replacement Signing key");
     expect(configured).toContain("(optional)");
-    expect(configured).toContain("Leave the replacement blank to keep the current value.");
+    expect(configured).toContain("Leave blank to keep the current value.");
     expect(configured).toContain("Reveal Signing key");
     expect(configured).not.toContain("required");
   });

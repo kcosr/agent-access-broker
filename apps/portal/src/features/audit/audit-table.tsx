@@ -209,7 +209,7 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
         ) : null
       }
     >
-      {filtered ? "No records match these filters in this time range." : "No records in this time range. Try a longer range."}
+      {filtered ? null : "Try a longer time range."}
     </EmptyState>
   );
   const pageError: ReactNode = events.isFetchNextPageError

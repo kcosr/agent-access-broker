@@ -65,7 +65,7 @@ export function useGroupActions() {
     function confirmDisable(groupId: string) {
       confirm({
         title: "Disable group?",
-        body: `Grants that name ${groupId} stop applying to its members until it is enabled again. Memberships are kept. Automatic enrollment of new Microsoft users is paused while the group is disabled.`,
+        body: `Grants for ${groupId} stop applying to its members until it is enabled again.`,
         confirmLabel: "Disable group",
         onConfirm: () => patch(groupId, { status: "disabled" })
       });

@@ -43,7 +43,7 @@ test("new imports pick an approved command by name, with credential modes or non
   // The service ID follows the command name until edited.
   await expect(dialog.getByLabel("Service ID", { exact: true })).toHaveValue("ticketing");
   await dialog.getByLabel("Display name", { exact: true }).fill("Ticketing");
-  await expect(dialog).toContainText("No credential: for a command that needs none.");
+  await expect(dialog).toContainText("None selected: the command gets no credential.");
   await dialog.getByLabel("Shared service credential", { exact: true }).check();
   await dialog.getByLabel("Personal credentials for each user", { exact: true }).check();
   await dialog.getByRole("button", { name: "Create draft", exact: true }).click();
@@ -64,7 +64,6 @@ test("new imports pick an approved command by name, with credential modes or non
     }
   ]);
   const main = page.getByRole("main", { name: "Ticketing", exact: true });
-  await expect(main).toContainText("Each agent call runs the approved command once, with the request on its stdin.");
   await expect(main).toContainText("Accept a discovery preview first");
   await expect(main.getByRole("button", { name: "Set execution credential", exact: true })).toBeDisabled();
   await expect(main).toContainText("Accept the command manifest before setting its credential");
@@ -115,7 +114,7 @@ test("discovery previews the manifest, editable type IDs and who checks each act
   await expect(actionRow(page, "issue.view")).toContainText("Resources checked by: Broker · Project, from project");
   await expect(actionRow(page, "issue.search")).toContainText("Resources checked by: Command · Projects");
   await expect(actionRow(page, "whoami")).toContainText("Resources checked by: Command · no resource type");
-  await expect(actionRow(page, "issue.search").getByText("Resources checked by:")).toHaveAccessibleDescription(/the Broker cannot check that/);
+  await expect(actionRow(page, "issue.search").getByText("Resources checked by:")).toHaveAccessibleDescription(/The Broker can't enforce resource limits for these actions/);
   // A draft needs a selection; invalid Broker type IDs block acceptance.
   await expect(dialog.getByRole("button", { name: "Accept selected actions", exact: true })).toBeDisabled();
   const typeId = dialog.getByLabel("Broker type ID for project", { exact: true });
@@ -164,13 +163,13 @@ test("a refresh lists type changes and may accept only the metadata and type cha
   await expect(project).toContainText("Broker type ID ticketing_project");
   const queue = manifest.getByRole("group", { name: "Resource type queue", exact: true });
   await expect(queue).toContainText("Removed");
-  await expect(queue).toContainText("Kept for its 1 resource; it accepts no new resources.");
+  await expect(queue).toContainText("Kept for its 1 resource; delete it to drop the type.");
   await expect(queue).toContainText("Resources: triage-queue.");
   await expect(actionRow(page, "issue.search")).toContainText("Changed");
   await expect(dialog.getByRole("region", { name: "Unavailable actions and retained identities", exact: true })).toContainText("whoami · Removed");
   // Deselecting every action leaves a metadata-only acceptance.
   for (const action of ["issue.view", "issue.create"]) await dialog.getByRole("checkbox", { name: `Accept ${action}`, exact: true }).uncheck();
-  await expect(dialog).toContainText("No actions selected: accepting applies only the command's metadata and resource type changes.");
+  await expect(dialog).toContainText("None selected: only metadata and type changes apply.");
   await dialog.getByRole("button", { name: "Accept selected actions", exact: true }).click();
   await expect(page.getByText("Command metadata and type changes accepted; dropped ticketing_queue", { exact: true })).toBeVisible();
   expect(api.accepted).toEqual([{ expectedVersion: 5, expectedCatalogRevision: 6, manifestHash: "manifest-1.5.0", selections: [], confirmAffectedGrants: false }]);
@@ -275,7 +274,7 @@ test("the Actions tab shows who checks each action's resources", async ({ page }
   const drawer = page.getByRole("complementary", { name: "Action issue.search", exact: true });
   await expect(drawer).toContainText("Checked by");
   await expect(drawer).toContainText("Projects ticketing_project");
-  await expect(drawer).toContainText("the Broker cannot check that");
+  await expect(drawer).toContainText("The Broker can't enforce resource limits for these actions");
   expect(api.errors).toEqual([]);
 });
 

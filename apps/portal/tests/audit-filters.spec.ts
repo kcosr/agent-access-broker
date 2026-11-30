@@ -341,7 +341,7 @@ for (const theme of ["light", "dark"] as const) {
 
 test("canonical broker suggestions remain available with empty audit history", async ({ page }) => {
   await fixture(page, { emptyHistory: true });
-  await expect(page.getByText("No records in this time range. Try a longer range.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Try a longer time range.", { exact: true })).toBeVisible();
   await choose(page, "Service", /^broker/);
   await expect(page.getByText("No matching records", { exact: true })).toBeVisible();
   const action = page.getByRole("combobox", { name: "Action", exact: true });
@@ -356,7 +356,7 @@ test("canonical broker suggestions remain available with empty audit history", a
 
 test("filters remain editable when metadata is unavailable", async ({ page }) => {
   await fixture(page, { failed: true });
-  await expect(page.getByText("Audit suggestions are unavailable. You can still enter filters.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Suggestions unavailable.", { exact: true })).toBeVisible();
   await choose(page, "Service", /^broker/);
   const action = page.getByRole("combobox", { name: "Action", exact: true });
   await action.fill("auth.*");
@@ -614,7 +614,6 @@ test("records show as one-line table rows with decision, service, and principal"
 
 test("Activity names tokens and never offers a principal filter", async ({ page }) => {
   await fixture(page, { tier: "self" });
-  await expect(page.getByText("Your own broker activity, including requests made with your agent tokens.", { exact: true })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "Principal", exact: true })).toHaveCount(0);
   await expect(page.getByRole("main").getByRole("table", { name: "Activity records", exact: true })).toBeVisible();
   expect(await columnHeaders(page)).toEqual(["Time", "Decision", "Service", "Action", "Token", "Phase"]);
@@ -672,7 +671,7 @@ for (const tier of ["admin", "auditor", "manager", "self"] as const) {
     const drawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
     await expect(drawer.getByText("Included resources added (1)", { exact: true })).toBeVisible();
     await expect(drawer.getByText("Completed", { exact: true }).first()).toBeVisible();
-    await expect(drawer.getByText(/Links open the current entry at that ID/)).toBeVisible();
+    await expect(drawer.getByText(/Links open the current entry, which may have changed since/)).toBeVisible();
     await expect(drawer.getByRole("button", { name: "Copy resource ID", exact: true })).toBeVisible();
     for (const label of ["Payments API", "Engineering repositories"]) {
       if (tier === "admin" || tier === "auditor") await expect(drawer.getByRole("link", { name: label, exact: true })).toBeVisible();
@@ -696,13 +695,13 @@ test("historical links explain a missing current entry and browser Back retains 
   const drawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
   await drawer.getByRole("link", { name: "Payments API", exact: true }).click();
   await expect(page).toHaveURL(/resources\?item=historical-repository/);
-  await expect(page.getByText("No current resource is available at this ID. It may have been deleted.", { exact: false })).toBeVisible();
+  await expect(page.getByText("It may have been deleted.", { exact: false })).toBeVisible();
   await page.goBack();
   await expect(page).toHaveURL(original);
   await expect(drawer.getByText("Included resources added (1)", { exact: true })).toBeVisible();
   await drawer.getByRole("link", { name: "Engineering repositories", exact: true }).click();
   await expect(page).toHaveURL(/resource-groups\?item=historical-group/);
-  await expect(page.getByText("No current resource group is available at this ID. It may have been deleted.", { exact: false })).toBeVisible();
+  await expect(page.getByText("It may have been deleted.", { exact: false })).toBeVisible();
 });
 
 test("preflight without a visible terminal record remains an unknown outcome", async ({ page }) => {
@@ -710,7 +709,7 @@ test("preflight without a visible terminal record remains an unknown outcome", a
   await rowLinks(page).filter({ hasText: "Attempt recorded: Update resource group" }).click();
   const drawer = page.getByRole("complementary").filter({ has: page.getByRole("tab", { name: "Summary", exact: true }) });
   await expect(drawer.getByText("Completion not recorded", { exact: true })).toBeVisible();
-  await expect(drawer.getByText("Name not recorded. This event does not contain a resource snapshot.", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("Name not recorded.", { exact: true })).toBeVisible();
   await expect(drawer.getByText("Completed", { exact: true })).toHaveCount(0);
 });
 

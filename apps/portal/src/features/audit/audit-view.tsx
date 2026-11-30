@@ -46,7 +46,7 @@ import { useSession } from "../../app/session";
 import { useAuditEvents, useAuditSuggestions, useAuditTokenNames, type AuditEventsModel, type AuditSuggestions } from "./audit-data";
 import { AuditDrawer } from "./audit-drawer";
 import { AuditTable } from "./audit-table";
-import { DECISION_FILTERS, RangeSentence, auditScopeDescription } from "./audit-parts";
+import { DECISION_FILTERS, RangeSentence } from "./audit-parts";
 import { useAuditUrl, type AuditUrl } from "./audit-url";
 import "./audit.css";
 
@@ -158,7 +158,7 @@ function CustomRange({ filters, onApply }: { filters: AuditFilters; onApply: (pa
   );
 }
 
-function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditScope; url: AuditUrl; suggestions: AuditSuggestions; description: string }) {
+function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditScope; url: AuditUrl; suggestions: AuditSuggestions; description?: string }) {
   const { filters, setFilters } = url;
   const active = auditActiveFilterCount(filters);
   const moreActive = AUDIT_MORE_FILTER_KEYS.filter((key) => filters[key]).length;
@@ -184,7 +184,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
   return (
     <Sidebar label={scope === "admin" ? "Audit filters" : "Activity filters"}>
       <SidebarTop>
-        <p className="pt-audit-scope">{description}</p>
+        {description ? <p className="pt-audit-scope">{description}</p> : null}
         <SidebarQuick note={active ? `${active} ${plural(active, "filter")} active` : undefined}>
           {active ? (
             <button type="button" className="wb-side-quick-btn" onClick={url.clearFilters}>
@@ -263,7 +263,7 @@ function AuditSidebar({ scope, url, suggestions, description }: { scope: AuditSc
           <TextFacet label="Request ID" value={filters.requestId} placeholder="Broker or agent request ID" onApply={(requestId) => setFilters({ requestId })} />
         </div>
       </SidebarSection>
-      {suggestions.unavailable ? <p className="pt-audit-side-note">Audit suggestions are unavailable. You can still enter filters.</p> : null}
+      {suggestions.unavailable ? <p className="pt-audit-side-note">Suggestions unavailable.</p> : null}
     </Sidebar>
   );
 }
@@ -301,9 +301,9 @@ function AuditToolbar({ url, model, onRefresh }: { url: AuditUrl; model: AuditEv
             <RangeSentence range={model.range} />
           </span>{" "}
           · newest first
-          {model.autoRefreshPaused ? <span className="wb-muted"> · auto-refresh paused while more than one page is loaded</span> : null}
+          {model.autoRefreshPaused ? <span className="wb-muted"> · auto-refresh paused</span> : null}
         </ToolbarSummary>
-        <ChipToggle pressed={model.autoRefresh} onPressedChange={model.setAutoRefresh} icon="activity" title="Refresh every 15 seconds while one page is loaded and this tab is visible">
+        <ChipToggle pressed={model.autoRefresh} onPressedChange={model.setAutoRefresh} icon="activity" title="Every 15 seconds, while one page is loaded.">
           Auto-refresh
         </ChipToggle>
       </ToolbarRow>
@@ -345,7 +345,7 @@ export function AuditView({ scope }: { scope: AuditScope }) {
     />
   ) : null;
   return (
-    <PortalPage sidebar={<AuditSidebar scope={scope} url={url} suggestions={suggestions} description={auditScopeDescription(scope, managed)} />} drawer={drawer}>
+    <PortalPage sidebar={<AuditSidebar scope={scope} url={url} suggestions={suggestions} description={managed ? `Services you manage: ${managed.join(", ")}.` : undefined} />} drawer={drawer}>
       <Main
         label={scope === "admin" ? "Audit" : "Activity"}
         toolbar={<AuditToolbar url={url} model={model} onRefresh={refresh} />}

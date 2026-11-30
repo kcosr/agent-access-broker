@@ -225,8 +225,8 @@ test("a reviewed portal gateway forwards native HTTP with separate credentials a
 
   await page.getByRole("button", { name: "Review preview", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Review discovered operations", exact: true });
-  await expect(dialog).toContainText("Whole-action access");
-  await expect(dialog).toContainText("Body schema not validated by gateway");
+  await expect(dialog).toContainText("Grants cover whole operations; path parameters don't limit access.");
+  await expect(dialog).toContainText("The gateway doesn't validate request bodies.");
   await dialog.getByRole("button", { name: "Configure API authentication", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Edit imported service", exact: true });
   await dialog.getByLabel("API security scheme", { exact: true }).selectOption("inventoryBasic");
@@ -293,7 +293,7 @@ test("a reviewed portal gateway forwards native HTTP with separate credentials a
   expect(accepted.service.actions.map((record) => [record.definition.action, record.status, record.definition.readOnly])).toEqual([["get_item", "enabled", true]]);
   await page.goto(`${baseUrl}/ui/admin/catalog/services/inventory/import`);
   await expect(page.getByText("inventory-gateway.json", { exact: false })).toBeVisible();
-  await expect(page.getByText("Gateway address example:", { exact: false })).toContainText(gatewayHost);
+  await expect(page.getByText("Client address:", { exact: false })).toContainText(gatewayHost);
   await page.screenshot({ path: testInfo.outputPath("gateway-import-ready.png"), fullPage: true });
   expect(errors).toEqual([]);
 });

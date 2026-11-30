@@ -380,14 +380,10 @@ export function AccessRows({ model }: { model: AccessListModel }) {
                   Clear filters
                 </Button>
               }
-            >
-              Try another service, context, action effect, or search.
-            </EmptyState>
+            />
           ) : (
             <EmptyState compact icon="shield" title="No access yet">
-              {model.context
-                ? `No services or actions are available in ${model.context}.`
-                : `No services or actions are available${model.subject.administered ? " to this principal" : " to you"} yet. Access comes from grants that an administrator or a service policy manager creates.`}
+              {model.context ? null : "Access comes from grants."}
             </EmptyState>
           )
         }
@@ -451,11 +447,6 @@ export function AccessDrawer({ model }: { model: AccessListModel }) {
             { label: "Credential", value: <CredentialSummary connection={service?.connection} administered={subject.administered} /> }
           ]}
         />
-      </DrawerSection>
-      <DrawerSection title="How this is evaluated">
-        <p className="pt-prose">
-          Current policy is evaluated again for every request. This view does not guarantee credential availability or upstream service health.
-        </p>
       </DrawerSection>
     </Drawer>
   );

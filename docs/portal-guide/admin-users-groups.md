@@ -180,7 +180,7 @@ use that path.
 ## Set a person's username
 
 Services behind the gateway know a person by the **username** stored on their
-account, and an access key works only while it is usable. The **Username**
+account. Issuing and using access keys requires a usable username. The **Username**
 section of a person's **Overview** appears whether or not an access key type is
 configured. Its badge reads **Working**, **Awaiting confirmation**,
 **Reserved**, **Conflict** or **None**, as the Broker reports it.
@@ -191,9 +191,9 @@ configured. Its badge reads **Working**, **Awaiting confirmation**,
    out a name for an email that has not been saved.
 3. To choose a name instead, select **Set by hand**, type it, and choose
    **Save username**. Leave the field empty to take the name away.
-4. Read the confirmation: the change may change the username, and if it does,
-   the person's access keys stop working and their usage starts under the new
-   username. Choose **Save username** to continue.
+4. Read the confirmation and choose **Save username** to continue. If the
+   username changes, the person's access keys stop working and usage starts
+   under the new username.
 
 ![Username section of a person following their email](../images/portal/guide/admin-username-light.png)
 
@@ -201,8 +201,8 @@ configured. Its badge reads **Working**, **Awaiting confirmation**,
 confirmation and the person's live access keys.*
 
 Saving an email for a person whose username follows it, while they hold a
-username or access keys, asks first in the same way, naming the current
-username and the number of access keys that would stop.
+username or access keys, also asks for confirmation. It gives the count of
+active access keys when there are any.
 
 ![Confirmation before saving a changed email](../images/portal/guide/admin-username-email-change-light.png)
 
@@ -220,9 +220,10 @@ ID.
 ## Choose who may hold access key types
 
 Access key types are defined in the Broker's configuration and listed,
-read-only, under **Admin > Catalog > Access key types**. Who may hold each type
-is set on groups and accounts. A new type is on for nobody until an
-administrator allows it.
+read-only, under **Admin > Catalog > Access key types**. A configured description
+appears under the type's name when it is offered. Who may hold each type is set
+on groups and accounts. A new type is on for nobody until an administrator allows
+it.
 
 1. On a group's **Overview > Token issuance**, check each type under **Access
    key types this group allows** and choose **Save token issuance**. A group

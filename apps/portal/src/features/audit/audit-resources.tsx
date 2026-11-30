@@ -12,7 +12,7 @@ export function AuditEntityName({ entity }: { entity: AuditEntity }) {
   const href = auditEntityCurrentPath(entity, session);
   const name = auditEntityName(entity, types);
   return href ? (
-    <AppLink className="wb-link" href={href} title={`Open current ${entity.kind === "resource" ? "resource" : "resource group"} at this ID: ${entity.id}`}>
+    <AppLink className="wb-link" href={href}>
       {name}
     </AppLink>
   ) : <span title={entity.id}>{name}</span>;
@@ -67,9 +67,8 @@ export function AuditResourceDetails({ record }: { record: AuditRecord }) {
   return (
     <>
       <DrawerSection title="Affected resource">
-        {entity ? <EntityIdentity entity={entity} /> : <p className="pt-prose">Name not recorded. This event does not contain a resource snapshot.</p>}
-        <p className="pt-prose pt-audit-note">Names and changes are recorded at the time of the event. Links open the current entry at that ID, which may have changed or been replaced.</p>
-        {!completed ? <p className="pt-prose pt-audit-note">This record does not confirm a completed change.</p> : null}
+        {entity ? <EntityIdentity entity={entity} /> : <p className="pt-prose">Name not recorded.</p>}
+        <p className="pt-prose pt-audit-note">Links open the current entry, which may have changed since.</p>
       </DrawerSection>
       {completed && change ? (
         <DrawerSection title="Changes">
@@ -83,7 +82,7 @@ export function AuditResourceDetails({ record }: { record: AuditRecord }) {
               <ul className="pt-audit-members">
                 {list.items.map((member) => <li key={member.id}><EntityIdentity entity={member} /></li>)}
               </ul>
-              {list.truncated ? <p className="pt-prose pt-audit-note">Showing {list.items.length} of {list.count} resources. The audit record contains a bounded list.</p> : null}
+              {list.truncated ? <p className="pt-prose pt-audit-note">Showing {list.items.length} of {list.count}; the record lists no more.</p> : null}
             </div>
           ))}
           {!change.changedFields.length && !membership.length ? <p className="pt-prose">No values changed.</p> : null}

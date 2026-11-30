@@ -54,7 +54,7 @@ export function SystemPage() {
             <ErrorState error={config.error} onRetry={() => void config.refetch()} retrying={config.isFetching} />
           ) : status ? (
             <>
-              <SettingsSection title="Runtime" description="The broker configuration currently in effect.">
+              <SettingsSection title="Runtime">
                 <KeyValue
                   labelWidth={160}
                   items={[
@@ -87,9 +87,7 @@ export function SystemPage() {
                     ]}
                   />
                 ) : (
-                  <EmptyState compact icon="history" title="No reload attempts">
-                    No reload has been attempted since this broker process started.
-                  </EmptyState>
+                  <EmptyState compact icon="history" title="No reload attempts" />
                 )}
               </SettingsSection>
             </>

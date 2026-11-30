@@ -110,7 +110,7 @@ function OpenModal({ modal }: { modal: Exclude<ModalState, null> }) {
           tone={modal.tone}
           onConfirm={modal.onConfirm}
         >
-          <p>{modal.body}</p>
+          {modal.body ? <p>{modal.body}</p> : null}
         </ConfirmDialog>
       );
   }

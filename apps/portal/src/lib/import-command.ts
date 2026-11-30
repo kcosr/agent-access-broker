@@ -56,7 +56,7 @@ export function credentialModesText(modes: readonly ImportOwnerMode[]): string {
 
 /** "Username and token · shared or personal", or that the command needs none. */
 export function commandCredentialText(credential: ImportServiceMetadata["credential"]): string {
-  if (!credential) return "None: grants use service mode without a stored credential";
+  if (!credential) return "None";
   return `${CREDENTIAL_KIND_LABEL[credential.kind]} · ${credential.modes.map((mode) => MODE_LABEL[mode]).join(" or ")}`;
 }
 
@@ -106,7 +106,7 @@ export function resourceCheckText(check: ResourceCheck, types: readonly ImportRe
 }
 
 export const COMMAND_CHECK_CAVEAT =
-  "The Broker checks the action grant and passes the caller's grants with their credentials. The command must limit its queries and results to each grant's resources; the Broker cannot check that.";
+  "The Broker can't enforce resource limits for these actions.";
 
 export const TYPE_CHANGE_LABEL: Record<ImportResourceTypeChangeKind, string> = { added: "New", changed: "Changed", restored: "Restored", removed: "Removed" };
 
@@ -139,9 +139,9 @@ export function typeChangeOutcome(change: ImportResourceTypeChange): string {
     case "applied":
       return change.change === "added" ? "Registered on acceptance." : "Applied on acceptance.";
     case "needs_new_id":
-      return `Not applied: stored resources hold attribute values this change would need to check. The previously accepted type, including its exclusion support, is retained. Actions using the type are unsupported until the command declares it under a new type id.`;
+      return "Not applied: stored resources conflict. Declare it under a new type ID.";
     case "retained":
-      return `Kept for its ${resources}; it accepts no new resources. Delete ${change.resourceCount === 1 ? "it" : "them"}, then accept a refresh to drop the type.`;
+      return `Kept for its ${resources}; delete ${change.resourceCount === 1 ? "it" : "them"} to drop the type.`;
     case "dropped":
       return "Dropped on acceptance; no resources use it.";
   }

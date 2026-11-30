@@ -18,7 +18,7 @@ import type {
   ImportScopedMcpWarning
 } from "../../import-types";
 import { affectedImportGrants, importClassificationChanges, importItemNoun, importReviewRows, importSelectionError, type ImportReviewRow } from "../../lib/imports";
-import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, GATEWAY_TEMPLATE_NOTICE, OPENAPI_GATEWAY_KIND, isOpenApiImport, openApiOperation, openApiSchemeLabel } from "../../lib/import-openapi";
+import { GATEWAY_AUTHORITY_NOTICE, GATEWAY_BODY_NOTICE, OPENAPI_GATEWAY_KIND, isOpenApiImport, openApiOperation, openApiSchemeLabel } from "../../lib/import-openapi";
 import {
   COMMAND_CHECK_CAVEAT,
   COMMAND_KIND,
@@ -61,9 +61,6 @@ export function ScopedMcpStatus({ value }: { value: ImportScopedMcp }) {
       </div>
       {!value.ready ? (
         <>
-          <p className="pt-prose wb-small">
-            This reflects the currently published actions. Name conflicts affect this service connection; aggregate MCP remains available when otherwise permitted.
-          </p>
           {value.issues.map((issue, index) => (
             <p key={index} className="pt-prose wb-small pt-catalog-break">
               {SCOPED_MCP_ISSUE_TEXT[issue.code]}
@@ -135,7 +132,7 @@ function ResourcesCheckedBy({ definition, types, caveatId }: { definition: Impor
           ))}
         </span>
       </p>
-      {listingLabel ? <p className="pt-catalog-op">Live listing: <b>{listingLabel}</b>. Requires reviewed read-only classification; permission to list grants no other action access.</p> : null}
+      {listingLabel ? <p className="pt-catalog-op">Live listing: <b>{listingLabel}</b>. Must be read-only.</p> : null}
     </>
   );
 }
@@ -293,7 +290,7 @@ function ResourceTypeReview({
         </span>
       </div>
       {change?.editable ? (
-        <Field label={`Broker type ID for ${id}`} hint="Used in resources and grants. Fixed once accepted." error={issue}>
+        <Field label={`Broker type ID for ${id}`} hint="Fixed once accepted." error={issue}>
           <Input mono inputSize="sm" maxLength={64} value={typeId} disabled={pending} onChange={(event) => onTypeId(event.target.value)} spellCheck={false} />
         </Field>
       ) : (
@@ -492,24 +489,18 @@ export function ImportReview({ data, onClose, onAccept, onConfigure, frame = mod
       <p className="pt-prose">
         <b>{data.service.definition.displayName}</b> <span className="wb-num">{data.service.definition.service}</span>
         <br />
-        Select {items} to accept and review their effects. New and changed {items} start write-capable. Upstream read-only hints are suggestions. Unselected accepted actions
-        keep their current status.
+        Unselected accepted {items} keep their current status.
       </p>
       <p className="pt-prose wb-small wb-muted">
-        Preview expires <Time value={data.preview?.expiresAt} format="datetime" fallback="soon" />. Configuration, credential or catalog changes require a fresh preview.
+        Preview expires <Time value={data.preview?.expiresAt} format="datetime" fallback="soon" />.
       </p>
       {isOpenApiImport(data.service.definition.adapterKind) && data.preview ? <p className="pt-prose wb-small">Source: {data.preview.manifest.protocolVersion === "2.0" ? "Swagger" : "OpenAPI"} {data.preview.manifest.protocolVersion} · {gateway ? "HTTP gateway" : "Actions/tools"}</p> : null}
       {gateway ? <>
         <Banner tone="info" slim>{GATEWAY_AUTHORITY_NOTICE}</Banner>
         <Banner tone="warning" slim>{GATEWAY_BODY_NOTICE}</Banner>
-        <p className="pt-prose wb-small">{GATEWAY_TEMPLATE_NOTICE}</p>
-        <p className="pt-prose wb-small">Native clients use the gateway address supplied by an administrator. These policy actions are not advertised in ordinary agent discovery or exposed as MCP tools.</p>
       </> : data.scopedMcp ? <ScopedMcpStatus value={data.scopedMcp} /> : null}
       {!gateway && data.scopedMcpWarnings.length ? (
-        <Banner tone="warning" slim>
-          Provisional service-specific MCP warnings apply to names proposed in this preview. These warnings do not prevent acceptance or aggregate MCP use. Action name edits and
-          your final selection may change readiness; the broker checks it again after acceptance.
-        </Banner>
+        <Banner tone="warning" slim>These name warnings don't block acceptance.</Banner>
       ) : null}
       {command ? (
         <CommandPreview
@@ -538,9 +529,7 @@ export function ImportReview({ data, onClose, onAccept, onConfigure, frame = mod
               Configure API authentication
             </AdminButton>
           }
-        >
-          Review anonymous upstream access or select the definition's static API security scheme before accepting operations.
-        </Banner>
+        >Set up API authentication before accepting operations.</Banner>
       ) : null}
       <FilterInput value={search} onChange={setSearch} placeholder={`Filter ${items}…`} label={`Filter discovered ${items}`} hotkey={null} />
       {[true, false].map((readOnly) => {
@@ -617,7 +606,7 @@ export function ImportReview({ data, onClose, onAccept, onConfigure, frame = mod
     footerNote:
       invalid ??
       typeProblem ??
-      (selectedCount ? `${selectedCount} ${plural(selectedCount, noun)} selected` : `No ${items} selected: accepting applies only the command's metadata and resource type changes.`),
+      (selectedCount ? `${selectedCount} ${plural(selectedCount, noun)} selected` : "None selected: only metadata and type changes apply."),
     footer: (
       <>
         <Button onClick={onClose} disabled={pending}>

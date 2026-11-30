@@ -20,7 +20,7 @@ export type McpConfigFile = { path: string; text: string };
  * file for the same setup, or null when the client has no file to edit by hand.
  */
 export type McpClient = { id: McpClientId; label: string; configFile: McpConfigFile | null } & (
-  | { command: string; commandNote?: string }
+  | { command: string }
   | { installLink: string }
 );
 
@@ -77,7 +77,6 @@ export function mcpClients(url: string): McpClient[] {
       // User scope: one setup for every project. Claude Code manages its own
       // user configuration file, so there is no file to edit by hand.
       command: `claude mcp add --scope user --transport http ${MCP_SERVER_NAME} ${shellUrl} --header 'Authorization: ${bearer(`\${${MCP_TOKEN_ENV}}`)}'`,
-      commandNote: "adds it for all your projects",
       configFile: null
     },
     {

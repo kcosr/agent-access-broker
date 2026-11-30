@@ -60,15 +60,15 @@ export function ManagementTokenModal({
             {
               label: "Authority",
               value: setup
-                ? "Manages this principal's own credentials within granted rights and issues agent tokens."
-                : "Calls admin management APIs while this principal stays active and keeps the admin role."
+                ? "Manages their own credentials and issues agent tokens."
+                : "Calls admin APIs while they stay an active administrator."
             }
           ]}
         />
         <Field label="Name">
           <Input value={name} onChange={(event) => setName(event.target.value)} required autoFocus />
         </Field>
-        <Field label="Lifetime" hint={`Choices are configured by the broker. ${tokenClass} tokens always expire.`}>
+        <Field label="Lifetime">
           <Select value={lifetime} onChange={(event) => setLifetime(event.target.value)} options={ttlPolicy.options.map((option) => ({ value: option, label: option }))} />
         </Field>
         <FormError error={error} />

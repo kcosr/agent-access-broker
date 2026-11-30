@@ -197,9 +197,7 @@ export function ActionsBanners({ model }: { model: ServiceActionsModel }) {
   if (!model.service?.imported?.actions.some((action) => action.status === "quarantined")) return null;
   return (
     <div className="pt-header-banners">
-      <Banner tone="warning" slim>
-        Quarantined actions require a new discovery review before they can be enabled.
-      </Banner>
+      <Banner tone="warning" slim>Quarantined actions need a new discovery review before enabling.</Banner>
     </div>
   );
 }
@@ -411,9 +409,7 @@ function ActionTable({ model, data, error, retrying }: { model: ServiceActionsMo
           </Button>
         ) : null
       }
-    >
-      {service.imported ? "Discover the upstream tools or operations on the Import tab, then review and accept them." : "This service publishes no actions."}
-    </EmptyState>
+    />
   ) : (
     <EmptyState
       compact
@@ -424,9 +420,7 @@ function ActionTable({ model, data, error, retrying }: { model: ServiceActionsMo
           Clear filters
         </Button>
       }
-    >
-      Try another effect or search.
-    </EmptyState>
+    />
   );
   const { sort, group, action: _open, ...filters } = list.state;
   return (
@@ -516,7 +510,7 @@ export function ActionDrawer({ model, data }: { model: ServiceActionsModel; data
       ) : null}
       {open.status === "quarantined" ? (
         <DrawerSection title="Quarantined">
-          <p className="pt-prose">This action changed or disappeared upstream. Review a new discovery preview on the Import tab before enabling it again.</p>
+          <p className="pt-prose">Changed or removed upstream; review a new discovery before enabling.</p>
         </DrawerSection>
       ) : null}
       <DrawerSection title="Details">
@@ -534,7 +528,7 @@ export function ActionDrawer({ model, data }: { model: ServiceActionsModel; data
               : null,
             open.catalog ? { label: "Credential modes", value: <span className="wb-mono">{open.catalog.credentialModes.join(", ") || "none"}</span> } : null,
             open.catalog?.lookupRequired ? { label: "Lookup", value: "Requires the lookup credential" } : null,
-            listingType ? { label: "Live listing", value: <><span className="wb-mono">{listingType}</span><span className="wb-muted"> · Permission to list grants no other action access.</span></> } : null,
+            listingType ? { label: "Live listing", value: <span className="wb-mono">{listingType}</span> } : null,
             open.record ? { label: "Version", value: <span className="wb-num">{open.record.version}</span> } : null
           ]}
         />
@@ -563,7 +557,6 @@ export function ActionDrawer({ model, data }: { model: ServiceActionsModel; data
           {operation.gateway ? <>
             <p className="pt-prose wb-small">{GATEWAY_AUTHORITY_NOTICE}</p>
             <p className="pt-prose wb-small">{GATEWAY_BODY_NOTICE}</p>
-            <p className="pt-prose wb-small">Responses stream as native HTTP, including binary files. No invocation envelope or JSON output conversion is applied.</p>
           </> : null}
         </DrawerSection>
       ) : null}
@@ -580,17 +573,13 @@ export function ActionDrawer({ model, data }: { model: ServiceActionsModel; data
                     {checkParts.type} {checkType ? <span className="wb-mono wb-muted">{checkType.brokerType}</span> : null}
                   </>
                 ) : (
-                  <span className="wb-muted">No resource type: grants cover the whole action</span>
+                  <span className="wb-muted">None (whole action)</span>
                 )
               },
               checkParts.inputs.length ? { label: "From inputs", value: <span className="wb-mono">{checkParts.inputs.join(", ")}</span> } : null
             ]}
           />
-          <p className="pt-prose wb-small">
-            {check.by === "broker"
-              ? "The Broker resolves these inputs against the resource catalog and grants, and denies the call before the command starts unless a grant covers every value."
-              : COMMAND_CHECK_CAVEAT}
-          </p>
+          {check.by === "command" ? <p className="pt-prose wb-small">{COMMAND_CHECK_CAVEAT}</p> : null}
         </DrawerSection>
       ) : null}
       {inputSchema || open.record ? (
