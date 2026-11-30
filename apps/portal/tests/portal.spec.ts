@@ -312,7 +312,6 @@ async function exerciseGrantResourcePicker(page: Page) {
   await expect(mixed.getByText("Excludes", { exact: true })).toBeVisible();
   await expect(mixed.getByText(/Picker Jira project/)).toBeVisible();
   await expect(mixed.getByText(/Picker private repository/)).toBeVisible();
-  await expect(mixed.getByText(/Exclusion applies regardless of enabled state or execution context/)).toBeVisible();
   await expect(mixed.getByText(/Not used by gitlab_git/)).toBeVisible();
   await expect(page.getByTestId("grant-resource-group-picker-exclusions")).toContainText("Exclusions only for gitlab_git");
   await expect(groupPicker.getByRole("checkbox", { name: "Picker exclusions group", exact: true })).toHaveAccessibleDescription(/Exclusions only for gitlab_git/);
@@ -326,7 +325,7 @@ async function exerciseGrantResourcePicker(page: Page) {
   await expect(groupPicker.getByRole("checkbox", { name: "Picker exclusions group", exact: true })).toBeChecked();
   await expect(picker.getByRole("checkbox", { name: /^Picker repository/ })).toHaveAccessibleDescription(/Not used by jira/);
   await expect(groupPicker.getByRole("checkbox", { name: "Picker exclusions group", exact: true })).toHaveAccessibleDescription(/Not used by jira/);
-  const mismatchWarning = page.getByText(/^Some selected resources or groups are not used by /);
+  const mismatchWarning = page.getByText("Some selections aren't used by jira.", { exact: true });
   await expect(mismatchWarning).toBeVisible();
   await expect(picker.getByRole("checkbox", { name: /^Picker Jira project/ })).toBeVisible();
   await expect(groupPicker.getByRole("checkbox", { name: "Picker Jira group", exact: true })).toBeVisible();
@@ -362,7 +361,7 @@ async function exerciseGrantResourcePicker(page: Page) {
   await editor.service.selectOption("gitlab_git");
   await page.getByRole("checkbox", { name: "repo.fetch", exact: true }).check();
   await groupPicker.getByRole("checkbox", { name: "Picker empty group", exact: true }).check();
-  await expect(page.getByText(/^No eligible inclusions for the selected service and execution contexts\./)).toBeVisible();
+  await expect(page.getByText("No selected resource applies to this service and context.", { exact: true })).toBeVisible();
   await expect(editor.preview.getByText("No access currently", { exact: true })).toBeVisible();
   await expect(editor.create).toBeEnabled();
   await editor.create.click();
@@ -519,7 +518,7 @@ test("token boundaries use live resource references and allow empty effective ac
   await dialog.getByRole("group", { name: "Execution contexts" }).getByLabel("internal", { exact: true }).uncheck();
   await expect(dialog.getByRole("checkbox", { name: "Documentation", exact: true })).toBeChecked();
   await expect(dialog.getByText("No access currently", { exact: true })).toBeVisible();
-  await expect(dialog).toContainText("Restrictions cannot be edited after issuance.");
+  await expect(dialog).toContainText("Ready to issue; restrictions can't be edited later.");
   const issued = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/v1/tokens");
   await dialog.getByRole("button", { name: "Issue token", exact: true }).click();
   expect((await issued).postDataJSON()).toMatchObject({ allowedExecutionContexts: ["external"], serviceRestrictions: { confluence: { actions: ["page.view"], resources: { resourceIds: [], resourceGroupIds: ["docs"] } } } });
@@ -683,7 +682,7 @@ test("scoped policy managers retain self-service navigation and only receive the
   await tableRow(page, "inventory-readers").getByRole("link", { name: "Edit inventory-readers", exact: true }).click();
   await expect(page).toHaveURL(/\/ui\/admin\/policies\/inventory-readers\/edit$/);
   await expect(editor.service).toBeDisabled();
-  await expect(page.getByText("Service policy managers cannot move a grant to another service.")).toBeVisible();
+  await expect(page.getByText("Managers can't change a grant's service.", { exact: true })).toBeVisible();
   await expect(editor.save).toBeDisabled();
 });
 
@@ -843,7 +842,7 @@ test("global admins assign and revoke a service policy manager with whole-servic
   // Managers are listed on the service's Managers tab in the Catalog.
   await page.goto(`${baseUrl}/ui/admin/catalog/services/inventory/managers`);
   await expect(page.getByRole("heading", { name: "No service policy managers", exact: true })).toBeVisible();
-  await expect(page.getByText("Only global administrators manage grants for Inventory.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Assign manager", exact: true }).first()).toBeEnabled();
   await page.getByRole("button", { name: "Assign manager", exact: true }).first().click();
   const assignDialog = page.getByRole("dialog", { name: "Assign service policy manager", exact: true });
   await expect(assignDialog.getByLabel("Service")).toHaveValue("inventory");
@@ -851,9 +850,7 @@ test("global admins assign and revoke a service policy manager with whole-servic
   await expect(assignDialog.getByRole("group", { name: "Holder type", exact: true })).toHaveCount(0);
   await expect(assignDialog.getByRole("combobox", { name: "Group", exact: true })).toHaveCount(0);
   await pickCombobox(page, "Principal", "inventory", "Inventory Owner · ID: inventory-owner");
-  await expect(assignDialog).toContainText("inventory-owner will manage every grant for inventory");
-  await expect(assignDialog).toContainText("granting access to themselves or anyone else");
-  await expect(assignDialog).toContainText("authorizing configured service credentials without seeing the secrets");
+  await expect(assignDialog).toContainText("inventory-owner can grant anyone, including themselves, access to inventory and its service credentials.");
   await assignDialog.getByRole("button", { name: "Assign manager", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Service policy manager assigned" })).toBeVisible();
 
@@ -973,7 +970,7 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(enrollment).toBeChecked();
     await page.reload();
     await expect(enrollment).toBeChecked();
-    await expect(enrollment).toHaveAccessibleDescription(/first successful Microsoft sign-in.*prepared accounts and Object-ID links.*does not authorize sign-in or change Microsoft admission requirements.*local and persists after Microsoft membership expires.*Later sign-ins do not restore removed memberships/);
+    await expect(enrollment).toHaveAccessibleDescription("Adds new accounts at their first Microsoft sign-in; membership stays after Microsoft membership ends.");
 
     await page.getByLabel("Display name").fill("User Access");
     await page.getByLabel("Description").fill("Principals with Jira access");
@@ -996,11 +993,11 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(enrollment).toBeChecked();
     await page.getByRole("button", { name: "Disable", exact: true }).click();
     await confirmDialog(page, "Disable group?", "Disable group");
-    await expect(page.getByText("Enrollment is paused while this group is disabled.", { exact: false })).toBeVisible();
+    await expect(page.getByText("Paused while the group is disabled.", { exact: true })).toBeVisible();
     await expect(enrollment).toBeChecked();
     expect(await browserManagementRequest(page, "/v1/admin/groups/operators")).toMatchObject({ status: "disabled", autoEnrollNewMicrosoftUsers: true });
     await page.getByRole("button", { name: "Enable", exact: true }).click();
-    await expect(page.getByText("Enrollment is paused while this group is disabled.", { exact: false })).toHaveCount(0);
+    await expect(page.getByText("Paused while the group is disabled.", { exact: true })).toHaveCount(0);
     await expect(enrollment).toBeChecked();
     await page.getByRole("link", { name: "Groups", exact: true }).click();
     await expect(tableRow(page, "Operators")).toBeVisible();
@@ -1017,7 +1014,7 @@ test("local browser login supports administration, self-service credentials, tok
     await sidebar.getByRole("button", { name: /^Service accounts/ }).click();
     await page.getByRole("button", { name: "Create service account", exact: true }).click();
     dialog = page.getByRole("dialog", { name: "Create service account", exact: true });
-    await expect(dialog).toContainText("Service accounts are noninteractive");
+    await expect(dialog).toContainText("Service accounts can't sign in.");
     await expect(dialog.getByText("Grant admin role")).toHaveCount(0);
     await dialog.getByLabel("Principal ID").fill(serviceAccountId);
     await dialog.getByLabel("Display name").fill("Reporting Service");
@@ -1029,7 +1026,7 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(page).toHaveURL(new RegExp(`/ui/admin/principals/${serviceAccountId}$`));
     await expect(page.getByRole("heading", { name: "Reporting Service", exact: true })).toBeVisible();
     await expect(page.getByRole("main").getByText("Service account", { exact: true }).first()).toBeVisible();
-    await expect(page.getByText(/Service accounts cannot use passwords, Microsoft sign-in/)).toBeVisible();
+    await expect(page.getByRole("region", { name: "Sign-in", exact: true }).getByText("Can't sign in.", { exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Identity token", exact: true })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Identity access", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Reset local password" })).toHaveCount(0);
@@ -1150,7 +1147,6 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(tokenEnabled).not.toBeChecked();
     const tokenMetadataPath = `/v1/admin/principals/${principalId}/identity-token`;
     expect(await browserManagementRequest(page, tokenMetadataPath)).toMatchObject({ configured: true, enabled: false, readOnly: true });
-    await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
     // A disabled token keeps its secret.
     await page.getByRole("button", { name: "Reveal identity token", exact: true }).click();
     await expect(identityInput).toHaveValue(generatedIdentity);
@@ -1278,7 +1274,6 @@ test("local browser login supports administration, self-service credentials, tok
     const setupLifetime = setupDialog.getByLabel("Lifetime");
     await expect(setupLifetime).toHaveValue("41m");
     await expect.poll(() => setupLifetime.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).toEqual(["41m"]);
-    await expect(setupDialog.getByText("user_manage tokens always expire.", { exact: false })).toBeVisible();
     await setupDialog.getByRole("textbox", { name: "Name", exact: true }).fill(`setup-token-${testInfo.project.name}`);
     await expect(setupDialog.getByLabel("jira")).toHaveCount(0);
     await setupDialog.getByRole("button", { name: "Issue setup token", exact: true }).click();
@@ -1322,7 +1317,6 @@ test("local browser login supports administration, self-service credentials, tok
     const adminLifetime = adminDialog.getByLabel("Lifetime");
     await expect(adminLifetime).toHaveValue("43m");
     await expect.poll(() => adminLifetime.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).toEqual(["43m"]);
-    await expect(adminDialog.getByText("admin tokens always expire.", { exact: false })).toBeVisible();
     await adminDialog.getByRole("textbox", { name: "Name", exact: true }).fill(`admin-token-${testInfo.project.name}`);
     await adminDialog.getByRole("button", { name: "Issue admin token", exact: true }).click();
     const adminReveal = page.getByRole("dialog", { name: "Token created", exact: true });
@@ -1402,9 +1396,8 @@ test("local browser login supports administration, self-service credentials, tok
     await page.getByRole("checkbox", { name: /^Jira/ }).uncheck();
     await page.getByRole("checkbox", { name: /^Confluence/ }).check();
     expect(await comboboxOptions(page, "Action")).toEqual(expect.arrayContaining(["issue.view (outside selected services)", "page.view"]));
-    await expect(page.getByText("issue.view is outside the selected services.", { exact: true })).toBeVisible();
     await pickCombobox(page, "Action", "page.view");
-    await expect(page.getByText("issue.view is outside the selected services.", { exact: true })).toHaveCount(0);
+    expect(await comboboxOptions(page, "Action")).not.toContain("issue.view (outside selected services)");
     await expect(page).toHaveURL(/service=confluence&action=page\.view$/);
     await page.getByRole("button", { name: "Clear service filter", exact: true }).click();
     await page.getByRole("button", { name: "Clear selection" }).click();
@@ -1598,7 +1591,7 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(editor.subjects.getByText(`Alice Updated · ID: user:${principalId}`, { exact: true })).toBeVisible();
     await editor.cancel.click();
     await expect(page).toHaveURL(new RegExp(`/ui/admin/principals/${principalId}/grants$`));
-    await expect(page.getByText("No grants name this user directly.")).toHaveCount(0);
+    await expect(page.getByText("Direct user grants · None.", { exact: true })).toHaveCount(0);
     // Each grant is one row, whichever sections name it.
     const references = page.getByRole("table", { name: "Grants", exact: true });
     await expect(tableRow(references, grantRef)).toHaveCount(1);
@@ -1624,9 +1617,8 @@ test("local browser login supports administration, self-service credentials, tok
     const lifetime = dialog.getByLabel("Lifetime");
     await expect(lifetime).toHaveValue("37m");
     await expect.poll(() => lifetime.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).toEqual(["37m", "never"]);
-    await expect(dialog).not.toContainText("longest finite lifetime");
     await lifetime.selectOption("never");
-    await expect(dialog.getByText(/This token stays active until it is revoked\./)).toBeVisible();
+    await expect(dialog.getByText("Stays active until revoked.", { exact: true })).toBeVisible();
     await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(`managed-token-${testInfo.project.name}`);
     const contexts = dialog.getByRole("group", { name: "Execution contexts" });
     expect(await contexts.getByRole("checkbox").evaluateAll((boxes) => boxes.map((box) => box.getAttribute("aria-label")))).toEqual(["default", "internal", "external"]);
@@ -1641,7 +1633,7 @@ test("local browser login supports administration, self-service credentials, tok
     await dialog.getByRole("searchbox", { name: "Filter jira actions", exact: true }).fill("issue");
     await dialog.getByRole("checkbox", { name: "issue.view", exact: true }).check();
     await expect(issue).toBeEnabled();
-    await expect(dialog).toContainText("Restrictions cannot be edited after issuance.");
+    await expect(dialog).toContainText("Ready to issue; restrictions can't be edited later.");
     // Leaving an owner-scoped draft requires an explicit discard.
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     const discard = page.getByRole("alertdialog", { name: "Discard changes?", exact: true });
@@ -1725,7 +1717,7 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(details.getByText(principalId, { exact: true }).first()).toBeVisible();
     await expect(details.getByText("default, internal", { exact: true })).toBeVisible();
     await expect(details.getByText("Paused", { exact: true }).first()).toBeVisible();
-    await expect(details.getByText("No access currently: this token is paused.")).toBeVisible();
+    await expect(details.getByRole("region", { name: "Effective access", exact: true })).toHaveCount(0);
     await details.getByRole("button", { name: "Resume token", exact: true }).click();
     await expect(toast("Token resumed")).toBeVisible();
     await expect(details.getByText("Active", { exact: true }).first()).toBeVisible();
@@ -1828,7 +1820,7 @@ test("local browser login supports administration, self-service credentials, tok
     const lifetime = dialog.getByLabel("Lifetime");
     await expect(lifetime).toHaveValue("37m");
     await expect.poll(() => lifetime.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).toEqual(["37m", "5h", "never"]);
-    await expect(dialog.getByText(/the longest finite lifetime is 5 hours/)).toBeVisible();
+    await expect(lifetime.locator('option[value="5h"]')).toHaveText("5 hours");
     await expect(lifetime.locator("option:checked")).toHaveText("37 minutes");
     await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(`portal-e2e-${testInfo.project.name}`);
     const contexts = dialog.getByRole("group", { name: "Execution contexts" });
@@ -1846,7 +1838,7 @@ test("local browser login supports administration, self-service credentials, tok
     });
     const reveal = page.getByRole("dialog", { name: "Token created", exact: true });
     await expect(reveal.getByText("default, internal, external", { exact: true })).toBeVisible();
-    await expect(reveal.getByText("Read actions and resources allowed by current grants.", { exact: true })).toBeVisible();
+    await expect(reveal.getByText("Read-only", { exact: true })).toBeVisible();
     rawToken = await reveal.getByLabel("Token", { exact: true }).innerText();
     expect(rawToken.length).toBeGreaterThan(20);
 
@@ -1873,7 +1865,7 @@ test("local browser login supports administration, self-service credentials, tok
     // Claude Code: only the user-scope command, which covers all projects; no configuration file.
     await clients.getByRole("tab", { name: "Claude Code", exact: true }).click();
     const claude = mcp.getByRole("tabpanel");
-    await expect(claude.getByText("Command (adds it for all your projects)", { exact: true })).toBeVisible();
+    await expect(claude.getByText("Command", { exact: true })).toBeVisible();
     await claude.getByRole("button", { name: "Copy the Claude Code command", exact: true }).click();
     await expect.poll(clipboard).toBe(`claude mcp add --scope user --transport http agent_access ${mcpUrl} --header 'Authorization: Bearer \${AGENT_ACCESS_TOKEN}'`);
     await expect(claude.getByRole("button", { name: "Copy the Claude Code config file", exact: true })).toHaveCount(0);
@@ -1914,8 +1906,8 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(page).toHaveURL(/\/ui\/tokens\?token=/);
     const details = drawer(`Token ${name}`);
     await expect(details.getByText("Paused", { exact: true }).first()).toBeVisible();
-    await expect(details.getByText("No access currently: this token is paused.", { exact: true })).toBeVisible();
-    await expect(details.getByText("Read actions and resources allowed by current grants.", { exact: true })).toBeVisible();
+    await expect(details.getByRole("region", { name: "Effective access", exact: true })).toHaveCount(0);
+    await expect(details.getByText("Read-only", { exact: true })).toBeVisible();
     await details.getByRole("button", { name: "Resume token", exact: true }).click();
     await expect(toast("Token resumed")).toBeVisible();
     await expect(details.getByText("Active", { exact: true }).first()).toBeVisible();
@@ -1937,7 +1929,7 @@ test("local browser login supports administration, self-service credentials, tok
     await page.getByRole("button", { name: "Issue token", exact: true }).first().click();
     await expect.poll(() => lifetime.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).toEqual(["37m", "5h", "never"]);
     await lifetime.selectOption("never");
-    await expect(dialog.getByText(/This token stays active until it is revoked\./)).toBeVisible();
+    await expect(dialog.getByText("Stays active until revoked.", { exact: true })).toBeVisible();
     const neverName = `portal-never-${testInfo.project.name}`;
     await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(neverName);
     await contexts.getByLabel("internal", { exact: true }).uncheck();
@@ -2060,7 +2052,7 @@ test("catalog shared service caps are read-only for admins and auditors", async 
   await expect(shared).toContainText("Broker TOML");
   await expect(shared).toContainText("[limits.invocations.aggregate.jira]");
   await expect(shared.getByRole("button")).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Invocation limits", exact: true })).toContainText("each principal");
+  await expect(page.getByRole("region", { name: "Invocation limits", exact: true })).toContainText("Set in the configuration file ([limits.invocations]); read-only here.");
   await expectNoHorizontalOverflow(page);
 
   await page.goto(`${baseUrl}/ui/admin/catalog/services/confluence/limits`);
@@ -2200,7 +2192,7 @@ test("the catalog adds, filters, groups, and deletes resources with live referen
   const groupDetails = page.getByRole("complementary", { name: "Resource group Catalog spaces", exact: true });
   await expect(groupDetails.getByRole("region", { name: /^Includes/ })).toContainText("All Confluence spaces");
   await expect(groupDetails.getByRole("region", { name: /^Excludes/ })).toContainText("HIDDEN");
-  await expect(groupDetails.getByText("No references. This entry can be deleted.")).toBeVisible();
+  await expect(groupDetails.getByText("No references.", { exact: true })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("resource-groups.png"), fullPage: true });
 
   await page.getByRole("main").getByRole("button", { name: "Add resource group", exact: true }).first().click();
@@ -2208,11 +2200,11 @@ test("the catalog adds, filters, groups, and deletes resources with live referen
   await groupEditor.getByLabel("Group name").fill("Unused group");
   await groupEditor.getByRole("button", { name: "Save resource group", exact: true }).click();
   const unused = page.getByRole("complementary", { name: "Resource group Unused group", exact: true });
-  await expect(unused.getByText("No references. This entry can be deleted.")).toBeVisible();
+  await expect(unused.getByText("No references.", { exact: true })).toBeVisible();
   const deleteButton = unused.getByRole("button", { name: "Delete", exact: true });
   await deleteButton.click();
   const confirmation = page.getByRole("alertdialog", { name: "Delete resource group?", exact: true });
-  await expect(confirmation).toContainText("Delete Unused group?");
+  await expect(confirmation).toContainText("This can't be undone.");
   // Escape closes only the confirmation and returns focus to its opener.
   await page.keyboard.press("Escape");
   await expect(confirmation).toHaveCount(0);
@@ -2366,7 +2358,6 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await adminNav.getByRole("link", { name: "Audit", exact: true }).click();
     await expect(page).toHaveURL(/\/ui\/admin\/audit$/);
     await expect(page.getByRole("main", { name: "Audit", exact: true })).toBeVisible();
-    await expect(page.getByText("Every broker audit record.", { exact: true })).toBeVisible();
     await expect(page.getByTestId("audit-range")).toContainText("from");
     await expect(rows.filter({ hasText: "issue.view on jira" }).first()).toBeVisible();
     expect((await comboboxOptions(page, "Service"))[0]).toMatch(/^broker/);
@@ -2479,7 +2470,7 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await page.goto(`${baseUrl}/ui`);
     await expect(adminNav.getByRole("link")).toHaveText(["Policies", "Audit"]);
     await adminNav.getByRole("link", { name: "Audit", exact: true }).click();
-    await expect(page.getByText("Audit records for the services you manage: jira.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Services you manage: jira.", { exact: true })).toBeVisible();
     const services = await comboboxOptions(page, "Service");
     expect(services).toHaveLength(2);
     expect(services[0]).toMatch(/^broker/);
@@ -2501,7 +2492,7 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await search.press("Enter");
     await expect(page.getByText("No matching records", { exact: true })).toBeVisible();
     await page.goto(`${baseUrl}/ui/admin/audit?request=${confluenceRequestId}`);
-    await expect(page.getByText("No audit records you can see have this request ID.")).toBeVisible();
+    await expect(page.getByRole("complementary", { name: "Audit record", exact: true }).getByRole("heading", { name: "No records to show", exact: true })).toBeVisible();
     await page.getByRole("navigation", { name: "Space", exact: true }).getByRole("link", { name: "My access", exact: true }).click();
     await expect(page.getByRole("navigation", { name: "My access", exact: true }).getByRole("link", { name: "Activity", exact: true })).toBeVisible();
   });
@@ -2516,7 +2507,6 @@ test("audit and activity show real broker records by visibility tier", async ({ 
     await selfNav.getByRole("link", { name: "Activity", exact: true }).click();
     await expect(page).toHaveURL(/\/ui\/activity$/);
     await expect(page.getByRole("main", { name: "Activity", exact: true })).toBeVisible();
-    await expect(page.getByText("Your own broker activity, including requests made with your agent tokens.", { exact: true })).toBeVisible();
     await expect(page.getByRole("combobox", { name: "Principal", exact: true })).toHaveCount(0);
     const invocation = tableRow(page.getByRole("main"), "issue.view on jira").first();
     await expect(await columnCell(invocation, "Token")).toHaveText(tokenName);
@@ -3242,7 +3232,7 @@ test("managed issuance policy controls new tokens while inherited reads and exis
     const editor = user.getByRole("main", { name: "Issue agent token", exact: true });
     await expect(editor.getByRole("checkbox", { name: "Read-only", exact: true })).toHaveCount(0);
     await expect(editor.getByRole("region", { name: "Token restriction", exact: true }).getByText("Read-only", { exact: true })).toBeVisible();
-    await expect(editor.getByText("Required by your account’s token issuance policy", { exact: true })).toBeVisible();
+    await expect(editor.getByText("Required for your account.", { exact: true })).toBeVisible();
     await expect(editor.getByRole("button", { name: "Follow current grants", exact: true })).toBeEnabled();
     await editor.getByRole("textbox", { name: "Name", exact: true }).fill("Inherited reads");
     await editor.getByRole("button", { name: "Issue token", exact: true }).click();

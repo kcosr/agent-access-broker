@@ -86,11 +86,10 @@ describe("command import configuration", () => {
     expect(html).toContain("Local command");
     expect(html).toContain('<option value="ticketing">ticketing</option>');
     expect(html).toContain('<option value="deploy-tools">deploy-tools</option>');
-    expect(html).toContain("its path is not shown");
+    expect(html).toContain("Fixed after creation.");
     expect(html).not.toContain("HTTP MCP endpoint");
     expect(html).not.toContain("API base URL");
-    expect(html).toContain("No credential: for a command that needs none");
-    expect(html).toContain("Credentials reach the command only in the request on its stdin");
+    expect(html).toContain("None selected: the command gets no credential.");
     const single = renderEditor(undefined, ["ticketing"]);
     expect(single).toMatch(/<option value="ticketing" selected="">ticketing<\/option>/);
   });
@@ -99,14 +98,14 @@ describe("command import configuration", () => {
     const draft = commandDiscovered();
     draft.preview!.manifest.serviceMetadata = { ...draft.preview!.manifest.serviceMetadata!, credential: { kind: "token", modes: ["per_user"] } };
     const html = renderEditor(draft);
-    expect(html).toContain("The command&#x27;s manifest declares a token credential in personal mode.");
+    expect(html).toContain("The command takes a token credential (personal).");
     expect(html).toContain("The manifest does not declare shared mode; it declares personal only.");
     const matching = commandDiscovered();
-    expect(renderEditor(matching)).toContain("declares a username and token credential in shared and personal mode.");
+    expect(renderEditor(matching)).toContain("The command takes a username and token credential (shared and personal).");
     expect(renderEditor(matching)).not.toContain("does not declare");
     const free = commandDiscovered();
     free.preview!.manifest.serviceMetadata = { ...free.preview!.manifest.serviceMetadata!, credential: null };
-    expect(renderEditor(free)).toContain("declares no credential: clear both modes.");
+    expect(renderEditor(free)).toContain("The command takes no credential; clear both modes.");
     expect(renderEditor(free)).toContain("The manifest does not declare shared and personal mode.");
   });
 
@@ -122,15 +121,15 @@ describe("command import configuration", () => {
     data.service.definition = commandDefinition([stdinBinding("service")]);
     const html = renderEditor(data, []);
     expect(html).toMatch(/<select disabled=""[^>]*><option value="ticketing" selected="">ticketing \(no longer approved\)<\/option><\/select>/);
-    expect(html).toContain("Operator configuration no longer approves this command");
-    expect(html).toContain("declares a username and token credential in shared and personal mode. Existing credential modes are retained");
+    expect(html).toContain("This command is no longer approved, so it can&#x27;t run.");
+    expect(html).toContain("The command takes a username and token credential (shared and personal).");
     // The stored shared mode stays; the declared personal mode can be added.
     expect(html).toMatch(/<input disabled="" id="[^"]+" type="checkbox" class="wb-checkbox" checked=""\/><span class="wb-check-text"><label[^>]*>Shared service credential/);
     expect(html).toMatch(/<input id="[^"]+" type="checkbox" class="wb-checkbox"\/><span class="wb-check-text"><label[^>]*>Personal credentials for each user/);
     const free = commandAccepted();
     free.service.definition = commandDefinition([]);
     free.service.acceptedMetadata = { ...free.service.acceptedMetadata!, credential: null, verify: false };
-    expect(renderEditor(free)).toContain("The accepted manifest declares no credential");
+    expect(renderEditor(free)).toContain("The command takes no credential.");
   });
 
   test("a username-and-token execution credential takes the username with the token", () => {
@@ -195,8 +194,7 @@ describe("command import preview", () => {
     expect(commandListingType(SEARCH)).toBeNull();
     const html = renderReview(data);
     expect(html).toContain("Live listing: <b>Projects</b>");
-    expect(html).toContain("Requires reviewed read-only classification");
-    expect(html).toContain("permission to list grants no other action access");
+    expect(html).toContain("Must be read-only.");
     const rows = importReviewRows(data);
     const row = rows.find((row) => row.action === "project.list")!;
     row.selected = true;
@@ -230,7 +228,7 @@ describe("command import preview", () => {
     expect(html).toContain('<span class="wb-mono">project</span>');
     expect(html).toContain("Resources checked by: <b>Command</b>");
     expect(html).toContain("no resource type");
-    expect(html).toContain("the Broker cannot check that");
+    expect(html).toContain("The Broker can&#x27;t enforce resource limits for these actions.");
     // Command rows point to that explanation.
     const caveat = /<p id="([^"]+)" class="pt-prose wb-small"><b>Resources checked by: Command\.<\/b>/.exec(html)?.[1];
     expect(caveat).toBeTruthy();
@@ -250,7 +248,7 @@ describe("command import preview", () => {
     expect(html).toContain("imported at version 1.4.0");
     expect(html).toContain("Changed: new optional attribute.");
     expect(html).toContain("Applied on acceptance.");
-    expect(html).toContain("Kept for its 1 resource; it accepts no new resources. Delete it, then accept a refresh to drop the type.");
+    expect(html).toContain("Kept for its 1 resource; delete it to drop the type.");
     expect(html).toContain('<span class="wb-mono">triage-queue</span>');
     expect(html).not.toContain("Broker type ID for project");
     const rows = importReviewRows(data);
@@ -447,7 +445,7 @@ describe("resource type exclusion capability review", () => {
     // NeedsNewId previews already carry the retained accepted declaration;
     // details still enumerate the proposed changes that will not apply.
     data.resourceTypeChanges = [{ ...data.resourceTypeChanges![0]!, details: ["attribute_pattern", "exclusions_unsupported"], outcome: "needs_new_id", blocked: false }];
-    expect(renderReview(data)).toContain("The previously accepted type, including its exclusion support, is retained.");
+    expect(renderReview(data)).toContain("Not applied: stored resources conflict. Declare it under a new type ID.");
     data.preview!.manifest.serviceMetadata!.resourceTypes[0]!.supportsExclusions = true;
     data.resourceTypeChanges[0] = { ...data.resourceTypeChanges[0]!, details: ["exclusions_supported"], outcome: "applied" };
     const html = renderReview(data);

@@ -189,7 +189,7 @@ test("anonymous Actions/tools imports onboard and invoke without an upstream cre
   expect(apiRequests[0].headers.authorization).toBeUndefined();
   expect(apiRequests[0].headers.cookie).toBeUndefined();
   await page.reload();
-  await expect(page.getByText("Upstream access is anonymous.", { exact: false })).toBeVisible();
+  await expect(page.getByText("None: upstream access is anonymous.", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Edit configuration", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Edit imported service", exact: true });
   await expect(dialog.getByLabel("Upstream authentication", { exact: true })).toHaveValue("anonymous");

@@ -115,7 +115,6 @@ export function ImportDocumentFile({ value, disabled = false, missing = false }:
       </div>
       <div id={`${id}-help`} className="pt-catalog-stack">
         <p className="pt-prose wb-small wb-muted">Swagger 2.0 or OpenAPI 3.1 JSON · Maximum 4 MiB</p>
-        <p className="pt-prose wb-small wb-muted">No document URL or discovery credential needed. Upload a replacement to refresh later.</p>
       </div>
       <FormError error={error} />
     </div>

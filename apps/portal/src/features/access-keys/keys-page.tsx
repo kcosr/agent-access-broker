@@ -10,7 +10,7 @@ import { PortalPage } from "../../app/top-bar";
 import { useAccessKeysOffered, useOwnAccessKeyOptions } from "../../data/queries";
 import { AccessKeyDrawer, AccessKeyTable, useAccessKeyList } from "./key-list";
 
-export const KEYS_DESCRIPTION = "For tools that use resolving services, such as model and web search services.";
+export const KEYS_DESCRIPTION = "For services such as model and web search.";
 
 export function KeysPage() {
   const offered = useAccessKeysOffered(true, true);
@@ -61,9 +61,7 @@ export function KeysPage() {
           <AccessKeyTable
             model={model}
             empty={
-              <EmptyState compact icon="key" title="No access keys" actions={issue ? <Button variant="primary" icon="plus" href={paths.accessKeyNew()}>Issue access key</Button> : null}>
-                Keys you issue appear here, with what each one gives access to.
-              </EmptyState>
+              <EmptyState compact icon="key" title="No access keys" actions={issue ? <Button variant="primary" icon="plus" href={paths.accessKeyNew()}>Issue access key</Button> : null} />
             }
           />
           {/* The person's list has no filter, so no filter key. */}

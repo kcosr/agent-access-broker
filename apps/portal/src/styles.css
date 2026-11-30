@@ -58,11 +58,19 @@
   background: var(--wb-border);
 }
 
-/* An application's approval page, in the sign-in frame. */
-.pt-consent-note {
-  display: block;
-  color: var(--wb-fg-2);
+/* A confirmation with only a title and actions has no body to space. */
+.wb-modal[role="alertdialog"] .wb-modal-body:empty {
+  display: none;
 }
+.wb-modal[role="alertdialog"] .wb-modal-body:empty + .wb-modal-foot {
+  border-top: 0;
+}
+
+.wb-settings-sec-head:has(+ .wb-settings-sec-body:empty) {
+  margin-bottom: 0;
+}
+
+/* An application's approval page, in the sign-in frame. */
 .pt-consent-actions {
   display: flex;
   flex-wrap: wrap;
@@ -401,8 +409,7 @@
   font-size: var(--wb-fs-12-5);
   font-weight: var(--wb-fw-strong);
 }
-.pt-mcp-label .wb-mono,
-.pt-mcp-note {
+.pt-mcp-label .wb-mono {
   font-weight: var(--wb-fw-book);
 }
 

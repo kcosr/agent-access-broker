@@ -85,7 +85,7 @@ export function PrincipalAccessKeyTypeTable({ types, value, saved, policy, servi
                         {result.groupIds.map((groupId, index) => <span key={groupId}>{index ? ", " : " "}<AppLink className="wb-link" href={paths.group(groupId)}>{groupId}</AppLink></span>)}
                       </span>
                     </span>
-                    {edited ? <span className="wb-small wb-muted pt-key-type-line">Saved result; the change applies after saving.</span> : null}
+                    {edited ? <span className="wb-small wb-muted pt-key-type-line">Applies after saving.</span> : null}
                   </td>
                 </tr>
               );
@@ -140,7 +140,7 @@ export function GroupAccessKeyTypeChecks({ types, value, saved, disabled, onChan
             label={type.displayName}
             description={<>
               {type.description ? <span className="pt-key-type-line">{type.description}</span> : null}
-              <span className="pt-key-type-line"><span className="wb-mono">{type.id}</span> · {type.selfService ? "people can issue it themselves" : "issued by administrators only"}</span>
+              <span className="pt-key-type-line"><span className="wb-mono">{type.id}</span></span>
             </>}
             checked={value.allow.includes(type.id)}
             onChange={(event) => onChange(setGroupAccessKeyType(value, type.id, event.target.checked))}

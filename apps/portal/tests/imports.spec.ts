@@ -255,7 +255,7 @@ test("administrator imports, classifies, refreshes and retires an HTTP MCP servi
   await page.screenshot({ path: testInfo.outputPath("imports-review.png"), fullPage: true });
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   // Complete discovery quarantined the changed accepted tool.
-  await expect(page.getByText("Quarantined actions require a new discovery review before they can be enabled.")).toBeVisible();
+  await expect(page.getByText("Quarantined actions need a new review before enabling.")).toBeVisible();
   await openTab(page, "Actions");
   const actions = page.getByRole("table", { name: "Metrics renamed actions" });
   await expect(tableRow(page, "query")).toContainText("Quarantined");

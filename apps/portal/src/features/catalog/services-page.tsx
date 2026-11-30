@@ -40,9 +40,9 @@ export const SERVICES_STATE = {
   q: urlParam.text()
 };
 
-const ORIGIN_GROUP: Record<ServiceOrigin, { title: string; sub: string; rank: number }> = {
-  builtin: { title: "Built-in", sub: "backends compiled into the broker", rank: 0 },
-  imported: { title: "Imported", sub: "MCP tools, OpenAPI / Swagger operations and local commands", rank: 1 }
+const ORIGIN_GROUP: Record<ServiceOrigin, { title: string; rank: number }> = {
+  builtin: { title: "Built-in", rank: 0 },
+  imported: { title: "Imported", rank: 1 }
 };
 
 /** Rows open the service page, so Enter opens rather than showing details. */
@@ -162,9 +162,7 @@ export function ServicesPage() {
             Clear filters
           </Button>
         }
-      >
-        Try another origin or search.
-      </EmptyState>
+      />
     ) : (
       <EmptyState
         compact
@@ -177,9 +175,7 @@ export function ServicesPage() {
             </AdminButton>
           )
         }
-      >
-        Import MCP tools, OpenAPI / Swagger operations or operator-approved local commands as actions: create a draft, configure credentials, then discover and review the actions.
-      </EmptyState>
+      />
     );
 
   return (
@@ -217,9 +213,7 @@ export function ServicesPage() {
         header={
           index.imports && !index.imports.operatorEnabled ? (
             <div className="pt-header-banners">
-              <Banner tone="warning" slim>
-                Imports are disabled by operator configuration. Retained services can be inspected, disabled or retired, and stored tokens can be deleted.
-              </Banner>
+              <Banner tone="warning" slim>Imports are disabled by operator configuration.</Banner>
             </div>
           ) : null
         }
@@ -236,7 +230,6 @@ export function ServicesPage() {
             groupHeader={({ key, rows }) => (
               <TableGroupHeader
                 title={ORIGIN_GROUP[key as ServiceOrigin].title}
-                sub={ORIGIN_GROUP[key as ServiceOrigin].sub}
                 count={`${rows.length} ${plural(rows.length, "service")}`}
               />
             )}

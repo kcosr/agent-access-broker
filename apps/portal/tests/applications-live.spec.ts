@@ -287,14 +287,13 @@ async function storedAccess(page: Page, application: Application) {
   return access.find((item) => item.applicationId === application.id);
 }
 
-/** Removes an application from the person's own list; the confirmation mentions an administrator's restriction only when there is one. */
-async function removeOwn(page: Page, name: string, restricted: boolean) {
+/** Removes an application from the person's own list and verifies the row disappears. */
+async function removeOwn(page: Page, name: string) {
   await page.goto(`${baseUrl}/ui/account`);
   const row = applicationsSection(page).getByRole("row", { name: new RegExp(`^${name}`) });
   await row.getByRole("button", { name: `Remove ${name}`, exact: true }).click();
   const confirm = page.getByRole("alertdialog", { name: "Remove application?", exact: true });
-  await expect(confirm).toContainText("This ends its access at once");
-  await expect(confirm.getByText("The restriction an administrator set stays in place if you connect it again.", { exact: false })).toHaveCount(restricted ? 1 : 0);
+  await expect(confirm).toContainText("Its tokens stop working at once; it must ask for approval again.");
   await confirm.getByRole("button", { name: "Remove application", exact: true }).click();
   await expect(row).toHaveCount(0);
 }
@@ -317,7 +316,7 @@ test("a person without self-service signs in from the request, approves, and see
   await expect(page).toHaveURL(/\/ui\/authorize\/[A-Za-z0-9_-]{43}$/);
   const consentUrl = page.url();
   await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
-  await expect(page.getByText("Sign in to review an application’s request to act as you.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Sign in to answer an application's request.", { exact: true })).toBeVisible();
   await page.getByLabel("Principal", { exact: true }).fill(USER);
   await page.getByLabel("Password", { exact: true }).fill(USER_PASSWORD);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
@@ -362,7 +361,6 @@ test("cancelling returns access_denied and creates no access", async () => {
   // Already signed in: the request opens directly, at the application's read-only level.
   await expect(consent(page).getByRole("heading", { name: "Connect Example Notes?", exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("Read-only");
-  await expect(consent(page)).toContainText("It can read what you can read, and cannot make changes.");
   const cancel = consent(page).getByRole("button", { name: "Cancel", exact: true });
   const outcome = await returnedTo(page, attempt, () => cancel.click());
   expect(outcome.get("error")).toBe("access_denied");
@@ -431,7 +429,7 @@ test("a read-only restriction survives the person's Remove and is reused by the 
   const page = await person.newPage();
   await page.goto(`${baseUrl}/ui/account`);
   await expect(applicationsSection(page).getByRole("row", { name: /^Example Runner/ }).getByRole("cell")).toContainText(["Read-only", "Connected"]);
-  await removeOwn(page, "Example Runner", true);
+  await removeOwn(page, "Example Runner");
   await expect(applicationsSection(page).getByRole("heading", { name: "No applications connected", exact: true })).toBeVisible();
   expect(await tokenRequest(RUNNER, { grant_type: "refresh_token", refresh_token: runnerRefreshToken })).toEqual({ status: 400, body: { error: "invalid_grant" } });
   // The administrator still has the row, not connected, with its settings and version.
@@ -446,7 +444,6 @@ test("a read-only restriction survives the person's Remove and is reused by the 
   await page.goto(attempt.url);
   await expect(consent(page).getByRole("heading", { name: "Connect Example Runner?", exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("Read-only");
-  await expect(consent(page)).toContainText("It can read what you can read, and cannot make changes.");
   const approve = consent(page).getByRole("button", { name: "Approve", exact: true });
   const outcome = await returnedTo(page, attempt, () => approve.click());
   await page.goto(`${baseUrl}/ui/account`);
@@ -480,7 +477,7 @@ test("a disabled access stays disabled after the person's Remove until an admini
   const page = await person.newPage();
   await page.goto(`${baseUrl}/ui/account`);
   await expect(applicationsSection(page).getByRole("row", { name: /^Example Runner/ })).toContainText("Disabled by an administrator");
-  await removeOwn(page, "Example Runner", true);
+  await removeOwn(page, "Example Runner");
   await admin.reload();
   await expect(adminRow).toContainText("Not connected");
   await expect(enabled).not.toBeChecked();
@@ -496,7 +493,7 @@ test("a disabled access stays disabled after the person's Remove until an admini
   // Only the administrator's Remove clears the restriction.
   await adminRow.getByRole("button", { name: "Remove application Example Runner", exact: true }).click();
   const confirm = admin.getByRole("alertdialog", { name: "Remove application access?", exact: true });
-  await expect(confirm).toContainText("It is not connected; this clears the settings kept for it, so a later connection starts afresh.");
+  await expect(confirm).toContainText("Clears the settings kept for Example Runner.");
   await confirm.getByRole("button", { name: "Remove access", exact: true }).click();
   await expect(adminRow).toHaveCount(0);
   // The person connects afresh, unrestricted, as a new access.
@@ -530,7 +527,7 @@ test("an application whose level is read-only is shown as fixed, and removing an
   // The person removes it; nothing restricted it, so the confirmation says no more and the row is gone for everyone.
   await page.goto(`${baseUrl}/ui/account`);
   await expect(applicationsSection(page).getByRole("row", { name: /^Example Notes/ }).getByRole("cell")).toContainText(["Read-only", "Connected"]);
-  await removeOwn(page, "Example Notes", false);
+  await removeOwn(page, "Example Notes");
   await expect(applicationsSection(page).getByRole("row", { name: /^Example Runner/ })).toBeVisible();
   expect(await tokenRequest(NOTES, { grant_type: "refresh_token", refresh_token: String(exchange.refresh_token) })).toEqual({ status: 400, body: { error: "invalid_grant" } });
   await admin.reload();
@@ -571,7 +568,7 @@ test("an account switched under an open request is shown before anything is sent
   page.on("request", (request) => { if (request.url().endsWith("/decision")) decisions.push(request.postDataJSON().principalId); });
   const visited: string[] = [];
   page.on("request", (request) => { if (request.url().startsWith("https://")) visited.push(request.url()); });
-  const warning = "You are now signed in as a different account than this page showed. Nothing was sent. Check “Signed in as” before you answer.";
+  const warning = "You are now signed in as a different account. Check “Signed in as” before you answer.";
 
   // 1. The cookie changes while the page shows Alex; the page checks before it sends.
   expect(await signIn(page, USER, USER_PASSWORD)).not.toBeNull();

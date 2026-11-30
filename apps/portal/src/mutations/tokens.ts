@@ -86,7 +86,7 @@ export function useAgentTokenActions(subject: AccountSubject, agentTokenOptions:
     function confirmRevoke(record: BrokerTokenRecord) {
       confirm({
         title: "Revoke token?",
-        body: `Revoke ${record.name}? Agents using this token lose access immediately. This cannot be undone.`,
+        body: "Agents using it lose access at once. This can't be undone.",
         confirmLabel: "Revoke token",
         onConfirm: () => revoke(record)
       });
@@ -128,7 +128,7 @@ export function useManagementTokenActions() {
     }
 
     function confirmRevoke(record: BrokerTokenRecord) {
-      confirm({ title: "Revoke token?", body: `Revoke ${record.name}? This cannot be undone.`, confirmLabel: "Revoke token", onConfirm: () => revoke(record) });
+      confirm({ title: "Revoke token?", body: "This can't be undone.", confirmLabel: "Revoke token", onConfirm: () => revoke(record) });
     }
 
     return { openIssueDialog, issue, revoke, confirmRevoke };

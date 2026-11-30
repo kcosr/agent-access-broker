@@ -120,7 +120,7 @@ export function ResourceAttributeField({
         hint={
           <>
             {field.description}
-            {configured ? " Leave the replacement blank to keep the current value." : null}
+            {configured ? " Leave blank to keep the current value." : null}
           </>
         }
       >

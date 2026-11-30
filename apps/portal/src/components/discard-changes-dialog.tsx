@@ -9,7 +9,7 @@ import { ConfirmDialog } from "../workbench";
  * asynchronously, so an early reset re-arms the blocker, which then blocks
  * the replayed navigation and leaves the dialog pending.
  */
-export function DiscardChangesDialog({ blocker, open = blocker.state === "blocked", children }: { blocker: Blocker; open?: boolean; children: ReactNode }) {
+export function DiscardChangesDialog({ blocker, open = blocker.state === "blocked", children }: { blocker: Blocker; open?: boolean; children?: ReactNode }) {
   const proceeded = useRef<Blocker | null>(null);
   return (
     <ConfirmDialog

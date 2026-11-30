@@ -7,7 +7,7 @@ import type { ServicePolicyManagerAssignment } from "../../types";
 import { identityDisplayName } from "../../lib/helpers";
 import { sortRows } from "../../lib/table-sort";
 import { urlParam, useUrlState } from "../../lib/url-state";
-import { Banner, type DataColumn, DataTable, EmptyState, ErrorState, List, ListFooter, ListNote, plural, StateCell, Time, Toolbar, ToolbarRow, ToolbarSummary } from "../../workbench";
+import { Banner, type DataColumn, DataTable, EmptyState, ErrorState, List, ListFooter, plural, StateCell, Time, Toolbar, ToolbarRow, ToolbarSummary } from "../../workbench";
 import { useModal } from "../../app/modal";
 import { paths } from "../../app/paths";
 import { useServicePolicyManagers } from "../../data/queries";
@@ -69,9 +69,7 @@ export function ManagersBanners({ model }: { model: ManagersModel }) {
   if (!model.managers.some((assignment) => !assignment.serviceConfigured)) return null;
   return (
     <div className="pt-header-banners">
-      <Banner tone="warning" slim>
-        This service is not configured right now. Assignments are kept and apply again when it returns.
-      </Banner>
+      <Banner tone="warning" slim>Service not configured; assignments apply again when it returns.</Banner>
     </div>
   );
 }
@@ -174,17 +172,11 @@ export function ManagersList({ service, model }: { service: CatalogService; mode
                 Assign manager
               </AdminButton>
             }
-          >
-            Only global administrators manage grants for {service.displayName}.
-          </EmptyState>
+          />
         }
         bleed
       />
       {managers.length > 0 ? <ListFooter hints={FOOTER_HINTS} /> : null}
-      <ListNote>
-        Service policy managers manage every grant for {service.displayName}: granting access to themselves or anyone else, and authorizing configured service credentials
-        without seeing the secrets. Grants they created stay in place when they are revoked.
-      </ListNote>
     </List>
   );
 }

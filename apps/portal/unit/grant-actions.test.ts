@@ -83,9 +83,9 @@ test("action filters can be identified independently for each service", () => {
   const html = renderToStaticMarkup(createElement(GrantActionSelector, { available: actions, selected: [], disabled: false, filterLabel: "Filter jira actions", onChange: () => undefined }));
   expect(html).toContain('aria-label="Filter jira actions"');
   expect(html).toContain('class="pt-action-columns"');
-  expect(html).toContain("All / None apply");
+  expect(html).toContain("Unreviewed actions count as write-capable.");
   const page = renderToStaticMarkup(createElement(GrantActionSelector, { available: actions, selected: [], disabled: false, hint: false, onChange: () => undefined }));
-  expect(page).not.toContain("All / None apply");
+  expect(page).not.toContain("Unreviewed actions count as write-capable.");
 });
 
 test("unavailable actions remain removable but cannot be newly selected", () => {

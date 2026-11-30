@@ -20,7 +20,7 @@ export function CatalogUnavailableDrawer({ kind, id, loading, error, retry, clos
     <Drawer label={title} title={loading ? "Loading current entry…" : title} resetKey={id} onClose={close} returnFocus={returnFocus}>
       {loading ? <SkeletonBlock lines={4} /> : error ? <ErrorState compact title="Couldn’t load the current catalog" error={error} onRetry={retry} /> : (
         <EmptyState compact icon="search" title={title}>
-          No current {kind} is available at this ID. It may have been deleted.
+          It may have been deleted.
           <p className="wb-num">{id}</p>
         </EmptyState>
       )}

@@ -79,7 +79,7 @@ test("creates an anonymous gateway from an approved binding and retains its expo
     executionBindings: [], discovery: { kind: "anonymous" }, transportAuth: false
   } });
   await expect(page).toHaveURL(/\/ui\/admin\/catalog\/services\/inventory\/import$/);
-  await expect(page.getByText("Gateway address example:", { exact: false })).toContainText("https://inventory.gateway.example.test/<operation-path>");
+  await expect(page.getByText("Client address:", { exact: false })).toContainText("https://inventory.gateway.example.test/<operation-path>");
   await page.getByRole("button", { name: "Edit configuration", exact: true }).click();
   const edit = page.getByRole("dialog", { name: "Edit imported service", exact: true });
   await expect(edit.getByLabel("Import type", { exact: true })).toBeDisabled();
@@ -99,7 +99,6 @@ test("chooses static upstream authentication independently of Broker ingress", a
   await editor.getByLabel("API security scheme", { exact: true }).selectOption("basic");
   await expect(editor).toContainText("Broker ingress: Broker Bearer token");
   await expect(editor).toContainText("Credential delivery: Authorization: Basic");
-  await expect(editor).toContainText("no active credential verification probe");
   await editor.getByRole("button", { name: "Save configuration", exact: true }).click();
   await expect.poll(() => api.writes[0]?.body).toMatchObject({ definition: {
     adapterKind: "openapi_gateway", endpoint: GATEWAY_BINDING.endpoint,
@@ -119,8 +118,8 @@ test("reviews raw HTTP semantics and requires approval for quarantined action ch
   await page.goto(`${assets.baseUrl}/ui/admin/catalog/services/inventory/import`);
   await page.getByRole("button", { name: "Review preview", exact: true }).click();
   const review = page.getByRole("dialog", { name: "Review discovered operations", exact: true });
-  await expect(review).toContainText("Whole-action access");
-  await expect(review).toContainText("Body schema not validated by gateway");
+  await expect(review).toContainText("Grants cover whole operations; path parameters don't limit access.");
+  await expect(review).toContainText("The gateway doesn't validate request bodies.");
   await expect(review).toContainText("GET /items/{id}/detail");
   await expect(review).toContainText("X-Api-Version");
   await expect(review.getByRole("group", { name: "Current service-specific MCP readiness", exact: true })).toHaveCount(0);

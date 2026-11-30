@@ -39,5 +39,5 @@ export function AccessDraftConflict({ conflict, kept, discard, keep }: { conflic
   return conflict ? <Banner tone="warning"><div className="wb-form-stack">
     <p>Saved settings changed since you started editing.</p>
     <div><Button onClick={discard}>Discard draft</Button> <Button onClick={keep}>Keep my draft</Button></div>
-  </div></Banner> : kept ? <p className="wb-field-hint">Your next save replaces the edited values in the latest saved settings.</p> : null;
+  </div></Banner> : kept ? <p className="wb-field-hint">Saving overwrites the newer saved values.</p> : null;
 }

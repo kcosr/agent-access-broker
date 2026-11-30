@@ -16,7 +16,7 @@ export function LimitsTab({ service, data, onEdit }: { service: CatalogService; 
       {imported ? (
         <SettingsSection
           title="Invocation limit"
-          description="Imported services carry their own limit in the import definition. It applies to each principal per service."
+          description="Applies to each principal."
           actions={
             <AdminButton icon="pencil" onClick={onEdit} disabled={!canEdit} title={canEdit ? undefined : "The configuration cannot be edited right now."}>
               Edit in import configuration
@@ -32,19 +32,16 @@ export function LimitsTab({ service, data, onEdit }: { service: CatalogService; 
           />
         </SettingsSection>
       ) : (
-        <SettingsSection title="Invocation limits" description={`How many requests each principal may make to ${service.displayName}.`}>
+        <SettingsSection title="Invocation limits">
           <div className="pt-catalog-flow">
-            <p className="pt-prose">
-              Defaults for built-in services come from the broker configuration (<span className="wb-mono">[limits.invocations]</span>). Per-principal overrides for{" "}
-              {service.displayName} live on each principal's Limits tab.
-            </p>
+            <p className="pt-prose">Set in the configuration file (<span className="wb-mono">[limits.invocations]</span>); read-only here.</p>
             <Button icon="users" href={paths.principals()}>
               Open Principals
             </Button>
           </div>
         </SettingsSection>
       )}
-      <SettingsSection title="Shared service cap" description="Combined invocation allowance across all principals in this Broker process.">
+      <SettingsSection title="Shared service cap">
         <KeyValue
           labelWidth={160}
           items={[
@@ -54,8 +51,7 @@ export function LimitsTab({ service, data, onEdit }: { service: CatalogService; 
         />
       </SettingsSection>
       {service.catalog?.surface === "gateway" || imported?.definition.adapterKind === "openapi_gateway" ? (
-        <SettingsSection title="Gateway waiting and transfer limits" description="These limits are managed by the operator in Broker configuration.">
-          <p className="pt-prose wb-small">Waiting policy, request capacity, body size limits and transfer deadlines cannot be changed here. Ask the operator for their configured values. Every classified operation, including GET and HEAD, consumes invocation allowance; streaming holds request capacity until delivery or bounded disposal completes.</p>
+        <SettingsSection title="Gateway waiting and transfer limits" description="Set in the configuration file; read-only here.">
         </SettingsSection>
       ) : null}
     </SettingsPage>

@@ -31,7 +31,7 @@ export type PolicyGrantDraft = {
 export type ConfirmModal = {
   type: "confirm";
   title: string;
-  body: ReactNode;
+  body?: ReactNode;
   confirmLabel: string;
   /** danger (default) or primary for non-destructive confirmations. */
   tone?: "danger" | "primary";

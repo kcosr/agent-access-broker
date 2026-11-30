@@ -93,9 +93,7 @@ export function SecretRevealBody({
 }) {
   return (
     <div className="wb-form-stack">
-      <Banner tone="warning" slim>
-        Copy this {secretLabel.toLowerCase()} now. It cannot be shown again after you close this dialog.
-      </Banner>
+      <Banner tone="warning" slim>Shown once. Copy it now.</Banner>
       {details}
       {/* Focusable, so the keyboard can scroll and select it. */}
       <pre ref={secretRef} className="wb-code pt-reveal" aria-label={secretLabel} tabIndex={0}>

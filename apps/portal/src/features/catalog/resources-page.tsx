@@ -131,9 +131,7 @@ export function ResourcesPage() {
         header={
           model.statusLoaded && !model.storageWritable ? (
             <div className="pt-header-banners">
-              <Banner tone="info" slim>
-                Policy writes are not enabled for this broker, so resources are read-only here.
-              </Banner>
+              <Banner tone="info" slim>Read-only: policy writes are not enabled.</Banner>
             </div>
           ) : null
         }
@@ -315,9 +313,7 @@ function ResourceTable({ model }: { model: ResourcesModel }) {
             Clear filters
           </Button>
         }
-      >
-        Adjust the search or filters to show catalog entries.
-      </EmptyState>
+      />
     ) : (
       <EmptyState
         compact
@@ -330,9 +326,7 @@ function ResourceTable({ model }: { model: ResourcesModel }) {
             </AdminButton>
           ) : null
         }
-      >
-        Resources are the shared scopes grants and token restrictions select: a repository, a project, or everything under a namespace.
-      </EmptyState>
+      />
     );
   const { sort, group, item: _open, ...filters } = list.state;
   return (
@@ -435,7 +429,7 @@ function ResourceDetailDrawer({ model, resource, onEdit }: { model: ResourcesMod
             icon="trash"
             disabled={!deletable}
             title={deletable ? undefined : writable ? "Remove every reference before deleting." : "Policy writes are not enabled."}
-            onClick={() => actions.confirmDelete("resources", resource, resourceLabel(types, resource), list.close)}
+            onClick={() => actions.confirmDelete("resources", resource, list.close)}
           >
             Delete
           </AdminButton>
@@ -455,11 +449,10 @@ function ResourceDetailDrawer({ model, resource, onEdit }: { model: ResourcesMod
             { label: "Version", value: <span className="wb-num">{resource.version}</span> }
           ]}
         />
-        {!resource.enabled ? <p className="pt-prose wb-small">Disabled resources grant nothing{types.get(resource.resourceType)?.supportsExclusions ? ", but still apply when excluded by a group" : ""}.</p> : null}
       </DrawerSection>
       {resource.resourceType === "confluence_content" ? <DrawerSection title="Confluence link">
         {browserLink ? <p className="pt-prose break-all"><a className="wb-link" href={browserLink} target="_blank" rel="noopener noreferrer">{browserLink}</a></p>
-          : resource.browserUrl ? <p className="pt-prose break-all">{resource.browserUrl}</p> : <p className="pt-prose wb-small">No browser URL saved. Add a link in Edit.</p>}
+          : resource.browserUrl ? <p className="pt-prose break-all">{resource.browserUrl}</p> : <p className="pt-prose wb-small">No link saved.</p>}
       </DrawerSection> : null}
       {fields.length ? (
         <DrawerSection title="Private attributes" count={`${configured.length}/${fields.length}`}>
@@ -492,7 +485,7 @@ function ResourceDetailDrawer({ model, resource, onEdit }: { model: ResourcesMod
             ))}
           </ul>
         ) : (
-          <p className="pt-prose wb-small">Not a member of any resource group.</p>
+          <p className="pt-prose wb-small">None.</p>
         )}
       </DrawerSection>
       <UsedBySection query={usedBy} />
@@ -724,12 +717,12 @@ function ResourceEditorDrawer({ model, record: latestRecord, onDone }: { model: 
           {savedContent?.kind === "page" ? <Field label="Location coverage"><Select value={kind} disabled={pending} onChange={(event) => change(() => setKind(event.target.value as "exact" | "subtree"))}>
             <option value="exact">This page only</option><option value="subtree">This page and descendants</option>
           </Select></Field> : <p>{savedContent?.kind === "folder" ? "This folder and descendants" : savedContent?.kind === "blog" ? "This blog post only" : selectorLabel(types, record.resourceType, record.selector)}</p>}
-          <Field label="Browser URL" optional hint="Link to this content in Confluence. You can update the title or space path, or leave it empty to remove the saved link." error={shown.browserUrl}>
+          <Field label="Browser URL" optional hint="Leave empty to remove the link." error={shown.browserUrl}>
             <Input value={browserUrl} disabled={pending} spellCheck={false} onChange={(event) => change(() => setBrowserUrl(event.target.value))} placeholder="Paste a Confluence browser URL" />
           </Field>
           {browserLink ? <span><a className="wb-link" href={browserLink} target="_blank" rel="noopener noreferrer">Open in Confluence</a></span> : null}
           <Button disabled={pending} onClick={() => changeMode("url")}>Change location</Button>
-        </> : spaceType ? entryMode === "all" ? <p>All Confluence spaces</p> : <Field label="Space key" hint="Enter the canonical, case-sensitive key. A browser alias may differ." error={shown.value}>
+        </> : spaceType ? entryMode === "all" ? <p>All Confluence spaces</p> : <Field label="Space key" hint="Case-sensitive; a browser alias may differ." error={shown.value}>
           <Input value={value} disabled={pending} onChange={(event) => change(() => setValue(event.target.value))} placeholder="ENG" spellCheck={false} />
         </Field> : kind !== "all" ? <Field label={kind === "namespace" ? "Namespace" : kind === "subtree" ? "Canonical subtree root" : "Canonical identifier"} error={shown.value}>
           <Input mono value={value} disabled={pending} onChange={(event) => change(() => setValue(event.target.value))} placeholder={selectorPlaceholder(types, type, kind)} spellCheck={false} />
@@ -750,7 +743,7 @@ function ResourceEditorDrawer({ model, record: latestRecord, onDone }: { model: 
           </div>
         </FieldGroup>
         <Switch label="Enabled" checked={enabled} disabled={pending} onChange={(event) => change(() => setEnabled(event.target.checked))} />
-        <p className="pt-prose wb-small">Changes affect existing grants and tokens. Disabled resources still apply when excluded by a group.</p>
+        <p className="pt-prose wb-small">Changes apply to existing grants and tokens.</p>
         <CatalogMutationError error={error} />
       </AdminForm>
     </Drawer>

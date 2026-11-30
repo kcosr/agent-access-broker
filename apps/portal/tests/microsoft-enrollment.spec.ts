@@ -145,7 +145,7 @@ test("unavailable Microsoft keeps the default visible and requires an explicit l
   const dialog = page.getByRole("dialog", { name: "Create user", exact: true });
   const local = dialog.getByLabel("Create a local account instead", { exact: true });
   await expect(local).not.toBeChecked();
-  await expect(dialog).toContainText("Microsoft account creation requires managed identity and a configured Microsoft tenant.");
+  await expect(dialog).toContainText("Requires managed identity and a configured Microsoft tenant.");
   await dialog.getByLabel("Microsoft email", { exact: true }).fill("person@example.test");
   await expect(dialog.getByRole("button", { name: "Create user", exact: true })).toBeDisabled();
   await expect(dialog.getByLabel("Principal ID", { exact: true })).toHaveCount(0);
@@ -214,11 +214,11 @@ test("pending enrollment shows disabled reservations and blocks direct Object-ID
   await page.goto(`${assets.baseUrl}/ui/admin/principals/prepared`);
   await expect(signIn(page)).toContainText("person@example.test");
   await expect(signIn(page)).toContainText(reservation().tenantId);
-  await expect(signIn(page)).toContainText("email remains reserved");
+  await expect(signIn(page)).toContainText("Microsoft sign-in can't use this account until it is enabled.");
   await expect(signIn(page).getByRole("button", { name: "Edit Microsoft enrollment", exact: true })).toBeEnabled();
   await expect(page.getByLabel("Microsoft User Object ID", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("may replace administrator edits");
-  await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("does not change enrollment");
+  await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("Microsoft sign-in may overwrite this name.");
+  await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("Doesn't change the pending Microsoft match email.");
   expect(model.writes).toEqual([]);
 });
 
@@ -247,7 +247,7 @@ test("explicit cancellation retains account setup and allows fresh paused-provid
   await page.goto(`${assets.baseUrl}/ui/admin/principals/prepared`);
   await signIn(page).getByRole("button", { name: "Cancel Microsoft enrollment", exact: true }).click();
   const cancel = page.getByRole("dialog", { name: "Cancel Microsoft enrollment", exact: true });
-  await expect(cancel).toContainText("Prepared account settings, groups and grants remain");
+  await expect(cancel).toContainText("Release the reservation for person@example.test? Their Microsoft sign-in may then create a separate account.");
   await cancel.getByRole("button", { name: "Cancel Microsoft enrollment", exact: true }).click();
   await expect(signIn(page)).not.toContainText("Awaiting first Microsoft sign-in");
   await signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true }).click();

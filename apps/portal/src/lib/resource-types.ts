@@ -55,7 +55,7 @@ export function supportsResourceExclusions(types: ResourceTypes, type: ResourceT
 /** Cached metadata can guide new choices, but cannot invalidate a stored membership. */
 export function resourceExclusionIssue(types: ResourceTypes, type: ResourceType, saved = false): string | null {
   if (supportsResourceExclusions(types, type)) return null;
-  if (saved) return "Saved exclusion. The broker validates this membership when saving.";
-  if (!types.has(type)) return "Resource type metadata is unavailable. Refresh resource types to check new choices.";
+  if (saved) return "Saved exclusion.";
+  if (!types.has(type)) return "Type details unavailable; refresh resource types.";
   return "The loaded resource type does not support new exclusions. Remove this added exclusion or refresh resource types.";
 }

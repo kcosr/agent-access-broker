@@ -56,12 +56,11 @@ export function AssignManagerModal({ service: initialService, onClose }: { servi
             options={services.map((item) => ({ value: item.service, label: `${item.displayName} (${item.service})` }))}
           />
         </Field>
-        <Field label="Principal" hint="Choose an account with the Service policy manager role.">
+        <Field label="Principal" hint="Only service policy managers are listed.">
           <Combobox value={principalId} onChange={setPrincipalId} options={holders} placeholder="Choose a principal…" />
         </Field>
         <Banner tone="warning" slim>
-          {principalId ?? "The account"} will manage every grant for {target || "this service"}: granting access to themselves or anyone else, and authorizing
-          configured service credentials without seeing the secrets.
+          {principalId ?? "The account"} can grant anyone, including themselves, access to {target || "this service"} and its service credentials.
         </Banner>
         <FormError error={error} />
       </div>

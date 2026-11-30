@@ -53,19 +53,8 @@ export function AccessCoverage({ coverage }: { coverage: EffectiveAccessScope })
   if (coverage.scope === "unscoped") return <span>{ACTION_GRANT_LABEL}</span>;
   if (coverage.scope === "resource") return <AccessClauses type={coverage.resourceType} clauses={coverage.clauses} />;
   if (coverage.projectionStatus === "complete" && coverage.clauses.length === 0) return <span>No access currently</span>;
-  const rootVisibilityWarning = coverage.requiresRuntimeRootVisibility
-    ? <p className="pt-clause-note">Moves require runtime visibility of relevant excluded roots. This offline preview does not check whether those roots are current or readable. A stale, absent or unreadable root can block moves throughout the site. A root may be unreadable because the selected user legitimately lacks access. An administrator can inspect protected diagnostics and deliberately adjust visibility or policy when appropriate.</p>
-    : null;
-  if (coverage.projectionStatus === "too_complex") return <div className="flex flex-col gap-2"><p className="pt-prose">Coverage preview unavailable. Existing selections still apply; current policy is checked at invocation.</p>{rootVisibilityWarning}</div>;
-  return <div className="flex flex-col gap-2">
-    <p className="pt-clause-note">{coverage.enforcement === "results"
-      ? "Search uses the global highest grant rank and priority. Its boundaries are unioned, then restricted by the token. Query filters never select a lower grant."
-      : "One grant must cover the whole operation. Subject rank and priority choose the winner; a narrower location does not take precedence."} Current location is checked at invocation.</p>
-    <ul className="pt-clauses">{coverageLabels(types, coverage).map((label, index) => <li key={index}>{label}</li>)}</ul>
-    {coverage.domain === "page_destination" ? <p className="pt-clause-note">Creating a child requires space or subtree coverage. An exact parent does not grant child creation.</p> : null}
-    {coverage.domain === "page_move" ? <p className="pt-clause-note">A move must cover the entire current and proposed subtree, destination and anchor. Unreadable or hidden excluded roots can prevent the move.</p> : null}
-    {rootVisibilityWarning}
-  </div>;
+  if (coverage.projectionStatus === "too_complex") return <p className="pt-prose">Coverage preview unavailable.</p>;
+  return <ul className="pt-clauses">{coverageLabels(types, coverage).map((label, index) => <li key={index}>{label}</li>)}</ul>;
 }
 
 /** Action names that wrap between names (and after dots within a long one). */
@@ -110,7 +99,7 @@ export function EffectiveAccessSummary({
   const services = [...new Set(rows.map((row) => row.service))];
   return (
     <div className="flex flex-col gap-3">
-      <p className="pt-prose">Current access at policy generation {result.policyGeneration}. Later policy changes apply to subsequent requests.</p>
+      <p className="pt-prose">As of policy generation {result.policyGeneration}.</p>
       {rows.length === 0 ? (
         <EmptyState compact icon="ban" title="No access currently" />
       ) : (

@@ -28,16 +28,14 @@ export type ActionStatusChange = Exclude<ImportActionStatus, "quarantined">;
 
 export const STATUS_VERB: Record<ServiceStatusChange, string> = { enabled: "Enable", disabled: "Disable", retired: "Retire" };
 
-const SERVICE_STATUS_TEXT: Record<ServiceStatusChange, string> = {
-  enabled: "Existing grants can become effective immediately for enabled actions and configured credential modes.",
-  disabled: "All actions stop executing. Definitions, tokens and grants remain for later review.",
-  retired: "Retirement is permanent. The service, action identities and grant references remain, but cannot execute. Stored tokens remain until you delete them."
+const SERVICE_STATUS_TEXT: Partial<Record<ServiceStatusChange, string>> = {
+  enabled: "Existing grants take effect immediately.",
+  retired: "This can't be undone. Stored tokens are kept until you delete them."
 };
 
-const ACTION_STATUS_TEXT: Record<ActionStatusChange, string> = {
-  enabled: "Existing grants for this action can become effective immediately.",
-  disabled: "This action stops executing; its identity and grants remain.",
-  retired: "This action identity is permanently retired. Grant references remain."
+const ACTION_STATUS_TEXT: Partial<Record<ActionStatusChange, string>> = {
+  enabled: "Existing grants take effect immediately.",
+  retired: "This can't be undone."
 };
 
 export function useImportActions() {
@@ -182,7 +180,7 @@ export function useImportActions() {
       const noun = data.service.definition.adapterKind === "command" || descriptor?.state === "ready" && descriptor.credentialKind === "basic_api_token" ? "credential" : "token";
       confirm({
         title: `Delete ${purpose} ${noun}?`,
-        body: `Calls requiring this ${noun} will fail until a replacement is saved. Grant references remain.`,
+        body: "Calls that need it fail until you save a new one.",
         confirmLabel: `Delete ${noun}`,
         onConfirm: () =>
           run(

@@ -53,18 +53,18 @@ export function IdentityAccessSection({ principalId, principalActive }: { princi
   return (
     <SettingsSection
       title="Identity access"
-      description="Pause trusted username, fingerprint and resolved identity-token access together. Issued Broker tokens and browser sign-in remain available."
+      description="Pauses every path below; issued tokens and sign-in keep working."
       actions={access ? <Badge tone={access.paused ? "warning" : "neutral"}>{access.paused ? "Paused" : "Not paused"}</Badge> : null}
     >
       {query.isError ? <ErrorState title="Couldn’t load identity access" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : access ? (
         <>
-          <SettingsRow label="Shared pause" group help="Resolving services apply the pause at their next check. Work already admitted can finish.">
+          <SettingsRow label="Shared pause" group help="Applies at each service's next check.">
             <AdminButton icon={access.paused ? "play" : "pause"} pending={pending} disabled={query.isFetching} onClick={() => void togglePause()}>
               {access.paused ? "Resume identity access" : "Pause identity access"}
             </AdminButton>
             <span className="wb-muted">Version {access.version} · Updated <Time value={access.updatedAt} format="datetime" /> by {access.updatedBy}</span>
           </SettingsRow>
-          {!principalActive ? <p className="pt-prose">This principal is disabled. Identity access also requires an active principal.</p> : null}
+          {!principalActive ? <p className="pt-prose">This principal is disabled, so identity access is blocked.</p> : null}
           <FormError error={error} />
         </>
       ) : <SkeletonBlock lines={2} />}
@@ -84,7 +84,6 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
   const bindingsQuery = useIdentityBindings(principalId);
   const applicationsQuery = useAdminApplicationAccess(principalId);
   const addHeading = useId();
-  const addDescription = useId();
   const [namespace, setNamespace] = useState("");
   const [username, setUsername] = useState("");
   const [readOnly, setReadOnly] = useState(false);
@@ -171,17 +170,10 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
   return (
     <div className="mt-6">
       <h3 className="wb-settings-sec-title">Access paths</h3>
-      <p className="pt-prose">
-        Each path has its own controls. A read-only path can list and call only actions classified as reads, within this person’s grants. Changing a
-        setting ends the path’s open MCP sessions.
-      </p>
-      <p className="pt-prose mt-2">Broker tools controls Broker access only. Resolving services ignore this switch and Read-only.</p>
-      <p className="pt-prose mt-2">Usernames match exactly, including case. Disabled bindings reserve their names. To rename or reassign a name, delete its binding and create a new one.</p>
+      <p className="pt-prose">Changing a setting ends the path's open MCP sessions.</p>
+      <p className="pt-prose mt-2">Resolving services ignore Broker tools and Read-only.</p>
       {applications?.length ? (
-        <p className="pt-prose mt-2">
-          An application the person approved obtains its own tokens for them. Its Read-only setting only narrows the application’s level, and changing a setting or removing the
-          access ends the tokens it holds at once.
-        </p>
+        <p className="pt-prose mt-2">Changing or removing an application's access ends its tokens at once.</p>
       ) : null}
       {paused ? <p className="pt-prose mt-2">The shared identity pause currently blocks every access path.</p> : null}
       {loadFailure ? <ErrorState title="Couldn’t load access paths" error={loadFailure.error} onRetry={() => void loadFailure.refetch()} retrying={loadFailure.isFetching} /> : token && data && applications ? (
@@ -237,7 +229,7 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
                         <div className="flex justify-end gap-1">
                           <AdminButton size="sm" variant="danger-ghost" disabled={busy} aria-label={`Delete binding ${name}`} onClick={() => confirm({
                             title: "Delete username binding?",
-                            body: `Delete ${name}? This frees the name for a new binding and ends access through this binding. Issued Broker tokens and the identity token remain unchanged.`,
+                            body: `Access through ${name} ends and the name is freed.`,
                             confirmLabel: "Delete binding",
                             tone: "danger",
                             onConfirm: () => mutateBinding("delete", binding)
@@ -257,8 +249,8 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
                     onRemove={() => confirm({
                       title: "Remove application access?",
                       body: access.connected
-                        ? `Remove ${applicationAccessName(access)} for this person? This ends its access at once: every token it holds for them stops working. They can connect it again later.`
-                        : `Remove ${applicationAccessName(access)} for this person? It is not connected; this clears the settings kept for it, so a later connection starts afresh.`,
+                        ? `Every token ${applicationAccessName(access)} holds for this person stops working at once.`
+                        : `Clears the settings kept for ${applicationAccessName(access)}.`,
                       confirmLabel: "Remove access",
                       tone: "danger",
                       onConfirm: () => mutateApplication("delete", access)
@@ -272,24 +264,23 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
           <AdminOnly>
             <h4 id={addHeading} className="pt-section-title pt-binding-add-title">Add username binding</h4>
             {data.configuredNamespaces.length ? (
-              <AdminForm className="pt-binding-add" aria-labelledby={addHeading} aria-describedby={addDescription} onSubmit={(event) => { event.preventDefault(); if (namespaceAvailable && validIdentityUsername(username) && pending === null) void mutateBinding("create"); }}>
-                <p id={addDescription} className="pt-prose">Trusted callers configured with the namespace can then attest this person on HTTP MCP by presenting the exact username.</p>
-                <SettingsRow label="Identity namespace" help="Namespaces are configured by trusted callers on the broker.">
+              <AdminForm className="pt-binding-add" aria-labelledby={addHeading} onSubmit={(event) => { event.preventDefault(); if (namespaceAvailable && validIdentityUsername(username) && pending === null) void mutateBinding("create"); }}>
+                <SettingsRow label="Identity namespace">
                   <Select value={namespace} onChange={(event) => setNamespace(event.target.value)} disabled={pending !== null} options={[
                     { value: "", label: "Choose a namespace" },
                     ...data.configuredNamespaces.map((entry) => ({ value: entry.namespace, label: `${entry.namespace} (${entry.credentialTransports.map((transport) => transport === "authorization_user" ? "direct" : "forwarded").join(", ")})` }))
                   ]} />
                 </SettingsRow>
-                <SettingsRow label="Exact username" help="1–128 ASCII letters, digits, periods, underscores, @, + or -. Spaces are not allowed.">
+                <SettingsRow label="Exact username" help="1–128 ASCII letters, digits, . _ @ + or -; no spaces.">
                   <Input mono value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="off" spellCheck={false} aria-invalid={usernameInvalid} disabled={pending !== null} />
                 </SettingsRow>
-                <SettingsRow label="Read-only" help="The binding can list and call only actions classified as reads. You can change this later.">
+                <SettingsRow label="Read-only">
                   <Checkbox checked={readOnly} onChange={(event) => setReadOnly(event.target.checked)} disabled={pending !== null} />
                 </SettingsRow>
                 <FormError error={usernameInvalid ? "Enter an exact username using the allowed characters; spaces are not removed." : null} />
                 <div className="wb-settings-actions"><AdminButton type="submit" icon="plus" pending={pending === "create"} disabled={!namespaceAvailable || !validIdentityUsername(username) || busy}>Add binding</AdminButton></div>
               </AdminForm>
-            ) : <p className="pt-prose">No username identity namespaces are configured. Configure a trusted caller before adding a binding.</p>}
+            ) : <p className="pt-prose">No identity namespaces are configured.</p>}
           </AdminOnly>
           <FormError error={error} />
         </>

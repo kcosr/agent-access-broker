@@ -366,7 +366,7 @@ test("server-default discovery and group-granted personal connections need no cr
     const cleanup = await managementRequest<OAuthConnectionTarget[]>(reader, "/v1/oauth/connections");
     expect(cleanup).toHaveLength(1);
     expect(cleanup[0]).toMatchObject({ canConnect: false, connectUnavailableReason: "no_personal_access", canDisconnect: true, connection: { connectionId: readerConnection[0].connection!.connectionId } });
-    const unavailable = "Reconnect requires an active grant for your personal account. You can still disconnect this account.";
+    const unavailable = "Needs an active grant for your account.";
     const reconnect = reader.getByRole("button", { name: "Reconnect", exact: true });
     await expect(reconnect).toBeDisabled();
     // The disabled button explains why, as does the drawer.

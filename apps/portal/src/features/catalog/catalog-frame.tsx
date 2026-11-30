@@ -99,7 +99,7 @@ function NewImportDialog({ index, onClose }: { index: CatalogIndex; onClose: () 
     data={uploadRetry.data}
     initialFile={uploadRetry.file}
     initialError={uploadRetry.error}
-    notice={<>Draft <span className="wb-mono">{uploadRetry.data.service.definition.service}</span> was created. Open it to check its document and preview, or reload its current state before retrying the selected file.</>}
+    notice={<>Draft <span className="wb-mono">{uploadRetry.data.service.definition.service}</span> was created; retry the upload or open it.</>}
     closeLabel="Open draft"
     onReload={async () => {
       const current = await runQuery((session) => brokerApi.importPreview(session, uploadRetry.data.service.definition.service));

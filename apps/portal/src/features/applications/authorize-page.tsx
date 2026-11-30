@@ -13,7 +13,6 @@ import { useApplicationAuthorization } from "../../data/queries";
 import {
   applicationDenialMessage,
   applicationLevelLabel,
-  applicationLevelMeaning,
   applicationRedirectTarget,
   authorizationInvalid,
   decisionSessionChanged,
@@ -64,7 +63,7 @@ export function InvalidRequest() {
   return (
     <>
       <Title>This request is no longer valid</Title>
-      <p className="pt-prose">It has expired, was already answered, or does not exist. Go back to the application and start again.</p>
+      <p className="pt-prose">Go back to the application and start again.</p>
     </>
   );
 }
@@ -77,11 +76,11 @@ export function InvalidRequest() {
  */
 let attemptedAs: { requestId: string; principal: string | undefined } | null = null;
 
-const ACCOUNT_CHANGED: ConsentNotice = { tone: "warning", text: "You are now signed in as a different account than this page showed. Nothing was sent. Check “Signed in as” before you answer." };
-const SESSION_REFRESHED: ConsentNotice = { tone: "info", text: "Your sign-in was refreshed and nothing was sent. Check the request and choose again." };
+const ACCOUNT_CHANGED: ConsentNotice = { tone: "warning", text: "You are now signed in as a different account. Check “Signed in as” before you answer." };
+const SESSION_REFRESHED: ConsentNotice = { tone: "info", text: "Nothing was sent. Choose again." };
 
 function PendingRequest({ requestId }: { requestId: string }) {
-  const { session, setSession, setSignInNotice } = useSession();
+  const { session, setSession } = useSession();
   const { logout } = useAuthActions();
   const query = useApplicationAuthorization(requestId);
   const { refetch } = query;
@@ -122,7 +121,6 @@ function PendingRequest({ requestId }: { requestId: string }) {
   async function displayedAccountSession(account: string) {
     attemptedAs = { requestId, principal: account };
     const current = await brokerApi.session();
-    if (!current.authenticated) setSignInNotice({ tone: "info", text: "Sign in again to answer the application’s request." });
     setSession(current);
     return current.authenticated && !current.passwordChangeRequired && current.principal === account ? current : null;
   }
@@ -276,9 +274,7 @@ export function ConsentCard({
       ) : null}
       {denial === null ? (
         <>
-          <p className="pt-prose">
-            {name} is asking to act as you through the Agent Access Broker. If you approve, it can use what you are already allowed to use, at the access level below, and nothing more.
-          </p>
+          <p className="pt-prose">It can use what you can use, at the access level below.</p>
           <KeyValue
             items={[
               { label: "Application", value: name },
@@ -287,7 +283,6 @@ export function ConsentCard({
                 value: (
                   <>
                     <strong>{applicationLevelLabel(request.readOnly)}</strong>
-                    <span className="pt-consent-note">{applicationLevelMeaning(request.readOnly)}</span>
                   </>
                 )
               },
@@ -295,7 +290,7 @@ export function ConsentCard({
               { label: "Request expires", value: <Time value={request.expiresAt} format="time" /> }
             ]}
           />
-          <p className="pt-prose">An administrator sets the access level; you cannot change it here. You can remove the application at any time under Applications in your account settings.</p>
+          <p className="pt-prose">You can remove it later in Account settings.</p>
         </>
       ) : (
         <>

@@ -117,9 +117,7 @@ export function ResourceGroupsPage() {
         header={
           model.statusLoaded && !model.storageWritable ? (
             <div className="pt-header-banners">
-              <Banner tone="info" slim>
-                Policy writes are not enabled for this broker, so resource groups are read-only here.
-              </Banner>
+              <Banner tone="info" slim>Read-only: policy writes are not enabled.</Banner>
             </div>
           ) : null
         }
@@ -243,9 +241,7 @@ function GroupTable({ model }: { model: GroupsModel }) {
             Clear filters
           </Button>
         }
-      >
-        Adjust the search to show catalog entries.
-      </EmptyState>
+      />
     ) : (
       <EmptyState
         compact
@@ -258,9 +254,7 @@ function GroupTable({ model }: { model: GroupsModel }) {
             </AdminButton>
           ) : null
         }
-      >
-        Groups bundle resources so grants and token restrictions can select them together; exclusions carve resources back out.
-      </EmptyState>
+      />
     );
   return (
     <DataTable
@@ -364,7 +358,7 @@ function GroupDetailDrawer({ model, group, onEdit }: { model: GroupsModel; group
             icon="trash"
             disabled={!deletable}
             title={deletable ? undefined : writable ? "Remove every reference before deleting." : "Policy writes are not enabled."}
-            onClick={() => actions.confirmDelete("resource-groups", group, group.name, list.close)}
+            onClick={() => actions.confirmDelete("resource-groups", group, list.close)}
           >
             Delete
           </AdminButton>
@@ -380,9 +374,6 @@ function GroupDetailDrawer({ model, group, onEdit }: { model: GroupsModel; group
       <DrawerSection title="Excludes" count={group.excludedResourceIds.length}>
         <div className="pt-catalog-flow">
           <Members ids={group.excludedResourceIds} model={model} exclusion />
-          <p className="pt-prose wb-small">
-            Exclusions apply in every context, even for disabled resources. They win across all groups selected within a grant or token restriction.
-          </p>
         </div>
       </DrawerSection>
       <UsedBySection query={usedBy} />
@@ -493,15 +484,12 @@ function GroupEditorDrawer({ model, record, onDone }: { model: GroupsModel; reco
           <fieldset className="pt-fieldset">
             <legend>Excluded resources</legend>
             <ResourceChoices resources={resources} selected={excluded} onChange={setExcluded} disabled={pending} label="Filter excluded resources" purpose="exclude" savedSelection={savedExclusions} />
-            <p className="pt-prose wb-small">
-              Exclusions apply in every context, even for disabled resources. They win across all groups selected within a grant or token restriction.
-            </p>
             <Button size="sm" variant="ghost" icon="refresh" pending={refreshingTypes} disabled={pending || refreshingTypes} onClick={() => void refreshTypes()}>
               Refresh resource types
             </Button>
           </fieldset>
         </div>
-        <p className="pt-prose wb-small">Membership changes affect existing grants and tokens. Empty groups provide no access.</p>
+        <p className="pt-prose wb-small">Changes apply to existing grants and tokens.</p>
         {invalidExclusions ? <Banner tone="danger" slim>Some newly added exclusions are not supported by the loaded resource types. Remove those additions or refresh resource types before saving.</Banner> : null}
         {typeRefreshFailed ? <Banner tone="warning" slim>Couldn’t refresh resource types. Existing selections are preserved and the broker validates them when saving.</Banner> : null}
         <CatalogMutationError error={error} />

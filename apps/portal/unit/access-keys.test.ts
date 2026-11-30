@@ -138,7 +138,7 @@ describe("listed keys", () => {
     expect(accessKeyStatusLabel({ status: "no_access_key_type", access: "none" }).label).toBe("No access left");
     expect(accessKeyStatusLabel({ status: "expired", access: "none" }).label).toBe("Expired");
     expect(accessKeyStatusLabel({ status: "revoked", access: "none" }).label).toBe("Revoked");
-    expect(accessKeyStatusLabel({ status: "username_incarnation_changed", access: "none" }).title).toMatch(/username changed after the key was issued/);
+    expect(accessKeyStatusLabel({ status: "username_incarnation_changed", access: "none" }).title).toBe("Issued under an earlier username; no longer works.");
     expect(accessKeyStatusLabel({ status: "group_limit_exceeded", access: "none" }).label).toBe("Too many groups");
     expect(accessKeyStatusLabel({ status: "something_new" as never, access: "none" }).label).toBe("Not working");
   });
@@ -260,7 +260,7 @@ describe("the issue form", () => {
     ];
     expect(accessKeyLifetimeChoices(types, ["inference", "premium-models"])).toEqual([]);
     expect(defaultAccessKeyLifetime(types, ["inference", "premium-models"])).toBeNull();
-    expect(accessKeyLifetimeHint(types, ["inference", "premium-models"])).toBe("The chosen access types have no lifetime in common.");
+    expect(accessKeyLifetimeHint(types, ["inference", "premium-models"])).toBe("These types share no lifetime.");
     expect(buildAccessKeyIssue({ name: "eval", accessKeyTypes: ["inference", "premium-models"], lifetime: "1d" }, types)).toEqual({ valid: false, issues: [{ field: "lifetime", message: "The chosen access types have no lifetime in common." }] });
   });
 
@@ -281,15 +281,15 @@ describe("the issue form", () => {
     }
     expect(accessKeyLifetimeLabel("24h")).toBe("1 day");
     expect(accessKeyLifetimeLabel("90m")).toBe("90 minutes");
-    expect(accessKeyLifetimeHint(TYPES, [])).toBe("Choose access to see its lifetime options.");
-    expect(accessKeyLifetimeHint(TYPES, ["inference", "premium-models"])).toBe("These lifetimes are offered by every chosen access type.");
+    expect(accessKeyLifetimeHint(TYPES, [])).toBe("Choose access first.");
+    expect(accessKeyLifetimeHint(TYPES, ["inference", "premium-models"])).toBeUndefined();
   });
 
   test("a type no longer offered is never sent or dropped silently", () => {
     const draft = { name: "eval", accessKeyTypes: ["inference", "web-search"], lifetime: "7d" };
     expect(accessKeyLifetimeChoices([INFERENCE], draft.accessKeyTypes)).toEqual([]);
-    expect(accessKeyLifetimeHint([INFERENCE], draft.accessKeyTypes)).toBe("Remove access that is no longer offered before choosing a lifetime.");
-    expect(accessKeyLifetimeHint([], draft.accessKeyTypes)).toBe("Remove access that is no longer offered before choosing a lifetime.");
+    expect(accessKeyLifetimeHint([INFERENCE], draft.accessKeyTypes)).toBeUndefined();
+    expect(accessKeyLifetimeHint([], draft.accessKeyTypes)).toBeUndefined();
     expect(buildAccessKeyIssue(draft, [INFERENCE])).toEqual({ valid: false, issues: [{ field: "access", message: "Remove access that is no longer offered." }] });
   });
 
@@ -322,7 +322,7 @@ describe("the issue form", () => {
   test("an administrator's form needs an account that holds keys and a type it is allowed, and names the fix only where there is one", () => {
     const base = { kind: "user", offered: 2 };
     expect(administeredIssueBlocker(base)).toBeNull();
-    expect(administeredIssueBlocker({ ...base, offered: 0 })).toEqual({ text: expect.stringMatching(/not allowed any access key type/), fix: "overview" });
+    expect(administeredIssueBlocker({ ...base, offered: 0 })).toEqual({ text: "No access key type allowed; allow one on Overview.", fix: "overview" });
     expect(administeredIssueBlocker({ kind: "service_account", offered: 0 })?.fix).toBe("overview");
     // Nothing on an account that cannot hold keys makes it hold them.
     expect(administeredIssueBlocker({ ...base, kind: "system" })).toEqual({ text: "This account cannot hold access keys.", fix: null });
@@ -339,11 +339,11 @@ describe("the issue form", () => {
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "identity_access_paused" })).toEqual({ text: "This person’s identity access is paused. Resume it under Identity access on the Overview tab first.", fix: "overview" });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "identity_access_missing" })).toEqual({ text: "This person’s identity access record is missing, so their access keys cannot work. Ask the operator to check the managed store.", fix: null });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "no_account_username", accountUsername: username({ state: "none", name: null, reason: "domain_not_listed" }) })).toEqual({ text: "This account has no username. Set one on the Overview tab first.", fix: "overview" });
-    expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "no_account_username", accountUsername: username({ state: "conflict", name: null, reason: "name_taken" }) })).toEqual({ text: "This account has no username: the one its email gives belongs to someone else. Set one by hand on the Overview tab.", fix: "overview" });
-    expect(accessKeyAccountProblem({ ...service, accessKeyProblem: "no_account_username" })).toEqual({ text: "This service account’s ID cannot be used as a username. Issue keys for a service account whose ID can be.", fix: null });
+    expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "no_account_username", accountUsername: username({ state: "conflict", name: null, reason: "name_taken" }) })).toEqual({ text: "Its email’s username is taken; set one by hand on Overview.", fix: "overview" });
+    expect(accessKeyAccountProblem({ ...service, accessKeyProblem: "no_account_username" })).toEqual({ text: "This ID can’t be a username, so keys can’t work.", fix: null });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "account_username_awaiting_confirmation" })).toEqual({ text: "This account’s username is waiting for confirmation. Confirm it on the Overview tab first.", fix: "overview" });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "account_username_reserved" })).toEqual({ text: "This account’s username is one the operator reserved. Set another on the Overview tab first.", fix: "overview" });
-    expect(accessKeyAccountProblem({ ...service, accessKeyProblem: "account_username_reserved" })).toEqual({ text: "This service account’s ID is a username the operator reserved. Ask the operator to change the username settings.", fix: null });
+    expect(accessKeyAccountProblem({ ...service, accessKeyProblem: "account_username_reserved" })).toEqual({ text: "This ID is a reserved username; ask the operator.", fix: null });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "group_limit_exceeded" })).toEqual({ text: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first.", fix: "groups" });
     // A cause this portal does not know still offers nothing.
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "something_new" as never })).toEqual({ text: "No access key of this account can work now.", fix: null });
@@ -351,7 +351,7 @@ describe("the issue form", () => {
 
   test("a refused mint's reason reads as one sentence", () => {
     expect(accessKeyRefusalMessage("no_account_username", true)).toBe("You have no username yet. Ask an administrator to set one.");
-    expect(accessKeyRefusalMessage("no_account_username", false)).toMatch(/Overview tab/);
+    expect(accessKeyRefusalMessage("no_account_username", false)).toBe("This account has no username. Set one on the Overview tab first.");
     expect(accessKeyRefusalMessage("lifetime_not_offered", true)).toMatch(/available lifetime/);
     expect(accessKeyRefusalMessage(undefined, true)).toBeNull();
   });
@@ -410,24 +410,28 @@ describe("usernames", () => {
   });
 
   test("From email explains the server's value for the saved email and never works one out", () => {
-    expect(fromEmailExplanation(username())).toBe("Given by the saved email, alice@example.com.");
+    expect(fromEmailExplanation(username())).toBe("");
+    expect(fromEmailExplanation(username({
+      name: null,
+      fromEmail: { accountUsername: "alice.saved", reason: null, conflict: null }
+    }))).toBe("The email gives alice.saved.");
     expect(fromEmailExplanation(username({ name: null, state: "conflict", fromEmail: { accountUsername: null, reason: "name_taken", conflict: { accountUsername: "carol", heldBy: "usr-carol" } }, email: "carol@example.org" })))
-      .toBe("The saved email, carol@example.org, gives carol, which is taken.");
-    expect(fromEmailExplanation(username({ name: null, fromEmail: { accountUsername: null, reason: "domain_not_listed", conflict: null } }))).toMatch(/not in a domain the operator lists/);
+      .toBe("");
+    expect(fromEmailExplanation(username({ name: null, fromEmail: { accountUsername: null, reason: "domain_not_listed", conflict: null } }))).toBe("The email’s domain isn’t listed for usernames.");
     expect(fromEmailExplanation(username({ fromEmail: null }))).toBe("");
   });
 
   test("before saving, the page says the change may change the username and what follows if it does", () => {
-    expect(usernameChangeWarning("Alice Example", 3)).toBe("This may change Alice Example’s username. If it changes, their 3 active access keys stop working and their usage starts under the new username.");
-    expect(usernameChangeWarning("Bob Example", 1)).toContain("their 1 active access key stops working");
-    expect(usernameChangeWarning("Bob Example", 0)).toContain("any access keys they hold stop working");
+    expect(usernameChangeWarning("Alice Example", 3)).toBe("If Alice Example’s username changes, their 3 active keys stop working.");
+    expect(usernameChangeWarning("Bob Example", 1)).toContain("their 1 active key stops working");
+    expect(usernameChangeWarning("Bob Example", 0)).toContain("any keys they hold stop working");
   });
 
   test("after saving, the page reports what the server says happened: old and new username and keys ended", () => {
     expect(usernameChangeSummary(change())).toEqual({ changed: true, text: "The username changed from alice to alice.example. 3 access keys ended." });
-    expect(usernameChangeSummary(change({ renamed: false, endedKeys: 0, after: allocation() }))).toEqual({ changed: false, text: "The username stayed alice. No access keys ended." });
+    expect(usernameChangeSummary(change({ renamed: false, endedKeys: 0, after: allocation() }))).toEqual({ changed: false, text: "Username unchanged; no keys ended." });
     expect(usernameChangeSummary(change({ after: null, endedKeys: 1, reason: "name_taken", conflict: { accountUsername: "alice.example", heldBy: "usr-other" } })).text)
-      .toBe("The username alice was released; the account has no username now. The name the email gives, alice.example, belongs to someone else. 1 access key ended.");
+      .toBe("alice was released; no username now. alice.example belongs to someone else. 1 access key ended.");
     expect(usernameChangeSummary(change({ before: null, endedKeys: 0 })).text).toBe("The username is now alice.example. No access keys ended.");
   });
 
@@ -486,15 +490,17 @@ describe("access key type settings", () => {
     const markup = renderToStaticMarkup(createElement(PrincipalAccessKeyTypeTable, { types: TYPES, value: { allow: ["premium-models"], deny: [] }, saved: { allow: [], deny: [] }, policy, serviceAccount: false, writable: true, disabled: false, onChange: () => undefined }));
     expect(markup).toContain("Inherit from groups");
     expect(markup).toContain("ml-team");
-    expect(markup).toContain("the change applies after saving");
+    expect(markup).toContain("Applies after saving.");
     expect(markup).toContain("package-downloads");
   });
 
-  test("a group's checks name each type, its ID and whether people can issue it themselves", () => {
+  test("a group's checks show each type by name and ID", () => {
     const markup = renderToStaticMarkup(createElement(GroupAccessKeyTypeChecks, { types: TYPES, value: { allow: ["inference"] }, saved: { allow: [] }, disabled: false, onChange: () => undefined }));
     expect(markup).toContain("Access key types this group allows");
-    expect(markup).toContain("people can issue it themselves");
-    expect(markup).toContain("issued by administrators only");
+    for (const type of TYPES) {
+      expect(markup).toContain(`>${type.displayName}</label>`);
+      expect(markup).toContain(`>${type.id}</span>`);
+    }
     expect(markup.match(/checked=""/g)).toHaveLength(1);
     expect(markup).not.toContain("no longer configured");
   });
@@ -505,9 +511,9 @@ describe("access key type settings", () => {
     expect(unconfiguredAccessKeyTypes({ allow: ["premium-models", "inference"] }, { allow: ["inference"] }, configured)).toEqual(["premium-models"]);
     // The broker refuses a configuration without a type a saved setting names: such a type is newer than the list.
     expect(unconfiguredAccessKeyTypes({ allow: ["premium-models"], deny: [] }, { allow: [], deny: ["premium-models"] }, configured)).toEqual([]);
-    expect(accessKeyTypeSettingBlocker({ allow: ["premium-models"], deny: [] }, { allow: [], deny: [] }, configured)).toBe("Remove access key types that are no longer configured.");
+    expect(accessKeyTypeSettingBlocker({ allow: ["premium-models"], deny: [] }, { allow: [], deny: [] }, configured)).toBe("Remove unconfigured types to save.");
     expect(accessKeyTypeSettingBlocker({ allow: ["inference"], deny: ["web-search"] }, { allow: [], deny: [] }, configured)).toBeNull();
-    expect(accessKeyTypeSettingBlocker({ allow: ["premium-models"] }, { allow: [] }, configured)).toBe("Remove access key types that are no longer configured.");
+    expect(accessKeyTypeSettingBlocker({ allow: ["premium-models"] }, { allow: [] }, configured)).toBe("Remove unconfigured types to save.");
   });
 
   test("an account's table shows a type the draft names that is no longer configured, with its choice and a Remove control", () => {
@@ -516,7 +522,7 @@ describe("access key type settings", () => {
     expect(markup).toContain("premium-models");
     expect(markup).toContain("No longer configured");
     expect(markup).toContain('aria-label="Remove premium-models setting"');
-    expect(markup).toContain("Remove access key types that are no longer configured.");
+    expect(markup).toContain("Remove unconfigured types to save.");
     expect(markup.match(/<tr>/g)).toHaveLength(4);
     // Nothing extra for a draft that names only configured types.
     const clean = renderToStaticMarkup(createElement(PrincipalAccessKeyTypeTable, { ...props, value: { allow: [], deny: ["web-search"] }, writable: true }));
@@ -529,7 +535,7 @@ describe("access key type settings", () => {
     expect(markup).toContain("premium-models");
     expect(markup).toContain("· no longer configured");
     expect(markup.match(/checked=""/g)).toHaveLength(2);
-    expect(markup).toContain("Remove access key types that are no longer configured.");
+    expect(markup).toContain("Remove unconfigured types to save.");
   });
 });
 

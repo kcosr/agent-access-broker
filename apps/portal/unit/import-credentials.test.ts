@@ -103,7 +103,7 @@ describe("imported personal authentication", () => {
   const surfaces = (target: OAuthConnectionTarget, connections: OAuthConnectionActions = idle) => [
     renderToStaticMarkup(createElement(OAuthConnectionRow, { target, connections })),
     renderToStaticMarkup(
-      createElement("div", null, createElement(OAuthConnectionDetails, { target, pending: connections.pending === target.registration }), createElement(OAuthConnectionButtons, { target, connections }))
+      createElement("div", null, createElement(OAuthConnectionDetails, { target }), createElement(OAuthConnectionButtons, { target, connections }))
     )
   ];
   const buttons = (html: string) => html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
@@ -139,9 +139,9 @@ describe("imported personal authentication", () => {
     }
   });
   test.each([
-    ["no_personal_access", "Reconnect requires an active grant for your personal account. You can still disconnect this account."],
-    ["service_unavailable", "This service is unavailable for connection. You can still disconnect an existing account."],
-    ["login_binding_required", "Connecting requires a Microsoft sign-in linked to your Broker account. Ask an administrator to link it. You can still disconnect an existing account."]
+    ["no_personal_access", "Needs an active grant for your account."],
+    ["service_unavailable", "This service is unavailable for connection."],
+    ["login_binding_required", "Needs a linked Microsoft sign-in; ask an administrator."]
   ] as const)("cleanup rows explain %s and allow local disconnect on both surfaces", (reason, explanation) => {
     const target = oauthTarget({ consumers: [], otherConsumers: 1, canConnect: false, connectUnavailableReason: reason, canDisconnect: true, connection: { connectionId: "connection", subjectId: "reader", displayName: "Reader", status: "ready", reason: null, targets: [] } });
     for (const html of surfaces(target)) {
@@ -168,14 +168,14 @@ describe("imported personal authentication", () => {
     }
   });
   test.each([
-    ["pending", "Revocation pending", "still revoking the tokens of an ended connection"],
-    ["revoked", "Revoked at provider", "revoked the tokens of the connections the broker ended"],
-    ["failed", "Revocation failed", "did not revoke every token of an ended connection"],
-    ["unconfirmed", "Revocation unconfirmed", "token renewal&#x27;s outcome was lost for an ended connection"]
+    ["pending", "Revocation pending", "Still revoking at the provider; retrying."],
+    ["revoked", "Revoked at provider", null],
+    ["failed", "Revocation failed", "Revoke the broker&#x27;s access at the provider"],
+    ["unconfirmed", "Revocation unconfirmed", "The provider may still hold a token."]
   ] as const)("a %s remote revocation shows on both connection surfaces", (state, label, explanation) => {
     for (const html of surfaces(oauthTarget({ remoteRevocation: state }))) {
       expect(html).toContain(label);
-      expect(html).toContain(explanation);
+      if (explanation) expect(html).toContain(explanation);
       // Without a current connection the row claims nothing about current access.
       expect(html).not.toContain("current connection");
       expect(html).not.toContain("Access through the broker has ended");
@@ -194,13 +194,13 @@ describe("imported personal authentication", () => {
     ["account replacement", "Other Reader"]
   ] as const)("after a %s, the previous family's revocation is not described as the current connection's", (_, account) => {
     for (const [state, explanation] of [
-      ["pending", "still revoking the tokens of an ended connection"],
-      ["revoked", "revoked the tokens of the connections the broker ended"]
+      ["pending", "Still revoking at the provider; retrying."],
+      ["revoked", "Revoked at provider"]
     ] as const) {
       for (const html of surfaces(replaced(account, state))) {
         expect(html).toContain(account);
         expect(html).toContain(explanation);
-        expect(html).toContain("The current connection is not affected.");
+        expect(html).not.toContain("Reconnect required");
         expect(html).not.toContain("Access through the broker has ended");
         expect(html).not.toContain("every token the broker held for the account");
         expect(buttons(html).find((button) => button.includes(">Disconnect<"))).not.toContain("disabled");
@@ -208,10 +208,10 @@ describe("imported personal authentication", () => {
     }
     for (const html of surfaces(replaced(account, "failed"))) {
       expect(html).toContain("Revocation failed");
-      expect(html).toContain("did not revoke every token of an ended connection");
-      // The cleanup names the account the ended connection used, which may not be the displayed one.
-      expect(html).toContain("signed in to the account that connection used");
-      expect(html).toContain("revoking at the provider ends it too when it uses the same account; reconnect afterwards.");
+      expect(html).toContain("Revoke the broker&#x27;s access at the provider");
+      // The cleanup remains a provider action, even alongside a ready connection.
+      expect(html).toContain("Preferences › Applications › Authorized applications");
+      expect(html).toContain("Revoking there also ends this connection if it uses the same account.");
       expect(html).not.toContain("Access through the broker has ended");
       expect(html).not.toContain("The current connection is not affected.");
     }
@@ -224,14 +224,14 @@ describe("imported personal authentication", () => {
     });
     for (const html of surfaces(target)) {
       expect(html).toContain("Revocation unconfirmed");
-      expect(html).toContain("token renewal&#x27;s outcome was lost for an ended connection");
+      expect(html).toContain("The provider may still hold a token.");
       expect(html).not.toContain("current connection");
     }
   });
   test("a cleanup-only row for a remote revocation offers no disconnect", () => {
     const target = oauthTarget({ consumers: [], otherConsumers: 1, canConnect: false, connectUnavailableReason: "no_personal_access", canDisconnect: false, remoteRevocation: "failed" });
     for (const html of surfaces(target)) {
-      expect(html).toContain("Reconnect requires an active grant for your personal account.");
+      expect(html).toContain("Needs an active grant for your account.");
       expect(html).not.toContain("still disconnect");
       expect(html).not.toContain(">Disconnect<");
       expect(html).toContain("Revocation failed");
@@ -259,7 +259,7 @@ describe("imported personal authentication", () => {
       expect(html).toContain("Preferences › Applications › Authorized applications");
     }
     for (const html of surfaces(oauthTarget({ remoteRevocation: "failed" }))) {
-      expect(html).toContain("Revoke the broker application&#x27;s access");
+      expect(html).toContain("Revoke the broker&#x27;s access");
     }
     for (const html of surfaces(oauthTarget())) {
       expect(html).not.toContain("Revocation");
@@ -292,7 +292,6 @@ describe("imported personal authentication", () => {
       expect(action).toBeDefined();
       expect(action).not.toContain("disabled");
       expect(action).not.toContain("aria-busy");
-      expect(html).toContain("consent pending for up to five minutes");
     }
   });
   test("another registration explains why Connect is unavailable while an authorization tab is open", () => {

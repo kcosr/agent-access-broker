@@ -68,7 +68,7 @@ export function ManagementTokenModal({
         <Field label="Name">
           <Input value={name} onChange={(event) => setName(event.target.value)} required autoFocus />
         </Field>
-        <Field label="Lifetime" hint={`Choices are configured by the broker. ${tokenClass} tokens always expire.`}>
+        <Field label="Lifetime">
           <Select value={lifetime} onChange={(event) => setLifetime(event.target.value)} options={ttlPolicy.options.map((option) => ({ value: option, label: option }))} />
         </Field>
         <FormError error={error} />

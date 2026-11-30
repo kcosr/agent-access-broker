@@ -197,10 +197,9 @@ test.describe("approval page", () => {
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await expect(request.getByRole("heading", { name: "Connect Example Runner?", exact: true, level: 1 })).toBeVisible();
-    await expect(request).toContainText("Example Runner is asking to act as you through the Agent Access Broker. If you approve, it can use what you are already allowed to use, at the access level below, and nothing more.");
+    await expect(request).toContainText("It can use what you can use, at the access level below.");
     await expect(request).toContainText("Read and write");
-    await expect(request).toContainText("It can read and make changes, as you can.");
-    await expect(request).toContainText("An administrator sets the access level; you cannot change it here.");
+    await expect(request).toContainText("You can remove it later in Account settings.");
     await expect(request).toContainText("Alex Example · alex");
     // A focused page: no portal navigation, links, search or account menu, and no command palette.
     await expect(page.getByRole("navigation")).toHaveCount(0);
@@ -221,7 +220,6 @@ test.describe("approval page", () => {
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await expect(request).toContainText("Read-only");
-    await expect(request).toContainText("It can read what you can read, and cannot make changes.");
     await request.getByRole("button", { name: "Cancel", exact: true }).click();
     await expectReturnedToApplication(page, model, "cancel");
     expect(new URL(page.url()).searchParams.get("error")).toBe("access_denied");
@@ -232,7 +230,7 @@ test.describe("approval page", () => {
   for (const [reason, sentence] of [
     ["connecting_disabled", "Connecting this application is turned off on this broker."],
     ["access_disabled", "An administrator disabled your access for this application."],
-    ["not_human", "Only a person’s account can connect an application, and this is a service account."],
+    ["not_human", "Service accounts can't connect applications."],
     ["account_disabled", "Your broker account is disabled."]
   ] as const) {
     test(`a person who may not connect (${reason}) is told why and can only return to the application`, async ({ page }) => {
@@ -255,7 +253,7 @@ test.describe("approval page", () => {
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await expect(request.getByRole("heading", { name: "This request is no longer valid", exact: true, level: 1 })).toBeVisible();
-    await expect(request).toContainText("It has expired, was already answered, or does not exist. Go back to the application and start again.");
+    await expect(request).toContainText("Go back to the application and start again.");
     await expect(request.getByRole("button")).toHaveCount(0);
     await expect(page.getByRole("link")).toHaveCount(0);
     expect(new URL(page.url()).pathname).toBe(CONSENT_PATH);
@@ -358,7 +356,7 @@ test.describe("approval page", () => {
     const model = await fixture(page, (m) => { m.signedIn = false; });
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
-    await expect(page.getByText("Sign in to review an application’s request to act as you.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Sign in to answer an application's request.", { exact: true })).toBeVisible();
     // The request is not read before sign-in.
     expect(model.authorizationReads).toBe(0);
     await page.getByLabel("Principal", { exact: true }).fill("alex");
@@ -405,7 +403,7 @@ test.describe("approval page", () => {
     model.csrf = "csrf-sam";
     await request.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(request).toContainText("Sam Example · sam");
-    await expect(request.getByRole("status")).toHaveText("You are now signed in as a different account than this page showed. Nothing was sent. Check “Signed in as” before you answer.");
+    await expect(request.getByRole("status")).toHaveText("You are now signed in as a different account. Check “Signed in as” before you answer.");
     await expect(request).not.toContainText("Alex Example");
     expect(model.decisions).toEqual([]);
     expect(model.callbacks).toEqual([]);
@@ -425,7 +423,7 @@ test.describe("approval page", () => {
     model.beforeDecision = () => { model.account = "sam"; model.csrf = "csrf-sam"; model.beforeDecision = null; };
     await request.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(request).toContainText("Sam Example · sam");
-    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account than this page showed. Nothing was sent.");
+    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account. Check “Signed in as” before you answer.");
     // The one decision that was sent carried the first account's token and was refused; none followed.
     expect(model.decisions).toEqual([{ decision: "approve", csrf: "csrf-fixture", principal: "alex" }]);
     expect(model.callbacks).toEqual([]);
@@ -445,7 +443,7 @@ test.describe("approval page", () => {
     model.beforeDecision = () => { model.account = "sam"; model.beforeDecision = null; };
     await request.getByRole("button", { name: "Approve", exact: true }).click();
     await expect(request).toContainText("Sam Example · sam");
-    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account than this page showed. Nothing was sent.");
+    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account. Check “Signed in as” before you answer.");
     expect(model.decisions).toEqual([{ decision: "approve", csrf: "csrf-fixture", principal: "alex" }]);
     expect(model.callbacks).toEqual([]);
     // The new answer names the account now shown.
@@ -463,7 +461,7 @@ test.describe("approval page", () => {
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await expect(request).toContainText("Sam Example · sam");
     await expect(request).not.toContainText("alex");
-    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account than this page showed.");
+    await expect(request.getByRole("status")).toContainText("You are now signed in as a different account.");
     expect(model.decisions).toEqual([]);
     await request.getByRole("button", { name: "Cancel", exact: true }).click();
     await expectReturnedToApplication(page, model, "cancel");
@@ -476,7 +474,7 @@ test.describe("approval page", () => {
     const request = page.getByRole("main", { name: "Application request", exact: true });
     model.beforeDecision = () => { model.csrf = "csrf-rotated"; model.beforeDecision = null; };
     await request.getByRole("button", { name: "Approve", exact: true }).click();
-    await expect(request.getByRole("status")).toHaveText("Your sign-in was refreshed and nothing was sent. Check the request and choose again.");
+    await expect(request.getByRole("status")).toHaveText("Nothing was sent. Choose again.");
     await expect(request).toContainText("Alex Example · alex");
     expect(model.decisions).toEqual([{ decision: "approve", csrf: "csrf-fixture", principal: "alex" }]);
     expect(model.callbacks).toEqual([]);
@@ -529,7 +527,6 @@ test.describe("personal Applications list", () => {
     await page.goto(`${assets.baseUrl}/ui`);
     await expect(page).toHaveURL(/\/ui\/account$/);
     const section = page.getByRole("region", { name: "Applications", exact: true });
-    await expect(section).toContainText("Applications you approved to act as you through the broker.");
     const table = section.getByRole("table", { name: "Applications", exact: true });
     await expect(table.getByRole("columnheader")).toHaveText(["Application", "Access level", "Status", "Last used", "Live tokens", "Actions"]);
     const runner = table.getByRole("row", { name: /^Example Runner/ });
@@ -543,7 +540,7 @@ test.describe("personal Applications list", () => {
     await expect(retired).not.toContainText("Read and write");
     await runner.getByRole("button", { name: "Remove Example Runner", exact: true }).click();
     const confirm = page.getByRole("alertdialog", { name: "Remove application?", exact: true });
-    await expect(confirm).toContainText("Remove Example Runner? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.");
+    await expect(confirm).toContainText("Its tokens stop working at once; it must ask for approval again.");
     await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
     expect(model.writes).toEqual([]);
     await runner.getByRole("button", { name: "Remove Example Runner", exact: true }).click();
@@ -552,9 +549,9 @@ test.describe("personal Applications list", () => {
     await expect(runner).toHaveCount(0);
     await expect(table.getByRole("row")).toHaveCount(3);
     expect(model.writes).toEqual([{ method: "DELETE", path: "/v1/applications/access/access-runner", query: "", body: null }]);
-    // Removing does not lift an administrator's restriction, and the confirmation says so.
+    // An administrator-restricted row still offers the same removal confirmation.
     await table.getByRole("row", { name: /^Example Notes/ }).getByRole("button", { name: "Remove Example Notes", exact: true }).click();
-    await expect(confirm).toContainText("it must ask for your approval again before it can act as you. The restriction an administrator set stays in place if you connect it again.");
+    await expect(confirm).toContainText("Its tokens stop working at once; it must ask for approval again.");
     await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
     expect(model.errors).toEqual([]);
   });
@@ -580,7 +577,6 @@ test.describe("personal Applications list", () => {
     await page.goto(`${assets.baseUrl}/ui/account`);
     const section = page.getByRole("region", { name: "Applications", exact: true });
     await expect(section.getByRole("heading", { name: "No applications connected", exact: true })).toBeVisible();
-    await expect(section).toContainText("An application asks for your approval the first time it needs the broker.");
     await expect(section.getByRole("table")).toHaveCount(0);
     // No application registered and none approved: no section.
     model.registered = false;
@@ -617,7 +613,7 @@ test.describe("administrator access paths", () => {
     const model = await fixture(page, (m) => { m.role = "admin"; m.adminAccess = rows(); });
     await page.goto(`${assets.baseUrl}/ui/admin/principals/alex`);
     const identity = page.getByRole("region", { name: "Identity access", exact: true });
-    await expect(identity).toContainText("An application the person approved obtains its own tokens for them. Its Read-only setting only narrows the application’s level, and changing a setting or removing the access ends the tokens it holds at once.");
+    await expect(identity).toContainText("Changing or removing an application's access ends its tokens at once.");
     const paths = identity.getByRole("table", { name: "Access paths", exact: true });
     await expect(paths.getByRole("row")).toHaveCount(6);
     await expect(paths.getByRole("row").nth(1)).toHaveAccessibleName(/^Identity token/);
@@ -654,12 +650,12 @@ test.describe("administrator access paths", () => {
     // Removing a connected application says its access ends at once.
     await runner.getByRole("button", { name: "Remove application Example Runner", exact: true }).click();
     const confirm = page.getByRole("alertdialog", { name: "Remove application access?", exact: true });
-    await expect(confirm).toContainText("Remove Example Runner for this person? This ends its access at once: every token it holds for them stops working. They can connect it again later.");
+    await expect(confirm).toContainText("Every token Example Runner holds for this person stops working at once.");
     await confirm.getByRole("button", { name: "Remove access", exact: true }).click();
     await expect(runner).toHaveCount(0);
     // Removing a disconnected row clears the kept restriction.
     await kept.getByRole("button", { name: "Remove application Example Reports", exact: true }).click();
-    await expect(confirm).toContainText("Remove Example Reports for this person? It is not connected; this clears the settings kept for it, so a later connection starts afresh.");
+    await expect(confirm).toContainText("Clears the settings kept for Example Reports.");
     await confirm.getByRole("button", { name: "Remove access", exact: true }).click();
     await expect(kept).toHaveCount(0);
     await expect(paths.getByRole("row")).toHaveCount(4);

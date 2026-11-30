@@ -30,10 +30,10 @@ test("opted-out resources stay available for inclusion while mixed groups can ex
   const { api, editor, includes, excludes } = await openEditor(page);
   await expect(includes.getByRole("checkbox", { name: "Inclusion-only queue · triage", exact: true })).toBeEnabled();
   await expect(excludes.getByRole("checkbox", { name: "Inclusion-only queue · triage", exact: true })).toHaveCount(0);
-  await expect(excludes).toContainText("Only resources whose types support exclusions are offered here.");
+  await expect(excludes).toContainText("Types that can't be excluded aren't listed.");
   await includes.getByRole("checkbox", { name: "Inclusion-only queue · triage", exact: true }).check();
   const supported = excludes.getByRole("checkbox", { name: "Operations project · OPS", exact: true });
-  await expect(supported).toHaveAccessibleDescription(/regardless of enabled state or execution context/);
+  await expect(supported).toHaveAccessibleDescription("Project");
   await supported.check();
   await editor.getByRole("button", { name: "Save resource group", exact: true }).click();
   await expect(page.getByRole("complementary", { name: "Resource group Mixed group", exact: true })).toBeVisible();
@@ -125,14 +125,14 @@ test("stored exclusions stay valid while an editor refreshes stale opt-out metad
   try {
     await expect(saved).toBeChecked();
     await expect(saved).toBeEnabled();
-    await expect(saved).toHaveAccessibleDescription(/Saved exclusion. The broker validates this membership when saving/);
+    await expect(saved).toHaveAccessibleDescription("Project · Saved exclusion.");
     await expect(editor).not.toContainText("Remove");
     await expect(editor.getByRole("button", { name: "Save resource group", exact: true })).toBeEnabled();
   } finally {
     releaseTypes();
   }
   await refetchedTypes;
-  await expect(saved).toHaveAccessibleDescription(/Exclusion applies regardless of enabled state or execution context/);
+  await expect(saved).toHaveAccessibleDescription("Project");
   await editor.getByLabel("Group name", { exact: true }).fill("Renamed engineering");
   await editor.getByRole("button", { name: "Save resource group", exact: true }).click();
   await expect(page.getByRole("complementary", { name: "Resource group Renamed engineering", exact: true })).toBeVisible();
@@ -158,7 +158,7 @@ test("loading and failed metadata never suggest removing saved exclusions or blo
   try {
     await expect(saved).toBeChecked();
     await expect(saved).toBeEnabled();
-    await expect(saved).toHaveAccessibleDescription(/Saved exclusion. The broker validates this membership when saving/);
+    await expect(saved).toHaveAccessibleDescription("ticketing_project · Saved exclusion.");
     await expect(editor).not.toContainText("Remove");
     await expect(save).toBeEnabled();
   } finally {

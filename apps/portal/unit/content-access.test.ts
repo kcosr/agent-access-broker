@@ -81,20 +81,25 @@ describe("content location presentation", () => {
     ]);
   });
 
-  test.each([complete, unavailable])("preserves offline move warnings with $projectionStatus coverage", (coverage) => {
+  test.each([complete, unavailable])("keeps move contexts separate with $projectionStatus coverage", (coverage) => {
     const conditional = { ...coverage, domain: "page_move", requiresRuntimeRootVisibility: true };
     const rows = mergeEffectiveAccess([
       { ...conditional, service: "confluence", action: "page.move", executionContext: "default" },
       { ...coverage, domain: "page_move", service: "confluence", action: "page.move", executionContext: "internal" }
     ]);
-    expect(rows).toHaveLength(2);
-    const markup = renderToStaticMarkup(createElement(AccessCoverage, { coverage: rows[0].coverage }));
-    expect(markup).toContain("Moves require runtime visibility of relevant excluded roots");
-    expect(markup).toContain("This offline preview does not check whether those roots are current or readable");
-    expect(markup).toContain("can block moves throughout the site");
-    expect(markup).toContain("selected user legitimately lacks access");
-    expect(markup).toContain("administrator can inspect protected diagnostics");
-    expect(renderToStaticMarkup(createElement(AccessCoverage, { coverage: rows[1].coverage }))).not.toContain("This offline preview");
+    expect(rows.map(({ contexts, coverage }) => ({ contexts, coverage }))).toEqual([
+      { contexts: ["default"], coverage: conditional },
+      { contexts: ["internal"], coverage: { ...coverage, domain: "page_move" } }
+    ]);
+    for (const row of rows) {
+      const markup = renderToStaticMarkup(createElement(AccessCoverage, { coverage: row.coverage }));
+      if (coverage.projectionStatus === "too_complex") {
+        expect(markup).toContain("Coverage preview unavailable.");
+      } else {
+        expect(markup).toContain("ENG except (Folder 20");
+        expect(markup).toContain("AND (Page 30");
+      }
+    }
   });
 
   test("distinguishes exact content from subtree coverage in selector and audit labels", () => {

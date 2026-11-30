@@ -63,15 +63,15 @@ export function ImportDocumentModal({ data, initialFile, initialError, notice, r
     title: replacement ? "Upload replacement definition" : "Upload definition",
     body: <div className="wb-form-stack pt-catalog-form">
       {notice ? <Banner tone="warning" slim>{notice}</Banner> : null}
-      {needsReload ? <Banner tone="warning" slim>The upload was not confirmed. Reload the current document and configuration before trying again.</Banner> : reloaded ? <Banner tone="info" slim>Current state reloaded. Review the document and configuration below before uploading.</Banner> : null}
+      {needsReload ? <Banner tone="warning" slim>Upload not confirmed. Reload before retrying.</Banner> : reloaded ? <Banner tone="info" slim>Current state reloaded. Review the document and configuration below before uploading.</Banner> : null}
       <div className="pt-catalog-stack" aria-label="Current import state">
         <p className="pt-prose wb-small">Definition source: {uploaded ? "Uploaded file" : "From URL"}. {anonymous ? "Upstream authentication: Anonymous" : `API security scheme: ${data.service.definition.connectionSettings.securityScheme || "Not selected"}`}.</p>
         {data.service.document ? <ImportDocumentSummary document={data.service.document} /> : <p className="pt-prose wb-small wb-muted">No document is stored.</p>}
         <p className="pt-prose wb-small wb-muted">Service revision {data.service.version} · Catalog revision {data.catalogRevision}</p>
       </div>
-      {!allowed ? <Banner tone="warning" slim>This service no longer permits document uploads. Open its Import tab to review the current configuration.</Banner> : null}
+      {!allowed ? <Banner tone="warning" slim>This service no longer accepts uploads.</Banner> : null}
       <ImportDocumentFile value={file} disabled={pending} />
-      <p className="pt-prose wb-small">The Broker validates the document and prepares operations for review. Changed or missing accepted operations are quarantined; existing grant action lists do not expand.</p>
+      <p className="pt-prose wb-small">Changed or missing operations are quarantined until reviewed.</p>
       <FormError error={error} />
     </div>,
     footer: <>

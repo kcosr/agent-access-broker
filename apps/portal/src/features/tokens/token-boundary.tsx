@@ -1,7 +1,7 @@
 import { TokenEffect } from "./token-effect";
 // A token's immutable boundary: services, contexts, and per-service restrictions.
 import type { AgentTokenOptions, BrokerTokenRecord, ResourceCatalog } from "../../types";
-import { tokenAllowedServiceItems, tokenAllowedServicesSummary, tokenExecutionContextsSummary, tokenStatus } from "../../lib/helpers";
+import { tokenAllowedServiceItems, tokenAllowedServicesSummary, tokenExecutionContextsSummary } from "../../lib/helpers";
 import { serviceDisplayNames } from "../../lib/access";
 import { ServiceLabel } from "../../components/service-label";
 import { resourceSelectionLabels } from "../../lib/resource-labels";
@@ -31,10 +31,7 @@ export function TokenBoundary({ record, options, contexts = true }: { record: Br
             : null
         ]}
       />
-      {!restrictions ? (
-        <p className="pt-prose">{record.scopes.readOnly === true ? "Read actions and resources allowed by current grants." : "Actions and resources allowed by current grants, within this token’s restrictions."}</p>
-      ) : (
-        Object.entries(restrictions).map(([service, restriction]) => (
+      {restrictions ? Object.entries(restrictions).map(([service, restriction]) => (
           <fieldset className="pt-fieldset" key={service}>
             <legend>
               <ServiceLabel service={service} name={names.get(service)} />
@@ -52,13 +49,7 @@ export function TokenBoundary({ record, options, contexts = true }: { record: Br
               ]}
             />
           </fieldset>
-        ))
-      )}
-      <p className="pt-prose">
-        {tokenStatus(record) === "Active"
-          ? "The boundary cannot be edited. Current grants and resource-group membership are evaluated on every request."
-          : `No access currently: this token is ${tokenStatus(record).toLowerCase()}.`}
-      </p>
+        )) : null}
     </div>
   );
 }

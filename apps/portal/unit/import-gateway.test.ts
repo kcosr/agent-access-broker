@@ -23,17 +23,15 @@ describe("gateway import configuration", () => {
     expect(html).toContain("HTTP gateway");
     expect(html).toContain("Approved gateway binding");
     expect(html).toContain("inventory.gateway.example.test");
-    expect(html).toContain("Reserved by the selected gateway binding");
-    expect(html).toContain("Whole-action access");
-    expect(html).toContain(GATEWAY_BODY_NOTICE);
-    expect(html).toContain("cannot discover an undeclared backend route");
-    expect(html).toContain("not advertised in ordinary agent discovery");
+    expect(html).toContain("Sets the service ID, gateway hosts and API base URL.");
+    expect(html).toContain("Grants cover whole operations; path parameters don&#x27;t limit access.");
+    expect(html).toContain(GATEWAY_BODY_NOTICE.replaceAll("'", "&#x27;"));
   });
 
   test("missing and reserved bindings cannot create a new import", () => {
     for (const bindings of [[], [{ ...GATEWAY_BINDING, available: false, unavailableReason: "Already used" }]]) {
       const html = renderEditor(undefined, bindings);
-      expect(html).toContain("No unused gateway binding is available");
+      expect(html).toContain("No gateway binding is available; ask the operator to add one.");
       expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Create draft<\/button>/);
     }
   });
@@ -58,7 +56,7 @@ describe("gateway import configuration", () => {
     expect(html).toContain("inventory (binding unavailable)");
     expect(html).toContain("The operator binding is unavailable");
     expect(html).toContain(GATEWAY_BINDING.endpoint);
-    expect(html).toContain("Fixed after creation. Create a separate service");
+    expect(html).toContain("Fixed after creation.");
     expect(html).toContain("Anonymous upstream");
     expect(html).not.toContain("Shared service credential");
     expect(html).not.toContain("Personal credentials for each user");
@@ -73,7 +71,6 @@ describe("gateway import configuration", () => {
     const html = renderEditor(data);
     expect(html).toContain("Broker ingress: Broker Bearer token");
     expect(html).toContain("Credential delivery: Authorization: Basic");
-    expect(html).toContain("no active credential verification probe");
     expect(html).not.toContain("OAuth registration");
   });
 
@@ -99,7 +96,7 @@ describe("gateway operation review", () => {
     expect(html).toContain("X-Api-Version");
     expect(html).toContain("path id (required) — simple");
     expect(html).toContain("Native HTTP response (streamed)");
-    expect(html).toContain("Whole-action access");
+    expect(html).toContain("Grants cover whole operations; path parameters don&#x27;t limit access.");
     expect(html).not.toContain("Current service-specific MCP");
     expect(html).not.toContain("Output: JSON");
     expect(html).not.toContain("Body optional");

@@ -6,7 +6,7 @@ import { actionSelectionCounts, grantActionGroups, selectMatchingActions, type C
 import { Badge, Button, Checkbox, FilterInput } from "../workbench";
 import { ActionName } from "./action-name";
 
-export const ACTION_COLUMNS_HINT = "All / None apply to the matching actions in that column. Actions without reviewed read-only metadata are write-capable.";
+export const ACTION_COLUMNS_HINT = "Unreviewed actions count as write-capable.";
 
 const actionDescription = (action: ClassifiedAction) =>
   action.available === false ? `Unavailable · ${action.unavailableReason ?? "Not currently executable"}` : action.description;

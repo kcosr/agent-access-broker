@@ -150,7 +150,7 @@ test("active local reset is separate from enrollment and source lockout does not
   await expect(page.getByText("Some sources locked until", { exact: false })).toBeVisible();
   await expect(page.getByRole("button", { name: "Unlock local password", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Enable local password sign-in", exact: true })).toHaveCount(0);
-  await expect(page.getByText("Linking Microsoft keeps this user’s independent local password sign-in enabled.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Local password sign-in stays enabled.", { exact: true })).toBeVisible();
 });
 
 test("pending method reads do not offer enrollment", async ({ page }) => {
@@ -252,7 +252,7 @@ test("globally disabled local sign-in keeps enrollment visible but disables pass
   await page.route("**/v1/auth/session", (route) => route.fulfill({ json: envelope(session) }));
   await page.goto(`${baseUrl}/ui/account`);
   await expect(page.getByText("Local password (independent)", { exact: true })).toBeVisible();
-  await expect(page.getByText("Your local password is still enrolled, but local password sign-in and password changes are disabled for this broker.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Local password sign-in is disabled on this broker.", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Current password", { exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Update password", exact: true })).toBeDisabled();
 });
@@ -275,7 +275,7 @@ test("an administrator resetting their own local password can copy it before exp
   await page.goto(`${baseUrl}/ui/admin/principals/viewer`);
   await page.getByRole("button", { name: "Reset local password", exact: true }).click();
   const confirm = page.getByRole("alertdialog", { name: "Reset local password?", exact: true });
-  await expect(confirm).toContainText("next local sign-in. Microsoft sessions remain active.");
+  await expect(confirm).toContainText("Their local-password sessions end.");
   await confirm.getByRole("button", { name: "Reset local password", exact: true }).click();
   const reveal = page.getByRole("dialog", { name: "Local password reset", exact: true });
   await expect(reveal.getByLabel("Temporary password", { exact: true })).toBeVisible();

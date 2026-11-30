@@ -30,20 +30,18 @@ export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicat
 }
 
 /** What that level lets the application do, for the consent page. */
-export function applicationLevelMeaning(readOnly: boolean) {
-  return readOnly ? "It can read what you can read, and cannot make changes." : "It can read and make changes, as you can.";
-}
+
 
 const DENIAL_MESSAGES: Record<string, string> = {
   connecting_disabled: "Connecting this application is turned off on this broker.",
   access_disabled: "An administrator disabled your access for this application.",
-  not_human: "Only a person’s account can connect an application, and this is a service account.",
+  not_human: "Service accounts can't connect applications.",
   account_disabled: "Your broker account is disabled."
 };
 
 /** One plain sentence for why the signed-in account may not connect; unknown reasons get a general one. */
 export function applicationDenialMessage(reason: string | null | undefined) {
-  return (reason && Object.hasOwn(DENIAL_MESSAGES, reason) ? DENIAL_MESSAGES[reason] : undefined) ?? "The broker does not allow this account to connect the application.";
+  return (reason && Object.hasOwn(DENIAL_MESSAGES, reason) ? DENIAL_MESSAGES[reason] : undefined) ?? "This account can't connect the application.";
 }
 
 /** The reason carried by a refused approval (403 `application_access_denied`), else null. */

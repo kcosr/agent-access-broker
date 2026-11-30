@@ -152,7 +152,6 @@ export function PrincipalsPage() {
             variant="primary"
             icon="plus"
             disabled={createDisabled}
-            title={createDisabled ? `Group writes are unavailable while identity authority is ${authorities.identityAuthority}.` : undefined}
             onClick={() => setModal(groupsView ? { type: "createGroup" } : { type: "createPrincipal", kind: state.kind === "service-accounts" ? "service_account" : "user" })}
           >
             {KIND_LABEL[state.kind].create}
@@ -191,15 +190,7 @@ export function PrincipalsPage() {
         }
       />
     ) : (
-      <EmptyState compact icon={groupsView ? "users" : state.kind === "service-accounts" ? "server" : "user"} title={`No ${KIND_LABEL[state.kind].plural.toLowerCase()} yet`}>
-        {groupsView
-          ? authorities.groupWritesEnabled
-            ? "Groups let grants apply to many users at once."
-            : "No static groups are configured."
-          : state.kind === "service-accounts"
-            ? "Service accounts are noninteractive identities for automation that holds agent tokens."
-            : "Create the first managed user."}
-      </EmptyState>
+      <EmptyState compact icon={groupsView ? "users" : state.kind === "service-accounts" ? "server" : "user"} title={`No ${KIND_LABEL[state.kind].plural.toLowerCase()} yet`} />
     );
   const tableProps = {
     sort: state.sort,
@@ -254,9 +245,7 @@ export function PrincipalsPage() {
         header={
           groupsView && !authorities.groupWritesEnabled && authorities.identityAuthority !== "unknown" ? (
             <div className="pt-header-banners">
-              <Banner tone="warning" slim>
-                Group writes are unavailable while identity authority is {authorities.identityAuthority}.
-              </Banner>
+              <Banner tone="warning" slim>Read-only: identity authority is {authorities.identityAuthority}.</Banner>
             </div>
           ) : null
         }

@@ -116,7 +116,7 @@ function matchesFacets(grant: PolicyGrantRecord, facets: Facets, catalog: Policy
 
 export function PoliciesPage() {
   const { session } = useSession();
-  if (session.role === "service_policy_manager" && !session.policyManagementServices?.length) return <PortalPage><Main label="Policies"><List><EmptyState icon="shield" title="No services assigned">An Administrator must assign managed services to your account.</EmptyState></List></Main></PortalPage>;
+  if (session.role === "service_policy_manager" && !session.policyManagementServices?.length) return <PortalPage><Main label="Policies"><List><EmptyState icon="shield" title="No services assigned">Ask an administrator to assign services.</EmptyState></List></Main></PortalPage>;
   return <ScopedPoliciesPage />;
 }
 
@@ -193,7 +193,6 @@ function ScopedPoliciesPage() {
             icon="plus"
             href={paths.grantNew()}
             disabled={!writable || !catalog}
-            title={!writable ? `Policy grants are read-only while policy authority is ${status.data?.policyAuthority ?? "unknown"}.` : undefined}
           >
             Create grant
           </Button> : null
@@ -237,9 +236,7 @@ function ScopedPoliciesPage() {
         header={
           status.data && !status.data.writable ? (
             <div className="pt-header-banners">
-              <Banner tone="warning" slim>
-                Policy grants are read-only while policy authority is {status.data.policyAuthority}. Change them in the broker configuration.
-              </Banner>
+              <Banner tone="warning" slim>Read-only: policy authority is {status.data.policyAuthority}.</Banner>
             </div>
           ) : null
         }
@@ -283,9 +280,7 @@ function ScopedPoliciesPage() {
                       </Button>
                     ) : null
                   }
-                >
-                  {writable ? "Grants give users and groups access to service actions." : "No policy grants are configured."}
-                </EmptyState>
+                />
               ) : (
                 <EmptyState
                   compact
@@ -298,9 +293,7 @@ function ScopedPoliciesPage() {
                       </Button>
                     ) : null
                   }
-                >
-                  Try another status, facet, or search.
-                </EmptyState>
+                />
               )
             }
           />
@@ -585,7 +578,6 @@ function PoliciesSidebar({
             onChange={(value) => setState({ action: value ?? "", grant: "" })}
             options={actions.map((action) => ({ value: action, label: action === state.action && actionOutside ? `${action} (outside selected services)` : action }))}
           />
-          {actionOutside ? <p className="wb-small wb-muted">{state.action} is outside the selected services.</p> : null}
         </div>
       </SidebarSection>
       <SidebarSection
@@ -711,7 +703,7 @@ export function GrantDrawer({
     >
       {!grant.writable ? (
         <DrawerSection title="Source">
-          <p className="pt-prose">This grant comes from the broker configuration file and is read-only here.</p>
+          <p className="pt-prose">Defined in the configuration file; read-only here.</p>
         </DrawerSection>
       ) : null}
       <DrawerSection title="Subjects" count={grant.subjects.length}>

@@ -57,7 +57,7 @@ export function TokenEditorPage() {
   const ownerName = owner.data?.displayName;
   const meta = subject.administered
     ? `For ${ownerName && ownerName !== subject.principalId ? `${ownerName} · ` : ""}${subject.principalId}`
-    : "Agent tokens let a CLI or MCP client act for you, within the limits you set here.";
+    : undefined;
   const initialPolicyError = initialRefresh.error ?? query.error;
   const initialReady = initialRefresh.key === ownerKey && initialRefresh.ready && query.isFetchedAfterMount && !query.isFetching && !query.isPlaceholderData && query.isSuccess;
   let state: ReactNode;
@@ -72,13 +72,13 @@ export function TokenEditorPage() {
   } else if ((subject.administered && !owner.data && owner.error) || (ownerActive && !options && query.error)) {
     state = <ErrorState title="Couldn’t load token options" error={owner.error ?? query.error} onRetry={() => { if (subject.administered) void owner.refetch(); void query.refetch(); }} />;
   } else if (!ownerActive) {
-    state = <EmptyState icon="ban" title="This principal is disabled">Tokens cannot be issued for a disabled principal.</EmptyState>;
+    state = <EmptyState icon="ban" title="This principal is disabled" />;
   } else if (!canWriteSubject(session, subject) || !subject.principalId) {
     state = <EmptyState icon="lock" title="Token issuance unavailable">You do not have permission to issue tokens here.</EmptyState>;
   } else if ((!ttlPolicy || ttlPolicy.options.length === 0) && !initialized) {
     state = <EmptyState icon="ticket" title="Token issuance unavailable">Token issuance policy is unavailable.</EmptyState>;
   } else if (!options || (options.executionContexts.length === 0 && !initialized)) {
-    state = <EmptyState icon="shield" title="No active grants">{subject.administered ? "This principal needs" : "You need"} an active policy grant before an execution-context-bound token can be issued.</EmptyState>;
+    state = <EmptyState icon="shield" title="No active grants">Issuing a token needs an active grant.</EmptyState>;
   } else if (!initialized && tokenIssuanceBlocker(session, subject.administered, options)) {
     state = <EmptyState icon="ticket" title="Token issuance unavailable">{tokenIssuanceBlocker(session, subject.administered, options)}</EmptyState>;
   } else {
@@ -215,7 +215,7 @@ function TokenEditor({ subject, options, ttlPolicy, services, returnTo, header, 
 
   const issues = request.valid ? [] : request.issues;
   const status = pending ? (
-    <span>Issuing token. Wait for issuance to finish before leaving this page.</span>
+    <span>Issuing… stay on this page.</span>
   ) : currentBlocker ? (
     <><Icon name="alert-circle" /><span>{currentBlocker}</span></>
   ) : issues.length ? (
@@ -224,7 +224,7 @@ function TokenEditor({ subject, options, ttlPolicy, services, returnTo, header, 
       <span><b>{plural(issues.length, "issue")}</b> · <button type="button" className="wb-link" onClick={() => reveal(issues[0]!.field)}>{issues[0]!.message}</button></span>
     </>
   ) : (
-    <><Icon name="circle-check" /><span>Ready to issue. Restrictions cannot be edited after issuance.</span></>
+    <><Icon name="circle-check" /><span>Ready to issue; restrictions can't be edited later.</span></>
   );
   // The warning tone is kept for problems to fix.
   const attention = !pending && (Boolean(currentBlocker) || issues.length > 0);
@@ -250,29 +250,27 @@ function TokenEditor({ subject, options, ttlPolicy, services, returnTo, header, 
             <Card title="Token restriction">
               <div className="pt-card-body">
                 <TokenReadOnlyControl readOnly={draft.readOnly} required={readOnlyRequired} disabled={pending || Boolean(policyBlocker)} onChange={(readOnly) => update({ ...draft, readOnly })} />
-                {subject.administered ? <p className="pt-prose">{isAgentTokenIssuancePolicy(options.agentTokenIssuancePolicy) ? `Owner’s self-issuance policy: ${agentTokenIssuanceDescription(options.agentTokenIssuancePolicy)}.` : "Owner issuance policy unavailable."} Administrative issuance can choose either restriction.</p> : null}
+                {subject.administered ? <p className="pt-prose">{isAgentTokenIssuancePolicy(options.agentTokenIssuancePolicy) ? `Owner’s own policy: ${agentTokenIssuanceDescription(options.agentTokenIssuancePolicy)}.` : "Owner issuance policy unavailable."}</p> : null}
               </div>
             </Card>
-            <TokenAccess subject={subject} draft={draft} options={options} disabled={pending} update={update} collapsed={collapsed} setServiceOpen={setServiceOpen} />
+            <TokenAccess draft={draft} options={options} disabled={pending} update={update} collapsed={collapsed} setServiceOpen={setServiceOpen} />
             <FormError error={error} />
           </div>
           <aside className="pt-token-summary" aria-label="Token summary">
             <Card title="Summary"><TokenSummary draft={draft} options={options} reveal={reveal} /></Card>
           </aside>
-          <div className="pt-token-preview">
-            <Card title="Effective access" subtitle="What this token would allow now.">
-              <div className="pt-card-body">
-                {boundary.valid ? (
+          {boundary.valid ? (
+            <div className="pt-token-preview">
+              <Card title="Effective access">
+                <div className="pt-card-body">
                   <EffectiveAccessPanel token={boundary.boundary} {...(subject.administered ? { principalId: subject.principalId } : {})} serviceNames={serviceDisplayNames(options)} grantedActions={grantedServiceActions(options)} />
-                ) : (
-                  <p className="pt-prose">Complete the boundary to preview access. {boundary.issues[0]!.message}</p>
-                )}
-              </div>
-            </Card>
-          </div>
+                </div>
+              </Card>
+            </div>
+          ) : null}
         </div>
       </Main>
-      <DiscardChangesDialog blocker={blocker} open={blocker.state === "blocked" && !pending}><p>Your token draft has not been issued.</p></DiscardChangesDialog>
+      <DiscardChangesDialog blocker={blocker} open={blocker.state === "blocked" && !pending} />
     </PortalPage>
   );
 }
@@ -290,14 +288,14 @@ function TokenDetails({ draft, options, eligibleContexts, fixedSingle, ttlPolicy
     ...lifetimes.map((lifetime) => ({ value: lifetime, label: lifetimeLabel(lifetime) })),
   ];
   return (
-    <Card title="Details" subtitle="Name the token and choose how long and where it may be used.">
+    <Card title="Details">
       <div className="pt-card-body">
         <div className="pt-token-details-row">
           <div id={fieldElementId("name")}>
-            <Field label="Name" hint="Where the token runs, for example “laptop-cli” or “ci-nightly”."><Input value={draft.name} onChange={(event) => update({ ...draft, name: event.target.value })} required disabled={disabled} autoFocus /></Field>
+            <Field label="Name" hint="For example, laptop-cli."><Input value={draft.name} onChange={(event) => update({ ...draft, name: event.target.value })} required disabled={disabled} autoFocus /></Field>
           </div>
           <div id={fieldElementId("lifetime")}>
-            <Field label="Lifetime" hint={`Set by the broker${ttlPolicy?.maxTtl ? `; the longest finite lifetime is ${lifetimeLabel(ttlPolicy.maxTtl)}` : ""}.${draft.lifetime === "never" ? " This token stays active until it is revoked." : ""}`}>
+            <Field label="Lifetime" hint={draft.lifetime === "never" ? "Stays active until revoked." : undefined}>
               <Select value={draft.lifetime} onChange={(event) => update({ ...draft, lifetime: event.target.value })} disabled={disabled} options={lifetimeOptions} />
             </Field>
           </div>
@@ -307,7 +305,7 @@ function TokenDetails({ draft, options, eligibleContexts, fixedSingle, ttlPolicy
           {fixedSingle && eligibleContexts.length === 1 && draft.selectedExecutionContexts.length === 1 && draft.selectedExecutionContexts[0] === eligibleContexts[0] ? <p className="wb-mono">{eligibleContexts[0]}</p> : <div className="pt-inline-checks">{[...new Set([...eligibleContexts, ...draft.selectedExecutionContexts])].map((context) => (
             <Checkbox key={context} label={<span className="wb-mono">{context}</span>} aria-label={context} description={!options.executionContexts.includes(context) ? "No longer granted" : !eligibleContexts.includes(context) ? "No longer permitted for personal issuance" : undefined} checked={draft.selectedExecutionContexts.includes(context)} onChange={(event) => update({ ...draft, selectedExecutionContexts: event.target.checked ? [...draft.selectedExecutionContexts, context] : draft.selectedExecutionContexts.filter((value) => value !== context) })} />
           ))}</div>}
-          <p className="wb-field-hint">Where the token may be used. This narrows access and never grants it; contexts granted later are not added to the token.</p>
+          <p className="wb-field-hint">Contexts granted later are not added.</p>
         </fieldset>
       </div>
     </Card>
@@ -331,8 +329,7 @@ function serviceSelection(draft: AgentTokenDraft, options: AgentTokenOptions, se
   return { selected, actions, resourceScoped, selection, summary: `${selected.length} of ${plural(actions.length, "action")} · ${resources}` };
 }
 
-function TokenAccess({ subject, draft, options, disabled, update, collapsed, setServiceOpen }: {
-  subject: AccountSubject;
+function TokenAccess({ draft, options, disabled, update, collapsed, setServiceOpen }: {
   draft: AgentTokenDraft;
   options: AgentTokenOptions;
   disabled: boolean;
@@ -356,11 +353,11 @@ function TokenAccess({ subject, draft, options, disabled, update, collapsed, set
   }
   return (
     <>
-      <Card title="Access" subtitle="Follow current grants, or limit this token to selected services, actions, and resources.">
+      <Card title="Access">
         <div className="pt-card-body">
           <Seg className="self-start" label="Access" value={draft.accessMode} onChange={(accessMode) => update({ ...draft, accessMode })} options={[{ value: "policy", label: "Follow current grants", disabled }, { value: "restricted", label: "Restrict to selected", disabled }]} />
           {draft.accessMode === "policy" ? (
-            <p className="pt-prose">{draft.selectedExecutionContexts.length ? `The token can use ${draft.readOnly ? "read actions" : "everything"} ${subject.administered ? "this principal is" : "you are"} granted in ${draft.selectedExecutionContexts.join(", ")}, including later grant changes in those contexts.` : "Select at least one execution context."}</p>
+            <p className="pt-prose">{draft.selectedExecutionContexts.length ? `Includes later grant changes in ${draft.selectedExecutionContexts.join(", ")}.` : "Select at least one execution context."}</p>
           ) : (
             <fieldset className="pt-fieldset pt-fieldset--plain" id={fieldElementId("services")} disabled={disabled}>
               <legend>Services</legend>
@@ -378,7 +375,7 @@ function TokenAccess({ subject, draft, options, disabled, update, collapsed, set
                   />
                 );
               })}</div>
-              {services.length === 0 ? <span className="wb-small wb-muted">No services are available in the selected contexts.</span> : null}
+              {services.length === 0 ? <span className="wb-small wb-muted">No services in these contexts.</span> : null}
               {draft.selectedServices.length ? <p className="wb-field-hint">{ACTION_COLUMNS_HINT}</p> : null}
             </fieldset>
           )}
@@ -424,13 +421,13 @@ function TokenServiceCard({ service, name, draft, options, disabled, update, ope
           {selected.length === 0 ? <p className="wb-small wb-muted m-0">Select at least one action.</p> : null}
           {resourceScoped ? (
             <>
-              <FieldGroup label="Resources" hint="Group membership stays live. Selections can only narrow current grants.">
+              <FieldGroup label="Resources">
                 <Seg label={`${service} resources`} value={selection === undefined ? "grants" : "selected"} onChange={(value) => update({ ...draft, resourceSelections: { ...draft.resourceSelections, [service]: value === "grants" ? undefined : { resourceIds: [], resourceGroupIds: [] } } })} options={[{ value: "grants", label: "Follow available grants", disabled }, { value: "selected", label: "Selected resources and groups", disabled: disabled || incomplete }]} />
               </FieldGroup>
-              {incomplete ? <p className="pt-prose">Coverage preview unavailable. Existing resource selections are preserved. Choose Follow available grants explicitly or remove the affected action to change the restriction.</p> : null}
+              {incomplete ? <p className="pt-prose">Coverage preview unavailable; existing selections are kept.</p> : null}
               {selection !== undefined ? <ResourcePicker selection={selection} catalog={options} resourceTypes={serviceResourceTypes(options, service)} disabled={disabled || incomplete} onChange={(resources) => update({ ...draft, resourceSelections: { ...draft.resourceSelections, [service]: resources } })} /> : null}
             </>
-          ) : <p className="pt-prose">Access is controlled by action grants; this service has no resource selections.</p>}
+          ) : null}
         </fieldset>
       ) : null}
     </Card>
@@ -466,7 +463,6 @@ function TokenSummary({ draft, options, reveal }: { draft: AgentTokenDraft; opti
           })}
         </ul>
       ) : null}
-      <p className="pt-prose">Restrictions are fixed once issued; issue a replacement token to change them.</p>
     </div>
   );
 }

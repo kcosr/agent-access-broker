@@ -220,7 +220,7 @@ test("administrator imports the reference command, grants it, and agents invoke 
     const row = (action: string) => dialog.locator(".pt-catalog-review-item").filter({ has: page.getByRole("checkbox", { name: `Accept ${action}`, exact: true }) });
     await expect(row("issue.view")).toContainText("Resources checked by: Broker · Project, from project");
     await expect(row("issue.search")).toContainText("Resources checked by: Command · Projects");
-    await expect(row("project.list")).toContainText("Live listing: Projects. Requires reviewed read-only classification");
+    await expect(row("project.list")).toContainText("Live listing: Projects. Must be read-only.");
     await expect(row("issue.close")).toContainText("Resources checked by: Command · Projects");
     await expect(row("whoami")).toContainText("Resources checked by: Command · no resource type");
     for (const action of ["issue.view", "issue.search", "project.list", "whoami"]) await dialog.getByLabel(`Effects for ${action}`, { exact: true }).selectOption("read");
@@ -270,9 +270,9 @@ test("administrator imports the reference command, grants it, and agents invoke 
     await page.goto(`${baseUrl}/ui/admin/policies/ticketing-personal/edit`);
     const search = page.getByRole("checkbox", { name: "issue.search", exact: true });
     await expect(search).toBeChecked();
-    await expect(search).toHaveAccessibleDescription(/Resources checked by: Command\..*the Broker cannot check that/);
+    await expect(search).toHaveAccessibleDescription(/The command, not the Broker, must limit results to the granted resources/);
     await expect(page.getByRole("checkbox", { name: "issue.view", exact: true })).toHaveAccessibleDescription(/^Resources checked by: Broker\./);
-    await expect(page.getByText("The Broker checks the action grant and passes the caller's grants with their credentials.", { exact: false })).toBeVisible();
+    await expect(page.getByText("The command, not the Broker, must limit results to the granted resources.", { exact: false })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("command-grant-editor.png") });
   });
 

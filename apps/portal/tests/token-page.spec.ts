@@ -341,7 +341,7 @@ test("the footer counts issues in page order and its link reveals the first one"
   await footer.getByRole("button", { name: "Select at least one action for Jira.", exact: true }).click();
   await expect(reads(service(page, "Jira")).getByLabel("issue.view", { exact: true })).toBeFocused();
   await reads(service(page, "Jira")).getByLabel("issue.view", { exact: true }).check();
-  await expect(footer.getByRole("status")).toHaveText("Ready to issue. Restrictions cannot be edited after issuance.");
+  await expect(footer.getByRole("status")).toHaveText("Ready to issue; restrictions can't be edited later.");
   await expect(footer).toHaveClass(/wb-draftbar--neutral/);
   expect(model.issued).toEqual([]);
   expect(model.errors).toEqual([]);
@@ -394,7 +394,7 @@ test("pending issuance prevents duplicate submission and navigation; success rep
   await expect(editor(page).getByRole("button", { name: /Issuing|Issue token/ })).toBeDisabled();
   await page.getByRole("navigation", { name: "My access", exact: true }).getByRole("link", { name: "Access", exact: true }).click();
   await expect(page).toHaveURL(/\/ui\/tokens\/new$/);
-  await expect(page.getByText(/Wait for issuance to finish before leaving this page\./)).toBeVisible();
+  await expect(page.getByText("Issuing… stay on this page.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Discard changes", exact: true })).toHaveCount(0);
   release();
   const reveal = page.getByRole("dialog", { name: "Token created", exact: true });
@@ -623,7 +623,7 @@ test("a command service with only untyped actions has no resource selection", as
   await editor(page).getByRole("checkbox", { name: "notes", exact: true }).check();
   const notes = service(page, "Notes");
   await reads(notes).getByLabel("note.list", { exact: true }).check();
-  await expect(notes).toContainText("Access is controlled by action grants; this service has no resource selections.");
+  await expect(reads(notes).getByLabel("note.list", { exact: true })).toBeChecked();
   await expect(notes.getByRole("group", { name: "notes resources", exact: true })).toHaveCount(0);
   await expect.poll(() => model.previews.at(-1)?.serviceRestrictions?.notes).toEqual({ actions: ["note.list"] });
   expect(model.invalidPreviews).toEqual([]);
@@ -788,7 +788,7 @@ test("read-only issuers keep Follow current grants and issue an explicit durable
   await expect(readOnlyCheckbox(page)).toHaveCount(0);
   const restriction = editor(page).getByRole("region", { name: "Token restriction", exact: true });
   await expect(restriction.getByText("Read-only", { exact: true })).toBeVisible();
-  await expect(restriction.getByText("Required by your account’s token issuance policy", { exact: true })).toBeVisible();
+  await expect(restriction.getByText("Required for your account.", { exact: true })).toBeVisible();
   await expect(editor(page).getByRole("button", { name: "Follow current grants", exact: true })).toBeEnabled();
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("future-reads");
   await issueButton(page).click();
@@ -983,7 +983,7 @@ test("mixed context modes require read-only only while a read-only context is se
   await page.goto(`${baseUrl}/ui/tokens/new`);
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("internal-writes");
   await expect(readOnlyCheckbox(page)).toHaveCount(0);
-  await expect(editor(page).getByRole("region", { name: "Token restriction" })).toContainText("Required by your account");
+  await expect(editor(page).getByRole("region", { name: "Token restriction" })).toContainText("Required for your account.");
   await editor(page).getByRole("checkbox", { name: "external", exact: true }).uncheck();
   await expect(readOnlyCheckbox(page)).toBeChecked();
   await readOnlyCheckbox(page).uncheck();

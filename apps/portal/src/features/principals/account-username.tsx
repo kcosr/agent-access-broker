@@ -114,7 +114,7 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
     const name = username.name!.accountUsername;
     confirm({
       title: `Confirm ${name}?`,
-      body: `Confirm that ${who} is the person services already know as ${name}. Equal spelling is not proof.`,
+      body: `Confirm ${who} is the person services know as ${name}. Equal spelling is not proof.`,
       confirmLabel: "Confirm username",
       tone: "primary",
       onConfirm: async () => {
@@ -127,32 +127,28 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
 
   const fromEmailLine = savedMode === "from_email"
     ? fromEmailExplanation(username)
-    : fromEmail ? `From email would give ${fromEmail}, from the saved email.` : usernameReasonText(username.fromEmail?.reason, username.email);
+    : fromEmail ? "" : usernameReasonText(username.fromEmail?.reason, username.email);
+  const manualHint = !held && savedMode === "manual" ? usernameReasonText(username.reason, username.email) : "";
   return (
     <SettingsSection
       title="Username"
-      description="The name resolving services know this person by. Access keys can be issued and used only while it works."
       actions={<Badge tone={badge.tone}>{badge.label}</Badge>}
     >
       <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="username" onDismiss={() => setNotice(null)} />
       {username.state === "awaiting_confirmation" && username.name ? (
-        <Banner tone="warning" title="Awaiting confirmation" actions={writable ? <AdminButton onClick={confirmName}>Confirm</AdminButton> : undefined}>
-          <span className="wb-mono">{username.name.accountUsername}</span> is on the operator’s list of usernames that services already use. It works for this account only after an administrator confirms that {who} is that person; equal spelling is not proof.
-        </Banner>
+        <Banner tone="warning" title="Awaiting confirmation" actions={writable ? <AdminButton onClick={confirmName}>Confirm</AdminButton> : undefined}><span className="wb-mono">{username.name.accountUsername}</span> is already known to services; confirm only if {who} is that person.</Banner>
       ) : null}
       {username.state === "conflict" && username.conflict ? (
         <Banner tone="danger" title="Username taken">
-          <span className="wb-mono">{username.conflict.accountUsername}</span>, from this account’s email, already belongs to{" "}
+          <span className="wb-mono">{username.conflict.accountUsername}</span> belongs to{" "}
           <AppLink className="wb-link" href={paths.principal(username.conflict.heldBy)}>{identityDisplayName(holder?.displayName) || username.conflict.heldBy}</AppLink>
-          {holder?.email ? ` (${holder.email})` : ""}, who held it first and keeps it. This account has no username, so it cannot hold access keys. Choose Set by hand to give it another name.
+          {holder?.email ? ` (${holder.email})` : ""}. Set another name by hand.
         </Banner>
       ) : null}
       {username.state === "reserved" && username.name ? (
-        <Banner tone="warning" title="Reserved name">
-          <span className="wb-mono">{username.name.accountUsername}</span> is a name the operator reserved, so it does not work. Set another by hand.
-        </Banner>
+        <Banner tone="warning" title="Reserved name"><span className="wb-mono">{username.name.accountUsername}</span> is reserved. Set another by hand.</Banner>
       ) : null}
-      <SettingsRow label="Name" group alignTop help="Set from the email or by hand. A change of username ends this person’s access keys.">
+      <SettingsRow label="Name" group alignTop>
         <div className="wb-form-stack pt-username-name">
           {writable ? (
             <Seg className="self-start" label="How the username is set" value={mode} onChange={(value) => { setMode(value); setError(null); }} options={[{ value: "from_email", label: "From email", disabled: pending }, { value: "manual", label: "Set by hand", disabled: pending }]} />
@@ -163,21 +159,12 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
             <div className="pt-username-value">
               <span className="wb-field-label">From email</span>
               <p className={held && savedMode === "from_email" ? "wb-mono" : "wb-muted"}>{savedMode === "from_email" ? held || "None" : fromEmail ?? "None"}</p>
-              <p className="wb-field-hint">
-                {fromEmailLine}{" "}
-                {savedMode === "from_email"
-                  ? "Changing the email may change this person’s username; if it does, their access keys end and their usage starts under the new username."
-                  : "Switching to From email may change this person’s username; if it does, their access keys end and their usage starts under the new username."}
-              </p>
+              {fromEmailLine ? <p className="wb-field-hint">{fromEmailLine}</p> : null}
             </div>
           ) : (
             <div className="pt-username-value">
               {writable ? <Input mono aria-label="Username set by hand" value={typed} onChange={(event) => setTyped(event.target.value)} disabled={pending} placeholder="No username" /> : <p className="wb-mono">{held || "None"}</p>}
-              <p className="wb-field-hint">
-                Stays until an administrator changes it. Changing it ends this person’s access keys.{" "}
-                {fromEmail ? <>From email would give <span className="wb-mono">{fromEmail}</span>, from the saved email.</> : null}
-                {!held && savedMode === "manual" && username.reason ? ` ${usernameReasonText(username.reason, username.email)}` : ""}
-              </p>
+              {manualHint ? <p className="wb-field-hint">{manualHint}</p> : null}
             </div>
           )}
         </div>

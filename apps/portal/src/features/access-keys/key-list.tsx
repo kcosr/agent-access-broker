@@ -138,7 +138,7 @@ export function AccessKeyPills({ keyView }: { keyView: Pick<AccessKeyView, "acce
         pill.held ? (
           <Chip key={pill.id}>{pill.label}</Chip>
         ) : (
-          <Chip key={pill.id} readOnly icon="ban" className="pt-key-pill-gone" title={`No longer available: this key no longer gives access to ${pill.label}.`}>
+          <Chip key={pill.id} readOnly icon="ban" className="pt-key-pill-gone">
             {pill.label}
             <span className="pt-key-pill-flag"> · no longer available</span>
           </Chip>
@@ -181,7 +181,6 @@ export function AccessKeyTable({ model, empty, label = "Access keys" }: { model:
   const paged = Boolean(model.cursor || query.data?.nextCursor);
   return (
     <>
-      <p className="wb-small wb-muted px-4 py-2">Pages are ordered newest first. {filtered ? "Sorting, status counts and filtering apply" : "Sorting applies"} to this page.</p>
       <DataTable
         label={label}
         rows={shown}
@@ -197,10 +196,8 @@ export function AccessKeyTable({ model, empty, label = "Access keys" }: { model:
         loading={model.loading || (query.isError && query.isFetching)}
         error={query.isError ? <ErrorState compact title="Couldn’t load access keys" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : undefined}
         empty={searching ? (
-          <EmptyState compact icon="search" title="No matching access keys on this page" actions={<Button onClick={() => list.setState({ q: "", status: "all" })} icon="x">Clear filters</Button>}>
-            Try another status or search, or open another page.
-          </EmptyState>
-        ) : paged ? <EmptyState compact icon="key" title="No access keys on this page">Open another page to continue the list.</EmptyState> : empty}
+          <EmptyState compact icon="search" title="No matching access keys on this page" actions={<Button onClick={() => list.setState({ q: "", status: "all" })} icon="x">Clear filters</Button>} />
+        ) : paged ? <EmptyState compact icon="key" title="No access keys on this page" /> : empty}
         bleed
       />
       {paged ? (
@@ -259,7 +256,6 @@ export function AccessKeyDrawer({ model }: { model: AccessKeyListModel }) {
             open.revokedAt ? { label: "Revoked", value: <><Time value={open.revokedAt} format="datetime" /> <span className="wb-muted">by {open.revokedBy ?? "unknown"}</span></> } : null
           ]}
         />
-        {live ? <p className="pt-prose">An access key cannot be changed. Revoke it when it is no longer needed or its value may be exposed.</p> : null}
       </DrawerSection>
     </Drawer>
   );

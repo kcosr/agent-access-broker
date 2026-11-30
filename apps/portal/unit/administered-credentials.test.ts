@@ -103,7 +103,7 @@ describe("administrative OAuth connections", () => {
     expect(tableRow(html, "oauth:retired")).toContain("Not connected");
     expect(tableRow(html, "oauth:retired")).toContain("Revocation failed");
     expect(tableRow(html, "oauth:retired")).not.toContain("<button");
-    expect(drawer(html)).toContain("No service this account is granted uses this connection now.");
+    expect(drawer(html)).toContain("No granted service uses it.");
     expect(credentialCounts(model.rows)).toEqual({ all: 2, settable: 2, attention: 2, missing: 1, unused: 0 });
     expect(model.rows.every(needsAttention)).toBe(true);
   });
@@ -118,12 +118,12 @@ describe("administrative OAuth connections", () => {
   test.each(["failed", "unconfirmed"] as const)("words %s provider cleanup for the target user, without suggesting the admin's own account", (state) => {
     mocks.oauth = [registration("gitlab", "ready", state)];
     const html = render("admin", "oauth:gitlab");
-    expect(drawer(html)).toContain("The user morgan must revoke");
-    expect(drawer(html)).toContain("the user must reconnect afterwards");
+    expect(drawer(html)).toContain("The user morgan must revoke the broker application&#x27;s access at the provider");
+    expect(drawer(html)).toContain("Revoking there also ends this connection if it uses the same account.");
     expect(html).not.toContain("in your account settings");
     const notice = oauthDisconnectNotice(state, "morgan");
     expect(notice.message).toContain("Account disconnected for morgan.");
-    expect(notice.message).toContain("The user morgan must revoke");
+    expect(notice.message).toContain("The user morgan must revoke the broker application's access at the provider, signed in to the account that connection used (in GitLab: Preferences › Applications › Authorized applications), or a provider administrator must revoke it.");
     expect(notice.tone).toBe("error");
   });
 
@@ -145,7 +145,7 @@ describe("administrative OAuth connections", () => {
     expect(html).not.toContain(">Disconnect</button>");
   });
 
-  test("uses one confirmation naming the target and services before calling the administrative DELETE", async () => {
+  test("confirms which services lose access before calling DELETE for the selected account", async () => {
     render();
     model.connections.disconnect(mocks.oauth[0]);
     expect(mocks.confirm).toHaveBeenCalledOnce();
@@ -153,9 +153,7 @@ describe("administrative OAuth connections", () => {
     const confirmation: ConfirmOptions = mocks.confirm.mock.calls[0][0];
     expect(confirmation.title).toBe("Disconnect account?");
     expect(confirmation.confirmLabel).toBe("Disconnect");
-    expect(confirmation.body).toContain("morgan's GitLab connection");
     expect(confirmation.body).toContain("GitLab REST, GitLab Git and 1 other service stop using this account.");
-    expect(confirmation.body).toContain("The user can connect again while permitted");
     await confirmation.onConfirm();
     expect(mocks.disconnect).toHaveBeenCalledWith(mocks.session, "morgan", "gitlab");
     expect(mocks.ownDisconnect).not.toHaveBeenCalled();

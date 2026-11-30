@@ -61,11 +61,9 @@ export function AccountPage() {
       >
         <SettingsPage>
           {locked ? (
-            <Banner tone="warning" title="Change your password to continue">
-              Your password was set by an administrator. Choose a new one before using the portal.
-            </Banner>
+            <Banner tone="warning" title="Change your password to continue" />
           ) : null}
-          <SettingsSection title="Profile" description="Who you are signed in as.">
+          <SettingsSection title="Profile">
             <KeyValue
               items={[
                 { label: "Name", value: session.displayName || <span className="wb-muted">Not provided</span> },
@@ -82,7 +80,7 @@ export function AccountPage() {
           </SettingsSection>
           {!locked ? <ApplicationsSection /> : null}
           <SettingsSection title="Appearance">
-            <SettingsRow label="Theme" help="System follows your operating system." group>
+            <SettingsRow label="Theme" group>
               <Seg<ThemeMode>
                 label="Theme"
                 value={mode}
@@ -95,8 +93,8 @@ export function AccountPage() {
               />
             </SettingsRow>
           </SettingsSection>
-          {passwordLogin ? <SettingsSection title="Local password" description="Your separate broker password. Changing it does not change your Microsoft password.">
-            {localSignInDisabled ? <p className="pt-prose">Your local password is still enrolled, but local password sign-in and password changes are disabled for this broker.</p> : null}
+          {passwordLogin ? <SettingsSection title="Local password" description="Separate from your Microsoft password.">
+            {localSignInDisabled ? <p className="pt-prose">Local password sign-in is disabled on this broker.</p> : null}
             <PasswordForm disabled={localSignInDisabled} />
           </SettingsSection> : null}
           {!locked && canUseSelfService(session) ? <OwnServiceLimits /> : null}
@@ -159,15 +157,13 @@ function PasswordForm({ disabled }: { disabled: boolean }) {
 function OwnServiceLimits() {
   const { query, limits } = useOwnServiceLimits(true);
   return (
-    <SettingsSection title="Service limits" description="How many invocations you may make to each service within a rolling window.">
+    <SettingsSection title="Service limits">
       {query.isPending ? (
         <SkeletonBlock lines={3} />
       ) : query.isError ? (
         <ErrorState compact error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} />
       ) : !limits || limits.length === 0 ? (
-        <EmptyState compact icon="package" title="No service limits">
-          No services are available to you.
-        </EmptyState>
+        <EmptyState compact icon="package" title="No service limits" />
       ) : (
         <div className="wb-table-card">
           <table className="wb-table own-service-limits">

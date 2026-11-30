@@ -80,7 +80,7 @@ function OwnIssuePage() {
   // Once a form has started, a failed read keeps the draft instead of replacing it.
   const started = useRef(false);
   const back = paths.accessKeys();
-  const header = <PageHeader title="Issue access key" back={{ href: back, label: "Access keys" }} meta={`${KEYS_DESCRIPTION} The broker itself does not accept access keys.`} />;
+  const header = <PageHeader title="Issue access key" back={{ href: back, label: "Access keys" }} meta={KEYS_DESCRIPTION} />;
   const failing = offered.isError || options.isError;
   const error = offered.isError ? offered.error : options.error;
   const retry = () => { void offered.refetch(); void options.refetch(); };
@@ -96,7 +96,7 @@ function OwnIssuePage() {
     const blocker = ownAccessKeyBlocker(options.data);
     if (blocker || !canIssueOwnAccessKey(options.data)) {
       started.current = false;
-      return <Frame title="Issue access key" header={header}><EmptyState icon="key" title="You cannot issue an access key now" actions={<Button href={back} icon="arrow-left">Back to access keys</Button>}>{blocker ?? "No access key type is one you can issue yourself."}</EmptyState></Frame>;
+      return <Frame title="Issue access key" header={header}><EmptyState icon="key" title="You cannot issue an access key now" actions={<Button href={back} icon="arrow-left">Back to access keys</Button>}>{blocker ?? "No type you can issue yourself."}</EmptyState></Frame>;
     }
   }
   started.current = true;
@@ -252,7 +252,7 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
   ];
   const chosenNames = accessKeyTypeLabels(offered, draft.accessKeyTypes);
   const status = pending ? (
-    <span>Issuing the access key. Wait for it to finish before leaving this page.</span>
+    <span>Issuing… stay on this page.</span>
   ) : unavailable ? (
     <><Icon name="alert-circle" /><span>{unavailable.status}</span></>
   ) : issues.length ? (
@@ -261,7 +261,7 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
       <span><b>{issues.length} {plural(issues.length, "issue")}</b> · <button type="button" className="wb-link" onClick={() => reveal(issues[0]!.field)}>{issues[0]!.message}</button></span>
     </>
   ) : (
-    <><Icon name="circle-check" /><span>Ready to issue. An access key cannot be edited after it is issued.</span></>
+    <><Icon name="circle-check" /><span>Ready to issue; keys can’t be edited later.</span></>
   );
   const footer = (
     <div className={`wb-draftbar pt-token-draftbar${(issues.length || unavailable?.error) && !pending ? "" : " wb-draftbar--neutral"}`} role="region" aria-label="Issue access key">
@@ -280,7 +280,7 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
         <div className="pt-editor pt-token-editor pt-key-editor">
           <div className="pt-token-form">
             {unavailable?.error ? <ErrorState compact title={unavailable.title} error={unavailable.error} onRetry={unavailable.retry} retrying={unavailable.retrying} /> : null}
-            <Card id={fieldId("access")} title="Access" subtitle={subject.administered ? "Only access this account is allowed is offered, including types people cannot issue themselves." : "An administrator decides which kinds of access you can choose."}>
+            <Card id={fieldId("access")} title="Access">
               <fieldset className="pt-fieldset pt-fieldset--plain pt-card-body" disabled={pending}>
                 <legend>This key gives access to:</legend>
                 <div className="pt-key-types">
@@ -288,10 +288,7 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
                     <Checkbox
                       key={type.id}
                       label={type.displayName}
-                      description={<>
-                        {type.description ? <span className="pt-key-type-line">{type.description}</span> : null}
-                        <span className="pt-key-type-line">Lifetimes: {type.lifetimeOptions.map(accessKeyLifetimeLabel).join(", ")}. Default: {accessKeyLifetimeLabel(type.defaultLifetime)}.{subject.administered && !type.selfService ? " People cannot issue it themselves." : ""}</span>
-                      </>}
+                      description={type.description ? <span className="pt-key-type-line">{type.description}</span> : undefined}
                       checked={draft.accessKeyTypes.includes(type.id)}
                       onChange={(event) => update(toggleAccessKeyType(draft, type.id, event.target.checked, offered))}
                     />
@@ -301,23 +298,21 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
                   <Checkbox
                     key={choice.id}
                     label={choice.label}
-                    description={subject.administered ? "No longer allowed for this account. Remove it to issue this key." : "No longer offered to you. Remove it to issue this key."}
+                    description={subject.administered ? "No longer allowed; untick it to issue." : "No longer offered; untick it to issue."}
                     checked
                     onChange={(event) => update(toggleAccessKeyType(draft, choice.id, event.target.checked, offered))}
                   />
                 ))}
                 {subject.administered && notOffered.length ? (
-                  <p className="wb-field-hint">Not offered, because {ownerName} is not allowed them: {notOffered.map((type) => type.displayName).join(", ")}. <AppLink className="wb-link" href={paths.principal(subject.principalId)}>Open the Access key types setting on the Overview tab</AppLink></p>
-                ) : (
-                  <p className="wb-field-hint">{subject.administered ? "Choose one or more." : "Choose one or more. Kinds of access you cannot use are not shown."}</p>
-                )}
+                  <p className="wb-field-hint">Not allowed for {ownerName}: {notOffered.map((type) => type.displayName).join(", ")}. <AppLink className="wb-link" href={paths.principal(subject.principalId)}>Change on Overview</AppLink></p>
+                ) : null}
               </fieldset>
             </Card>
-            <Card title="Details" subtitle="Name the key and choose how long it lasts.">
+            <Card title="Details">
               <div className="pt-card-body">
                 <div className="pt-token-details-row">
                   <div id={fieldId("name")}>
-                    <Field label="Name" hint={subject.administered ? "Where the key runs, for example “ci-cache” or “eval-notebook”." : "Where the key runs, for example “laptop-models” or “eval-notebook”."}>
+                    <Field label="Name" hint="Where it runs, for example “eval-notebook”.">
                       <Input value={draft.name} onChange={(event) => update({ ...draft, name: event.target.value })} required disabled={pending} autoFocus />
                     </Field>
                   </div>
@@ -331,13 +326,12 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
                   <div className="wb-field">
                     <span className="wb-field-label">Owner</span>
                     <p className="pt-key-value">{ownerName}</p>
-                    <div className="wb-field-hint">The key will belong to this account, and services will know it as {usernameLine}. It is shown once, when it is issued; pass it on yourself.</div>
+                    <div className="wb-field-hint">Shown once, when issued; pass it on yourself.</div>
                   </div>
                 ) : (
                   <div className="wb-field">
                     <span className="wb-field-label">Username</span>
                     <p className="pt-key-value wb-mono">{username}</p>
-                    <div className="wb-field-hint">Resolving services know you by this name and record what the key is used for under it. It is set on your account.</div>
                   </div>
                 )}
                 <FormError error={error?.message ?? null} />
@@ -354,13 +348,12 @@ function AccessKeyEditor({ context, unavailable }: { context: IssueContext; unav
                   { label: "Lifetime", value: selectedLifetime === null ? <span className="wb-muted">Not chosen</span> : accessKeyLifetimeLabel(selectedLifetime) },
                   { label: "Username", value: usernameLine }
                 ]} />
-                <p className="pt-prose">An access key is fixed once issued; issue a replacement to change it.</p>
               </div>
             </Card>
           </aside>
         </div>
       </Main>
-      <DiscardChangesDialog blocker={blocker} open={blocker.state === "blocked" && !pending}><p>Your access key has not been issued.</p></DiscardChangesDialog>
+      <DiscardChangesDialog blocker={blocker} open={blocker.state === "blocked" && !pending} />
     </PortalPage>
   );
 }

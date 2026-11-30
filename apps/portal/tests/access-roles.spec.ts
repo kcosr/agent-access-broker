@@ -100,10 +100,10 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   await expect(page.getByRole("navigation", { name: "Admin", exact: true }).getByRole("link")).toHaveText(["Policies", "Principals", "Catalog", "Audit"]);
   await expect(page.getByRole("link", { name: "Create grant", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/policies/managed-read/edit`);
-  await expect(page.getByText("This grant is read-only.", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("This grant comes from the broker configuration and cannot be edited here.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Save grant", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
-  await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
+  await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Configured");
   // Auditors see every access path and its settings, without controls.
   const paths = page.getByRole("table", { name: "Access paths", exact: true });
   await expect(paths.getByRole("row")).toHaveCount(3);
@@ -145,10 +145,10 @@ for (const { role, identityAuthority } of [
     await expect(enrollment).toBeDisabled();
     if (identityAuthority === "managed") {
       await expect(enrollment).toBeChecked();
-      await expect(page.getByText("Enrollment is paused while this group is disabled.", { exact: false })).toBeVisible();
+      await expect(page.getByText("Paused while the group is disabled.", { exact: false })).toBeVisible();
     } else {
       await expect(enrollment).not.toBeChecked();
-      await expect(page.getByText("Group writes are unavailable while identity authority is toml.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Read-only: identity authority is toml.", { exact: true })).toBeVisible();
     }
     expect(model.mutations).toEqual([]);
   });
@@ -163,8 +163,11 @@ test("mapped groups explain durable local membership when Microsoft enrollment i
   await page.route("**/v1/admin/groups/onboarding/external-group-bindings", (route) => route.fulfill({ json: envelope([
     { bindingId: "mapping", externalGroupId: "00000000-0000-0000-0000-000000000123", groupId: "onboarding", status: "active", createdAt: "2026-10-20T00:00:00Z", createdBy: "admin", updatedAt: "2026-10-20T00:00:00Z", updatedBy: "admin" }
   ]) }));
+  await page.goto(`${baseUrl}/ui/admin/groups/onboarding`);
+  const enrollment = page.getByRole("checkbox", { name: "Automatically add new Microsoft users", exact: true });
+  await expect(enrollment).toBeChecked();
+  await expect(enrollment).toHaveAccessibleDescription("Adds new accounts at their first Microsoft sign-in; membership stays after Microsoft membership ends.");
   await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
-  await expect(page.getByText("That local membership survives loss or expiry of Microsoft group membership.", { exact: false })).toBeVisible();
   await expect(page.getByRole("table", { name: "Microsoft group mappings", exact: true })).toContainText("00000000-0000-0000-0000-000000000123");
 });
 
@@ -219,7 +222,7 @@ test("identity pause works without inventory and a stale gate refreshes without 
   await expect(identity.getByRole("button", { name: "Resume identity access", exact: true })).toBeVisible();
   expect(writes).toEqual([{ paused: true, expectedVersion: 4 }, { paused: true, expectedVersion: 5 }]);
   await expect(inventory).toContainText("Not configured");
-  await expect(identity).toContainText("Issued Broker tokens and browser sign-in remain available.");
+  await expect(identity).toContainText("Pauses every path below; issued tokens and sign-in keep working.");
 });
 
 test("username bindings preserve exact names, namespace availability, read-only creation and version checks", async ({ page }) => {
@@ -267,11 +270,11 @@ test("username bindings preserve exact names, namespace availability, read-only 
   await expect(paths.getByRole("row")).toHaveCount(2);
   await expect(identity.getByText("No username bindings.", { exact: true })).toBeVisible();
   // Without an approved application nothing about applications is shown.
-  await expect(identity.getByText(/An application the person approved/)).toHaveCount(0);
+  await expect(paths.getByRole("row", { name: /Application ·/ })).toHaveCount(0);
   // The create fields are their own titled form below the table, not settings of the table.
   await expect(identity.getByRole("heading", { name: "Add username binding", exact: true, level: 4 })).toBeVisible();
   const create = identity.getByRole("form", { name: "Add username binding", exact: true });
-  await expect(create).toHaveAccessibleDescription("Trusted callers configured with the namespace can then attest this person on HTTP MCP by presenting the exact username.");
+  await expect(create.getByRole("option", { name: "managed_linux (direct, forwarded)", exact: true })).toBeAttached();
   await expect(create.getByRole("button")).toHaveText(["Add binding"]);
   await create.getByLabel("Identity namespace", { exact: true }).selectOption("managed_linux");
   await create.getByLabel("Exact username", { exact: true }).fill(" Alice ");
@@ -333,7 +336,7 @@ test("without configured namespaces the add-binding heading explains why there i
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
   const identity = page.getByRole("region", { name: "Identity access", exact: true });
   await expect(identity.getByRole("heading", { name: "Add username binding", exact: true, level: 4 })).toBeVisible();
-  await expect(identity.getByText("No username identity namespaces are configured. Configure a trusted caller before adding a binding.", { exact: true })).toBeVisible();
+  await expect(identity.getByText("No identity namespaces are configured.", { exact: true })).toBeVisible();
   await expect(identity.getByRole("form", { name: "Add username binding", exact: true })).toHaveCount(0);
   await expect(identity.getByLabel("Exact username", { exact: true })).toHaveCount(0);
   await expect(identity.getByRole("button", { name: "Add binding", exact: true })).toHaveCount(0);
@@ -375,7 +378,7 @@ test("the identity token is the first, undeletable access path and its toggles s
   await expect(enabled).toBeChecked();
   await expect(readOnly).not.toBeChecked();
   await expect(row).toContainText("Broker tools");
-  await expect(identity).toContainText("Resolving services ignore this switch and Read-only.");
+  await expect(identity).toContainText("Resolving services ignore Broker tools and Read-only.");
   await expect(row).toContainText(/Configured[\s\S]*4$/);
   await enabled.click();
   await expect(identity.getByRole("alert")).toHaveText("Identity settings changed. Review the refreshed state before trying again.");
@@ -386,7 +389,7 @@ test("the identity token is the first, undeletable access path and its toggles s
   await enabled.click();
   await expect(enabled).not.toBeChecked();
   await expect(identity.getByRole("alert")).toHaveCount(0);
-  await expect(secret).toContainText("Broker tools is off. This setting does not stop access through resolving services.");
+  await expect(secret.getByRole("button", { name: "Reveal identity token", exact: true })).toBeEnabled();
   await readOnly.click();
   await expect(readOnly).not.toBeChecked();
   await expect(row).toContainText(/Configured[\s\S]*7$/);
@@ -459,13 +462,12 @@ test("a manager role can change when policy is file-owned and assignments cannot
     await route.fulfill({ json: envelope(target) });
   });
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
-  await expect(page.getByText("Service management assignments are available only when identity and policy are managed.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Requires managed identity and policy.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Save managed services", exact: true })).toHaveCount(0);
   await page.getByLabel("Role", { exact: true }).selectOption("auditor");
   await page.getByRole("button", { name: "Save access", exact: true }).click();
   const confirmation = page.getByRole("alertdialog", { name: "Update account access?", exact: true });
-  await expect(confirmation).toContainText("Any stored direct management assignments will be removed.");
-  await expect(confirmation).toContainText("Assignment names are unavailable while policy is file-owned.");
+  await expect(confirmation).toContainText("Any direct management assignments will be removed.");
   await confirmation.getByRole("button", { name: "Update access", exact: true }).click();
   await expect.poll(() => updated).toEqual({ role: "auditor" });
   await expect(page.getByLabel("Role", { exact: true })).toHaveValue("auditor");

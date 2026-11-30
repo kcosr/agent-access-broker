@@ -58,17 +58,17 @@ export function MicrosoftEnrollmentControls({ principal }: { principal: Principa
         { label: "Prepared", value: <><Time value={enrollment.createdAt} format="datetime" /> by {enrollment.createdBy}</> },
         { label: "Updated", value: <><Time value={enrollment.updatedAt} format="datetime" /> by {enrollment.updatedBy}</> }
       ]} />
-      <p className="pt-prose">The first matching Microsoft sign-in uses this prepared account. Profile email changes do not change this reservation. Cancel enrollment before linking an Object ID.</p>
-      {principal.status !== "active" ? <Banner tone="warning" slim>This account is disabled. Its email remains reserved, and Microsoft sign-in cannot bind it until the account is enabled.</Banner> : null}
+      <p className="pt-prose">The first matching Microsoft sign-in uses this account.</p>
+      {principal.status !== "active" ? <Banner tone="warning" slim>Microsoft sign-in can't use this account until it is enabled.</Banner> : null}
       <AdminOnly><div className="flex flex-wrap gap-2">
         <AdminButton disabled={!available} onClick={() => open({ action: "edit", enrollment })}>Edit Microsoft enrollment</AdminButton>
         <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => open({ action: "cancel", enrollment })}>Cancel Microsoft enrollment</AdminButton>
       </div></AdminOnly>
     </> : <AdminOnly>
-      <p className="pt-prose">Prepare a first Microsoft sign-in by email, or link a known Object ID below. Profile email alone does not enroll this account.</p>
+      <p className="pt-prose">Profile email alone doesn't enroll this account.</p>
       <div><AdminButton disabled={!available} onClick={() => open({ action: "create", enrollment: null })}>Prepare Microsoft sign-in</AdminButton></div>
     </AdminOnly>}
-    {!available ? <p className="pt-prose">Creating or editing Microsoft enrollment requires managed identity and an available configured Microsoft tenant.</p> : null}
+    {!available ? <p className="pt-prose">Requires managed identity and a configured Microsoft tenant.</p> : null}
     {draft ? <Modal open title={title} onClose={() => setDraft(null)} dismissible={!pending} onSubmit={() => void submit()} footer={<>
       <Button disabled={pending} onClick={() => setDraft(null)}>Close</Button>
       {conflict ? <Button pending={pending} onClick={async () => {
@@ -81,10 +81,10 @@ export function MicrosoftEnrollmentControls({ principal }: { principal: Principa
         } finally { setPending(false); }
       }}>Refresh enrollment</Button> : <AdminButton type="submit" variant={draft.action === "cancel" ? "danger" : "primary"} pending={pending} disabled={!groupWritesEnabled || (draft.action !== "cancel" && (!available || !email.trim()))}>{title}</AdminButton>}
     </>}>
-      {draft.action === "cancel" ? <p className="pt-prose">Release the reservation for {draft.enrollment.matchEmail}? Prepared account settings, groups and grants remain. Cancellation does not prevent ordinary Microsoft account creation at sign-in.</p> : <div className="wb-form-stack">
-        <p className="pt-prose">This authorizes the first matching Microsoft sign-in to use {principal.principalId}. No further approval is needed. A paused provider permits preparation; Microsoft sign-in requires it enabled.</p>
+      {draft.action === "cancel" ? <p className="pt-prose">Release the reservation for {draft.enrollment.matchEmail}? Their Microsoft sign-in may then create a separate account.</p> : <div className="wb-form-stack">
+        <p className="pt-prose">The first matching Microsoft sign-in will use {principal.principalId}, with no further approval.</p>
         <p className="pt-prose">Tenant: <span className="wb-num">{draft.enrollment?.tenantId ?? config.data?.microsoftEnrollment?.tenantId}</span></p>
-        <Field label="Microsoft match email" hint="Independent of the profile email. Use the email returned by this tenant at Microsoft sign-in.">
+        <Field label="Microsoft match email" hint="The email Microsoft returns at sign-in, not the profile email.">
           <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoFocus disabled={pending || conflict} />
         </Field>
       </div>}

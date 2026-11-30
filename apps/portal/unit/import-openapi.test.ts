@@ -26,7 +26,6 @@ describe("OpenAPI import configuration", () => {
     data.service.definition.discovery = { kind: "slot" };
     const html = renderEditor(data);
     expect(html).toContain("Anonymous upstream");
-    expect(html).toContain("No upstream credential is sent");
     expect(html).toContain("Definition authentication");
     expect(html).not.toContain("Shared service credential");
     expect(html).not.toContain("Personal credentials for each user");
@@ -78,14 +77,13 @@ describe("OpenAPI import configuration", () => {
     expect(settings).toEqual(stored);
     expect(settings).not.toHaveProperty("definitionAuthKind");
     expect(openApiConnectionSettings(stored, true, { source: "url", definitionUrl: stored.definitionUrl, definitionAuthKind: "none", definitionAuthHeader: "", securityScheme: stored.securityScheme }, "static")).toEqual(stored);
-    expect(renderEditor(fixture())).toContain("removes stored execution and discovery credentials");
+    expect(renderEditor(fixture())).toContain("Changing these settings deletes stored credentials; remove personal credentials first.");
   });
   test("public document onboarding separates API and document destinations and omits OAuth", () => {
     const html = renderEditor();
     expect(html).toContain("API base URL");
     expect(html).toContain("OpenAPI / Swagger definition URL");
     expect(html).toContain("Public document (no credentials)");
-    expect(html).toContain("Loading this document sends no credentials");
     expect(html).not.toContain("OAuth connection");
     expect(html).not.toContain("Separate transport bearer");
     expect(html).not.toContain("HTTP MCP");
@@ -98,7 +96,7 @@ describe("OpenAPI import configuration", () => {
     data.service.definition.discovery = { kind: "slot" };
     const html = renderEditor(data);
     expect(html).toContain("X-Document-Token");
-    expect(html).toContain("It only reads the definition document");
+    expect(html).toContain("Set the discovery credential after saving.");
     expect(html).toContain("Credential delivery: Authorization: Bearer");
   });
   test("scheme selection permits only supported modes and updates delivery for both owner modes", () => {
@@ -112,11 +110,11 @@ describe("OpenAPI import configuration", () => {
   test("accepting any action fixes document settings and API token delivery", () => {
     const data = fixture();
     const draft = renderEditor(data);
-    expect(draft).not.toContain("The definition settings and credential delivery are fixed");
+    expect(draft).not.toContain("Fixed after accepting actions.");
     expect(draft.match(/<input[^>]*value="https:\/\/docs.example.test\/openapi.json"[^>]*>/)?.[0]).not.toContain('disabled=""');
     data.service.actions.push({ definition: data.preview!.manifest.tools[0].definition, status: "retired", version: 1, definitionHash: "hash" });
     const accepted = renderEditor(data);
-    expect(accepted).toContain("The definition settings and credential delivery are fixed");
+    expect(accepted).toContain("Fixed after accepting actions.");
     expect(accepted.match(/<input[^>]*value="https:\/\/docs.example.test\/openapi.json"[^>]*>/)?.[0]).toContain('disabled=""');
     expect(renderEditor(data, [])).toContain("Actions/tools (unavailable)");
   });
@@ -152,7 +150,7 @@ describe("OpenAPI import configuration", () => {
     expect(html).toContain("Current service-specific MCP");
     expect(html).toContain("Ready");
     expect(html).toContain("Provisional service-specific MCP warning for read");
-    expect(html).toContain("do not prevent acceptance or aggregate MCP use");
+    expect(html).toContain("These name warnings don&#x27;t block acceptance.");
     expect(html).toContain('aria-label="Accept read"');
     const diagnostics = renderToStaticMarkup(createElement(ScopedMcpStatus, { value: { ready: false, issues: [{ code: "duplicate_name", actions: ["one", "two"] }], truncated: true } }));
     expect(diagnostics).toContain("Multiple actions use the same tool name.");
@@ -166,7 +164,7 @@ describe("OpenAPI import configuration", () => {
     data.service.actions.push({ definition: data.preview!.manifest.tools[0].definition, status: "quarantined", version: 1, definitionHash: "hash" });
     const html = renderEditor(data);
     expect(html).toContain("Credential delivery: X-Original-Key.");
-    expect(html).toContain("The discovered scheme now uses different credential delivery");
+    expect(html).toContain("The scheme&#x27;s delivery changed; create a new service to use it.");
   });
 });
 

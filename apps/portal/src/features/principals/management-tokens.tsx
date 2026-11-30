@@ -103,9 +103,7 @@ export function ManagementTokens({ principal, tokens }: { principal: PrincipalDe
         }
         rowDim={(token) => tokenStatus(token) !== "Active"}
         empty={
-          <EmptyState compact icon="ticket" title="No management tokens">
-            A setup token lets the user's CLI manage their own credentials and issue agent tokens; an admin token calls admin APIs.
-          </EmptyState>
+          <EmptyState compact icon="ticket" title="No management tokens" />
         }
         bleed
       />

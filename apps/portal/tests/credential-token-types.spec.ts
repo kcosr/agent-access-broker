@@ -270,7 +270,7 @@ test("people and administrators choose among a connection's token types, and an 
   expect(list.retained).toEqual([expect.objectContaining({ credentialId: basic!.credentialId, service: "gitlab_git", name: "default", profile: "git-bearer-token", label: null })]);
   await notUsed.getByRole("link", { name: "gitlab_git/default", exact: true }).click();
   const retainedDrawer = page.getByRole("complementary", { name: "gitlab_git/default credential", exact: true });
-  await expect(retainedDrawer).toContainText("its connection no longer accepts its token type from this account");
+  await expect(retainedDrawer).toContainText("No service uses it now. It is used again, without re-entry, if its connection accepts it again.");
   await expect(retainedDrawer.getByRole("definition").filter({ hasText: "git-bearer-token" })).toHaveText("git-bearer-token");
   // With one accepted type, the form has nothing to choose.
   await gitRow.getByRole("link", { name: "GitLab Git", exact: true }).click();

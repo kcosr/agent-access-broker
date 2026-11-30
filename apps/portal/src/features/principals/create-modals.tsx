@@ -65,10 +65,10 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
       title={title}
       description={
         serviceAccount
-          ? "Service accounts are noninteractive: no passwords, Microsoft login, browser sessions, setup tokens, or admin tokens."
+          ? "Service accounts can't sign in."
           : localAccount
-            ? "Create a user with a separate broker username and temporary password."
-            : "Prepare access for a user before their first Microsoft sign-in. Creating the account approves their first matching sign-in."
+            ? undefined
+            : "Their first matching Microsoft sign-in is approved automatically."
       }
       onClose={onClose}
       dismissible={!pending}
@@ -91,20 +91,20 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
           onChange={(event) => { setLocalAccount(event.target.checked); setAcknowledged(false); setError(null); }}
         /> : null}
         {enrollMicrosoft ? <>
-          {!microsoftAvailable ? <Banner tone="warning" slim>Microsoft account creation requires managed identity and a configured Microsoft tenant. You can explicitly choose a local account instead.</Banner> : null}
-          <Field label="Microsoft email" hint="Use the email address on the user's Microsoft account.">
+          {!microsoftAvailable ? <Banner tone="warning" slim>Requires managed identity and a configured Microsoft tenant.</Banner> : null}
+          <Field label="Microsoft email">
             <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoFocus />
           </Field>
-        </> : <Field label={serviceAccount ? "Principal ID" : "Username"} hint={serviceAccount ? "The stable identifier. It cannot be changed later." : "Used for local sign-in. It cannot be changed later."}>
+        </> : <Field label={serviceAccount ? "Principal ID" : "Username"} hint="Can't be changed later.">
           <Input mono value={principalId} onChange={(event) => setPrincipalId(event.target.value)} required autoFocus autoComplete="off" spellCheck={false} />
         </Field>}
-        <Field label="Display name" optional hint={enrollMicrosoft ? "Microsoft sign-in refreshes this name from the Microsoft account." : undefined}>
+        <Field label="Display name" optional hint={enrollMicrosoft ? "Microsoft sign-in may overwrite this." : undefined}>
           <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
         </Field>
         {!enrollMicrosoft ? <Field label="Email" optional>
           <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} />
         </Field> : null}
-        <Field label="Groups" optional hint={groupWritesEnabled ? undefined : `Group changes are unavailable while identity authority is ${identityAuthority}.`}>
+        <Field label="Groups" optional hint={groupWritesEnabled ? undefined : `Read-only: identity authority is ${identityAuthority}.`}>
           <Combobox
             multiple
             value={memberOf}
@@ -125,7 +125,6 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
             <Checkbox label="Self-service enabled" description="Manage personal tokens, credentials, connections and activity." checked={selfServiceEnabled} onChange={(event) => setSelfServiceEnabled(event.target.checked)} />
           </>
         ) : null}
-        {serviceAccount ? <p className="pt-prose">Self-issuance is unavailable for service accounts. Administrators can issue their agent tokens.</p> : null}
         <FormError error={error} />
       </div>
     </Modal>
@@ -175,9 +174,7 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
     >
       <div className="wb-form-stack">
         {!groupWritesEnabled ? (
-          <Banner tone="warning" slim>
-            Group writes are unavailable while identity authority is {identityAuthority}.
-          </Banner>
+          <Banner tone="warning" slim>Read-only: identity authority is {identityAuthority}.</Banner>
         ) : null}
         <Field label="Group ID">
           <Input mono value={groupId} onChange={(event) => setGroupId(event.target.value)} required autoFocus autoComplete="off" spellCheck={false} />
@@ -188,7 +185,7 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
         <Field label="Description" optional>
           <Textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={3} />
         </Field>
-        {groupWritesEnabled ? <Field label="Agent token issuance" hint="Disabled does not override another group’s permission. An explicit account setting wins."><TokenIssuanceControls group value={agentTokenIssuance} onChange={(value) => setAgentTokenIssuance(value as GroupAgentTokenIssuanceSetting)} registry={registry} /></Field> : <p className="pt-prose">Group token issuance is unavailable under {identityAuthority} identity authority.</p>}
+        {groupWritesEnabled ? <Field label="Agent token issuance" hint="Disabled doesn't block permission from other groups."><TokenIssuanceControls group value={agentTokenIssuance} onChange={(value) => setAgentTokenIssuance(value as GroupAgentTokenIssuanceSetting)} registry={registry} /></Field> : null}
         <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled} />
         <FormError error={error} />
       </div>

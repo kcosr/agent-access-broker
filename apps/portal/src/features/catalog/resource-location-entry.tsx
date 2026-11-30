@@ -14,7 +14,7 @@ export function ResourceLocationEntry({ url, choice, hints, service, disabled, i
   onChoice: (value: PageCoverage) => void;
 }) {
   return <div className="flex flex-col gap-3">
-    <Field label="Location URL" hint="Paste a supported Confluence space, page, folder or blog URL. Saving does not check existence or permissions." error={issue}>
+    <Field label="Location URL" hint="Saving doesn't check that it exists or is accessible." error={issue}>
       <Input value={url} disabled={disabled} spellCheck={false} onChange={(event) => onUrl(event.target.value)} placeholder={service ? `https://${service.siteHost}/wiki/spaces/ENG/pages/12345` : "Paste a Confluence location URL"} />
     </Field>
     {service ? <p className="pt-prose wb-small">Site: {service.siteHost}</p> : null}
@@ -28,7 +28,7 @@ export function ResourceLocationEntry({ url, choice, hints, service, disabled, i
       : hints?.kind === "space" ? <div className="flex flex-col gap-2">
         <p>Entire {hints.spaceKey} space</p>
         <p>Space key to save: <strong>{hints.spaceKey}</strong></p>
-        <p className="pt-prose wb-small">Browser URLs may contain aliases. Enter the canonical key using By space key.</p>
+        <p className="pt-prose wb-small">If the URL uses an alias, use By space key.</p>
       </div> : null}
     {hints?.rootId ? <p className="pt-prose wb-small">{hints.kind === "blog" ? "Blog post" : hints.kind === "folder" ? "Folder" : "Page"} ID: {hints.rootId}</p> : null}
   </div>;

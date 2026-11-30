@@ -52,7 +52,7 @@ export function useAccessKeyActions(subject: AccountSubject) {
     function confirmRevoke(key: Pick<AccessKeyView, "keyId" | "name">) {
       confirm({
         title: "Revoke access key?",
-        body: `Revoke ${key.name}? Tools using this access key lose access immediately. This cannot be undone.`,
+        body: `Tools using ${key.name} lose access at once. This can’t be undone.`,
         confirmLabel: "Revoke access key",
         onConfirm: () => revoke(key)
       });

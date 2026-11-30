@@ -323,7 +323,7 @@ test("My access shows names, effects and the repository input when the default c
   await expect(search).toHaveValue("");
   await expect(page).not.toHaveURL(/[?&](effect|context|service|q)=/);
   await contexts.getByRole("radio", { name: "sandbox", exact: true }).check();
-  await expect(page.getByText("No services or actions are available in sandbox.", { exact: true })).toBeVisible();
+  await expect(page.getByText("No access yet", { exact: true })).toBeVisible();
   await expect(page.getByText("No matching access", { exact: true })).toHaveCount(0);
   await expect(read).toHaveAccessibleDescription("0");
   await expect(write).toHaveAccessibleDescription("0");

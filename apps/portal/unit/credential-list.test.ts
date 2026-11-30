@@ -94,21 +94,21 @@ describe("the Credentials list", () => {
     expect(columnHeaders(html)).toEqual(["Status", "Connection", "Used by", "Method", "Verified", "Row actions"]);
     const metricsRow = tableRow(html, "oauth:metrics");
     const gitlabRow = tableRow(html, "oauth:gitlab");
-    for (const absent of ["Server-default permissions", "Known scopes", "Reconnect requires an active grant", "Connect your account to authorize"]) {
+    for (const absent of ["Server-default permissions", "Known scopes", "Needs an active grant", "Connect your account to authorize"]) {
       expect(text(metricsRow)).not.toContain(absent);
     }
     expect(text(gitlabRow)).not.toContain("Lets agents act as your GitLab account.");
     // The disabled Reconnect button still explains why.
-    expect(metricsRow).toMatch(/<button[^>]*disabled=""[^>]*title="Reconnect requires an active grant for your personal account\. You can still disconnect this account\."/);
+    expect(metricsRow).toMatch(/<button[^>]*disabled=""[^>]*title="Needs an active grant for your account\."/);
     const details = drawer(html);
     expect(details).toContain("Server-default permissions · Known scopes: metrics.read");
-    expect(details).toContain("Reconnect requires an active grant for your personal account. You can still disconnect this account.");
+    expect(details).toContain("Needs an active grant for your account.");
     expect(drawer(render([gitlab("not_requested", connection("ready"))], "oauth:gitlab"))).toContain("Lets agents act as your GitLab account.");
   });
 
   test.each([
-    ["failed", "Revocation failed", "did not revoke every token of an ended connection"],
-    ["unconfirmed", "Revocation unconfirmed", "token renewal&#x27;s outcome was lost for an ended connection"]
+    ["failed", "Revocation failed", "Revoke the broker&#x27;s access at the provider"],
+    ["unconfirmed", "Revocation unconfirmed", "The provider may still hold a token."]
   ] as const)("shows a %s remote revocation beside a ready connection's status, explained by its tooltip", (state, label, explanation) => {
     const html = render([gitlab(state, connection("ready"))]);
     const status = statusCell(tableRow(html, "oauth:gitlab"));
@@ -118,7 +118,7 @@ describe("the Credentials list", () => {
     expect(status).toContain(`${DANGER_BADGE}`);
     const badge = new RegExp(`${DANGER_BADGE}([^"]*)">${label}</span>`).exec(status);
     expect(badge?.[1]).toContain(explanation);
-    expect(badge?.[1]).toContain("The current connection keeps working, but revoking at the provider ends it too when it uses the same account; reconnect afterwards.");
+    expect(badge?.[1]).toContain("Revoking there also ends this connection if it uses the same account.");
     expect(text(tableRow(html, "oauth:gitlab"))).not.toContain(explanation);
     expect(html).toMatch(/Needs attention[\s\S]*?>1</);
   });
@@ -148,7 +148,7 @@ describe("the Credentials list", () => {
     expect(statusCell(row)).not.toContain("wb-badge");
     expect(row).not.toContain("Revocation");
     expect(row).not.toContain("Revoked at provider");
-    if (label) expect(drawer(html)).toContain(`${label}.`);
+    if (label) expect(drawer(html)).toContain(label);
     expect(html).toMatch(/Needs attention[\s\S]*?>0</);
   });
 });

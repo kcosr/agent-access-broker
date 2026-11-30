@@ -163,7 +163,7 @@ async function setCredential(page: Page, purpose: "execution" | "discovery", val
   const dialog = page.getByRole("dialog", { name: `Set ${purpose} credential`, exact: true });
   await dialog.getByLabel("Username", { exact: true }).fill(value.username);
   await dialog.getByLabel("Password or API token", { exact: true }).fill(value.token);
-  await expect(dialog.getByText("Enter the username and password or API token exactly, including spaces.", { exact: false })).toBeVisible();
+  await expect(dialog.getByText("Enter values exactly; spaces count.", { exact: false })).toBeVisible();
   await dialog.getByRole("button", { name: "Save credential", exact: true }).click();
   await expect(dialog).not.toBeVisible();
 }

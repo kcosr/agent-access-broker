@@ -74,9 +74,7 @@ export function NotFoundPage() {
                 Go to the portal home
               </Button>
             }
-          >
-            The page does not exist, or your role cannot open it.
-          </EmptyState>
+          />
         </List>
       </Main>
     </PortalPage>
