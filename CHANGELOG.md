@@ -861,6 +861,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Concurrent managed-store initializers wait for a transient SQLite WAL lock
+  instead of failing during startup.
+
 - **A Broker secret pasted as a principal, group or token ID is no longer
   audited or echoed.** Management routes refuse a principal or group ID from
   the path or body that starts with the reserved prefix `aab_` and names no
