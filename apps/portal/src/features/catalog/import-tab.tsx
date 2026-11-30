@@ -65,12 +65,12 @@ function deliveryLabel(binding: ImportBinding | undefined) {
 
 function discoveryText(data: ImportPreviewResult) {
   const discovery = data.service.definition.discovery;
-  if (data.service.definition.adapterKind === COMMAND_KIND) return "Discovery runs the command's describe without credentials.";
+  if (data.service.definition.adapterKind === COMMAND_KIND) return "No credentials";
   if (isOpenApiImport(data.service.definition.adapterKind) && openApiDocumentSource(data.service.definition.connectionSettings) === "upload") return "Discovery reads the stored uploaded document without a discovery credential.";
   if (discovery.kind === "anonymous") return "The public definition document is loaded without credentials.";
-  if (discovery.kind === "execution") return "Discovery uses the shared execution credential.";
-  if (discovery.kind === "slot") return "Discovery uses a separate discovery credential.";
-  return `Discovery uses the personal credentials belonging to ${discovery.principal}.`;
+  if (discovery.kind === "execution") return "Shared execution credential";
+  if (discovery.kind === "slot") return "Separate discovery credential";
+  return `Personal credentials of ${discovery.principal}`;
 }
 
 /** Whether the signed-in administrator is this draft's per-user discovery principal with a given personal mechanism. */
@@ -322,7 +322,7 @@ export function ImportTab({
               : null,
             {
               label: "Execution credentials",
-              value: anonymous ? "None; authenticated Broker callers still require service-mode grants" : definition.executionBindings.length ? definition.executionBindings.map(bindingLabel).join(", ") : <span className="wb-muted">None</span>
+              value: anonymous ? "None (anonymous upstream)" : definition.executionBindings.length ? definition.executionBindings.map(bindingLabel).join(", ") : <span className="wb-muted">None</span>
             },
             gateway ? { label: "Active credential verification", value: "Not supported by this gateway import" } : null,
             command

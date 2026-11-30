@@ -570,7 +570,6 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
           <OAuthConnectionDetails target={target} principal={subject.administered ? subject.principalId : undefined} />
         </DrawerSection>
         <UsedBy consumers={target.consumers} otherConsumers={target.otherConsumers} />
-
       </>
     );
   }

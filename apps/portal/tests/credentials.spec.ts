@@ -338,7 +338,11 @@ for (const role of ["admin", "auditor"] as const) {
     await expect(gitlab).toContainText("OAuth · Morgan upstream");
     const badge = statusCell(page, "GitLab").getByText("Revocation unconfirmed", { exact: true });
     await expect(badge).toBeVisible();
-    await expect(badge).toHaveAttribute("title", /The provider may still hold a token\. The user morgan must revoke.*Preferences › Applications › Authorized applications/);
+    await expect(badge).toHaveAttribute(
+      "title",
+      "The provider may still hold a token. morgan or a provider administrator must revoke the broker's access at the provider. " +
+        "Revoking there also ends this connection if it uses the same account."
+    );
     await expect(gitlab).not.toContainText("The provider may still hold a token.");
     await expect(row(page, "Gmail")).not.toContainText("Revocation");
     const cleanup = row(page, "GitLab Ops");

@@ -118,7 +118,7 @@ describe("administrative OAuth connections", () => {
   test.each(["failed", "unconfirmed"] as const)("words %s provider cleanup for the target user, without suggesting the admin's own account", (state) => {
     mocks.oauth = [registration("gitlab", "ready", state)];
     const html = render("admin", "oauth:gitlab");
-    expect(drawer(html)).toContain("The user morgan must revoke the broker application&#x27;s access at the provider");
+    expect(drawer(html)).toContain("morgan or a provider administrator must revoke the broker&#x27;s access at the provider.");
     expect(drawer(html)).toContain("Revoking there also ends this connection if it uses the same account.");
     expect(html).not.toContain("in your account settings");
     const notice = oauthDisconnectNotice(state, "morgan");

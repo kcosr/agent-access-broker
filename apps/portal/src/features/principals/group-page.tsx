@@ -242,7 +242,7 @@ function OverviewTab(props: TabProps) {
             </div>
           </AdminForm>
         </SettingsSection>
-        <GroupTokenIssuance key={group.groupId} group={group} enabled={groupWritesEnabled} />
+        {groupWritesEnabled ? <GroupTokenIssuance key={group.groupId} group={group} /> : null}
         <SettingsSection title="History">
           <KeyValue
             items={[
@@ -555,7 +555,7 @@ function MicrosoftTab(props: TabProps) {
   );
 }
 
-function GroupTokenIssuance({ group, enabled }: { group: GroupRecord; enabled: boolean }) {
+function GroupTokenIssuance({ group }: { group: GroupRecord }) {
   const actions = useGroupActions();
   // The access key types this group allows, while a type is configured; saved with token issuance.
   // A failed read shows its error, never choices from a stale list.
@@ -572,7 +572,7 @@ function GroupTokenIssuance({ group, enabled }: { group: GroupRecord; enabled: b
   const [error, setError] = useState<string | null>(null);
 
   return <SettingsSection title="Token issuance" description="Disabled doesn't block permission from other groups.">
-    {enabled ? <AdminForm onSubmit={async (event) => {
+    <AdminForm onSubmit={async (event) => {
       event.preventDefault();
       if (pending || policyError || keyTypeError || draft.conflicts.length || !draft.changed) return;
       setPending(true); setError(null);
@@ -608,6 +608,6 @@ function GroupTokenIssuance({ group, enabled }: { group: GroupRecord; enabled: b
       {record.isError ? <ErrorState compact title="Couldn’t refresh saved group settings" error={record.error} onRetry={() => void record.refetch()} /> : null}
       <FormError error={error} />
       <div className="wb-settings-actions"><AdminButton type="submit" variant="primary" pending={pending} disabled={!draft.changed || draft.conflicts.length > 0 || Boolean(policyError) || Boolean(keyTypeError)}>Save token issuance</AdminButton></div>
-    </AdminForm> : null}
+    </AdminForm>
   </SettingsSection>;
 }

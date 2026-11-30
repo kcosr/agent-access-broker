@@ -20,8 +20,6 @@ export const DECISION_FILTERS: { value: "" | AuditDecision; label: string; icon:
   { value: "error", label: DECISIONS.error.filterLabel, icon: DECISIONS.error.icon, tone: DECISIONS.error.tone }
 ];
 
-
-
 /** The resolved bounds of the current paging session: "from …", "from … to …", "before …", or "all time". */
 export function RangeSentence({ range }: { range: AuditSessionRange }) {
   const at = (value: string) => <Time value={value} format="datetime" />;

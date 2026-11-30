@@ -60,8 +60,8 @@ export function ManagementTokenModal({
             {
               label: "Authority",
               value: setup
-                ? "Manages this principal's own credentials within granted rights and issues agent tokens."
-                : "Calls admin management APIs while this principal stays active and keeps the admin role."
+                ? "Manages their own credentials and issues agent tokens."
+                : "Calls admin APIs while they stay an active administrator."
             }
           ]}
         />

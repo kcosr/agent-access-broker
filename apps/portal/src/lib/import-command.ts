@@ -56,7 +56,7 @@ export function credentialModesText(modes: readonly ImportOwnerMode[]): string {
 
 /** "Username and token · shared or personal", or that the command needs none. */
 export function commandCredentialText(credential: ImportServiceMetadata["credential"]): string {
-  if (!credential) return "None: grants use service mode without a stored credential";
+  if (!credential) return "None";
   return `${CREDENTIAL_KIND_LABEL[credential.kind]} · ${credential.modes.map((mode) => MODE_LABEL[mode]).join(" or ")}`;
 }
 

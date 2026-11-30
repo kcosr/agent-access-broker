@@ -79,6 +79,7 @@ test("group issuance saves independently and disabled groups retain their inacti
   model.group.status = "disabled";
   await page.goto(`${assets.baseUrl}/ui/admin/groups/readers`);
   const section = page.getByRole("region", { name: "Token issuance", exact: true });
+  await expect(section).toBeVisible();
   await expect(section).toContainText("Disabled doesn't block permission from other groups.");
   await expect(section).toContainText("Inactive while the group is disabled.");
   await expect(section.getByRole("combobox", { name: "Agent token issuance", exact: true })).toHaveValue("read_only");
@@ -96,8 +97,7 @@ test("TOML groups expose no editable or active issuance contribution", async ({ 
   await page.goto(`${assets.baseUrl}/ui/admin/groups/readers`);
   const section = page.getByRole("region", { name: "Token issuance", exact: true });
   await expect(page.getByText("Read-only: identity authority is toml.", { exact: true })).toBeVisible();
-  await expect(section.getByRole("combobox")).toHaveCount(0);
-  await expect(section.getByRole("button")).toHaveCount(0);
+  await expect(section).toHaveCount(0);
   expect(model.writes).toEqual([]);
 });
 

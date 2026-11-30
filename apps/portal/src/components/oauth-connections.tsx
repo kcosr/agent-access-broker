@@ -96,7 +96,9 @@ export function oauthAccountLabel(target: AdminOAuthConnectionTarget) {
  */
 export function oauthRemoteRevocation(target: Pick<AdminOAuthConnectionTarget, "remoteRevocation" | "connection">, principal?: string) {
   const state = target.remoteRevocation;
-  const states = principal ? remoteRevocationStates(administeredProviderCleanup(principal)) : REMOTE_REVOCATION;
+  const states = principal
+    ? remoteRevocationStates(`${principal} or a provider administrator must revoke the broker's access at the provider.`)
+    : REMOTE_REVOCATION;
   const revocation = state && state !== "not_requested" ? states[state] ?? null : null;
   if (!revocation) return null;
   if (!oauthConnected(target) || target.connection?.status !== "ready") return revocation;
@@ -260,6 +262,7 @@ export function OAuthConnectionRow({ target, connections }: { target: OAuthConne
   const unavailable = oauthConnectUnavailableMessage(target);
   const identity = oauthIdentityNote(target);
   const revocation = oauthRemoteRevocation(target);
+  const description = [oauthConnectionPermissions(target), identity, unavailable, revocation?.message].filter(Boolean).join(" ");
   return (
     <ListRow
       itemId={`oauth:${target.registration}`}
@@ -283,15 +286,7 @@ export function OAuthConnectionRow({ target, connections }: { target: OAuthConne
           ) : null}
         </>
       }
-      description={
-        <>
-          {oauthConnectionPermissions(target)}
-          {identity ? ` ${identity}` : ""}
-          {unavailable ? ` ${unavailable}` : ""}
-          {revocation?.message ? ` ${revocation.message}` : ""}
-
-        </>
-      }
+      description={description || undefined}
       side={<OAuthConnectionButtons target={target} connections={connections} />}
     />
   );

@@ -320,12 +320,12 @@ describe("command import preview", () => {
   });
 
   test("credential-free commands say so; acceptance effects summarize what changed", () => {
-    expect(commandCredentialText(null)).toContain("None");
+    expect(commandCredentialText(null)).toBe("None");
     const data = commandDiscovered();
     data.service.definition = commandDefinition([]);
     data.preview!.manifest.serviceMetadata = { ...data.preview!.manifest.serviceMetadata!, credential: null, verify: false };
     const html = renderReview(data);
-    expect(html).toContain("None: grants use service mode without a stored credential");
+    expect(html).toContain("<dt>Credential</dt><dd>None</dd>");
     expect(html).toContain("Not supported");
     expect(resourceTypeEffectsText(undefined)).toBeNull();
     expect(resourceTypeEffectsText({ deletedAttributeValues: [], droppedTypes: [] })).toBeNull();

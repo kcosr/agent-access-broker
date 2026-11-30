@@ -51,8 +51,7 @@ export function LimitsTab({ service, data, onEdit }: { service: CatalogService; 
         />
       </SettingsSection>
       {service.catalog?.surface === "gateway" || imported?.definition.adapterKind === "openapi_gateway" ? (
-        <SettingsSection title="Gateway waiting and transfer limits" description="Set in the configuration file; read-only here.">
-        </SettingsSection>
+        <SettingsSection title="Gateway waiting and transfer limits" description="Set in the configuration file; read-only here." />
       ) : null}
     </SettingsPage>
   );

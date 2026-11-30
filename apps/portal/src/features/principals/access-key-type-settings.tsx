@@ -140,7 +140,7 @@ export function GroupAccessKeyTypeChecks({ types, value, saved, disabled, onChan
             label={type.displayName}
             description={<>
               {type.description ? <span className="pt-key-type-line">{type.description}</span> : null}
-              <span className="pt-key-type-line"><span className="wb-mono">{type.id}</span></span>
+              <span className="pt-key-type-line wb-mono">{type.id}</span>
             </>}
             checked={value.allow.includes(type.id)}
             onChange={(event) => onChange(setGroupAccessKeyType(value, type.id, event.target.checked))}

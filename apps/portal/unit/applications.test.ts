@@ -11,7 +11,6 @@ import { ApplicationAccessRow } from "../src/features/principals/identity-access
 import {
   applicationAccessLevel,
   applicationAccessName,
-  applicationAccessRestricted,
   applicationAccessState,
   applicationDenialMessage,
   applicationLevelLabel,
@@ -190,7 +189,6 @@ describe("application access", () => {
     expect(applicationAccessLevel({ applicationAvailable: true, effectiveReadOnly: true })).toBe("Read-only");
     expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: false })).toBeNull();
     expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: true })).toBeNull();
-    expect([applicationAccessRestricted(access), applicationAccessRestricted({ enabled: false, readOnly: false }), applicationAccessRestricted({ enabled: true, readOnly: true })]).toEqual([false, true, true]);
     expect([liveTokenSummary(0), liveTokenSummary(1), liveTokenSummary(2)]).toEqual(["0 live tokens", "1 live token", "2 live tokens"]);
     expect(applicationAccessName(access)).toBe("Example Runner");
     expect(applicationAccessName({ applicationName: null, applicationId: "example-runner" })).toBe("example-runner");

@@ -248,7 +248,7 @@ export function GrantReferences({
       ) : null}
       {emptySections.map((section) => (
         <ListNote key={sectionKey(section)}>
-          <b>{sectionTitle(section)}</b> · {emptyReferenceText(section)}
+          <b>{sectionTitle(section)}</b> · None.
         </ListNote>
       ))}
       {manageableSections.map((section) => (
@@ -267,14 +267,6 @@ function sectionTitle(section: PolicyReferenceSection) {
       : section.kind === "direct_user"
         ? "Direct user grants"
         : section.title;
-}
-
-function emptyReferenceText(section: PolicyReferenceSection) {
-  return section.kind === "group_derived"
-    ? "None."
-    : section.kind === "direct_group"
-      ? "None."
-      : "None.";
 }
 
 /** Adds the section's subject to an existing managed grant. */

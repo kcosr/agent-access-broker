@@ -283,6 +283,7 @@ test("username bindings preserve exact names, namespace availability, read-only 
   await expect(paths.getByRole("row")).toHaveCount(2);
   await expect(identity.getByText("No username bindings.", { exact: true })).toBeVisible();
   // Without an approved application nothing about applications is shown.
+  await expect(identity.getByText("Changing or removing an application's access ends its tokens at once.", { exact: true })).toHaveCount(0);
   await expect(paths.getByRole("row", { name: /Application ·/ })).toHaveCount(0);
   // The create fields are their own titled form below the table, not settings of the table.
   await expect(identity.getByRole("heading", { name: "Add username binding", exact: true, level: 4 })).toBeVisible();

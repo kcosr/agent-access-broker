@@ -270,9 +270,9 @@ test("administrator imports the reference command, grants it, and agents invoke 
     await page.goto(`${baseUrl}/ui/admin/policies/ticketing-personal/edit`);
     const search = page.getByRole("checkbox", { name: "issue.search", exact: true });
     await expect(search).toBeChecked();
-    await expect(search).toHaveAccessibleDescription(/The command, not the Broker, must limit results to the granted resources/);
+    await expect(search).toHaveAccessibleDescription(/The Broker can't enforce resource limits for these actions/);
     await expect(page.getByRole("checkbox", { name: "issue.view", exact: true })).toHaveAccessibleDescription(/^Resources checked by: Broker\./);
-    await expect(page.getByText("The command, not the Broker, must limit results to the granted resources.", { exact: false })).toBeVisible();
+    await expect(page.getByText("The Broker can't enforce resource limits for these actions.", { exact: false })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("command-grant-editor.png") });
   });
 

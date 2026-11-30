@@ -573,7 +573,7 @@ export function ActionDrawer({ model, data }: { model: ServiceActionsModel; data
                     {checkParts.type} {checkType ? <span className="wb-mono wb-muted">{checkType.brokerType}</span> : null}
                   </>
                 ) : (
-                  <span className="wb-muted">No resource type: grants cover the whole action</span>
+                  <span className="wb-muted">None (whole action)</span>
                 )
               },
               checkParts.inputs.length ? { label: "From inputs", value: <span className="wb-mono">{checkParts.inputs.join(", ")}</span> } : null

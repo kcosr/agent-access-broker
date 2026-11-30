@@ -29,9 +29,6 @@ export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicat
   return access.applicationAvailable ? applicationLevelLabel(access.effectiveReadOnly) : null;
 }
 
-/** What that level lets the application do, for the consent page. */
-
-
 const DENIAL_MESSAGES: Record<string, string> = {
   connecting_disabled: "Connecting this application is turned off on this broker.",
   access_disabled: "An administrator disabled your access for this application.",
@@ -112,11 +109,6 @@ export function applicationLevelSummary(connect: ApplicationAccess["connect"]) {
 
 export function liveTokenSummary(count: number) {
   return `${count} live ${count === 1 ? "token" : "tokens"}`;
-}
-
-/** An administrator restricted this access; the restriction outlasts a disconnect. */
-export function applicationAccessRestricted(access: Pick<ApplicationAccess, "enabled" | "readOnly">) {
-  return !access.enabled || access.readOnly;
 }
 
 const RECONCILIATION_REASONS: Record<string, string> = {

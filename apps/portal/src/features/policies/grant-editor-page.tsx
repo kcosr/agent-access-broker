@@ -20,6 +20,7 @@ import {
   principalIdentityLabel,
   uniqueSortedOptions
 } from "../../lib/helpers";
+import { COMMAND_CHECK_CAVEAT } from "../../lib/import-command";
 import {
   Banner,
   Button,
@@ -332,8 +333,7 @@ function GrantEditor({
           </aside>
         </div>
       </Main>
-      <DiscardChangesDialog blocker={blocker}>
-      </DiscardChangesDialog>
+      <DiscardChangesDialog blocker={blocker} />
     </PortalPage>
   );
 }
@@ -508,7 +508,7 @@ function ServiceSection({ draft, catalog, readonly, lockService, update, message
         ) : null}
         {commandChecked ? (
           <p id={caveatId} className="pt-prose wb-small">
-            The command, not the Broker, must limit results to the granted resources.
+            {COMMAND_CHECK_CAVEAT}
           </p>
         ) : null}
         <Field label="Credential mode" hint="per_user uses each caller's credential; service uses the shared one.">

@@ -448,8 +448,6 @@ export function AccessDrawer({ model }: { model: AccessListModel }) {
           ]}
         />
       </DrawerSection>
-      <DrawerSection title="How this is evaluated">
-      </DrawerSection>
     </Drawer>
   );
 }

@@ -67,9 +67,9 @@ export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, no
   switch (renewal?.state) {
     case "active":
     case "retrying":
-      return { tone: "success", text: `Renew automatically while you or your agents use the Broker; ${window}` };
+      return { tone: "success", text: `Renew automatically; ${window}` };
     case "blocked":
-      return { tone: "warning", text: `Automatic renewal is blocked; ask your administrator if group access is missing; ${window}` };
+      return { tone: "warning", text: `Renewal blocked; ask your administrator if access is missing; ${window}` };
     case "sign_in_required":
     case "identity_mismatch":
       return { tone: "warning", text: `Sign in with Microsoft again to renew them; ${window}` };

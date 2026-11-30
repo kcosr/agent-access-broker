@@ -56,7 +56,9 @@ describe("gateway import configuration", () => {
     expect(html).toContain("inventory (binding unavailable)");
     expect(html).toContain("The operator binding is unavailable");
     expect(html).toContain(GATEWAY_BINDING.endpoint);
-    expect(html).toContain("Fixed after creation.");
+    const exposureId = html.match(/<label class="wb-field-label" for="([^"]+)">Exposure<\/label>/)?.[1];
+    expect(exposureId).toBeDefined();
+    expect(html).toContain(`<div class="wb-field-hint" id="${exposureId}-hint">Fixed after creation.</div>`);
     expect(html).toContain("Anonymous upstream");
     expect(html).not.toContain("Shared service credential");
     expect(html).not.toContain("Personal credentials for each user");
