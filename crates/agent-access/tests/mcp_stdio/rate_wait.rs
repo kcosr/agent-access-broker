@@ -170,6 +170,7 @@ fn assert_limits(value: &Value) {
     assert!(limits["observedAt"].is_string());
     assert_eq!(limits["invocations"]["requests"], 1);
     assert_eq!(limits["invocations"]["windowSeconds"], 1);
+    assert_eq!(limits["invocations"]["source"], "default");
     assert_eq!(limits["invocations"]["maxWaitSeconds"], 5);
     assert_eq!(limits["capacity"]["maxConcurrentRequests"], 1);
     assert_eq!(limits["capacity"]["maxConcurrentRequestsPerPrincipal"], 1);

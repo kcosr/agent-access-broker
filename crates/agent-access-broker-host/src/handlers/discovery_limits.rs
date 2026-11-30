@@ -102,7 +102,7 @@ pub(crate) async fn service_detail(
             runtime
                 .effective_invocation_limit(&principal, &service_name)
                 .await
-                .map(|effective| effective.limit())
+                .map(|effective| (effective.limit(), effective.source))
         })
     });
     let observed = limiter

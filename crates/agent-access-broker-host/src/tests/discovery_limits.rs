@@ -40,6 +40,7 @@ async fn live_detail_is_private_nonmutating_and_separate_from_static_discovery()
     );
     assert_eq!(limits["invocations"]["requests"], 2);
     assert_eq!(limits["invocations"]["windowSeconds"], 10);
+    assert_eq!(limits["invocations"]["source"], "service");
     assert_eq!(limits["invocations"]["countedRequests"], 0);
     assert_eq!(limits["invocations"]["queuedRequests"], 0);
     assert_eq!(limits["invocations"]["availableImmediately"], 2);

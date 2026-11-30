@@ -543,7 +543,7 @@ async fn an_unresolved_person_does_not_block_peer_grants_or_hard_deadlines() {
                     started.notify_one();
                     release.notified().await;
                 }
-                Ok(rate)
+                Ok((rate, InvocationLimitSource::Default))
             })
         })
     };
@@ -605,7 +605,7 @@ async fn queued_settings_failure_is_local_to_one_principal() {
                     "synthetic failed refresh",
                 ))
             } else {
-                Ok(rate)
+                Ok((rate, InvocationLimitSource::Default))
             }
         })
     });
@@ -790,7 +790,7 @@ async fn an_old_refresh_cannot_act_on_a_recreated_personal_or_service_queue() {
                     started.notify_one();
                     release.notified().await;
                 }
-                Ok(rate)
+                Ok((rate, InvocationLimitSource::Default))
             })
         })
     };
@@ -817,7 +817,7 @@ async fn an_old_refresh_cannot_act_on_a_recreated_personal_or_service_queue() {
         let reads = new_reads.clone();
         Arc::new(move || {
             reads.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(rate) })
+            Box::pin(async move { Ok((rate, InvocationLimitSource::Default)) })
         })
     };
     let new = spawn(&limiter, new);

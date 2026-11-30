@@ -962,7 +962,7 @@ impl Fixture {
                     runtime
                         .effective_invocation_limit(&owner, SERVICE)
                         .await
-                        .map(|value| value.limit())
+                        .map(|value| (value.limit(), value.source))
                 })
             });
         tokio::time::timeout(Duration::from_secs(5), async {

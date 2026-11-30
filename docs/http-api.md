@@ -346,13 +346,13 @@ configured allowances remain available even though ordinary discovery omits them
   "groups": ["agent-users"],
   "authenticated": true,
   "serviceLimits": [
-    {"service": "jira", "requests": 20, "windowSeconds": 60}
+    {"service": "jira", "requests": 20, "windowSeconds": 60, "source": "service"}
   ]
 }
 ```
 
-It does not say whether a value comes from a principal override or a default.
-It is returned for every caller that can use `/v1/me`, including browser
+Each item reports the source of its effective limit. The view is available for
+every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
 
@@ -2778,6 +2778,7 @@ runtime, so scoped clients can validate that view through detail alone. For exam
     "invocations": {
       "requests": 2,
       "windowSeconds": 10,
+      "source": "service",
       "maxWaitSeconds": 10,
       "countedRequests": 2,
       "queuedRequests": 2,
@@ -2797,6 +2798,8 @@ runtime, so scoped clients can validate that view through detail alone. For exam
 ```
 
 The personal allowance is shared across the principal's tokens and transports.
+`invocations.source` names the tier that supplied its rate, using the same
+`principal`, `service`, and `default` values as the service-limit items.
 Optional `aggregate` contains the configured shared service policy, not a usage
 counter. It is absent when that service has no aggregate cap.
 `countedRequests` is conservative rolling history and can exceed a newly lowered
@@ -3755,17 +3758,18 @@ service (provider services and gateway service names):
 
 ```json
 [
-  {"service": "gitlab_git", "requests": 100, "windowSeconds": 60, "overridden": false},
-  {"service": "jira", "requests": 10, "windowSeconds": 60, "overridden": true}
+  {"service": "gitlab_git", "requests": 100, "windowSeconds": 60, "source": "default"},
+  {"service": "jira", "requests": 10, "windowSeconds": 60, "source": "principal"}
 ]
 ```
 
-`overridden` is true when the principal's override supplies the limit. `PUT`
-accepts exactly `{"requests":N,"windowSeconds":S}`, with `requests` from 1 to
-1,000,000 and `windowSeconds` from 1 to 86,400, and returns the new effective
-item (`overridden = true`). `DELETE` accepts no body, removes the override if
-there is one, and returns the effective item that now applies (the service
-limit or default, `overridden = false`); it is idempotent. Changes apply to the
+`source` is `principal` for a principal override, `service` for a configured or
+managed imported service limit, and `default` for the configured global or
+built-in default. `PUT` accepts exactly `{"requests":N,"windowSeconds":S}`, with
+`requests` from 1 to 1,000,000 and `windowSeconds` from 1 to 86,400, and returns
+the new effective item with `source: "principal"`. `DELETE` accepts no body,
+removes the override if present, and returns the effective item with
+`source: "service"` or `source: "default"`. It is idempotent. Changes apply to the
 principal's next counted request and reforecast affected pending requests without
 a reload, including other principals' queued requests when a shared cap applies.
 A changed forecast can refuse a queued request with 429; deadlines never extend.

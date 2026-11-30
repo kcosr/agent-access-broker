@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Effective service limits report `source` instead of `overridden`.** Update
+  consumers to use `principal` for an account override, `service` for a
+  service-specific limit, and `default` for the configured or built-in default.
+  The portal's Limits tab labels these Override, Service, and Default.
+  [Service limit responses](docs/http-api.md#per-principal-overrides)
+
 - **Rich bodies now use one `{format, value}` representation, with Markdown
   preferred by default on HTTP, CLI and both MCP transports.** This changes
   responses even for callers that send no format selector. Ordinary results

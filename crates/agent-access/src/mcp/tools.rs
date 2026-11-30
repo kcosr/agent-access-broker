@@ -834,7 +834,7 @@ mod tests {
             "limits":{
                 "scope":"principal_service", "stateScope":"broker_process",
                 "instanceId":"opaque-test-instance", "observedAt":"2026-10-24T12:00:00Z",
-                "invocations":{"requests":2,"windowSeconds":10,"maxWaitSeconds":10,
+                "invocations":{"requests":2,"windowSeconds":10,"source":"service","maxWaitSeconds":10,
                     "countedRequests":2,"queuedRequests":2,"availableImmediately":0,
                     "nextAdmissionAfterSeconds":20,"nextAdmissionAt":"2026-10-24T12:00:20Z"},
                 "capacity":{"maxConcurrentRequests":100,"maxConcurrentRequestsPerPrincipal":10,"principalInFlightRequests":4}

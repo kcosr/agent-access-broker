@@ -198,6 +198,12 @@ async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_in
         runtime.config().limits.invocations.services["records"].requests,
         9
     );
+    let imported = runtime
+        .effective_invocation_limit("admin", "records")
+        .await
+        .unwrap();
+    assert_eq!((imported.requests, imported.window_seconds), (2, 10));
+    assert_eq!(imported.source, crate::InvocationLimitSource::Service);
     runtime
         .managed_store()
         .unwrap()
@@ -213,13 +219,13 @@ async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_in
         .await
         .unwrap();
     assert_eq!((personal.requests, personal.window_seconds), (3, 15));
-    assert!(personal.overridden);
+    assert_eq!(personal.source, crate::InvocationLimitSource::Principal);
     let other = runtime
         .effective_invocation_limit("admin", "other_import")
         .await
         .unwrap();
     assert_eq!((other.requests, other.window_seconds), (2, 10));
-    assert!(!other.overridden);
+    assert_eq!(other.source, crate::InvocationLimitSource::Service);
     assert_limits(&runtime, "records", 2, 10, 7);
     assert_limits(&runtime, "other_import", 2, 10, 11);
 

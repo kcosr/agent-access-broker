@@ -3203,6 +3203,72 @@ fn principal_service_limit_routes_are_admin_only_with_a_bounded_body() {
 }
 
 #[test]
+fn effective_service_limit_sources_are_documented_in_response_schemas() {
+    let mut catalog = empty_catalog(json!({}));
+    catalog.routes = http_route_specs(&crate::tests::test_resource_types())
+        .into_iter()
+        .filter(|route| {
+            matches!(route.operation.as_str(), "me" | "services.describe")
+                || route
+                    .operation
+                    .starts_with("admin.principals.service_limits.")
+        })
+        .collect();
+    assert_eq!(catalog.routes.len(), 5);
+
+    let catalog_json = serde_json::to_value(&catalog).unwrap();
+    let openapi = openapi_from_catalog(&catalog, RenderAuthMode::Omit, &[], "aab_session");
+    for (index, route) in catalog.routes.iter().enumerate() {
+        let result = &catalog_json["routes"][index]["resultSchema"];
+        let response = &openapi["paths"][&route.route][route.method.to_ascii_lowercase()]["responses"]
+            ["200"]["content"]["application/json"]["schema"];
+        if route.response_kind == ResponseKind::ManagementEnvelope {
+            assert_eq!(response["properties"]["result"], *result);
+        } else {
+            assert_eq!(response, result);
+        }
+        let item = match route.operation.as_str() {
+            "me" => &result["properties"]["serviceLimits"]["items"],
+            "services.describe" => {
+                assert_eq!(
+                    result["properties"]["limits"]["properties"]["invocations"]["properties"]["source"],
+                    invocation_limit_source_schema()
+                );
+                continue;
+            }
+            "admin.principals.service_limits.list" => &result["items"],
+            _ => result,
+        };
+        let validator = jsonschema::validator_for(item).unwrap();
+        let mut limit = json!({"service":"fake", "requests":10, "windowSeconds":60});
+        assert!(!validator.is_valid(&limit));
+        for source in ["principal", "service", "default"] {
+            limit["source"] = json!(source);
+            assert!(validator.is_valid(&limit), "{limit}");
+        }
+        limit["source"] = json!("aggregate");
+        assert!(!validator.is_valid(&limit));
+        limit["source"] = json!("service");
+        limit["overridden"] = json!(false);
+        assert!(!validator.is_valid(&limit));
+    }
+
+    let send = send_schema_from_catalog(&catalog);
+    let validator = jsonschema::validator_for(&send).unwrap();
+    let mut request = json!({
+        "version": SEND_SCHEMA_VERSION,
+        "kind": "http",
+        "method": "PUT",
+        "route": "/v1/admin/principals/{principal}/service-limits/{service}",
+        "pathParams": {"principal": "alice", "service": "fake"},
+        "body": {"requests": 10, "windowSeconds": 60}
+    });
+    assert!(validator.is_valid(&request));
+    request["body"]["source"] = json!("principal");
+    assert!(!validator.is_valid(&request));
+}
+
+#[test]
 fn audit_query_routes_have_catalog_openapi_and_send_parity() {
     let routes = http_route_specs(&crate::tests::test_resource_types());
     let expected = [

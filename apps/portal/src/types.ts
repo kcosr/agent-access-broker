@@ -587,16 +587,17 @@ export type IdentitySummary = {
   brokerToken?: { readOnly: boolean };
 };
 
-/** The limit a caller sees for one visible service on `/v1/me`; no default/override distinction. */
-export type SelfServiceLimit = {
+/** The effective per-principal invocation limit for one service. */
+export type ServiceLimit = {
   service: string;
   requests: number;
   windowSeconds: number;
+  source: "principal" | "service" | "default";
 };
 
 /** `GET /v1/me`: the caller's identity summary plus their per-service invocation limits. */
 export type MeResult = IdentitySummary & {
-  serviceLimits: SelfServiceLimit[];
+  serviceLimits: ServiceLimit[];
   /** Present when the caller's principal has a Microsoft login method. */
   microsoftMembership?: MicrosoftMembership;
 };
@@ -626,12 +627,6 @@ export type MicrosoftMembership = {
   /** When the current Microsoft group evidence expires; null when there is none. */
   validUntil: string | null;
   renewal: MicrosoftMembershipRenewal | null;
-};
-
-/** Admin view of a principal's effective limit for one configured service. */
-export type ServiceLimit = SelfServiceLimit & {
-  /** True when the principal has a managed-store override for this service. */
-  overridden: boolean;
 };
 
 export type ServiceLimitInput = {

@@ -340,9 +340,27 @@ pub fn helper_result_schema(helper: HelperKind) -> Value {
             }},
             "availability": availability_schema(),
             "scopedMcpReady": {"type": "boolean"},
-            "limits": {"type": "object", "description": "The caller's live invocation limits; absent for anonymous callers."}
+            "limits": service_detail_limits_schema()
         }, "required": ["service", "displayName", "surface", "credentialVerificationSupported", "scopeTypes", "actions", "availability"]}),
     }
+}
+
+/// The limits shared by REST and MCP service detail.
+pub(crate) fn service_detail_limits_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "The caller's live invocation limits; absent for anonymous callers.",
+        "additionalProperties": true,
+        "required": ["invocations"],
+        "properties": {
+            "invocations": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["source"],
+                "properties": {"source": crate::api::invocation_limit_source_schema()}
+            }
+        }
+    })
 }
 
 /// The MCP `outputSchema` of a discovery helper on the `mode` transport.

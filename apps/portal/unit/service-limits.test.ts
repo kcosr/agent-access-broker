@@ -111,13 +111,15 @@ describe("service limit form", () => {
 
   test("replaces a row with the returned item and keeps rows sorted", () => {
     const limits: ServiceLimit[] = [
-      { service: "confluence", requests: 100, windowSeconds: 60, overridden: false },
-      { service: "jira", requests: 100, windowSeconds: 60, overridden: false },
+      { service: "confluence", requests: 100, windowSeconds: 60, source: "service" },
+      { service: "jira", requests: 100, windowSeconds: 60, source: "default" },
     ];
-    const override: ServiceLimit = { service: "jira", requests: 10, windowSeconds: 90, overridden: true };
-    expect(replaceServiceLimit(limits, override)).toEqual([limits[0], override]);
-    expect(limits[1].overridden).toBe(false);
-    const added: ServiceLimit = { service: "gitlab_git", requests: 5, windowSeconds: 60, overridden: true };
+    const override: ServiceLimit = { service: "confluence", requests: 10, windowSeconds: 90, source: "principal" };
+    const overriddenLimits = replaceServiceLimit(limits, override);
+    expect(overriddenLimits).toEqual([override, limits[1]]);
+    expect(limits[0].source).toBe("service");
+    expect(replaceServiceLimit(overriddenLimits, limits[0])).toEqual(limits);
+    const added: ServiceLimit = { service: "gitlab_git", requests: 5, windowSeconds: 60, source: "principal" };
     expect(replaceServiceLimit(limits, added).map((limit) => limit.service)).toEqual(["confluence", "gitlab_git", "jira"]);
   });
 });

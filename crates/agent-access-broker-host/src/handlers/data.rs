@@ -7,10 +7,10 @@ use crate::handlers::common::{
 use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
-    BrokerResponse, ErrorBody, ExecutionContext, GovernedIdentityFailureContext,
-    GovernedOperationContext, IdentityContext, IdentitySummary, InvokeRequest, OperationContext,
-    ResourceAccessQuery, ResponseEnvelope, SourceContext, new_broker_request_id,
-    upload_spool_file_prefix,
+    BrokerResponse, EffectiveInvocationLimit, ErrorBody, ExecutionContext,
+    GovernedIdentityFailureContext, GovernedOperationContext, IdentityContext, IdentitySummary,
+    InvokeRequest, OperationContext, ResourceAccessQuery, ResponseEnvelope, SourceContext,
+    new_broker_request_id, upload_spool_file_prefix,
 };
 use agent_access_provider::{
     BrokerBodyPart, BrokerBodyPartSpec, Decision, ProviderError, ProviderReason,
@@ -156,7 +156,7 @@ pub(crate) async fn me(
 struct MeResponse {
     #[serde(flatten)]
     identity: IdentitySummary,
-    service_limits: Vec<SelfServiceLimit>,
+    service_limits: Vec<EffectiveInvocationLimit>,
     /// Present for a caller whose principal has a Microsoft login method.
     #[serde(skip_serializing_if = "Option::is_none")]
     microsoft_membership: Option<MeMicrosoftMembership>,
@@ -201,16 +201,6 @@ async fn me_microsoft_membership(
     }))
 }
 
-/// One `serviceLimits` item. Deliberately omits whether the value is a
-/// principal override or a default.
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SelfServiceLimit {
-    service: String,
-    requests: u32,
-    window_seconds: u32,
-}
-
 /// Effective limits for policy-visible invoke and gateway services under this
 /// request's identity, agent-token caveats, grants, and execution context.
 /// `/v1/me` never requires an execution context, so a missing,
@@ -219,7 +209,7 @@ async fn me_service_limits(
     snapshot: &RuntimeSnapshot,
     identity: &IdentityContext,
     headers: &HeaderMap,
-) -> Result<Vec<SelfServiceLimit>, ProviderError> {
+) -> Result<Vec<EffectiveInvocationLimit>, ProviderError> {
     let Ok(execution_context) = snapshot.resolve_execution_context(headers) else {
         return Ok(Vec::new());
     };
@@ -245,11 +235,6 @@ async fn me_service_limits(
         .await?
         .into_iter()
         .filter(|limit| visible.contains(&limit.service))
-        .map(|limit| SelfServiceLimit {
-            service: limit.service,
-            requests: limit.requests,
-            window_seconds: limit.window_seconds,
-        })
         .collect())
 }
 

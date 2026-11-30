@@ -232,8 +232,8 @@ pub struct HttpRouteSpec {
     /// projection names the session as its security.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_session_only: bool,
-    /// The typed `result` of a successful management envelope, when the
-    /// route documents one.
+    /// The typed `result` of a successful management envelope or the full
+    /// raw JSON success body, when the route documents one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_schema: Option<Value>,
 }
@@ -979,7 +979,7 @@ pub fn route_path_params(route: &str) -> Vec<RouteParamSpec> {
 }
 
 fn discovery_route_specs() -> Vec<HttpRouteSpec> {
-    vec![
+    let mut routes = vec![
         get_route(
             "/v1/me",
             "me",
@@ -1068,7 +1068,31 @@ fn discovery_route_specs() -> Vec<HttpRouteSpec> {
                 },
             ],
         ),
-    ]
+    ];
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/me",
+        json!({
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["serviceLimits"],
+            "properties": {
+                "serviceLimits": { "type": "array", "items": effective_service_limit_schema() }
+            }
+        }),
+    );
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/services/{service}",
+        json!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {"limits": crate::output_schema::service_detail_limits_schema()}
+        }),
+    );
+    routes
 }
 
 fn discovery_route(
@@ -1127,6 +1151,7 @@ fn route_response_schema(route: &HttpRouteSpec, resource_type_ids: &[String]) ->
                 schema["properties"] = json!({ "result": result });
                 schema
             }
+            (Some(result), ResponseKind::RawJson) => result.clone(),
             _ => envelope_schema(route.response_kind),
         },
     }
@@ -2874,6 +2899,12 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
             }
             "admin.groups.create" | "admin.groups.patch" => Some(group_record_schema(false)),
             "admin.groups.inspect" => Some(group_record_schema(true)),
+            "admin.principals.service_limits.list" => {
+                Some(json!({"type":"array", "items":effective_service_limit_schema()}))
+            }
+            "admin.principals.service_limits.set" | "admin.principals.service_limits.clear" => {
+                Some(effective_service_limit_schema())
+            }
             "admin.principals.login_methods.oidc.microsoft.enrollment.inspect" => Some(json!({
                 "anyOf": [microsoft_enrollment_record_schema(), {"type":"null"}]
             })),
@@ -3232,6 +3263,22 @@ fn service_limit_put_body_schema() -> Value {
                 "maximum": crate::INVOCATION_LIMIT_MAX_WINDOW_SECONDS
             }
         }
+    })
+}
+
+fn effective_service_limit_schema() -> Value {
+    let mut schema = service_limit_put_body_schema();
+    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
+    schema["properties"]["service"] = service_name_schema();
+    schema["properties"]["source"] = invocation_limit_source_schema();
+    schema
+}
+
+pub(crate) fn invocation_limit_source_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["principal", "service", "default"],
+        "description": "The principal override, the configured or imported service limit, or the configured or built-in default."
     })
 }
 

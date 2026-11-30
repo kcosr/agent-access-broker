@@ -1494,12 +1494,13 @@ of a user's or service account's page under Admin > Principals, with
 `agent-access admin principals service-limits list|set|clear`, or through
 `/v1/admin/principals/{principal}/service-limits[/{service}]` (see
 [HTTP API](http-api.md#per-principal-overrides)). Each listing shows the
-effective limit for every configured service and whether an override supplies
-it; writes are audited as `admin.principals.service_limits.set` and `.clear`
+effective limit for every configured service and its `source` (`principal`,
+`service`, or `default`). Writes are audited as
+`admin.principals.service_limits.set` and `.clear`
 with the target principal, service, and new values. These routes and commands
 return `input_invalid` under TOML identity authority. Users see their own
-effective limits, without the override distinction, on the portal Account page
-and in `GET /v1/me` `serviceLimits` (`agent-access auth status`).
+effective rates on the portal Account page. `GET /v1/me` `serviceLimits`
+(`agent-access auth status`) reports the effective rates and their sources.
 
 ```bash
 agent-access admin principals service-limits list alice

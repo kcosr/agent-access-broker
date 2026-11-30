@@ -591,6 +591,7 @@ async fn managed_limit_change_wakes_queued_requests_without_waiting_for_window_e
     drop(invalid);
     let unchanged = queued(&fixture.app, "X-Agent-Token", &fixture.agent_tokens[0], 1).await;
     assert_eq!(unchanged["limits"]["invocations"]["requests"], 1);
+    assert_eq!(unchanged["limits"]["invocations"]["source"], "service");
     assert_eq!(unchanged["limits"]["invocations"]["countedRequests"], 1);
     let response = authed_json_request(
         fixture.app.clone(),
@@ -612,6 +613,7 @@ async fn managed_limit_change_wakes_queued_requests_without_waiting_for_window_e
     drop(response);
     let after = detail(&fixture.app, "X-Agent-Token", &fixture.agent_tokens[0]).await;
     assert_eq!(after["limits"]["invocations"]["requests"], 2);
+    assert_eq!(after["limits"]["invocations"]["source"], "principal");
     assert_eq!(after["limits"]["invocations"]["maxWaitSeconds"], 20);
     assert_eq!(after["limits"]["invocations"]["countedRequests"], 2);
     assert_eq!(after["limits"]["invocations"]["queuedRequests"], 0);
@@ -714,7 +716,7 @@ async fn git_revocation_during_rate_wait(exhaust_auth_budget: bool) {
                 runtime
                     .effective_invocation_limit("gateway-user", "gitlab_git")
                     .await
-                    .map(|effective| effective.limit())
+                    .map(|effective| (effective.limit(), effective.source))
             })
         });
     tokio::time::timeout(WAIT_BOUND, async {
@@ -840,7 +842,7 @@ async fn git_queue_count(fixture: &GatewayRouterFixture, expected: u64) {
                 runtime
                     .effective_invocation_limit("gateway-user", "gitlab_git")
                     .await
-                    .map(|effective| effective.limit())
+                    .map(|effective| (effective.limit(), effective.source))
             })
         });
     tokio::time::timeout(WAIT_BOUND, async {

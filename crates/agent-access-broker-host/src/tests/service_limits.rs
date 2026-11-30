@@ -269,7 +269,7 @@ async fn service_limit_routes_require_a_global_admin_and_browser_csrf_for_writes
     assert_eq!(set.status(), StatusCode::OK);
     assert_eq!(
         response_json(set).await["result"],
-        json!({"service":"fake","requests":5,"windowSeconds":60,"overridden":true})
+        json!({"service":"fake","requests":5,"windowSeconds":60,"source":"principal"})
     );
     let cleared = cookie_request(
         &fixture,
@@ -281,7 +281,7 @@ async fn service_limit_routes_require_a_global_admin_and_browser_csrf_for_writes
     )
     .await;
     assert_eq!(cleared.status(), StatusCode::OK);
-    assert_eq!(response_json(cleared).await["result"]["overridden"], false);
+    assert_eq!(response_json(cleared).await["result"]["source"], "service");
 }
 
 #[tokio::test]
@@ -295,7 +295,7 @@ async fn service_limit_override_changes_the_next_admission_and_is_audited() {
     assert_eq!(listed["operation"], "admin.principals.service_limits.list");
     assert_eq!(
         fake_item(&listed["result"]),
-        &json!({"service":"fake","requests":2,"windowSeconds":60,"overridden":false})
+        &json!({"service":"fake","requests":2,"windowSeconds":60,"source":"service"})
     );
 
     assert_eq!(
@@ -319,7 +319,7 @@ async fn service_limit_override_changes_the_next_admission_and_is_audited() {
     assert_eq!(set["operation"], "admin.principals.service_limits.set");
     assert_eq!(
         set["result"],
-        json!({"service":"fake","requests":4,"windowSeconds":60,"overridden":true})
+        json!({"service":"fake","requests":4,"windowSeconds":60,"source":"principal"})
     );
     assert_eq!(
         fixture
@@ -341,7 +341,7 @@ async fn service_limit_override_changes_the_next_admission_and_is_audited() {
     )
     .await;
     let listed = response_json(admin_request(&fixture, Method::GET, LIMITS, None).await).await;
-    assert_eq!(fake_item(&listed["result"])["overridden"], true);
+    assert_eq!(fake_item(&listed["result"])["source"], "principal");
 
     // Lowering it applies immediately as well.
     let (status, _) = admin_put(
@@ -363,13 +363,13 @@ async fn service_limit_override_changes_the_next_admission_and_is_audited() {
     );
     assert_eq!(
         cleared["result"],
-        json!({"service":"fake","requests":2,"windowSeconds":60,"overridden":false})
+        json!({"service":"fake","requests":2,"windowSeconds":60,"source":"service"})
     );
     assert_limited(fixture.token_invoke("sil-cleared", &token).await, 2).await;
     // Clearing again is idempotent.
     let again = admin_request(&fixture, Method::DELETE, FAKE_LIMIT, None).await;
     assert_eq!(again.status(), StatusCode::OK);
-    assert_eq!(response_json(again).await["result"]["overridden"], false);
+    assert_eq!(response_json(again).await["result"]["source"], "service");
 
     let records = read_audit_records(&fixture.audit_path);
     let sets = management_audit(&records, "admin.principals.service_limits.set");
@@ -416,7 +416,7 @@ async fn service_limit_writes_validate_bounds_bodies_services_and_principals() {
         json!({"requests": 10}),
         json!({"windowSeconds": 60}),
         json!({"requests": 10, "window": "1m"}),
-        json!({"requests": 10, "windowSeconds": 60, "overridden": true}),
+        json!({"requests": 10, "windowSeconds": 60, "source": "principal"}),
         json!([10, 60]),
     ] {
         let (status, value) = admin_put(&fixture, FAKE_LIMIT, body.clone()).await;
@@ -604,7 +604,7 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
         assert_eq!(status, StatusCode::OK, "{principal}: {value}");
         assert_eq!(
             value["result"],
-            json!({"service":"gitlab_git","requests":7,"windowSeconds":3600,"overridden":true})
+            json!({"service":"gitlab_git","requests":7,"windowSeconds":3600,"source":"principal"})
         );
     }
     let bot = response_json(
@@ -623,8 +623,8 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
         .iter()
         .find(|item| item["service"] == "gitlab_git")
         .unwrap();
-    assert_eq!(gateway["overridden"], true);
-    assert_eq!(fake_item(&bot["result"])["overridden"], false);
+    assert_eq!(gateway["source"], "principal");
+    assert_eq!(fake_item(&bot["result"])["source"], "service");
 }
 
 #[tokio::test]
@@ -711,9 +711,9 @@ async fn me(app: &Router, token: &str, context: Option<&str>) -> axum::response:
 }
 
 #[tokio::test]
-async fn me_lists_visible_service_limits_under_toml_authority_without_override_marker() {
+async fn me_lists_visible_service_limits_with_all_limit_sources_under_toml_authority() {
     let fixture = limit_fixture(|config| {
-        config.limits.invocations.default = Some(limit(50, "1h"));
+        config.limits.invocations.default = Some(limit(2, "1m"));
         set_fake_limit(config, 2, "1m");
         config.limits.invocations.principal_overrides =
             vec![agent_access_core::PrincipalInvocationLimitConfig {
@@ -731,17 +731,29 @@ async fn me_lists_visible_service_limits_under_toml_authority_without_override_m
     assert_eq!(alice["authenticated"], true);
     assert_eq!(
         alice["serviceLimits"],
-        json!([{"service":"fake","requests":3,"windowSeconds":90}])
+        json!([{"service":"fake","requests":3,"windowSeconds":90,"source":"principal"}])
     );
     let bob = response_json(me(&fixture.app, BOB, None).await).await;
     assert_eq!(
         bob["serviceLimits"],
-        json!([{"service":"fake","requests":2,"windowSeconds":60}])
+        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}])
+    );
+
+    // Removing a configured service rate reveals the default even when the rate is equal.
+    fixture
+        .publish(2, |config| {
+            config.limits.invocations.services.remove("fake");
+        })
+        .await;
+    let bob = response_json(me(&fixture.app, BOB, None).await).await;
+    assert_eq!(
+        bob["serviceLimits"],
+        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"default"}])
     );
 
     // Services outside the caller's policy authority are omitted.
     fixture
-        .publish(2, |config| {
+        .publish(3, |config| {
             config.policy.grants[0].subjects = vec!["user:alice".to_string()];
         })
         .await;
@@ -774,7 +786,7 @@ async fn me_service_limits_follow_the_request_execution_context_without_requirin
         config.policy.grants[0].execution_contexts = Some(vec!["internal".to_string()]);
     })
     .await;
-    let expected = json!([{"service":"fake","requests":2,"windowSeconds":60}]);
+    let expected = json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}]);
     let internal = response_json(me(&fixture.app, ALICE, Some("internal")).await).await;
     assert_eq!(internal["serviceLimits"], expected);
     for context in [None, Some("external")] {
@@ -807,10 +819,11 @@ async fn me_service_limits_follow_the_request_execution_context_without_requirin
 #[tokio::test]
 async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
     let fixture = browser_rate_fixture(fake_limit_of_two()).await;
-    let default = json!([{"service":"fake","requests":2,"windowSeconds":60}]);
+    let service_limit =
+        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}]);
     let session = response_json(fixture.browser_request(Method::GET, "/v1/me", None).await).await;
     assert_eq!(session["principal"], "alice");
-    assert_eq!(session["serviceLimits"], default);
+    assert_eq!(session["serviceLimits"], service_limit);
 
     let (status, _) = admin_put(
         &fixture,
@@ -819,13 +832,17 @@ async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let overridden = json!([{"service":"fake","requests":9,"windowSeconds":120}]);
+    let principal_limit =
+        json!([{"service":"fake","requests":9,"windowSeconds":120,"source":"principal"}]);
     let session = response_json(fixture.browser_request(Method::GET, "/v1/me", None).await).await;
-    assert_eq!(session["serviceLimits"], overridden);
+    assert_eq!(session["serviceLimits"], principal_limit);
     for token in [&fixture.agent_tokens[0], &fixture.management_token] {
         let response = fixture.token_request(token, "/v1/me").await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_json(response).await["serviceLimits"], overridden);
+        assert_eq!(
+            response_json(response).await["serviceLimits"],
+            principal_limit
+        );
     }
     // /v1/me is not an invocation and never counts against the window.
     assert_eq!(fixture.state.shared_invocations.key_count(), 0);
