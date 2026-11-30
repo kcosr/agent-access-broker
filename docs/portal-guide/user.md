@@ -373,10 +373,9 @@ To rotate a token or change its restrictions:
 3. Verify an allowed read against your configured integration.
 4. Open the old token, choose **Revoke**, and confirm **Revoke token**.
 
-![Revoke token confirmation naming the affected token](../images/portal/guide-annotated/user-token-revoke-light.png)
+![Revoke token confirmation](../images/portal/guide-annotated/user-token-revoke-light.png)
 
-*Revoke permanently disables the old token. The confirmation identifies which
-agent credential will lose access.*
+*Revoking the old token immediately ends access for agents that use it.*
 
 Expected result: the old token is **Revoked** and cannot authenticate future
 requests. Its metadata can remain visible. **Pause token** temporarily disables an
@@ -410,17 +409,17 @@ you for a token. Once it has finished connecting, normally within moments,
 **Account > Applications** lists it as **Connected** with its access level,
 last use and live token count; until then the list is unchanged, and an
 application you had already connected keeps working. After **Remove**, its
-tokens stop working at once and it must ask for your approval again. Removing
-does not lift an administrator's restriction: the confirmation says so when
-there is one, and approving again gives the same read-only level, or is
-refused while an administrator has your access disabled.
+tokens stop working at once and it must ask for your approval again. Any
+administrator restriction still applies. Approving again gives the same read-only
+level, and an administrator must enable disabled access before you can reconnect.
 
 ## 10. Issue and revoke an access key
 
 An access key is for a tool that reaches services through the gateway your
 organization runs in front of them, such as hosted models or web search. The
 Broker itself does not accept access keys. Services behind the gateway know
-you by your **username**, which is set on your account.
+you by your **username**, which is set on your account, and can record usage
+under that name.
 
 **Keys** appears in **My access** when you can issue at least one kind of
 access, or when you hold an access key. It does not depend on self-service.
@@ -440,8 +439,8 @@ from the Broker.*
 
 2. Choose **Issue access key**. Under **This key gives access to**, check each
    kind of access the key needs. Nothing is chosen for you, also when only one
-   kind is offered. Each choice shows its description, when the operator gives
-   one, and its configured lifetime choices.
+   kind is offered. Each choice shows its description when the operator
+   provides one.
 3. Enter a **Name** that says where the key runs, such as `laptop-models`, and
    choose a **Lifetime**. Only options shared by every checked kind are offered,
    in the first checked kind's order. When you change the access selection,
@@ -490,7 +489,7 @@ and shows **Partial access**.
 | What you see | What to check |
 | --- | --- |
 | **This request is no longer valid** | An application's request expires after 10 minutes and can be answered once; it also ends when the operator removes the application or changes where it returns to. Go back to the application and start again. |
-| **You are now signed in as a different account than this page showed** | The browser's sign-in changed while the request was open, for example in another tab. Nothing was sent. Check **Signed in as**, then answer again or choose **Use a different account**. |
+| **You are now signed in as a different account.** | The browser's sign-in changed while the request was open, for example in another tab. Nothing was sent. Check **Signed in as**, then answer again or choose **Use a different account**. |
 | **You can’t connect _application_** | The page gives the reason: connecting is turned off, an administrator disabled your access for it, or your account cannot connect applications. Ask your administrator; **Return to _application_** takes you back. |
 | My access is missing or `self_service_disabled` | Ask an administrator to enable self-service or manage credentials and tokens for you. |
 | No services, actions, or contexts to select | Ask the administrator to review active grants, group membership, and execution contexts. |

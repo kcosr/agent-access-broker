@@ -216,8 +216,11 @@ agent-access admin policy managers grant --service gitlab --principal alice
 ```
 
 Assignments allow managing all grants for each assigned service, including
-grants for the manager themselves, but do not grant invocation or credential
-access. Changing away from this role atomically removes the assignments.
+grants for the manager themselves. Managers can authorize configured service
+credentials in grants without seeing the secrets. A management assignment
+grants no invocation or credential access. Removing the assignment leaves the
+grants the manager created in effect. Changing away from this role atomically
+removes the assignments.
 Disabling the account preserves them for re-enablement. Assignments to services
 removed from configuration remain dormant. A manager with no active services
 has an empty management view.

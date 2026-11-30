@@ -17,7 +17,7 @@ read-only invocation grants do not make an account an auditor.
 1. Open the broker's `/ui` address.
 2. Enter the auditor's **Principal** and **Password**, or use the configured
    Microsoft sign-in method. Change a temporary password if prompted.
-3. Open **Admin > Audit**. The scope sentence reads **Every broker audit record.**
+3. Open **Admin > Audit** to inspect records across the Broker.
 
 ![The portal sign-in page.](../images/portal/guide-annotated/login-light.png)
 

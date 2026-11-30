@@ -355,7 +355,9 @@ Each principal's token is stored under the imported service ID with the name
 `default`, so tokens stored before connections existed keep working. The
 selected personal credential never falls back to a shared service or discovery
 token. Adding personal mode to an accepted import publishes its connection, and
-principals can then store their first token. Command imports deliver
+principals can then store their first token. A service that has left Draft
+retains its existing credential modes, even if a binding becomes unavailable.
+Command imports deliver
 credentials on the command's stdin (`stdin` delivery).
 
 The broker still authenticates the invoking user and enforces their agent token,
