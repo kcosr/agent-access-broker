@@ -281,10 +281,10 @@ existing request permits and post-admission denials still count. Aggregate
 of personal overrides and managed imported rates. Resolve `max_wait` from service,
 default, then zero independently of principal requests/window overrides. Validate the
 source TOML service names against the complete native/imported catalog after
-managed-store loading. Catalog edits preserve TOML wait and aggregate policies,
-and principal overrides take precedence over service rates, including managed
-imported rates. Install aggregate
-policy with the runtime epoch: count changes retain history, window changes
+managed-store loading. Catalog edits preserve TOML wait and aggregate policies.
+An imported service's managed rate replaces the TOML requests/window for that
+service, and a principal override takes precedence over either rate. Install
+aggregate policy with the runtime epoch: count changes retain history, window changes
 reset it, removing a cap discards it and enabling starts empty. Forecasts share
 actual arbitration rules, reserve no capacity and never extend deadlines;
 new contention can make an accepted request infeasible. Revalidate the
