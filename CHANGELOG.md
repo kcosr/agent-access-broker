@@ -903,6 +903,10 @@ All notable changes to this project are documented in this file.
   cursors are read from objects only too.
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#132](https://github.com/kcosr/agent-access-broker/pull/132))
 
+- A dependency update clears RUSTSEC-2026-0620 in `curve25519-dalek` (now 5.1.0,
+  through `openidconnect`).
+  ([#131](https://github.com/kcosr/agent-access-broker/pull/131))
+
 - **Dependency upgrades clear published security advisories.** Updated bundled
   SQLite, MCP, QUIC, URL and filesystem dependencies. Release qualification requires an online
   dependency audit; the same audit runs on pushes, pull requests and weekly.
