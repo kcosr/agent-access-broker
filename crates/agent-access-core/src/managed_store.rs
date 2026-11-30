@@ -7785,6 +7785,12 @@ fn validate_uuid_id(id: &str, label: &str) -> Result<(), ManagedStoreError> {
         .map_err(|_| input_invalid(format!("{label} is invalid")))
 }
 
+/// Whether `value` is a Broker token ID: a UUID, as every token lookup reads
+/// one. Management routes check it before a token ID is recorded or echoed.
+pub fn is_broker_token_id(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok()
+}
+
 fn validate_canonical_uuid(id: &str, label: &str) -> Result<(), ManagedStoreError> {
     let parsed = Uuid::parse_str(id).map_err(|_| input_invalid(format!("{label} is invalid")))?;
     if parsed.hyphenated().to_string() != id {
@@ -8493,7 +8499,7 @@ fn policy_grant_from_row(
     let actions = serde_json::from_str(&row.actions_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant actions are malformed".to_string())
     })?;
-    let resources = serde_json::from_str(&row.resources_json).map_err(|_| {
+    let crate::ObjectOnly(resources) = serde_json::from_str(&row.resources_json).map_err(|_| {
         ManagedStoreError::SchemaInvalid("policy grant resource scopes are malformed".to_string())
     })?;
     Ok(ManagedPolicyGrantRecord {

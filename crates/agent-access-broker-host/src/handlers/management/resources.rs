@@ -1,7 +1,8 @@
 //! Catalog management uses the same mutation/publication guard as grants.
 use super::common::{
-    ManagementAccess, ManagementContext, management_committed_catalog_audit_completion,
-    management_context, management_context_error_response, management_pre_audited_success_response,
+    Id, ManagementAccess, ManagementContext, check_ids,
+    management_committed_catalog_audit_completion, management_context,
+    management_context_error_response, management_pre_audited_success_response,
     management_store_call, management_store_error_response, management_success_response,
     management_write_audit_preflight,
 };
@@ -13,8 +14,8 @@ use super::policy::{
 use crate::state::{AppState, ReloadableState};
 use agent_access_core::{
     AgentInvokeTokenCaveats, CreateResourceGroupRequest, CreateResourceRequest,
-    DeleteResourceRequest, ExecutionContext, PatchResourceGroupRequest, PatchResourceRequest,
-    PolicyReadScope, ResourceSelection,
+    DeleteResourceRequest, ExecutionContext, ObjectOnly, PatchResourceGroupRequest,
+    PatchResourceRequest, PolicyReadScope, ResourceSelection,
 };
 use agent_access_provider::{ReasonCode, ResourceAttributes, ResourceSelector, ResourceType};
 use axum::body::Bytes;
@@ -136,8 +137,8 @@ async fn parse_resource_json_body<T: serde::de::DeserializeOwned>(
     operation: &str,
     body: Bytes,
 ) -> Result<T, Box<Response>> {
-    match serde_json::from_slice(&body) {
-        Ok(body) => Ok(body),
+    match serde_json::from_slice::<ObjectOnly<T>>(&body) {
+        Ok(ObjectOnly(body)) => Ok(body),
         Err(_) => Err(Box::new(
             management_context_error_response(
                 context,
@@ -963,6 +964,7 @@ struct PolicyEffectiveAccessBody {
     credential_mode: String,
     actions: Vec<String>,
     execution_contexts: Vec<ExecutionContext>,
+    #[serde(deserialize_with = "agent_access_core::object_only")]
     resources: ResourceSelection,
 }
 pub(crate) async fn admin_policy_effective_access(
@@ -1096,6 +1098,9 @@ pub(crate) async fn admin_principal_agent_token_effective_access(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let principal_for_store = principal.clone();
     let (record, groups) = match management_store_call(&context, move |store| {
         Ok((

@@ -19,7 +19,7 @@ use crate::handlers::management::connections::{self, audit_target, connection_cr
 use crate::state::AppState;
 use agent_access_core::{
     BrokerRuntime, CONNECTION_CREDENTIAL_NAME, ConnectionTokenProfile, CredentialVerificationInput,
-    CredentialWriteRequest, IdentityContext, ManagedStoreError,
+    CredentialWriteRequest, IdentityContext, ManagedStoreError, ObjectOnly,
 };
 use agent_access_provider::{ProviderError, ReasonCode, is_service_name};
 use axum::body::Bytes;
@@ -107,7 +107,8 @@ pub(super) fn connection_verify_body(body: Bytes) -> Result<ConnectionVerifyBody
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(ConnectionVerifyBody::default());
     }
-    serde_json::from_slice(&body)
+    serde_json::from_slice::<ObjectOnly<ConnectionVerifyBody>>(&body)
+        .map(|ObjectOnly(body)| body)
         .map_err(|error| format!("credential verification body is invalid: {error}"))
 }
 

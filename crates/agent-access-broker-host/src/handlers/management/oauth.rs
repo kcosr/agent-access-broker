@@ -1,14 +1,16 @@
 //! Human-owned delegated service connections. Broker invocation tokens cannot consent.
 use super::common::{
-    ManagementAccess, ManagementContext, management_context, management_context_error_response,
-    management_pre_audited_success_response, management_store_call,
-    management_store_error_response, management_success_response, management_write_audit_preflight,
+    Id, ManagementAccess, ManagementContext, check_ids, management_context,
+    management_context_error_response, management_pre_audited_success_response,
+    management_store_call, management_store_error_response, management_success_response,
+    management_write_audit_preflight,
 };
 use super::connections;
 use crate::state::AppState;
 use agent_access_core::{
     BrokerRuntime, IdentityContext, OAuthBinding, OAuthConnectIntent, OAuthConnection,
-    OAuthConnectionStatus, OAuthError, OAuthManagementAdmission, OAuthReturnPath, RemoteRevocation,
+    OAuthConnectionStatus, OAuthError, OAuthManagementAdmission, OAuthReturnPath, ObjectOnly,
+    RemoteRevocation,
 };
 use agent_access_provider::{CorrelationContext, ReasonCode, host::with_correlation_context};
 use axum::Json;
@@ -414,6 +416,9 @@ pub(crate) async fn admin_list(
         Ok(context) => context,
         Err(response) => return private_response(*response),
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return private_response(*response);
+    }
     let target = Some(json!({"principal": principal}));
     let (identity, active_human) =
         match administered_identity(&context, operation, &principal, target.clone()).await {
@@ -447,6 +452,9 @@ pub(crate) async fn admin_disconnect(
         Ok(context) => context,
         Err(response) => return private_response(*response),
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return private_response(*response);
+    }
     let target = Some(json!({"principal": principal, "registration": registration}));
     if let Err(response) =
         administered_identity(&context, operation, &principal, target.clone()).await
@@ -500,7 +508,7 @@ pub(crate) async fn connect(
     State(state): State<AppState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(body): Json<ConnectBody>,
+    Json(ObjectOnly(body)): Json<ObjectOnly<ConnectBody>>,
 ) -> Response {
     let operation = "oauth.connections.connect";
     let context = match browser_context(&state, remote, &headers, operation).await {

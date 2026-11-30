@@ -8,8 +8,9 @@
 //! Every item is the effective limit the next admission would use.
 
 use super::common::{
-    ManagementAccess, ManagementContext, management_context, management_context_error_response,
-    management_host_error_response, management_pre_audited_success_response, management_store_call,
+    Id, ManagementAccess, ManagementContext, check_ids, management_context,
+    management_context_error_response, management_host_error_response,
+    management_pre_audited_success_response, management_store_call,
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
 use crate::state::AppState;
@@ -54,6 +55,9 @@ pub(crate) async fn list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     if let Err(response) = require_managed_identity(&context, operation, target.clone()).await {
         return *response;
@@ -109,6 +113,9 @@ pub(crate) async fn set(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "service": service}));
     if let Err(response) = require_managed_identity(&context, operation, target.clone()).await {
         return *response;
@@ -217,6 +224,9 @@ pub(crate) async fn clear(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "service": service}));
     if let Err(response) = require_managed_identity(&context, operation, target.clone()).await {
         return *response;

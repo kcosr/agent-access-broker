@@ -25,7 +25,7 @@ pub(super) fn read(
     {
         return Err(invalid_data());
     }
-    let manifest: ImportedGatewayRouteCandidate =
+    let crate::ObjectOnly(manifest): crate::ObjectOnly<ImportedGatewayRouteCandidate> =
         serde_json::from_str(&json).map_err(|_| invalid_data())?;
     manifest.encoded().map_err(|_| invalid_data())?;
     Ok(Some(ImportedGatewayRouteRecord {

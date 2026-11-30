@@ -371,6 +371,9 @@ pub(crate) async fn admin_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     list(&context, operation, target, principal, false).await
 }
@@ -395,6 +398,9 @@ pub(crate) async fn admin_patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "accessId": access}));
     let body: PatchBody = match parse_body(&body) {
         Some(body) => body,
@@ -474,6 +480,9 @@ pub(crate) async fn admin_delete(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal, "accessId": access}));
     let Some(expected_version) = expected_version_query(query.as_deref())
         .ok()

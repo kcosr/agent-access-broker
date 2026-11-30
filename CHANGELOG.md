@@ -861,14 +861,27 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- **A Broker secret pasted as a principal, group or token ID is no longer
+  audited or echoed.** Management routes refuse a principal or group ID from
+  the path or body that starts with the reserved prefix `aab_` and names no
+  existing principal or group, and a token ID that is not a UUID, with 400
+  `input_invalid` before building an audit target; the answer names the
+  member without its value or a target. An existing principal or group whose
+  ID starts with `aab_` is managed under that ID as any other. A token
+  targeted by its own secret stays unchanged, as before. Well-formed
+  identifiers keep their answers. See
+  [management audit](docs/http-api.md#management-audit).
+  ([#132](https://github.com/kcosr/agent-access-broker/pull/132))
+
 - Access key revocation rejects a pasted secret before constructing an audit
   target, including a secret prefixed with `ak_`. Access key and username
-  management, and the principal/group routes that carry these settings, reject
-  the Broker secret namespace `aab_` in identifiers; usernames and access-key
-  issue names cannot start with it. List-query errors no longer echo
-  unrecognized parameter names. Invalid key IDs return the existing 404
+  management, and the principal/group routes that carry these settings, refuse
+  a principal or group identifier in the Broker secret namespace `aab_` that
+  names no existing principal or group; new principals and groups, usernames
+  and access-key issue names cannot start with it. List-query errors no longer
+  echo unrecognized parameter names. Invalid key IDs return the existing 404
   without the supplied target.
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#132](https://github.com/kcosr/agent-access-broker/pull/132))
 - Trusted-caller and limits configuration accepts objects only, and trusted-caller
   transport and context modes accept strings only. Portal profile submission
   ignores unchanged and pending saves, malformed access-key options fail closed,
@@ -882,11 +895,13 @@ All notable changes to this project are documented in this file.
   with a prompt to copy it by hand.
   ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
 
-- **The principal access and group request bodies are JSON objects only.**
-  `PATCH /v1/admin/principals/{principal}/access`, `POST /v1/admin/groups`
-  and `PATCH /v1/admin/groups/{group}` no longer read a JSON array as the
-  body's members in order; send the documented object.
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+- **Management and sign-in request bodies are JSON objects only.** Every
+  management body, the local sign-in and password-change bodies, and the
+  token restrictions, import selections and resource selections inside them
+  no longer read a JSON array as the members in order; send the documented
+  object. An array gets the route's usual invalid-body answer. Audit list
+  cursors are read from objects only too.
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#132](https://github.com/kcosr/agent-access-broker/pull/132))
 
 - A dependency update clears RUSTSEC-2026-0620 in `curve25519-dalek` (now 5.1.0,
   through `openidconnect`).

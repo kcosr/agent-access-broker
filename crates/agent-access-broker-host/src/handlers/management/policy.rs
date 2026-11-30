@@ -1,5 +1,5 @@
 use crate::handlers::management::common::{
-    ManagementAccess, management_context, management_context_error_response,
+    Id, ManagementAccess, check_ids, management_context, management_context_error_response,
     management_pre_audited_success_response, management_store_call,
     management_store_error_response, management_success_response, management_write_audit_preflight,
 };
@@ -8,8 +8,8 @@ use agent_access_core::{
     BrokerConfig, DEFAULT_EXECUTION_CONTEXT, InvocationLimit, ManagedPolicyGrantCreateRequest,
     ManagedPolicyGrantPatchRequest, ManagedPolicyGrantRecord, ManagedPolicyGrantStatusRequest,
     ManagedPolicyGrantSubjectAddRequest, ManagedPolicyGrantSubjectRemoveRequest,
-    ManagedPolicyRevision, ManagedStoreError, PolicyGrantConfig, PolicyReadScope, PolicyWriteScope,
-    ResourceSelection, ServicePolicyManagementAssignmentPutRequest,
+    ManagedPolicyRevision, ManagedStoreError, ObjectOnly, PolicyGrantConfig, PolicyReadScope,
+    PolicyWriteScope, ResourceSelection, ServicePolicyManagementAssignmentPutRequest,
     ServicePolicyManagementAssignmentRecord,
 };
 use agent_access_provider::{
@@ -218,6 +218,7 @@ pub(crate) struct PolicyGrantCreateBody {
     execution_contexts: Vec<String>,
     service: String,
     actions: Vec<String>,
+    #[serde(deserialize_with = "agent_access_core::object_only")]
     resources: ResourceSelection,
     credential_mode: String,
     priority: Option<i32>,
@@ -380,7 +381,7 @@ fn deserialize_resource_selection_patch<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    ResourceSelection::deserialize(deserializer).map(Some)
+    agent_access_core::object_only(deserializer).map(Some)
 }
 
 fn deserialize_nullable_i32_patch<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
@@ -411,8 +412,8 @@ pub(super) async fn parse_policy_json_body<T>(
 where
     T: DeserializeOwned,
 {
-    match serde_json::from_slice(&body) {
-        Ok(body) => Ok(body),
+    match serde_json::from_slice::<ObjectOnly<T>>(&body) {
+        Ok(ObjectOnly(body)) => Ok(body),
         Err(error) => Err(Box::new(
             management_context_error_response(
                 context,
@@ -738,6 +739,9 @@ pub(crate) async fn admin_policy_service_manager_grant(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "service": service,
         "principalId": principal_id,
@@ -816,6 +820,9 @@ pub(crate) async fn admin_policy_service_manager_revoke(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal_id)]).await {
+        return *response;
+    }
     let target = Some(json!({
         "service": service,
         "principalId": principal_id,

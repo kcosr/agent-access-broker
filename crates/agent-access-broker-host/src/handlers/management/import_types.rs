@@ -169,8 +169,9 @@ pub(super) fn type_changes(
     let Some(preview) = preview else {
         return Ok(serde_json::json!([]));
     };
-    let manifest: ImportedDiscovery = serde_json::from_value(preview.manifest.clone())
-        .map_err(|_| invalid("stored discovery preview is invalid"))?;
+    let agent_access_core::ObjectOnly(manifest): agent_access_core::ObjectOnly<ImportedDiscovery> =
+        serde_json::from_value(preview.manifest.clone())
+            .map_err(|_| invalid("stored discovery preview is invalid"))?;
     let Some(target) = &manifest.service_metadata else {
         return Ok(serde_json::json!([]));
     };

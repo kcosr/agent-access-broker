@@ -39,18 +39,20 @@ struct Versions {
 struct UpdateBody {
     #[serde(flatten)]
     versions: Versions,
+    #[serde(deserialize_with = "agent_access_core::object_only")]
     definition: ImportedServiceDefinition,
     #[serde(default)]
     confirm_affected_grants: bool,
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 struct Selection {
     source: Value,
     action: String,
     label: Option<String>,
     read_only: bool,
 }
+agent_access_core::deserialize_object_only!(Selection);
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AcceptBody {
@@ -241,8 +243,9 @@ fn preview_scoped_mcp_warnings(
     let Some(preview) = preview else {
         return Ok(Vec::new());
     };
-    let manifest: ImportedDiscovery = serde_json::from_value(preview.manifest.clone())
-        .map_err(|_| invalid("stored discovery preview is invalid"))?;
+    let ObjectOnly(manifest): ObjectOnly<ImportedDiscovery> =
+        serde_json::from_value(preview.manifest.clone())
+            .map_err(|_| invalid("stored discovery preview is invalid"))?;
     Ok(scoped_mcp_warnings(record, &manifest, |action| {
         runtime
             .imported_scoped_mcp_name(&record.definition, action)
@@ -1239,8 +1242,9 @@ fn prepare_update(
             {
                 return Err(ManagedStoreError::VersionConflict);
             }
-            let manifest: ImportedDiscovery = serde_json::from_value(preview.manifest.clone())
-                .map_err(|_| invalid("stored discovery preview is invalid"))?;
+            let ObjectOnly(manifest): ObjectOnly<ImportedDiscovery> =
+                serde_json::from_value(preview.manifest.clone())
+                    .map_err(|_| invalid("stored discovery preview is invalid"))?;
             // Service-level metadata is accepted from the persisted preview,
             // never from the request; only the Broker type IDs of added
             // resource types are chosen here.
@@ -1735,6 +1739,35 @@ async fn publish_discovery(
 mod tests {
     use super::*;
     use agent_access_core::imports::ImportedDiscoveredTool;
+
+    #[test]
+    fn a_selection_and_a_definition_are_objects_only() {
+        let body = |value: Value| Bytes::from(value.to_string());
+        let versions = json!({"expectedVersion": 1, "expectedCatalogRevision": 1});
+        let with = |member: &str, value: Value| {
+            let mut object = versions.clone();
+            object[member] = value;
+            object
+        };
+        let accept = |selection: Value| {
+            let mut object = with("manifestHash", json!("hash"));
+            object["selections"] = json!([selection]);
+            body(object)
+        };
+        let selection = json!({"source": {"name": "read"}, "action": "read",
+            "label": null, "readOnly": true});
+        assert!(parse::<AcceptBody>(accept(selection)).is_ok());
+        assert!(
+            parse::<AcceptBody>(accept(json!([{"name": "read"}, "read", null, true]))).is_err()
+        );
+        let definition = json!({"service": "fixture", "displayName": "Fixture",
+            "adapterKind": "mcp", "endpoint": "https://synthetic.invalid/mcp",
+            "executionBindings": [], "discovery": {"kind": "anonymous"}});
+        assert!(parse::<UpdateBody>(body(with("definition", definition))).is_ok());
+        let positional = json!(["fixture", "Fixture", "mcp", "https://synthetic.invalid/mcp",
+            {}, [], {"kind": "anonymous"}]);
+        assert!(parse::<UpdateBody>(body(with("definition", positional))).is_err());
+    }
 
     #[test]
     fn scoped_preview_warnings_are_provisional_and_do_not_change_the_manifest() {

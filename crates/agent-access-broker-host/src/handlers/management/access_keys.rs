@@ -118,14 +118,77 @@ struct ListCursor {
     after: AccessKeyListPosition,
 }
 
-/// A continuation carries the original selection, bound to its route and caller.
+/// Why a list query is refused: a value-free message, or a principal in the
+/// Broker secret namespace that is read only once it names an existing
+/// principal, and is otherwise refused with the message.
+enum ListRefusal {
+    Invalid(String),
+    Unchecked { principal: String, message: String },
+}
+
+impl ListRefusal {
+    fn into_message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::Unchecked { message, .. } => message,
+        }
+    }
+}
+
+impl From<String> for ListRefusal {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for ListRefusal {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_string())
+    }
+}
+
+/// Reads a list query. A principal in the Broker secret namespace, from the
+/// query or the cursor, is read only after a lookup finds it.
+async fn checked_list_filter(
+    context: &ManagementContext,
+    raw_query: Option<&str>,
+    principal: Option<String>,
+    principal_parameter: bool,
+    operation: &str,
+) -> Result<AccessKeyListFilter, String> {
+    let caller = context.identity.principal.as_str();
+    let read = |checked: Option<&str>| {
+        list_filter(
+            raw_query,
+            principal.clone(),
+            principal_parameter,
+            operation,
+            caller,
+            checked,
+        )
+    };
+    let (id, message) = match read(None) {
+        Ok(filter) => return Ok(filter),
+        Err(ListRefusal::Invalid(message)) => return Err(message),
+        Err(ListRefusal::Unchecked { principal, message }) => (principal, message),
+    };
+    if !is_identifier(context, IdKind::Principal, &id).await {
+        return Err(message);
+    }
+    read(Some(&id)).map_err(ListRefusal::into_message)
+}
+
+/// A continuation carries the original selection, bound to its route and
+/// caller. `checked` is a principal in the Broker secret namespace that is
+/// known to exist.
 fn list_filter(
     raw_query: Option<&str>,
     principal: Option<String>,
     principal_parameter: bool,
     operation: &str,
     caller: &str,
-) -> Result<AccessKeyListFilter, String> {
+    checked: Option<&str>,
+) -> Result<AccessKeyListFilter, ListRefusal> {
+    let unchecked = |id: &str| has_broker_secret_prefix(id) && checked != Some(id);
     let mut filter = AccessKeyListFilter {
         principal_id: principal.clone(),
         ..Default::default()
@@ -148,8 +211,15 @@ fn list_filter(
             "includeRevoked" => filter.include_revoked = flag(&value)?,
             "includeExpired" => filter.include_expired = flag(&value)?,
             "principal" if principal_parameter => {
-                if value.is_empty() || has_broker_secret_prefix(&value) {
-                    return Err("principal must be an identifier, not a Broker secret".into());
+                let message = "principal must be an identifier, not a Broker secret";
+                if value.is_empty() {
+                    return Err(message.into());
+                }
+                if unchecked(&value) {
+                    return Err(ListRefusal::Unchecked {
+                        principal: value.into_owned(),
+                        message: message.into(),
+                    });
                 }
                 filter.principal_id = Some(value.to_string());
             }
@@ -171,7 +241,7 @@ fn list_filter(
         }
         let invalid = || "invalid access key list cursor".to_string();
         if cursor.len() > CURSOR_MAX_CHARS {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
         let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
@@ -185,12 +255,18 @@ fn list_filter(
             || body
                 .principal
                 .as_ref()
-                .is_some_and(|id| id.is_empty() || id.len() > 256 || has_broker_secret_prefix(id))
+                .is_some_and(|id| id.is_empty() || id.len() > 256)
             || !is_access_key_id(&body.after.key_id)
             || body.after.created_at.len() > 64
             || chrono::DateTime::parse_from_rfc3339(&body.after.created_at).is_err()
         {
-            return Err(invalid());
+            return Err(invalid().into());
+        }
+        if let Some(id) = body.principal.as_deref().filter(|id| unchecked(id)) {
+            return Err(ListRefusal::Unchecked {
+                principal: id.to_string(),
+                message: invalid(),
+            });
         }
         filter.principal_id = body.principal;
         filter.include_revoked = body.include_revoked;
@@ -259,13 +335,15 @@ pub(crate) async fn list_own(
         Err(response) => return *response,
     };
     let principal = context.identity.principal.clone();
-    match list_filter(
+    match checked_list_filter(
+        &context,
         query.as_deref(),
         Some(principal),
         false,
         operation,
-        &context.identity.principal,
-    ) {
+    )
+    .await
+    {
         Ok(filter) => list(&context, operation, filter).await,
         Err(message) => invalid_input(&context, operation, None, &message).await,
     }
@@ -581,13 +659,7 @@ pub(crate) async fn admin_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match list_filter(
-        query.as_deref(),
-        None,
-        true,
-        operation,
-        &context.identity.principal,
-    ) {
+    match checked_list_filter(&context, query.as_deref(), None, true, operation).await {
         Ok(filter) => list(&context, operation, filter).await,
         Err(message) => invalid_input(&context, operation, None, &message).await,
     }
@@ -613,14 +685,8 @@ pub(crate) async fn admin_issue(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    if has_broker_secret_prefix(&principal) {
-        return invalid_input(
-            &context,
-            operation,
-            None,
-            "principal must be an identifier, not a Broker secret",
-        )
-        .await;
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
     }
     let target = Some(json!({"principal": principal}));
     let Some(body) = parse_body::<IssueBody>(&body) else {
@@ -729,6 +795,7 @@ mod paging_tests {
                 false,
                 "access_keys.list",
                 "alice",
+                None,
             )
         };
         assert!(parse(&cursor).is_err());

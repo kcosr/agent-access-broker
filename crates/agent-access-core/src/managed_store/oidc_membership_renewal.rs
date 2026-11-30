@@ -728,7 +728,9 @@ fn decrypt(
             },
         )
         .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
-    serde_json::from_slice(&plaintext).map_err(|_| ManagedStoreError::CredentialDecryptFailed)
+    serde_json::from_slice(&plaintext)
+        .map(|crate::ObjectOnly(payload)| payload)
+        .map_err(|_| ManagedStoreError::CredentialDecryptFailed)
 }
 
 fn invalid_row() -> ManagedStoreError {

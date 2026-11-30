@@ -1056,7 +1056,7 @@ fn pending_request(
             },
         )
         .map_err(|_| invalid())?;
-    let parameters: ApplicationAuthorizationParameters =
+    let crate::ObjectOnly(parameters): crate::ObjectOnly<ApplicationAuthorizationParameters> =
         serde_json::from_slice(&plaintext).map_err(|_| invalid())?;
     validate_parameters(&parameters).map_err(|_| invalid())?;
     Ok(PendingApplicationAuthorization {

@@ -114,7 +114,7 @@ fn decrypt(ring: &CredentialKeyRing, row: &Row) -> Result<SlotState, ManagedStor
             },
         )
         .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
-    let state: SlotState =
+    let crate::ObjectOnly(state): crate::ObjectOnly<SlotState> =
         serde_json::from_slice(&plain).map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
     if state.generation != row.generation || state.config_fingerprint != row.fingerprint {
         return Err(ManagedStoreError::CredentialDecryptFailed);

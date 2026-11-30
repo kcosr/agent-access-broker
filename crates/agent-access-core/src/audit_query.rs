@@ -614,6 +614,7 @@ struct CursorBody {
     route: String,
     principal: String,
     database_id: String,
+    #[serde(deserialize_with = "crate::object_only")]
     filters: AuditFilterParams,
     ts_us: i64,
     id: i64,
@@ -667,7 +668,8 @@ impl AuditCursorBinding<'_> {
             return Err(invalid());
         }
         let json = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
-        let body: CursorBody = serde_json::from_slice(&json).map_err(|_| invalid())?;
+        let crate::ObjectOnly(body): crate::ObjectOnly<CursorBody> =
+            serde_json::from_slice(&json).map_err(|_| invalid())?;
         if body.v != CURSOR_VERSION
             || AuditListRoute::from_operation(&body.route) != Some(self.route)
             || body.principal != self.principal

@@ -608,7 +608,7 @@ impl ServiceDiscovery<'_> {
                     return Err(CURSOR_ERROR);
                 }
                 let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| CURSOR_ERROR)?;
-                let cursor: ResourceCursor =
+                let crate::ObjectOnly(cursor): crate::ObjectOnly<ResourceCursor> =
                     serde_json::from_slice(&bytes).map_err(|_| CURSOR_ERROR)?;
                 let signature = URL_SAFE_NO_PAD
                     .decode(&cursor.mac)

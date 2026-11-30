@@ -42,6 +42,17 @@ where
     deserializer.deserialize_map(Object(PhantomData))
 }
 
+/// A `T` read through [`object_only`], for a reader that takes a type: a
+/// request body as `axum::Json<ObjectOnly<T>>`, or a stored document as
+/// `serde_json::from_str::<ObjectOnly<T>>`.
+pub struct ObjectOnly<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        object_only(deserializer).map(ObjectOnly)
+    }
+}
+
 /// Implements `Deserialize` for a struct so that it is read from a map
 /// only, wherever it appears: at the root, as a member, or as an element.
 ///

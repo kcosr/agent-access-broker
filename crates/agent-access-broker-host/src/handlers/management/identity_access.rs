@@ -39,6 +39,9 @@ pub(crate) async fn get(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     match management_store_call(&context, move |store| store.identity_access(&principal)).await {
         Ok(record) => management_success_response(&context, operation, target, record).await,
@@ -66,6 +69,9 @@ pub(crate) async fn patch(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
+        return *response;
+    }
     let target = Some(json!({"principal": principal}));
     let body: PatchBody = match parse_body(&body) {
         Some(body) => body,

@@ -169,6 +169,11 @@ from text and from a value tree, and host
 sends the positional forms, nested and at the root, to the principal access
 PATCH and to group create and update and checks that nothing changed. The
 resolution request has its own cases in `tests::access_key_resolve`.
+Host `tests::object_bodies` sends the positional form of its body to every
+other management route and to sign-in and password change, at the root and
+for token restrictions and resource selections, and checks that each is
+refused with the route's usual invalid-body answer and changes nothing; it
+also refuses a positional audit list cursor and positional cursor filters.
 `tests::access_key_types_and_account_usernames_validate_their_settings_and_prerequisites`
 and `tests::access_key_resolution_capability_and_limits_validate` check that an
 access key type, a username setting and the resolution capability are each
@@ -205,7 +210,15 @@ audited; a mint held across a reload, refused; and what the
 catalog lists for an administrator, an auditor and a person, with the
 personal routes offered only while an access key type is configured; and every
 route that reads a body refusing the positional array form without changing
-anything. In core,
+anything. A Broker secret sent as the principal, group or token ID of every
+other management route that takes one is refused, leaves every token as it
+was, and appears in no response, audit record or log event, also beside a
+principal and a group with other IDs in that namespace. Such a principal and
+group, written to the store directly, are inspected, updated, joined and left,
+and their access keys listed page by page, under their IDs; under TOML
+identity authority a configured group with such an ID is read, and so is a
+stored one on its binding routes; and a failed lookup refuses an existing one
+without recording it. In core,
 `managed_store::account_usernames::tests` covers the fill and its per-request
 limit, `managed_store::access_keys::tests` the token listing and a
 person's options, and
