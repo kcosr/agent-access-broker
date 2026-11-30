@@ -4,7 +4,7 @@
 import { useMemo, useRef } from "react";
 import type { AccessKeyView, PrincipalRecord } from "../../types";
 import { accessKeyCounts, accessKeyFilterOf, accessKeyLive, accessKeyPills, accessKeyStatusLabel, ACCESS_KEY_FILTERS, type AccessKeyFilter } from "../../lib/access-keys";
-import { identityDisplayName, modalHasOneTimeSecret } from "../../lib/helpers";
+import { identityDisplayName } from "../../lib/helpers";
 import { canWriteAdmin } from "../../lib/capabilities";
 import { sortRows } from "../../lib/table-sort";
 import { urlParam } from "../../lib/url-state";
@@ -33,7 +33,6 @@ import {
 } from "../../workbench";
 import type { AccountSubject } from "../../app/active-route";
 import { useTableUrlState } from "../../app/list-state";
-import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { useAdminPrincipalAccessKeys, useAdminPrincipals, useOwnAccessKeys } from "../../data/queries";
 import { useAccessKeyActions } from "../../mutations/access-keys";
@@ -92,10 +91,7 @@ export function useAccessKeyList(subject: AccountSubject, enabled = true) {
       (a, b) => RANK[accessKeyFilterOf(a)] - RANK[accessKeyFilterOf(b)] || b.createdAt.localeCompare(a.createdAt)
     );
   }, [keys, filtered, list.state.status, list.state.q, list.state.sort]);
-  // A newly issued key's details wait until its one-time dialog is done: a
-  // drawer opened behind the dialog would take its focus and its Escape.
-  const { modal } = useModal();
-  const open = list.openId && !modalHasOneTimeSecret(modal) ? keys.find((key) => key.keyId === list.openId) ?? null : null;
+  const open = list.openId ? keys.find((key) => key.keyId === list.openId) ?? null : null;
   const writable = subject.administered ? canWriteAdmin(session) : true;
   const names = useMemo(() => new Map((principals ?? []).map((principal: PrincipalRecord) => [principal.principalId, identityDisplayName(principal.displayName) || principal.principalId])), [principals]);
   const issuedBy = (principalId: string) => names.get(principalId) ?? principalId;

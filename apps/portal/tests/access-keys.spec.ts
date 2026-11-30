@@ -692,7 +692,7 @@ test.describe("issuing a key for yourself", () => {
   });
 
   for (const administered of [false, true]) {
-    test(`${administered ? "an administrator's" : "a person's"} new key's details wait behind its dialog, which keeps focus and Escape`, async ({ page }) => {
+    test(`${administered ? "an administrator's" : "a person's"} new key's details mount behind its dialog, which keeps focus and Escape`, async ({ page }) => {
       const model = await routeAccessKeyApi(page, administered ? ADMIN() : PERSON());
       await page.goto(administered ? `${baseUrl}/ui/admin/principals/${ALICE}/keys/new` : `${baseUrl}/ui/keys/new`);
       await editor(page).getByRole("checkbox", { name: "Model inference" }).check();
@@ -700,7 +700,9 @@ test.describe("issuing a key for yourself", () => {
       await issueButton(page).click();
       const dialog = page.getByRole("dialog", { name: "Access key created" });
       await expect(dialog.getByLabel("Access key", { exact: true })).toHaveText(KEY_SECRET);
-      // The list's refresh has brought the new key in behind the dialog.
+      // The refresh mounts the details drawer while the secret dialog is open.
+      const details = page.getByRole("complementary", { name: "Access key laptop-models-2", includeHidden: true });
+      await expect(details).toBeAttached();
       await expect(row(page, "laptop-models-2")).toBeAttached();
       await expect(page).toHaveURL(/\/keys\?key=ak_/);
       await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("[role=dialog]")?.textContent?.includes("Access key created")))).toBe(true);
@@ -708,7 +710,8 @@ test.describe("issuing a key for yourself", () => {
       await expect(dialog).toBeVisible();
       await expect(page).toHaveURL(/\/keys\?key=ak_/);
       await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest("[role=dialog]")?.textContent?.includes("Access key created")))).toBe(true);
-      // Done ends the dialog, and the key's details open.
+      await expect(details).toBeAttached();
+      // Done reveals the mounted drawer.
       await dialog.getByRole("button", { name: "Done", exact: true }).click();
       await expect(dialog).toHaveCount(0);
       await expect(page).toHaveURL(/\/keys\?key=ak_/);

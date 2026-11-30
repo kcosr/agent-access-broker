@@ -400,6 +400,17 @@ test("pending issuance prevents duplicate submission and navigation; success rep
   const reveal = page.getByRole("dialog", { name: "Token created", exact: true });
   await expect(reveal.getByLabel("Token", { exact: true })).toHaveText(rawToken);
   await expect(page).toHaveURL(/\/ui\/tokens\?token=tok_created$/);
+  const details = page.getByRole("complementary", { name: "Token single-dispatch", includeHidden: true });
+  await expect(details).toBeAttached();
+  await expect.poll(() => reveal.evaluate((dialog) => dialog.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(reveal).toBeVisible();
+  await expect(details).toBeAttached();
+  await expect(page).toHaveURL(/\/ui\/tokens\?token=tok_created$/);
+  await expect.poll(() => reveal.evaluate((dialog) => dialog.contains(document.activeElement))).toBe(true);
+  await reveal.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(reveal).toHaveCount(0);
+  await expect(details.getByRole("heading", { name: "single-dispatch", exact: true })).toBeVisible();
   await expect(page.getByRole("alertdialog", { name: "Discard changes?", exact: true })).toHaveCount(0);
   expect(model.issued).toHaveLength(1);
   expect(await page.evaluate(() => JSON.stringify({ local: localStorage, session: sessionStorage, history: history.state }))).not.toContain(rawToken);
