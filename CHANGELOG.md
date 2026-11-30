@@ -711,6 +711,7 @@ All notable changes to this project are documented in this file.
 
 - Shortened portal help, notices and confirmations. Reference details are in
   the [portal guides](docs/portal-guide/index.md) and product documentation.
+  ([#133](https://github.com/kcosr/agent-access-broker/pull/133))
 
 - **Identity-token controls and usernames.** The identity-token Enabled switch
   is now labelled **Broker tools**: its invocation meaning and Read-only behavior
@@ -866,9 +867,11 @@ All notable changes to this project are documented in this file.
 
 - The grant editor explains when the account lacks permission to edit a
   managed grant. Configuration-owned grants show their own read-only message.
+  ([#133](https://github.com/kcosr/agent-access-broker/pull/133))
 
 - Secret dialogs keep keyboard focus and Escape handling when a details drawer
   opens behind them.
+  ([#133](https://github.com/kcosr/agent-access-broker/pull/133))
 
 - **A Broker secret pasted as a principal, group or token ID is no longer
   audited or echoed.** Management routes refuse a principal or group ID from
