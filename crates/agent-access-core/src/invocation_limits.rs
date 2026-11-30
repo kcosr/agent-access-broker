@@ -199,25 +199,33 @@ pub fn format_retry_at(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// The limit that applies to one principal and service. Serializes as the
-/// admin service-limit item: `{"service","requests","windowSeconds","overridden"}`.
+/// The precedence tier that supplied the effective invocation limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationLimitSource {
+    Principal,
+    Service,
+    Default,
+}
+
+/// The limit that applies to one principal and service. Serializes as
+/// `{"service","requests","windowSeconds","source"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveInvocationLimit {
     pub service: String,
     pub requests: u32,
     pub window_seconds: u32,
-    /// True when a principal override (TOML or managed store) supplied the limit.
-    pub overridden: bool,
+    pub source: InvocationLimitSource,
 }
 
 impl EffectiveInvocationLimit {
-    fn new(service: &str, limit: InvocationLimit, overridden: bool) -> Self {
+    fn new(service: &str, limit: InvocationLimit, source: InvocationLimitSource) -> Self {
         Self {
             service: service.to_string(),
             requests: limit.requests,
             window_seconds: limit.window_seconds,
-            overridden,
+            source,
         }
     }
 
@@ -359,10 +367,14 @@ impl ConfiguredInvocationLimits {
         service: &str,
         principal_override: Option<InvocationLimit>,
     ) -> EffectiveInvocationLimit {
-        match principal_override {
-            Some(limit) => EffectiveInvocationLimit::new(service, limit, true),
-            None => EffectiveInvocationLimit::new(service, self.service_limit(service), false),
-        }
+        let (limit, source) = if let Some(limit) = principal_override {
+            (limit, InvocationLimitSource::Principal)
+        } else if let Some(&limit) = self.services.get(service) {
+            (limit, InvocationLimitSource::Service)
+        } else {
+            (self.default, InvocationLimitSource::Default)
+        };
+        EffectiveInvocationLimit::new(service, limit, source)
     }
 }
 

@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Administrator service-limit responses report `source` instead of `overridden`.**
+  Update consumers to use `principal` for an account override, `service` for a
+  service-specific limit, and `default` for the configured or built-in default.
+  Caller-facing limits retain their existing response fields. The portal's
+  Limits tab labels a service-specific limit "Service" instead of "Default".
+  [Service limit responses](docs/http-api.md#per-principal-overrides)
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134))
+
 - **Rich bodies now use one `{format, value}` representation, with Markdown
   preferred by default on HTTP, CLI and both MCP transports.** This changes
   responses even for callers that send no format selector. Ordinary results
@@ -860,6 +868,10 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53))
 
 ### Fixed
+
+- Concurrent managed-store initializers wait for a transient SQLite WAL lock
+  instead of failing during startup.
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134))
 
 - **A Broker secret pasted as a principal, group or token ID is no longer
   audited or echoed.** Management routes refuse a principal or group ID from

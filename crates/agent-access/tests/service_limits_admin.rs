@@ -48,7 +48,8 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
     Mock::given(method("GET"))
         .and(path("/v1/admin/principals/alice/service-limits"))
         .respond_with(envelope(serde_json::json!([
-            {"service": "jira", "requests": 100, "windowSeconds": 60, "overridden": false}
+            {"service": "confluence", "requests": 100, "windowSeconds": 60, "source": "default"},
+            {"service": "jira", "requests": 100, "windowSeconds": 60, "source": "service"}
         ])))
         .expect(1)
         .mount(&server)
@@ -60,7 +61,7 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
                 serde_json::json!({"requests": 10, "windowSeconds": seconds}),
             ))
             .respond_with(envelope(serde_json::json!({
-                "service": "jira", "requests": 10, "windowSeconds": seconds, "overridden": true
+                "service": "jira", "requests": 10, "windowSeconds": seconds, "source": "principal"
             })))
             .expect(1)
             .named(window)
@@ -70,7 +71,7 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
     Mock::given(method("DELETE"))
         .and(path("/v1/admin/principals/alice/service-limits/jira"))
         .respond_with(envelope(serde_json::json!({
-            "service": "jira", "requests": 100, "windowSeconds": 60, "overridden": false
+            "service": "jira", "requests": 100, "windowSeconds": 60, "source": "service"
         })))
         .expect(1)
         .mount(&server)
@@ -82,7 +83,8 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
             .output()
             .unwrap(),
     );
-    assert_eq!(listed["result"][0]["overridden"], false);
+    assert_eq!(listed["result"][0]["source"], "default");
+    assert_eq!(listed["result"][1]["source"], "service");
     for window in ["1m", "90s", "1d"] {
         let set = stdout_json(
             &command(&server.uri())
@@ -98,7 +100,7 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
                 .output()
                 .unwrap(),
         );
-        assert_eq!(set["result"]["overridden"], true, "{window}");
+        assert_eq!(set["result"]["source"], "principal", "{window}");
     }
     let cleared = stdout_json(
         &command(&server.uri())
@@ -106,7 +108,7 @@ async fn service_limits_list_set_and_clear_use_the_admin_routes() {
             .output()
             .unwrap(),
     );
-    assert_eq!(cleared["result"]["overridden"], false);
+    assert_eq!(cleared["result"]["source"], "service");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

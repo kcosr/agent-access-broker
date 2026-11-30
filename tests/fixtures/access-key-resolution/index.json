@@ -165,7 +165,7 @@
   "notes": [
     "The endpoint's tests must show it emits only the active schema, the bare inactive form for a value that is not a stored key, or the stored-key inactive form ({active:false, keyId, owner, reason}, with owner null when the owner has no usable username and reason from inactiveReasons).",
     "The caller's tests must show every callerTreatsAsUnavailable answer is refused as unavailable and never remembered as not active, and every callerTreatsAsInactive answer is not active, logging the informational members it can validate; a missing, unknown or malformed informational member never turns a not-active answer into unavailable.",
-    "Each repository vendors a byte-identical copy of this folder; the copies are compared when the milestone is integrated.",
+    "The repository that owns the lookup contract holds the official examples. A resolving service copies them from that repository at a recorded revision.",
     "Every object in a request or answer must be a JSON object. A positional array must never be accepted in place of one, even where a parser library would allow it.",
     "The answer carries no execution contexts. A type item is exactly {name, validUntil}; the caller's own rules decide where a type works.",
     "Active expiresAt is required and is an RFC 3339 UTC string or null. Every validUntil is required; it may be null only when expiresAt is null. A string validUntil must not exceed a string expiresAt. Inactive forms are unchanged.",

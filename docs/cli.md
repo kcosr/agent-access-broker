@@ -1029,10 +1029,11 @@ the same effective group.
   — `GET /v1/admin/principals/{principal}/service-limits` and `PUT`/`DELETE`
   `/v1/admin/principals/{principal}/service-limits/{service}`. `list` prints
   the effective invocation limit for every configured service with
-  `overridden`; `set` stores the principal's override and prints the new
-  effective item; `clear` removes it and prints the service limit or default
-  that now applies. `--window` uses the broker duration syntax (`30s`, `1m`,
-  `2h`, `1d`) and is sent as `windowSeconds`; a malformed duration is rejected
+  `source` (`principal`, `service`, or `default`). `set` stores the principal's
+  override and prints the new effective item. `clear` removes it and prints the
+  service limit or default that now applies. `--window` uses the broker
+  duration syntax (`30s`, `1m`, `2h`, `1d`) and is sent as `windowSeconds`.
+  A malformed duration is rejected
   by Clap argument parsing (exit 2). The broker validates `--requests` (1 to
   1,000,000) and the window (1s to 1d). These commands require managed
   identity authority; TOML deployments configure

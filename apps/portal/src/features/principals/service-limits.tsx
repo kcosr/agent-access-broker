@@ -14,6 +14,12 @@ import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { usePolicyCatalog, useServiceLimits } from "../../data/queries";
 
+const SOURCE_LABEL: Record<ServiceLimit["source"], string> = {
+  principal: "Override",
+  service: "Service",
+  default: "Default"
+};
+
 export function ServiceLimitsTab({ principalId, identityAuthority }: { principalId: string; identityAuthority: string }) {
   const managed = identityAuthority === "managed";
   const { session, attempt } = useSession();
@@ -74,7 +80,7 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
                 </td>
                 <td>{formatServiceLimit(limit)}</td>
                 <td>
-                  <Badge tone={limit.overridden ? "warning" : "neutral"}>{limit.overridden ? "Override" : "Default"}</Badge>
+                  <Badge tone={limit.source === "principal" ? "warning" : "neutral"}>{SOURCE_LABEL[limit.source]}</Badge>
                 </td>
                 <td className="wb-cell-actions">
                   <div className="flex justify-end gap-1">
@@ -83,7 +89,7 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
                       size="sm"
                       icon="refresh"
                       label={`Reset ${limit.service} limit to default`}
-                      disabled={!limit.overridden}
+                      disabled={limit.source !== "principal"}
                       onClick={() =>
                         confirm({
                           title: "Reset to the default limit?",

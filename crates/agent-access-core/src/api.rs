@@ -2874,6 +2874,12 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
             }
             "admin.groups.create" | "admin.groups.patch" => Some(group_record_schema(false)),
             "admin.groups.inspect" => Some(group_record_schema(true)),
+            "admin.principals.service_limits.list" => {
+                Some(json!({"type":"array", "items":effective_service_limit_schema()}))
+            }
+            "admin.principals.service_limits.set" | "admin.principals.service_limits.clear" => {
+                Some(effective_service_limit_schema())
+            }
             "admin.principals.login_methods.oidc.microsoft.enrollment.inspect" => Some(json!({
                 "anyOf": [microsoft_enrollment_record_schema(), {"type":"null"}]
             })),
@@ -3233,6 +3239,18 @@ fn service_limit_put_body_schema() -> Value {
             }
         }
     })
+}
+
+fn effective_service_limit_schema() -> Value {
+    let mut schema = service_limit_put_body_schema();
+    schema["required"] = json!(["service", "requests", "windowSeconds", "source"]);
+    schema["properties"]["service"] = service_name_schema();
+    schema["properties"]["source"] = json!({
+        "type": "string",
+        "enum": ["principal", "service", "default"],
+        "description": "The principal override, the configured or imported service limit, or the configured or built-in default."
+    });
+    schema
 }
 
 fn external_group_binding_create_body_schema() -> Value {

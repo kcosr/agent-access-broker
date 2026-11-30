@@ -25,7 +25,17 @@ impl Drop for ReleaseContextWorker {
 
 #[tokio::test]
 async fn live_detail_is_private_nonmutating_and_separate_from_static_discovery() {
-    let fixture = limit_fixture(|config| set_fake_limit(config, 2, "10s")).await;
+    let fixture = limit_fixture(|config| {
+        set_fake_limit(config, 2, "10s");
+        config.limits.invocations.principal_overrides =
+            vec![agent_access_core::PrincipalInvocationLimitConfig {
+                principal: "alice".into(),
+                service: "fake".into(),
+                requests: 2,
+                window: "10s".into(),
+            }];
+    })
+    .await;
     let first = detail(&fixture, ALICE).await;
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()["cache-control"], "no-store");
@@ -38,16 +48,24 @@ async fn live_detail_is_private_nonmutating_and_separate_from_static_discovery()
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
-    assert_eq!(limits["invocations"]["requests"], 2);
-    assert_eq!(limits["invocations"]["windowSeconds"], 10);
-    assert_eq!(limits["invocations"]["countedRequests"], 0);
-    assert_eq!(limits["invocations"]["queuedRequests"], 0);
-    assert_eq!(limits["invocations"]["availableImmediately"], 2);
-    assert_eq!(limits["invocations"]["nextAdmissionAfterSeconds"], 0);
+    let invocations = &limits["invocations"];
+    assert!(invocations["nextAdmissionAt"].is_string());
+    assert_eq!(
+        invocations,
+        &json!({
+            "requests": 2,
+            "windowSeconds": 10,
+            "maxWaitSeconds": 0,
+            "countedRequests": 0,
+            "queuedRequests": 0,
+            "availableImmediately": 2,
+            "nextAdmissionAfterSeconds": 0,
+            "nextAdmissionAt": invocations["nextAdmissionAt"]
+        })
+    );
     assert_eq!(limits["capacity"]["principalInFlightRequests"], 0);
     assert!(limits["capacity"].get("globalInFlightRequests").is_none());
     assert!(limits.get("principal").is_none());
-    assert!(limits["invocations"].get("resetAt").is_none());
     assert_eq!(fixture.state.shared_invocations.key_count(), 0);
     let invoked = fixture.invoke("live-detail-invoke", ALICE).await;
     assert_eq!(invoked.status(), StatusCode::OK);
