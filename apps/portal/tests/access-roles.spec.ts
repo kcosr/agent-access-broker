@@ -93,6 +93,19 @@ for (const role of ["user", "auditor", "service_policy_manager", "admin"] as con
   });
 }
 
+test("a configuration grant names the configuration file as its read-only source", async ({ page }) => {
+  await fixture(page, "admin", true);
+  await page.route("**/v1/admin/policy/grants", (route) => route.fulfill({
+    json: envelope([{ ...grant, grantRef: "toml:0", grantId: null, index: 0, version: null, writable: false }])
+  }));
+  await page.route("**/v1/admin/policy/status", (route) => route.fulfill({
+    json: envelope({ policyAuthority: "toml", writable: false, policyGeneration: 1, counts: { active: 1, disabled: 0, deleted: 0 }, managementScope: { kind: "global" } })
+  }));
+  await page.goto(`${baseUrl}/ui/admin/policies/toml%3A0/edit`);
+  await expect(page.getByText("Defined in the configuration file; read-only here.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save grant", exact: true })).toHaveCount(0);
+});
+
 test("Auditor inspects managed grants, principals, tokens and system without admin actions", async ({ page }) => {
   const model = await fixture(page, "auditor", true);
   const errors: string[] = []; page.on("pageerror", (error) => errors.push(error.message));
@@ -100,7 +113,7 @@ test("Auditor inspects managed grants, principals, tokens and system without adm
   await expect(page.getByRole("navigation", { name: "Admin", exact: true }).getByRole("link")).toHaveText(["Policies", "Principals", "Catalog", "Audit"]);
   await expect(page.getByRole("link", { name: "Create grant", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/policies/managed-read/edit`);
-  await expect(page.getByText("This grant comes from the broker configuration and cannot be edited here.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Read-only: you cannot edit grants.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Save grant", exact: true })).toHaveCount(0);
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
   await expect(page.getByRole("region", { name: "Identity token", exact: true })).toContainText("Configured");

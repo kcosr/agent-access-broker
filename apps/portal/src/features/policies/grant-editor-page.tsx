@@ -171,7 +171,15 @@ function GrantEditor({
   const saved = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const current = useSectionSpy(scrollRef);
-  const readonly = !canWritePolicies(session, draft.service) || draft.mode === "inspect" || !draft.writable || !writableAuthority;
+  const canEdit = canWritePolicies(session, draft.service);
+  const readonly = !canEdit || draft.mode === "inspect" || !draft.writable || !writableAuthority;
+  const readOnlyMessage = draft.grantRef?.startsWith("toml:")
+    ? "Defined in the configuration file; read-only here."
+    : !canEdit
+      ? "Read-only: you cannot edit grants."
+      : !writableAuthority
+        ? `Read-only: policy authority is ${policyAuthority}.`
+        : "Read-only: this grant cannot be edited.";
   const lockService = policyServiceLocked(session, draft.mode);
   const service = policyService(catalog, draft.service);
   const { body, messages, preview } = policyGrantBody(draft, catalog);
@@ -291,9 +299,7 @@ function GrantEditor({
           <div className="pt-editor-form">
             {readonly ? (
               <Banner tone="info" slim>
-                {draft.writable && !writableAuthority
-                  ? `Read-only: policy authority is ${policyAuthority}.`
-                  : "This grant comes from the broker configuration and cannot be edited here."}
+                {readOnlyMessage}
               </Banner>
             ) : null}
             <SubjectsSection draft={draft} catalog={catalog} readonly={readonly} update={update} messages={shownMessages} />
