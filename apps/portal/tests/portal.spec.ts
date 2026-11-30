@@ -1215,14 +1215,15 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(identityAccess.getByText("No username bindings.", { exact: true })).toBeVisible();
     await expect(accessPaths.getByRole("row")).toHaveCount(2);
 
-    // Managed-store service limit overrides start at the configured default and can be set and reset.
+    // Removing the Jira override restores the configured default.
     const tabs = page.getByRole("navigation", { name: "User sections", exact: true });
     await tabs.getByRole("link", { name: "Limits", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/ui/admin/principals/${principalId}/limits$`));
     const jiraLimitRow = page.locator("table.service-limits").getByRole("row").filter({ has: page.getByRole("button", { name: "Edit jira limit", exact: true }) });
     await expect(jiraLimitRow).toContainText("1000 requests per 1m");
     await expect(jiraLimitRow.getByText("Default", { exact: true })).toBeVisible();
-    await expect(jiraLimitRow.getByRole("button", { name: "Reset jira limit to default", exact: true })).toBeDisabled();
+    const removeJiraOverride = jiraLimitRow.getByRole("button", { name: "Remove jira limit override", exact: true });
+    await expect(removeJiraOverride).toBeDisabled();
     await jiraLimitRow.getByRole("button", { name: "Edit jira limit", exact: true }).click();
     const limitEditor = page.getByRole("dialog", { name: "Edit jira limit", exact: true });
     await expect(limitEditor.getByLabel("Requests", { exact: true })).toHaveValue("1000");
@@ -1240,9 +1241,9 @@ test("local browser login supports administration, self-service credentials, tok
     await expect(limitEditor).toHaveCount(0);
     await expect(jiraLimitRow).toContainText("10 requests per 90s");
     await expect(jiraLimitRow.getByText("Override", { exact: true })).toBeVisible();
-    await jiraLimitRow.getByRole("button", { name: "Reset jira limit to default", exact: true }).click();
-    await confirmDialog(page, "Reset to the default limit?", "Reset limit");
-    await expect(toast("Override removed: jira uses the default limit of 1000 requests per 1m.")).toBeVisible();
+    await removeJiraOverride.click();
+    await confirmDialog(page, "Remove override?", "Remove override");
+    await expect(toast("Override removed.")).toBeVisible();
     await expect(jiraLimitRow).toContainText("1000 requests per 1m");
     await expect(jiraLimitRow.getByText("Default", { exact: true })).toBeVisible();
 
@@ -2057,8 +2058,8 @@ test("principal Limits distinguish default, service, and override sources", asyn
   const defaultRow = limits.getByRole("row").filter({ has: page.getByRole("button", { name: "Edit jira limit", exact: true }) });
   const editService = page.getByRole("button", { name: "Edit confluence limit", exact: true });
   const serviceRow = limits.getByRole("row").filter({ has: editService });
-  const resetDefault = defaultRow.getByRole("button", { name: "Reset jira limit to default", exact: true });
-  const resetService = serviceRow.getByRole("button", { name: "Reset confluence limit to default", exact: true });
+  const removeJiraOverride = defaultRow.getByRole("button", { name: "Remove jira limit override", exact: true });
+  const removeConfluenceOverride = serviceRow.getByRole("button", { name: "Remove confluence limit override", exact: true });
   const defaultSource = await columnCell(defaultRow, "Source");
   const serviceSource = await columnCell(serviceRow, "Source");
   // An explicit service limit can have the same rate as the configured default.
@@ -2066,19 +2067,20 @@ test("principal Limits distinguish default, service, and override sources", asyn
   await expect(await columnCell(serviceRow, "Limit")).toHaveText("1000 requests per 1m");
   await expect(defaultSource).toHaveText("Default");
   await expect(serviceSource).toHaveText("Service");
-  await expect(resetDefault).toBeDisabled();
-  await expect(resetService).toBeDisabled();
+  await expect(removeJiraOverride).toBeDisabled();
+  await expect(removeConfluenceOverride).toBeDisabled();
 
   await editService.click();
   const editor = page.getByRole("dialog", { name: "Edit confluence limit", exact: true });
   await editor.getByRole("button", { name: "Save override", exact: true }).click();
   await expect(editor).toHaveCount(0);
   await expect(serviceSource).toHaveText("Override");
-  await expect(resetService).toBeEnabled();
-  await resetService.click();
-  await confirmDialog(page, "Reset to the default limit?", "Reset limit");
+  await expect(removeConfluenceOverride).toBeEnabled();
+  await removeConfluenceOverride.click();
+  await confirmDialog(page, "Remove override?", "Remove override");
+  await expect(page.getByRole("status").getByText("Override removed.", { exact: true })).toBeVisible();
   await expect(serviceSource).toHaveText("Service");
-  await expect(resetService).toBeDisabled();
+  await expect(removeConfluenceOverride).toBeDisabled();
   expect(pageErrors).toEqual([]);
 });
 

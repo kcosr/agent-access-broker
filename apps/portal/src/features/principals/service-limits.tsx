@@ -40,7 +40,7 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
     toast(
       input
         ? `Override saved: ${result.service} is limited to ${formatServiceLimit(result)}.`
-        : `Override removed: ${result.service} uses the default limit of ${formatServiceLimit(result)}.`,
+        : "Override removed.",
       { tone: "success" }
     );
   }
@@ -84,12 +84,12 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
                     <AdminIconButton
                       size="sm"
                       icon="refresh"
-                      label={`Reset ${limit.service} limit to default`}
+                      label={`Remove ${limit.service} limit override`}
                       disabled={limit.source !== "principal"}
                       onClick={() =>
                         confirm({
-                          title: "Reset to the default limit?",
-                          confirmLabel: "Reset limit",
+                          title: "Remove override?",
+                          confirmLabel: "Remove override",
                           onConfirm: () => apply(limit.service, null)
                         })
                       }
