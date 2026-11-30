@@ -4256,6 +4256,13 @@ refused with 400. `X-Agent-Access-Request-Id`
 is optional; when present it is one valid request ID. The route is not in the
 runtime catalog, OpenAPI projection or generic send schema.
 
+The [resolution conformance examples](../tests/fixtures/access-key-resolution/)
+cover access keys and identity-token fingerprints. A resolving service can run
+its parser against the answer fixtures using
+[`index.json`](../tests/fixtures/access-key-resolution/index.json), which lists
+valid requests and requests expected to return 400, the endpoint's inactive
+answer forms, and expected caller outcomes for the answer fixtures.
+
 An active key answers 200 with its facts, at most 16 KiB:
 
 ```json

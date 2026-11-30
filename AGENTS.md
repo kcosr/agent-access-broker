@@ -573,9 +573,12 @@ answer size; its test pins that against an independently written answer,
 so recheck it when an answer member or limit changes or another origin is
 resolved. A type item is exactly `{name, validUntil}`: access key types
 name no execution contexts, the resolving service alone decides where a
-type works, and agent tokens' execution contexts are a separate feature. The vendored fixtures in
-`tests/fixtures/access-key-resolution/` are a byte-identical copy shared with the
-resolving service; never edit them here. Store only the keyed hash and keep
+type works, and agent tokens' execution contexts are a separate feature.
+This repository owns the official resolution conformance examples in
+`tests/fixtures/access-key-resolution/`. Keep the route's answers consistent
+with them and update the examples in the same commit as any code that changes
+the contract. A resolving service copies the examples from this repository
+and records the source commit. Store only the keyed hash and keep
 the raw token out of logs, audit, errors and `Debug`. Identity and expiry
 are immutable and revocation is final. Each `[access_key_types.<id>]` has
 required `lifetime_options` (one to 16 distinct effective durations using
