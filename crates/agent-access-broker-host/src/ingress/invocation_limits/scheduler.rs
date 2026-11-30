@@ -2,7 +2,7 @@
 //! reads and timers always run outside it; publication and managed writes fence
 //! the settings used by each atomic admission.
 use super::*;
-use agent_access_core::{InvocationDeadlineKind, InvocationLimitSource, format_retry_at};
+use agent_access_core::{InvocationDeadlineKind, format_retry_at};
 
 mod driver;
 mod forecast;
@@ -18,11 +18,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 type Key = (String, String);
-pub(crate) type InvocationLimitResolver = Arc<
-    dyn Fn() -> BoxFuture<'static, Result<(InvocationLimit, InvocationLimitSource), ProviderError>>
-        + Send
-        + Sync,
->;
+pub(crate) type InvocationLimitResolver =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<InvocationLimit, ProviderError>> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionCancellationReason {
@@ -130,7 +127,6 @@ pub(crate) struct InvocationObservation {
 pub(crate) struct InvocationObservationValues {
     pub requests: u32,
     pub window_seconds: u32,
-    pub source: InvocationLimitSource,
     pub max_wait_seconds: u64,
     pub counted_requests: u64,
     pub queued_requests: u64,
@@ -174,7 +170,7 @@ struct Settings {
     identity: Arc<()>,
     revision: u64,
     changing: usize,
-    cached: Option<(u64, InvocationLimit, InvocationLimitSource)>,
+    cached: Option<(u64, InvocationLimit)>,
     notify: Arc<Notify>,
     refreshing: Option<u64>,
 }
@@ -245,7 +241,6 @@ impl Ticket {
 
 struct Resolved {
     limit: InvocationLimit,
-    source: InvocationLimitSource,
     revision: u64,
     lease: SettingsReadLease,
 }
@@ -629,7 +624,6 @@ impl InvocationLimiter {
                 invocations: InvocationObservationValues {
                     requests: resolved.limit.requests(),
                     window_seconds: resolved.limit.window_seconds(),
-                    source: resolved.source,
                     max_wait_seconds: max_wait.as_secs(),
                     counted_requests: projection.counted,
                     queued_requests: projection.queued,
@@ -691,8 +685,8 @@ fn cached_limit(state: &SchedulerState, key: &Key) -> Option<InvocationLimit> {
     (settings.changing == 0).then_some(())?;
     settings
         .cached
-        .filter(|(epoch, _, _)| *epoch == state.epoch)
-        .map(|(_, limit, _)| limit)
+        .filter(|(epoch, _)| *epoch == state.epoch)
+        .map(|(_, limit)| limit)
 }
 
 fn queue_usable(state: &SchedulerState, key: &Key) -> bool {

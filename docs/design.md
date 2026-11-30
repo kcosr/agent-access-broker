@@ -3009,8 +3009,8 @@ pending admission; already-admitted operations keep their snapshot semantics.
 Global administrators manage managed-store overrides through
 `/v1/admin/principals/{principal}/service-limits`, which reports each configured
 service's effective limit and its `source` (`principal`, `service`, or
-`default`). Callers see their own effective limits and sources as `/v1/me`
-`serviceLimits`, filtered by their identity, token caveats, grants and
+`default`). Callers see their own effective limits, without that distinction,
+as `/v1/me` `serviceLimits`, filtered by their identity, token caveats, grants and
 execution context. This includes permitted gateway services, independently of their
 exclusion from ordinary service/action discovery.
 

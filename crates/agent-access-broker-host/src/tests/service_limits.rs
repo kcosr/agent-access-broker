@@ -527,6 +527,7 @@ async fn service_limit_writes_validate_bounds_bodies_services_and_principals() {
 #[tokio::test]
 async fn service_limits_cover_gateway_services_and_every_principal_kind() {
     let fixture = browser_rate_fixture_with(fake_limit_of_two(), |config| {
+        config.limits.invocations.default = Some(limit(2, "1m"));
         let token_path = temp_path("service-limits-gateway-token");
         std::fs::write(&token_path, "git-service-token").unwrap();
         config.credentials.service.insert(
@@ -580,14 +581,18 @@ async fn service_limits_cover_gateway_services_and_every_principal_kind() {
         .unwrap();
 
     let listed = response_json(admin_request(&fixture, Method::GET, LIMITS, None).await).await;
-    let services = listed["result"]
-        .as_array()
-        .unwrap()
+    let items = listed["result"].as_array().unwrap();
+    let services = items
         .iter()
         .map(|item| item["service"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert!(services.contains(&"fake"), "{listed}");
     assert!(services.contains(&"gitlab_git"), "{listed}");
+    assert_eq!(
+        items.iter().find(|item| item["service"] == "gitlab_git"),
+        Some(&json!({"service":"gitlab_git","requests":2,"windowSeconds":60,"source":"default"}))
+    );
+    assert_eq!(fake_item(&listed["result"])["source"], "service");
     let mut sorted = services.clone();
     sorted.sort_unstable();
     assert_eq!(services, sorted);
@@ -711,9 +716,9 @@ async fn me(app: &Router, token: &str, context: Option<&str>) -> axum::response:
 }
 
 #[tokio::test]
-async fn me_lists_visible_service_limits_with_all_limit_sources_under_toml_authority() {
+async fn me_lists_visible_service_limits_under_toml_authority_without_override_marker() {
     let fixture = limit_fixture(|config| {
-        config.limits.invocations.default = Some(limit(2, "1m"));
+        config.limits.invocations.default = Some(limit(50, "1h"));
         set_fake_limit(config, 2, "1m");
         config.limits.invocations.principal_overrides =
             vec![agent_access_core::PrincipalInvocationLimitConfig {
@@ -731,29 +736,17 @@ async fn me_lists_visible_service_limits_with_all_limit_sources_under_toml_autho
     assert_eq!(alice["authenticated"], true);
     assert_eq!(
         alice["serviceLimits"],
-        json!([{"service":"fake","requests":3,"windowSeconds":90,"source":"principal"}])
+        json!([{"service":"fake","requests":3,"windowSeconds":90}])
     );
     let bob = response_json(me(&fixture.app, BOB, None).await).await;
     assert_eq!(
         bob["serviceLimits"],
-        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}])
-    );
-
-    // Removing a configured service rate reveals the default even when the rate is equal.
-    fixture
-        .publish(2, |config| {
-            config.limits.invocations.services.remove("fake");
-        })
-        .await;
-    let bob = response_json(me(&fixture.app, BOB, None).await).await;
-    assert_eq!(
-        bob["serviceLimits"],
-        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"default"}])
+        json!([{"service":"fake","requests":2,"windowSeconds":60}])
     );
 
     // Services outside the caller's policy authority are omitted.
     fixture
-        .publish(3, |config| {
+        .publish(2, |config| {
             config.policy.grants[0].subjects = vec!["user:alice".to_string()];
         })
         .await;
@@ -786,7 +779,7 @@ async fn me_service_limits_follow_the_request_execution_context_without_requirin
         config.policy.grants[0].execution_contexts = Some(vec!["internal".to_string()]);
     })
     .await;
-    let expected = json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}]);
+    let expected = json!([{"service":"fake","requests":2,"windowSeconds":60}]);
     let internal = response_json(me(&fixture.app, ALICE, Some("internal")).await).await;
     assert_eq!(internal["serviceLimits"], expected);
     for context in [None, Some("external")] {
@@ -819,11 +812,10 @@ async fn me_service_limits_follow_the_request_execution_context_without_requirin
 #[tokio::test]
 async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
     let fixture = browser_rate_fixture(fake_limit_of_two()).await;
-    let service_limit =
-        json!([{"service":"fake","requests":2,"windowSeconds":60,"source":"service"}]);
+    let default = json!([{"service":"fake","requests":2,"windowSeconds":60}]);
     let session = response_json(fixture.browser_request(Method::GET, "/v1/me", None).await).await;
     assert_eq!(session["principal"], "alice");
-    assert_eq!(session["serviceLimits"], service_limit);
+    assert_eq!(session["serviceLimits"], default);
 
     let (status, _) = admin_put(
         &fixture,
@@ -832,17 +824,13 @@ async fn me_reflects_managed_overrides_for_sessions_and_tokens() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let principal_limit =
-        json!([{"service":"fake","requests":9,"windowSeconds":120,"source":"principal"}]);
+    let overridden = json!([{"service":"fake","requests":9,"windowSeconds":120}]);
     let session = response_json(fixture.browser_request(Method::GET, "/v1/me", None).await).await;
-    assert_eq!(session["serviceLimits"], principal_limit);
+    assert_eq!(session["serviceLimits"], overridden);
     for token in [&fixture.agent_tokens[0], &fixture.management_token] {
         let response = fixture.token_request(token, "/v1/me").await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response_json(response).await["serviceLimits"],
-            principal_limit
-        );
+        assert_eq!(response_json(response).await["serviceLimits"], overridden);
     }
     // /v1/me is not an invocation and never counts against the window.
     assert_eq!(fixture.state.shared_invocations.key_count(), 0);

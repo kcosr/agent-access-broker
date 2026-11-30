@@ -1499,8 +1499,8 @@ effective limit for every configured service and its `source` (`principal`,
 `admin.principals.service_limits.set` and `.clear`
 with the target principal, service, and new values. These routes and commands
 return `input_invalid` under TOML identity authority. Users see their own
-effective rates on the portal Account page. `GET /v1/me` `serviceLimits`
-(`agent-access auth status`) reports the effective rates and their sources.
+effective limits, without the override distinction, on the portal Account page
+and in `GET /v1/me` `serviceLimits` (`agent-access auth status`).
 
 ```bash
 agent-access admin principals service-limits list alice

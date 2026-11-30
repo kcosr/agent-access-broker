@@ -1,7 +1,7 @@
 // Per-principal service invocation limits: display formatting and edit-form
 // validation. Bounds and the duration syntax mirror the broker's
 // `[limits.invocations]` validation so the form rejects what the broker would.
-import type { ServiceLimit, ServiceLimitInput } from "../types";
+import type { SelfServiceLimit, ServiceLimit, ServiceLimitInput } from "../types";
 
 export const SERVICE_LIMIT_MIN_REQUESTS = 1;
 export const SERVICE_LIMIT_MAX_REQUESTS = 1_000_000;
@@ -28,7 +28,7 @@ export function formatLimitWindow(seconds: number) {
 }
 
 /** `20 requests per 1m`, `1 request per 90s`: the broker's own phrasing. */
-export function formatServiceLimit(limit: Pick<ServiceLimit, "requests" | "windowSeconds">) {
+export function formatServiceLimit(limit: Pick<SelfServiceLimit, "requests" | "windowSeconds">) {
   return `${limit.requests} ${limit.requests === 1 ? "request" : "requests"} per ${formatLimitWindow(limit.windowSeconds)}`;
 }
 

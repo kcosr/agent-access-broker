@@ -23,8 +23,8 @@ impl InvocationLimiter {
                     settings.changing != 0,
                     settings
                         .cached
-                        .filter(|(cached_epoch, _, _)| *cached_epoch == epoch)
-                        .map(|(_, limit, source)| (limit, source)),
+                        .filter(|(cached_epoch, _)| *cached_epoch == epoch)
+                        .map(|(_, limit)| limit),
                     settings.notify.clone(),
                 )
             };
@@ -58,12 +58,11 @@ impl InvocationLimiter {
                 }
                 continue;
             }
-            if let Some((limit, source)) = cached
+            if let Some(limit) = cached
                 && purpose == ResolutionPurpose::QueueWake
             {
                 return Ok(Resolved {
                     limit,
-                    source,
                     revision,
                     lease,
                 });
@@ -91,7 +90,7 @@ impl InvocationLimiter {
             {
                 continue;
             }
-            let (limit, source) = result.map_err(|error| InvocationAdmissionError::Resolution {
+            let limit = result.map_err(|error| InvocationAdmissionError::Resolution {
                 error,
                 waited: false,
                 waited_milliseconds: 0,
@@ -100,19 +99,16 @@ impl InvocationLimiter {
                 // New requests retain the existing fresh-read/fail-closed
                 // contract. A changed pair discovered without a host mutation
                 // notification must also fence older concurrent reads.
-                if settings
-                    .cached
-                    .is_some_and(|(cached_epoch, cached_limit, _)| {
-                        cached_epoch == epoch && cached_limit != limit
-                    })
-                {
+                if settings.cached.is_some_and(|(cached_epoch, cached_limit)| {
+                    cached_epoch == epoch && cached_limit != limit
+                }) {
                     settings.revision = settings
                         .revision
                         .checked_add(1)
                         .expect("settings revision exhausted");
                     settings.notify.notify_waiters();
                 }
-                settings.cached = Some((epoch, limit, source));
+                settings.cached = Some((epoch, limit));
             }
             let revision = settings.revision;
             if purpose != ResolutionPurpose::Observation {
@@ -120,7 +116,6 @@ impl InvocationLimiter {
             }
             return Ok(Resolved {
                 limit,
-                source,
                 revision,
                 lease,
             });

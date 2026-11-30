@@ -3203,7 +3203,7 @@ fn principal_service_limit_routes_are_admin_only_with_a_bounded_body() {
 }
 
 #[test]
-fn effective_service_limit_sources_are_documented_in_response_schemas() {
+fn only_admin_service_limits_document_sources_in_response_schemas() {
     let mut catalog = empty_catalog(json!({}));
     catalog.routes = http_route_specs(&crate::tests::test_resource_types())
         .into_iter()
@@ -3219,25 +3219,20 @@ fn effective_service_limit_sources_are_documented_in_response_schemas() {
     let catalog_json = serde_json::to_value(&catalog).unwrap();
     let openapi = openapi_from_catalog(&catalog, RenderAuthMode::Omit, &[], "aab_session");
     for (index, route) in catalog.routes.iter().enumerate() {
-        let result = &catalog_json["routes"][index]["resultSchema"];
         let response = &openapi["paths"][&route.route][route.method.to_ascii_lowercase()]["responses"]
             ["200"]["content"]["application/json"]["schema"];
-        if route.response_kind == ResponseKind::ManagementEnvelope {
-            assert_eq!(response["properties"]["result"], *result);
-        } else {
-            assert_eq!(response, result);
+        let route_json = &catalog_json["routes"][index];
+        if matches!(route.operation.as_str(), "me" | "services.describe") {
+            assert!(route_json.get("resultSchema").is_none());
+            assert_eq!(response, &json!({"type": ["object", "array"]}));
+            continue;
         }
-        let item = match route.operation.as_str() {
-            "me" => &result["properties"]["serviceLimits"]["items"],
-            "services.describe" => {
-                assert_eq!(
-                    result["properties"]["limits"]["properties"]["invocations"]["properties"]["source"],
-                    invocation_limit_source_schema()
-                );
-                continue;
-            }
-            "admin.principals.service_limits.list" => &result["items"],
-            _ => result,
+        let result = &route_json["resultSchema"];
+        assert_eq!(response["properties"]["result"], *result);
+        let item = if route.operation == "admin.principals.service_limits.list" {
+            &result["items"]
+        } else {
+            result
         };
         let validator = jsonschema::validator_for(item).unwrap();
         let mut limit = json!({"service":"fake", "requests":10, "windowSeconds":60});

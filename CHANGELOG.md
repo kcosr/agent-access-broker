@@ -6,10 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
-- **Effective service limits report `source` instead of `overridden`.** Update
-  consumers to use `principal` for an account override, `service` for a
+- **Administrator service-limit responses report `source` instead of `overridden`.**
+  Update consumers to use `principal` for an account override, `service` for a
   service-specific limit, and `default` for the configured or built-in default.
-  The portal's Limits tab labels these Override, Service, and Default.
+  Caller-facing limits retain their existing response fields.
   [Service limit responses](docs/http-api.md#per-principal-overrides)
 
 - **Rich bodies now use one `{format, value}` representation, with Markdown

@@ -373,8 +373,7 @@ fn helper_output_schemas_describe_results_receipts_and_failures() {
             "credentialVerificationSupported": true, "scopeTypes": ["project"],
             "resourceScopes": {"project": {"matching":"scalar", "resourceType": "jira_project", "selectors": ["exact"]}},
             "actions": [action], "availability": availability, "scopedMcpReady": true,
-            "limits": {"scope": "principal_service",
-                "invocations": {"requests": 10, "windowSeconds": 60, "source": "service"}}}),
+            "limits": {"scope": "principal_service"}}),
         ),
     ];
     for (helper, value) in results {
@@ -385,11 +384,6 @@ fn helper_output_schemas_describe_results_receipts_and_failures() {
             assert_no_refs(&schema);
             assert!(valid(&schema, &value), "{helper:?} {mode:?}");
             assert!(!valid(&schema, &json!({})), "{helper:?} {mode:?}");
-            if helper == HelperKind::ServicesDescribe {
-                let mut invalid = value.clone();
-                invalid["limits"]["invocations"]["source"] = json!(true);
-                assert!(!valid(&schema, &invalid), "{helper:?} {mode:?}");
-            }
         }
         let http = helper_output_schema(helper, ProjectionMode::Http);
         assert!(valid(

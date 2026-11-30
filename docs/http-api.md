@@ -346,13 +346,13 @@ configured allowances remain available even though ordinary discovery omits them
   "groups": ["agent-users"],
   "authenticated": true,
   "serviceLimits": [
-    {"service": "jira", "requests": 20, "windowSeconds": 60, "source": "service"}
+    {"service": "jira", "requests": 20, "windowSeconds": 60}
   ]
 }
 ```
 
-Each item reports the source of its effective limit. The view is available for
-every caller that can use `/v1/me`, including browser
+It does not say whether a value comes from a principal override or a default.
+It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
 
@@ -2778,7 +2778,6 @@ runtime, so scoped clients can validate that view through detail alone. For exam
     "invocations": {
       "requests": 2,
       "windowSeconds": 10,
-      "source": "service",
       "maxWaitSeconds": 10,
       "countedRequests": 2,
       "queuedRequests": 2,
@@ -2798,8 +2797,6 @@ runtime, so scoped clients can validate that view through detail alone. For exam
 ```
 
 The personal allowance is shared across the principal's tokens and transports.
-`invocations.source` names the tier that supplied its rate, using the same
-`principal`, `service`, and `default` values as the service-limit items.
 Optional `aggregate` contains the configured shared service policy, not a usage
 counter. It is absent when that service has no aggregate cap.
 `countedRequests` is conservative rolling history and can exceed a newly lowered
