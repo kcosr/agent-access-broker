@@ -97,10 +97,12 @@ async fn application_key_git_limits_apply_to_fetch_push_and_unread_pack_bodies()
         assert_eq!(response.headers()[REASON_CODE_HEADER], expected, "{limit}");
     }
     let records = read_audit_records(&audit_path);
-    for record in records
+    let invocations: Vec<_> = records
         .iter()
         .filter(|record| record["identitySource"]["type"] == "forwarded_application_key")
-    {
+        .collect();
+    assert!(!invocations.is_empty());
+    for record in invocations {
         assert_eq!(record["identitySource"]["applicationId"], application::APP);
         assert_eq!(record["identitySource"]["keyId"], key.issued.record.key_id);
         assert!(record["identitySource"].get("tokenId").is_none());
