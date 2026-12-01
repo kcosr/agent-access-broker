@@ -4899,7 +4899,7 @@ A refused mint answers 403 `broker_access_key_denied` with
 | `access_key_type_not_eligible` | The access key type in `details.accessKeyType` is not one the owner may hold. On a person's own request this is also the answer for a type that is not configured: a type they may not hold cannot be told from one that does not exist. |
 | `access_key_type_not_self_service` | The person may hold the type in `details.accessKeyType`, and people do not create it themselves; their options list it with `selfService: false`. |
 | `access_key_type_unknown` | An administrator's request named a type that is not configured. |
-| `live_key_limit_exceeded` | The account already holds 100 unrevoked, unexpired keys. Revoke one or wait for expiry before issuing another. |
+| `live_key_limit_exceeded` | The account already holds 100 unrevoked, unexpired portal and administrator keys; application keys do not count toward this limit. Revoke one or wait for expiry before issuing another. |
 | `lifetime_not_offered` | The well-formed lifetime is not an option of every chosen type. `details.accessKeyType` names the first chosen type, in request order, that does not offer it. |
 
 The success audit target of a mint is `{keyId, principal, origin,
