@@ -125,7 +125,45 @@ async fn resource_refresh_returns_only_the_key_fields_and_never_a_broker_credent
             .unwrap()
             .starts_with("aab_ai_")
     );
-    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 4);
+}
+
+#[tokio::test]
+async fn personal_and_admin_access_counts_sum_live_broker_tokens_and_application_keys() {
+    for resource in [
+        APPLICATION_ACCESS_KEY_RESOURCE,
+        APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
+    ] {
+        let apps = key_apps().await;
+        let connected = apps.connect().await;
+        let (status, minted) = mint_key(
+            &apps,
+            connected["refresh_token"].as_str().unwrap(),
+            resource,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{minted}");
+
+        for expected in [2, 1, 0] {
+            assert_eq!(apps.admin_access().await[0]["liveTokenCount"], expected);
+            let (status, personal) = apps
+                .bearer(
+                    Method::GET,
+                    &apps.fixture.management_token,
+                    "/v1/applications/access",
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{personal}");
+            assert_eq!(personal["result"]["access"][0]["liveTokenCount"], expected);
+            let token = match expected {
+                2 => minted["access_token"].as_str().unwrap(),
+                1 => connected["access_token"].as_str().unwrap(),
+                _ => break,
+            };
+            assert_eq!(apps.revoke(token).await, StatusCode::OK);
+        }
+    }
 }
 
 #[tokio::test]
@@ -332,7 +370,7 @@ async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secre
     let current = key_ids();
     assert_eq!(current.len(), 2);
     assert!(current.contains(&committed[0]));
-    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 1);
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 3);
     let issued = application_audit(&apps, "applications.token.issued");
     let key_events: Vec<_> = issued
         .iter()

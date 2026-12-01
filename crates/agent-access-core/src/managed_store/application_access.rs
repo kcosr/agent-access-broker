@@ -42,7 +42,7 @@ pub struct ApplicationAccessRecord {
     pub updated_at: String,
     pub updated_by: String,
     pub last_used_at: Option<String>,
-    /// Unexpired, unrevoked agent tokens minted through this access.
+    /// Unexpired, unrevoked Broker tokens and application keys minted through this access.
     pub live_token_count: u64,
 }
 
@@ -388,7 +388,10 @@ const ACCESS_COLUMNS: &str =
     a.version, a.refresh_token_hash IS NOT NULL, a.created_at, a.connected_at, a.updated_at,
     a.updated_by, a.last_used_at,
     (SELECT COUNT(1) FROM broker_tokens t WHERE t.application_access_id = a.access_id
-       AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))";
+       AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))
+    + (SELECT COUNT(1) FROM access_keys k WHERE k.application_access_id = a.access_id
+       AND k.origin = 'application' AND k.revoked_at IS NULL
+       AND (k.expires_at IS NULL OR k.expires_at > ?1))";
 
 fn access_by(
     conn: &Connection,
@@ -1397,7 +1400,15 @@ fn mint_tx(
             revoke_access_tokens(tx, &access.access_id, &access.principal_id, &current)?
         }
         ApplicationGrant::RefreshToken { .. } => {
-            if access.live_token_count >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
+            let live_broker_tokens: u64 = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
+                     AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
+                    params![access.access_id, current],
+                    |row| row.get(0),
+                )
+                .map_err(sql_unavailable)?;
+            if live_broker_tokens >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
                 return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
             }
             0

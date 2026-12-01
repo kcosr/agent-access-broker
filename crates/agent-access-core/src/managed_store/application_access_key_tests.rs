@@ -165,9 +165,11 @@ fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type
             json!({"active": false})
         );
     }
+    // Expired rows do not enter the display count.
+    key_at(&store, &connection, Utc::now() - Duration::days(1));
     assert_eq!(
         store.list_application_access("alice").unwrap()[0].live_token_count,
-        1
+        3
     );
 }
 
@@ -626,11 +628,11 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
 }
 
 #[test]
-fn narrowed_limits_end_broker_tokens_but_leave_keys_and_live_token_count_is_broker_only() {
+fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
     let (_temp, store, connection) = key_fixture();
     let minted = key(&store, &connection);
     set_settings(&store, &connection.access, None, Some(true));
-    assert_eq!(only_access(&store, "alice").live_token_count, 0);
+    assert_eq!(only_access(&store, "alice").live_token_count, 1);
     assert!(stored_key(&store, &minted).revoked_at.is_none());
     for narrowed in [
         {
