@@ -93,9 +93,9 @@ longer mint:
 The same reconciliation ends application keys only when the registration is
 removed or its level becomes `none`. Changes to read-only, contexts, services
 or key types do not revoke keys: resolution and vouched admission read the
-current settings. The result and audit field `revokedTokens` counts ended
-Broker tokens **and** application keys, including disconnect and revocation
-results; `liveTokenCount` counts Broker tokens only.
+current settings. The reconciliation result and credential-ending audit
+records count ended Broker tokens **and** application keys in `revokedTokens`;
+`liveTokenCount` counts Broker tokens only.
 
 Refresh tokens are unaffected, so the application obtains a token under the
 new registration at its next request and nobody reconnects; a later widening
@@ -383,7 +383,7 @@ indicates a client configuration problem.
   state. `liveTokenCount` shows Broker tokens only; username live/ended key
   counts include application keys. The rows
   are deleted once they have been expired or revoked for 7 days, by the next
-  authorization or token request; audit records keep their token IDs.
+  authorization or token request; audit records retain token or key IDs.
 - An access that is neither connected nor restricted by an administrator,
   such as a first approval whose code was never exchanged, is deleted by the
   same retention once its code has expired and it has no live Broker tokens

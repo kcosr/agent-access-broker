@@ -4217,8 +4217,9 @@ refresh token: from its first successful code exchange until a disconnect,
 including while a newer approval awaits its exchange. `connectedAt` is the
 time of the latest successful exchange. `liveTokenCount` counts the unexpired,
 unrevoked Broker tokens minted through the access, which no token list shows
-individually. It excludes application keys. Reconciliation, disconnect and
-revocation `revokedTokens` counts include ended Broker tokens and keys.
+individually. It excludes application keys. The reconciliation result and
+credential-ending audit records include both kinds in `revokedTokens`; the
+revocation endpoint still returns an empty JSON object.
 
 The PATCH takes optional `enabled` and `readOnly` with the required
 `expectedVersion`; at least one setting is required and unknown fields are
