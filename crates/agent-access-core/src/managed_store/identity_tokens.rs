@@ -151,6 +151,7 @@ impl ManagedStore {
         Ok((before, after))
     }
 
+    #[cfg(test)]
     pub fn resolve_identity_fingerprint(
         &self,
         fingerprint: &str,
