@@ -353,6 +353,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "applicationName": "Example Runner",
             "connect": "read_write",
             "readOnly": false,
+            "accessKeyTypes": [],
             "canConnect": true,
             "denialReason": null,
             "expiresAt": expires_at,

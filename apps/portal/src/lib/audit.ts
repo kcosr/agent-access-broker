@@ -436,7 +436,8 @@ const IDENTITY_SOURCE_TYPES = new Map([
   ["broker_tokens", "Broker token"],
   ["static_principals", "Static token"],
   ["trusted_user", "Trusted user"],
-  ["forwarded_identity", "Forwarded identity"]
+  ["forwarded_identity", "Forwarded identity"],
+  ["forwarded_application_key", "Vouched application key"]
 ]);
 
 const TOKEN_CLASSES = new Map([

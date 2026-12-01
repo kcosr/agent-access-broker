@@ -468,6 +468,7 @@ describe("audit record summary rows", () => {
     const session = { name: "browser-session", type: "broker_tokens", tokenHeader: "Cookie", tokenScheme: "cookie", tokenClass: "user_manage" };
     expect(auditIdentitySourceLabel(source("trusted_user", "agent_invoke", "trusted_user"))).toBe("Trusted user · Agent invocation");
     expect(auditIdentitySourceLabel(source("forwarded_identity", "agent_invoke"))).toBe("Forwarded identity · Agent invocation");
+    expect(auditIdentitySourceLabel(source("forwarded_application_key", "agent_invoke"))).toBe("Vouched application key · Agent invocation");
     expect(auditIdentitySourceLabel(source("broker_tokens", "agent_invoke"))).toBe("Broker token · Agent invocation");
     expect(auditIdentitySourceLabel(source("broker_tokens", "user_manage"))).toBe("Broker token · User management");
     expect(auditIdentitySourceLabel(source("broker_tokens", "admin"))).toBe("Broker token · Administration");

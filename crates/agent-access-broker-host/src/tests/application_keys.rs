@@ -46,6 +46,48 @@ async fn mint_key(apps: &Apps, refresh: &str, resource: &str) -> (StatusCode, Va
 }
 
 #[tokio::test]
+async fn consent_lists_current_registered_types_without_gating_on_key_standing() {
+    let apps = key_apps().await;
+    let request = apps.start().await;
+    let (status, body) = apps.inspect(&request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["result"]["accessKeyTypes"],
+        json!([
+            {"id": "inference", "displayName": "Model inference"}
+        ])
+    );
+    let mut config = apps.config.clone();
+    let mut packages = config.access_key_types["inference"].clone();
+    packages.display_name = "Package downloads".into();
+    config.access_key_types.insert("packages".into(), packages);
+    config.applications.get_mut(APP).unwrap().access_key_types =
+        vec!["packages".into(), "inference".into()];
+    apps.fixture._broker.reload_config(&config).await;
+    apps.store()
+        .set_account_username_setting(
+            "alice",
+            &agent_access_core::AccountUsernameSetting::ManualNone,
+            "admin",
+        )
+        .unwrap()
+        .unwrap();
+    let (status, body) = apps.inspect(&request).await;
+    assert_eq!(status, StatusCode::OK);
+    // Consent describes the registration even though this person currently
+    // has no username and is not eligible for its packages type.
+    assert_eq!(
+        body["result"]["accessKeyTypes"],
+        json!([
+            {"id": "packages", "displayName": "Package downloads"},
+            {"id": "inference", "displayName": "Model inference"}
+        ])
+    );
+    assert_eq!(body["result"]["canConnect"], true);
+    assert_eq!(apps.decide(&request, "approve").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn resource_refresh_returns_only_the_key_fields_and_never_a_broker_credential() {
     let apps = key_apps().await;
     let connected = apps.connect().await;

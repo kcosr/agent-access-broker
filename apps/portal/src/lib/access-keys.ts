@@ -92,7 +92,6 @@ const STATUS_LABELS: Record<Exclude<AccessKeyStatus, "active">, AccessKeyStatusL
   identity_access_paused: { label: "Access paused", tone: "warning", quiet: false, title: "The owner’s access is paused." },
   identity_access_missing: { label: "Access unavailable", tone: "warning", quiet: false, title: "The owner’s access is unavailable." },
   principal_disabled: { label: "Account disabled", tone: "muted", quiet: false, title: "The owner’s account is disabled." },
-  origin_unsupported: { label: "Not usable", tone: "muted", quiet: false, title: "Keys of this origin do not work." }
 };
 
 /**

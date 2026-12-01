@@ -542,8 +542,12 @@ product in code, tests or docs.
 
 The portal's approval page (`/ui/authorize/<request>`) stays a focused page in
 the sign-in frame, without portal navigation or the command palette, and
-works without self-service. It shows the account the request was read for
-(the `principal` of the read's envelope) and sends that account as the
+works without self-service. It shows the registration's current access key
+type IDs and display names and explains that an administrator can change
+them. Consent does not
+require a usable username or type eligibility; key mint and resolution do.
+The page shows the account the request was read for (the `principal` of the
+read's envelope) and sends that account as the
 decision's `principalId`, once per explicit click and only while the
 browser's session is still that account. It never replays a decision after a
 `version_conflict`, CSRF or session failure: it shows the account that is

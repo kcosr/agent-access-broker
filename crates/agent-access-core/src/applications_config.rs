@@ -302,6 +302,10 @@ impl RegisteredApplication {
         self.config.connect
     }
 
+    pub fn access_key_types(&self) -> &[String] {
+        &self.config.access_key_types
+    }
+
     pub fn accepts_redirect_uri(&self, redirect_uri: &str) -> bool {
         self.config
             .redirect_uris
