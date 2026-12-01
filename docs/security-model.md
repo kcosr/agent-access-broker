@@ -638,14 +638,17 @@ security-relevant properties are:
   upstream secret material and without changing the audit actor away from the
   admin.
 
-- **Connected applications hold only short-lived agent tokens.** An
+- **Connected applications receive short-lived Broker tokens and access keys.** An
   operator-registered [application](applications.md) receives tokens for a
   person only after that person approves it in their own browser session, with
   CSRF protection; a bearer token cannot consent and an administrator cannot
   approve for someone. The tokens are ordinary `agent_invoke` tokens within the
   person's grants, with the application's context and service caveats and an
-  operator or administrator read-only ceiling. The application authenticates
-  with a client secret under the trusted-caller credential rules, redirect
+  operator or administrator read-only ceiling. Access keys follow the access
+  key rules; a Broker-tools key reaches the Broker only through a trusted
+  caller's fingerprint assertion, within the application's current limits.
+  The application authenticates with a client secret under the trusted-caller
+  credential rules, redirect
   URIs match exactly, PKCE is required, codes are one use, and codes, refresh
   tokens and client secrets are never accepted as caller credentials.
 

@@ -22,7 +22,7 @@ client discovery are not implemented.
 ## What a connected application can do
 
 A Broker token minted for an application is an ordinary `agent_invoke` token owned by the
-person. It works on every existing path (HTTP API, CLI, MCP, Git gateway) and
+person. It works on every path (HTTP API, CLI, MCP, Git gateway) and
 is limited exactly as an issued agent token is:
 
 - The person's current grants decide what it may do. Connecting grants nothing.
@@ -95,7 +95,7 @@ removed or its level becomes `none`. Changes to read-only, contexts, services
 or key types do not revoke keys: resolution and vouched admission read the
 current settings. The reconciliation result and credential-ending audit
 records count ended Broker tokens **and** application keys in `revokedTokens`;
-`liveTokenCount` counts Broker tokens only.
+`liveTokenCount` counts unrevoked, unexpired Broker tokens and application keys.
 
 Refresh tokens are unaffected, so the application obtains a token under the
 new registration at its next request and nobody reconnects; a later widening
@@ -297,14 +297,14 @@ extends the key's own expiry. A key with no usable type is inactive.
 ### Broker tools through a trusted caller
 
 Only a key minted with the Broker-tools resource stores a fingerprint for the
-existing `X-AW-Identity-Token-SHA256` path. A caller with
+`X-AW-Identity-Token-SHA256` path. A caller with
 `allow_forwarded_identity` can vouch for its holder. Identity-token lookup
 has precedence; a matched but disabled identity token does not fall back to
-a key. The resolution route's fingerprint form still reads identity tokens
+a key. The resolution route's fingerprint form reads identity tokens
 only. The raw key is refused at every Broker credential boundary.
 
 Each request uses the same contexts, services and effective read-only limits
-as a Broker token minted for that access at that moment, through the existing
+as a Broker token minted for that access at that moment, through the
 invocation ceiling. The caller's execution context must be allowed. This
 applies to HTTP invocation and discovery and to each gateway whose own
 `allow_forwarded_identity` is enabled. HTTP MCP and management refuse vouched
@@ -380,8 +380,9 @@ indicates a client configuration problem.
 - Application Broker tokens and keys are absent from individual personal and
   administrative lists. Key-id reads and revocation treat application keys
   as not found, and they do not affect the Keys page's visibility or problem
-  state. `liveTokenCount` shows Broker tokens only; username live/ended key
-  counts include application keys. The rows
+  state. `liveTokenCount` shows the sum of unrevoked, unexpired Broker tokens
+  and application keys; this display count does not combine the two caps.
+  Username live/ended key counts include application keys. The rows
   are deleted once they have been expired or revoked for 7 days, by the next
   authorization or token request; audit records retain token or key IDs.
 - An access that is neither connected nor restricted by an administrator,

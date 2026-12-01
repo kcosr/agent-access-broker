@@ -382,9 +382,10 @@ paused, without affecting application Broker tokens. A person can remove their o
 can end it, but neither lifts your restriction: a disabled or read-only access
 stays in this list as not connected, and approving again reuses it with the
 same settings. A first approval is also listed as not connected until the
-application finishes connecting. The list counts live Broker tokens only, excluding keys; they
-are not listed with the person's other tokens, and the count can be zero while
-the application stays connected, for example after a reload ended them. An
+application finishes connecting. The list counts unrevoked, unexpired Broker
+tokens and application keys; neither kind is listed in the person's individual
+token or key lists. The count can be zero while the application stays connected,
+for example after all its tokens and keys expire. An
 access whose application is no longer registered is shown as unavailable,
 without a level, and mints nothing. Auditors can read the list. An
 application's tokens act within the person's grants, so review application
@@ -395,7 +396,9 @@ access together with those grants.
 When the operator has configured [access key types](configuration.md#access-key-types),
 a trusted caller with the resolution capability can ask the Broker whose
 [access key](http-api.md#access-key-resolution) a value is. An access
-key is for that service only: the Broker never accepts one as a credential. A
+key is for that service; the Broker never accepts one as a credential. A trusted
+ingress may vouch for an application's Broker-tools key; see
+[applications](applications.md#broker-tools-through-a-trusted-caller). A
 person is known there by the username on their account, a service
 account by its principal ID. You administer names, decide who may hold each
 access key type and issue access keys for people and service accounts with the

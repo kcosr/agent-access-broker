@@ -854,7 +854,8 @@ command group:
 `true` or `false`. Every actual change, and `delete`, ends the application's
 Broker tokens. Keys end only when an update disables access, or on `delete`;
 read-only changes preserve keys and apply to subsequent vouched Broker requests.
-`list` reports the server's `liveTokenCount` for Broker tokens only.
+`list` reports the server's `liveTokenCount`: the sum of unrevoked, unexpired
+Broker tokens and application keys.
 Read the current version from `list` before
 a mutation; a stale one is refused with `version_conflict`. `list` permits
 auditors; changes require the administrator role. There is no command to

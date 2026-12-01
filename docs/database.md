@@ -394,7 +394,9 @@ A Broker token minted for an application is an ordinary `broker_tokens` row whos
 foreign key: tokens of a removed access keep the value, so they stay out of
 the token lists and are deleted by retention. The personal and administrative
 token lists select only rows where it is null; the access reports the count of
-its live Broker tokens. Application keys use their own immutable
+its unrevoked, unexpired Broker tokens and application keys in `liveTokenCount`.
+This display count does not combine their separate minting caps.
+Application keys use their own immutable
 `access_keys.application_access_id`, have no type links, and resolve against
 the current registration's eligible types. They have an independent cap of
 256 live keys per access, counted and inserted in one immediate transaction.
@@ -410,7 +412,7 @@ deleted. A read-only change ends Broker tokens only. Principal disable and
 identity-access pause make keys inactive without revoking them. Vouched key
 admission uses a read-only fingerprint lookup and rechecks complete active
 state and current limits when comparing its private proof after waits; it
-never writes usage or renews membership.
+never writes usage and adds no membership renewal beyond the fingerprint path's.
 
 Requests are deleted when used or expired, codes when expired,
 application-minted Broker token and key rows once expired or revoked for 7 days, and access

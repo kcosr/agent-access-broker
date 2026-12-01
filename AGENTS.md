@@ -488,8 +488,10 @@ delete removes a restricted row, the person's own list shows connected rows
 only, and connecting or disconnecting never moves `version`.
 Keep application-minted tokens and keys out of individual key/token lists and
 key-ID routes, including key revocation. Each kind has its own live cap of 256
-per access; `liveTokenCount` remains Broker tokens only. Key cap count and
-insertion share one immediate transaction and never evict; a full key cap is
+per access; `liveTokenCount` is the display count of unrevoked, unexpired Broker
+tokens and application keys. Keep the two minting caps independent of that sum.
+Key cap count and insertion share one immediate transaction and never evict;
+a full key cap is
 429 `token_limit`, while the Broker-token cap remains 503
 `temporarily_unavailable`. Application keys do not consume the account's
 100-key allowance or make its Keys page visible or troubled; username live and

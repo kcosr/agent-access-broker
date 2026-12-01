@@ -4216,10 +4216,10 @@ access is read-only. `connected` is true while the application holds a working
 refresh token: from its first successful code exchange until a disconnect,
 including while a newer approval awaits its exchange. `connectedAt` is the
 time of the latest successful exchange. `liveTokenCount` counts the unexpired,
-unrevoked Broker tokens minted through the access, which no token list shows
-individually. It excludes application keys. The reconciliation result and
+unrevoked Broker tokens and application keys minted through the access, which
+the individual token and key lists do not show. The reconciliation result and
 credential-ending audit records include both kinds in `revokedTokens`; the
-revocation endpoint still returns an empty JSON object.
+revocation endpoint returns an empty JSON object.
 
 The PATCH takes optional `enabled` and `readOnly` with the required
 `expectedVersion`; at least one setting is required and unknown fields are
@@ -4788,8 +4788,9 @@ that the person may not hold or that is not self-service refuses the request.
 A well-formed lifetime not offered by every chosen type is refused as
 `lifetime_not_offered`, with `details.accessKeyType` naming the first such
 type in request order. Each account may hold at most 100 unrevoked, unexpired
-keys across all origins, including keys temporarily unusable because of account,
-username or type state. The mint checks this limit transactionally after type and
+portal and administrator keys, including keys temporarily unusable because of
+account, username or type state. Application keys do not count toward this
+limit. The mint checks this limit transactionally after type and
 lifetime checks. At capacity it returns `broker_access_key_denied` with
 `details.refusal: "live_key_limit_exceeded"`; revoke a key or wait for its expiry
 before issuing another. Revoked and expired historical records do not count.

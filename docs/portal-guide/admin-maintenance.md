@@ -237,7 +237,8 @@ keys and applies the current ceiling to vouched Broker requests. Identity-access
 pause stops keys and vouched access, but not application Broker tokens. If another administrator
 changed the row first, the portal refreshes it and asks you to repeat the
 change. Auditors see the same rows without controls. Application tokens are not
-listed on the person's **Tokens** tab; the row counts Broker tokens only. Its
+listed on the person's **Tokens** tab; the row counts unrevoked, unexpired
+Broker tokens and application keys. Its
 keys are kept out of the person's **Keys** tab. The CLI equivalents are in the
 [administrator guide](../administrator-guide.md#review-application-access).
 

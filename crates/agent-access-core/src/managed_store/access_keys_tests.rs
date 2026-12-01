@@ -1081,8 +1081,8 @@ fn resolution_answers_are_exactly_the_shared_wire_answers() {
             .map(|name| name.as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
-    // The application answer is not one this store produces: no operation
-    // issues or resolves that origin.
+    // Application-origin issuance and resolution have their own coverage in
+    // application_access_key_tests.
     assert_eq!(
         names(&index["answers"]["callerAcceptsAsSubject"]),
         [

@@ -1548,14 +1548,16 @@ assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
 `admin principals application-access`.
 
-Core `managed_store/application_access_key_tests.rs` covers migration 041, both
-resource choices, mint ordering, fixed expiry and dynamic type deadlines,
+Core `managed_store/application_access_tests.rs` covers migration 041.
+`managed_store/application_access_key_tests.rs` covers both resource choices,
+mint ordering, fixed expiry and dynamic type deadlines,
 independent key caps under concurrent inserts, lifecycle and retention,
 client-owned status and revocation, and fingerprints only on Broker-tools
 keys. Host `tests/application_keys.rs` checks the resource and status wire
 contracts through the production router, all username/group standing failures
 without invalidating the refresh connection, failed mint audits that withhold
-the committed secret, reload changes and the consent type list. Core
+the committed secret, the combined live credential count on personal and
+administrator reads, reload changes and the consent type list. Core
 `managed_store/application_key_identity_tests.rs` checks identity-token-first lookup,
 full active-state revalidation and proof identity. Host
 `tests/application_identity*.rs` and

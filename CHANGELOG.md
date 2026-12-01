@@ -11,7 +11,8 @@ All notable changes to this project are documented in this file.
   and portal; rollback requires the matching pre-migration database and binary.
   Application IDs cannot begin with `aab_`. Consent reads now include
   `accessKeyTypes`, and `revokedTokens` counts ended application keys as well
-  as Broker tokens; `liveTokenCount` remains Broker-token-only. See
+  as Broker tokens. `liveTokenCount` counts live Broker tokens and application
+  keys; each kind retains its own minting cap. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
 
 - **Administrator service-limit responses report `source` instead of `overridden`.**

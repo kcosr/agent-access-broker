@@ -409,8 +409,9 @@ self-service nor permission to issue tokens.
 Expected result: after **Approve**, the application continues without asking
 you for a token. Once it has finished connecting, normally within moments,
 **Account > Applications** lists it as **Connected** with its access level,
-last use and live Broker token count, excluding keys; until then the list is unchanged, and an
-application you had already connected keeps working. After **Remove**, its
+last use and count of live Broker tokens and application keys; until then the
+list is unchanged, and an application you had already connected keeps working.
+After **Remove**, its
 tokens and keys stop working at once and it must ask for your approval again. Removing
 does not lift an administrator's restriction: the confirmation says so when
 there is one, and approving again gives the same read-only level, or is
@@ -467,8 +468,9 @@ Expected result: the new key is listed as active. To retire a key, choose its
 trash icon, or open it and choose **Revoke**, then confirm **Revoke access
 key**. The Broker marks it revoked immediately; the service using it stops
 accepting it when it next checks with the Broker. Revocation cannot be undone.
-Each account may hold 100 unrevoked, unexpired access keys. If issuing reaches
-that limit, revoke an existing key or wait for its expiry before trying again.
+Each account may hold 100 unrevoked, unexpired portal and administrator keys;
+application keys do not count toward this limit. If issuing reaches that
+limit, revoke a key or wait for its expiry before trying again.
 An access key cannot be changed after it is issued; issue a replacement to
 change what it gives access to or how long it lasts. A key an administrator
 issued for you is listed too, and you can revoke it.

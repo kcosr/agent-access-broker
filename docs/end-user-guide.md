@@ -469,8 +469,8 @@ your access for it, and offers only the way back to the application.
 
 **Account > Applications** lists the applications that are connected for
 you, with their access level, status, when each last connected and was last
-used, and how many Broker tokens each currently holds; the count excludes
-access keys. Application tokens and keys are kept out of your individual
+used, and how many unrevoked, unexpired Broker tokens and application keys each
+currently holds. Application tokens and keys are kept out of your individual
 **Tokens** and **Keys** lists. An application your operator no longer registers is shown as
 **Application unavailable**, without an access level, and obtains nothing.
 Choose **Remove** to end an application's access at once: every token and key it holds

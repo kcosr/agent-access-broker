@@ -1634,7 +1634,7 @@ server (authorization code with PKCE, confidential preregistered clients,
 refresh tokens that do not rotate, RFC 8414 metadata, RFC 7009 revocation and
 RFC 7662 status). A Broker token is an ordinary `agent_invoke` row in
 `broker_tokens`. An access key lives in `access_keys` and identifies its owner
-to a resolving service. A Broker-tools key also supports the existing trusted
+to a resolving service. A Broker-tools key also supports the trusted
 fingerprint identity path, within the application's current Broker limits;
 the raw key is never a Broker credential.
 
@@ -1699,7 +1699,7 @@ secrets into each runtime generation beside the trusted callers
   is reported in the reload result, logged and audited, and retried by the
   next reload or startup. Keys end only for a removed registration or one
   with `connect = "none"`; narrowing Broker limits never revokes them. Current
-  evaluation stops invalid keys even if reconciliation fails. The existing
+  evaluation stops invalid keys even if reconciliation fails. The
   `revokedTokens` result and audit count includes keys. Startup has published
   nothing, so it stops instead of serving when the step fails.
 - **Restrictions outlive consent.** A disconnect by the person or the
@@ -1708,10 +1708,12 @@ secrets into each runtime generation beside the trusted callers
   settings version does not move for connecting or disconnecting.
 - **Current registration.** The decision and the code exchange check the
   stored redirect URI against the fenced generation's registration, so nothing
-  is returned to an address removed at reload. Tokens and keys carry `application_access_id`, which hides them from the individual
-  inventories and selects them for deletion 7 days after they end. Access
-  lists' `liveTokenCount` counts Broker tokens only; username key counts include
-  application keys.
+  is returned to an address removed at reload. Tokens carry
+  `application_access_id` and keys have the `application` origin, which hide
+  them from the individual inventories and select them for deletion 7 days
+  after they end. Access lists' `liveTokenCount` counts unrevoked, unexpired
+  Broker tokens and application keys; username key counts include application
+  keys.
 
 The token, revocation and introspection endpoints answer RFC 6749 JSON. A
 response layer outside transport admission rewrites other refusals on those
@@ -1755,14 +1757,14 @@ first, and looks for an application key only if no identity token matches. A
 matching disabled identity token never falls back. Key admission and proof
 revalidation after waits both run the full current key evaluator and the same
 application-scope builder as Broker-token minting. Contexts, services and
-read-only flow through the existing invoke ceiling; grants remain unchanged.
+read-only flow through the invoke ceiling; grants remain unchanged.
 The private proof binds the person, gate, fingerprint, key, application access
 and version, and limits digest. An unchanged proof survives a wait; changed
 proofs fail without resolving a replacement identity. Lookup writes nothing.
 The source is `forwarded_application_key` with application and key IDs and no
 token ID. HTTP invocation and discovery accept it; each gateway must opt in
 through its own `allow_forwarded_identity`. HTTP MCP and management refuse it.
-An explicit principal credential still takes precedence. See
+An explicit principal credential takes precedence. See
 [trusted callers](trusted-callers.md#ordinary-tokens-and-forwarded-fingerprints).
 
 **Usernames.** A username is the ID a person is known by to the services
