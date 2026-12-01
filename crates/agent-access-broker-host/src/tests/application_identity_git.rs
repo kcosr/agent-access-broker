@@ -253,7 +253,10 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
         if change.starts_with("unchanged") {
             assert_reaches_upstream(&response, change);
         } else {
-            if matches!(change, "services" | "contexts" | "type_reload_cancels_queue") {
+            if matches!(
+                change,
+                "services" | "contexts" | "type_reload_cancels_queue"
+            ) {
                 // Runtime publication cancels the existing rate queue before dispatch.
                 assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{change}");
                 assert_eq!(
