@@ -429,7 +429,10 @@ self-service and of the agent-token issuance policy: the personal routes use
 never a bearer token.
 
 Application access keys are a separate kind with resolution admission of their
-own; see [Usernames and access keys](#usernames-and-access-keys).
+own. A trusted caller may vouch for an active Broker-tools key through the
+existing fingerprint identity path; see [Usernames and access keys](#usernames-and-access-keys)
+and [Trusted managed human identity](#trusted-managed-human-identity). Raw keys
+never authenticate a Broker principal or caller directly.
 
 Approval, mint and refresh re-check inside their transaction that the
 application is registered and not `none`, the access is enabled, the person is
@@ -558,9 +561,11 @@ Access keys (`aab_ak_` plus 43 characters of `[A-Za-z0-9_-]`,
 `managed_store/access_keys.rs`, migrations `040` and `041`) are presented to a
 resolving service and never authenticate a Broker caller directly. They live in
 `access_keys`, apart from `broker_tokens`: never store one as a `broker_tokens`
-row, add a token class for it, or make a Broker identity path or caller-credential
-check look in that table. Application endpoints mint, revoke and inspect their
-own keys through the authenticated client contract above. The resolution route
+row or add a token class for it. Caller-credential checks never look in that
+table. The one Broker identity lookup permitted there is the trusted fingerprint
+path's exact match on the stored `broker_tools_fingerprint`, after no identity
+token matches. Application endpoints mint, revoke and inspect their own keys
+through the authenticated client contract above. The resolution route
 is `POST /v1/access-keys/resolve`
 (`handlers/access_keys.rs`), for a trusted caller with `allow_access_key_resolution`,
 which is part of the caller contract digest. That route authenticates the
@@ -1809,6 +1814,32 @@ expose plaintext or fingerprints. Only explicit administrator reveal and the aut
 operation return plaintext. Shared pause belongs to identity-access administration, independently
 of issued Broker token pause and browser login.
 
+The trusted fingerprint path checks identity tokens first and only falls back
+to an application key when none matches. A matching disabled identity token
+never falls back. Only a Broker-tools key stores the fingerprint; proxy-only,
+portal and administrator keys never match. The resolution endpoint's fingerprint
+form remains identity-token-only. Keep the raw `aab_ak_` key refusal at every
+Broker credential boundary and identity-token import/readiness.
+
+At admission and every proof revalidation, run the shared key evaluator with the
+current registrations and access-key types, including expiry, username standing,
+identity-access pause, linked access and eligible-type deadlines. Read current
+application limits through the same scope builder as Broker-token minting; carry
+contexts, services and effective read-only into the existing agent-invoke
+ceiling. Lookup writes no usage or membership state. The private proof binds the
+person, identity-access gate, fingerprint, key ID, application/access ID, access
+version and limits digest. Match the supplied fingerprint first, then recheck
+full active state and compare proofs after waits. An unchanged request stays
+admissible; never replace it with a fresh identity after a changed proof.
+
+Vouched keys use identity source `forwarded_application_key`, with `applicationId`
+and `keyId` and no token ID. Use path-neutral `identityAccess` details for service,
+context and read-only refusals. HTTP invocation and discovery accept the path;
+each gateway must opt in through its own `allow_forwarded_identity`. HTTP MCP
+and management routes refuse vouched keys. Preserve explicit-principal-credential
+precedence and the existing caller capability, headers, routes and admission
+capacity. Identity-access pause affects keys but not application Broker tokens.
+
 Read-only is a per-path class ceiling, not a person setting and not a grant
 filter: apply it in the one agent-invoke ceiling rule (execution context,
 read-only, service/action caveats) that invocation, Git admission, discovery and
@@ -1817,8 +1848,9 @@ precedence is unchanged. A missing or unserved descriptor counts as a write.
 Refuse writes before credential, OAuth, scope or provider work; Git push is
 refused at receive-pack discovery and POST before the body is parsed, and the
 POST's unread body is only discarded. Carry the setting as serialized
-`identitySource.readOnlyAccess`, never in `token_scopes` or stored token
-caveats. Browser sessions and issued Broker tokens do not inherit a login
+`identitySource.readOnlyAccess`. Username and identity-token settings never
+enter `token_scopes` or stored token caveats; vouched application keys also carry
+the current application's complete synthetic caveats, including read-only. Browser sessions and issued Broker tokens do not inherit a login
 path's restriction. Issued agent tokens carry their own required `scopes.readOnly`
 Boolean; identity summaries expose it as `brokerToken.readOnly` only for an
 admitted `agent_invoke` source with a token ID, never synthetic trusted paths.
