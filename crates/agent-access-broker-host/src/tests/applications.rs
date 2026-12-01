@@ -330,6 +330,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "authorization_endpoint": "http://localhost/v1/applications/authorize",
             "token_endpoint": "http://localhost/v1/applications/token",
             "revocation_endpoint": "http://localhost/v1/applications/revoke",
+            "introspection_endpoint": "http://localhost/v1/applications/introspect",
             "access_key_resource": "urn:agent-access-broker:access-key",
             "access_key_broker_tools_resource": "urn:agent-access-broker:access-key:broker-tools",
             "response_types_supported": ["code"],
@@ -337,6 +338,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["client_secret_basic"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
         })
     );
 
@@ -522,7 +524,11 @@ async fn token_and_revocation_refusals_follow_the_oauth_error_contract() {
         Some(format!("Bearer {SECRET}")),
         Some("Basic not-base64!".to_string()),
     ] {
-        for path in ["/v1/applications/token", "/v1/applications/revoke"] {
+        for path in [
+            "/v1/applications/token",
+            "/v1/applications/revoke",
+            "/v1/applications/introspect",
+        ] {
             let (status, headers, body) = apps.form(path, authorization.as_deref(), &grant).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?} {body}");
             assert_eq!(body, json!({"error": "invalid_client"}));
@@ -1835,6 +1841,8 @@ async fn broker_credentials_do_not_exempt_the_oauth_endpoints_from_the_source_bu
         ("/v1/applications/token", true),
         ("/v1/applications/revoke", false),
         ("/v1/applications/revoke", true),
+        ("/v1/applications/introspect", false),
+        ("/v1/applications/introspect", true),
     ] {
         // The identity source keeps its own header, so a valid Broker token
         // can accompany the client's Basic credentials.

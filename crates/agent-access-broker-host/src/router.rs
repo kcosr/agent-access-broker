@@ -181,6 +181,10 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
         .route(applications::TOKEN_PATH, post(applications::token))
         .route(applications::REVOKE_PATH, post(applications::revoke))
         .route(
+            applications::INTROSPECT_PATH,
+            post(applications::introspect),
+        )
+        .route(
             "/v1/applications/authorizations/{request}",
             get(application_access::authorization_inspect),
         )

@@ -3070,7 +3070,11 @@ async fn access_keys_are_not_broker_credentials_on_http_surfaces() {
         .await;
         assert_eq!(response.status(), expected);
     }
-    for path in ["/v1/applications/token", "/v1/applications/revoke"] {
+    for path in [
+        "/v1/applications/token",
+        "/v1/applications/revoke",
+        "/v1/applications/introspect",
+    ] {
         let response = authed_json_request(
             resolver.fixture.app.clone(),
             Method::POST,

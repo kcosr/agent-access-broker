@@ -352,3 +352,166 @@ async fn keys_follow_published_registration_even_when_reconciliation_fails() {
         assert_eq!(audit.last().unwrap()["revokedTokens"], 2);
     }
 }
+
+async fn introspect(apps: &Apps, token: &str) -> Value {
+    let (status, headers, body) = apps
+        .form(
+            "/v1/applications/introspect",
+            Some(&basic(APP, SECRET)),
+            &format!("token={token}&token_type_hint=ignored"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(serde_json::to_vec(&body).unwrap().len() <= 1024);
+    body
+}
+
+#[tokio::test]
+async fn introspection_reports_only_current_client_owned_status_and_writes_no_usage_or_audit() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let (_, minted) = mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
+    let key = minted["access_token"].as_str().unwrap();
+    let broker = connected["access_token"].as_str().unwrap();
+    let count_audits = || read_audit_records(&apps.fixture.audit_path).len();
+    let before = count_audits();
+    let access = apps.store().list_application_access("alice").unwrap();
+    for (token, token_use) in [(key, "access_key"), (broker, "broker")] {
+        let body = introspect(&apps, token).await;
+        assert_eq!(body.as_object().unwrap().len(), 3);
+        assert_eq!(body["active"], true);
+        assert_eq!(body["token_use"], token_use);
+        assert!(body["exp"].as_i64().unwrap() > chrono::Utc::now().timestamp());
+    }
+    for token in ["unknown", refresh, &apps.fixture.management_token] {
+        assert_eq!(introspect(&apps, token).await, json!({"active": false}));
+    }
+    assert_eq!(
+        apps.store().list_application_access("alice").unwrap(),
+        access
+    );
+    let used: i64 = rusqlite::Connection::open(&apps.fixture.store_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM access_keys WHERE last_used_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(used, 0);
+    assert_eq!(count_audits(), before);
+    let version = apps.store().identity_access("alice").unwrap().version;
+    apps.store()
+        .set_identity_access_paused("alice", true, version, "admin")
+        .unwrap();
+    assert_eq!(introspect(&apps, key).await, json!({"active": false}));
+    assert_eq!(introspect(&apps, broker).await["active"], true);
+    let version = apps.store().identity_access("alice").unwrap().version;
+    apps.store()
+        .set_identity_access_paused("alice", false, version, "admin")
+        .unwrap();
+    assert_eq!(introspect(&apps, key).await["active"], true);
+    assert_eq!(apps.revoke(key).await, StatusCode::OK);
+    assert_eq!(introspect(&apps, key).await, json!({"active": false}));
+    assert_eq!(introspect(&apps, broker).await["active"], true);
+    assert_eq!(
+        application_audit(&apps, "applications.token.revoked")
+            .last()
+            .unwrap()["revoked"],
+        "access_key"
+    );
+}
+
+#[tokio::test]
+async fn introspection_requires_confidential_client_authentication_and_a_single_form_token() {
+    let apps = key_apps().await;
+    for auth in [None, Some(basic(APP, "")), Some(basic("unknown", SECRET))] {
+        let (status, headers, body) = apps
+            .form(
+                "/v1/applications/introspect",
+                auth.as_deref(),
+                "token=unknown",
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, json!({"error": "invalid_client"}));
+        assert!(
+            headers["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .starts_with("Basic")
+        );
+        assert_eq!(headers["cache-control"], "no-store");
+    }
+    for form in [
+        "",
+        "token=",
+        "token=one&token=two",
+        "token=unknown&client_id=example-runner",
+        "token=unknown&client_secret=value",
+    ] {
+        let (status, headers, body) = apps
+            .form(
+                "/v1/applications/introspect",
+                Some(&basic(APP, SECRET)),
+                form,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": "invalid_request"}));
+        assert_eq!(headers["cache-control"], "no-store");
+    }
+    let response = apps
+        .app()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/applications/introspect")
+                .extension(ConnectInfo(
+                    "127.0.0.1:43201".parse::<SocketAddr>().unwrap(),
+                ))
+                .header("Authorization", basic(APP, SECRET))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"token":"unknown"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(response).await,
+        json!({"error": "invalid_request"})
+    );
+    let refusals = application_audit(&apps, "applications.token.refused");
+    assert_eq!(refusals.len(), 9);
+    assert!(
+        refusals
+            .iter()
+            .all(|record| record["endpoint"] == "applications.introspect")
+    );
+}
+
+#[tokio::test]
+async fn introspection_returns_unavailable_when_the_store_cannot_read_the_token() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    // A malformed persisted scope makes the ordinary stored-token reader fail.
+    let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+    db.execute(
+        "UPDATE broker_tokens SET scopes_json = 'invalid' WHERE application_access_id IS NOT NULL",
+        [],
+    )
+    .unwrap();
+    let (status, headers, body) = apps
+        .form(
+            "/v1/applications/introspect",
+            Some(&basic(APP, SECRET)),
+            &format!("token={}", connected["access_token"].as_str().unwrap()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(body, json!({"error": "temporarily_unavailable"}));
+}

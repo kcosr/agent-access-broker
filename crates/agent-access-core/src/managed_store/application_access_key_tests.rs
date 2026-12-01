@@ -778,3 +778,297 @@ fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days()
     purge(&conn, expires_at + Duration::days(7)).unwrap();
     assert_eq!(count_table(&conn, "access_keys").unwrap(), 0);
 }
+
+fn status(
+    store: &ManagedStore,
+    current: Option<&ApplicationRegistration>,
+    token: &str,
+) -> ApplicationTokenStatus {
+    store
+        .introspect_application_token(&hasher(), APP, current, &types(), token)
+        .unwrap()
+}
+
+fn key_at(
+    store: &ManagedStore,
+    connection: &ApplicationTokenMint,
+    at: DateTime<Utc>,
+) -> ApplicationAccessKeyMint {
+    let policy = store.account_username_policy();
+    let configured = types();
+    let current = key_registration();
+    let mut conn = store.connection.lock().unwrap();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let minted = mint_tx(
+        &tx,
+        &hasher(),
+        APP,
+        MintConfig {
+            registration: Some(&current),
+            access_key_types: &configured,
+            usernames: &policy,
+        },
+        ApplicationGrant::RefreshToken {
+            refresh_token: connection.refresh_token.as_deref().unwrap(),
+            target: ApplicationTokenTarget::AccessKey {
+                broker_tools: false,
+            },
+        },
+        at,
+    )
+    .unwrap()
+    .unwrap();
+    tx.commit().unwrap();
+    match minted {
+        ApplicationMint::AccessKey(minted) => minted,
+        _ => panic!("expected a key"),
+    }
+}
+
+#[test]
+fn token_status_is_client_scoped_and_read_only_for_both_kinds() {
+    let (_temp, store, connection) = key_fixture();
+    let registration = key_registration();
+    let mut tokens = vec![(
+        connection.token.clone(),
+        ApplicationTokenUse::Broker,
+        connection.record.expires_at.clone().unwrap(),
+    )];
+    let bob = connect(&store, "bob");
+    tokens.push((
+        bob.token,
+        ApplicationTokenUse::Broker,
+        bob.record.expires_at.unwrap(),
+    ));
+    for tools in [false, true] {
+        let minted = mint_key(
+            &store,
+            Some(&registration),
+            connection.refresh_token.as_deref().unwrap(),
+            tools,
+        )
+        .unwrap();
+        tokens.push((
+            minted.issued.key,
+            ApplicationTokenUse::AccessKey,
+            minted.issued.record.expires_at.unwrap(),
+        ));
+    }
+    let before_access = only_access(&store, "alice");
+    for (token, token_use, expiry) in tokens {
+        let expected = ApplicationTokenStatus::Active {
+            exp: DateTime::parse_from_rfc3339(&expiry).unwrap().timestamp(),
+            token_use,
+        };
+        assert_eq!(status(&store, Some(&registration), &token), expected);
+        assert!(serde_json::to_vec(&expected).unwrap().len() <= 1024);
+        let other = ApplicationRegistration {
+            application_id: "other-runner".into(),
+            ..registration.clone()
+        };
+        assert_eq!(
+            store
+                .introspect_application_token(
+                    &hasher(),
+                    "other-runner",
+                    Some(&other),
+                    &types(),
+                    &token
+                )
+                .unwrap(),
+            ApplicationTokenStatus::Inactive
+        );
+        assert_eq!(
+            status(&store, None, &token),
+            ApplicationTokenStatus::Inactive
+        );
+    }
+    assert_eq!(only_access(&store, "alice"), before_access);
+    assert_eq!(
+        store
+            .broker_token(&connection.record.token_id)
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    let conn = store.connection.lock().unwrap();
+    let used: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_keys WHERE last_used_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(used, 0);
+    drop(conn);
+    for token in [
+        "unknown",
+        "aab_ak_short",
+        connection.refresh_token.as_deref().unwrap(),
+    ] {
+        let answer = status(&store, Some(&registration), token);
+        assert_eq!(answer, ApplicationTokenStatus::Inactive);
+        assert_eq!(
+            serde_json::to_value(answer).unwrap(),
+            json!({"active": false})
+        );
+    }
+}
+
+#[test]
+fn broker_status_uses_pause_and_current_registration_terms_without_reconciliation() {
+    let (_temp, store, connection) = key_fixture();
+    let current = key_registration();
+    // This is stored token pause state; personal management routes hide
+    // application tokens, which applications revoke through their endpoint.
+    sql(
+        &store,
+        "UPDATE broker_tokens SET paused_at = created_at, paused_by = 'admin'
+        WHERE application_access_id IS NOT NULL",
+    );
+    assert_eq!(
+        status(&store, Some(&current), &connection.token),
+        ApplicationTokenStatus::Inactive
+    );
+    sql(
+        &store,
+        "UPDATE broker_tokens SET paused_at = NULL, paused_by = NULL
+        WHERE application_access_id IS NOT NULL",
+    );
+    assert!(matches!(
+        status(&store, Some(&current), &connection.token),
+        ApplicationTokenStatus::Active {
+            token_use: ApplicationTokenUse::Broker,
+            ..
+        }
+    ));
+    for registration in [
+        {
+            let mut app = current.clone();
+            app.terms.as_mut().unwrap().read_only = true;
+            app
+        },
+        {
+            let mut app = current.clone();
+            app.terms.as_mut().unwrap().allowed_services = None;
+            app
+        },
+        {
+            let mut app = current.clone();
+            app.terms.as_mut().unwrap().allowed_execution_contexts = vec!["other".into()];
+            app
+        },
+        ApplicationRegistration {
+            terms: None,
+            ..current.clone()
+        },
+    ] {
+        assert_eq!(
+            status(&store, Some(&registration), &connection.token),
+            ApplicationTokenStatus::Inactive
+        );
+    }
+    assert!(
+        store
+            .broker_token(&connection.record.token_id)
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    store
+        .revoke_application_token(&hasher(), APP, &connection.token)
+        .unwrap();
+    assert_eq!(
+        status(&store, Some(&current), &connection.token),
+        ApplicationTokenStatus::Inactive
+    );
+}
+
+#[test]
+fn key_status_uses_the_full_resolution_test_without_recording_use() {
+    for stopped_by in [
+        "paused",
+        "disabled",
+        "username",
+        "eligibility",
+        "revoked",
+        "disconnected",
+        "no_registration",
+        "no_connect",
+        "type_deadline",
+        "expired",
+    ] {
+        let (_temp, store, connection) = key_fixture();
+        let minted = key_at(
+            &store,
+            &connection,
+            Utc::now()
+                - if stopped_by == "expired" {
+                    Duration::hours(2)
+                } else {
+                    Duration::minutes(2)
+                },
+        );
+        let mut current = Some(key_registration());
+        let mut configured = types();
+        match stopped_by {
+            "paused" => {
+                let version = store.identity_access("alice").unwrap().version;
+                store
+                    .set_identity_access_paused("alice", true, version, "admin")
+                    .unwrap();
+            }
+            "disabled" => {
+                store.set_principal_enabled("alice", false).unwrap();
+            }
+            "username" => {
+                store
+                    .set_account_username("alice", "alice.changed", "admin")
+                    .unwrap()
+                    .unwrap();
+            }
+            "eligibility" => {
+                store.set_principal_access_key_types_for_test("alice", &[], &[], &configured)
+            }
+            "revoked" => {
+                store
+                    .revoke_application_token(&hasher(), APP, &minted.issued.key)
+                    .unwrap();
+            }
+            "disconnected" => {
+                store
+                    .disconnect_application_access("alice", &connection.access.access_id, "alice")
+                    .unwrap();
+            }
+            "no_registration" => current = None,
+            "no_connect" => current.as_mut().unwrap().terms = None,
+            "type_deadline" => {
+                // A maximum below the key's age; no wall-clock sleeps are needed.
+                configured =
+                    AccessKeyTypes::for_test(configured.iter().cloned().map(|mut kind| {
+                        kind.lifetime_options = vec!["1s".into()];
+                        kind.default_lifetime = "1s".into();
+                        kind
+                    }));
+            }
+            "expired" => {}
+            _ => unreachable!(),
+        }
+        let answer = store
+            .introspect_application_token(
+                &hasher(),
+                APP,
+                current.as_ref(),
+                &configured,
+                &minted.issued.key,
+            )
+            .unwrap();
+        assert_eq!(answer, ApplicationTokenStatus::Inactive, "{stopped_by}");
+        assert!(
+            !resolution(&store, current, &configured, &minted.issued.key, Utc::now()).is_active()
+        );
+        assert!(stored_key(&store, &minted).last_used_at.is_none());
+    }
+}

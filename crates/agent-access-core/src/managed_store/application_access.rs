@@ -6,6 +6,10 @@ use super::*;
 use crate::{AccessKeyTypes, AccountUsernamePolicy, ApplicationRegistration};
 use sha2::Digest;
 
+#[path = "application_token_status.rs"]
+mod token_status;
+pub use token_status::*;
+
 /// How long a pending authorization request can be approved.
 pub const APPLICATION_AUTHORIZATION_REQUEST_TTL_SECONDS: i64 = 10 * 60;
 /// How long an authorization code can be exchanged.
@@ -270,6 +274,7 @@ pub enum ApplicationRevocation {
 pub struct ApplicationTokenReconciliation {
     pub application_id: String,
     pub reason: ApplicationTokenReconciliationReason,
+    /// Broker tokens and application access keys ended in this transaction.
     pub revoked_tokens: u64,
 }
 
@@ -1037,7 +1042,9 @@ impl ManagedStore {
     /// current registration would no longer mint: the application is not
     /// registered or its level is `none`; its level is `read_only` and the
     /// token is not; or the token's contexts or services differ from the
-    /// registration's. Refresh tokens are untouched. Run at startup and under
+    /// registration's. Application access keys end only when the registration
+    /// is removed or no longer allows connecting. Refresh tokens are untouched.
+    /// Run at startup and under
     /// the reload fence, so a narrowed registration takes effect at once.
     pub fn reconcile_application_tokens(
         &self,
