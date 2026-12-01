@@ -250,6 +250,11 @@ pub enum ApplicationRevocation {
         access_id: String,
         token_id: String,
     },
+    AccessKey {
+        principal_id: String,
+        access_id: String,
+        key_id: String,
+    },
     /// The refresh token: the consent ends with its live tokens. The row is
     /// kept, disconnected, when it carries an administrator's restriction.
     Access {
@@ -406,8 +411,54 @@ fn access_for_principal(
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)
 }
 
+/// The access linked to a key, including its current connection and settings.
+/// A removed access deliberately leaves its key's link intact.
+pub(super) fn key_access(
+    conn: &Connection,
+    key_id: &str,
+    now: &str,
+) -> Result<Option<ApplicationAccessRecord>, ManagedStoreError> {
+    conn.query_row(
+        &format!(
+            "SELECT {ACCESS_COLUMNS} FROM application_access a
+            JOIN access_keys k ON k.application_access_id = a.access_id WHERE k.key_id = ?2"
+        ),
+        params![now, key_id],
+        access_from_row,
+    )
+    .optional()
+    .map_err(sql_unavailable)
+}
+
 /// Ends every live token of `access_id` and returns how many it ended.
 fn revoke_access_tokens(
+    conn: &Connection,
+    access_id: &str,
+    actor: &str,
+    now: &str,
+) -> Result<u64, ManagedStoreError> {
+    let tokens = revoke_access_broker_tokens(conn, access_id, actor, now)?;
+    let keys = revoke_access_keys(conn, access_id, actor, now)?;
+    Ok(tokens + keys)
+}
+
+fn revoke_access_keys(
+    conn: &Connection,
+    access_id: &str,
+    actor: &str,
+    now: &str,
+) -> Result<u64, ManagedStoreError> {
+    conn.execute(
+        "UPDATE access_keys SET revoked_at = ?2, revoked_by = ?3
+         WHERE application_access_id = ?1 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?2)",
+        params![access_id, now, actor],
+    )
+    .map(|count| count as u64)
+    .map_err(sql_unavailable)
+}
+
+fn revoke_access_broker_tokens(
     conn: &Connection,
     access_id: &str,
     actor: &str,
@@ -447,12 +498,22 @@ fn purge(conn: &Connection, now: DateTime<Utc>) -> Result<(), ManagedStoreError>
              WHERE c.access_id = application_access.access_id)
            AND NOT EXISTS (SELECT 1 FROM broker_tokens t
              WHERE t.application_access_id = application_access.access_id
-               AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))",
+               AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))
+           AND NOT EXISTS (SELECT 1 FROM access_keys k
+             WHERE k.application_access_id = application_access.access_id
+               AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?1))",
         params![current],
     )
     .map_err(sql_unavailable)?;
     conn.execute(
         "DELETE FROM broker_tokens WHERE application_access_id IS NOT NULL
+           AND ((revoked_at IS NOT NULL AND revoked_at <= ?1)
+             OR (expires_at IS NOT NULL AND expires_at <= ?1))",
+        params![cutoff],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
+        "DELETE FROM access_keys WHERE origin = 'application'
            AND ((revoked_at IS NOT NULL AND revoked_at <= ?1)
              OR (expires_at IS NOT NULL AND expires_at <= ?1))",
         params![cutoff],
@@ -788,6 +849,34 @@ impl ManagedStore {
                 access_id,
                 token_id,
             }
+        } else if let Some((key_id, principal_id, access_id)) = tx
+            .query_row(
+                "SELECT k.key_id, k.principal_id, a.access_id FROM access_keys k
+             JOIN application_access a ON a.access_id = k.application_access_id
+             WHERE k.key_hash = ?1 AND k.origin = 'application' AND a.application_id = ?2",
+                params![token_hash, application_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_unavailable)?
+        {
+            tx.execute(
+                "UPDATE access_keys SET revoked_at = COALESCE(revoked_at, ?2),
+                 revoked_by = COALESCE(revoked_by, ?3) WHERE key_id = ?1",
+                params![key_id, now, actor],
+            )
+            .map_err(sql_unavailable)?;
+            ApplicationRevocation::AccessKey {
+                principal_id,
+                access_id,
+                key_id,
+            }
         } else if let Some(access) = access_by(&tx, "a.refresh_token_hash", &token_hash, &now)?
             .filter(|access| access.application_id == application_id)
         {
@@ -870,7 +959,10 @@ impl ManagedStore {
                 params![access_id, enabled, read_only, now, updated_by],
             )
             .map_err(sql_unavailable)?;
-            revoke_access_tokens(&tx, access_id, updated_by, &now)?;
+            revoke_access_broker_tokens(&tx, access_id, updated_by, &now)?;
+            if !enabled {
+                revoke_access_keys(&tx, access_id, updated_by, &now)?;
+            }
         }
         let after = access_for_principal(&tx, principal, access_id, &now)?;
         tx.commit().map_err(sql_unavailable)?;
@@ -995,6 +1087,48 @@ impl ManagedStore {
                 params![token_id, now],
             )
             .map_err(sql_unavailable)?;
+            ended
+                .entry(application_id.clone())
+                .or_insert(ApplicationTokenReconciliation {
+                    application_id,
+                    reason,
+                    revoked_tokens: 0,
+                })
+                .revoked_tokens += 1;
+        }
+        let live_keys: Vec<(String, String)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT k.key_id, a.application_id FROM access_keys k
+                 JOIN application_access a ON a.access_id = k.application_access_id
+                 WHERE k.origin = 'application' AND k.revoked_at IS NULL
+                   AND (k.expires_at IS NULL OR k.expires_at > ?1)
+                 ORDER BY a.application_id, k.key_id",
+                )
+                .map_err(sql_unavailable)?;
+            collect_rows(
+                statement
+                    .query_map([&now], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(sql_unavailable)?,
+            )?
+        };
+        for (key_id, application_id) in live_keys {
+            let current = registrations
+                .entry(application_id.clone())
+                .or_insert_with(|| {
+                    registration(&application_id)
+                        .filter(|current| current.application_id == application_id)
+                });
+            let reason = match current.as_ref().map(|current| current.terms.as_ref()) {
+                None => ApplicationTokenReconciliationReason::RegistrationRemoved,
+                Some(None) => ApplicationTokenReconciliationReason::ConnectingDisabled,
+                Some(Some(_)) => continue,
+            };
+            tx.execute(
+                "UPDATE access_keys SET revoked_at = ?2, revoked_by = 'system:application_registration'
+                 WHERE key_id = ?1 AND revoked_at IS NULL",
+                params![key_id, now],
+            ).map_err(sql_unavailable)?;
             ended
                 .entry(application_id.clone())
                 .or_insert(ApplicationTokenReconciliation {

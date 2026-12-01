@@ -1018,6 +1018,19 @@ where
                         "tokenId": token_id,
                     })),
                 ),
+                Ok(ApplicationRevocation::AccessKey {
+                    principal_id,
+                    access_id,
+                    key_id,
+                }) => (
+                    Some(principal_id),
+                    Some(json!({
+                        "applicationId": application_id,
+                        "revoked": "access_key",
+                        "accessId": access_id,
+                        "keyId": key_id,
+                    })),
+                ),
                 Ok(ApplicationRevocation::Access {
                     access,
                     revoked_tokens,

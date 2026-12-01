@@ -1392,8 +1392,22 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
             .len(),
         1
     );
-    let minted = connect(&store, "alice");
-    assert!(resolves(&store, &minted.token).is_ok());
+    // Seed this historical schema directly: current mint/retention operations
+    // also require the application-key table introduced by later migrations.
+    sql(
+        &store,
+        "INSERT INTO application_access
+        (access_id, principal_id, application_id, enabled, read_only, version,
+         created_at, connected_at, updated_at, updated_by)
+        VALUES ('00000000-0000-4000-8000-000000000002', 'alice', 'example-runner', 1, 0, 1,
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin');
+        UPDATE broker_tokens SET application_access_id = '00000000-0000-4000-8000-000000000002';
+        INSERT INTO application_authorization_codes
+        (code_hash, access_id, application_id, redirect_uri, code_challenge, created_at, expires_at)
+        VALUES ('code-hash', '00000000-0000-4000-8000-000000000002', 'example-runner',
+         'https://runner.example.test/callback', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+         '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');",
+    );
     {
         let conn = store.connection.lock().unwrap();
         validate_structure(&conn).unwrap();

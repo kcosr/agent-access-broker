@@ -1106,20 +1106,20 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
                 }))
                 .collect::<Vec<_>>(),
             "origin": origin,
-            "application": null,
+            "application": (origin == "application").then(|| "a".repeat(64)),
             "keyId": format!("ak_{}", "k".repeat(60)),
             "expiresAt": expiry,
         }))
         .unwrap()
         .len()
     };
-    // An administrator's key for a service account is the largest of the
-    // answers that can be emitted.
-    let written = largest("service_account", "administrator", Some(TIME), Some(TIME));
+    // The application ID makes a person's application key the largest answer.
+    let written = largest("user", "application", Some(TIME), Some(TIME));
+    assert!(written > largest("service_account", "administrator", Some(TIME), Some(TIME)));
     assert!(written > largest("user", "administrator", Some(TIME), Some(TIME)));
     assert!(written > largest("user", "portal", Some(TIME), Some(TIME)));
     assert_eq!(largest_access_key_resolution_answer_bytes(), written);
-    assert_eq!(written, 10_755);
+    assert_eq!(written, 10_804);
     assert!(written <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
     // Both permitted null-expiry forms are smaller than the finite bound.
     assert!(largest("service_account", "administrator", None, Some(TIME)) < written);

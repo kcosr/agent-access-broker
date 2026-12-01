@@ -77,6 +77,42 @@ fn key(store: &ManagedStore, connection: &ApplicationTokenMint) -> ApplicationAc
     .unwrap()
 }
 
+fn resolution(
+    store: &ManagedStore,
+    current: Option<ApplicationRegistration>,
+    types: &AccessKeyTypes,
+    key: &str,
+    now: DateTime<Utc>,
+) -> AccessKeyResolution {
+    store
+        .resolve_access_key_at(&hasher(), types, &registered(current), key, now)
+        .unwrap()
+}
+
+fn active(resolution: AccessKeyResolution) -> Box<AccessKeyFacts> {
+    match resolution {
+        AccessKeyResolution::Active(facts) => facts,
+        inactive => panic!("{inactive:?}"),
+    }
+}
+
+fn reason(resolution: AccessKeyResolution) -> AccessKeyInactiveReason {
+    match resolution {
+        AccessKeyResolution::Inactive(inactive) => inactive.reason,
+        active => panic!("{active:?}"),
+    }
+}
+
+fn stored_key(store: &ManagedStore, key: &ApplicationAccessKeyMint) -> AccessKeyRecord {
+    access_keys::token_by(
+        &store.connection.lock().unwrap(),
+        "key_id",
+        &key.issued.record.key_id,
+    )
+    .unwrap()
+    .unwrap()
+}
+
 #[test]
 fn refresh_mints_independent_keys_with_private_optional_fingerprints_and_no_type_links() {
     let (_temp, store, connection) = key_fixture();
@@ -278,4 +314,467 @@ fn two_key_mints_racing_at_255_serialize_the_cap_and_never_evict() {
         )
         .is_ok()
     );
+    assert!(
+        store
+            .mint_administrator_access_key(
+                &hasher(),
+                &types(),
+                &AdministratorAccessKeyRequest {
+                    principal_id: "alice".into(),
+                    name: "Personal".into(),
+                    access_key_types: vec!["inference".into()],
+                    lifetime: "1h".into(),
+                    created_by: "admin".into(),
+                }
+            )
+            .unwrap()
+            .is_ok(),
+        "application keys do not consume the account cap"
+    );
+}
+
+#[test]
+fn application_resolution_reads_current_eligible_types_and_never_extends_key_expiry() {
+    let (_temp, store, connection) = key_fixture();
+    store.set_principal_access_key_types_for_test("alice", &["inference"], &[], &types());
+    let minted = key(&store, &connection);
+    let created = DateTime::parse_from_rfc3339(&minted.issued.record.created_at)
+        .unwrap()
+        .with_timezone(&Utc);
+    let lookup = |current, types: &AccessKeyTypes, at| {
+        resolution(&store, current, types, &minted.issued.key, at)
+    };
+    let first = active(lookup(Some(key_registration()), &types(), created));
+    assert_eq!(first.application.as_deref(), Some(APP));
+    assert_eq!(first.origin, AccessKeyOrigin::Application);
+    assert_eq!(first.subject.id, "alice");
+    assert_eq!(first.access_key_types.len(), 1);
+    assert_eq!(first.access_key_types[0].name, "inference");
+    assert_eq!(
+        first.access_key_types[0].valid_until,
+        minted.issued.record.expires_at
+    );
+    store.set_principal_access_key_types_for_test(
+        "alice",
+        &["inference", "packages"],
+        &[],
+        &types(),
+    );
+    let gained = active(lookup(
+        Some(key_registration()),
+        &types(),
+        created + Duration::minutes(30),
+    ));
+    assert_eq!(gained.expires_at, first.expires_at);
+    assert_eq!(gained.access_key_types.len(), 2);
+    assert_eq!(
+        gained.access_key_types[1].valid_until,
+        Some(normalized_timestamp(created + Duration::hours(1)))
+    );
+    assert_eq!(
+        active(lookup(
+            Some(key_registration()),
+            &types(),
+            created + Duration::hours(1)
+        ))
+        .access_key_types
+        .len(),
+        1
+    );
+    let mut narrowed = key_registration();
+    narrowed.terms.as_mut().unwrap().access_key_types = vec!["packages".into()];
+    assert_eq!(
+        reason(lookup(
+            Some(narrowed),
+            &types(),
+            created + Duration::hours(1)
+        )),
+        AccessKeyInactiveReason::NoAccessKeyType
+    );
+    let shortened = AccessKeyTypes::for_test([AccessKeyType {
+        id: "inference".into(),
+        display_name: "Inference".into(),
+        description: None,
+        lifetime_options: vec!["30m".into()],
+        default_lifetime: "30m".into(),
+        self_service: false,
+    }]);
+    assert_eq!(
+        reason(lookup(
+            Some(key_registration()),
+            &shortened,
+            created + Duration::minutes(31)
+        )),
+        AccessKeyInactiveReason::NoAccessKeyType
+    );
+    assert_eq!(
+        reason(lookup(
+            Some(key_registration()),
+            &types(),
+            created + Duration::hours(4)
+        )),
+        AccessKeyInactiveReason::Expired
+    );
+    assert_eq!(stored_key(&store, &minted).expires_at, first.expires_at);
+}
+
+#[test]
+fn keys_are_hidden_from_management_but_count_toward_username_changes() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = key(&store, &connection);
+    let id = &minted.issued.record.key_id;
+    for owner in [None, Some("alice")] {
+        assert!(
+            store
+                .revoke_access_key(id, owner, "admin")
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(store.access_key(id).unwrap().is_none());
+    assert!(store.access_key_resolution(&types(), id).unwrap().is_none());
+    for principal in [None, Some("alice".into())] {
+        assert!(
+            store
+                .list_access_key_views(
+                    &types(),
+                    &AccessKeyListFilter {
+                        principal_id: principal,
+                        include_revoked: true,
+                        include_expired: true,
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+    }
+    let options = store.portal_access_key_options(&types(), "alice").unwrap();
+    assert!(!options.has_keys);
+    assert!(options.problem.is_none());
+    assert_eq!(
+        store.principal_account_username("alice").unwrap().live_keys,
+        1
+    );
+    let change = store
+        .set_account_username("alice", "alice.changed", "admin")
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.ended_keys, 1);
+    assert_eq!(
+        reason(resolution(
+            &store,
+            Some(key_registration()),
+            &types(),
+            &minted.issued.key,
+            Utc::now()
+        )),
+        AccessKeyInactiveReason::UsernameIncarnationChanged
+    );
+    // Application keys alone do not create the Keys page's problem state.
+    store.configure_account_usernames(AccountUsernamePolicy::for_test(
+        &[],
+        &["alice.changed"],
+        &[],
+    ));
+    assert!(
+        store
+            .portal_access_key_options(&types(), "alice")
+            .unwrap()
+            .problem
+            .is_none()
+    );
+}
+
+#[test]
+fn pause_and_principal_disable_are_reversible_without_revoking_keys() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = key(&store, &connection);
+    let lookup = || {
+        resolution(
+            &store,
+            Some(key_registration()),
+            &types(),
+            &minted.issued.key,
+            Utc::now(),
+        )
+    };
+    let version = store.identity_access("alice").unwrap().version;
+    store
+        .set_identity_access_paused("alice", true, version, "admin")
+        .unwrap();
+    assert_eq!(
+        reason(lookup()),
+        AccessKeyInactiveReason::IdentityAccessPaused
+    );
+    assert!(resolves(&store, &connection.token).is_ok());
+    let version = store.identity_access("alice").unwrap().version;
+    store
+        .set_identity_access_paused("alice", false, version, "admin")
+        .unwrap();
+    assert!(lookup().is_active());
+    store.set_principal_enabled("alice", false).unwrap();
+    assert_eq!(reason(lookup()), AccessKeyInactiveReason::PrincipalDisabled);
+    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    store.set_principal_enabled("alice", true).unwrap();
+    assert!(lookup().is_active());
+    assert!(matches!(
+        resolves(&store, &connection.token),
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+}
+
+#[test]
+fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_restores_keys() {
+    for event in [
+        "disconnect",
+        "reconnect",
+        "refresh_revocation",
+        "disable",
+        "remove",
+        "registration_removed",
+        "connecting_disabled",
+    ] {
+        let (_temp, store, connection) = key_fixture();
+        let minted = key(&store, &connection);
+        let access = &connection.access;
+        match event {
+            "disconnect" => {
+                store
+                    .disconnect_application_access("alice", &access.access_id, "alice")
+                    .unwrap();
+            }
+            "reconnect" => {
+                let replacement = connect(&store, "alice");
+                assert_ne!(replacement.refresh_token, connection.refresh_token);
+            }
+            "refresh_revocation" => {
+                let result = store
+                    .revoke_application_token(
+                        &hasher(),
+                        APP,
+                        connection.refresh_token.as_deref().unwrap(),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    ApplicationRevocation::Access {
+                        revoked_tokens: 2,
+                        ..
+                    }
+                ));
+            }
+            "disable" => {
+                set_settings(&store, access, Some(false), None);
+            }
+            "remove" => {
+                store
+                    .remove_application_access("alice", &access.access_id, access.version, "admin")
+                    .unwrap();
+            }
+            "registration_removed" | "connecting_disabled" => {
+                let current = (event == "connecting_disabled").then(|| ApplicationRegistration {
+                    terms: None,
+                    ..key_registration()
+                });
+                let result = store
+                    .reconcile_application_tokens(&registered(current))
+                    .unwrap();
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].revoked_tokens, 2);
+            }
+            _ => unreachable!(),
+        }
+        assert!(stored_key(&store, &minted).revoked_at.is_some(), "{event}");
+        assert!(
+            matches!(
+                resolves(&store, &connection.token),
+                Err(ManagedStoreError::BrokerTokenRevoked)
+            ),
+            "{event}"
+        );
+        if event == "disable" {
+            set_settings(&store, &only_access(&store, "alice"), Some(true), None);
+        }
+        let replacement = connect(&store, "alice");
+        assert_eq!(
+            reason(resolution(
+                &store,
+                Some(key_registration()),
+                &types(),
+                &minted.issued.key,
+                Utc::now()
+            )),
+            AccessKeyInactiveReason::Revoked,
+            "{event}"
+        );
+        assert!(
+            resolution(
+                &store,
+                Some(key_registration()),
+                &types(),
+                &key(&store, &replacement).issued.key,
+                Utc::now()
+            )
+            .is_active()
+        );
+    }
+}
+
+#[test]
+fn narrowed_limits_end_broker_tokens_but_leave_keys_and_live_token_count_is_broker_only() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = key(&store, &connection);
+    set_settings(&store, &connection.access, None, Some(true));
+    assert_eq!(only_access(&store, "alice").live_token_count, 0);
+    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    for narrowed in [
+        {
+            let mut app = key_registration();
+            app.terms.as_mut().unwrap().read_only = true;
+            app
+        },
+        {
+            let mut app = key_registration();
+            app.terms.as_mut().unwrap().allowed_services = Some(vec!["other".into()]);
+            app
+        },
+        {
+            let mut app = key_registration();
+            app.terms.as_mut().unwrap().allowed_execution_contexts = vec!["other".into()];
+            app
+        },
+        {
+            let mut app = key_registration();
+            app.terms.as_mut().unwrap().access_key_types = vec!["packages".into()];
+            app
+        },
+    ] {
+        assert!(
+            store
+                .reconcile_application_tokens(&registered(Some(narrowed.clone())))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            resolution(
+                &store,
+                Some(narrowed),
+                &types(),
+                &minted.issued.key,
+                Utc::now()
+            )
+            .is_active()
+        );
+    }
+    assert!(stored_key(&store, &minted).revoked_at.is_none());
+}
+
+#[test]
+fn resolution_refuses_missing_connections_and_unavailable_registrations_without_reconciliation() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = key(&store, &connection);
+    for current in [
+        None,
+        Some(ApplicationRegistration {
+            terms: None,
+            ..key_registration()
+        }),
+    ] {
+        assert_eq!(
+            reason(resolution(
+                &store,
+                current,
+                &types(),
+                &minted.issued.key,
+                Utc::now()
+            )),
+            AccessKeyInactiveReason::NoAccessKeyType
+        );
+    }
+    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    for statement in [
+        "UPDATE application_access SET enabled = 0",
+        "UPDATE application_access SET enabled = 1, refresh_token_hash = NULL",
+        "DELETE FROM application_access",
+    ] {
+        sql(&store, statement);
+        assert_eq!(
+            reason(resolution(
+                &store,
+                Some(key_registration()),
+                &types(),
+                &minted.issued.key,
+                Utc::now()
+            )),
+            AccessKeyInactiveReason::Revoked
+        );
+    }
+}
+
+#[test]
+fn client_revocation_is_scoped_to_the_application_and_is_final() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = key(&store, &connection);
+    let other = key(&store, &connection);
+    assert_eq!(
+        store
+            .revoke_application_token(&hasher(), "other-runner", &minted.issued.key)
+            .unwrap(),
+        ApplicationRevocation::Unknown
+    );
+    assert!(stored_key(&store, &minted).revoked_at.is_none());
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .revoke_application_token(&hasher(), APP, &minted.issued.key)
+                .unwrap(),
+            ApplicationRevocation::AccessKey {
+                principal_id: "alice".into(),
+                access_id: connection.access.access_id.clone(),
+                key_id: minted.issued.record.key_id.clone(),
+            }
+        );
+    }
+    assert!(stored_key(&store, &minted).revoked_at.is_some());
+    assert!(stored_key(&store, &other).revoked_at.is_none());
+    assert!(resolves(&store, &connection.token).is_ok());
+}
+
+#[test]
+fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days() {
+    let (_temp, store, connection) = key_fixture();
+    let revoked = key(&store, &connection);
+    let expired = key(&store, &connection);
+    store
+        .revoke_application_token(&hasher(), APP, &revoked.issued.key)
+        .unwrap();
+    let revoked_at =
+        DateTime::parse_from_rfc3339(stored_key(&store, &revoked).revoked_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+    let expires_at =
+        DateTime::parse_from_rfc3339(expired.issued.record.expires_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+    sql(
+        &store,
+        "UPDATE application_access SET refresh_token_hash = NULL;
+        UPDATE broker_tokens SET revoked_at = created_at, revoked_by = 'alice';",
+    );
+    let conn = store.connection.lock().unwrap();
+    purge(&conn, revoked_at).unwrap();
+    assert_eq!(
+        count_table(&conn, "application_access").unwrap(),
+        1,
+        "a live key keeps its disconnected access row"
+    );
+    purge(&conn, revoked_at + Duration::days(7) - Duration::seconds(1)).unwrap();
+    assert_eq!(count_table(&conn, "access_keys").unwrap(), 2);
+    purge(&conn, revoked_at + Duration::days(7)).unwrap();
+    assert_eq!(count_table(&conn, "access_keys").unwrap(), 1);
+    assert_eq!(count_table(&conn, "application_access").unwrap(), 0);
+    purge(&conn, expires_at + Duration::days(7)).unwrap();
+    assert_eq!(count_table(&conn, "access_keys").unwrap(), 0);
 }

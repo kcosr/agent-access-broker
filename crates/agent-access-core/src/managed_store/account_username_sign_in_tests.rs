@@ -192,7 +192,7 @@ fn directory_evidence_membership_is_neither_returned_nor_counted_for_access_key_
     };
     let resolve = |token: &str| {
         match store
-            .resolve_access_key(&hasher, &access_key_types, token)
+            .resolve_access_key(&hasher, &access_key_types, &|_| None, token)
             .unwrap()
         {
             AccessKeyResolution::Active(facts) => *facts,
@@ -241,7 +241,7 @@ fn directory_evidence_membership_is_neither_returned_nor_counted_for_access_key_
     store.remove_group("usr-dana", "mapped").unwrap();
     assert!(matches!(
         store
-            .resolve_access_key(&hasher, &access_key_types, &member.key)
+            .resolve_access_key(&hasher, &access_key_types, &|_| None, &member.key)
             .unwrap(),
         AccessKeyResolution::Inactive(inactive)
             if inactive.reason == AccessKeyInactiveReason::NoAccessKeyType

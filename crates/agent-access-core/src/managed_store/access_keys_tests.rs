@@ -276,7 +276,7 @@ fn resolve_at(
     now: DateTime<Utc>,
 ) -> AccessKeyResolution {
     store
-        .resolve_access_key_at(&hasher(), access_key_types, token, now)
+        .resolve_access_key_at(&hasher(), access_key_types, &|_| None, token, now)
         .unwrap()
 }
 
@@ -1349,10 +1349,9 @@ fn inactive_resolutions_carry_the_reason_and_stored_identity() {
 }
 
 #[test]
-fn a_key_of_an_origin_no_operation_resolves_yet_is_inactive_and_listed_as_such() {
+fn an_application_key_without_its_access_is_inactive_and_hidden() {
     let (_temp, store) = fixture();
-    // Nothing mints an application's key yet: the row is written as a
-    // later version would write it, under the person's current username.
+    // An application key retains its row when its access is gone.
     let raw = format!("{ACCESS_KEY_PREFIX}{}", "B".repeat(43));
     let incarnation = store
         .principal_account_username("usr-alice")
@@ -1386,12 +1385,11 @@ fn a_key_of_an_origin_no_operation_resolves_yet_is_inactive_and_listed_as_such()
     };
     insert("ak_application", "usr-alice", &raw).unwrap();
     let later = now + Duration::minutes(1);
-    // It resolves as not active, with a reason of its own, whatever else
-    // is in order: the owner, her username and her type are.
+    // The absent access makes the key inactive, even with a usable owner.
     assert_eq!(
         resolve_at(&store, &access_key_types(), &raw, later),
         AccessKeyResolution::Inactive(AccessKeyInactive {
-            reason: AccessKeyInactiveReason::OriginUnsupported,
+            reason: AccessKeyInactiveReason::Revoked,
             key_id: Some("ak_application".into()),
             owner: Some(AccessKeySubject {
                 kind: AccessKeySubjectKind::User,
@@ -1402,26 +1400,23 @@ fn a_key_of_an_origin_no_operation_resolves_yet_is_inactive_and_listed_as_such()
     assert_eq!(
         serde_json::to_value(resolve_at(&store, &access_key_types(), &raw, later)).unwrap(),
         json!({"active": false, "keyId": "ak_application",
-            "owner": {"kind": "user", "id": "alice"}, "reason": "origin_unsupported"})
+            "owner": {"kind": "user", "id": "alice"}, "reason": "revoked"})
     );
-    let view = store
-        .list_access_key_views_at(
-            &access_key_types(),
-            &AccessKeyListFilter {
-                principal_id: Some("usr-alice".into()),
-                ..Default::default()
-            },
-            later,
-        )
-        .unwrap()
-        .keys
-        .remove(0);
-    assert_eq!(view.record.origin, AccessKeyOrigin::Application);
-    assert_eq!(view.status.as_str(), "origin_unsupported");
-    assert_eq!(view.access, AccessKeyAccess::None);
-    assert!(view.usable_access_key_types.is_empty());
-    // No use is recorded for it.
-    assert_eq!(view.record.last_used_at, None);
+    assert!(
+        store
+            .list_access_key_views_at(
+                &access_key_types(),
+                &AccessKeyListFilter {
+                    principal_id: Some("usr-alice".into()),
+                    ..Default::default()
+                },
+                later,
+            )
+            .unwrap()
+            .keys
+            .is_empty()
+    );
+    assert!(store.access_key("ak_application").unwrap().is_none());
     // A service account never holds a key of that origin: the store
     // refuses the row.
     let refused = insert(
@@ -3097,13 +3092,12 @@ fn no_broker_token_path_accepts_an_access_key() {
     assert!(resolve_at(&store, &access_key_types(), &issued.key, Utc::now()).is_active());
 }
 
-const INACTIVE_WIRE_REASONS: [AccessKeyInactiveReason; 12] = [
+const INACTIVE_WIRE_REASONS: [AccessKeyInactiveReason; 11] = [
     AccessKeyInactiveReason::Revoked,
     AccessKeyInactiveReason::Expired,
     AccessKeyInactiveReason::PrincipalDisabled,
     AccessKeyInactiveReason::IdentityAccessPaused,
     AccessKeyInactiveReason::IdentityAccessMissing,
-    AccessKeyInactiveReason::OriginUnsupported,
     AccessKeyInactiveReason::NoAccountUsername,
     AccessKeyInactiveReason::AccountUsernameAwaitingConfirmation,
     AccessKeyInactiveReason::AccountUsernameReserved,
@@ -3134,7 +3128,7 @@ fn stored_inactive_answers_identify_the_current_usable_owner_for_every_reason() 
     for expected in INACTIVE_WIRE_REASONS {
         let (_temp, store) = fixture();
         let config = access_key_types();
-        let mut issued = match expected {
+        let issued = match expected {
             Revoked => mint_portal(
                 &store,
                 "usr-alice",
@@ -3175,27 +3169,6 @@ fn stored_inactive_answers_identify_the_current_usable_owner_for_every_reason() 
                     &store,
                     "DELETE FROM principal_identity_access WHERE principal_id = 'usr-alice'",
                 );
-            }
-            OriginUnsupported => {
-                // Seed a later-origin row without changing an immutable existing identity.
-                let raw = format!("{ACCESS_KEY_PREFIX}{}", "Z".repeat(43));
-                let conn = store.connection.lock().unwrap();
-                conn.execute(
-                    "INSERT INTO access_keys
-                     (key_id, key_hash, principal_id, name, origin, username_incarnation,
-                      created_at, created_by, expires_at)
-                     SELECT 'ak_wire_application', ?1, principal_id, name, 'application',
-                            username_incarnation, created_at, created_by, expires_at
-                     FROM access_keys WHERE key_id = ?2",
-                    params![hasher().hash(&raw).unwrap(), issued.record.key_id],
-                )
-                .unwrap();
-                conn.execute(
-                    "INSERT INTO access_key_type_links (key_id, access_key_type, access_key_type_order)
-                     VALUES ('ak_wire_application', 'inference', 0)", [],
-                ).unwrap();
-                issued.key = raw;
-                issued.record.key_id = "ak_wire_application".into();
             }
             NoAccountUsername => {
                 store

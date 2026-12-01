@@ -18,7 +18,7 @@ pub const ACCESS_KEY_PREFIX: &str = "aab_ak_";
 pub const ACCESS_KEY_LAST_USED_INTERVAL_SECONDS: i64 = 5 * 60;
 /// The longest name a person may give a token.
 pub const ACCESS_KEY_NAME_MAX_BYTES: usize = 128;
-/// Unrevoked, unexpired keys one account may hold, across all origins.
+/// Unrevoked, unexpired portal and administrator keys one account may hold.
 pub const ACCESS_KEY_MAX_LIVE_PER_ACCOUNT: usize = 100;
 /// Unexpired, unrevoked application keys one application access may hold.
 pub const APPLICATION_ACCESS_MAX_LIVE_KEYS: u64 = 256;
@@ -523,8 +523,6 @@ pub enum AccessKeyInactiveReason {
     IdentityAccessPaused,
     /// The person has no identity-access gate; resolution fails closed.
     IdentityAccessMissing,
-    /// No operation resolves this origin yet.
-    OriginUnsupported,
     NoAccountUsername,
     AccountUsernameAwaitingConfirmation,
     AccountUsernameReserved,
@@ -547,7 +545,6 @@ impl AccessKeyInactiveReason {
             Self::PrincipalDisabled => "principal_disabled",
             Self::IdentityAccessPaused => "identity_access_paused",
             Self::IdentityAccessMissing => "identity_access_missing",
-            Self::OriginUnsupported => "origin_unsupported",
             Self::NoAccountUsername => "no_account_username",
             Self::AccountUsernameAwaitingConfirmation => "account_username_awaiting_confirmation",
             Self::AccountUsernameReserved => "account_username_reserved",
@@ -660,8 +657,8 @@ impl Serialize for AccessKeyResolution {
 /// with the longest name, [`ACCESS_KEY_RESOLUTION_MAX_GROUPS`] groups with the
 /// longest IDs, and the username incarnation and key ID at the longest the
 /// store admits. It is the largest over the answers that can be emitted: a
-/// person's portal key, and an administrator's key for a person or for a
-/// service account, all with no application. Finite timestamps give the largest
+/// person's portal or application key, and an administrator's key for a
+/// person or service account. An application key carries its registration ID. Finite timestamps give the largest
 /// form; null key expiry, with finite or null type validity, is smaller. It is within
 /// [`ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES`], which a test holds, so no
 /// configuration is refused for the size of its answers; the route still
@@ -677,6 +674,7 @@ pub fn largest_access_key_resolution_answer_bytes() -> usize {
         .collect();
     [
         (AccessKeyOrigin::Portal, AccessKeySubjectKind::User),
+        (AccessKeyOrigin::Application, AccessKeySubjectKind::User),
         (AccessKeyOrigin::Administrator, AccessKeySubjectKind::User),
         (
             AccessKeyOrigin::Administrator,
@@ -695,7 +693,8 @@ pub fn largest_access_key_resolution_answer_bytes() -> usize {
             groups: vec!["x".repeat(128); ACCESS_KEY_RESOLUTION_MAX_GROUPS],
             access_key_types: types.clone(),
             origin,
-            application: None,
+            application: (origin == AccessKeyOrigin::Application)
+                .then(|| "x".repeat(crate::APPLICATION_ID_MAX_BYTES)),
             key_id: format!("{ACCESS_KEY_ID_PREFIX}{}", "x".repeat(60)),
             expires_at: Some(TIME.to_string()),
         })))
@@ -763,7 +762,7 @@ fn load_access_key_types(
     Ok(())
 }
 
-fn token_by(
+pub(super) fn token_by(
     conn: &Connection,
     column: &str,
     value: &str,
@@ -790,7 +789,7 @@ fn token_candidate_query(
     limit: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
-    let mut clauses = Vec::new();
+    let mut clauses = vec!["origin <> 'application'"];
     let mut values = Vec::new();
     if let Some(principal) = &principal {
         clauses.push("principal_id = ?");
@@ -1052,9 +1051,9 @@ fn validate_mint_request(
 }
 
 const LIVE_KEY_COUNT_SQL: &str = "SELECT count(*) FROM (
-    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND revoked_at IS NULL AND expires_at IS NULL
+    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND origin <> 'application' AND revoked_at IS NULL AND expires_at IS NULL
     UNION ALL
-    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND revoked_at IS NULL AND expires_at > ?2
+    SELECT 1 FROM access_keys WHERE principal_id = ?1 AND origin <> 'application' AND revoked_at IS NULL AND expires_at > ?2
     LIMIT ?3
 )";
 
@@ -1378,10 +1377,11 @@ fn carried_types<'a>(
 
 /// Evaluates a stored token against the current principal, name, groups and
 /// access key types. Reads only.
-fn evaluate(
+pub(super) fn evaluate(
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     access_key_types: &AccessKeyTypes,
+    registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
     record: &AccessKeyRecord,
     now: DateTime<Utc>,
 ) -> Result<AccessKeyResolution, ManagedStoreError> {
@@ -1424,9 +1424,23 @@ fn evaluate(
             None => return inactive(AccessKeyInactiveReason::IdentityAccessMissing),
         }
     }
-    if record.origin == AccessKeyOrigin::Application {
-        return inactive(AccessKeyInactiveReason::OriginUnsupported);
-    }
+    let application_terms = if record.origin == AccessKeyOrigin::Application {
+        let Some(access) =
+            application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))?
+                .filter(|access| access.enabled && access.connected)
+        else {
+            return inactive(AccessKeyInactiveReason::Revoked);
+        };
+        let Some(terms) = registration(&access.application_id)
+            .filter(|current| current.application_id == access.application_id)
+            .and_then(|current| current.terms)
+        else {
+            return inactive(AccessKeyInactiveReason::NoAccessKeyType);
+        };
+        Some(terms)
+    } else {
+        None
+    };
     let name = match usable_name(
         name,
         AccessKeyInactiveReason::NoAccountUsername,
@@ -1446,14 +1460,25 @@ fn evaluate(
     }
     // What the subject may hold is read now, as its groups are: access
     // withdrawn after the mint stops the token.
-    let resolved: Vec<ResolvedAccessKeyType> = carried_types(conn, access_key_types, record)?
-        .into_iter()
-        .filter(|carried| carried.resolves_at(now))
-        .map(|carried| ResolvedAccessKeyType {
-            name: carried.id.to_string(),
-            valid_until: carried.valid_until.map(normalized_timestamp),
-        })
-        .collect();
+    let application_record;
+    let carried_record = if let Some(terms) = &application_terms {
+        application_record = AccessKeyRecord {
+            access_key_types: terms.access_key_types.clone(),
+            ..record.clone()
+        };
+        &application_record
+    } else {
+        record
+    };
+    let resolved: Vec<ResolvedAccessKeyType> =
+        carried_types(conn, access_key_types, carried_record)?
+            .into_iter()
+            .filter(|carried| carried.resolves_at(now))
+            .map(|carried| ResolvedAccessKeyType {
+                name: carried.id.to_string(),
+                valid_until: carried.valid_until.map(normalized_timestamp),
+            })
+            .collect();
     if resolved.is_empty() {
         return inactive(AccessKeyInactiveReason::NoAccessKeyType);
     }
@@ -1470,7 +1495,7 @@ fn evaluate(
         groups,
         access_key_types: resolved,
         origin: record.origin,
-        application: None,
+        application: application_terms.map(|terms| terms.application_id),
         key_id: record.key_id.clone(),
         expires_at: expires.map(normalized_timestamp),
     })))
@@ -1668,7 +1693,7 @@ impl ManagedStore {
             }
             load_access_key_types(&tx, &mut record)?;
             let (status, usable_access_key_types) =
-                match evaluate(&tx, &policy, access_key_types, &record, now)? {
+                match evaluate(&tx, &policy, access_key_types, &|_| None, &record, now)? {
                     AccessKeyResolution::Active(facts) => {
                         (AccessKeyStatus::Active, facts.access_key_types)
                     }
@@ -1747,7 +1772,7 @@ impl ManagedStore {
             .collect();
         let has_keys: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM access_keys WHERE principal_id = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM access_keys WHERE principal_id = ?1 AND origin <> 'application')",
                 [principal_id],
                 |row| row.get(0),
             )
@@ -1806,7 +1831,8 @@ impl ManagedStore {
         }
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
-        let record = token_by(&tx, "key_id", key_id)?;
+        let record = token_by(&tx, "key_id", key_id)?
+            .filter(|record| record.origin != AccessKeyOrigin::Application);
         tx.commit().map_err(sql_unavailable)?;
         Ok(record)
     }
@@ -1832,9 +1858,10 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let Some(before) = token_by(&tx, "key_id", key_id)?
-            .filter(|record| owner.is_none_or(|owner| record.principal_id == owner))
-        else {
+        let Some(before) = token_by(&tx, "key_id", key_id)?.filter(|record| {
+            record.origin != AccessKeyOrigin::Application
+                && owner.is_none_or(|owner| record.principal_id == owner)
+        }) else {
             return Ok(None);
         };
         if before.revoked_at.is_some() {
@@ -1866,15 +1893,23 @@ impl ManagedStore {
         &self,
         hasher: &BrokerTokenHasher,
         access_key_types: &AccessKeyTypes,
+        registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
         raw_token: &str,
     ) -> Result<AccessKeyResolution, ManagedStoreError> {
-        self.resolve_access_key_at(hasher, access_key_types, raw_token, Utc::now())
+        self.resolve_access_key_at(
+            hasher,
+            access_key_types,
+            registration,
+            raw_token,
+            Utc::now(),
+        )
     }
 
     pub(crate) fn resolve_access_key_at(
         &self,
         hasher: &BrokerTokenHasher,
         access_key_types: &AccessKeyTypes,
+        registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
         raw_token: &str,
         now: DateTime<Utc>,
     ) -> Result<AccessKeyResolution, ManagedStoreError> {
@@ -1893,7 +1928,7 @@ impl ManagedStore {
                     AccessKeyInactiveReason::Unknown,
                 )));
             };
-            let resolution = evaluate(&tx, &policy, access_key_types, &record, now)?;
+            let resolution = evaluate(&tx, &policy, access_key_types, registration, &record, now)?;
             tx.commit().map_err(sql_unavailable)?;
             (resolution, record.last_used_at)
         };
@@ -1939,7 +1974,17 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let resolution = token_by(&tx, "key_id", key_id)?
-            .map(|record| evaluate(&tx, &policy, access_key_types, &record, Utc::now()))
+            .filter(|record| record.origin != AccessKeyOrigin::Application)
+            .map(|record| {
+                evaluate(
+                    &tx,
+                    &policy,
+                    access_key_types,
+                    &|_| None,
+                    &record,
+                    Utc::now(),
+                )
+            })
             .transpose()?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolution)

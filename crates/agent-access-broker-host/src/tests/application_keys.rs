@@ -207,3 +207,148 @@ async fn full_key_cap_is_429_token_limit_and_broker_refresh_still_works() {
     );
     assert_eq!(apps.refresh(refresh).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn registration_type_validation_rejects_reload_without_changing_live_keys() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let (_, minted) = mint_key(
+        &apps,
+        connected["refresh_token"].as_str().unwrap(),
+        APPLICATION_ACCESS_KEY_RESOURCE,
+    )
+    .await;
+    let key = minted["access_token"].as_str().unwrap();
+    let mut valid = apps.config.clone();
+    let template = valid.access_key_types["inference"].clone();
+    for index in 1..=16 {
+        valid
+            .access_key_types
+            .insert(format!("type-{index}"), template.clone());
+    }
+    valid
+        .applications
+        .get_mut(APP)
+        .unwrap()
+        .access_key_types
+        .extend((1..16).map(|index| format!("type-{index}")));
+    apps.fixture._broker.reload_config(&valid).await;
+    let generation = apps.fixture.state.current().generation;
+    for invalid in [
+        {
+            let mut config = valid.clone();
+            config
+                .applications
+                .get_mut(APP)
+                .unwrap()
+                .access_key_types
+                .push("type-16".into());
+            config
+        },
+        {
+            let mut config = valid.clone();
+            config.applications.get_mut(APP).unwrap().access_key_types =
+                vec!["inference".into(), "inference".into()];
+            config
+        },
+        {
+            let mut config = valid.clone();
+            config.applications.get_mut(APP).unwrap().access_key_types = vec!["unknown".into()];
+            config
+        },
+        {
+            let mut config = valid.clone();
+            let app = config.applications.remove(APP).unwrap();
+            config.applications.insert("aab_reserved".into(), app);
+            config
+        },
+    ] {
+        stage_config(&apps, &invalid);
+        let outcome = apps.fixture._broker.running().reload().await.unwrap();
+        assert!(!outcome.is_success(), "{outcome:?}");
+        let snapshot = apps.fixture.state.current();
+        assert_eq!(snapshot.generation, generation);
+        assert_eq!(
+            snapshot
+                .runtime
+                .applications()
+                .registration(APP)
+                .unwrap()
+                .terms
+                .unwrap()
+                .access_key_types
+                .len(),
+            16
+        );
+        assert!(
+            snapshot
+                .runtime
+                .resolve_access_key(key)
+                .unwrap()
+                .is_active()
+        );
+    }
+}
+
+#[tokio::test]
+async fn keys_follow_published_registration_even_when_reconciliation_fails() {
+    for remove in [false, true] {
+        let apps = key_apps().await;
+        let connected = apps.connect().await;
+        let (_, minted) = mint_key(
+            &apps,
+            connected["refresh_token"].as_str().unwrap(),
+            APPLICATION_ACCESS_KEY_RESOURCE,
+        )
+        .await;
+        let key = minted["access_token"].as_str().unwrap();
+        let mut config = apps.config.clone();
+        if remove {
+            config.applications.clear();
+        } else {
+            config.applications.get_mut(APP).unwrap().connect = ApplicationConnectLevel::None;
+        }
+        let barrier = hold_reconciliation(&apps);
+        stage_config(&apps, &config);
+        let writer = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+        let (outcome, ()) = tokio::join!(apps.fixture._broker.running().reload(), async {
+            barrier.reached.notified().await;
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            barrier.release();
+        });
+        writer.execute_batch("ROLLBACK").unwrap();
+        let outcome = outcome.unwrap();
+        assert!(outcome.is_success(), "{outcome:?}");
+        assert_eq!(
+            outcome.result()["applicationTokens"],
+            json!({"status": "failed"})
+        );
+        let answer = serde_json::to_value(
+            apps.fixture
+                .state
+                .current()
+                .runtime
+                .resolve_access_key(key)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer["active"], false);
+        assert_eq!(answer["reason"], "no_access_key_type");
+        let revoked: i64 = writer
+            .query_row(
+                "SELECT count(*) FROM access_keys WHERE revoked_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revoked, 0);
+        let outcome = apps.fixture._broker.running().reload().await.unwrap();
+        assert!(outcome.is_success(), "{outcome:?}");
+        assert_eq!(
+            outcome.result()["applicationTokens"]["applications"][0]["revokedTokens"],
+            2
+        );
+        let audit = application_audit(&apps, "applications.tokens.reconciled");
+        assert_eq!(audit.last().unwrap()["revokedTokens"], 2);
+    }
+}
