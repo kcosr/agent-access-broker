@@ -413,22 +413,23 @@ the secret while retaining the committed row; never retry issuance automatically
 `managed_store/application_access.rs`, migration `037`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
 The wire contract is fixed for clients: metadata, authorization code with PKCE
-S256, `client_secret_basic`, non-rotating refresh tokens, revocation, and RFC
-6749 JSON errors on the token and revocation endpoints for every refusal,
+S256, `client_secret_basic`, non-rotating refresh tokens, revocation, client
+introspection, and RFC 6749 JSON errors on the client protocol endpoints for every refusal,
 including those made before their handlers. In this repository "connection"
 means an outbound provider account; the inbound objects are an application and
 a person's application access.
 
-An application's token is an ordinary `agent_invoke` `broker_tokens` row, so
-every admission path works unchanged; never add an identity path or special
-admission for it. Access keys and their resolution route are a separate
-kind with their own admission; see
-[Usernames and access keys](#usernames-and-access-keys). Its caveats are fixed at mint: the application's contexts
+An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row,
+so every admission path works unchanged; never add an identity path or special
+admission for that token. Its caveats are fixed at mint: the application's contexts
 and services, and `readOnly` when the level is `read_only` or the access is
 read-only. Per-person settings only narrow. Connecting is independent of
 self-service and of the agent-token issuance policy: the personal routes use
 `ManagementAccess::Account`, and consent requires a browser session with CSRF,
 never a bearer token.
+
+Application access keys are a separate kind with resolution admission of their
+own; see [Usernames and access keys](#usernames-and-access-keys).
 
 Approval, mint and refresh re-check inside their transaction that the
 application is registered and not `none`, the access is enabled, the person is
@@ -447,12 +448,22 @@ client authentication, and failed client authentication itself, with a fixed
 reason and no supplied value.
 
 A settings change, administrator removal, redeemed re-approval, disconnect or
-principal disable ends the access's live tokens in the same transaction; every
-actual settings change advances `version` once and a no-op writes nothing.
+principal disable ends the access's live Broker tokens in the same transaction;
+every actual settings change advances `version` once and a no-op writes nothing.
+Redeemed re-approval, disconnect, refresh-token revocation, administrator disable
+and removal also end the access's live keys in that transaction, before any
+access row is removed. A read-only setting change leaves keys intact. Disabling
+a person or pausing their identity access makes their keys inactive, reversibly,
+without revoking them; identity-access pause still does not affect Broker tokens.
 Startup and every reload end the live tokens the current registration would no
 longer mint (removed, `none`, `read_only` against a write-capable token, or
 different contexts or services) and audit one record per application; refresh
-tokens stay. A reload reconciles only after its generation is published, in an
+tokens stay. Reconciliation also ends application keys when a registration is
+removed or stops allowing connecting, and includes them in `revokedTokens` in
+its results and audit. Narrowing services, contexts or read-only limits never
+revokes keys. Resolution independently checks the current registration, so a
+failed reconciliation cannot leave a removed or non-connecting registration's
+keys active. A reload reconciles only after its generation is published, in an
 owner that keeps the mutation fence and admission permit through the store
 work and audit, with no await between publication and that owner: a rejected
 or abandoned candidate never revokes, and every committed reconciliation is
@@ -464,17 +475,58 @@ shutdown drains those leases before the audit writers close. The consent
 decision carries the required `principalId` the page displayed and is refused
 with `version_conflict` under another account's session. Portal documents are
 served with `Referrer-Policy: no-referrer`; the portal's writes must keep
-sending `Origin`, which the sign-in routes check. Token and revocation
-requests are authentication-budget requests at pre-body admission whatever
-other Broker credential they carry. A disconnect by the person or by the
+sending `Origin`, which the sign-in routes check. Token, revocation
+and introspection requests are authentication-budget requests at pre-body
+admission whatever other Broker credential they carry. A disconnect by the person or by the
 application's refresh-token revocation never lifts an administrator's
 restriction: it deletes only an enabled, not read-only row and otherwise keeps
 the row, disconnected, for the next approval to reuse. Only an administrator's
 delete removes a restricted row, the person's own list shows connected rows
 only, and connecting or disconnecting never moves `version`.
-Keep application-minted tokens out of the individual token lists (the access
-reports a live count), bounded per access and deleted 7 days after they end.
-`broker_tokens.application_access_id` is deliberately not a foreign key.
+Keep application-minted tokens and keys out of individual key/token lists and
+key-ID routes, including key revocation. Each kind has its own live cap of 256
+per access; `liveTokenCount` remains Broker tokens only. Key cap count and
+insertion share one immediate transaction and never evict; a full key cap is
+429 `token_limit`, while the Broker-token cap remains 503
+`temporarily_unavailable`. Application keys do not consume the account's
+100-key allowance or make its Keys page visible or troubled; username live and
+ended counts still include them. Purge both kinds seven days after they end,
+and retain a disconnected access row while either kind has live tokens.
+Both tables' `application_access_id` links deliberately have no foreign key;
+the key's link is immutable and retained after its access is removed.
+
+A refresh without `resource` mints a Broker token. The fixed resources
+`urn:agent-access-broker:access-key` and
+`urn:agent-access-broker:access-key:broker-tools` mint keys; code exchanges
+refuse `resource` with `invalid_request`, and any other resource is
+`invalid_target`. Advertise both URIs in metadata. Authenticate the client and
+validate the form first, then the target, refresh grant, nonempty registration
+types, account standing, eligibility and key cap, in that order. Disabled
+people fail grant validation; key standing and eligibility use `access_denied`.
+Registration `access_key_types` has zero to sixteen distinct configured IDs;
+reject duplicates, unknown IDs, oversized lists and application IDs starting
+with `aab_` at startup and candidate reload. A rejected reload retains the
+previous registration. Key mint ignores `self_service`, stores the application
+ID as its name and no type links, and fixes expiry at the minimum of the
+registration TTL and eligible types' finite maxima. Lifetime options are not
+selected by application issuance. Resolution reads the current eligible types
+and their validity through the shared key evaluator. Missing, disabled or
+disconnected access is `revoked`; a missing or non-connecting registration is
+`no_access_key_type`. Broker-tools mint stores the SHA-256 fingerprint of the
+whole raw key, in canonical `sha256:` form; the other resource stores none.
+The nullable unique fingerprint is immutable, permitted only on application
+keys and never serialized, audited, logged or included in `Debug`.
+
+`POST /v1/applications/introspect` is read-only, uses confidential client Basic
+authentication and the token/revocation form and budget rules, and is advertised
+in metadata. Return only `{active:false}` or `{active:true,exp,token_use}`, where
+`token_use` is `access_key` or `broker`, within 1 KiB and with no-store headers.
+An application can inspect its own tokens across people; unknown, other-client
+and refresh tokens are inactive. Key status shares resolution's complete active
+test; Broker status checks stored revocation, expiry and pause, live access and
+current registration terms. Never update usage or renew membership. Ordinary
+status answers are unaudited; client-authentication and form refusals retain
+the revocation endpoint's audit behavior.
 
 Codes, refresh tokens and client secrets stay outside the `aab_` namespace and
 are never accepted as caller credentials. Store only keyed hashes of codes and
@@ -503,11 +555,13 @@ portal's unit, real-Broker and mocked coverage.
 ## Usernames and access keys
 
 Access keys (`aab_ak_` plus 43 characters of `[A-Za-z0-9_-]`,
-`managed_store/access_keys.rs`, migration `040`) are for a resolving service, never
-for the Broker. They live in `access_keys`, apart from `broker_tokens`: never
-store one as a `broker_tokens` row, add a token class for it, or make a Broker
-identity path, application endpoint or caller-credential check look in that
-table. The only route that takes one is `POST /v1/access-keys/resolve`
+`managed_store/access_keys.rs`, migrations `040` and `041`) are presented to a
+resolving service and never authenticate a Broker caller directly. They live in
+`access_keys`, apart from `broker_tokens`: never store one as a `broker_tokens`
+row, add a token class for it, or make a Broker identity path or caller-credential
+check look in that table. Application endpoints mint, revoke and inspect their
+own keys through the authenticated client contract above. The resolution route
+is `POST /v1/access-keys/resolve`
 (`handlers/access_keys.rs`), for a trusted caller with `allow_access_key_resolution`,
 which is part of the caller contract digest. That route authenticates the
 caller credential before reading any body, by
@@ -584,7 +638,7 @@ are immutable and revocation is final. Each `[access_key_types.<id>]` has
 required `lifetime_options` (one to 16 distinct effective durations using
 `s`, `m`, `h` or `d`, positive and at most `3650d`, or `"never"`) and a
 required `default_lifetime` matching an option. Preserve configured strings
-and order in `lifetimeOptions` and `defaultLifetime`. Both mints require a
+and order in `lifetimeOptions` and `defaultLifetime`. Portal and administrator mints require a
 `lifetime` string offered by every chosen type; duration equality is by
 effective length and `"never"` matches literally. Reject invalid lifetime
 syntax, zero and durations over `3650d` as malformed input at the same stage
@@ -615,7 +669,7 @@ groups than the subject holds. Resolution serializes the active,
 unmatched-inactive and stored-inactive forms in `managed_store/access_keys.rs`.
 It is
 read-only apart from the last-used write, at most once per token per five
-minutes, whose failure never fails it. Never issue a key that could not work: both mints first require an account
+minutes, whose failure never fails it. Never issue a key that could not work: portal and administrator mints first require an account
 whose keys resolve (`account_standing`, the account-level states
 `evaluate` answers inactive for, in its order: disabled, identity access
 paused or missing, no usable username, more than 64 local groups) and
@@ -623,8 +677,9 @@ refuse with the same code that `problem`, `accessKeyProblem` and a key's
 `status` report, before any type is judged, so that the refusal says
 nothing about a type; extend `AccountProblem` when resolution gains an
 account-level state, and never revoke or change an issued key for one.
-Never trim a mint request: one
-unknown, not allowed or non-self-service access key type refuses it. A
+Never trim a portal or administrator mint request: one
+unknown, not allowed or non-self-service access key type refuses it. Application
+mints name no types and use the eligible subset of their registration's types. A
 person's own request is answered `access_key_type_not_eligible` alike for a
 type they may not hold and for one that is not configured, and
 `access_key_type_not_self_service` only for a type their options list, so
@@ -635,7 +690,8 @@ every condition the session resolver and the portal apply
 and a usable username; an
 administrator's is for a person or a service account, belongs to that
 account, and applies every check of a person's mint except the session and
-`self_service`. Mints cap each account at 100 unrevoked, unexpired keys across origins, checked
+`self_service`. Portal and administrator mints cap each account at 100 unrevoked, unexpired
+keys of those two origins, checked
 inside the mint transaction after type and lifetime checks. List queries bound
 SQL selection before evaluation (default 50, maximum 200 plus one continuation
 row), with keyset order `created_at DESC, key_id`; cursors bind route, caller and
@@ -711,7 +767,7 @@ the positional form, at the root and for each nested object, and derive
 The management routes (`handlers/management/account_usernames.rs` and
 `handlers/management/access_keys.rs` in the host, their catalog specs and
 result schemas in core `api/access_keys.rs`, CLI `access_key_commands.rs`) are the
-only way names and tokens change. A person's own access key routes take a
+management surface for names and non-application keys. A person's own access key routes take a
 signed-in browser session, for reads too, with CSRF on writes, and use
 `ManagementAccess::Account`: never accept a bearer token on them and never
 gate them by the account's self-service flag, by agent-token issuance or by
@@ -735,7 +791,7 @@ with the one `accountUsernameChange` shape, and principal detail carries
 lists. An administrator issues for a
 person or a service account under administrator authority, with the
 administrator as audit actor and the account as owner, and lists and
-revokes any token; auditors read. A mint and its
+revokes non-application keys; auditors read. A mint and its
 success record belong to one owner under the reload fence
 (`committed_issuance`): return the secret only after the record is written,
 leave a committed token whose record failed without revealing it, and never
