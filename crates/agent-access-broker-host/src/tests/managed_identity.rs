@@ -1518,6 +1518,12 @@ async fn trusted_caller_git_capabilities_apply_even_with_valid_basic_identity() 
 /// The token-free Git gateway with fetch and push granted to alice and the
 /// audit file the gateway writes.
 async fn managed_git_push_fixture() -> (Fixture, PathBuf) {
+    managed_git_push_fixture_with(|_| {}).await
+}
+
+async fn managed_git_push_fixture_with(
+    configure: impl FnOnce(&mut BrokerConfig),
+) -> (Fixture, PathBuf) {
     let mut audit_path = PathBuf::new();
     let f = fixture_serving(
         |config| {
@@ -1560,12 +1566,16 @@ async fn managed_git_push_fixture() -> (Fixture, PathBuf) {
                 credential_mode: "service".into(),
                 priority: None,
             });
+            configure(config);
         },
         Served::Gateway,
     )
     .await;
     (f, audit_path)
 }
+
+#[path = "application_identity_git.rs"]
+mod application_keys;
 
 async fn git_request(
     f: &Fixture,
@@ -1598,7 +1608,11 @@ async fn git_request_as(
             (EXECUTION_CONTEXT_HEADER, "internal"),
             (
                 CONTENT_TYPE.as_str(),
-                "application/x-git-receive-pack-request",
+                if uri.ends_with("git-upload-pack") {
+                    "application/x-git-upload-pack-request"
+                } else {
+                    "application/x-git-receive-pack-request"
+                },
             ),
         ],
         body,
