@@ -3035,8 +3035,8 @@ refresh_idle_ttl = "90d"
 | `client_secret_ref` | yes | An `env:` or `file:` reference to the client secret. |
 | `redirect_uris` | yes | 1 to 16 distinct absolute `https` URIs of at most 2,048 bytes, without fragment or credentials. Plain `http` is accepted only for a loopback host. A request's `redirect_uri` must equal one exactly. |
 | `connect` | yes | `none`, `read_only` or `read_write`: what everyone who connects receives. |
-| `allowed_execution_contexts` | yes | The context caveat of minted Broker tokens and current vouched Broker access: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents use Broker access. |
-| `allowed_services` | no | When set, the service caveat of minted Broker tokens and current vouched Broker access: one or more distinct service names. A name no service has grants nothing. |
+| `allowed_execution_contexts` | yes | The context caveat of minted Broker tokens and current forwarded Broker access: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents use Broker access. |
+| `allowed_services` | no | When set, the service caveat of minted Broker tokens and current forwarded Broker access: one or more distinct service names. A name no service has grants nothing. |
 | `access_key_types` | no | Zero to 16 distinct configured access key type IDs. Absent or empty means no key minting. Unknown IDs, duplicates and longer lists fail startup and candidate reload; a rejected reload preserves the previous registration. |
 | `access_token_ttl` | no | Lifetime of each minted Broker token and upper bound for application key expiry; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. Eligible key types' finite maxima may shorten a key's expiry. |
 | `refresh_idle_ttl` | no | How long a refresh token may go unused before it stops working; default `90d`, at most `3650d`. |

@@ -18,7 +18,7 @@ pub type ApplicationsConfig = BTreeMap<String, ApplicationConfig>;
 pub const APPLICATION_ID_MAX_BYTES: usize = 64;
 /// Refresh target for a key presented to a resolving service.
 pub const APPLICATION_ACCESS_KEY_RESOURCE: &str = "urn:agent-access-broker:access-key";
-/// Refresh target for a key whose holder may also be vouched for at the Broker.
+/// Refresh target for a key whose fingerprint may also be forwarded to the Broker.
 pub const APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE: &str =
     "urn:agent-access-broker:access-key:broker-tools";
 pub const APPLICATION_REDIRECT_URI_MAX_BYTES: usize = 2048;

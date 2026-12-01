@@ -151,7 +151,7 @@ async fn openapi_gateway_application_key_limits_precedence_and_opt_in() {
     .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(upstream.api_requests().len(), 2);
-    // The principal token wins even though the vouched key cannot write.
+    // The principal token wins even though the forwarded key cannot write.
     let response = request(
         &fixture,
         &hash,

@@ -1729,8 +1729,8 @@ token.
 An access key is a credential the Broker issues for another service. A
 resolving service that receives one from a client asks the Broker whose it
 is, and applies its own rules to the answer. The Broker never accepts a raw
-access key as a credential. A trusted caller may vouch for a Broker-tools
-application key through the fingerprint path described below. The feature has
+access key as a credential. A trusted caller may forward a Broker-tools
+application key's fingerprint through the path described below. The feature has
 three parts: a username stored on each account, access key types with settings that say who may hold each,
 and the keys with their resolution route. All of it requires managed
 identity authority; configuration that defines a type, a `[usernames]`
@@ -1752,7 +1752,7 @@ chosen duration, or absent when every chosen type offers `"never"` and that
 is the requested lifetime. Application issuance instead uses the registration
 TTL and eligible type maxima described above.
 
-**Vouched application keys.** Fingerprint admission looks for an identity token
+**Forwarded application keys.** Fingerprint admission looks for an identity token
 first, and looks for an application key only if no identity token matches. A
 matching disabled identity token never falls back. Key admission and proof
 revalidation after waits both run the full current key evaluator and the same

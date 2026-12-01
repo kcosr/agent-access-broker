@@ -53,15 +53,15 @@ available and the configured namespace/credential-transport choices, never
 caller credentials. See [management API](http-api.md#administrator-identity-access-and-bindings).
 A person's [application access](applications.md) is administered beside these
 paths with the same Enabled and Read-only settings. Its Broker tokens are
-unaffected by identity-access pause. Its access keys, including vouched Broker
-access through a trusted caller, are inactive while paused and can work again
+unaffected by identity-access pause. Its access keys and Broker access through
+their forwarded fingerprints are inactive while paused and can work again
 on resume if otherwise active.
 
 ## Access path controls
 
 A human can reach Broker without a Broker token through these trusted-identity
 paths: the identity token (one per human, usable on HTTP, MCP and Git) and each
-username binding (any number, HTTP MCP only), or a vouched Broker-tools
+username binding (any number, HTTP MCP only), or a forwarded Broker-tools
 application key (HTTP and opted-in gateways, not HTTP MCP). Each path has its own controls:
 
 | Level | Control | Effect |
@@ -71,7 +71,7 @@ application key (HTTP and opted-in gateways, not HTTP MCP). Each path has its ow
 | Each username binding | **Read-only** | That binding can use only actions classified as reads |
 | Identity token | **Broker tools** | Off denies Broker fingerprint access and keeps the secret; resolving-service access is unchanged |
 | Identity token | **Read-only** | Broker fingerprint access can use only actions classified as reads; resolving-service access is unchanged |
-| Application access | **Enabled**, **Read-only** and current registration limits | Vouched keys require live access and carry its current contexts, services and effective read-only ceiling |
+| Application access | **Enabled**, **Read-only** and current registration limits | Forwarded keys require live access and carry its current contexts, services and effective read-only ceiling |
 
 New username and identity-token paths are enabled and not read-only until an administrator changes them.
 Upgrading keeps each existing binding's Enabled setting, enables existing
@@ -162,12 +162,12 @@ admitted after it commits; it does not cancel operations already admitted.
 
 Every managed human has one identity-access gate with a unique incarnation,
 positive version and pause state. **Pause identity access** blocks both trusted
-username and fingerprint access, including vouched application keys, without disabling sign-in or independently issued
+username and fingerprint access, including forwarded application keys, without disabling sign-in or independently issued
 Broker tokens. **Resume identity access** requires a new MCP initialization;
 old sessions do not regain authority. Principal disable blocks the principal's
 identity methods. A pause does not cancel operations already admitted.
 
-Vouched application keys have no HTTP MCP sessions. Each request checks the
+Forwarded application keys have no HTTP MCP sessions. Each request checks the
 current key state and the current application limits, and every revalidation
 after a wait runs the full active test again. A key that expires, loses its
 usable username or its last eligible type's validity is denied even when its
@@ -341,9 +341,9 @@ can suppress unrelated inherited credentials. Ordinary Broker-token Git helpers
 remain supported.
 
 A Broker-tools application key can use this same HTTP path when the ingress
-vouches for it, within its application's current limits. Pass the raw key to
-the resolving ingress, never as the CLI's Broker token. HTTP MCP refuses
-vouched keys; local stdio MCP uses the ordinary HTTP API. See
+forwards its fingerprint, within its application's current limits. Pass the raw
+key to the resolving ingress, never as the CLI's Broker token. HTTP MCP refuses
+forwarded keys; local stdio MCP uses the ordinary HTTP API. See
 [application key admission](applications.md#broker-tools-through-a-trusted-caller).
 
 Follow the [upgrade and rollback runbook](operator-guide.md#upgrade-and-rollback)

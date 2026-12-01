@@ -600,8 +600,9 @@ pub struct IdentitySourceAudit {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
-    /// The application and key vouched for by a trusted caller. Neither is a
-    /// credential; the fingerprint and private proof are never serialized.
+    /// The application and key identified by a trusted caller's forwarded
+    /// fingerprint. Neither is a credential; the fingerprint and private proof
+    /// are never serialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

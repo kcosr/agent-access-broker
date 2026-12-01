@@ -409,7 +409,7 @@ revokes a person's application-minted Broker tokens whenever their status become
 Disconnect, replacement code exchange, refresh-token revocation, access
 disable and removal end both kinds transactionally, before an access row is
 deleted. A read-only change ends Broker tokens only. Principal disable and
-identity-access pause make keys inactive without revoking them. Vouched key
+identity-access pause make keys inactive without revoking them. Forwarded key
 admission uses a read-only fingerprint lookup and rechecks complete active
 state and current limits when comparing its private proof after waits; it
 never writes usage and adds no membership renewal beyond the fingerprint path's.
@@ -1511,7 +1511,7 @@ credentials or their digests. Header-free direct requests omit it. Username
 `identitySource` uses `trusted_user`, with `namespace` and opaque `bindingId`
 metadata in the JSON record, independently of `callerId`. Username and
 fingerprint identity sources also carry `readOnlyAccess`, the admitted path's
-read-only setting, in the JSON record only. Vouched application keys use
+read-only setting, in the JSON record only. Forwarded application keys use
 `forwarded_application_key` with `applicationId` and `keyId`, and no token ID.
 Failed raw usernames, fingerprints,
 caller secrets and private session proofs are not recorded.

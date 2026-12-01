@@ -217,7 +217,7 @@ Fingerprint identity grants invocation and discovery access only. Each gateway,
 including Git and imported gateways, requires its own
 `allow_forwarded_identity = true` to accept token-free fingerprint identity;
 all gateways enforce supplied caller authentication regardless of that opt-in.
-HTTP MCP accepts identity-token fingerprints only and refuses vouched keys;
+HTTP MCP accepts identity-token fingerprints only and refuses forwarded keys;
 management refuses both. The resolution route's fingerprint form remains
 identity-token-only. Explicit invalid Basic credentials never fall back to
 forwarding, and the raw access key remains refused as a Broker credential.
@@ -239,7 +239,7 @@ uses source name/kind `trusted_user`, header `x-agent-access-user`, scheme
 the namespace and opaque binding ID. Username and fingerprint identity sources
 record `readOnlyAccess`, the admitted path's read-only setting. Ordinary tokens
 retain their token provenance and omit it.
-Vouched keys use source type/name `forwarded_application_key`, with
+Forwarded keys use source type/name `forwarded_application_key`, with
 `applicationId` and `keyId` and no token ID. Service, context and read-only
 refusals use `identityAccess` details and path-neutral wording.
 Caller trust does not confer client-address trust; `network.trusted_proxies` is

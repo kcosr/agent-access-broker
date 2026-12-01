@@ -429,8 +429,8 @@ self-service and of the agent-token issuance policy: the personal routes use
 never a bearer token.
 
 Application access keys are a separate kind with resolution admission of their
-own. A trusted caller may vouch for an active Broker-tools key through the
-existing fingerprint identity path; see [Usernames and access keys](#usernames-and-access-keys)
+own. A trusted caller may forward an active Broker-tools key's fingerprint
+through the fingerprint identity path; see [Usernames and access keys](#usernames-and-access-keys)
 and [Trusted managed human identity](#trusted-managed-human-identity). Raw keys
 never authenticate a Broker principal or caller directly.
 
@@ -1839,11 +1839,11 @@ version and limits digest. Match the supplied fingerprint first, then recheck
 full active state and compare proofs after waits. An unchanged request stays
 admissible; never replace it with a fresh identity after a changed proof.
 
-Vouched keys use identity source `forwarded_application_key`, with `applicationId`
+Forwarded keys use identity source `forwarded_application_key`, with `applicationId`
 and `keyId` and no token ID. Use path-neutral `identityAccess` details for service,
 context and read-only refusals. HTTP invocation and discovery accept the path;
 each gateway must opt in through its own `allow_forwarded_identity`. HTTP MCP
-and management routes refuse vouched keys. Preserve explicit-principal-credential
+and management routes refuse forwarded keys. Preserve explicit-principal-credential
 precedence and the existing caller capability, headers, routes and admission
 capacity. Identity-access pause affects keys but not application Broker tokens.
 
@@ -1856,7 +1856,7 @@ Refuse writes before credential, OAuth, scope or provider work; Git push is
 refused at receive-pack discovery and POST before the body is parsed, and the
 POST's unread body is only discarded. Carry the setting as serialized
 `identitySource.readOnlyAccess`. Username and identity-token settings never
-enter `token_scopes` or stored token caveats; vouched application keys also carry
+enter `token_scopes` or stored token caveats; forwarded application keys also carry
 the current application's complete synthetic caveats, including read-only. Browser sessions and issued Broker tokens do not inherit a login
 path's restriction. Issued agent tokens carry their own required `scopes.readOnly`
 Boolean; identity summaries expose it as `brokerToken.readOnly` only for an

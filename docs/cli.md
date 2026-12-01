@@ -853,7 +853,7 @@ command group:
 `update` requires at least one of `--enabled` and `--read-only`, each taking
 `true` or `false`. Every actual change, and `delete`, ends the application's
 Broker tokens. Keys end only when an update disables access, or on `delete`;
-read-only changes preserve keys and apply to subsequent vouched Broker requests.
+read-only changes preserve keys and apply to subsequent forwarded Broker requests.
 `list` reports the server's `liveTokenCount`: the sum of unrevoked, unexpired
 Broker tokens and application keys.
 Read the current version from `list` before

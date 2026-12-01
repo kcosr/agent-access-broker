@@ -50,7 +50,7 @@ application, not the person, receives the Broker tokens and keys. The person's o
 connected applications and its removal are likewise not gated by self-service.
 Administrators set an access's Enabled and Read-only settings and remove it;
 auditors read it; service policy managers have no access to it. An
-application's Broker tokens and vouched Broker requests act only within the
+application's Broker tokens and forwarded Broker requests act only within the
 person's invocation grants. Approval does not require a username; minting
 keys requires current key standing and eligible registered types.
 

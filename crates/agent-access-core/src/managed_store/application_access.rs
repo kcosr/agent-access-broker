@@ -1478,7 +1478,7 @@ fn mint_tx(
     })))
 }
 
-/// Limits shared by application Broker tokens and vouched application keys.
+/// Limits shared by application Broker tokens and forwarded application keys.
 pub(super) fn token_scopes(terms: &crate::ApplicationAccessTerms, access_read_only: bool) -> Value {
     let mut scopes = serde_json::json!({
         "readOnly": terms.read_only || access_read_only,

@@ -46,7 +46,7 @@ two [access key resources](#access-key-minting) returns an `aab_ak_` key for a
 resolving service. A key requires a usable username and at least one type the
 person is eligible for; approval itself does not. The raw key is never a
 Broker credential. A Broker-tools key also supports
-[vouched Broker access](#broker-tools-through-a-trusted-caller).
+[forwarded Broker access](#broker-tools-through-a-trusted-caller).
 
 ## Registering an application
 
@@ -76,8 +76,8 @@ no group setting:
 | Level | Effect |
 | --- | --- |
 | `none` | Nobody can connect, and existing refresh tokens mint nothing. |
-| `read_only` | Broker tokens and vouched Broker access are read-only. |
-| `read_write` | Broker tokens and vouched Broker access follow the person's grants, unless an administrator made that person's access read-only. |
+| `read_only` | Broker tokens and forwarded Broker access are read-only. |
+| `read_write` | Broker tokens and forwarded Broker access follow the person's grants, unless an administrator made that person's access read-only. |
 
 A changed registration applies at startup and at the reload that admits it.
 As soon as the new configuration is active, and before any further token is
@@ -92,7 +92,7 @@ longer mint:
 
 The same reconciliation ends application keys only when the registration is
 removed or its level becomes `none`. Changes to read-only, contexts, services
-or key types do not revoke keys: resolution and vouched admission read the
+or key types do not revoke keys: resolution and forwarded-key admission read the
 current settings. The reconciliation result and credential-ending audit
 records count ended Broker tokens **and** application keys in `revokedTokens`;
 `liveTokenCount` counts unrevoked, unexpired Broker tokens and application keys.
@@ -256,7 +256,7 @@ A refresh accepts exactly one fixed resource URI, read from metadata:
 | Resource | Use |
 | --- | --- |
 | `urn:agent-access-broker:access-key` | A key for a resolving service only |
-| `urn:agent-access-broker:access-key:broker-tools` | A key that a trusted caller may also vouch for at the Broker |
+| `urn:agent-access-broker:access-key:broker-tools` | A key whose fingerprint a trusted caller may also forward to the Broker |
 
 Success returns exactly `access_token`, `token_type` and `expires_in`, with
 status 200 and `Cache-Control: no-store`:
@@ -298,16 +298,16 @@ extends the key's own expiry. A key with no usable type is inactive.
 
 Only a key minted with the Broker-tools resource stores a fingerprint for the
 `X-AW-Identity-Token-SHA256` path. A caller with
-`allow_forwarded_identity` can vouch for its holder. Identity-token lookup
-has precedence; a matched but disabled identity token does not fall back to
-a key. The resolution route's fingerprint form reads identity tokens
+`allow_forwarded_identity` can forward its fingerprint to identify the holder.
+Identity-token lookup has precedence; a matched but disabled identity token
+does not fall back to a key. The resolution route's fingerprint form reads identity tokens
 only. The raw key is refused at every Broker credential boundary.
 
 Each request uses the same contexts, services and effective read-only limits
 as a Broker token minted for that access at that moment, through the
 invocation ceiling. The caller's execution context must be allowed. This
 applies to HTTP invocation and discovery and to each gateway whose own
-`allow_forwarded_identity` is enabled. HTTP MCP and management refuse vouched
+`allow_forwarded_identity` is enabled. HTTP MCP and management refuse forwarded
 keys; CLI and local stdio MCP can use the HTTP API through the trusted ingress.
 An explicit principal credential in a request keeps precedence.
 
@@ -398,9 +398,9 @@ indicates a client configuration problem.
 | Access disabled or removed by an administrator | Ended | Ended, before removal of the access row |
 | Registration removed or set to `none` | Ended by reconciliation | Ended by reconciliation; current lookup also refuses them |
 | Person disabled | Ended permanently | Inactive while disabled |
-| Identity access paused | Unaffected | Inactive, including vouched Broker access; usable again on resume if otherwise active |
-| Registration made read-only, or contexts/services changed | Reconciled against current terms | Not revoked; vouched requests use current limits |
-| Access read-only setting changed | All its live Broker tokens end | Not revoked; vouched requests use current limits |
+| Identity access paused | Unaffected | Inactive, including forwarded Broker access; usable again on resume if otherwise active |
+| Registration made read-only, or contexts/services changed | Reconciled against current terms | Not revoked; forwarded-key requests use current limits |
+| Access read-only setting changed | All its live Broker tokens end | Not revoked; forwarded-key requests use current limits |
 | Registration's key types or a type's maximum changed | Unaffected | Current types and deadlines apply at lookup |
 | Username changed or released | Unaffected | Inactive |
 | Client revokes one credential | That credential only | That credential only |

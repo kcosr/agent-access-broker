@@ -382,7 +382,7 @@ evidence it reports the window of the renewal it waited for:
 ```
 
 `readOnlyAccess` appears only for a [trusted fingerprint identity](managed-identity.md),
-the attested path REST accepts, including a vouched application key. `true` means the path is
+the attested path REST accepts, including a forwarded application key. `true` means the path is
 [read-only](managed-identity.md#read-only-paths): discovery lists only actions
 classified as reads, and a write returns 403 `service_action_denied` with reason
 `identity access is read-only`. Issued Broker tokens, browser sessions and other

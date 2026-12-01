@@ -234,8 +234,8 @@ a person approved:
 Expected result: every actual settings change ends the application's Broker
 tokens and advances the row's version; connecting and disconnecting do not.
 Disabling or removing access also ends its keys. Changing **Read-only** keeps
-keys and applies the current ceiling to vouched Broker requests. Identity-access
-pause stops keys and vouched access, but not application Broker tokens. If another administrator
+keys and applies the current ceiling to forwarded Broker requests. Identity-access
+pause stops keys and forwarded-key access, but not application Broker tokens. If another administrator
 changed the row first, the portal refreshes it and asks you to repeat the
 change. Auditors see the same rows without controls. Application tokens are not
 listed on the person's **Tokens** tab; the row counts unrevoked, unexpired

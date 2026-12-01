@@ -366,7 +366,7 @@ agent-access admin principals application-access update alice ACCESS_ID --enable
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
 
-- **Read-only** limits the application's Broker tokens and vouched Broker access to actions
+- **Read-only** limits the application's Broker tokens and forwarded Broker access to actions
   classified as reads, even when the application's level is `read_write`.
 - **Enabled** off stops the application for this person: it can no longer
   refresh, and the person cannot connect it again until you enable it.
@@ -375,8 +375,8 @@ agent-access admin principals application-access delete alice ACCESS_ID --expect
 
 Every actual settings change ends the application's live Broker tokens for
 that person. Disabling or removing the access also ends its keys; a read-only
-change preserves keys, and vouched Broker requests use the current setting.
-Pausing the person's identity access stops keys and vouched access while
+change preserves keys, and forwarded Broker requests use the current setting.
+Pausing the person's identity access stops keys and forwarded-key access while
 paused, without affecting application Broker tokens. A person can remove their own access under
 **Account > Applications**, with or without self-service, and the application
 can end it, but neither lifts your restriction: a disabled or read-only access
@@ -397,7 +397,7 @@ When the operator has configured [access key types](configuration.md#access-key-
 a trusted caller with the resolution capability can ask the Broker whose
 [access key](http-api.md#access-key-resolution) a value is. An access
 key is for that service; the Broker never accepts one as a credential. A trusted
-ingress may vouch for an application's Broker-tools key; see
+ingress may forward an application's Broker-tools key fingerprint; see
 [applications](applications.md#broker-tools-through-a-trusted-caller). A
 person is known there by the username on their account, a service
 account by its principal ID. You administer names, decide who may hold each

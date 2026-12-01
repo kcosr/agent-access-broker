@@ -16,11 +16,11 @@ The shared identity-access gate controls fingerprint Git access. Identity-token 
 disables that token's fingerprint, while shared pause also blocks the human's username MCP
 bindings. Disabling the human's identity token denies its fingerprint like an
 unknown one (401 `gateway_auth_invalid`) and keeps the secret.
-An opted-in gateway also admits a vouched Broker-tools application key. It
+An opted-in gateway also admits a forwarded Broker-tools application key. It
 rechecks full key activity and current application contexts, services and
 read-only limits at admission and after waits. Shared pause stops that path;
 changing the separate identity-token inventory does not. See
-[vouched application keys](applications.md#broker-tools-through-a-trusted-caller).
+[forwarded application keys](applications.md#broker-tools-through-a-trusted-caller).
 A [read-only identity path](managed-identity.md#read-only-paths) can fetch
 (`repo.fetch` is classified as a read) but cannot push: `repo.push` is a write,
 so both the receive-pack discovery GET and the receive-pack POST return 403

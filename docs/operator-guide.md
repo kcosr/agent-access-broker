@@ -2301,7 +2301,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `execution_context_required` | Asserted callers must supply their approved context. Header-free direct clients need a configured `default_context`; asserted callers never inherit it. |
 | `execution_context_invalid` | Check duplicate, malformed, or globally unknown context values. Fixed callers must omit context headers; asserted ingress must replace client values with one approved slug. |
 | `execution_context_denied` | The context is outside the caller allowlist, token caveat, or matching grant. Issue a correctly narrowed token only after the principal has an active grant for that context. |
-| `service_action_denied` with reason `identity access is read-only` | The request came through a read-only username binding, identity token or vouched application access and the action is classified as a write. Grants are not the cause. If the path must allow writes, an administrator clears its Read-only setting. For vouched application access, the registration's `connect = "read_only"` also imposes this limit; lifting it requires an operator configuration change. Imported actions count as writes until reviewed as reads. |
+| `service_action_denied` with reason `identity access is read-only` | The request came through a read-only username binding, identity token or forwarded-key access and the action is classified as a write. Grants are not the cause. If the path must allow writes, an administrator clears its Read-only setting. For forwarded-key access, the registration's `connect = "read_only"` also imposes this limit; lifting it requires an operator configuration change. Imported actions count as writes until reviewed as reads. |
 | `right_missing` | Review the classless static credential right for the exact principal and credential connection (credential name `default`), including expiry/revocation. Ordinary managed connection-token routes use `user_manage`/browser authority and per-user policy visibility. OAuth connect/reconnect uses a matching active `per_user` grant and a credential connection with OAuth instead of credential rights. Administrative credential routes use the administrator role separately. See [credential-right setup](administrator-guide.md#grant-personal-credential-rights). |
 | `scope_unresolved` | Check provider input, locators, and scope resolvers. The broker could not derive an authorized resource scope. |
 | `mutation_verification_failed` | A GitLab review write may already have applied, but readback could not prove the final state. Do not retry automatically; refresh through the safe result locators and reconcile first. |
@@ -2770,7 +2770,7 @@ loaded with their client secrets at startup and reload.
   `/.well-known/oauth-authorization-server`.
 - Set `access_key_types` to the configured types the application's keys may
   carry (at most 16 distinct IDs). The current eligible subset is evaluated
-  on every resolution and vouched Broker request. No types means no key
+  on every resolution and forwarded Broker request. No types means no key
   issuance. The type's `self_service` setting does not limit application minting;
   its maximum lifetime does. Application IDs cannot start with `aab_`.
 - To rotate a secret, replace the file and reload; the old secret stops
@@ -2784,7 +2784,7 @@ loaded with their client secrets at startup and reload.
   Broker tokens; changing `allowed_execution_contexts` or `allowed_services`
   ends Broker tokens minted with the previous lists. Clients obtain new tokens
   at their next request with their existing refresh tokens. These changes
-  preserve keys, and vouched requests use the current limits. Type changes
+  preserve keys, and forwarded-key requests use the current limits. Type changes
   preserve keys too: resolution uses the current eligible types and deadlines.
   Each reload or startup that ended credentials writes one
   `applications.tokens.reconciled` audit record per application; its

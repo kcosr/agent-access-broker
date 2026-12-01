@@ -124,7 +124,7 @@ impl AttestedIdentityProof {
             if expected == fingerprint)
     }
 
-    /// Non-secret attribution for a vouched application key.
+    /// Non-secret attribution for a forwarded application key.
     pub(crate) fn application_key(&self) -> Option<(&str, &str)> {
         match &self.kind {
             AttestedIdentityKind::ApplicationKey {

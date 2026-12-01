@@ -1,4 +1,4 @@
-//! Application keys vouched for through the existing trusted fingerprint path.
+//! Application keys identified through the trusted fingerprint forwarding path.
 use super::*;
 
 pub(super) fn resolve(

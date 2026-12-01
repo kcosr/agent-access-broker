@@ -288,9 +288,9 @@ All notable changes to this project are documented in this file.
 - **Registered applications can mint short-lived access keys and inspect or
   revoke their own keys and Broker tokens.** Registration `access_key_types`
   controls the currently eligible types; consent displays them. Broker-tools
-  keys support trusted fingerprint vouching for HTTP invocation, discovery
+  keys support trusted fingerprint forwarding for HTTP invocation, discovery
   and opted-in gateways within current application limits. Raw keys remain
-  refused as Broker credentials; HTTP MCP and management refuse vouched keys.
+  refused as Broker credentials; HTTP MCP and management refuse forwarded keys.
   See [application access](docs/applications.md) for resources, caps, status
   and lifecycle.
 

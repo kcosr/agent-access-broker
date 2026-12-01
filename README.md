@@ -72,8 +72,8 @@ The broker can also vouch for people to another service. An administrator
 lets accounts hold access keys of configured types; a service that receives
 one asks the broker whose it is and applies its own rules. The broker never
 accepts a raw access key as a credential. Registered applications can also
-obtain keys, including keys a trusted ingress can vouch for within the
-application's Broker limits. See
+obtain keys, including keys whose fingerprints a trusted ingress can forward
+for Broker access within the application's limits. See
 [usernames and access keys](docs/administrator-guide.md#usernames-and-access-keys).
 
 The broker governs requests sent through it. Network controls establish whether

@@ -26,7 +26,7 @@ fn lookup(
 }
 
 #[test]
-fn vouched_application_proofs_have_current_mint_limits_and_write_nothing() {
+fn forwarded_application_proofs_have_current_mint_limits_and_write_nothing() {
     let (_temp, store, connection) = key_fixture();
     let minted = tools_key(&store, &connection);
     let key_before = stored_key(&store, &minted);

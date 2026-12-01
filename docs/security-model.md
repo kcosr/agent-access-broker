@@ -451,13 +451,13 @@ bindings and paused or inactive humans share a generic denial. Identity-access
 pause controls both username and fingerprint methods, separately from issued
 tokens and browser login.
 
-The fingerprint path also accepts a vouched Broker-tools application key,
+The fingerprint path also accepts a forwarded Broker-tools application key,
 after identity-token lookup finds no matching row. It uses the complete key
 active test and the application's current contexts, services and read-only
 limits at admission and again when comparing its private proof after waits.
 This applies to HTTP invocation/discovery and each opted-in gateway, never
 HTTP MCP or management. A matching disabled identity token does not fall
-back to a key. Pause stops vouched keys but not application Broker tokens.
+back to a key. Pause stops forwarded keys but not application Broker tokens.
 
 Each username binding and each human's identity token can also be disabled or
 made [read-only](managed-identity.md#read-only-paths). A disabled identity token
@@ -1082,9 +1082,9 @@ on the following.
 Broker; an access key authenticates to a resolving service. The Broker
 refuses an access key as a credential on every path of its own, and a Broker
 token is not an access key. A trusted caller with a separate forwarding
-capability may vouch for a Broker-tools application's key holder using the
-stored fingerprint path. Possessing the raw key alone never authenticates a
-request directly to the Broker.
+capability may forward a Broker-tools application's key fingerprint to identify
+its holder through the stored fingerprint path. Possessing the raw key alone
+never authenticates a request directly to the Broker.
 
 **What the resolving service is trusted with.** It holds a trusted-caller
 credential with the resolution capability, which lets it ask whose key a
