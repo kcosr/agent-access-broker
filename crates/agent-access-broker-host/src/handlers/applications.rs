@@ -13,11 +13,11 @@ use crate::ingress::source::auth_source_key;
 use crate::observability;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
-    APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE,
+    APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE, AccessKeyTypes,
     ApplicationAuthorizationParameters, ApplicationGrant, ApplicationGrantRefusal,
-    ApplicationGrantRefused, ApplicationRegistration, ApplicationRevocation, ApplicationTokenMint,
-    AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication, SourceContext,
-    is_valid_application_code_challenge,
+    ApplicationGrantRefused, ApplicationMint, ApplicationRegistration, ApplicationRevocation,
+    ApplicationTokenTarget, AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication,
+    SourceContext, is_valid_application_code_challenge,
 };
 use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
 use axum::body::Bytes;
@@ -654,6 +654,16 @@ pub(crate) async fn token(
     };
     let presented = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
+            if form.contains_key("resource") {
+                return request
+                    .refuse(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "resource_on_code_exchange",
+                        Some("authorization_code"),
+                    )
+                    .await;
+            }
             match (
                 request.field("code"),
                 request.field("redirect_uri"),
@@ -712,6 +722,25 @@ pub(crate) async fn token(
         Presented::Code(..) => "authorization_code",
         Presented::Refresh(_) => "refresh_token",
     };
+    let target = match form.get("resource").map(String::as_str) {
+        None => ApplicationTokenTarget::Broker,
+        Some(APPLICATION_ACCESS_KEY_RESOURCE) => ApplicationTokenTarget::AccessKey {
+            broker_tools: false,
+        },
+        Some(APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE) => {
+            ApplicationTokenTarget::AccessKey { broker_tools: true }
+        }
+        Some(_) => {
+            return request
+                .refuse(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_target",
+                    "resource_invalid",
+                    Some(grant_type),
+                )
+                .await;
+        }
+    };
     let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
         return request
             .refuse(
@@ -723,19 +752,33 @@ pub(crate) async fn token(
             .await;
     };
     let application_id = request.application.id().to_string();
-    committed_application_mint(state, request, grant_type, move |store, registration| {
-        let grant = match &presented {
-            Presented::Code(code, redirect_uri, code_verifier) => {
-                ApplicationGrant::AuthorizationCode {
-                    code,
-                    redirect_uri,
-                    code_verifier,
+    committed_application_mint(
+        state,
+        request,
+        grant_type,
+        move |store, registration, access_key_types| {
+            let grant = match &presented {
+                Presented::Code(code, redirect_uri, code_verifier) => {
+                    ApplicationGrant::AuthorizationCode {
+                        code,
+                        redirect_uri,
+                        code_verifier,
+                    }
                 }
-            }
-            Presented::Refresh(refresh_token) => ApplicationGrant::RefreshToken { refresh_token },
-        };
-        store.mint_application_token(&hasher, &application_id, registration, grant)
-    })
+                Presented::Refresh(refresh_token) => ApplicationGrant::RefreshToken {
+                    refresh_token,
+                    target,
+                },
+            };
+            store.mint_application_token(
+                &hasher,
+                &application_id,
+                registration,
+                access_key_types,
+                grant,
+            )
+        },
+    )
     .await
 }
 
@@ -752,8 +795,9 @@ where
     F: FnOnce(
             &ManagedStore,
             Option<&ApplicationRegistration>,
+            &AccessKeyTypes,
         )
-            -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError>
+            -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError>
         + Send
         + 'static,
 {
@@ -768,21 +812,53 @@ where
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
                     let registration = runtime.applications().registration(&store_application);
-                    mint(store, registration.as_ref())
+                    mint(store, registration.as_ref(), runtime.access_key_types())
                 })
                 .await;
             match outcome {
                 Ok(Ok(minted)) => {
-                    let details = json!({
-                        "applicationId": application_id,
-                        "grantType": grant_type,
-                        "accessId": minted.access.access_id,
-                        "tokenId": minted.record.token_id,
-                        "tokenClass": "agent_invoke",
-                        "expiresAt": minted.record.expires_at,
-                        "boundary": minted.record.scopes,
-                        "replacedTokens": minted.replaced_tokens,
-                    });
+                    let (principal, details, body) = match minted {
+                        ApplicationMint::Broker(minted) => {
+                            let details = json!({
+                                "applicationId": application_id,
+                                "grantType": grant_type,
+                                "accessId": minted.access.access_id,
+                                "tokenId": minted.record.token_id,
+                                "tokenClass": "agent_invoke",
+                                "expiresAt": minted.record.expires_at,
+                                "boundary": minted.record.scopes,
+                                "replacedTokens": minted.replaced_tokens,
+                            });
+                            let mut body = json!({
+                                "access_token": minted.token,
+                                "token_type": "Bearer",
+                                "expires_in": minted.expires_in_seconds,
+                                "principal_id": minted.record.principal_id,
+                                "principal_name": minted.principal_name,
+                                "read_only": minted.read_only,
+                            });
+                            if let Some(refresh_token) = minted.refresh_token {
+                                body["refresh_token"] = json!(refresh_token);
+                            }
+                            (minted.record.principal_id, details, body)
+                        }
+                        ApplicationMint::AccessKey(minted) => {
+                            let details = json!({
+                                "applicationId": application_id,
+                                "grantType": grant_type,
+                                "accessId": minted.access.access_id,
+                                "keyId": minted.issued.record.key_id,
+                                "origin": "application",
+                                "expiresAt": minted.issued.record.expires_at,
+                            });
+                            let body = json!({
+                                "access_token": minted.issued.key,
+                                "token_type": "Bearer",
+                                "expires_in": minted.expires_in_seconds,
+                            });
+                            (minted.issued.record.principal_id, details, body)
+                        }
+                    };
                     if append_audit(
                         &request.snapshot,
                         AuditEvent {
@@ -790,7 +866,7 @@ where
                             broker_request_id: &request.broker_request_id,
                             source: &request.source,
                             action: APPLICATIONS_TOKEN_ISSUED,
-                            principal: Some(&minted.record.principal_id),
+                            principal: Some(&principal),
                             decision: Decision::Allow,
                             reason_code: None,
                             details,
@@ -811,17 +887,6 @@ where
                         return protocol_error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
                     }
                     observability::record_decision(Decision::Allow.as_str());
-                    let mut body = json!({
-                        "access_token": minted.token,
-                        "token_type": "Bearer",
-                        "expires_in": minted.expires_in_seconds,
-                        "principal_id": minted.record.principal_id,
-                        "principal_name": minted.principal_name,
-                        "read_only": minted.read_only,
-                    });
-                    if let Some(refresh_token) = &minted.refresh_token {
-                        body["refresh_token"] = json!(refresh_token);
-                    }
                     protocol_json(StatusCode::OK, body)
                 }
                 Ok(Err(refused)) => {
@@ -845,11 +910,23 @@ where
                         },
                     )
                     .await;
-                    if refused.refusal == ApplicationGrantRefusal::TokenLimit {
-                        protocol_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
-                    } else {
-                        protocol_error(StatusCode::BAD_REQUEST, "invalid_grant")
-                    }
+                    let (status, error) = match refused.refusal {
+                        ApplicationGrantRefusal::TokenLimit => {
+                            (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+                        }
+                        ApplicationGrantRefusal::AccessKeyLimit => {
+                            (StatusCode::TOO_MANY_REQUESTS, "token_limit")
+                        }
+                        ApplicationGrantRefusal::AccessKeyTypesMissing => {
+                            (StatusCode::BAD_REQUEST, "invalid_target")
+                        }
+                        ApplicationGrantRefusal::AccessKeyStanding
+                        | ApplicationGrantRefusal::AccessKeyNotEligible => {
+                            (StatusCode::BAD_REQUEST, "access_denied")
+                        }
+                        _ => (StatusCode::BAD_REQUEST, "invalid_grant"),
+                    };
+                    protocol_error(status, error)
                 }
                 Err(error) => {
                     tracing::warn!(

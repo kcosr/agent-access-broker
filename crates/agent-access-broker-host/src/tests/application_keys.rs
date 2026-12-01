@@ -1,0 +1,209 @@
+use super::*;
+use agent_access_core::{
+    APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE,
+    AccessKeyTypeConfig, ApplicationGrant, ApplicationTokenTarget,
+};
+
+async fn key_apps() -> Apps {
+    let apps = apps_fixture_with(
+        ApplicationConnectLevel::ReadWrite,
+        test_limits(),
+        |config| {
+            config.identity.sources[0].header = "Authorization".into();
+            config.access_key_types.insert(
+                "inference".into(),
+                AccessKeyTypeConfig {
+                    display_name: "Model inference".into(),
+                    description: None,
+                    lifetime_options: vec!["30m".into(), "2h".into()],
+                    default_lifetime: "30m".into(),
+                    self_service: false,
+                },
+            );
+            config.applications.get_mut(APP).unwrap().access_key_types = vec!["inference".into()];
+        },
+    )
+    .await;
+    let store = apps.store();
+    store
+        .set_account_username("alice", "alice", "admin")
+        .unwrap()
+        .unwrap();
+    super::super::access_key_resolve::allow_access_key_types(
+        &store,
+        &apps.fixture.state.current().runtime,
+        "alice",
+        &["inference"],
+    );
+    apps
+}
+
+async fn mint_key(apps: &Apps, refresh: &str, resource: &str) -> (StatusCode, Value) {
+    apps.token(&format!(
+        "grant_type=refresh_token&refresh_token={refresh}&resource={resource}"
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn resource_refresh_returns_only_the_key_fields_and_never_a_broker_credential() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    for resource in [
+        APPLICATION_ACCESS_KEY_RESOURCE,
+        APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
+    ] {
+        let (status, body) = mint_key(&apps, refresh, resource).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let key = body["access_token"].as_str().unwrap();
+        assert!(agent_access_core::is_access_key(key));
+        assert_eq!(
+            body,
+            json!({"access_token": key, "token_type": "Bearer", "expires_in": 7200})
+        );
+        assert_eq!(apps.invoke(key).await, StatusCode::UNAUTHORIZED);
+        let audit = application_audit(&apps, "applications.token.issued");
+        assert_eq!(audit.last().unwrap()["origin"], "application");
+        assert!(
+            audit.last().unwrap()["keyId"]
+                .as_str()
+                .unwrap()
+                .starts_with("ak_")
+        );
+        let output = serde_json::to_string(&read_audit_records(&apps.fixture.audit_path)).unwrap();
+        assert!(!output.contains(key));
+        assert!(!output.contains(&format!("sha256:{:x}", Sha256::digest(key.as_bytes()))));
+    }
+    let (status, body) = apps.refresh(refresh).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["access_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("aab_ai_")
+    );
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
+}
+
+#[tokio::test]
+async fn resource_form_checks_precede_refresh_validity_and_use_fixed_protocol_errors() {
+    let apps = key_apps().await;
+    let code = apps.approve().await;
+    let request = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri={REDIRECT}&code_verifier={VERIFIER}"
+    );
+    for resource in [APPLICATION_ACCESS_KEY_RESOURCE, "", "unknown"] {
+        assert_eq!(
+            apps.token(&format!("{request}&resource={resource}")).await,
+            (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}))
+        );
+    }
+    // The invalid form never consumed the code.
+    let (status, connected) = apps.exchange(&code).await;
+    assert_eq!(status, StatusCode::OK);
+    for resource in ["", "unknown"] {
+        assert_eq!(
+            mint_key(&apps, "unknown", resource).await,
+            (StatusCode::BAD_REQUEST, json!({"error": "invalid_target"}))
+        );
+    }
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    assert_eq!(apps.token(&format!("grant_type=refresh_token&refresh_token={refresh}&resource={APPLICATION_ACCESS_KEY_RESOURCE}&resource={APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE}")).await,
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"})));
+    assert_eq!(
+        mint_key(&apps, "unknown", APPLICATION_ACCESS_KEY_RESOURCE).await,
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"}))
+    );
+    assert_eq!(
+        apps.token(&format!(
+            "grant_type=refresh_token&resource={APPLICATION_ACCESS_KEY_RESOURCE}"
+        ))
+        .await,
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"}))
+    );
+}
+
+#[tokio::test]
+async fn key_mint_standing_and_type_refusals_are_distinct_from_a_disabled_person() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let store = apps.store();
+    let version = store.identity_access("alice").unwrap().version;
+    store
+        .set_identity_access_paused("alice", true, version, "admin")
+        .unwrap();
+    assert_eq!(
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
+        (StatusCode::BAD_REQUEST, json!({"error": "access_denied"}))
+    );
+    assert_eq!(apps.refresh(refresh).await.0, StatusCode::OK);
+    store.set_principal_enabled("alice", false).unwrap();
+    assert_eq!(
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_grant"}))
+    );
+    store.set_principal_enabled("alice", true).unwrap();
+    let version = store.identity_access("alice").unwrap().version;
+    store
+        .set_identity_access_paused("alice", false, version, "admin")
+        .unwrap();
+    super::super::access_key_resolve::allow_access_key_types(
+        &store,
+        &apps.fixture.state.current().runtime,
+        "alice",
+        &[],
+    );
+    assert_eq!(
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
+        (StatusCode::BAD_REQUEST, json!({"error": "access_denied"}))
+    );
+
+    let no_types = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
+    let connected = no_types.connect().await;
+    assert_eq!(
+        mint_key(
+            &no_types,
+            connected["refresh_token"].as_str().unwrap(),
+            APPLICATION_ACCESS_KEY_RESOURCE
+        )
+        .await,
+        (StatusCode::BAD_REQUEST, json!({"error": "invalid_target"}))
+    );
+}
+
+#[tokio::test]
+async fn full_key_cap_is_429_token_limit_and_broker_refresh_still_works() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let snapshot = apps.fixture.state.current();
+    let store = apps.store();
+    let registration = snapshot.runtime.applications().registration(APP);
+    for _ in 0..256 {
+        store
+            .mint_application_token(
+                snapshot.runtime.broker_token_hasher().unwrap(),
+                APP,
+                registration.as_ref(),
+                snapshot.runtime.access_key_types(),
+                ApplicationGrant::RefreshToken {
+                    refresh_token: refresh,
+                    target: ApplicationTokenTarget::AccessKey {
+                        broker_tools: false,
+                    },
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await,
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "token_limit"})
+        )
+    );
+    assert_eq!(apps.refresh(refresh).await.0, StatusCode::OK);
+}

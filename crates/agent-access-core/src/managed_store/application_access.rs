@@ -3,7 +3,7 @@
 //! tokens minted through it. Raw request IDs, codes, verifiers and refresh
 //! tokens are never stored and never reach errors or `Debug` output.
 use super::*;
-use crate::ApplicationRegistration;
+use crate::{AccessKeyTypes, AccountUsernamePolicy, ApplicationRegistration};
 use sha2::Digest;
 
 /// How long a pending authorization request can be approved.
@@ -135,7 +135,15 @@ pub enum ApplicationGrant<'a> {
     },
     RefreshToken {
         refresh_token: &'a str,
+        target: ApplicationTokenTarget,
     },
+}
+
+/// The token selected by an application's refresh request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationTokenTarget {
+    Broker,
+    AccessKey { broker_tools: bool },
 }
 
 impl ApplicationGrant<'_> {
@@ -147,8 +155,8 @@ impl ApplicationGrant<'_> {
     }
 }
 
-/// Why a grant mints nothing. Every variant except `TokenLimit` is the
-/// protocol's `invalid_grant`.
+/// Why a grant mints nothing. Key target, standing and cap refusals are
+/// distinct from an invalid refresh token or access.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationGrantRefusal {
@@ -163,6 +171,10 @@ pub enum ApplicationGrantRefusal {
     RefreshTokenIdle,
     /// The access already holds the most live tokens it may.
     TokenLimit,
+    AccessKeyTypesMissing,
+    AccessKeyStanding,
+    AccessKeyNotEligible,
+    AccessKeyLimit,
 }
 
 impl ApplicationGrantRefusal {
@@ -174,6 +186,10 @@ impl ApplicationGrantRefusal {
             Self::PrincipalUnavailable => "principal_unavailable",
             Self::RefreshTokenIdle => "refresh_token_idle",
             Self::TokenLimit => "token_limit",
+            Self::AccessKeyTypesMissing => "access_key_types_missing",
+            Self::AccessKeyStanding => "access_key_standing",
+            Self::AccessKeyNotEligible => "access_key_not_eligible",
+            Self::AccessKeyLimit => "access_key_limit",
         }
     }
 }
@@ -198,6 +214,21 @@ pub struct ApplicationTokenMint {
     pub expires_in_seconds: u64,
     /// Earlier tokens of the access that a code exchange ended.
     pub replaced_tokens: u64,
+}
+
+/// One refresh-minted application key. Its types are read from registration,
+/// never persisted as key type links.
+#[derive(Debug, Clone)]
+pub struct ApplicationAccessKeyMint {
+    pub issued: IssuedAccessKey,
+    pub access: ApplicationAccessRecord,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApplicationMint {
+    Broker(ApplicationTokenMint),
+    AccessKey(ApplicationAccessKeyMint),
 }
 
 impl std::fmt::Debug for ApplicationTokenMint {
@@ -689,10 +720,12 @@ impl ManagedStore {
         hasher: &BrokerTokenHasher,
         application_id: &str,
         registration: Option<&ApplicationRegistration>,
+        access_key_types: &AccessKeyTypes,
         grant: ApplicationGrant<'_>,
-    ) -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError> {
+    ) -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError> {
         validate_application_id(application_id)?;
         let now = Utc::now();
+        let usernames = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -700,7 +733,18 @@ impl ManagedStore {
         purge(&tx, now)?;
         let registration =
             registration.filter(|registration| registration.application_id == application_id);
-        let outcome = mint_tx(&tx, hasher, application_id, registration, grant, now)?;
+        let outcome = mint_tx(
+            &tx,
+            hasher,
+            application_id,
+            MintConfig {
+                registration,
+                access_key_types,
+                usernames: &usernames,
+            },
+            grant,
+            now,
+        )?;
         // A refusal still commits the code's consumption and retention.
         tx.commit().map_err(sql_unavailable)?;
         Ok(outcome)
@@ -1066,14 +1110,21 @@ fn pending_request(
     })
 }
 
+struct MintConfig<'a> {
+    registration: Option<&'a ApplicationRegistration>,
+    access_key_types: &'a AccessKeyTypes,
+    usernames: &'a AccountUsernamePolicy,
+}
+
 fn mint_tx(
     tx: &rusqlite::Transaction<'_>,
     hasher: &BrokerTokenHasher,
     application_id: &str,
-    registration: Option<&ApplicationRegistration>,
+    config: MintConfig<'_>,
     grant: ApplicationGrant<'_>,
     now: DateTime<Utc>,
-) -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError> {
+) -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError> {
+    let registration = config.registration;
     let current = normalized_timestamp(now);
     let refused = |refusal, access: Option<&ApplicationAccessRecord>| {
         Ok(Err(ApplicationGrantRefused {
@@ -1119,7 +1170,7 @@ fn mint_tx(
             }
             access
         }
-        ApplicationGrant::RefreshToken { refresh_token } => {
+        ApplicationGrant::RefreshToken { refresh_token, .. } => {
             if !valid_application_secret(REFRESH_TOKEN_PREFIX, refresh_token) {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             }
@@ -1162,6 +1213,34 @@ fn mint_tx(
         {
             return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
         }
+    }
+    if let ApplicationGrant::RefreshToken {
+        target: ApplicationTokenTarget::AccessKey { broker_tools },
+        ..
+    } = grant
+    {
+        let minted = access_keys::mint_application_key(
+            tx,
+            hasher,
+            config.usernames,
+            config.access_key_types,
+            access_keys::ApplicationKeyRequest {
+                access: &access,
+                terms,
+                broker_tools,
+            },
+            now,
+        )?;
+        let minted = match minted {
+            Ok(minted) => minted,
+            Err(refusal) => return refused(refusal, Some(&access)),
+        };
+        tx.execute(
+            "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
+            params![access.access_id, current],
+        )
+        .map_err(sql_unavailable)?;
+        return Ok(Ok(ApplicationMint::AccessKey(minted)));
     }
     // A redeemed code is the new grant: it ends the previous refresh token
     // (replaced below), the tokens minted through it and every other code
@@ -1237,7 +1316,7 @@ fn mint_tx(
     };
     let access = access_by(tx, "a.access_id", &access.access_id, &current)?
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)?;
-    Ok(Ok(ApplicationTokenMint {
+    Ok(Ok(ApplicationMint::Broker(ApplicationTokenMint {
         token,
         record: broker_token_by_id(tx, &token_id)?,
         refresh_token,
@@ -1249,7 +1328,7 @@ fn mint_tx(
         read_only,
         expires_in_seconds: terms.access_token_ttl_seconds,
         replaced_tokens,
-    }))
+    })))
 }
 
 /// The name an application shows for the person: their display name, at most

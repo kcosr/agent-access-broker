@@ -3,6 +3,9 @@ use crate::ApplicationAccessTerms;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[path = "application_access_key_tests.rs"]
+mod keys;
+
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
 const VERIFIER: &str = "verifier-verifier-verifier-verifier-verifier-0123";
@@ -154,8 +157,18 @@ fn mint(
     grant: ApplicationGrant<'_>,
 ) -> Result<ApplicationTokenMint, ApplicationGrantRefused> {
     store
-        .mint_application_token(&hasher(), APP, registration, grant)
+        .mint_application_token(
+            &hasher(),
+            APP,
+            registration,
+            &AccessKeyTypes::default(),
+            grant,
+        )
         .unwrap()
+        .map(|minted| match minted {
+            ApplicationMint::Broker(minted) => minted,
+            ApplicationMint::AccessKey(_) => panic!("expected a Broker token"),
+        })
 }
 
 /// Connects `who` and returns the first mint, which carries the refresh token.
@@ -177,12 +190,15 @@ fn refresh(
     mint(
         store,
         registration,
-        ApplicationGrant::RefreshToken { refresh_token },
+        ApplicationGrant::RefreshToken {
+            refresh_token,
+            target: ApplicationTokenTarget::Broker,
+        },
     )
 }
 
-fn refusal(
-    result: Result<ApplicationTokenMint, ApplicationGrantRefused>,
+fn refusal<T: std::fmt::Debug>(
+    result: Result<T, ApplicationGrantRefused>,
 ) -> ApplicationGrantRefusal {
     result.unwrap_err().refusal
 }
@@ -384,6 +400,7 @@ fn a_code_is_consumed_by_its_first_presentation_whatever_the_outcome() {
                     application_id: application.into(),
                     ..registration(false)
                 }),
+                &AccessKeyTypes::default(),
                 ApplicationGrant::AuthorizationCode {
                     code: &code,
                     redirect_uri,

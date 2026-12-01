@@ -9,6 +9,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
+#[path = "application_keys.rs"]
+mod keys;
+
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
 const SECRET: &str = "example-runner-client-secret-0123456789";
@@ -54,7 +57,6 @@ async fn apps_fixture_with(
     let captured = Arc::new(std::sync::Mutex::new(None));
     let capture = captured.clone();
     let fixture = browser_rate_fixture_with(limits, move |config| {
-        configure(config);
         config
             .credentials
             .service
@@ -64,6 +66,7 @@ async fn apps_fixture_with(
         config
             .applications
             .insert(APP.into(), application(connect, &secret_path));
+        configure(config);
         *capture.lock().unwrap() = Some(config.clone());
     })
     .await;
@@ -1699,15 +1702,17 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
         state.clone(),
         request,
         "refresh_token",
-        move |store, registration| {
+        move |store, registration, access_key_types| {
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             store.mint_application_token(
                 &mint_hasher,
                 APP,
                 registration,
+                access_key_types,
                 ApplicationGrant::RefreshToken {
                     refresh_token: &mint_refresh,
+                    target: agent_access_core::ApplicationTokenTarget::Broker,
                 },
             )
         },

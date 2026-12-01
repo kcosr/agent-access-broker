@@ -20,6 +20,8 @@ pub const ACCESS_KEY_LAST_USED_INTERVAL_SECONDS: i64 = 5 * 60;
 pub const ACCESS_KEY_NAME_MAX_BYTES: usize = 128;
 /// Unrevoked, unexpired keys one account may hold, across all origins.
 pub const ACCESS_KEY_MAX_LIVE_PER_ACCOUNT: usize = 100;
+/// Unexpired, unrevoked application keys one application access may hold.
+pub const APPLICATION_ACCESS_MAX_LIVE_KEYS: u64 = 256;
 /// Maximum records evaluated by one page; one extra row detects continuation.
 pub const ACCESS_KEY_LIST_MAX_RECORDS: usize = 200;
 /// Groups a resolution may return.
@@ -89,8 +91,7 @@ pub enum AccessKeyOrigin {
     /// An administrator issued it for its owner, a person or a service
     /// account.
     Administrator,
-    /// A registered application minted it for a person. No operation issues
-    /// or resolves this origin yet.
+    /// A registered application minted it for a person.
     Application,
 }
 
@@ -1171,6 +1172,98 @@ fn mint(
     }
     let record = token_by(conn, "key_id", &key_id)?.ok_or_else(invalid_row)?;
     Ok(Ok(IssuedAccessKey { key: token, record }))
+}
+
+pub(super) struct ApplicationKeyRequest<'a> {
+    pub access: &'a ApplicationAccessRecord,
+    pub terms: &'a crate::ApplicationAccessTerms,
+    pub broker_tools: bool,
+}
+
+/// The access link, its live-key count and insertion share this one path and
+/// the caller's immediate transaction. Application keys never consume the
+/// account's personal-key allowance.
+pub(super) fn mint_application_key(
+    conn: &Connection,
+    hasher: &BrokerTokenHasher,
+    policy: &AccountUsernamePolicy,
+    access_key_types: &AccessKeyTypes,
+    request: ApplicationKeyRequest<'_>,
+    now: DateTime<Utc>,
+) -> Result<Result<ApplicationAccessKeyMint, ApplicationGrantRefusal>, ManagedStoreError> {
+    let ApplicationKeyRequest {
+        access,
+        terms,
+        broker_tools,
+    } = request;
+    if terms.access_key_types.is_empty() {
+        return Ok(Err(ApplicationGrantRefusal::AccessKeyTypesMissing));
+    }
+    let owner = owner(conn, &access.principal_id)?.ok_or(ManagedStoreError::PrincipalNotFound)?;
+    let name = match account_standing(conn, policy, &owner, &access.principal_id)? {
+        Ok(name) => name,
+        Err(_) => return Ok(Err(ApplicationGrantRefusal::AccessKeyStanding)),
+    };
+    let allowed = access_key_types::policy_at_conn(conn, access_key_types, &access.principal_id)?;
+    let eligible: Vec<_> = terms
+        .access_key_types
+        .iter()
+        .filter(|id| allowed.allows(id))
+        .filter_map(|id| access_key_types.get(id))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(Err(ApplicationGrantRefusal::AccessKeyNotEligible));
+    }
+    let ttl = eligible
+        .iter()
+        .filter_map(|kind| kind.maximum_lifetime_seconds())
+        .fold(terms.access_token_ttl_seconds, u64::min);
+    let seconds = i64::try_from(ttl)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| input_invalid("application access key lifetime is invalid"))?;
+    let created = stored_time(&normalized_timestamp(now))?;
+    let expires = created
+        .checked_add_signed(Duration::seconds(seconds))
+        .ok_or_else(|| input_invalid("application access key lifetime is invalid"))?;
+    let live: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_keys WHERE application_access_id = ?1
+         AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
+            params![access.access_id, normalized_timestamp(now)],
+            |row| row.get(0),
+        )
+        .map_err(sql_unavailable)?;
+    if live >= APPLICATION_ACCESS_MAX_LIVE_KEYS as i64 {
+        return Ok(Err(ApplicationGrantRefusal::AccessKeyLimit));
+    }
+    let token = generate_access_key();
+    let key_id = format!("{ACCESS_KEY_ID_PREFIX}{}", Uuid::new_v4().simple());
+    let fingerprint = broker_tools.then(|| format!("sha256:{}", sha256_hex(token.as_bytes())));
+    conn.execute(
+        "INSERT INTO access_keys
+         (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+          created_by, expires_at, application_access_id, broker_tools_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, 'application', ?5, ?6, ?3, ?7, ?8, ?9)",
+        params![
+            key_id,
+            hasher.hash(&token)?,
+            access.principal_id,
+            terms.application_id,
+            name.incarnation,
+            normalized_timestamp(created),
+            normalized_timestamp(expires),
+            access.access_id,
+            fingerprint
+        ],
+    )
+    .map_err(sql_unavailable)?;
+    let record = token_by(conn, "key_id", &key_id)?.ok_or_else(invalid_row)?;
+    Ok(Ok(ApplicationAccessKeyMint {
+        issued: IssuedAccessKey { key: token, record },
+        access: access.clone(),
+        expires_in_seconds: ttl,
+    }))
 }
 
 /// Whether `session_token_id` is a browser session of `principal_id` that
