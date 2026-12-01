@@ -209,7 +209,8 @@ a person approved:
    one row, named **Application**, after the identity token and the username
    bindings.
 2. Read the row: the application's level set by the operator (**Level: read and
-   write**, **read-only** or **none**), how many Broker tokens it holds (excluding keys), and
+   write**, **read-only** or **none**), its count of live Broker tokens and
+   application keys, and
    its status. **Connected** means the application can obtain tokens; the
    count can still be zero, for example after a reload ended them. **Not
    connected** means it cannot: either a first approval that the application
