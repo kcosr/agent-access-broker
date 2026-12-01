@@ -206,6 +206,7 @@ fn reach(
 
 fn token(resources: Option<ResourceSelection>) -> ParsedAgentInvokeTokenCaveats<'static> {
     ParsedAgentInvokeTokenCaveats {
+        application_key: false,
         token_id: None,
         read_only_access: false,
         caveats: AgentInvokeTokenCaveats {

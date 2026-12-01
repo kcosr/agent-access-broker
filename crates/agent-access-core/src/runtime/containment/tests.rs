@@ -507,6 +507,7 @@ fn operation(action: &str) -> GovernedOperationContext {
 }
 fn token(resources: ResourceSelection, action: &str) -> ParsedAgentInvokeTokenCaveats<'static> {
     ParsedAgentInvokeTokenCaveats {
+        application_key: false,
         token_id: Some("fixture-token"),
         read_only_access: false,
         caveats: AgentInvokeTokenCaveats {
@@ -766,6 +767,8 @@ async fn large_decidable_disjoint_token_collection_denies_before_provider_work()
         );
         let mut invocation = operation("search");
         invocation.operation.identity.source = Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             name: "broker".into(),
             kind: "broker_tokens".into(),
             token_header: "Authorization".into(),

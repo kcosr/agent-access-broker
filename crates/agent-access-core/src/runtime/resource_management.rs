@@ -544,6 +544,8 @@ mod tests {
             )])),
         };
         identity.source = Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             read_only_access: None,
             namespace: None,
             binding_id: None,

@@ -15,7 +15,8 @@ fn identity_user_request(id: &str) -> PrincipalWriteRequest {
 fn identity_test_store() -> (TempDir, ManagedStore) {
     let temp = TempDir::new().unwrap();
     let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")), &test_execution_contexts(),
+        &store_config(&temp.path().join("store.sqlite")),
+        &test_execution_contexts(),
         ManagedStoreOpenMode::Startup,
     )
     .unwrap();
@@ -235,7 +236,11 @@ fn identity_shared_pause_and_inventory_revision_have_separate_lifetimes() {
         .unwrap()
         .proof;
     let old_fingerprint = store
-        .resolve_identity_fingerprint_with_proof(&fingerprint)
+        .resolve_identity_fingerprint_with_proof(
+            &fingerprint,
+            &|_| None,
+            &crate::AccessKeyTypes::default(),
+        )
         .unwrap()
         .proof;
     assert!(!old_fingerprint.is_username());
@@ -244,12 +249,19 @@ fn identity_shared_pause_and_inventory_revision_have_separate_lifetimes() {
     assert_eq!(store.identity_token_metadata("alice").unwrap().revision, 2);
     assert_eq!(store.remove_identity_token("alice").unwrap().revision, 3);
     assert_eq!(
-        store.revalidate_attested_identity(&username).unwrap().proof,
+        store
+            .revalidate_attested_identity(&username, &|_| None, &crate::AccessKeyTypes::default())
+            .unwrap()
+            .proof,
         username
     );
     assert!(
         store
-            .revalidate_attested_identity(&old_fingerprint)
+            .revalidate_attested_identity(
+                &old_fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
             .is_err()
     );
     assert_eq!(
@@ -261,13 +273,25 @@ fn identity_shared_pause_and_inventory_revision_have_separate_lifetimes() {
     );
     assert!(
         store
-            .revalidate_attested_identity(&old_fingerprint)
+            .revalidate_attested_identity(
+                &old_fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
             .is_err(),
         "A-B-A inventory cannot restore proof"
     );
-    assert!(store.revalidate_attested_identity(&username).is_ok());
+    assert!(
+        store
+            .revalidate_attested_identity(&username, &|_| None, &crate::AccessKeyTypes::default())
+            .is_ok()
+    );
     let new_fingerprint = store
-        .resolve_identity_fingerprint_with_proof(&fingerprint)
+        .resolve_identity_fingerprint_with_proof(
+            &fingerprint,
+            &|_| None,
+            &crate::AccessKeyTypes::default(),
+        )
         .unwrap()
         .proof;
     assert_ne!(
@@ -277,16 +301,36 @@ fn identity_shared_pause_and_inventory_revision_have_separate_lifetimes() {
     let pause = identity_test_pause(&store, "alice", true);
     assert_eq!(pause.version, 2);
     assert!(store.resolve_username_identity("linux", "alice").is_err());
-    assert!(store.resolve_identity_fingerprint(&fingerprint).is_err());
+    assert!(
+        store
+            .resolve_identity_fingerprint(
+                &fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
+            .is_err()
+    );
     store.remove_identity_token("alice").unwrap();
     store.set_identity_token("alice", &token, &ring).unwrap();
     assert!(store.identity_access("alice").unwrap().paused);
     identity_test_pause(&store, "alice", false);
     assert!(store.resolve_username_identity("linux", "alice").is_ok());
-    assert!(store.resolve_identity_fingerprint(&fingerprint).is_ok());
+    assert!(
+        store
+            .resolve_identity_fingerprint(
+                &fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
+            .is_ok()
+    );
     assert_eq!(
         store
-            .batch_proof_current(&[username, old_fingerprint, new_fingerprint])
+            .batch_proof_current(
+                &[username, old_fingerprint, new_fingerprint],
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
             .unwrap(),
         vec![false, false, false]
     );
@@ -380,7 +424,10 @@ fn identity_proofs_reject_every_status_aba_and_reassignment() {
             "upsert" => {
                 store.set_principal_enabled("alice", false).unwrap();
                 store
-                    .create_or_update_principal(identity_user_request("alice"), &test_execution_contexts())
+                    .create_or_update_principal(
+                        identity_user_request("alice"),
+                        &test_execution_contexts(),
+                    )
                     .unwrap();
             }
             "pause" => {
@@ -439,7 +486,11 @@ fn identity_proofs_reject_every_status_aba_and_reassignment() {
                     .create_username_binding("bob", "linux", "alice", false, "admin")
                     .unwrap();
                 assert!(matches!(
-                    store.revalidate_attested_identity(&old),
+                    store.revalidate_attested_identity(
+                        &old,
+                        &|_| None,
+                        &crate::AccessKeyTypes::default()
+                    ),
                     Err(ManagedStoreError::AttestedIdentityDenied)
                 ));
                 store
@@ -472,7 +523,11 @@ fn identity_proofs_reject_every_status_aba_and_reassignment() {
         }
         assert!(
             matches!(
-                store.revalidate_attested_identity(&old),
+                store.revalidate_attested_identity(
+                    &old,
+                    &|_| None,
+                    &crate::AccessKeyTypes::default()
+                ),
                 Err(ManagedStoreError::AttestedIdentityDenied)
             ),
             "{transition}"
@@ -484,7 +539,9 @@ fn identity_proofs_reject_every_status_aba_and_reassignment() {
         assert_ne!(old, new, "{transition}");
         assert_ne!(old.session_binding(), new.session_binding(), "{transition}");
         assert_eq!(
-            store.batch_proof_current(&[old, new]).unwrap(),
+            store
+                .batch_proof_current(&[old, new], &|_| None, &crate::AccessKeyTypes::default())
+                .unwrap(),
             vec![false, true],
             "{transition}"
         );
@@ -517,7 +574,11 @@ fn identity_noop_and_profile_updates_preserve_proof_but_missing_gate_is_unavaila
     store
         .create_or_update_principal(identity_user_request("alice"), &test_execution_contexts())
         .unwrap();
-    assert!(store.revalidate_attested_identity(&proof).is_ok());
+    assert!(
+        store
+            .revalidate_attested_identity(&proof, &|_| None, &crate::AccessKeyTypes::default())
+            .is_ok()
+    );
     assert!(matches!(
         store.set_identity_access_paused("alice", true, 0, "admin"),
         Err(ManagedStoreError::InputInvalid(_))
@@ -546,11 +607,11 @@ fn identity_noop_and_profile_updates_preserve_proof_but_missing_gate_is_unavaila
         Err(ManagedStoreError::SchemaInvalid(_))
     ));
     assert!(matches!(
-        store.revalidate_attested_identity(&proof),
+        store.revalidate_attested_identity(&proof, &|_| None, &crate::AccessKeyTypes::default()),
         Err(ManagedStoreError::SchemaInvalid(_))
     ));
     assert!(matches!(
-        store.batch_proof_current(&[proof]),
+        store.batch_proof_current(&[proof], &|_| None, &crate::AccessKeyTypes::default()),
         Err(ManagedStoreError::SchemaInvalid(_))
     ));
     assert!(store.check_ready(None).is_err());
@@ -572,7 +633,9 @@ fn identity_human_kind_and_creation_invariants_are_transactional() {
         let mut request = identity_user_request(kind);
         request.kind = kind.into();
         request.self_service_enabled = Some(false);
-        store.create_principal(request, &test_execution_contexts()).unwrap();
+        store
+            .create_principal(request, &test_execution_contexts())
+            .unwrap();
         assert!(store.identity_access(kind).is_err());
         assert!(
             store
@@ -588,13 +651,20 @@ fn identity_human_kind_and_creation_invariants_are_transactional() {
         let mut request = identity_user_request("alice");
         request.kind = kind.into();
         request.self_service_enabled = Some(false);
-        assert!(store.create_or_update_principal(request, &test_execution_contexts()).is_err());
+        assert!(
+            store
+                .create_or_update_principal(request, &test_execution_contexts())
+                .is_err()
+        );
         assert_eq!(store.principal("alice").unwrap().kind, "user");
     }
     store.connection.lock().unwrap().execute_batch("CREATE TRIGGER fail_identity_gate BEFORE INSERT ON principal_identity_access WHEN NEW.principal_id='rejected' BEGIN SELECT RAISE(ABORT, 'test gate failure'); END;").unwrap();
     assert!(
         store
-            .create_principal(identity_user_request("rejected"), &test_execution_contexts())
+            .create_principal(
+                identity_user_request("rejected"),
+                &test_execution_contexts()
+            )
             .is_err()
     );
     assert!(matches!(
@@ -603,7 +673,10 @@ fn identity_human_kind_and_creation_invariants_are_transactional() {
     ));
     assert!(
         store
-            .create_or_update_principal(identity_user_request("rejected"), &test_execution_contexts())
+            .create_or_update_principal(
+                identity_user_request("rejected"),
+                &test_execution_contexts()
+            )
             .is_err()
     );
     assert!(matches!(
@@ -625,14 +698,20 @@ fn identity_revalidation_refreshes_membership_without_rebinding_identity() {
     assert!(initial.policy_groups.is_empty());
     create_test_group(&store, "engineering");
     store.add_group("alice", "engineering", "admin").unwrap();
-    let admitted = store.revalidate_attested_identity(&initial.proof).unwrap();
+    let admitted = store
+        .revalidate_attested_identity(&initial.proof, &|_| None, &crate::AccessKeyTypes::default())
+        .unwrap();
     assert_eq!(admitted.proof, initial.proof);
     assert_eq!(admitted.principal.groups, vec!["engineering"]);
     assert_eq!(admitted.policy_groups, vec!["engineering"]);
     store.remove_group("alice", "engineering").unwrap();
     assert!(
         store
-            .revalidate_attested_identity(&initial.proof)
+            .revalidate_attested_identity(
+                &initial.proof,
+                &|_| None,
+                &crate::AccessKeyTypes::default()
+            )
             .unwrap()
             .policy_groups
             .is_empty()
@@ -714,7 +793,10 @@ fn identity_migration_preserves_encrypted_inventory_and_missing_or_removed_pause
     let ring = key_ring("k1");
     fixture.configure_identity_token_encryption(Some(ring.clone()));
     fixture
-        .create_principal(identity_user_request("retained"), &test_execution_contexts())
+        .create_principal(
+            identity_user_request("retained"),
+            &test_execution_contexts(),
+        )
         .unwrap();
     let token = fixture.reveal_identity_token("retained", &ring).unwrap();
     let inventory: (String, String, Vec<u8>, Vec<u8>, String) = fixture.connection.lock().unwrap().query_row(
@@ -724,7 +806,8 @@ fn identity_migration_preserves_encrypted_inventory_and_missing_or_removed_pause
     let temp = TempDir::new().unwrap();
     let config = store_config(&temp.path().join("previous.sqlite"));
     let previous = ManagedStore::open_with_catalog(
-        &config, &test_execution_contexts(),
+        &config,
+        &test_execution_contexts(),
         ManagedStoreOpenMode::Startup,
         ManagedStoreMigrationCatalog {
             migrations: &MANAGED_STORE_MIGRATIONS[..MANAGED_STORE_MIGRATIONS
@@ -743,7 +826,12 @@ fn identity_migration_preserves_encrypted_inventory_and_missing_or_removed_pause
         conn.execute("INSERT INTO principal_identity_tokens(principal_id,paused,updated_at) VALUES('removed',1,?1)", [normalized_now_string()]).unwrap();
     }
     drop(previous);
-    let store = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
+    let store = ManagedStore::open(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
     for (principal, paused) in [("retained", true), ("removed", true), ("absent", false)] {
         let access = store.identity_access(principal).unwrap();
         assert_eq!(access.paused, paused);
@@ -827,7 +915,8 @@ fn identity_migration_rejects_prior_schema_drift_without_modification() {
         let path = temp.path().join(format!("{name}.sqlite"));
         let config = store_config(&path);
         let previous = ManagedStore::open_with_catalog(
-            &config, &test_execution_contexts(),
+            &config,
+            &test_execution_contexts(),
             ManagedStoreOpenMode::Startup,
             ManagedStoreMigrationCatalog {
                 migrations: &MANAGED_STORE_MIGRATIONS[..MANAGED_STORE_MIGRATIONS
@@ -855,7 +944,12 @@ fn identity_migration_rejects_prior_schema_drift_without_modification() {
         let before_ledger = migration_rows(&path);
         let before_file = fs::read(&path).unwrap();
 
-        let error = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap_err();
+        let error = ManagedStore::open(
+            &config,
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup,
+        )
+        .unwrap_err();
         assert!(
             matches!(error, ManagedStoreError::SchemaInvalid(_)),
             "{name}: {error}"
@@ -875,7 +969,8 @@ fn identity_failed_migration_restores_the_old_schema_and_ledger() {
     let path = temp.path().join("previous.sqlite");
     let config = store_config(&path);
     let previous = ManagedStore::open_with_catalog(
-        &config, &test_execution_contexts(),
+        &config,
+        &test_execution_contexts(),
         ManagedStoreOpenMode::Startup,
         ManagedStoreMigrationCatalog {
             migrations: &MANAGED_STORE_MIGRATIONS[..MANAGED_STORE_MIGRATIONS
@@ -890,7 +985,11 @@ fn identity_failed_migration_restores_the_old_schema_and_ledger() {
     drop(previous);
     let ledger = migration_rows(&path);
     assert!(matches!(
-        ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup),
+        ManagedStore::open(
+            &config,
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup
+        ),
         Err(ManagedStoreError::SchemaInvalid(_))
     ));
     assert_eq!(migration_rows(&path), ledger);
@@ -972,7 +1071,10 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
     let ring = key_ring("k1");
     fixture.configure_identity_token_encryption(Some(ring.clone()));
     fixture
-        .create_principal(identity_user_request("configured"), &test_execution_contexts())
+        .create_principal(
+            identity_user_request("configured"),
+            &test_execution_contexts(),
+        )
         .unwrap();
     let token = fixture.reveal_identity_token("configured", &ring).unwrap();
     let fingerprint = format!("sha256:{}", sha256_hex(token.as_bytes()));
@@ -986,7 +1088,8 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
         let path = temp.path().join("previous.sqlite");
         let config = store_config(&path);
         let previous = ManagedStore::open_with_catalog(
-            &config, &test_execution_contexts(),
+            &config,
+            &test_execution_contexts(),
             ManagedStoreOpenMode::Startup,
             identity_test_catalog_through(version),
         )
@@ -1040,7 +1143,8 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
         drop(previous);
         drop(
             ManagedStore::open_with_catalog(
-                &config, &test_execution_contexts(),
+                &config,
+                &test_execution_contexts(),
                 ManagedStoreOpenMode::Reload,
                 identity_test_catalog_through(version),
             )
@@ -1048,7 +1152,12 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
         );
         let ledger = migration_rows(&path);
 
-        let store = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
+        let store = ManagedStore::open(
+            &config,
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup,
+        )
+        .unwrap();
         assert!(
             store.migration_applied_this_open(MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION),
             "{version}"
@@ -1056,8 +1165,10 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
         let upgraded = migration_rows(&path);
         assert_eq!(upgraded[..ledger.len()], ledger[..], "{version}");
         assert_eq!(upgraded.len(), MANAGED_STORE_MIGRATIONS.len(), "{version}");
-        let identity_path_migration = upgraded.iter().find(|row|
-            row.0 == MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION).unwrap();
+        let identity_path_migration = upgraded
+            .iter()
+            .find(|row| row.0 == MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION)
+            .unwrap();
         assert_eq!(
             (
                 identity_path_migration.0.as_str(),
@@ -1111,12 +1222,23 @@ fn identity_path_controls_migration_backfills_one_token_row_per_human() {
         assert_eq!(binding.version, 4, "{version}");
         store.check_ready(Some(&ring)).unwrap();
         let resolved = store
-            .resolve_identity_fingerprint_with_proof(&fingerprint)
+            .resolve_identity_fingerprint_with_proof(
+                &fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default(),
+            )
             .unwrap();
         assert_eq!(resolved.principal.principal_id, "configured");
         assert!(!resolved.read_only());
         drop(store);
-        drop(ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Reload).unwrap());
+        drop(
+            ManagedStore::open(
+                &config,
+                &test_execution_contexts(),
+                ManagedStoreOpenMode::Reload,
+            )
+            .unwrap(),
+        );
     }
 }
 
@@ -1140,13 +1262,20 @@ fn identity_latest_readiness_and_admission_reject_a_missing_token_row() {
     {
         let conn = store.connection.lock().unwrap();
         identity_access::check_integrity(&conn).unwrap();
-        let validate_latest = production_migration_catalog().latest().unwrap().structural_validation;
+        let validate_latest = production_migration_catalog()
+            .latest()
+            .unwrap()
+            .structural_validation;
         assert!(identity_test_missing_row(validate_latest(&conn)));
     }
     drop(store);
     let config = store_config(&temp.path().join("store.sqlite"));
     for mode in [ManagedStoreOpenMode::Startup, ManagedStoreOpenMode::Reload] {
-        assert!(identity_test_missing_row(ManagedStore::open(&config, &test_execution_contexts(), mode)));
+        assert!(identity_test_missing_row(ManagedStore::open(
+            &config,
+            &test_execution_contexts(),
+            mode
+        )));
     }
 }
 
@@ -1193,10 +1322,11 @@ fn identity_token_operations_fail_on_a_missing_row_without_recreating_it() {
         ));
     }
     assert!(matches!(
-        store.resolve_identity_fingerprint_with_proof(&format!(
-            "sha256:{}",
-            sha256_hex(token.as_bytes())
-        )),
+        store.resolve_identity_fingerprint_with_proof(
+            &format!("sha256:{}", sha256_hex(token.as_bytes())),
+            &|_| None,
+            &crate::AccessKeyTypes::default()
+        ),
         Err(ManagedStoreError::AttestedIdentityDenied)
     ));
     assert!(rows(&store).is_empty());
@@ -1210,12 +1340,14 @@ fn identity_token_operations_fail_on_a_missing_row_without_recreating_it() {
         .unwrap();
     for configured_ring in [None, Some(ring.clone())] {
         store.configure_identity_token_encryption(configured_ring);
-        assert!(identity_test_missing_row(
-            store.create_principal(identity_user_request("bob"), &test_execution_contexts())
-        ));
-        assert!(identity_test_missing_row(
-            store.create_or_update_principal(identity_user_request("bob"), &test_execution_contexts())
-        ));
+        assert!(identity_test_missing_row(store.create_principal(
+            identity_user_request("bob"),
+            &test_execution_contexts()
+        )));
+        assert!(identity_test_missing_row(store.create_or_update_principal(
+            identity_user_request("bob"),
+            &test_execution_contexts()
+        )));
         assert!(matches!(
             store.principal("bob"),
             Err(ManagedStoreError::PrincipalNotFound)
@@ -1250,7 +1382,10 @@ fn identity_token_rows_follow_every_human_creation_path() {
             .create_principal(identity_user_request("created"), &test_execution_contexts())
             .unwrap();
         store
-            .create_or_update_principal(identity_user_request("upserted"), &test_execution_contexts())
+            .create_or_update_principal(
+                identity_user_request("upserted"),
+                &test_execution_contexts(),
+            )
             .unwrap();
         let provider = reconcile_test_oidc_provider(&store, true, 3_600, "identity-token-oidc");
         create_test_group(&store, "engineering");
@@ -1293,7 +1428,9 @@ fn identity_token_rows_follow_every_human_creation_path() {
         let mut robot = identity_user_request("robot");
         robot.kind = "service_account".into();
         robot.self_service_enabled = Some(false);
-        store.create_principal(robot, &test_execution_contexts()).unwrap();
+        store
+            .create_principal(robot, &test_execution_contexts())
+            .unwrap();
         let humans = ["bootstrap", "created", "direct", "oidc-user", "upserted"];
         assert_eq!(
             identity_test_token_rows(&store.connection.lock().unwrap()),
@@ -1315,10 +1452,11 @@ fn identity_token_rows_follow_every_human_creation_path() {
                 let token = store.reveal_identity_token(principal, &ring).unwrap();
                 assert_eq!(
                     store
-                        .resolve_identity_fingerprint(&format!(
-                            "sha256:{}",
-                            sha256_hex(token.as_bytes())
-                        ))
+                        .resolve_identity_fingerprint(
+                            &format!("sha256:{}", sha256_hex(token.as_bytes())),
+                            &|_| None,
+                            &crate::AccessKeyTypes::default()
+                        )
                         .unwrap()
                         .0
                         .principal_id,
@@ -1379,7 +1517,9 @@ fn identity_token_settings_survive_secret_writes_and_advance_one_revision() {
     let mut robot = identity_user_request("robot");
     robot.kind = "service_account".into();
     robot.self_service_enabled = Some(false);
-    store.create_principal(robot, &test_execution_contexts()).unwrap();
+    store
+        .create_principal(robot, &test_execution_contexts())
+        .unwrap();
     assert!(
         store
             .update_identity_token_settings(
@@ -1601,7 +1741,11 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
     };
     let fingerprint_proof = || {
         store
-            .resolve_identity_fingerprint_with_proof(&fingerprint)
+            .resolve_identity_fingerprint_with_proof(
+                &fingerprint,
+                &|_| None,
+                &crate::AccessKeyTypes::default(),
+            )
             .unwrap()
             .proof
     };
@@ -1623,6 +1767,8 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
                     .iter()
                     .map(|proof| (*proof).clone())
                     .collect::<Vec<_>>(),
+                &|_| None,
+                &crate::AccessKeyTypes::default(),
             )
             .unwrap()
     };
@@ -1637,11 +1783,14 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
     assert_ne!(read_only, full);
     assert_ne!(read_only.session_binding(), full.session_binding());
     assert!(matches!(
-        store.revalidate_attested_identity(&full),
+        store.revalidate_attested_identity(&full, &|_| None, &crate::AccessKeyTypes::default()),
         Err(ManagedStoreError::AttestedIdentityDenied)
     ));
     assert_eq!(
-        store.revalidate_attested_identity(&user).unwrap().proof,
+        store
+            .revalidate_attested_identity(&user, &|_| None, &crate::AccessKeyTypes::default())
+            .unwrap()
+            .proof,
         user
     );
     settings(None, Some(false));
@@ -1664,11 +1813,15 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
     let disabled = settings(Some(false), None);
     assert!(!disabled.enabled && disabled.configured);
     assert!(matches!(
-        store.resolve_identity_fingerprint_with_proof(&fingerprint),
+        store.resolve_identity_fingerprint_with_proof(
+            &fingerprint,
+            &|_| None,
+            &crate::AccessKeyTypes::default()
+        ),
         Err(ManagedStoreError::AttestedIdentityDenied)
     ));
     assert!(matches!(
-        store.revalidate_attested_identity(&restored),
+        store.revalidate_attested_identity(&restored, &|_| None, &crate::AccessKeyTypes::default()),
         Err(ManagedStoreError::AttestedIdentityDenied)
     ));
     assert_eq!(current(&[&restored, &user]), [false, true]);
@@ -1676,10 +1829,14 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
     settings(Some(true), None);
     let reenabled = fingerprint_proof();
     assert!(reenabled.matches_fingerprint(&fingerprint));
-    assert!(store.revalidate_attested_identity(&restored).is_err());
+    assert!(
+        store
+            .revalidate_attested_identity(&restored, &|_| None, &crate::AccessKeyTypes::default())
+            .is_err()
+    );
     assert_eq!(
         store
-            .revalidate_attested_identity(&reenabled)
+            .revalidate_attested_identity(&reenabled, &|_| None, &crate::AccessKeyTypes::default())
             .unwrap()
             .proof,
         reenabled
@@ -1707,12 +1864,12 @@ fn identity_path_settings_fence_only_their_own_path_proofs() {
         user.session_binding()
     );
     assert!(matches!(
-        store.revalidate_attested_identity(&user),
+        store.revalidate_attested_identity(&user, &|_| None, &crate::AccessKeyTypes::default()),
         Err(ManagedStoreError::AttestedIdentityDenied)
     ));
     assert_eq!(
         store
-            .revalidate_attested_identity(&reenabled)
+            .revalidate_attested_identity(&reenabled, &|_| None, &crate::AccessKeyTypes::default())
             .unwrap()
             .proof,
         reenabled,
@@ -1838,7 +1995,8 @@ fn identity_path_controls_failed_migration_restores_the_old_schema_and_ledger() 
     let path = temp.path().join("previous.sqlite");
     let config = store_config(&path);
     let previous = ManagedStore::open_with_catalog(
-        &config, &test_execution_contexts(),
+        &config,
+        &test_execution_contexts(),
         ManagedStoreOpenMode::Startup,
         identity_test_catalog_through(MANAGED_STORE_OAUTH_REVOCATIONS_VERSION),
     )
@@ -1854,9 +2012,10 @@ fn identity_path_controls_failed_migration_restores_the_old_schema_and_ledger() 
         .unwrap();
     drop(previous);
     let ledger = migration_rows(&path);
-    let mut failing = identity_test_catalog_through(MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION)
-        .migrations
-        .to_vec();
+    let mut failing =
+        identity_test_catalog_through(MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION)
+            .migrations
+            .to_vec();
     failing.last_mut().unwrap().structural_validation = identity_test_rejected_validation;
     assert!(matches!(
         ManagedStore::open_with_catalog(
@@ -1880,7 +2039,12 @@ fn identity_path_controls_failed_migration_restores_the_old_schema_and_ledger() 
         assert!(identity_test_token_rows(&conn).is_empty());
     }
 
-    let store = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
+    let store = ManagedStore::open(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
     assert_eq!(
         identity_test_token_rows(&store.connection.lock().unwrap()),
         ["absent"]
@@ -1888,7 +2052,8 @@ fn identity_path_controls_failed_migration_restores_the_old_schema_and_ledger() 
     drop(store);
     let migrated = fs::read(&path).unwrap();
     let error = ManagedStore::open_with_catalog(
-        &config, &test_execution_contexts(),
+        &config,
+        &test_execution_contexts(),
         ManagedStoreOpenMode::Startup,
         identity_test_catalog_through(MANAGED_STORE_OAUTH_REVOCATIONS_VERSION),
     )

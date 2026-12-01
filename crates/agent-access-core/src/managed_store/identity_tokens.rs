@@ -154,8 +154,14 @@ impl ManagedStore {
     pub fn resolve_identity_fingerprint(
         &self,
         fingerprint: &str,
+        registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
+        access_key_types: &crate::AccessKeyTypes,
     ) -> Result<(PrincipalRecord, Vec<String>), ManagedStoreError> {
-        let resolved = self.resolve_identity_fingerprint_with_proof(fingerprint)?;
+        let resolved = self.resolve_identity_fingerprint_with_proof(
+            fingerprint,
+            registration,
+            access_key_types,
+        )?;
         Ok((resolved.principal, resolved.policy_groups))
     }
 }
@@ -490,7 +496,7 @@ mod tests {
         let hash = format!("sha256:{}", sha256_hex(raw.as_bytes()));
         assert_eq!(
             store
-                .resolve_identity_fingerprint(&hash)
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
                 .unwrap()
                 .0
                 .principal_id,
@@ -507,20 +513,40 @@ mod tests {
         store
             .set_identity_access_paused("alice", true, version, "admin")
             .unwrap();
-        assert!(store.resolve_identity_fingerprint(&hash).is_err());
+        assert!(
+            store
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .is_err()
+        );
         store.remove_identity_token("alice").unwrap();
         store.set_identity_token("alice", &raw, &ring).unwrap();
         assert!(store.identity_access("alice").unwrap().paused);
-        assert!(store.resolve_identity_fingerprint(&hash).is_err());
+        assert!(
+            store
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .is_err()
+        );
         let version = store.identity_access("alice").unwrap().version;
         store
             .set_identity_access_paused("alice", false, version, "admin")
             .unwrap();
-        assert!(store.resolve_identity_fingerprint(&hash).is_ok());
+        assert!(
+            store
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .is_ok()
+        );
         store.set_principal_enabled("alice", false).unwrap();
-        assert!(store.resolve_identity_fingerprint(&hash).is_err());
+        assert!(
+            store
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .is_err()
+        );
         store.set_principal_enabled("alice", true).unwrap();
-        assert!(store.resolve_identity_fingerprint(&hash).is_ok());
+        assert!(
+            store
+                .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .is_ok()
+        );
         let conn = store.connection.lock().unwrap();
         let cipher: Vec<u8> = conn
             .query_row(

@@ -148,6 +148,8 @@ async fn invocation_identity_admission_precedes_action_and_response_option_resol
         policy_groups: vec![],
         authenticated: true,
         source: Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             read_only_access: None,
             namespace: None,
             binding_id: None,
@@ -9456,6 +9458,8 @@ fn shell_token_identity(scopes: Value) -> IdentityContext {
         policy_groups: vec!["agents".to_string()],
         authenticated: true,
         source: Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             read_only_access: None,
             namespace: None,
             binding_id: None,

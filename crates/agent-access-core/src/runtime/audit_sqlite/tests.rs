@@ -1105,6 +1105,8 @@ async fn derived_columns_follow_the_record() {
         "bodySha256": "shouldnotbeindexed",
     }));
     record.identity_source = Some(super::super::IdentitySourceAudit {
+        application_id: None,
+        key_id: None,
         read_only_access: None,
         namespace: None,
         binding_id: None,

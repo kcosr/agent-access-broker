@@ -88,6 +88,8 @@ impl Provider for Records {
 fn attested(base: &IdentityContext, read_only: bool) -> IdentityContext {
     IdentityContext {
         source: Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             name: "forwarded_identity".into(),
             kind: "forwarded_identity".into(),
             token_header: "x-aw-identity-token-sha256".into(),

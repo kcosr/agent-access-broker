@@ -155,7 +155,13 @@ fn broker_tool_settings_do_not_change_identity_token_resolution() {
                 .unwrap();
             assert_eq!(answer(&store), before);
             assert_eq!(
-                store.resolve_identity_fingerprint(&fingerprint()).is_ok(),
+                store
+                    .resolve_identity_fingerprint(
+                        &fingerprint(),
+                        &|_| None,
+                        &crate::AccessKeyTypes::default()
+                    )
+                    .is_ok(),
                 enabled
             );
         }

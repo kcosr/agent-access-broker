@@ -246,6 +246,8 @@ fn coverage(runtime: &BrokerRuntime, identity: &IdentityContext) -> Value {
 fn token(resources: ResourceSelection) -> IdentityContext {
     let mut identity = IdentityContext::anonymous();
     identity.source = Some(IdentitySourceAudit {
+        application_id: None,
+        key_id: None,
         read_only_access: None,
         namespace: None,
         binding_id: None,

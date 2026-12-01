@@ -475,6 +475,7 @@ impl BrokerRuntime {
         // The proposed/stored token supplies its own class ceiling. The
         // manager's trusted-identity path does not constrain the preview.
         let token = ParsedAgentInvokeTokenCaveats {
+            application_key: false,
             token_id: None,
             caveats: caveats.clone(),
             read_only_access: false,

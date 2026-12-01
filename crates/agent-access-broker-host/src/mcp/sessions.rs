@@ -215,6 +215,7 @@ impl Sessions {
                     .iter()
                     .map(|(_, proof, _)| proof.clone())
                     .collect::<Vec<_>>();
+                let runtime = snapshot.runtime.clone();
                 let retained = retain.clone();
                 let state = state.clone();
                 #[cfg(test)]
@@ -228,7 +229,11 @@ impl Sessions {
                     let barrier = state.wait_mcp_prune_barrier(background, batch_size);
                     #[cfg(not(test))]
                     let _ = state;
-                    let current = store.batch_proof_current(&proofs);
+                    let current = store.batch_proof_current(
+                        &proofs,
+                        &|id| runtime.applications().registration(id),
+                        runtime.access_key_types(),
+                    );
                     drop(_worker);
                     drop(_retained);
                     #[cfg(test)]

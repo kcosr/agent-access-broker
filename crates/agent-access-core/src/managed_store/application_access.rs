@@ -1403,13 +1403,7 @@ fn mint_tx(
         }
     };
     let read_only = terms.read_only || access.read_only;
-    let mut scopes = serde_json::json!({
-        "readOnly": read_only,
-        "allowedExecutionContexts": terms.allowed_execution_contexts,
-    });
-    if let Some(services) = &terms.allowed_services {
-        scopes["allowedServices"] = serde_json::json!(services);
-    }
+    let scopes = token_scopes(terms, access.read_only);
     AgentInvokeTokenCaveats::parse_issuance_structure(&scopes)
         .map_err(|error| input_invalid(error.to_string()))?;
     let ttl = i64::try_from(terms.access_token_ttl_seconds)
@@ -1470,6 +1464,18 @@ fn mint_tx(
         expires_in_seconds: terms.access_token_ttl_seconds,
         replaced_tokens,
     })))
+}
+
+/// Limits shared by application Broker tokens and vouched application keys.
+pub(super) fn token_scopes(terms: &crate::ApplicationAccessTerms, access_read_only: bool) -> Value {
+    let mut scopes = serde_json::json!({
+        "readOnly": terms.read_only || access_read_only,
+        "allowedExecutionContexts": terms.allowed_execution_contexts,
+    });
+    if let Some(services) = &terms.allowed_services {
+        scopes["allowedServices"] = serde_json::json!(services);
+    }
+    scopes
 }
 
 /// The name an application shows for the person: their display name, at most
