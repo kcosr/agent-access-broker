@@ -122,7 +122,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
         "contexts",
         "revoked",
         "username",
-        "type_deadline",
+        "type_reload_cancels_queue",
     ] {
         let (f, _) = managed_git_push_fixture_with(|config| {
             application::configure(config, &["gitlab_git"]);
@@ -235,7 +235,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
                     .unwrap()
                     .unwrap();
             }
-            "type_deadline" => {
+            "type_reload_cancels_queue" => {
                 let kind = config
                     .access_key_types
                     .get_mut(application::KEY_TYPE)
@@ -253,7 +253,7 @@ async fn queued_git_keys_revalidate_after_waits_and_unchanged_fetch_and_push_con
         if change.starts_with("unchanged") {
             assert_reaches_upstream(&response, change);
         } else {
-            if matches!(change, "services" | "contexts" | "type_deadline") {
+            if matches!(change, "services" | "contexts" | "type_reload_cancels_queue") {
                 // Runtime publication cancels the existing rate queue before dispatch.
                 assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{change}");
                 assert_eq!(

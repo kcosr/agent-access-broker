@@ -278,7 +278,7 @@ async fn queued_http_keys_revalidate_current_limits_and_full_active_state_while_
         "contexts",
         "username",
         "revoked",
-        "type_deadline",
+        "type_reload_cancels_queue",
     ] {
         let (f, connected, key) = application_fixture(true).await;
         let runtime = f._broker.runtime();
@@ -353,7 +353,7 @@ async fn queued_http_keys_revalidate_current_limits_and_full_active_state_while_
                     )
                     .unwrap();
             }
-            "type_deadline" => {
+            "type_reload_cancels_queue" => {
                 let kind = config
                     .access_key_types
                     .get_mut(application::KEY_TYPE)
