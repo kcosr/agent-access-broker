@@ -445,8 +445,8 @@ pub struct AccessKeyOptions {
     /// The person may create a token only of those whose `self_service` is
     /// set; an administrator can issue any of them for the person.
     pub access_key_types: Vec<crate::AccessKeyType>,
-    /// Whether the person owns any access key, whoever issued it and
-    /// whatever its state.
+    /// Whether the person owns any portal or administrator access key,
+    /// whatever its state. Application keys are excluded.
     pub has_keys: bool,
     /// Why no access key of the person's can work now, when the person can
     /// create a key or owns one and the cause is one only an administrator
