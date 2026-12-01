@@ -211,7 +211,8 @@ async fn application_keys_filter_discovery_and_enforce_access_and_registration_l
 }
 
 #[tokio::test]
-async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_changing_precedence() {
+async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_changing_precedence()
+{
     let (f, connected, key) = application_fixture(false).await;
     let runtime = f._broker.runtime();
     application::set_read_only(&runtime, &connected, true);
