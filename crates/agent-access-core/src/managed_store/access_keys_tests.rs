@@ -3978,3 +3978,40 @@ fn key_page_and_live_count_vm_work_is_bounded_with_large_histories() {
         "live count scans expired history: {steps} VM steps"
     );
 }
+
+#[test]
+fn portal_and_administrator_keys_never_match_trusted_or_resolution_fingerprints() {
+    let (_temp, store) = fixture();
+    let session = session(&store, "usr-alice");
+    for issued in [
+        mint_portal(&store, "usr-alice", &session, &["inference"], HOUR).unwrap(),
+        mint_admin(&store, "usr-alice", &["inference"], HOUR).unwrap(),
+    ] {
+        let fingerprint = format!("sha256:{}", sha256_hex(issued.key.as_bytes()));
+        let stored: Option<String> = store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT broker_tools_fingerprint FROM access_keys WHERE key_id=?1",
+                [&issued.record.key_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.is_none());
+        assert!(matches!(
+            store.resolve_identity_fingerprint_with_proof(
+                &fingerprint,
+                &|_| None,
+                &access_key_types()
+            ),
+            Err(ManagedStoreError::AttestedIdentityDenied)
+        ));
+        assert!(matches!(
+            store
+                .resolve_identity_token_fingerprint(&fingerprint)
+                .unwrap(),
+            IdentityTokenResolution::Unknown
+        ));
+    }
+}

@@ -1,6 +1,9 @@
 use super::*;
 use crate::AccessKeyType;
 
+#[path = "application_key_identity_tests.rs"]
+mod identity;
+
 fn types() -> AccessKeyTypes {
     AccessKeyTypes::for_test(
         [
