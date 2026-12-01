@@ -1400,7 +1400,7 @@ fn mint_tx(
             revoke_access_tokens(tx, &access.access_id, &access.principal_id, &current)?
         }
         ApplicationGrant::RefreshToken { .. } => {
-            let live_broker_tokens: u64 = tx
+            let live_broker_tokens: i64 = tx
                 .query_row(
                     "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
                      AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
@@ -1408,7 +1408,7 @@ fn mint_tx(
                     |row| row.get(0),
                 )
                 .map_err(sql_unavailable)?;
-            if live_broker_tokens >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
+            if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
                 return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
             }
             0
