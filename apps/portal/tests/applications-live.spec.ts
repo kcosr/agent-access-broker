@@ -371,6 +371,8 @@ test("cancelling returns access_denied and creates no access", async () => {
   // Already signed in: the request opens directly, at the application's read-only level.
   await expect(consent(page).getByRole("heading", { name: "Connect Example Notes?", exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("Read-only");
+  await expect(consent(page)).toContainText("Access key types");
+  await expect(consent(page).getByText("None", { exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("It can read what you can read, and cannot make changes.");
   const cancel = consent(page).getByRole("button", { name: "Cancel", exact: true });
   const outcome = await returnedTo(page, attempt, () => cancel.click());
