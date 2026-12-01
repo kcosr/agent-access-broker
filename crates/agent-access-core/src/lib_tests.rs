@@ -862,10 +862,9 @@ fn applications_validate_access_key_types_and_reserved_ids() {
     config
         .applications
         .insert("aab_reserved".into(), application);
-    assert_contains(
-        &validation_errors(validate_broker_config(&config)),
-        "has an invalid application ID",
-    );
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(&errors, "application IDs must not begin with aab_");
+    assert!(!errors.iter().any(|error| error.contains("aab_reserved")));
 }
 
 /// The production sample with one access key type and username settings.

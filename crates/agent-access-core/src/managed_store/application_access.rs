@@ -923,8 +923,9 @@ impl ManagedStore {
         Ok(records)
     }
 
-    /// Applies the requested settings with one version increment and ends the
-    /// access's live tokens, or writes nothing when they already hold.
+    /// Applies an actual settings change with one version increment and ends
+    /// the access's Broker tokens. Keys end only when the update disables the
+    /// access. Writes nothing when the requested settings already hold.
     /// Returns the access before and after, read in the transaction.
     pub fn update_application_access(
         &self,

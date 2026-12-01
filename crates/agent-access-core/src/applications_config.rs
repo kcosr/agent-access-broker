@@ -135,10 +135,9 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
     let max_ttl = max_access_token_ttl_seconds(config);
     for (id, application) in &config.applications {
         let label = format!("applications.{id}");
-        if !is_safe_identifier(id)
-            || id.len() > APPLICATION_ID_MAX_BYTES
-            || id.contains(':')
-            || crate::has_broker_secret_prefix(id)
+        if crate::has_broker_secret_prefix(id) {
+            errors.push("applications: application IDs must not begin with aab_".to_string());
+        } else if !is_safe_identifier(id) || id.len() > APPLICATION_ID_MAX_BYTES || id.contains(':')
         {
             errors.push(format!(
                 "{label} has an invalid application ID; use at most {APPLICATION_ID_MAX_BYTES} safe identifier characters"

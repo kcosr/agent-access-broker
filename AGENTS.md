@@ -637,8 +637,9 @@ This repository owns the official resolution conformance examples in
 `tests/fixtures/access-key-resolution/`. Keep the route's answers consistent
 with them and update the examples in the same commit as any code that changes
 the contract. A resolving service copies the examples from this repository
-and records the source commit. Store only the keyed hash and keep
-the raw token out of logs, audit, errors and `Debug`. Identity and expiry
+and records the source commit. Store only the keyed hash, plus the `sha256:`
+fingerprint for a Broker-tools application key. Keep both the raw token and
+the fingerprint out of logs, audit, errors and `Debug`. Identity and expiry
 are immutable and revocation is final. Each `[access_key_types.<id>]` has
 required `lifetime_options` (one to 16 distinct effective durations using
 `s`, `m`, `h` or `d`, positive and at most `3650d`, or `"never"`) and a
