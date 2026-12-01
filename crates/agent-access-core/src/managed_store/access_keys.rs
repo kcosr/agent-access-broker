@@ -1853,12 +1853,12 @@ impl ManagedStore {
     }
 }
 
-/// Row invariants the schema cannot state: every token carries at least one
-/// access key type and has a stored origin this store reads.
+/// Row invariants the schema cannot state: every non-application token carries at least
+/// one access key type. Application keys read their types from registration.
 pub(super) fn check_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
     let invalid: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM access_keys t WHERE NOT EXISTS
+            "SELECT EXISTS(SELECT 1 FROM access_keys t WHERE t.origin <> 'application' AND NOT EXISTS
                (SELECT 1 FROM access_key_type_links e WHERE e.key_id = t.key_id))",
             [],
             |row| row.get(0),
@@ -1878,6 +1878,25 @@ pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreEr
         return Ok(());
     }
     imported_store::validate_structure_through(conn, MANAGED_STORE_ACCESS_KEYS_VERSION)?;
+    agent_token_issuance::validate_context_rows(conn)?;
+    imported_gateway_routes::check_rows(conn)?;
+    microsoft_enrollments::check_rows(conn)?;
+    application_access::check_rows(conn)?;
+    account_usernames::check_rows(conn)?;
+    check_rows(conn)
+}
+
+pub(super) fn validate_application_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
+        validate_application_structure(&tx)?;
+        tx.commit().map_err(sql_unavailable)?;
+        return Ok(());
+    }
+    imported_store::validate_structure_through(
+        conn,
+        MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION,
+    )?;
     agent_token_issuance::validate_context_rows(conn)?;
     imported_gateway_routes::check_rows(conn)?;
     microsoft_enrollments::check_rows(conn)?;

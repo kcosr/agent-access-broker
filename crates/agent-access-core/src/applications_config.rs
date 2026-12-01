@@ -16,6 +16,11 @@ use url::Url;
 pub type ApplicationsConfig = BTreeMap<String, ApplicationConfig>;
 
 pub const APPLICATION_ID_MAX_BYTES: usize = 64;
+/// Refresh target for a key presented to a resolving service.
+pub const APPLICATION_ACCESS_KEY_RESOURCE: &str = "urn:agent-access-broker:access-key";
+/// Refresh target for a key whose holder may also be vouched for at the Broker.
+pub const APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE: &str =
+    "urn:agent-access-broker:access-key:broker-tools";
 pub const APPLICATION_REDIRECT_URI_MAX_BYTES: usize = 2048;
 const APPLICATION_MAX_REDIRECT_URIS: usize = 16;
 const APPLICATION_DISPLAY_NAME_MAX_BYTES: usize = 128;
@@ -31,6 +36,9 @@ pub struct ApplicationConfig {
     pub connect: ApplicationConnectLevel,
     pub allowed_execution_contexts: Vec<String>,
     pub allowed_services: Option<Vec<String>>,
+    /// Types assigned to application keys from the current registration.
+    #[serde(default)]
+    pub access_key_types: Vec<String>,
     #[serde(default = "default_access_token_ttl")]
     pub access_token_ttl: String,
     #[serde(default = "default_refresh_idle_ttl")]
@@ -127,7 +135,11 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
     let max_ttl = max_access_token_ttl_seconds(config);
     for (id, application) in &config.applications {
         let label = format!("applications.{id}");
-        if !is_safe_identifier(id) || id.len() > APPLICATION_ID_MAX_BYTES || id.contains(':') {
+        if !is_safe_identifier(id)
+            || id.len() > APPLICATION_ID_MAX_BYTES
+            || id.contains(':')
+            || crate::has_broker_secret_prefix(id)
+        {
             errors.push(format!(
                 "{label} has an invalid application ID; use at most {APPLICATION_ID_MAX_BYTES} safe identifier characters"
             ));
@@ -196,6 +208,18 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
                 ));
             }
         }
+        let mut seen = BTreeSet::new();
+        if application.access_key_types.len() > crate::ACCESS_KEY_MAX_TYPES
+            || application
+                .access_key_types
+                .iter()
+                .any(|id| !seen.insert(id) || !config.access_key_types.contains_key(id))
+        {
+            errors.push(format!(
+                "{label}.access_key_types must list at most {} distinct configured access key types",
+                crate::ACCESS_KEY_MAX_TYPES
+            ));
+        }
         match parse_ttl_seconds(&application.access_token_ttl) {
             Some(seconds) if seconds <= max_ttl => {}
             Some(_) => errors.push(format!(
@@ -224,6 +248,7 @@ pub struct ApplicationAccessTerms {
     pub read_only: bool,
     pub allowed_execution_contexts: Vec<String>,
     pub allowed_services: Option<Vec<String>>,
+    pub access_key_types: Vec<String>,
     pub access_token_ttl_seconds: u64,
     pub refresh_idle_ttl_seconds: u64,
 }
@@ -305,6 +330,7 @@ impl RegisteredApplication {
             read_only: self.config.connect == ApplicationConnectLevel::ReadOnly,
             allowed_execution_contexts: self.config.allowed_execution_contexts.clone(),
             allowed_services: self.config.allowed_services.clone(),
+            access_key_types: self.config.access_key_types.clone(),
             access_token_ttl_seconds: self.access_token_ttl_seconds,
             refresh_idle_ttl_seconds: self.refresh_idle_ttl_seconds,
         })

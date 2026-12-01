@@ -822,6 +822,52 @@ fn applications_validate_their_registration_and_prerequisites() {
     }
 }
 
+#[test]
+fn applications_validate_access_key_types_and_reserved_ids() {
+    let mut config = application_config();
+    assert!(
+        config.applications["example-runner"]
+            .access_key_types
+            .is_empty()
+    );
+    let key_type = access_key_config().access_key_types["inference"].clone();
+    for index in 0..17 {
+        config
+            .access_key_types
+            .insert(format!("type-{index}"), key_type.clone());
+    }
+    config
+        .applications
+        .get_mut("example-runner")
+        .unwrap()
+        .access_key_types = (0..16).map(|index| format!("type-{index}")).collect();
+    validate_broker_config(&config).unwrap();
+    for types in [
+        (0..17).map(|index| format!("type-{index}")).collect(),
+        vec!["type-0".into(), "type-0".into()],
+        vec!["unknown".into()],
+    ] {
+        let mut invalid = config.clone();
+        invalid
+            .applications
+            .get_mut("example-runner")
+            .unwrap()
+            .access_key_types = types;
+        assert_contains(
+            &validation_errors(validate_broker_config(&invalid)),
+            "access_key_types must list at most 16 distinct configured access key types",
+        );
+    }
+    let application = config.applications.remove("example-runner").unwrap();
+    config
+        .applications
+        .insert("aab_reserved".into(), application);
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "has an invalid application ID",
+    );
+}
+
 /// The production sample with one access key type and username settings.
 fn access_key_config() -> BrokerConfig {
     let raw =

@@ -13,6 +13,7 @@ use crate::ingress::source::auth_source_key;
 use crate::observability;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
+    APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE,
     ApplicationAuthorizationParameters, ApplicationGrant, ApplicationGrantRefusal,
     ApplicationGrantRefused, ApplicationRegistration, ApplicationRevocation, ApplicationTokenMint,
     AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication, SourceContext,
@@ -120,6 +121,8 @@ pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
         "revocation_endpoint": format!("{issuer}{REVOKE_PATH}"),
+        "access_key_resource": APPLICATION_ACCESS_KEY_RESOURCE,
+        "access_key_broker_tools_resource": APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],

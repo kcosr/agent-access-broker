@@ -2985,6 +2985,7 @@ async fn access_keys_are_not_broker_credentials_on_http_surfaces() {
                 allowed_services: None,
                 access_token_ttl: "8h".into(),
                 refresh_idle_ttl: "90d".into(),
+                access_key_types: Vec::new(),
             },
         );
     })

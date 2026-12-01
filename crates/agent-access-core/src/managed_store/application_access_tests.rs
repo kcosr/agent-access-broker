@@ -91,6 +91,7 @@ fn terms(read_only: bool) -> ApplicationAccessTerms {
         allowed_services: Some(vec!["jira".into()]),
         access_token_ttl_seconds: 8 * 60 * 60,
         refresh_idle_ttl_seconds: 90 * 24 * 60 * 60,
+        access_key_types: Vec::new(),
     }
 }
 
@@ -197,6 +198,78 @@ fn sql(store: &ManagedStore, statement: &str) {
 
 fn resolves(store: &ManagedStore, token: &str) -> Result<BrokerTokenIdentity, ManagedStoreError> {
     store.resolve_broker_token(&hasher(), token)
+}
+
+#[test]
+fn application_key_migration_preserves_keys_and_enforces_immutable_private_links() {
+    let temp = temp();
+    let path = temp.path().join("store.sqlite");
+    let old = store_at(&path, Some(MANAGED_STORE_ACCESS_KEYS_VERSION));
+    principal(&old, "alice", "user");
+    sql(
+        &old,
+        "INSERT INTO access_keys
+        (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by)
+        VALUES ('ak_portal', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alice', 'Personal',
+          'portal', 'incarnation', '2026-01-01T00:00:00Z', 'alice');
+        INSERT INTO access_key_type_links VALUES ('ak_portal', 'inference', 0);",
+    );
+    let before = old.access_key("ak_portal").unwrap().unwrap();
+    drop(old);
+    let store = store_at(&path, None);
+    assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
+    assert_eq!(store.access_key("ak_portal").unwrap().unwrap(), before);
+    let fingerprint = format!("sha256:{}", "a".repeat(64));
+    {
+        let conn = store.connection.lock().unwrap();
+        conn.execute(
+            "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, application_access_id, broker_tools_fingerprint)
+            VALUES ('ak_application', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'alice',
+              'example-runner', 'application', 'incarnation', '2026-01-01T00:00:00Z',
+              'alice', 'removed-access', ?1)",
+            [&fingerprint],
+        )
+        .unwrap();
+        // No foreign key, and application keys carry no stored types.
+        super::super::access_keys::check_rows(&conn).unwrap();
+        for statement in [
+            "UPDATE access_keys SET application_access_id = NULL WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET application_access_id = 'replacement' WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET broker_tools_fingerprint = NULL WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET broker_tools_fingerprint = 'changed' WHERE key_id = 'ak_application'",
+        ] {
+            assert!(conn.execute(statement, []).is_err(), "{statement}");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, broker_tools_fingerprint)
+            SELECT 'ak_duplicate', 'ccccccccccccccccccccccccccccccccccccccccccc', principal_id,
+              name, origin, username_incarnation, created_at, created_by, broker_tools_fingerprint
+            FROM access_keys WHERE key_id = 'ak_application'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, broker_tools_fingerprint)
+            SELECT 'ak_forbidden', 'ddddddddddddddddddddddddddddddddddddddddddd', principal_id,
+              name, 'administrator', username_incarnation, created_at, created_by, 'fingerprint'
+            FROM access_keys WHERE key_id = 'ak_application'",
+                []
+            )
+            .is_err()
+        );
+    }
+    drop(store);
+    let reopened = store_at(&path, None);
+    assert!(!reopened.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
 }
 
 #[test]

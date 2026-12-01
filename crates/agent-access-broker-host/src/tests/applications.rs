@@ -29,6 +29,7 @@ fn application(connect: ApplicationConnectLevel, secret_path: &Path) -> Applicat
         allowed_services: None,
         access_token_ttl: "8h".into(),
         refresh_idle_ttl: "90d".into(),
+        access_key_types: Vec::new(),
     }
 }
 
@@ -326,6 +327,8 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "authorization_endpoint": "http://localhost/v1/applications/authorize",
             "token_endpoint": "http://localhost/v1/applications/token",
             "revocation_endpoint": "http://localhost/v1/applications/revoke",
+            "access_key_resource": "urn:agent-access-broker:access-key",
+            "access_key_broker_tools_resource": "urn:agent-access-broker:access-key:broker-tools",
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
