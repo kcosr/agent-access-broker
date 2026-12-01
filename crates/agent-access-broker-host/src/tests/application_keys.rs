@@ -174,6 +174,133 @@ async fn key_mint_standing_and_type_refusals_are_distinct_from_a_disabled_person
 }
 
 #[tokio::test]
+async fn every_username_and_group_standing_refusal_leaves_the_connection_usable() {
+    for standing in ["no_username", "awaiting_confirmation", "reserved", "groups"] {
+        let apps = key_apps().await;
+        let connected = apps.connect().await;
+        let refresh = connected["refresh_token"].as_str().unwrap();
+        let store = apps.store();
+        match standing {
+            "no_username" => {
+                store
+                    .set_account_username_setting(
+                        "alice",
+                        &agent_access_core::AccountUsernameSetting::ManualNone,
+                        "admin",
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            "awaiting_confirmation" | "reserved" => {
+                let mut config = apps.config.clone();
+                if standing == "awaiting_confirmation" {
+                    config.usernames.existing_usernames = vec!["alice".into()];
+                } else {
+                    config.usernames.reserved_names = vec!["alice".into()];
+                }
+                apps.fixture._broker.reload_config(&config).await;
+            }
+            "groups" => {
+                let contexts =
+                    agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
+                for index in 0..65 {
+                    let group_id = format!("group-{index}");
+                    store
+                        .create_group(
+                            agent_access_core::GroupWriteRequest {
+                                group_id: group_id.clone(),
+                                display_name: None,
+                                description: None,
+                                auto_enroll_new_microsoft_users: false,
+                                agent_token_issuance: Default::default(),
+                                created_by: "admin".into(),
+                            },
+                            &contexts,
+                        )
+                        .unwrap();
+                    store.add_group("alice", &group_id, "admin").unwrap();
+                }
+            }
+            _ => unreachable!(),
+        }
+        let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+        for resource in [
+            APPLICATION_ACCESS_KEY_RESOURCE,
+            APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
+        ] {
+            assert_eq!(
+                mint_key(&apps, refresh, resource).await,
+                (StatusCode::BAD_REQUEST, json!({"error": "access_denied"})),
+                "{standing}"
+            );
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM access_keys", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{standing}");
+        }
+        // Neither refusal consumes the refresh grant or ends its connection.
+        assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 1);
+        assert_eq!(apps.admin_access().await[0]["connected"], true);
+        let (status, body) = apps.refresh(refresh).await;
+        assert_eq!(status, StatusCode::OK, "{standing}: {body}");
+        assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_key_mint_audit_keeps_one_committed_key_and_withholds_its_secret() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let db = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+    let key_ids = || {
+        db.prepare("SELECT key_id FROM access_keys ORDER BY key_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert!(key_ids().is_empty());
+    let audit = rusqlite::Connection::open(&apps.fixture.audit_path).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER fail_application_key_audit BEFORE INSERT ON audit_events
+             WHEN NEW.action = 'applications.token.issued'
+             BEGIN SELECT RAISE(ABORT, 'private-application-key-audit-failure'); END;",
+        )
+        .unwrap();
+    let (status, body) =
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body, json!({"error": "server_error"}));
+    let committed = key_ids();
+    assert_eq!(committed.len(), 1);
+    audit
+        .execute_batch("DROP TRIGGER fail_application_key_audit")
+        .unwrap();
+    // A new explicit mint creates exactly one other key; the failed response
+    // neither deletes its committed row nor causes a retry of that mint.
+    let (status, body) =
+        mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(agent_access_core::is_access_key(
+        body["access_token"].as_str().unwrap()
+    ));
+    let current = key_ids();
+    assert_eq!(current.len(), 2);
+    assert!(current.contains(&committed[0]));
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 1);
+    let issued = application_audit(&apps, "applications.token.issued");
+    let key_events: Vec<_> = issued
+        .iter()
+        .filter(|event| event["origin"] == "application")
+        .collect();
+    assert_eq!(key_events.len(), 1);
+    assert_ne!(key_events[0]["keyId"], committed[0]);
+}
+
+#[tokio::test]
 async fn full_key_cap_is_429_token_limit_and_broker_refresh_still_works() {
     let apps = key_apps().await;
     let connected = apps.connect().await;
