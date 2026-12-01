@@ -3011,9 +3011,10 @@ new administrator is rejected without provisioning one.
 ## Applications
 
 `[applications.<id>]` registers a client application that obtains short-lived
-agent tokens for a person who approved it in the portal. The contract, flow
+Broker tokens and access keys for a person who approved it in the portal. The contract, flow
 and administration are in [applications.md](applications.md). The table name
-is the OAuth client ID: at most 64 safe identifier characters, without `:`.
+is the OAuth client ID: at most 64 safe identifier characters, without `:`
+and without the `aab_` prefix.
 
 ```toml
 [applications.example-runner]
@@ -3023,6 +3024,7 @@ redirect_uris = ["https://runner.example.test/auth/broker/callback"]
 connect = "read_write"
 allowed_execution_contexts = ["internal"]
 allowed_services = ["jira"]
+# access_key_types = ["inference"] # IDs configured under access_key_types
 access_token_ttl = "8h"
 refresh_idle_ttl = "90d"
 ```
@@ -3033,9 +3035,10 @@ refresh_idle_ttl = "90d"
 | `client_secret_ref` | yes | An `env:` or `file:` reference to the client secret. |
 | `redirect_uris` | yes | 1 to 16 distinct absolute `https` URIs of at most 2,048 bytes, without fragment or credentials. Plain `http` is accepted only for a loopback host. A request's `redirect_uri` must equal one exactly. |
 | `connect` | yes | `none`, `read_only` or `read_write`: what everyone who connects receives. |
-| `allowed_execution_contexts` | yes | The context caveat of every minted token: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents present a token. |
-| `allowed_services` | no | When set, the service caveat of every minted token: one or more distinct service names. A name no service has grants nothing. |
-| `access_token_ttl` | no | Lifetime of each minted token; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. |
+| `allowed_execution_contexts` | yes | The context caveat of minted Broker tokens and current vouched Broker access: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents use Broker access. |
+| `allowed_services` | no | When set, the service caveat of minted Broker tokens and current vouched Broker access: one or more distinct service names. A name no service has grants nothing. |
+| `access_key_types` | no | Zero to 16 distinct configured access key type IDs. Absent or empty means no key minting. Unknown IDs, duplicates and longer lists fail startup and candidate reload; a rejected reload preserves the previous registration. |
+| `access_token_ttl` | no | Lifetime of each minted Broker token and upper bound for application key expiry; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. Eligible key types' finite maxima may shorten a key's expiry. |
 | `refresh_idle_ttl` | no | How long a refresh token may go unused before it stops working; default `90d`, at most `3650d`. |
 
 Applications require managed identity authority, `[managed_store]`,
@@ -3050,6 +3053,14 @@ application sends it with HTTP Basic authentication. Secrets and registrations
 are loaded at startup and reload. A reload that changes or removes a
 registration applies to the next request; see
 [what a change affects](applications.md#registering-an-application).
+
+Application key issuance ignores each type's `self_service` switch and does
+not select a `lifetime_options` value. Types used only by applications still
+require `lifetime_options` and `default_lifetime`, and normally set
+`self_service = false`. Set their maximum at least as long as the
+registration's `access_token_ttl` when that registration should set the key's
+lifetime. An administrator can change registered types without a new approval;
+resolution intersects the current list with the person's current eligibility.
 
 ## Access key types
 
@@ -3073,7 +3084,8 @@ rules below whenever it evaluates one. A trusted caller with
 creates their own access keys from their browser session, and an
 administrator issues them for service accounts, through the
 [management routes](http-api.md#usernames-and-access-keys) and the
-`admin access-keys` commands.
+`admin access-keys` commands. Registered applications also mint keys through
+their refresh grants; see [application key minting](applications.md#access-key-minting).
 
 ```toml
 [access_key_types.inference]
@@ -3090,7 +3102,7 @@ self_service = true
 | `description` | no | Plain text people see when they create a key of this type, such as where to point their tool: 1 to 1024 bytes, no control characters or surrounding whitespace. It is shown in the types listing and a person's options, never in a resolution answer. |
 | `lifetime_options` | yes | One to 16 lifetime strings, in display order. Each is a positive duration using `s`, `m`, `h` or `d`, at most `3650d`, or `"never"`. Entries must be distinct by effective duration. |
 | `default_lifetime` | yes | The lifetime the portal uses for this type's initial selection, or when a manual selection is no longer offered; it must match an option by effective duration, or be `"never"` when that option is listed. The server never supplies it for an omitted issuance lifetime. |
-| `self_service` | no | Whether a signed-in person who may hold this type may create keys of it for themselves; default `false`. An administrator's issuance does not need it: with `false`, only an administrator hands the type out, to people as well as to service accounts. |
+| `self_service` | no | Whether a signed-in person who may hold this type may create keys of it for themselves; default `false`. Administrator and registered-application issuance do not require it. |
 
 An access key type names no execution contexts. Where a key of a type may
 be used is decided by the service that resolves it, by its own rules; the
@@ -3102,7 +3114,7 @@ configuration: an administrator sets it on accounts and groups as their
 [access key types](roles.md#access-key-types), and a configured
 access key type is on for nobody until an administrator allows it.
 
-A key names its access key types and a required `lifetime` when it is minted.
+A portal or administrator mint names its access key types and a required `lifetime`.
 Duration strings use the `[broker_tokens]` TTL syntax (`s`, `m`, `h`, `d`).
 The lifetime must match an option of every chosen type by effective duration;
 `"24h"` therefore matches `"1d"`, and `"never"` matches only `"never"`.
@@ -3129,7 +3141,7 @@ no account or group setting names it (below). Withdrawing an account's access
 takes effect at once; adding options never extends a key's own expiry.
 Turning `self_service` off stops people creating new keys of that type and
 leaves existing ones as they are; an
-administrator can still issue the type for a person who may hold it.
+administrator or registered application can still issue the type for an eligible person.
 
 Startup and reload refuse a configuration that no longer defines an
 access key type a saved access key type setting names, and say which type
@@ -3141,7 +3153,8 @@ access key type added later is never added to a saved setting.
 A resolution answer is at most 16 KiB, and a key carries at most 16 access
 key types. The largest answer these limits allow, 16 types with 64-byte IDs
 for a subject with a 256-byte name and 64 groups with 128-byte IDs, is
-10,755 bytes, so no configuration is refused for the size of its answers.
+10,804 bytes including a 64-byte application ID, so no configuration is refused
+for the size of its answers.
 
 ## Usernames
 

@@ -437,14 +437,17 @@ Your operator can register an application, such as a job runner, that works
 with the Broker on your behalf. Instead of asking you for a token, the
 application sends your browser to the Broker the first time it needs access.
 You do not need self-service or permission to issue tokens: the application
-obtains its own short-lived tokens, and you never hold them.
+obtains its own short-lived Broker tokens and access keys, and you never hold them.
 
 1. Sign in if the Broker asks you to. You return to the request afterwards.
 2. The page names the application, the access level it will have and the
    account you are signed in as. **Read-only** means it can use only actions
    classified as reads; **Read and write** means it can also make changes. In
    both cases it stays within what you are already allowed to do. An
-   administrator sets the level; you cannot change it on this page.
+   administrator sets the level; you cannot change it on this page. **Access key
+   types** lists the types its keys may use when your account is eligible, or
+   **None**. An administrator can change that list. You may approve without a
+   username; the application can mint keys only once your account is eligible.
 3. If the account is not yours, choose **Use a different account** and sign in
    again; the request stays open. If your sign-in changes while the page is
    open, for example in another tab, your answer is not sent: the page shows
@@ -466,10 +469,11 @@ your access for it, and offers only the way back to the application.
 
 **Account > Applications** lists the applications that are connected for
 you, with their access level, status, when each last connected and was last
-used, and how many tokens each currently holds. Those tokens are not listed
-under **Tokens**. An application your operator no longer registers is shown as
+used, and how many Broker tokens each currently holds; the count excludes
+access keys. Application tokens and keys are kept out of your individual
+**Tokens** and **Keys** lists. An application your operator no longer registers is shown as
 **Application unavailable**, without an access level, and obtains nothing.
-Choose **Remove** to end an application's access at once: every token it holds
+Choose **Remove** to end an application's access at once: every token and key it holds
 for you stops working, and it must ask for your approval again. The same list
 and removal are available to a `user_manage` client through the
 [application access routes](applications.md#managing-access).

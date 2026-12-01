@@ -398,7 +398,8 @@ self-service nor permission to issue tokens.
 2. Read **Connect _application_?**: check the application's name, the **Access
    level** (**Read-only** or **Read and write**, set by an administrator) and
    **Signed in as**. Choose **Use a different account** if the account is not
-   yours.
+   yours. Review **Access key types**: the application can use those types
+   when your account is eligible, and an administrator can change them.
 3. Choose **Approve**, or **Cancel** to decline. Either returns you to the
    application.
 4. To review or end the access later, open the account menu, choose **Account
@@ -408,9 +409,9 @@ self-service nor permission to issue tokens.
 Expected result: after **Approve**, the application continues without asking
 you for a token. Once it has finished connecting, normally within moments,
 **Account > Applications** lists it as **Connected** with its access level,
-last use and live token count; until then the list is unchanged, and an
+last use and live Broker token count, excluding keys; until then the list is unchanged, and an
 application you had already connected keeps working. After **Remove**, its
-tokens stop working at once and it must ask for your approval again. Removing
+tokens and keys stop working at once and it must ask for your approval again. Removing
 does not lift an administrator's restriction: the confirmation says so when
 there is one, and approving again gives the same read-only level, or is
 refused while an administrator has your access disabled.

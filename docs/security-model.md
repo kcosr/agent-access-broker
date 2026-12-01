@@ -451,6 +451,14 @@ bindings and paused or inactive humans share a generic denial. Identity-access
 pause controls both username and fingerprint methods, separately from issued
 tokens and browser login.
 
+The fingerprint path also accepts a vouched Broker-tools application key,
+after identity-token lookup finds no matching row. It uses the complete key
+active test and the application's current contexts, services and read-only
+limits at admission and again when comparing its private proof after waits.
+This applies to HTTP invocation/discovery and each opted-in gateway, never
+HTTP MCP or management. A matching disabled identity token does not fall
+back to a key. Pause stops vouched keys but not application Broker tokens.
+
 Each username binding and each human's identity token can also be disabled or
 made [read-only](managed-identity.md#read-only-paths). A disabled identity token
 is indistinguishable from an unknown fingerprint. Read-only is a ceiling on the
@@ -1070,8 +1078,10 @@ on the following.
 **Two credentials, two audiences.** A Broker token authenticates to the
 Broker; an access key authenticates to a resolving service. The Broker
 refuses an access key as a credential on every path of its own, and a Broker
-token is not an access key. A client that needs both holds both, and the loss of one
-does not expose the other's audience.
+token is not an access key. A trusted caller with a separate forwarding
+capability may vouch for a Broker-tools application's key holder using the
+stored fingerprint path. Possessing the raw key alone never authenticates a
+request directly to the Broker.
 
 **What the resolving service is trusted with.** It holds a trusted-caller
 credential with the resolution capability, which lets it ask whose key a
@@ -1080,8 +1090,9 @@ nobody to the Broker. It necessarily sees the raw keys its clients present,
 so it is trusted to protect them. The Broker tells it facts an
 administrator decided (the subject, its local groups, the types the key
 holds); what those facts permit is the resolving service's own policy. The
-Broker stores only a keyed hash of each key and keeps the raw value out of
-logs, audit, errors and debug output.
+Broker stores a keyed hash of each key and, only for Broker-tools application
+keys, an immutable SHA-256 fingerprint. It keeps both the raw value and the
+fingerprint out of ordinary reads, logs, audit, errors and debug output.
 
 **Withdrawal is by re-asking.** The Broker evaluates current state at every
 resolution and pushes nothing. Revocation, a disabled owner, a paused

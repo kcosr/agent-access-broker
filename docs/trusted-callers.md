@@ -197,14 +197,30 @@ A fingerprint requires `allow_forwarded_identity = true`. It has exactly the for
 `sha256:` plus 64 lowercase hexadecimal digits. Forbidden or malformed forwarding
 fails even beside a valid principal token. An explicit principal credential
 remains authoritative; an invalid one never falls back to the fingerprint.
-For Broker invocation, the fingerprint must belong to an identity token with
+For Broker invocation, the Broker looks first for an identity token with
 Broker tools (`enabled`) on, owned by an active human with
-unpaused identity access; a disabled token is an unknown fingerprint. A read-only
+unpaused identity access; a matching disabled token is denied without falling
+back to a key. A read-only
 identity token limits fingerprint access to actions classified as reads.
-Fingerprint identity grants invocation access only. Git also requires its gateway
+Only when no identity token matches does lookup check the stored fingerprint
+of a [Broker-tools application key](applications.md#broker-tools-through-a-trusted-caller).
+Proxy-only, portal and administrator keys store none. The key must pass the
+full current active test, including expiry, username standing, identity-access
+pause, linked access and eligible-type deadlines. Its request carries the
+current application's contexts, services and effective read-only limits,
+through the same invocation ceiling used by Broker tokens. Lookup writes no
+usage state. The private proof binds the person and gate, fingerprint, key,
+access/version and limits; revalidation after waits reruns the full active
+test and compares the proof. An unchanged request remains admissible.
+
+Fingerprint identity grants invocation and discovery access only. Each gateway,
+including Git and imported gateways, requires its own
 `allow_forwarded_identity = true` to accept token-free fingerprint identity;
 all gateways enforce supplied caller authentication regardless of that opt-in.
-Explicit invalid Basic credentials never fall back to forwarding.
+HTTP MCP accepts identity-token fingerprints only and refuses vouched keys;
+management refuses both. The resolution route's fingerprint form remains
+identity-token-only. Explicit invalid Basic credentials never fall back to
+forwarding, and the raw access key remains refused as a Broker credential.
 
 ### Protected fields and audit
 
@@ -223,6 +239,9 @@ uses source name/kind `trusted_user`, header `x-agent-access-user`, scheme
 the namespace and opaque binding ID. Username and fingerprint identity sources
 record `readOnlyAccess`, the admitted path's read-only setting. Ordinary tokens
 retain their token provenance and omit it.
+Vouched keys use source type/name `forwarded_application_key`, with
+`applicationId` and `keyId` and no token ID. Service, context and read-only
+refusals use `identityAccess` details and path-neutral wording.
 Caller trust does not confer client-address trust; `network.trusted_proxies` is
 independent. Logs and denial bodies do not expose caller secrets, fingerprints,
 raw failed usernames or private session proofs.
@@ -236,8 +255,8 @@ identity merely by forwarding requests. Its ordinary Broker-token and browser
 traffic can remain independent of identity attestation.
 
 For username mode, the trusted launcher derives and controls the user assertion.
-For fingerprint mode, ingress verifies possession of the registered identity
-bearer and forwards its fingerprint; the fingerprint alone is not proof of
+For fingerprint mode, ingress verifies possession of the identity bearer or
+Broker-tools application key and forwards its fingerprint; the fingerprint alone is not proof of
 possession. Keep the raw bearer outside workloads. See
 [managed identity](managed-identity.md) for inventory and rotation.
 

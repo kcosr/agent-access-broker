@@ -65,7 +65,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `033_agent_token_issuance`, `034_agent_token_issuance_contexts`,
 `035_imported_gateway_routes`, `036_microsoft_enrollments`, and
 `037_application_access`, `038_confluence_content_resources`,
-`039_resource_browser_urls`, and `040_access_keys` in order. The
+`039_resource_browser_urls`, `040_access_keys`, and
+`041_application_access_keys` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -91,6 +92,14 @@ access, and changes no other row. See
 [Access keys and usernames](#access-keys-and-usernames). Older
 binaries reject the advanced ledger; rollback requires a matched
 pre-migration backup.
+
+Migration `041_application_access_keys` adds the nullable immutable
+`access_keys.application_access_id` link and `broker_tools_fingerprint`.
+Existing key rows keep NULL values for both. The link has no foreign key so
+ended keys survive removal of their access. The fingerprint is nullable,
+unique and allowed only for `application` origin; mint stores it only for a
+Broker-tools key. No raw key is stored. Older binaries reject the advanced
+ledger; rollback requires the matching pre-migration database and binary.
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
@@ -353,7 +362,7 @@ path as finite tokens.
 
 ### Application access
 
-[Registered applications](applications.md) mint `agent_invoke` tokens for a
+[Registered applications](applications.md) mint `agent_invoke` Broker tokens and access keys for a
 person who approved them. Migration `037_application_access` adds three tables
 and the nullable `broker_tokens.application_access_id`, and changes no existing
 row.
@@ -380,22 +389,40 @@ client, redirect URI and challenge it is bound to. Codes and refresh tokens use
 the prefixes `aac_` and `aar_`, outside the `aab_` token namespace, and no
 identity path resolves them.
 
-A token minted for an application is an ordinary `broker_tokens` row whose
+A Broker token minted for an application is an ordinary `broker_tokens` row whose
 `application_access_id` names its access. The column is deliberately not a
 foreign key: tokens of a removed access keep the value, so they stay out of
 the token lists and are deleted by retention. The personal and administrative
 token lists select only rows where it is null; the access reports the count of
-its live tokens. The trigger `application_access_tokens_on_principal_disable`
-revokes a person's application-minted tokens whenever their status becomes
+its live Broker tokens. Application keys use their own immutable
+`access_keys.application_access_id`, have no type links, and resolve against
+the current registration's eligible types. They have an independent cap of
+256 live keys per access, counted and inserted in one immediate transaction.
+Portal and administrator key lists and key-id operations exclude them; the
+per-account cap of 100 excludes them, while username key counts include them.
+The trigger `application_access_tokens_on_principal_disable`
+revokes a person's application-minted Broker tokens whenever their status becomes
 `disabled`, on every path that changes it.
 
+Disconnect, replacement code exchange, refresh-token revocation, access
+disable and removal end both kinds transactionally, before an access row is
+deleted. A read-only change ends Broker tokens only. Principal disable and
+identity-access pause make keys inactive without revoking them. Vouched key
+admission uses a read-only fingerprint lookup and rechecks complete active
+state and current limits when comparing its private proof after waits; it
+never writes usage or renews membership.
+
 Requests are deleted when used or expired, codes when expired,
-application-minted token rows once expired or revoked for 7 days, and access
+application-minted Broker token and key rows once expired or revoked for 7 days, and access
 rows that are neither connected, awaiting a code exchange nor restricted, each
-by the next authorization or token request. Startup and reload revoke the live
-tokens the current registrations no longer mint, with `revoked_by` set to
-`system:application_registration`. An older binary refuses the `037`
-ledger; rollback requires the matching pre-migration database and binary.
+by the next authorization or token request. An access with live Broker tokens
+or keys is retained. Startup and reload revoke Broker tokens the current
+registrations no longer mint, and keys only for removed or non-connecting
+registrations, with `revoked_by` set to `system:application_registration`.
+Reconciliation's `revokedTokens` count includes both kinds. The current key
+evaluator refuses an absent or non-connecting registration even if
+reconciliation fails. Older binaries refuse the advanced ledger; rollback
+requires the matching pre-migration database and binary.
 
 ### Agent token issuance storage and upgrade
 
@@ -522,6 +549,10 @@ on; no lookup by email finds or merges accounts.
 `access_keys` stores a keyed HMAC-SHA-256 of the raw key, computed as
 `broker_tokens` computes a Broker token's, under `broker_tokens.hash_key_ref`.
 The raw key is returned once when the key is minted and is not stored.
+Broker-tools application keys also store the SHA-256 of the whole raw key as
+`sha256:` plus 64 lowercase hexadecimal digits. Proxy-only application keys,
+portal keys and administrator keys store no fingerprint. Raw keys and
+fingerprints are excluded from ordinary reads, logs, audit and `Debug`.
 The expiry constraint is `CHECK (expires_at IS NULL OR expires_at > created_at)`;
 the immutability trigger compares expiry with `IS NOT` so neither a finite
 expiry nor NULL can be replaced.
@@ -530,15 +561,19 @@ expiry nor NULL can be replaced.
 | --- | --- |
 | `key_id` | `ak_` followed by 32 hexadecimal characters; safe to show and log. |
 | `principal_id` | The owner: a person for `portal` and `application`, a person or a service account for `administrator`. A trigger refuses any other pairing. |
-| `name` | The label its creator chose, 1 to 128 bytes. |
-| `origin` | `portal` (the owner created it), `administrator` (an administrator, recorded in `created_by`, issued it for the owner) or `application`. No operation issues or resolves `application`. |
+| `name` | A creator-chosen label, 1 to 128 bytes, or the registration ID for an application key. |
+| `origin` | `portal` (the owner created it), `administrator` (an administrator issued it for the owner) or `application` (minted through an application's refresh grant). |
+| `application_access_id` | Immutable nullable access link, with no foreign key. Application keys retain it after access removal. |
+| `broker_tools_fingerprint` | Immutable nullable unique fingerprint for the trusted identity path, permitted only on application keys. |
 | `username_incarnation` | The owner's username incarnation at mint. |
 | `created_at`, `expires_at` | Mint time and immutable expiry. `expires_at` is nullable: NULL means never; a timestamp must be later than `created_at`. |
 | `revoked_at`, `revoked_by` | Set together, once. A trigger refuses any later change. |
 | `last_used_at` | Written when a key resolves as active, at most once every five minutes per key. A failed write does not change the answer. |
 
 `access_key_type_links` lists the [access key type](configuration.md#access-key-types)
-names a key carries, 1 to 16 of them. Only the names are stored. At evaluation,
+names a portal or administrator key carries, 1 to 16 of them. Application keys
+have no links: their types come from the current registration. Only type names
+are stored in links. At evaluation,
 a type's maximum is unlimited when its current `lifetime_options` include
 `"never"`, or the longest listed duration otherwise. Who may hold the type
 comes from the current account and group settings. A finite maximum is
@@ -568,7 +603,12 @@ that comes only from Microsoft group evidence is not considered. A key
 whose owner's name was changed or taken away, or whose owner lost access to
 its types, therefore stops being active without its row changing.
 
-Key rows are not pruned. Disabling a principal or pausing a person's
+An application key also requires its linked access to exist, be enabled and
+connected, and its current registration to allow connecting. Only registered
+types that the person currently may hold are returned.
+
+Portal and administrator key rows are not pruned; application keys are deleted
+7 days after expiry or revocation. Disabling a principal or pausing a person's
 identity access does not revoke access keys: they are inactive meanwhile
 and active again afterwards. A person whose identity-access row is missing
 never has an active key.
@@ -978,7 +1018,8 @@ The managed store is stateful rather than append-only:
 - `agent_invoke` broker tokens are paused and resumed by nullable timestamps,
   while broker tokens and rights are permanently revoked by timestamps;
 - access keys are permanently revoked by timestamps; expired and revoked
-  access keys are not pruned;
+  portal and administrator keys are not pruned, while application keys are
+  deleted after 7 days;
 - a username is replaced or deleted when an administrator changes or
   releases it, and a service account's is created and removed with its kind;
 - expired tokens, paused tokens, revoked tokens, expired rights, disabled

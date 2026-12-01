@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Application keys add migration `041_application_access_keys` and remove
+  the `origin_unsupported` inactive reason.** Back up before upgrading Broker
+  and portal; rollback requires the matching pre-migration database and binary.
+  Application IDs cannot begin with `aab_`. Consent reads now include
+  `accessKeyTypes`, and `revokedTokens` counts ended application keys as well
+  as Broker tokens; `liveTokenCount` remains Broker-token-only. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+
 - **Administrator service-limit responses report `source` instead of `overridden`.**
   Update consumers to use `principal` for an account override, `service` for a
   service-specific limit, and `default` for the configured or built-in default.
@@ -275,6 +283,15 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53), [#55](https://github.com/kcosr/agent-access-broker/pull/55))
 
 ### Added
+
+- **Registered applications can mint short-lived access keys and inspect or
+  revoke their own keys and Broker tokens.** Registration `access_key_types`
+  controls the currently eligible types; consent displays them. Broker-tools
+  keys support trusted fingerprint vouching for HTTP invocation, discovery
+  and opted-in gateways within current application limits. Raw keys remain
+  refused as Broker credentials; HTTP MCP and management refuse vouched keys.
+  See [application access](docs/applications.md) for resources, caps, status
+  and lifecycle.
 
 - **Local identity-token helper.** Linux deployments can enable the
   `[local_socket]` peer-credential listener with `operations = ["identity_token"]`.

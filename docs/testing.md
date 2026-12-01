@@ -1547,14 +1547,36 @@ that remove and restore a registration, and a failed mint audit. CLI
 assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
 `admin principals application-access`.
+
+Core `managed_store/application_access_key_tests.rs` covers migration 041, both
+resource choices, mint ordering, fixed expiry and dynamic type deadlines,
+independent key caps under concurrent inserts, lifecycle and retention,
+client-owned status and revocation, and fingerprints only on Broker-tools
+keys. Host `tests/application_keys.rs` checks the resource and status wire
+contracts through the production router, all username/group standing failures
+without invalidating the refresh connection, failed mint audits that withhold
+the committed secret, reload changes and the consent type list. Core
+`managed_store/application_key_identity_tests.rs` checks identity-token-first lookup,
+full active-state revalidation and proof identity. Host
+`tests/application_identity*.rs` and
+`tests/openapi_gateway/application_identity.rs` exercise invocation, discovery,
+native Git and generated HTTP gateways with application limits, ordinary-credential
+precedence, HTTP MCP/management refusals, path-neutral denials, changed proofs
+and unchanged waits. These use synthetic local fixtures, not a live ingress or
+external provider.
+
 The portal's `unit/applications.test.ts` covers the request-ID, redirect
 address and state helpers, the API client and the rendered approval card,
-**Account > Applications** table and **Access paths** row.
+**Account > Applications** table and **Access paths** row. Consent assertions
+include ordered type IDs/display names, the empty list and the administrator's
+ability to change it. Existing list and CLI tests verify the server-provided
+values without deriving counts on the client.
 `tests/applications-live.spec.ts` starts a real Broker with two registered
 applications and plays the application's side of the OAuth flow over HTTP with
 its client secret; only the applications' redirect addresses are answered by
-the test. It covers sign-in returning to the request, the approval ending in a
-top-level navigation that carries the code, cancel, an answered request, the
+the test. It checks consent's configured key types and **None** for an empty
+registration without requiring key eligibility, then sign-in returning to the
+request, the approval ending in a top-level navigation that carries the code, cancel, an answered request, the
 **Account** list for a person without self-service changing only at the code
 exchange, an administrator's **Read-only**, **Enabled** and **Remove**
 against the refresh token, a restriction surviving the person's **Remove** and

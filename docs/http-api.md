@@ -382,7 +382,7 @@ evidence it reports the window of the renewal it waited for:
 ```
 
 `readOnlyAccess` appears only for a [trusted fingerprint identity](managed-identity.md),
-the attested path REST accepts. `true` means the identity token is
+the attested path REST accepts, including a vouched application key. `true` means the path is
 [read-only](managed-identity.md#read-only-paths): discovery lists only actions
 classified as reads, and a write returns 403 `service_action_denied` with reason
 `identity access is read-only`. Issued Broker tokens, browser sessions and other
@@ -4122,8 +4122,8 @@ invocation admission, not cancellation of already admitted work.
 
 ## Application access
 
-[Registered applications](applications.md) obtain agent tokens for a person who
-approved them. Four routes are an OAuth 2.0 authorization server and do not use
+[Registered applications](applications.md) obtain Broker tokens and access keys for a person who
+approved them. Five routes are an OAuth 2.0 authorization server and do not use
 Broker envelopes; the others are management routes.
 
 ### Authorization server
@@ -4134,18 +4134,31 @@ Broker envelopes; the others are management routes.
 | GET | `/v1/applications/authorize` | Browser authorization request; 303 to `/ui/authorize/{requestId}`, to the registered redirect URI with `error`, or an HTML error page |
 | POST | `/v1/applications/token` | `authorization_code` and `refresh_token` grants |
 | POST | `/v1/applications/revoke` | RFC 7009 revocation |
+| POST | `/v1/applications/introspect` | RFC 7662 status for the confidential client's own tokens |
 
 These routes are not in the runtime catalog or the OpenAPI projection, like the
-sign-in routes. The token and revocation routes take a form body, authenticate
+sign-in routes. The token, revocation and introspection routes take a form body, authenticate
 the client with HTTP Basic, and answer RFC 6749 JSON errors for every refusal,
-including those made by transport admission and rate limiting. Both count as
+including those made by transport admission and rate limiting. All three count as
 authentication requests at admission, with the 16 KiB body cap and the source
 budget of the sign-in routes, whatever Broker token or browser session the
 request also carries. A refusal that
 would otherwise be a Broker envelope is replaced by `invalid_request`,
 `temporarily_unavailable` (for 429 and 503, keeping `Retry-After`) or
-`server_error`. Parameters, statuses and error codes are in
+`server_error`. A handled key mint at its per-access cap retains its explicit
+429 `token_limit` response. Parameters, statuses and error codes are in
 [the wire contract](applications.md#wire-contract).
+
+Metadata advertises `access_key_resource` and
+`access_key_broker_tools_resource`. A refresh with either fixed URI returns
+only `{access_token, token_type, expires_in}`; no resource returns a Broker
+token. Code exchanges refuse `resource`. Revocation accepts both credential
+kinds. Introspection accepts `token`, ignores `token_type_hint`, and returns
+`{active:false}` or `{active:true, exp, token_use}` with `token_use` equal to
+`access_key` or `broker`, never usage writes or principal details. Responses
+are at most 1 KiB and `Cache-Control: no-store`; unknown, refresh and
+other-client tokens are inactive. See [token status](applications.md#token-status)
+for its active checks and unavailable outcomes.
 
 ### Personal routes
 
@@ -4157,11 +4170,14 @@ envelope.
 
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
-| GET | `/v1/applications/authorizations/{requestId}` | `applications.authorizations.inspect` | `{applicationId, applicationName, connect, readOnly, canConnect, denialReason, expiresAt}` |
+| GET | `/v1/applications/authorizations/{requestId}` | `applications.authorizations.inspect` | `{applicationId, applicationName, connect, readOnly, accessKeyTypes, canConnect, denialReason, expiresAt}` |
 | POST | `/v1/applications/authorizations/{requestId}/decision` | `applications.authorizations.decide` | `{"decision":"approve","principalId":"alice"}` or `{"decision":"cancel","principalId":"alice"}`; `{decision, redirectTo}` |
 | GET | `/v1/applications/access` | `applications.access.list` | `{access: [...]}`, connected applications only |
 | DELETE | `/v1/applications/access/{accessId}` | `applications.access.remove` | `{removed: true}` |
 
+`accessKeyTypes` is the current registered list of `{id, displayName}` in
+configured order, including types for which the person is not eligible; an
+empty list is `[]`. Approval is independent of key standing and eligibility.
 The two authorization routes additionally require a signed-in browser session
 and answer 403 `management_denied` to any bearer token. An unknown, used or
 expired request answers 404 `application_authorization_invalid`, as does one
@@ -4200,12 +4216,14 @@ access is read-only. `connected` is true while the application holds a working
 refresh token: from its first successful code exchange until a disconnect,
 including while a newer approval awaits its exchange. `connectedAt` is the
 time of the latest successful exchange. `liveTokenCount` counts the unexpired,
-unrevoked tokens minted through the access, which no token list shows
-individually.
+unrevoked Broker tokens minted through the access, which no token list shows
+individually. It excludes application keys. Reconciliation, disconnect and
+revocation `revokedTokens` counts include ended Broker tokens and keys.
 
 The PATCH takes optional `enabled` and `readOnly` with the required
 `expectedVersion`; at least one setting is required and unknown fields are
-rejected. A change advances the version once and ends the access's live tokens;
+rejected. A change advances the version once and ends the access's live Broker
+tokens. It ends keys only when it disables the access;
 a PATCH that changes nothing returns the access unchanged at the same version.
 A stale version answers 409 `version_conflict`; an unknown access, or one owned
 by another principal, answers 404 `application_access_not_found`. Success audit
@@ -4227,8 +4245,8 @@ deleted and its kept settings otherwise.
 
 ## Access key resolution
 
-An [access key](configuration.md#access-key-types) is presented to a resolving
-service, never to the Broker. That service asks the Broker whose key it is:
+An [access key](configuration.md#access-key-types) is presented as a credential
+to a resolving service, never as a Broker credential. That service asks the Broker whose key it is:
 
 ```
 POST /v1/access-keys/resolve
@@ -4280,8 +4298,8 @@ An active key answers 200 with its facts, at most 16 KiB:
 | `usernameIncarnation` | 1 to 64 characters of letters, digits, `_` and `-`; a new value whenever the subject's name is allocated again. |
 | `groups` | At most 64 groups the subject holds by active local membership. Membership that comes only from Microsoft group evidence is not returned. |
 | `types` | 1 to 16 entries the key may currently use, each exactly `{name, validUntil}`. `name` is the access key type ID, distinct within the list. `validUntil` is the earlier of the key's expiry and its mint time plus the type's current maximum, as an RFC 3339 UTC string; it is null only when the key has no expiry and that maximum is unlimited. A finite `expiresAt` requires every `validUntil` to be finite and no later. The answer carries no contexts: the resolving service decides where a type works. |
-| `origin` | `portal` or `administrator`: how the key was issued. |
-| `application` | Always `null`. |
+| `origin` | `portal`, `administrator` or `application`: how the key was issued. |
+| `application` | The registration ID for an application key; `null` for other origins. |
 | `keyId` | `ak_` followed by 1 to 60 letters, digits, `_` or `-`; newly issued IDs use 32 hexadecimal characters. |
 | `expiresAt` | Always present: an RFC 3339 UTC string, or null when the key has no expiry. |
 
@@ -4315,18 +4333,17 @@ is disabled, or identity access is paused or missing.
 
 | Reason | Meaning |
 | --- | --- |
-| `revoked` | The key was revoked. |
+| `revoked` | The key was revoked, or its linked application access is absent, disabled or disconnected. |
 | `expired` | The key has a finite expiry, and it has passed. |
 | `principal_disabled` | The owner is not an enabled account. |
 | `identity_access_paused` | The person's identity access is paused. |
 | `identity_access_missing` | The person's identity-access record is missing. |
-| `origin_unsupported` | The key has an origin this build does not resolve. |
 | `no_account_username` | The owner has no username. |
 | `account_username_awaiting_confirmation` | The username needs administrator confirmation. |
 | `account_username_reserved` | The current configuration reserves the username. |
 | `username_incarnation_changed` | The name was changed or allocated again after the key was issued. |
 | `group_limit_exceeded` | The owner holds more than 64 active local groups. |
-| `no_access_key_type` | No carried type remains configured, within its lifetime and allowed by the owner's [access key types](roles.md#access-key-types). |
+| `no_access_key_type` | No carried type remains configured, within its lifetime and allowed by the owner's [access key types](roles.md#access-key-types), or the application's registration is absent or does not allow connecting. |
 
 These informational members identify the inactive key for the trusted resolving
 service's logs. They grant no authority. Unknown and malformed values never
@@ -4428,7 +4445,7 @@ presented 256-bit key value; it provides no key-listing operation.
 
 An answer never exceeds 16 KiB and no part of a larger one is given. The
 largest answer the [limits](configuration.md#access-key-types) allow is
-10,755 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
+10,804 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
 operation.
 
 ### Identity-token resolution
