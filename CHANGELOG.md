@@ -14,6 +14,7 @@ All notable changes to this project are documented in this file.
   as Broker tokens. `liveTokenCount` counts live Broker tokens and application
   keys; each kind retains its own minting cap. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#135](https://github.com/kcosr/agent-access-broker/pull/135))
 
 - **Administrator service-limit responses report `source` instead of `overridden`.**
   Update consumers to use `principal` for an account override, `service` for a
@@ -293,6 +294,7 @@ All notable changes to this project are documented in this file.
   refused as Broker credentials; HTTP MCP and management refuse forwarded keys.
   See [application access](docs/applications.md) for resources, caps, status
   and lifecycle.
+  ([#135](https://github.com/kcosr/agent-access-broker/pull/135))
 
 - **Local identity-token helper.** Linux deployments can enable the
   `[local_socket]` peer-credential listener with `operations = ["identity_token"]`.
