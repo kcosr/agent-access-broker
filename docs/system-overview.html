@@ -718,7 +718,7 @@
       <div class="callout warm"><b>Access boundaries.</b> MCP and OpenAPI imports grant whole operations; upstream permissions supply their data restrictions. Commands may declare resource scopes enforced by the Broker or by the command itself. Generated HTTP gateways forward bounded raw bodies without body-field or response-schema validation.</div>
       <p>Approved commands run as the Broker user without a sandbox and must be trusted with its state and keys. See <a href="imported-services.md">import administration</a>, <a href="http-gateway-setup.md">HTTP gateways</a> and <a href="command-imports.md#trust-model">command trust</a> for details.</p>
       <h3 id="access-keys">Access keys for other services</h3>
-      <p>A client presents an <b>access key</b> to another service, the resolving service, which asks the Broker whose key it is. It is a trusted caller with the <code>allow_access_key_resolution</code> capability, calls <code>POST /v1/access-keys/resolve</code> and applies its own rules to the answer. The Broker never accepts an access key as a credential on its own routes, and a Broker token is not an access key.</p>
+      <p>A client presents an <b>access key</b> to another service, the resolving service, which asks the Broker whose key it is. It is a trusted caller with the <code>allow_access_key_resolution</code> capability, calls <code>POST /v1/access-keys/resolve</code> and applies its own rules to the answer. The Broker never accepts a raw access key as a credential on its own routes, and a Broker token is not an access key.</p>
       <figure class="figure-block">
         <svg viewBox="0 0 1040 118" role="img" aria-labelledby="access-key-flow-title">
           <title id="access-key-flow-title">Access key flow: a key is issued, a client presents it to a resolving service, the Broker resolves it for that trusted caller, and the resolving service applies its own rules</title>
@@ -763,6 +763,7 @@
       </div>
       <p>A dedicated caller can also resolve a human’s <b>identity token</b> by fingerprint with <code>allow_identity_token_resolution</code>. The answer gives the current username and local groups, without key types or expiry. Both forms apply account standing; only the bare unknown answer counts against the unknown-value rate. The identity token’s <b>Broker tools</b> and <b>Read-only</b> settings restrict Broker access, while pause also makes resolution inactive.</p>
       <p>The optional Linux <b>local socket</b> returns a human’s stored identity token to a program running as the matching OS user. Kernel peer credentials and an exact account-name/UID round trip select the person. Root, the Broker account and configured service accounts are refused. Every local outcome is audited without the secret. Any program can use <code>agent-access identity-token</code> as its credential helper; see <a href="operator-guide.md#local-peer-credential-socket">local operation setup</a>.</p>
+      <p>A registered application can also mint short-lived keys for a person who approved it. For a <b>Broker-tools key</b>, a trusted ingress can forward its fingerprint to identify the holder through the fingerprint path. The Broker checks current key standing and application limits on every request. HTTP invocation, discovery and opted-in gateways accept this path; HTTP MCP and management do not. See <a href="applications.md">application access</a>.</p>
       <p>See <a href="http-api.md#access-key-resolution">access key resolution</a>, <a href="trusted-callers.md#access-key-resolution">the caller capability</a> and the <a href="security-model.md#access-keys-for-a-resolving-service">security model</a> for details.</p>
     </div>
   </section>
@@ -1025,7 +1026,7 @@
       </div>
 
       <h3 id="usernames" style="margin-top:44px">Usernames and access keys</h3>
-      <p>Access keys identify people and service accounts to a resolving service (<a href="#access-keys">§03b</a>) and exist only for Broker-managed accounts (managed identity authority with the managed store). A person creates keys for themselves from a signed-in portal session; an administrator issues them for people and service accounts. Only the resolution route takes one.</p>
+      <p>Access keys identify people and service accounts to a resolving service (<a href="#access-keys">§03b</a>) and exist only for Broker-managed accounts (managed identity authority with the managed store). A person creates keys from a signed-in portal session; an administrator issues them for people and service accounts; a registered application mints them through its approved connection. Raw keys are accepted by resolution and client-owned status/revocation, never as Broker credentials.</p>
       <div class="cols2" style="margin-top:20px">
         <div>
           <h4>Usernames</h4>

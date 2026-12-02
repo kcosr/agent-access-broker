@@ -1292,6 +1292,8 @@ fn cookie_identity_from_session(
         groups,
         Some(policy_groups),
         Some(IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             read_only_access: None,
             namespace: None,
             binding_id: None,

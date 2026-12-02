@@ -349,7 +349,7 @@ UID 0 and the Broker’s own UID are always refused.
 
 When the operator has registered [applications](applications.md), a person can
 approve one in their browser, and the application then obtains short-lived
-agent tokens for that person. Approving needs neither self-service nor
+Broker tokens and access keys for that person. Approving needs neither self-service nor
 permission to issue tokens, because the person never holds the tokens. The
 operator sets each application's level for everyone (`none`, `read_only` or
 `read_write`); you narrow or end one person's access. In the portal, open
@@ -366,22 +366,26 @@ agent-access admin principals application-access update alice ACCESS_ID --enable
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
 
-- **Read-only** limits the application's tokens for this person to actions
+- **Read-only** limits the application's Broker tokens and forwarded Broker access to actions
   classified as reads, even when the application's level is `read_write`.
 - **Enabled** off stops the application for this person: it can no longer
   refresh, and the person cannot connect it again until you enable it.
 - **Remove** (`delete` in the CLI) removes the approval and its settings; the
   person may connect again later, unrestricted.
 
-Every change ends the tokens the application currently holds for that person,
-so it takes effect at once. A person can remove their own access under
+Every actual settings change ends the application's live Broker tokens for
+that person. Disabling or removing the access also ends its keys; a read-only
+change preserves keys, and forwarded Broker requests use the current setting.
+Pausing the person's identity access stops keys and forwarded-key access while
+paused, without affecting application Broker tokens. A person can remove their own access under
 **Account > Applications**, with or without self-service, and the application
 can end it, but neither lifts your restriction: a disabled or read-only access
 stays in this list as not connected, and approving again reuses it with the
 same settings. A first approval is also listed as not connected until the
-application finishes connecting. The list shows how many tokens are live; they
-are not listed with the person's other tokens, and the count can be zero while
-the application stays connected, for example after a reload ended them. An
+application finishes connecting. The list counts unrevoked, unexpired Broker
+tokens and application keys; neither kind is listed in the person's individual
+token or key lists. The count can be zero while the application stays connected,
+for example after all its tokens and keys expire. An
 access whose application is no longer registered is shown as unavailable,
 without a level, and mints nothing. Auditors can read the list. An
 application's tokens act within the person's grants, so review application
@@ -392,7 +396,9 @@ access together with those grants.
 When the operator has configured [access key types](configuration.md#access-key-types),
 a trusted caller with the resolution capability can ask the Broker whose
 [access key](http-api.md#access-key-resolution) a value is. An access
-key is for that service only: the Broker never accepts one as a credential. A
+key is for that service; the Broker never accepts one as a credential. A trusted
+ingress may forward an application's Broker-tools key fingerprint; see
+[applications](applications.md#broker-tools-through-a-trusted-caller). A
 person is known there by the username on their account, a service
 account by its principal ID. You administer names, decide who may hold each
 access key type and issue access keys for people and service accounts with the
@@ -1099,9 +1105,10 @@ For a departing user or suspected compromise:
 
 1. Disable the principal to deny its tokens immediately, then revoke affected
    tokens. Pause is temporary and preserves the disclosed token secret.
-   Disabling also ends, permanently, every token a connected application
-   holds for the principal; the applications cannot obtain new ones while the
-   principal stays disabled.
+   Disabling also ends, permanently, every Broker token a connected application
+   holds for the principal. Its access keys become inactive while the principal
+   is disabled; to end them permanently, disable or remove the application
+   access. Applications cannot obtain new tokens while the principal is disabled.
    Disabling also ends the principal's OAuth connections and, for GitLab,
    revokes their tokens in GitLab automatically. It deletes the stored
    Microsoft refresh token too, which Microsoft keeps honouring until its

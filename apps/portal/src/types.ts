@@ -911,8 +911,10 @@ export type ApplicationAuthorization = {
   applicationId: string;
   applicationName: string;
   connect: ApplicationConnectLevel;
-  /** What this person's tokens will be; the person does not choose it. */
+  /** Effective Broker access ceiling; the person does not choose it. */
   readOnly: boolean;
+  /** Current registered types, in configured order; eligibility is checked at mint. */
+  accessKeyTypes: { id: string; displayName: string }[];
   canConnect: boolean;
   denialReason: ApplicationDenialReason | null;
   expiresAt: string;
@@ -1111,7 +1113,7 @@ export type AccessKeyRecord = {
 };
 
 /** `active`, or why the key does not resolve now. */
-export type AccessKeyStatus = "active" | "revoked" | "expired" | "principal_disabled" | "identity_access_paused" | "identity_access_missing" | "origin_unsupported" | "no_account_username" | "account_username_awaiting_confirmation" | "account_username_reserved" | "username_incarnation_changed" | "group_limit_exceeded" | "no_access_key_type";
+export type AccessKeyStatus = "active" | "revoked" | "expired" | "principal_disabled" | "identity_access_paused" | "identity_access_missing" | "no_account_username" | "account_username_awaiting_confirmation" | "account_username_reserved" | "username_incarnation_changed" | "group_limit_exceeded" | "no_access_key_type";
 
 /** A listed access key: its record with what it would resolve as now. */
 /** One bounded page, with an opaque continuation that keeps the initial filters. */

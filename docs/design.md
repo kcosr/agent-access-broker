@@ -1628,13 +1628,15 @@ and [account settings](roles.md#agent-token-issuance).
 
 ## Application access
 
-A [registered application](applications.md) obtains agent tokens for a person
-who approved it. The Broker is its OAuth 2.0 authorization server
-(authorization code with PKCE, confidential preregistered clients, refresh
-tokens that do not rotate, RFC 8414 metadata and RFC 7009 revocation). The
-feature adds no identity path: an application's token is an ordinary
-`agent_invoke` row in `broker_tokens`, admitted, limited and audited exactly
-like an issued agent token.
+A [registered application](applications.md) obtains Broker tokens and access
+keys for a person who approved it. The Broker is its OAuth 2.0 authorization
+server (authorization code with PKCE, confidential preregistered clients,
+refresh tokens that do not rotate, RFC 8414 metadata, RFC 7009 revocation and
+RFC 7662 status). A Broker token is an ordinary `agent_invoke` row in
+`broker_tokens`. An access key lives in `access_keys` and identifies its owner
+to a resolving service. A Broker-tools key also supports the trusted
+fingerprint identity path, within the application's current Broker limits;
+the raw key is never a Broker credential.
 
 Registrations are TOML (`[applications.<id>]`), loaded with their client
 secrets into each runtime generation beside the trusted callers
@@ -1655,13 +1657,17 @@ secrets into each runtime generation beside the trusted callers
   to the client, redirect URI and PKCE challenge, for the existing access or a
   not-yet-connected placeholder. It changes nothing else: a working consent
   stays as it is until the code is redeemed. A refused approval rolls back,
-  leaving the request for the return to the application.
+  leaving the request for the return to the application. The read supplies the
+  current registration's access key type IDs and display names in configured
+  order. Consent shows those types and that an administrator can change them;
+  eligibility and username standing do not gate approval.
 - **Minting.** Code exchange and refresh share one transaction that consumes
   the code or finds the refresh-token hash and re-checks the application, the
   access, the person, refresh idleness and the live-token bound before
   inserting the token. A redeemed code is the new grant: the same transaction
-  installs its refresh token and ends the previous one, the tokens minted
-  through it and the access's other pending codes. Its caveats are the application's contexts and services
+  installs its refresh token and ends the previous one, the Broker tokens and
+  access keys minted through it and the access's other pending codes. A Broker
+  token's caveats are the application's contexts and services
   and `readOnly` when the application's level is `read_only` or the access is
   read-only. The host runs it through the reload fence used for token issuance
   (`token_store_call_from_snapshot`), so the registration it was admitted with
@@ -1669,33 +1675,50 @@ secrets into each runtime generation beside the trusted callers
   and keeps the request's admission permit until it has finished, whether or
   not the response waiter is still there. A failed audit withholds the
   committed token and is never retried.
-- **Ending tokens.** A settings change, removal, redeemed re-approval or
-  refresh-token revocation revokes the access's live tokens in its transaction; a database
-  trigger does the same when the person's status becomes `disabled`. Startup,
-  and each reload once its generation is published and can no longer be
-  rejected, revoke the live tokens the generation's registrations would no
+- **Access keys.** A refresh request selects one of two fixed `resource` URIs
+  for a resolving-service key or a Broker-tools key; absent `resource` selects
+  a Broker token. The mint transaction checks the current registration's
+  types, the person's key standing and eligibility, then its independent cap
+  of 256 live keys per access. The key records the access link and username
+  incarnation, no type links, and a fixed expiry bounded by the registration
+  TTL and eligible types' current maxima. Only a Broker-tools key stores a
+  fingerprint (migration `041_application_access_keys`). Resolution and status
+  evaluate current standing, linked access, registration and eligible types.
+- **Ending tokens.** Every actual access-settings change revokes its live
+  Broker tokens; it ends keys only when disabling the access. Removal,
+  disconnect, redeemed re-approval and refresh-token revocation end both kinds
+  transactionally. A database trigger ends Broker tokens when the person is
+  disabled; keys become inactive while disabled or identity access is paused,
+  without revocation. Startup and each reload, once its generation is published
+  and can no longer be rejected, revoke the live Broker tokens the generation's registrations would no
   longer mint, so an operator's narrowing never waits for token expiry. The
   reload hands its mutation fence and admission permit to an owner task for
   this step, so it completes with its audit when the reload's waiter is
   cancelled and no mint or reload interleaves; mint re-checks the published
   registration, so nothing is minted under the old one meanwhile. A failure
   is reported in the reload result, logged and audited, and retried by the
-  next reload or startup. Startup has published nothing, so it stops instead
-  of serving when the step fails.
+  next reload or startup. Keys end only for a removed registration or one
+  with `connect = "none"`; narrowing Broker limits never revokes them. Current
+  evaluation stops invalid keys even if reconciliation fails. The
+  `revokedTokens` result and audit count includes keys. Startup has published
+  nothing, so it stops instead of serving when the step fails.
 - **Restrictions outlive consent.** A disconnect by the person or the
   application clears the refresh token but keeps a disabled or read-only row
   for the next approval to reuse; only an administrator deletes it. The
   settings version does not move for connecting or disconnecting.
 - **Current registration.** The decision and the code exchange check the
   stored redirect URI against the fenced generation's registration, so nothing
-  is returned to an address removed at reload. Tokens
-  carry `application_access_id`, which hides them from the individual token
-  lists and selects them for deletion 7 days after they end.
+  is returned to an address removed at reload. Tokens carry
+  `application_access_id` and keys have the `application` origin, which hide
+  them from the individual inventories and select them for deletion 7 days
+  after they end. Access lists' `liveTokenCount` counts unrevoked, unexpired
+  Broker tokens and application keys; username key counts include application
+  keys.
 
-The token and revocation endpoints answer RFC 6749 JSON. A response layer
-outside transport admission rewrites any other refusal on those two paths, so
-rate limits and body limits keep the same contract. Transport admission
-classes both paths as authentication requests unconditionally, so an unrelated
+The token, revocation and introspection endpoints answer RFC 6749 JSON. A
+response layer outside transport admission rewrites other refusals on those
+paths, so rate limits and body limits keep the same contract. Transport
+admission classes all three paths as authentication requests, so an unrelated
 Broker token or session never exempts them from the source budget. Connecting is independent
 of self-service and of the agent-token issuance policy; the personal routes use
 a management access that requires only a browser session or `user_manage`
@@ -1705,10 +1728,10 @@ token.
 
 An access key is a credential the Broker issues for another service. A
 resolving service that receives one from a client asks the Broker whose it
-is, and applies its own rules to the answer. The Broker never accepts an
-access key as a credential, and an access key gives nobody a way to assert an
-identity to the Broker. The feature has three parts: a username stored on
-each account, access key types with settings that say who may hold each,
+is, and applies its own rules to the answer. The Broker never accepts a raw
+access key as a credential. A trusted caller may forward a Broker-tools
+application key's fingerprint through the path described below. The feature has
+three parts: a username stored on each account, access key types with settings that say who may hold each,
 and the keys with their resolution route. All of it requires managed
 identity authority; configuration that defines a type, a `[usernames]`
 entry or the resolution capability under TOML identity authority is refused
@@ -1717,14 +1740,32 @@ when it is loaded.
 **A separate kind of credential.** A key is `aab_ak_` followed by 43
 base64url characters. Keys live in `access_keys`
 (`managed_store/access_keys.rs`, migration `040_access_keys`), apart from
-`broker_tokens`, with only a keyed hash of the value. No identity path,
-application endpoint or caller-credential check reads that table, and the
-prefix, well formed or not, is refused at every other credential boundary:
+`broker_tokens`, with a keyed hash of the value. Only Broker-tools application
+keys additionally store a fingerprint and may be looked up through trusted
+fingerprint identity. Application mint, revocation and status share the key
+store; the resolution endpoint's fingerprint form remains identity-token-only.
+The raw prefix, well formed or not, is refused at every Broker credential boundary:
 static principal tokens, trusted caller credentials on both transports,
 imported identity tokens and Broker token lookup. A key's identity and expiry
 are immutable and revocation is final. The expiry is mint time plus its
 chosen duration, or absent when every chosen type offers `"never"` and that
-is the requested lifetime.
+is the requested lifetime. Application issuance instead uses the registration
+TTL and eligible type maxima described above.
+
+**Forwarded application keys.** Fingerprint admission looks for an identity token
+first, and looks for an application key only if no identity token matches. A
+matching disabled identity token never falls back. Key admission and proof
+revalidation after waits both run the full current key evaluator and the same
+application-scope builder as Broker-token minting. Contexts, services and
+read-only flow through the invoke ceiling; grants remain unchanged.
+The private proof binds the person, gate, fingerprint, key, application access
+and version, and limits digest. An unchanged proof survives a wait; changed
+proofs fail without resolving a replacement identity. Lookup writes nothing.
+The source is `forwarded_application_key` with application and key IDs and no
+token ID. HTTP invocation and discovery accept it; each gateway must opt in
+through its own `allow_forwarded_identity`. HTTP MCP and management refuse it.
+An explicit principal credential takes precedence. See
+[trusted callers](trusted-callers.md#ordinary-tokens-and-forwarded-fingerprints).
 
 **Usernames.** A username is the ID a person is known by to the services
 that resolve their keys; a service account is known by its principal ID.

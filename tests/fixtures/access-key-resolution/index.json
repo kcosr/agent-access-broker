@@ -177,7 +177,6 @@
     "principal_disabled",
     "identity_access_paused",
     "identity_access_missing",
-    "origin_unsupported",
     "no_account_username",
     "account_username_awaiting_confirmation",
     "account_username_reserved",

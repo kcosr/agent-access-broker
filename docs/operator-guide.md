@@ -1800,6 +1800,15 @@ it. Back up before startup with `auto_migrate = true`. Older binaries reject
 the newer ledger; rollback requires the matching pre-migration database,
 configuration, keys and binary.
 
+Migration `041_application_access_keys` adds nullable immutable access links
+and Broker-tools fingerprints to `access_keys`, with indexes for lookup,
+per-access caps and retention. Existing keys and type links are unchanged.
+Back up before startup with `auto_migrate = true` and upgrade Broker and portal
+together for consent's `accessKeyTypes`. Older binaries reject the newer
+ledger; rollback requires the matching pre-migration database, configuration,
+keys and binary. Do not remove columns or edit the ledger. See
+[application access storage](database.md#application-access).
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained
@@ -2292,7 +2301,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `execution_context_required` | Asserted callers must supply their approved context. Header-free direct clients need a configured `default_context`; asserted callers never inherit it. |
 | `execution_context_invalid` | Check duplicate, malformed, or globally unknown context values. Fixed callers must omit context headers; asserted ingress must replace client values with one approved slug. |
 | `execution_context_denied` | The context is outside the caller allowlist, token caveat, or matching grant. Issue a correctly narrowed token only after the principal has an active grant for that context. |
-| `service_action_denied` with reason `identity access is read-only` | The request came through a read-only username binding or identity token and the action is classified as a write. Grants are not the cause. If the path must allow writes, an administrator clears its Read-only setting; imported actions count as writes until reviewed as reads. |
+| `service_action_denied` with reason `identity access is read-only` | The request came through a read-only username binding, identity token or forwarded-key access and the action is classified as a write. Grants are not the cause. If the path must allow writes, an administrator clears its Read-only setting. For forwarded-key access, the registration's `connect = "read_only"` also imposes this limit; lifting it requires an operator configuration change. Imported actions count as writes until reviewed as reads. |
 | `right_missing` | Review the classless static credential right for the exact principal and credential connection (credential name `default`), including expiry/revocation. Ordinary managed connection-token routes use `user_manage`/browser authority and per-user policy visibility. OAuth connect/reconnect uses a matching active `per_user` grant and a credential connection with OAuth instead of credential rights. Administrative credential routes use the administrator role separately. See [credential-right setup](administrator-guide.md#grant-personal-credential-rights). |
 | `scope_unresolved` | Check provider input, locators, and scope resolvers. The broker could not derive an authorized resource scope. |
 | `mutation_verification_failed` | A GitLab review write may already have applied, but readback could not prove the final state. Do not retry automatically; refresh through the safe result locators and reconcile first. |
@@ -2759,19 +2768,27 @@ loaded with their client secrets at startup and reload.
 - Register the application's exact redirect URIs. Give its operator the
   Broker's public origin; the application reads every endpoint from
   `/.well-known/oauth-authorization-server`.
+- Set `access_key_types` to the configured types the application's keys may
+  carry (at most 16 distinct IDs). The current eligible subset is evaluated
+  on every resolution and forwarded Broker request. No types means no key
+  issuance. The type's `self_service` setting does not limit application minting;
+  its maximum lifetime does. Application IDs cannot start with `aab_`.
 - To rotate a secret, replace the file and reload; the old secret stops
   working at once and refresh tokens are unaffected.
 - To stop an application for everyone, set `connect = "none"` or remove its
-  table and reload. The reload ends every token the application holds.
+  table and reload. The reload ends every Broker token and key the application holds.
   People's access rows remain, mint nothing, and work again with the same
   refresh tokens when the registration returns.
 - Narrowing takes effect at the reload that admits it, and at startup.
   Changing `connect` to `read_only` ends the application's write-capable
-  tokens; changing `allowed_execution_contexts` or `allowed_services` ends the
-  tokens minted with the previous lists. Clients obtain new tokens at their
-  next request, with their existing refresh tokens. Each reload or startup
-  that ended tokens writes one `applications.tokens.reconciled` audit record
-  per application with the count. The step runs once the new configuration
+  Broker tokens; changing `allowed_execution_contexts` or `allowed_services`
+  ends Broker tokens minted with the previous lists. Clients obtain new tokens
+  at their next request with their existing refresh tokens. These changes
+  preserve keys, and forwarded-key requests use the current limits. Type changes
+  preserve keys too: resolution uses the current eligible types and deadlines.
+  Each reload or startup that ended credentials writes one
+  `applications.tokens.reconciled` audit record per application; its
+  `revokedTokens` counts both Broker tokens and keys. The step runs once the new configuration
   is active and holds off token requests and further reloads until it has
   finished, even when the reload request itself is abandoned; a rejected
   reload ends nothing. If the step fails, the reload still succeeds, reports
@@ -2779,7 +2796,9 @@ loaded with their client secrets at startup and reload.
   `lastReloadAttempt.message`, logs `application_token_reconciliation_failed`
   and writes an `applications.tokens.reconciled` audit record with decision
   `error`. Tokens minted from then on already follow the new registration;
-  reload again, or restart, to end the remaining ones.
+  reload again, or restart, to end the remaining ones. Key evaluation always
+  checks current access and registration state, so a failed reconciliation
+  cannot keep a key active after its registration is removed or disabled.
 - At startup the same step must succeed before the Broker serves. If it
   fails, startup stops with `application token reconciliation failed at
   startup`, after logging `application_token_reconciliation_failed` and
@@ -2800,11 +2819,14 @@ loaded with their client secrets at startup and reload.
   unexchanged codes issued for it.
 - A reload fences token requests: one admitted under the previous generation
   answers `temporarily_unavailable` and the application retries.
-- The token, revocation and authorization endpoints share
+- The token, revocation, introspection and authorization endpoints share
   `limits.auth_requests_per_source_per_minute` per client address, whatever
   other Broker credential a request carries. An
-  application that opens many agent sessions from one address may need a higher
-  value; a refused request answers `temporarily_unavailable`.
+  application that opens many sessions from one address may need a higher
+  value. Plan for one key mint and revocation per workload and a status check
+  at each turn or held-workload reuse; budget refusals answer
+  `temporarily_unavailable`. The separate 256-live-key cap per access answers
+  429 `token_limit`; clients must not retry it automatically or evict keys.
 - Refresh-token hashes, pending requests and codes are managed-store data and
   are covered by its backups. Restoring an older backup can restore an access
   a person or administrator had removed; review application access after a

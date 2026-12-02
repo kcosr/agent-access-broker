@@ -3,8 +3,12 @@
 //! tokens minted through it. Raw request IDs, codes, verifiers and refresh
 //! tokens are never stored and never reach errors or `Debug` output.
 use super::*;
-use crate::ApplicationRegistration;
+use crate::{AccessKeyTypes, AccountUsernamePolicy, ApplicationRegistration};
 use sha2::Digest;
+
+#[path = "application_token_status.rs"]
+mod token_status;
+pub use token_status::*;
 
 /// How long a pending authorization request can be approved.
 pub const APPLICATION_AUTHORIZATION_REQUEST_TTL_SECONDS: i64 = 10 * 60;
@@ -38,7 +42,7 @@ pub struct ApplicationAccessRecord {
     pub updated_at: String,
     pub updated_by: String,
     pub last_used_at: Option<String>,
-    /// Unexpired, unrevoked agent tokens minted through this access.
+    /// Unexpired, unrevoked Broker tokens and application keys minted through this access.
     pub live_token_count: u64,
 }
 
@@ -135,7 +139,15 @@ pub enum ApplicationGrant<'a> {
     },
     RefreshToken {
         refresh_token: &'a str,
+        target: ApplicationTokenTarget,
     },
+}
+
+/// The token selected by an application's refresh request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplicationTokenTarget {
+    Broker,
+    AccessKey { broker_tools: bool },
 }
 
 impl ApplicationGrant<'_> {
@@ -147,8 +159,8 @@ impl ApplicationGrant<'_> {
     }
 }
 
-/// Why a grant mints nothing. Every variant except `TokenLimit` is the
-/// protocol's `invalid_grant`.
+/// Why a grant mints nothing. Key target, standing and cap refusals are
+/// distinct from an invalid refresh token or access.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationGrantRefusal {
@@ -163,6 +175,10 @@ pub enum ApplicationGrantRefusal {
     RefreshTokenIdle,
     /// The access already holds the most live tokens it may.
     TokenLimit,
+    AccessKeyTypesMissing,
+    AccessKeyStanding,
+    AccessKeyNotEligible,
+    AccessKeyLimit,
 }
 
 impl ApplicationGrantRefusal {
@@ -174,6 +190,10 @@ impl ApplicationGrantRefusal {
             Self::PrincipalUnavailable => "principal_unavailable",
             Self::RefreshTokenIdle => "refresh_token_idle",
             Self::TokenLimit => "token_limit",
+            Self::AccessKeyTypesMissing => "access_key_types_missing",
+            Self::AccessKeyStanding => "access_key_standing",
+            Self::AccessKeyNotEligible => "access_key_not_eligible",
+            Self::AccessKeyLimit => "access_key_limit",
         }
     }
 }
@@ -200,6 +220,21 @@ pub struct ApplicationTokenMint {
     pub replaced_tokens: u64,
 }
 
+/// One refresh-minted application key. Its types are read from registration,
+/// never persisted as key type links.
+#[derive(Debug, Clone)]
+pub struct ApplicationAccessKeyMint {
+    pub issued: IssuedAccessKey,
+    pub access: ApplicationAccessRecord,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApplicationMint {
+    Broker(ApplicationTokenMint),
+    AccessKey(ApplicationAccessKeyMint),
+}
+
 impl std::fmt::Debug for ApplicationTokenMint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApplicationTokenMint")
@@ -219,6 +254,11 @@ pub enum ApplicationRevocation {
         access_id: String,
         token_id: String,
     },
+    AccessKey {
+        principal_id: String,
+        access_id: String,
+        key_id: String,
+    },
     /// The refresh token: the consent ends with its live tokens. The row is
     /// kept, disconnected, when it carries an administrator's restriction.
     Access {
@@ -234,6 +274,7 @@ pub enum ApplicationRevocation {
 pub struct ApplicationTokenReconciliation {
     pub application_id: String,
     pub reason: ApplicationTokenReconciliationReason,
+    /// Broker tokens and application access keys ended in this transaction.
     pub revoked_tokens: u64,
 }
 
@@ -347,7 +388,10 @@ const ACCESS_COLUMNS: &str =
     a.version, a.refresh_token_hash IS NOT NULL, a.created_at, a.connected_at, a.updated_at,
     a.updated_by, a.last_used_at,
     (SELECT COUNT(1) FROM broker_tokens t WHERE t.application_access_id = a.access_id
-       AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))";
+       AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))
+    + (SELECT COUNT(1) FROM access_keys k WHERE k.application_access_id = a.access_id
+       AND k.origin = 'application' AND k.revoked_at IS NULL
+       AND (k.expires_at IS NULL OR k.expires_at > ?1))";
 
 fn access_by(
     conn: &Connection,
@@ -375,8 +419,54 @@ fn access_for_principal(
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)
 }
 
+/// The access linked to a key, including its current connection and settings.
+/// A removed access deliberately leaves its key's link intact.
+pub(super) fn key_access(
+    conn: &Connection,
+    key_id: &str,
+    now: &str,
+) -> Result<Option<ApplicationAccessRecord>, ManagedStoreError> {
+    conn.query_row(
+        &format!(
+            "SELECT {ACCESS_COLUMNS} FROM application_access a
+            JOIN access_keys k ON k.application_access_id = a.access_id WHERE k.key_id = ?2"
+        ),
+        params![now, key_id],
+        access_from_row,
+    )
+    .optional()
+    .map_err(sql_unavailable)
+}
+
 /// Ends every live token of `access_id` and returns how many it ended.
 fn revoke_access_tokens(
+    conn: &Connection,
+    access_id: &str,
+    actor: &str,
+    now: &str,
+) -> Result<u64, ManagedStoreError> {
+    let tokens = revoke_access_broker_tokens(conn, access_id, actor, now)?;
+    let keys = revoke_access_keys(conn, access_id, actor, now)?;
+    Ok(tokens + keys)
+}
+
+fn revoke_access_keys(
+    conn: &Connection,
+    access_id: &str,
+    actor: &str,
+    now: &str,
+) -> Result<u64, ManagedStoreError> {
+    conn.execute(
+        "UPDATE access_keys SET revoked_at = ?2, revoked_by = ?3
+         WHERE application_access_id = ?1 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?2)",
+        params![access_id, now, actor],
+    )
+    .map(|count| count as u64)
+    .map_err(sql_unavailable)
+}
+
+fn revoke_access_broker_tokens(
     conn: &Connection,
     access_id: &str,
     actor: &str,
@@ -416,12 +506,22 @@ fn purge(conn: &Connection, now: DateTime<Utc>) -> Result<(), ManagedStoreError>
              WHERE c.access_id = application_access.access_id)
            AND NOT EXISTS (SELECT 1 FROM broker_tokens t
              WHERE t.application_access_id = application_access.access_id
-               AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))",
+               AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))
+           AND NOT EXISTS (SELECT 1 FROM access_keys k
+             WHERE k.application_access_id = application_access.access_id
+               AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?1))",
         params![current],
     )
     .map_err(sql_unavailable)?;
     conn.execute(
         "DELETE FROM broker_tokens WHERE application_access_id IS NOT NULL
+           AND ((revoked_at IS NOT NULL AND revoked_at <= ?1)
+             OR (expires_at IS NOT NULL AND expires_at <= ?1))",
+        params![cutoff],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
+        "DELETE FROM access_keys WHERE origin = 'application'
            AND ((revoked_at IS NOT NULL AND revoked_at <= ?1)
              OR (expires_at IS NOT NULL AND expires_at <= ?1))",
         params![cutoff],
@@ -689,10 +789,12 @@ impl ManagedStore {
         hasher: &BrokerTokenHasher,
         application_id: &str,
         registration: Option<&ApplicationRegistration>,
+        access_key_types: &AccessKeyTypes,
         grant: ApplicationGrant<'_>,
-    ) -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError> {
+    ) -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError> {
         validate_application_id(application_id)?;
         let now = Utc::now();
+        let usernames = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -700,7 +802,18 @@ impl ManagedStore {
         purge(&tx, now)?;
         let registration =
             registration.filter(|registration| registration.application_id == application_id);
-        let outcome = mint_tx(&tx, hasher, application_id, registration, grant, now)?;
+        let outcome = mint_tx(
+            &tx,
+            hasher,
+            application_id,
+            MintConfig {
+                registration,
+                access_key_types,
+                usernames: &usernames,
+            },
+            grant,
+            now,
+        )?;
         // A refusal still commits the code's consumption and retention.
         tx.commit().map_err(sql_unavailable)?;
         Ok(outcome)
@@ -744,6 +857,34 @@ impl ManagedStore {
                 access_id,
                 token_id,
             }
+        } else if let Some((key_id, principal_id, access_id)) = tx
+            .query_row(
+                "SELECT k.key_id, k.principal_id, a.access_id FROM access_keys k
+             JOIN application_access a ON a.access_id = k.application_access_id
+             WHERE k.key_hash = ?1 AND k.origin = 'application' AND a.application_id = ?2",
+                params![token_hash, application_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_unavailable)?
+        {
+            tx.execute(
+                "UPDATE access_keys SET revoked_at = COALESCE(revoked_at, ?2),
+                 revoked_by = COALESCE(revoked_by, ?3) WHERE key_id = ?1",
+                params![key_id, now, actor],
+            )
+            .map_err(sql_unavailable)?;
+            ApplicationRevocation::AccessKey {
+                principal_id,
+                access_id,
+                key_id,
+            }
         } else if let Some(access) = access_by(&tx, "a.refresh_token_hash", &token_hash, &now)?
             .filter(|access| access.application_id == application_id)
         {
@@ -785,8 +926,9 @@ impl ManagedStore {
         Ok(records)
     }
 
-    /// Applies the requested settings with one version increment and ends the
-    /// access's live tokens, or writes nothing when they already hold.
+    /// Applies an actual settings change with one version increment and ends
+    /// the access's Broker tokens. Keys end only when the update disables the
+    /// access. Writes nothing when the requested settings already hold.
     /// Returns the access before and after, read in the transaction.
     pub fn update_application_access(
         &self,
@@ -826,7 +968,10 @@ impl ManagedStore {
                 params![access_id, enabled, read_only, now, updated_by],
             )
             .map_err(sql_unavailable)?;
-            revoke_access_tokens(&tx, access_id, updated_by, &now)?;
+            revoke_access_broker_tokens(&tx, access_id, updated_by, &now)?;
+            if !enabled {
+                revoke_access_keys(&tx, access_id, updated_by, &now)?;
+            }
         }
         let after = access_for_principal(&tx, principal, access_id, &now)?;
         tx.commit().map_err(sql_unavailable)?;
@@ -901,7 +1046,9 @@ impl ManagedStore {
     /// current registration would no longer mint: the application is not
     /// registered or its level is `none`; its level is `read_only` and the
     /// token is not; or the token's contexts or services differ from the
-    /// registration's. Refresh tokens are untouched. Run at startup and under
+    /// registration's. Application access keys end only when the registration
+    /// is removed or no longer allows connecting. Refresh tokens are untouched.
+    /// Run at startup and under
     /// the reload fence, so a narrowed registration takes effect at once.
     pub fn reconcile_application_tokens(
         &self,
@@ -951,6 +1098,48 @@ impl ManagedStore {
                 params![token_id, now],
             )
             .map_err(sql_unavailable)?;
+            ended
+                .entry(application_id.clone())
+                .or_insert(ApplicationTokenReconciliation {
+                    application_id,
+                    reason,
+                    revoked_tokens: 0,
+                })
+                .revoked_tokens += 1;
+        }
+        let live_keys: Vec<(String, String)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT k.key_id, a.application_id FROM access_keys k
+                 JOIN application_access a ON a.access_id = k.application_access_id
+                 WHERE k.origin = 'application' AND k.revoked_at IS NULL
+                   AND (k.expires_at IS NULL OR k.expires_at > ?1)
+                 ORDER BY a.application_id, k.key_id",
+                )
+                .map_err(sql_unavailable)?;
+            collect_rows(
+                statement
+                    .query_map([&now], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(sql_unavailable)?,
+            )?
+        };
+        for (key_id, application_id) in live_keys {
+            let current = registrations
+                .entry(application_id.clone())
+                .or_insert_with(|| {
+                    registration(&application_id)
+                        .filter(|current| current.application_id == application_id)
+                });
+            let reason = match current.as_ref().map(|current| current.terms.as_ref()) {
+                None => ApplicationTokenReconciliationReason::RegistrationRemoved,
+                Some(None) => ApplicationTokenReconciliationReason::ConnectingDisabled,
+                Some(Some(_)) => continue,
+            };
+            tx.execute(
+                "UPDATE access_keys SET revoked_at = ?2, revoked_by = 'system:application_registration'
+                 WHERE key_id = ?1 AND revoked_at IS NULL",
+                params![key_id, now],
+            ).map_err(sql_unavailable)?;
             ended
                 .entry(application_id.clone())
                 .or_insert(ApplicationTokenReconciliation {
@@ -1066,14 +1255,21 @@ fn pending_request(
     })
 }
 
+struct MintConfig<'a> {
+    registration: Option<&'a ApplicationRegistration>,
+    access_key_types: &'a AccessKeyTypes,
+    usernames: &'a AccountUsernamePolicy,
+}
+
 fn mint_tx(
     tx: &rusqlite::Transaction<'_>,
     hasher: &BrokerTokenHasher,
     application_id: &str,
-    registration: Option<&ApplicationRegistration>,
+    config: MintConfig<'_>,
     grant: ApplicationGrant<'_>,
     now: DateTime<Utc>,
-) -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError> {
+) -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError> {
+    let registration = config.registration;
     let current = normalized_timestamp(now);
     let refused = |refusal, access: Option<&ApplicationAccessRecord>| {
         Ok(Err(ApplicationGrantRefused {
@@ -1119,7 +1315,7 @@ fn mint_tx(
             }
             access
         }
-        ApplicationGrant::RefreshToken { refresh_token } => {
+        ApplicationGrant::RefreshToken { refresh_token, .. } => {
             if !valid_application_secret(REFRESH_TOKEN_PREFIX, refresh_token) {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             }
@@ -1163,6 +1359,34 @@ fn mint_tx(
             return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
         }
     }
+    if let ApplicationGrant::RefreshToken {
+        target: ApplicationTokenTarget::AccessKey { broker_tools },
+        ..
+    } = grant
+    {
+        let minted = access_keys::mint_application_key(
+            tx,
+            hasher,
+            config.usernames,
+            config.access_key_types,
+            access_keys::ApplicationKeyRequest {
+                access: &access,
+                terms,
+                broker_tools,
+            },
+            now,
+        )?;
+        let minted = match minted {
+            Ok(minted) => minted,
+            Err(refusal) => return refused(refusal, Some(&access)),
+        };
+        tx.execute(
+            "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
+            params![access.access_id, current],
+        )
+        .map_err(sql_unavailable)?;
+        return Ok(Ok(ApplicationMint::AccessKey(minted)));
+    }
     // A redeemed code is the new grant: it ends the previous refresh token
     // (replaced below), the tokens minted through it and every other code
     // outstanding for the access. Until here an approval changed nothing.
@@ -1176,20 +1400,22 @@ fn mint_tx(
             revoke_access_tokens(tx, &access.access_id, &access.principal_id, &current)?
         }
         ApplicationGrant::RefreshToken { .. } => {
-            if access.live_token_count >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
+            let live_broker_tokens: i64 = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
+                     AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
+                    params![access.access_id, current],
+                    |row| row.get(0),
+                )
+                .map_err(sql_unavailable)?;
+            if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
                 return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
             }
             0
         }
     };
     let read_only = terms.read_only || access.read_only;
-    let mut scopes = serde_json::json!({
-        "readOnly": read_only,
-        "allowedExecutionContexts": terms.allowed_execution_contexts,
-    });
-    if let Some(services) = &terms.allowed_services {
-        scopes["allowedServices"] = serde_json::json!(services);
-    }
+    let scopes = token_scopes(terms, access.read_only);
     AgentInvokeTokenCaveats::parse_issuance_structure(&scopes)
         .map_err(|error| input_invalid(error.to_string()))?;
     let ttl = i64::try_from(terms.access_token_ttl_seconds)
@@ -1237,7 +1463,7 @@ fn mint_tx(
     };
     let access = access_by(tx, "a.access_id", &access.access_id, &current)?
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)?;
-    Ok(Ok(ApplicationTokenMint {
+    Ok(Ok(ApplicationMint::Broker(ApplicationTokenMint {
         token,
         record: broker_token_by_id(tx, &token_id)?,
         refresh_token,
@@ -1249,7 +1475,19 @@ fn mint_tx(
         read_only,
         expires_in_seconds: terms.access_token_ttl_seconds,
         replaced_tokens,
-    }))
+    })))
+}
+
+/// Limits shared by application Broker tokens and forwarded application keys.
+pub(super) fn token_scopes(terms: &crate::ApplicationAccessTerms, access_read_only: bool) -> Value {
+    let mut scopes = serde_json::json!({
+        "readOnly": terms.read_only || access_read_only,
+        "allowedExecutionContexts": terms.allowed_execution_contexts,
+    });
+    if let Some(services) = &terms.allowed_services {
+        scopes["allowedServices"] = serde_json::json!(services);
+    }
+    scopes
 }
 
 /// The name an application shows for the person: their display name, at most

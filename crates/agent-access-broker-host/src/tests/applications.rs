@@ -9,6 +9,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
+#[path = "application_keys.rs"]
+mod keys;
+
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
 const SECRET: &str = "example-runner-client-secret-0123456789";
@@ -29,6 +32,7 @@ fn application(connect: ApplicationConnectLevel, secret_path: &Path) -> Applicat
         allowed_services: None,
         access_token_ttl: "8h".into(),
         refresh_idle_ttl: "90d".into(),
+        access_key_types: Vec::new(),
     }
 }
 
@@ -53,7 +57,6 @@ async fn apps_fixture_with(
     let captured = Arc::new(std::sync::Mutex::new(None));
     let capture = captured.clone();
     let fixture = browser_rate_fixture_with(limits, move |config| {
-        configure(config);
         config
             .credentials
             .service
@@ -63,6 +66,7 @@ async fn apps_fixture_with(
         config
             .applications
             .insert(APP.into(), application(connect, &secret_path));
+        configure(config);
         *capture.lock().unwrap() = Some(config.clone());
     })
     .await;
@@ -326,11 +330,15 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "authorization_endpoint": "http://localhost/v1/applications/authorize",
             "token_endpoint": "http://localhost/v1/applications/token",
             "revocation_endpoint": "http://localhost/v1/applications/revoke",
+            "introspection_endpoint": "http://localhost/v1/applications/introspect",
+            "access_key_resource": "urn:agent-access-broker:access-key",
+            "access_key_broker_tools_resource": "urn:agent-access-broker:access-key:broker-tools",
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["client_secret_basic"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
         })
     );
 
@@ -345,6 +353,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "applicationName": "Example Runner",
             "connect": "read_write",
             "readOnly": false,
+            "accessKeyTypes": [],
             "canConnect": true,
             "denialReason": null,
             "expiresAt": expires_at,
@@ -516,7 +525,11 @@ async fn token_and_revocation_refusals_follow_the_oauth_error_contract() {
         Some(format!("Bearer {SECRET}")),
         Some("Basic not-base64!".to_string()),
     ] {
-        for path in ["/v1/applications/token", "/v1/applications/revoke"] {
+        for path in [
+            "/v1/applications/token",
+            "/v1/applications/revoke",
+            "/v1/applications/introspect",
+        ] {
             let (status, headers, body) = apps.form(path, authorization.as_deref(), &grant).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?} {body}");
             assert_eq!(body, json!({"error": "invalid_client"}));
@@ -1696,15 +1709,17 @@ async fn mutation_owners_keep_their_admitted_capacity_after_the_waiter_is_cancel
         state.clone(),
         request,
         "refresh_token",
-        move |store, registration| {
+        move |store, registration, access_key_types| {
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             store.mint_application_token(
                 &mint_hasher,
                 APP,
                 registration,
+                access_key_types,
                 ApplicationGrant::RefreshToken {
                     refresh_token: &mint_refresh,
+                    target: agent_access_core::ApplicationTokenTarget::Broker,
                 },
             )
         },
@@ -1827,6 +1842,8 @@ async fn broker_credentials_do_not_exempt_the_oauth_endpoints_from_the_source_bu
         ("/v1/applications/token", true),
         ("/v1/applications/revoke", false),
         ("/v1/applications/revoke", true),
+        ("/v1/applications/introspect", false),
+        ("/v1/applications/introspect", true),
     ] {
         // The identity source keeps its own header, so a valid Broker token
         // can accompany the client's Basic credentials.

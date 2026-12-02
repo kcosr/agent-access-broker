@@ -218,7 +218,9 @@ async fn admit_body_inner(
     let application_protocol = !gateway
         && matches!(
             path,
-            crate::handlers::applications::TOKEN_PATH | crate::handlers::applications::REVOKE_PATH
+            crate::handlers::applications::TOKEN_PATH
+                | crate::handlers::applications::REVOKE_PATH
+                | crate::handlers::applications::INTROSPECT_PATH
         );
     let auth = !gateway && (path.starts_with("/v1/auth/") || application_protocol);
     let password_exchange = matches!(

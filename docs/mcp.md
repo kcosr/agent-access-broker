@@ -9,11 +9,13 @@ HTTP MCP accepts ordinary Broker invocation tokens and
 [managed workspace identity](managed-identity.md) through a named trusted caller.
 Managed clients can use a protected caller bearer plus `X-Agent-Access-User` to
 select an explicitly bound human, directly or through an approved attester.
-Registered fingerprint identity also remains available. All methods use current
-Broker permissions; browser cookies do not authenticate MCP. Ordinary clients can
+Registered identity-token fingerprints also remain available. HTTP MCP refuses
+forwarded application keys. All methods use current Broker permissions; browser
+cookies do not authenticate MCP. Ordinary clients can
 use the same endpoint without trusted assertions. Local stdio uses the CLI's REST
-transport; it can use `--no-token` behind fingerprint-aware ingress, but does not
-implement the username-header MCP transport.
+transport; it can use `--no-token` behind ingress forwarding the fingerprint of
+an identity token or a Broker-tools application key. It does not implement the
+username-header MCP transport.
 
 Upgrade the Broker and CLI together. The current resource-access discovery
 contract has no older helper-name, route, or response-shape aliases; refresh MCP

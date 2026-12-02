@@ -851,8 +851,12 @@ command group:
 | `admin principals application-access delete` | `PRINCIPAL ACCESS_ID --expected-version N` |
 
 `update` requires at least one of `--enabled` and `--read-only`, each taking
-`true` or `false`. Every actual change, and `delete`, ends the tokens the
-application holds for that person. Read the current version from `list` before
+`true` or `false`. Every actual change, and `delete`, ends the application's
+Broker tokens. Keys end only when an update disables access, or on `delete`;
+read-only changes preserve keys and apply to subsequent forwarded Broker requests.
+`list` reports the server's `liveTokenCount`: the sum of unrevoked, unexpired
+Broker tokens and application keys.
+Read the current version from `list` before
 a mutation; a stale one is refused with `version_conflict`. `list` permits
 auditors; changes require the administrator role. There is no command to
 connect an application: a person approves it in their own browser session.

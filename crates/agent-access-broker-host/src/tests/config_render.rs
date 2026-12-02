@@ -317,6 +317,7 @@ fn application_value(application: &ApplicationConfig) -> Value {
         allowed_services,
         access_token_ttl,
         refresh_idle_ttl,
+        access_key_types,
     } = application;
     Fields::default()
         .put("display_name", display_name.as_str())
@@ -330,6 +331,7 @@ fn application_value(application: &ApplicationConfig) -> Value {
         .opt("allowed_services", allowed_services.as_deref().map(strings))
         .put("access_token_ttl", access_token_ttl.as_str())
         .put("refresh_idle_ttl", refresh_idle_ttl.as_str())
+        .put("access_key_types", strings(access_key_types))
         .value()
 }
 

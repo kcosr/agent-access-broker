@@ -2985,6 +2985,7 @@ async fn access_keys_are_not_broker_credentials_on_http_surfaces() {
                 allowed_services: None,
                 access_token_ttl: "8h".into(),
                 refresh_idle_ttl: "90d".into(),
+                access_key_types: Vec::new(),
             },
         );
     })
@@ -3069,7 +3070,11 @@ async fn access_keys_are_not_broker_credentials_on_http_surfaces() {
         .await;
         assert_eq!(response.status(), expected);
     }
-    for path in ["/v1/applications/token", "/v1/applications/revoke"] {
+    for path in [
+        "/v1/applications/token",
+        "/v1/applications/revoke",
+        "/v1/applications/introspect",
+    ] {
         let response = authed_json_request(
             resolver.fixture.app.clone(),
             Method::POST,

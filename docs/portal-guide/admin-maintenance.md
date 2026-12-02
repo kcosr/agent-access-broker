@@ -209,7 +209,8 @@ a person approved:
    one row, named **Application**, after the identity token and the username
    bindings.
 2. Read the row: the application's level set by the operator (**Level: read and
-   write**, **read-only** or **none**), how many tokens it currently holds, and
+   write**, **read-only** or **none**), its count of live Broker tokens and
+   application keys, and
    its status. **Connected** means the application can obtain tokens; the
    count can still be zero, for example after a reload ended them. **Not
    connected** means it cannot: either a first approval that the application
@@ -230,13 +231,16 @@ a person approved:
    **Account > Applications** leaves a disabled or read-only row here, not
    connected, and their next approval reuses its settings.
 
-Expected result: every change ends the tokens the application holds for the
-person at once, and a change to **Enabled** or **Read-only** advances the
-row's version; connecting and disconnecting do not. If another administrator
+Expected result: every actual settings change ends the application's Broker
+tokens and advances the row's version; connecting and disconnecting do not.
+Disabling or removing access also ends its keys. Changing **Read-only** keeps
+keys and applies the current ceiling to forwarded Broker requests. Identity-access
+pause stops keys and forwarded-key access, but not application Broker tokens. If another administrator
 changed the row first, the portal refreshes it and asks you to repeat the
 change. Auditors see the same rows without controls. Application tokens are not
-listed on the person's **Tokens** tab; the row's live token count is their only
-listing. The CLI equivalents are in the
+listed on the person's **Tokens** tab; the row counts unrevoked, unexpired
+Broker tokens and application keys. Its
+keys are kept out of the person's **Keys** tab. The CLI equivalents are in the
 [administrator guide](../administrator-guide.md#review-application-access).
 
 ## Offboard a user or workload

@@ -291,10 +291,17 @@ export function ConsentCard({
                   </>
                 )
               },
+              {
+                label: "Access key types",
+                value: request.accessKeyTypes.length
+                  ? request.accessKeyTypes.map((kind) => `${kind.displayName} (${kind.id})`).join(", ")
+                  : "None"
+              },
               signedInAs,
               { label: "Request expires", value: <Time value={request.expiresAt} format="time" /> }
             ]}
           />
+          <p className="pt-prose">Its access keys can use these types when your account is eligible. An administrator can change the types.</p>
           <p className="pt-prose">An administrator sets the access level; you cannot change it here. You can remove the application at any time under Applications in your account settings.</p>
         </>
       ) : (

@@ -171,6 +171,10 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_config(|_| {}).await
+}
+
+async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     create_private_dir(dir.path());
     let key = dir.path().join("key");
@@ -256,6 +260,7 @@ async fn fixture() -> Fixture {
     config.policy.resources.clear();
     config.policy.resource_groups.clear();
 
+    configure(&mut config);
     let bootstrap = BrokerRuntime::new(config.clone()).unwrap();
     let store = bootstrap.managed_store().unwrap().clone();
     for (principal, role) in [
@@ -364,6 +369,9 @@ async fn fixture() -> Fixture {
         audit_path,
     }
 }
+
+#[path = "application_identity_http.rs"]
+mod application_keys;
 
 impl Fixture {
     fn path_headers(&self, via: Via) -> Vec<(&'static str, String)> {

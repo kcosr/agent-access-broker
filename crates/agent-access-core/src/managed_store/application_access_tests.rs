@@ -3,6 +3,9 @@ use crate::ApplicationAccessTerms;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[path = "application_access_key_tests.rs"]
+mod keys;
+
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
 const VERIFIER: &str = "verifier-verifier-verifier-verifier-verifier-0123";
@@ -91,6 +94,7 @@ fn terms(read_only: bool) -> ApplicationAccessTerms {
         allowed_services: Some(vec!["jira".into()]),
         access_token_ttl_seconds: 8 * 60 * 60,
         refresh_idle_ttl_seconds: 90 * 24 * 60 * 60,
+        access_key_types: Vec::new(),
     }
 }
 
@@ -153,8 +157,18 @@ fn mint(
     grant: ApplicationGrant<'_>,
 ) -> Result<ApplicationTokenMint, ApplicationGrantRefused> {
     store
-        .mint_application_token(&hasher(), APP, registration, grant)
+        .mint_application_token(
+            &hasher(),
+            APP,
+            registration,
+            &AccessKeyTypes::default(),
+            grant,
+        )
         .unwrap()
+        .map(|minted| match minted {
+            ApplicationMint::Broker(minted) => minted,
+            ApplicationMint::AccessKey(_) => panic!("expected a Broker token"),
+        })
 }
 
 /// Connects `who` and returns the first mint, which carries the refresh token.
@@ -176,12 +190,15 @@ fn refresh(
     mint(
         store,
         registration,
-        ApplicationGrant::RefreshToken { refresh_token },
+        ApplicationGrant::RefreshToken {
+            refresh_token,
+            target: ApplicationTokenTarget::Broker,
+        },
     )
 }
 
-fn refusal(
-    result: Result<ApplicationTokenMint, ApplicationGrantRefused>,
+fn refusal<T: std::fmt::Debug>(
+    result: Result<T, ApplicationGrantRefused>,
 ) -> ApplicationGrantRefusal {
     result.unwrap_err().refusal
 }
@@ -197,6 +214,78 @@ fn sql(store: &ManagedStore, statement: &str) {
 
 fn resolves(store: &ManagedStore, token: &str) -> Result<BrokerTokenIdentity, ManagedStoreError> {
     store.resolve_broker_token(&hasher(), token)
+}
+
+#[test]
+fn application_key_migration_preserves_keys_and_enforces_immutable_private_links() {
+    let temp = temp();
+    let path = temp.path().join("store.sqlite");
+    let old = store_at(&path, Some(MANAGED_STORE_ACCESS_KEYS_VERSION));
+    principal(&old, "alice", "user");
+    sql(
+        &old,
+        "INSERT INTO access_keys
+        (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by)
+        VALUES ('ak_portal', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'alice', 'Personal',
+          'portal', 'incarnation', '2026-01-01T00:00:00Z', 'alice');
+        INSERT INTO access_key_type_links VALUES ('ak_portal', 'inference', 0);",
+    );
+    let before = old.access_key("ak_portal").unwrap().unwrap();
+    drop(old);
+    let store = store_at(&path, None);
+    assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
+    assert_eq!(store.access_key("ak_portal").unwrap().unwrap(), before);
+    let fingerprint = format!("sha256:{}", "a".repeat(64));
+    {
+        let conn = store.connection.lock().unwrap();
+        conn.execute(
+            "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, application_access_id, broker_tools_fingerprint)
+            VALUES ('ak_application', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'alice',
+              'example-runner', 'application', 'incarnation', '2026-01-01T00:00:00Z',
+              'alice', 'removed-access', ?1)",
+            [&fingerprint],
+        )
+        .unwrap();
+        // No foreign key, and application keys carry no stored types.
+        super::super::access_keys::check_rows(&conn).unwrap();
+        for statement in [
+            "UPDATE access_keys SET application_access_id = NULL WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET application_access_id = 'replacement' WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET broker_tools_fingerprint = NULL WHERE key_id = 'ak_application'",
+            "UPDATE access_keys SET broker_tools_fingerprint = 'changed' WHERE key_id = 'ak_application'",
+        ] {
+            assert!(conn.execute(statement, []).is_err(), "{statement}");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, broker_tools_fingerprint)
+            SELECT 'ak_duplicate', 'ccccccccccccccccccccccccccccccccccccccccccc', principal_id,
+              name, origin, username_incarnation, created_at, created_by, broker_tools_fingerprint
+            FROM access_keys WHERE key_id = 'ak_application'",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO access_keys
+            (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
+             created_by, broker_tools_fingerprint)
+            SELECT 'ak_forbidden', 'ddddddddddddddddddddddddddddddddddddddddddd', principal_id,
+              name, 'administrator', username_incarnation, created_at, created_by, 'fingerprint'
+            FROM access_keys WHERE key_id = 'ak_application'",
+                []
+            )
+            .is_err()
+        );
+    }
+    drop(store);
+    let reopened = store_at(&path, None);
+    assert!(!reopened.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
 }
 
 #[test]
@@ -311,6 +400,7 @@ fn a_code_is_consumed_by_its_first_presentation_whatever_the_outcome() {
                     application_id: application.into(),
                     ..registration(false)
                 }),
+                &AccessKeyTypes::default(),
                 ApplicationGrant::AuthorizationCode {
                     code: &code,
                     redirect_uri,
@@ -1302,8 +1392,22 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
             .len(),
         1
     );
-    let minted = connect(&store, "alice");
-    assert!(resolves(&store, &minted.token).is_ok());
+    // Seed this historical schema directly: current mint/retention operations
+    // also require the application-key table introduced by later migrations.
+    sql(
+        &store,
+        "INSERT INTO application_access
+        (access_id, principal_id, application_id, enabled, read_only, version,
+         created_at, connected_at, updated_at, updated_by)
+        VALUES ('00000000-0000-4000-8000-000000000002', 'alice', 'example-runner', 1, 0, 1,
+         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'admin');
+        UPDATE broker_tokens SET application_access_id = '00000000-0000-4000-8000-000000000002';
+        INSERT INTO application_authorization_codes
+        (code_hash, access_id, application_id, redirect_uri, code_challenge, created_at, expires_at)
+        VALUES ('code-hash', '00000000-0000-4000-8000-000000000002', 'example-runner',
+         'https://runner.example.test/callback', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+         '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');",
+    );
     {
         let conn = store.connection.lock().unwrap();
         validate_structure(&conn).unwrap();

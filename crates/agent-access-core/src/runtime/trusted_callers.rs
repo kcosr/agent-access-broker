@@ -653,7 +653,11 @@ impl BrokerRuntime {
             .managed_store
             .as_ref()
             .ok_or(IdentityFailure::Invalid)?
-            .resolve_identity_fingerprint_with_proof(fingerprint)
+            .resolve_identity_fingerprint_with_proof(
+                fingerprint,
+                &|id| self.applications.registration(id),
+                &self.access_key_types,
+            )
             .map_err(|_| IdentityFailure::Invalid)?;
         Ok(self.attested_identity(resolved, admission))
     }
@@ -694,13 +698,19 @@ impl BrokerRuntime {
                 IdentityFailure::Invalid
             }
         })?;
-        let resolved = store.revalidate_attested_identity(proof).map_err(|error| {
-            if admission.is_username() {
-                username_store_failure(error)
-            } else {
-                IdentityFailure::Invalid
-            }
-        })?;
+        let resolved = store
+            .revalidate_attested_identity(
+                proof,
+                &|id| self.applications.registration(id),
+                &self.access_key_types,
+            )
+            .map_err(|error| {
+                if admission.is_username() {
+                    username_store_failure(error)
+                } else {
+                    IdentityFailure::Invalid
+                }
+            })?;
         Ok(self.attested_identity(resolved, admission).identity)
     }
 
@@ -715,19 +725,19 @@ impl BrokerRuntime {
             .as_ref()
             .map(|config| config.allowed_values.clone())
             .unwrap_or_else(|| vec![DEFAULT_EXECUTION_CONTEXT.to_string()]);
+        let application_key = resolved.proof.application_key();
+        let kind = if application_key.is_some() {
+            "forwarded_application_key"
+        } else if admission.is_username() {
+            "trusted_user"
+        } else {
+            "forwarded_identity"
+        };
         let source = IdentitySourceAudit {
-            name: if admission.is_username() {
-                "trusted_user"
-            } else {
-                "forwarded_identity"
-            }
-            .into(),
-            kind: if admission.is_username() {
-                "trusted_user"
-            } else {
-                "forwarded_identity"
-            }
-            .into(),
+            name: kind.into(),
+            kind: kind.into(),
+            application_id: application_key.map(|(application, _)| application.to_owned()),
+            key_id: application_key.map(|(_, key)| key.to_owned()),
             token_header: if admission.is_username() {
                 USER_HEADER
             } else {
@@ -745,7 +755,11 @@ impl BrokerRuntime {
             namespace: resolved.proof.namespace().map(str::to_owned),
             binding_id: resolved.proof.binding_id().map(str::to_owned),
             read_only_access: Some(resolved.read_only()),
-            token_scopes: Some(json!({"allowedExecutionContexts":contexts,"readOnly":false})),
+            token_scopes: if application_key.is_some() {
+                resolved.application_key_scopes
+            } else {
+                Some(json!({"allowedExecutionContexts":contexts,"readOnly":false}))
+            },
         };
         let principal_kind = resolved.principal.principal_kind();
         let mut identity = self.identity_from_principal_groups(

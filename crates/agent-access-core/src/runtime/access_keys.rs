@@ -28,7 +28,12 @@ impl BrokerRuntime {
                 "access keys require managed_store and broker_tokens".into(),
             ));
         };
-        store.resolve_access_key(hasher, &self.access_key_types, raw_token)
+        store.resolve_access_key(
+            hasher,
+            &self.access_key_types,
+            &|id| self.applications.registration(id),
+            raw_token,
+        )
     }
 
     /// The response to a request that the pool or the rate of the
@@ -157,7 +162,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .resolve_access_key(&hasher, &access_key_types, &issued.key)
+                .resolve_access_key(&hasher, &access_key_types, &|_| None, &issued.key)
                 .unwrap()
                 .is_active()
         );

@@ -134,6 +134,7 @@ pub(crate) async fn authorization_inspect(
         return hasher_unavailable(&context, operation).await;
     };
     let applications = context.snapshot.runtime.applications().clone();
+    let access_key_types = context.snapshot.runtime.access_key_types().clone();
     let principal = context.identity.principal.clone();
     let read = management_store_call(&context, move |store| {
         let pending = store.application_authorization_request(&hasher, &request)?;
@@ -155,11 +156,22 @@ pub(crate) async fn authorization_inspect(
             .list_application_access(&principal)?
             .into_iter()
             .any(|access| access.application_id == pending.application_id && access.read_only);
+        let key_types: Vec<_> = application
+            .access_key_types()
+            .iter()
+            .map(|id| {
+                let kind = access_key_types
+                    .get(id)
+                    .expect("validated application access key type");
+                json!({"id": kind.id, "displayName": kind.display_name})
+            })
+            .collect();
         Ok(json!({
             "applicationId": application.id(),
             "applicationName": application.display_name(),
             "connect": connect,
             "readOnly": narrowed || connect == ApplicationConnectLevel::ReadOnly,
+            "accessKeyTypes": key_types,
             "canConnect": denial.is_none(),
             "denialReason": denial,
             "expiresAt": pending.expires_at,

@@ -42,7 +42,7 @@ function newModel() {
     beforeRead: null as null | (() => void),
     role: "user" as PrincipalRole,
     selfServiceEnabled: false,
-    authorization: { applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, canConnect: true, denialReason: null, expiresAt: "2099-01-01T00:10:00Z" } as ApplicationAuthorization | null,
+    authorization: { applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, accessKeyTypes: [{ id: "inference", displayName: "Model inference" }], canConnect: true, denialReason: null, expiresAt: "2099-01-01T00:10:00Z" } as ApplicationAuthorization | null,
     /** Answers a decision; the default approves or cancels back to the application. */
     decide: null as null | ((decision: string) => { status?: number; json: unknown } | Promise<{ status?: number; json: unknown }>),
     registered: true,
@@ -201,6 +201,9 @@ test.describe("approval page", () => {
     await expect(request).toContainText("Read and write");
     await expect(request).toContainText("It can read and make changes, as you can.");
     await expect(request).toContainText("An administrator sets the access level; you cannot change it here.");
+    await expect(request).toContainText("Access key types");
+    await expect(request).toContainText("Model inference (inference)");
+    await expect(request).toContainText("An administrator can change the types.");
     await expect(request).toContainText("Alex Example · alex");
     // A focused page: no portal navigation, links, search or account menu, and no command palette.
     await expect(page.getByRole("navigation")).toHaveCount(0);
@@ -217,11 +220,12 @@ test.describe("approval page", () => {
   });
 
   test("cancelling returns access_denied to the application", async ({ page }) => {
-    const model = await fixture(page, (m) => { m.authorization = { ...m.authorization!, connect: "read_only", readOnly: true }; });
+    const model = await fixture(page, (m) => { m.authorization = { ...m.authorization!, connect: "read_only", readOnly: true, accessKeyTypes: [] }; });
     await page.goto(`${assets.baseUrl}${CONSENT_PATH}`);
     const request = page.getByRole("main", { name: "Application request", exact: true });
     await expect(request).toContainText("Read-only");
     await expect(request).toContainText("It can read what you can read, and cannot make changes.");
+    await expect(request.getByText("None", { exact: true })).toBeVisible();
     await request.getByRole("button", { name: "Cancel", exact: true }).click();
     await expectReturnedToApplication(page, model, "cancel");
     expect(new URL(page.url()).searchParams.get("error")).toBe("access_denied");

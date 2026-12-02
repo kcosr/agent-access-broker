@@ -600,6 +600,13 @@ pub struct IdentitySourceAudit {
     pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
+    /// The application and key identified by a trusted caller's forwarded
+    /// fingerprint. Neither is a credential; the fingerprint and private proof
+    /// are never serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
     /// The read-only setting of an attested identity's admitted path, which
     /// limits it to actions the runtime catalog classifies as reads. `None`
     /// for every other source. Unlike `token_scopes` it is serialized, so it
@@ -6823,12 +6830,27 @@ impl BrokerRuntime {
                     return Err(read_only_token_denial(parsed.token_id, service, action));
                 }
                 Some(AgentInvokeRefusal::Service) => {
-                    "broker token is not allowed to invoke this service"
+                    if parsed.application_key {
+                        "identity access is not allowed to invoke this service"
+                    } else {
+                        "broker token is not allowed to invoke this service"
+                    }
                 }
                 Some(AgentInvokeRefusal::Action) => {
-                    "broker token is not allowed to invoke this service action"
+                    if parsed.application_key {
+                        "identity access is not allowed to invoke this service action"
+                    } else {
+                        "broker token is not allowed to invoke this service action"
+                    }
                 }
             };
+        if parsed.application_key {
+            return Err(
+                ProviderError::deny(ReasonCode::ServiceActionDenied, message).with_audit(json!({
+                    "identityAccess": { "requestedService": service, "requestedAction": action }
+                })),
+            );
+        }
         Err(token_caveat_denial(
             parsed.token_id,
             service,
@@ -8328,6 +8350,8 @@ fn load_identity_sources(
     let mut loaded_static_tokens = BTreeSet::new();
     for source in &config.identity.sources {
         let audit = IdentitySourceAudit {
+            application_id: None,
+            key_id: None,
             read_only_access: None,
             namespace: None,
             binding_id: None,
@@ -8662,6 +8686,7 @@ struct ParsedAgentInvokeTokenCaveats<'a> {
     caveats: AgentInvokeTokenCaveats,
     /// Limits the identity to actions the runtime catalog classifies as reads.
     read_only_access: bool,
+    application_key: bool,
 }
 
 impl ParsedAgentInvokeTokenCaveats<'_> {
@@ -8704,6 +8729,7 @@ fn parsed_agent_invoke_token_caveats(
                 token_id: source.token_id.as_deref(),
                 caveats,
                 read_only_access: source.read_only_access == Some(true),
+                application_key: source.kind == "forwarded_application_key",
             })
         })
         .map_err(|_| invalid_agent_invoke_caveats())
@@ -8751,6 +8777,15 @@ fn execution_context_denial(
     parsed: &ParsedAgentInvokeTokenCaveats<'_>,
     execution_context: &ExecutionContext,
 ) -> ProviderError {
+    if parsed.application_key {
+        return ProviderError::deny(
+            ReasonCode::ExecutionContextDenied,
+            "identity access is not allowed in this execution context",
+        )
+        .with_audit(json!({
+            "identityAccess": { "requestedExecutionContext": execution_context }
+        }));
+    }
     ProviderError::deny(
         ReasonCode::ExecutionContextDenied,
         "broker token is not allowed in this execution context",

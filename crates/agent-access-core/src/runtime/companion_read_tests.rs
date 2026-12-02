@@ -212,6 +212,7 @@ fn proof(
 }
 fn token() -> ParsedAgentInvokeTokenCaveats<'static> {
     ParsedAgentInvokeTokenCaveats {
+        application_key: false,
         token_id: None,
         read_only_access: false,
         caveats: AgentInvokeTokenCaveats {

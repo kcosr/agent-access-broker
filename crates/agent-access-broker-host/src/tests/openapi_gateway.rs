@@ -6,6 +6,7 @@ use axum::http::header::{CONTENT_LENGTH, HOST};
 use axum::http::{HeaderMap, HeaderValue};
 
 mod accounting;
+mod application_identity;
 mod credentials;
 mod failures;
 mod fixture;

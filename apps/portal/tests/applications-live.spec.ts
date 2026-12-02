@@ -140,11 +140,17 @@ enabled = true
 mode = "create_if_empty"
 principal_id = "admin"
 initial_password = "${ADMIN_PASSWORD}"
+[access_key_types.inference]
+display_name = "Model inference"
+lifetime_options = ["1h"]
+default_lifetime = "1h"
+self_service = false
 [applications.${RUNNER.id}]
 display_name = "${RUNNER.name}"
 client_secret_ref = "file:${root}/${RUNNER.id}-secret"
 redirect_uris = ["${runner.runnerCallback}"]
 connect = "${runner.runnerConnect}"
+access_key_types = ["inference"]
 allowed_execution_contexts = ["default"]
 access_token_ttl = "1h"
 [applications.${NOTES.id}]
@@ -325,6 +331,9 @@ test("a person without self-service signs in from the request, approves, and see
   await expect(consent(page).getByRole("heading", { name: "Connect Example Runner?", exact: true })).toBeVisible();
   expect(page.url()).toBe(consentUrl);
   await expect(consent(page)).toContainText("Read and write");
+  await expect(consent(page)).toContainText("Access key types");
+  await expect(consent(page)).toContainText("Model inference (inference)");
+  await expect(consent(page)).toContainText("An administrator can change the types.");
   await expect(consent(page)).toContainText("Alex Example · alex");
   await expect(page.getByRole("navigation")).toHaveCount(0);
   await expect(page.getByRole("link")).toHaveCount(0);
@@ -362,6 +371,8 @@ test("cancelling returns access_denied and creates no access", async () => {
   // Already signed in: the request opens directly, at the application's read-only level.
   await expect(consent(page).getByRole("heading", { name: "Connect Example Notes?", exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("Read-only");
+  await expect(consent(page)).toContainText("Access key types");
+  await expect(consent(page).getByText("None", { exact: true })).toBeVisible();
   await expect(consent(page)).toContainText("It can read what you can read, and cannot make changes.");
   const cancel = consent(page).getByRole("button", { name: "Cancel", exact: true });
   const outcome = await returnedTo(page, attempt, () => cancel.click());

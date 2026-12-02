@@ -153,6 +153,8 @@ async fn seed_filter_records(fixture: &Fixture) {
     let records = vec![
         with(record("a1", 10, "alice", "fake", "echo"), |record| {
             record.identity_source = Some(IdentitySourceAudit {
+                application_id: None,
+                key_id: None,
                 read_only_access: None,
                 namespace: None,
                 binding_id: None,
@@ -1049,6 +1051,8 @@ async fn audit_query_scale() {
                     record.reason_code = Some(ReasonCode::ServiceActionDenied.into());
                 }
                 record.identity_source = Some(IdentitySourceAudit {
+                    application_id: None,
+                    key_id: None,
                     read_only_access: None,
                     namespace: None,
                     binding_id: None,

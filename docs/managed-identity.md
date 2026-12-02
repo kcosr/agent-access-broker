@@ -52,14 +52,17 @@ new administrative decision. Metadata includes whether each namespace is
 available and the configured namespace/credential-transport choices, never
 caller credentials. See [management API](http-api.md#administrator-identity-access-and-bindings).
 A person's [application access](applications.md) is administered beside these
-paths with the same Enabled and Read-only settings, but is not a trusted
-identity path: the identity-access pause does not affect it.
+paths with the same Enabled and Read-only settings. Its Broker tokens are
+unaffected by identity-access pause. Its access keys and Broker access through
+their forwarded fingerprints are inactive while paused and can work again
+on resume if otherwise active.
 
 ## Access path controls
 
-A human can reach Broker without a Broker token through two trusted-identity
+A human can reach Broker without a Broker token through these trusted-identity
 paths: the identity token (one per human, usable on HTTP, MCP and Git) and each
-username binding (any number, HTTP MCP only). Each path has its own controls:
+username binding (any number, HTTP MCP only), or a forwarded Broker-tools
+application key (HTTP and opted-in gateways, not HTTP MCP). Each path has its own controls:
 
 | Level | Control | Effect |
 | --- | --- | --- |
@@ -68,8 +71,9 @@ username binding (any number, HTTP MCP only). Each path has its own controls:
 | Each username binding | **Read-only** | That binding can use only actions classified as reads |
 | Identity token | **Broker tools** | Off denies Broker fingerprint access and keeps the secret; resolving-service access is unchanged |
 | Identity token | **Read-only** | Broker fingerprint access can use only actions classified as reads; resolving-service access is unchanged |
+| Application access | **Enabled**, **Read-only** and current registration limits | Forwarded keys require live access and carry its current contexts, services and effective read-only ceiling |
 
-New paths are enabled and not read-only until an administrator changes them.
+New username and identity-token paths are enabled and not read-only until an administrator changes them.
 Upgrading keeps each existing binding's Enabled setting, enables existing
 identity tokens and leaves every path not read-only. There is no person-level
 read-only setting and no write-only mode.
@@ -138,7 +142,7 @@ may issue the next token, in which contexts, and with which read-only restrictio
 it does not change existing token or path authority.
 Without `X-Agent-Access-User`, an explicit Broker token sent alongside a
 fingerprint keeps precedence, so the token's authority applies rather than the
-identity token's settings. With the user header, competing credentials are
+attested path's settings. With the user header, competing credentials are
 rejected as usual. Pause is the only person-level control.
 
 ### Changing a setting
@@ -158,10 +162,17 @@ admitted after it commits; it does not cancel operations already admitted.
 
 Every managed human has one identity-access gate with a unique incarnation,
 positive version and pause state. **Pause identity access** blocks both trusted
-username and fingerprint access without disabling sign-in or independently issued
+username and fingerprint access, including forwarded application keys, without disabling sign-in or independently issued
 Broker tokens. **Resume identity access** requires a new MCP initialization;
 old sessions do not regain authority. Principal disable blocks the principal's
 identity methods. A pause does not cancel operations already admitted.
+
+Forwarded application keys have no HTTP MCP sessions. Each request checks the
+current key state and the current application limits, and every revalidation
+after a wait runs the full active test again. A key that expires, loses its
+usable username or its last eligible type's validity is denied even when its
+stored version has not changed. Application Broker tokens remain separate
+from these pause and key-standing checks.
 
 ```sh
 agent-access admin principals identity-access inspect alice
@@ -328,6 +339,12 @@ tokens. These options do not configure username authentication. Git likewise use
 no dummy token for fingerprint identity; an empty URL-scoped `credential.helper`
 can suppress unrelated inherited credentials. Ordinary Broker-token Git helpers
 remain supported.
+
+A Broker-tools application key can use this same HTTP path when the ingress
+forwards its fingerprint, within its application's current limits. Pass the raw
+key to the resolving ingress, never as the CLI's Broker token. HTTP MCP refuses
+forwarded keys; local stdio MCP uses the ordinary HTTP API. See
+[application key admission](applications.md#broker-tools-through-a-trusted-caller).
 
 Follow the [upgrade and rollback runbook](operator-guide.md#upgrade-and-rollback)
 for the managed-store migrations. They preserve existing pauses, create no

@@ -1373,7 +1373,8 @@ enum AdminIdentityBindingsCommand {
 enum AdminApplicationAccessCommand {
     /// Show the applications a person connected, with each one's live token count.
     List { principal: String },
-    /// Change an application access's Enabled and Read-only settings, ending its live tokens.
+    /// Change an application access's Enabled and Read-only settings, ending its live Broker tokens.
+    /// Keys end only when the update disables the access.
     Update {
         principal: String,
         access: String,

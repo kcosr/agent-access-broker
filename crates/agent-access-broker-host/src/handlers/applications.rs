@@ -1,6 +1,6 @@
 //! The OAuth 2.0 authorization server registered applications use: metadata
-//! (RFC 8414), the authorization endpoint, the token endpoint and revocation
-//! (RFC 7009). The token and revocation endpoints answer RFC 6749 JSON, never
+//! (RFC 8414), authorization, tokens, revocation (RFC 7009) and introspection
+//! (RFC 7662). The client protocol endpoints answer RFC 6749 JSON errors, never
 //! a Broker envelope. Client secrets, codes, verifiers and refresh tokens
 //! never reach logs, audit records or error text.
 use crate::handlers::auth::auth_request_ids;
@@ -13,10 +13,11 @@ use crate::ingress::source::auth_source_key;
 use crate::observability;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
+    APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE, AccessKeyTypes,
     ApplicationAuthorizationParameters, ApplicationGrant, ApplicationGrantRefusal,
-    ApplicationGrantRefused, ApplicationRegistration, ApplicationRevocation, ApplicationTokenMint,
-    AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication, SourceContext,
-    is_valid_application_code_challenge,
+    ApplicationGrantRefused, ApplicationMint, ApplicationRegistration, ApplicationRevocation,
+    ApplicationTokenTarget, AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication,
+    SourceContext, is_valid_application_code_challenge,
 };
 use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
 use axum::body::Bytes;
@@ -41,6 +42,7 @@ pub(crate) const METADATA_PATH: &str = "/.well-known/oauth-authorization-server"
 pub(crate) const AUTHORIZE_PATH: &str = "/v1/applications/authorize";
 pub(crate) const TOKEN_PATH: &str = "/v1/applications/token";
 pub(crate) const REVOKE_PATH: &str = "/v1/applications/revoke";
+pub(crate) const INTROSPECT_PATH: &str = "/v1/applications/introspect";
 /// The portal page a pending request's ID is appended to.
 const CONSENT_PATH: &str = "/ui/authorize";
 
@@ -49,7 +51,7 @@ const FORM_LIMIT_BYTES: usize = 16 * 1024;
 const PARAM_LIMIT_BYTES: usize = 4 * 1024;
 const STATE_LIMIT_BYTES: usize = 512;
 
-/// Marks a response the token or revocation handler built, which already
+/// Marks a response a client protocol handler built, which already
 /// follows the protocol's error contract.
 #[derive(Clone, Copy)]
 struct ProtocolResponse;
@@ -79,11 +81,14 @@ fn protocol_error(status: StatusCode, error: &'static str) -> Response {
     response
 }
 
-/// Keeps the token and revocation endpoints on the RFC 6749 error contract
+/// Keeps the client protocol endpoints on the RFC 6749 error contract
 /// for refusals made before their handlers run: transport admission, rate
 /// limits, body limits and routing.
 pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Response {
-    let protocol = matches!(request.uri().path(), TOKEN_PATH | REVOKE_PATH);
+    let protocol = matches!(
+        request.uri().path(),
+        TOKEN_PATH | REVOKE_PATH | INTROSPECT_PATH
+    );
     let response = next.run(request).await;
     if !protocol || response.extensions().get::<ProtocolResponse>().is_some() {
         return response;
@@ -120,11 +125,15 @@ pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
         "revocation_endpoint": format!("{issuer}{REVOKE_PATH}"),
+        "introspection_endpoint": format!("{issuer}{INTROSPECT_PATH}"),
+        "access_key_resource": APPLICATION_ACCESS_KEY_RESOURCE,
+        "access_key_broker_tools_resource": APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic"],
         "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
     }))
     .into_response();
     no_store(response.headers_mut());
@@ -398,7 +407,7 @@ fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     Some((decode(client_id)?, decode(client_secret)?))
 }
 
-/// A token or revocation request from an authenticated application.
+/// A token, revocation or introspection request from an authenticated application.
 pub(crate) struct ProtocolRequest {
     snapshot: Arc<RuntimeSnapshot>,
     request_id: String,
@@ -651,6 +660,16 @@ pub(crate) async fn token(
     };
     let presented = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
+            if form.contains_key("resource") {
+                return request
+                    .refuse(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "resource_on_code_exchange",
+                        Some("authorization_code"),
+                    )
+                    .await;
+            }
             match (
                 request.field("code"),
                 request.field("redirect_uri"),
@@ -709,6 +728,25 @@ pub(crate) async fn token(
         Presented::Code(..) => "authorization_code",
         Presented::Refresh(_) => "refresh_token",
     };
+    let target = match form.get("resource").map(String::as_str) {
+        None => ApplicationTokenTarget::Broker,
+        Some(APPLICATION_ACCESS_KEY_RESOURCE) => ApplicationTokenTarget::AccessKey {
+            broker_tools: false,
+        },
+        Some(APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE) => {
+            ApplicationTokenTarget::AccessKey { broker_tools: true }
+        }
+        Some(_) => {
+            return request
+                .refuse(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_target",
+                    "resource_invalid",
+                    Some(grant_type),
+                )
+                .await;
+        }
+    };
     let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
         return request
             .refuse(
@@ -720,19 +758,33 @@ pub(crate) async fn token(
             .await;
     };
     let application_id = request.application.id().to_string();
-    committed_application_mint(state, request, grant_type, move |store, registration| {
-        let grant = match &presented {
-            Presented::Code(code, redirect_uri, code_verifier) => {
-                ApplicationGrant::AuthorizationCode {
-                    code,
-                    redirect_uri,
-                    code_verifier,
+    committed_application_mint(
+        state,
+        request,
+        grant_type,
+        move |store, registration, access_key_types| {
+            let grant = match &presented {
+                Presented::Code(code, redirect_uri, code_verifier) => {
+                    ApplicationGrant::AuthorizationCode {
+                        code,
+                        redirect_uri,
+                        code_verifier,
+                    }
                 }
-            }
-            Presented::Refresh(refresh_token) => ApplicationGrant::RefreshToken { refresh_token },
-        };
-        store.mint_application_token(&hasher, &application_id, registration, grant)
-    })
+                Presented::Refresh(refresh_token) => ApplicationGrant::RefreshToken {
+                    refresh_token,
+                    target,
+                },
+            };
+            store.mint_application_token(
+                &hasher,
+                &application_id,
+                registration,
+                access_key_types,
+                grant,
+            )
+        },
+    )
     .await
 }
 
@@ -749,8 +801,9 @@ where
     F: FnOnce(
             &ManagedStore,
             Option<&ApplicationRegistration>,
+            &AccessKeyTypes,
         )
-            -> Result<Result<ApplicationTokenMint, ApplicationGrantRefused>, ManagedStoreError>
+            -> Result<Result<ApplicationMint, ApplicationGrantRefused>, ManagedStoreError>
         + Send
         + 'static,
 {
@@ -765,21 +818,53 @@ where
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
                     let registration = runtime.applications().registration(&store_application);
-                    mint(store, registration.as_ref())
+                    mint(store, registration.as_ref(), runtime.access_key_types())
                 })
                 .await;
             match outcome {
                 Ok(Ok(minted)) => {
-                    let details = json!({
-                        "applicationId": application_id,
-                        "grantType": grant_type,
-                        "accessId": minted.access.access_id,
-                        "tokenId": minted.record.token_id,
-                        "tokenClass": "agent_invoke",
-                        "expiresAt": minted.record.expires_at,
-                        "boundary": minted.record.scopes,
-                        "replacedTokens": minted.replaced_tokens,
-                    });
+                    let (principal, details, body) = match minted {
+                        ApplicationMint::Broker(minted) => {
+                            let details = json!({
+                                "applicationId": application_id,
+                                "grantType": grant_type,
+                                "accessId": minted.access.access_id,
+                                "tokenId": minted.record.token_id,
+                                "tokenClass": "agent_invoke",
+                                "expiresAt": minted.record.expires_at,
+                                "boundary": minted.record.scopes,
+                                "replacedTokens": minted.replaced_tokens,
+                            });
+                            let mut body = json!({
+                                "access_token": minted.token,
+                                "token_type": "Bearer",
+                                "expires_in": minted.expires_in_seconds,
+                                "principal_id": minted.record.principal_id,
+                                "principal_name": minted.principal_name,
+                                "read_only": minted.read_only,
+                            });
+                            if let Some(refresh_token) = minted.refresh_token {
+                                body["refresh_token"] = json!(refresh_token);
+                            }
+                            (minted.record.principal_id, details, body)
+                        }
+                        ApplicationMint::AccessKey(minted) => {
+                            let details = json!({
+                                "applicationId": application_id,
+                                "grantType": grant_type,
+                                "accessId": minted.access.access_id,
+                                "keyId": minted.issued.record.key_id,
+                                "origin": "application",
+                                "expiresAt": minted.issued.record.expires_at,
+                            });
+                            let body = json!({
+                                "access_token": minted.issued.key,
+                                "token_type": "Bearer",
+                                "expires_in": minted.expires_in_seconds,
+                            });
+                            (minted.issued.record.principal_id, details, body)
+                        }
+                    };
                     if append_audit(
                         &request.snapshot,
                         AuditEvent {
@@ -787,7 +872,7 @@ where
                             broker_request_id: &request.broker_request_id,
                             source: &request.source,
                             action: APPLICATIONS_TOKEN_ISSUED,
-                            principal: Some(&minted.record.principal_id),
+                            principal: Some(&principal),
                             decision: Decision::Allow,
                             reason_code: None,
                             details,
@@ -808,17 +893,6 @@ where
                         return protocol_error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
                     }
                     observability::record_decision(Decision::Allow.as_str());
-                    let mut body = json!({
-                        "access_token": minted.token,
-                        "token_type": "Bearer",
-                        "expires_in": minted.expires_in_seconds,
-                        "principal_id": minted.record.principal_id,
-                        "principal_name": minted.principal_name,
-                        "read_only": minted.read_only,
-                    });
-                    if let Some(refresh_token) = &minted.refresh_token {
-                        body["refresh_token"] = json!(refresh_token);
-                    }
                     protocol_json(StatusCode::OK, body)
                 }
                 Ok(Err(refused)) => {
@@ -842,11 +916,23 @@ where
                         },
                     )
                     .await;
-                    if refused.refusal == ApplicationGrantRefusal::TokenLimit {
-                        protocol_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
-                    } else {
-                        protocol_error(StatusCode::BAD_REQUEST, "invalid_grant")
-                    }
+                    let (status, error) = match refused.refusal {
+                        ApplicationGrantRefusal::TokenLimit => {
+                            (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+                        }
+                        ApplicationGrantRefusal::AccessKeyLimit => {
+                            (StatusCode::TOO_MANY_REQUESTS, "token_limit")
+                        }
+                        ApplicationGrantRefusal::AccessKeyTypesMissing => {
+                            (StatusCode::BAD_REQUEST, "invalid_target")
+                        }
+                        ApplicationGrantRefusal::AccessKeyStanding
+                        | ApplicationGrantRefusal::AccessKeyNotEligible => {
+                            (StatusCode::BAD_REQUEST, "access_denied")
+                        }
+                        _ => (StatusCode::BAD_REQUEST, "invalid_grant"),
+                    };
+                    protocol_error(status, error)
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -910,6 +996,87 @@ pub(crate) async fn revoke(
     .await
 }
 
+pub(crate) async fn introspect(
+    State(state): State<AppState>,
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = match protocol_request(
+        &state,
+        remote_addr,
+        &headers,
+        &body,
+        "applications.introspect",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+    let Some(token) = request.field("token") else {
+        let reason = if request.form.is_some() {
+            "token_missing"
+        } else {
+            "request_malformed"
+        };
+        return request
+            .refuse(StatusCode::BAD_REQUEST, "invalid_request", reason, None)
+            .await;
+    };
+    let Some(hasher) = request.snapshot.runtime.broker_token_hasher().cloned() else {
+        return request
+            .refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "server_unavailable",
+                None,
+            )
+            .await;
+    };
+    let owner = tokio::spawn(
+        async move {
+            let application_id = request.application.id().to_string();
+            let outcome = state
+                .reloadable
+                .token_store_call_from_snapshot(request.snapshot.clone(), move |runtime| {
+                    let store = runtime.managed_store().ok_or_else(|| {
+                        ManagedStoreError::Unavailable("managed store is unavailable".into())
+                    })?;
+                    store.introspect_application_token(
+                        &hasher,
+                        &application_id,
+                        runtime
+                            .applications()
+                            .registration(&application_id)
+                            .as_ref(),
+                        runtime.access_key_types(),
+                        &token,
+                    )
+                })
+                .await;
+            match outcome {
+                Ok(status) => protocol_json(StatusCode::OK, json!(status)),
+                Err(_) => {
+                    request
+                        .refuse(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "temporarily_unavailable",
+                            "store_unavailable",
+                            None,
+                        )
+                        .await
+                }
+            }
+        }
+        .in_current_span()
+        .with_current_subscriber(),
+    );
+    owner.await.unwrap_or_else(|_| {
+        protocol_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+    })
+}
+
 /// Owns a revocation from its commit to its audit, with the request's
 /// admitted capacity, independently of the response waiter.
 pub(crate) async fn committed_application_revocation<F>(
@@ -936,6 +1103,19 @@ where
                         "revoked": "access_token",
                         "accessId": access_id,
                         "tokenId": token_id,
+                    })),
+                ),
+                Ok(ApplicationRevocation::AccessKey {
+                    principal_id,
+                    access_id,
+                    key_id,
+                }) => (
+                    Some(principal_id),
+                    Some(json!({
+                        "applicationId": application_id,
+                        "revoked": "access_key",
+                        "accessId": access_id,
+                        "keyId": key_id,
                     })),
                 ),
                 Ok(ApplicationRevocation::Access {

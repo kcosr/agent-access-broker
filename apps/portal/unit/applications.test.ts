@@ -32,7 +32,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const REQUEST_ID = "request-id-fixture-".padEnd(43, "x");
 const session: Session = { authenticated: true, principal: "alex", displayName: "Alex Example", role: "user", selfServiceEnabled: false, csrfHeader: "x-csrf-token", csrfToken: "fixture-csrf" };
-const request: ApplicationAuthorization = { principal: "alex", applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, canConnect: true, denialReason: null, expiresAt: "2026-01-01T00:10:00Z" };
+const request: ApplicationAuthorization = { principal: "alex", applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, accessKeyTypes: [], canConnect: true, denialReason: null, expiresAt: "2026-01-01T00:10:00Z" };
 const access: ApplicationAccess = {
   accessId: "11111111-2222-4333-8444-555555555555", principalId: "alex", applicationId: "example-runner", applicationName: "Example Runner", applicationAvailable: true,
   connect: "read_write", enabled: true, readOnly: false, effectiveReadOnly: false, version: 3, connected: true,
@@ -110,11 +110,25 @@ describe("the approval page", () => {
     expect(markup).toContain("<strong>Read and write</strong>");
     expect(markup).toContain("It can read and make changes, as you can.");
     expect(markup).toContain("An administrator sets the access level; you cannot change it here.");
+    expect(markup).toContain("Access key types");
+    expect(markup).toContain(">None<");
+    expect(markup).toContain("An administrator can change the types.");
     expect(markup).toContain("Alex Example · ");
     expect(markup).toContain(">alex</span>");
     expect(markup.match(/<button/g)).toHaveLength(3);
     for (const label of ["Approve", "Cancel", "Use a different account"]) expect(markup).toContain(`${label}</`);
     expect(markup).not.toContain("disabled");
+  });
+
+  test("the approval names current key types in server order and explains eligibility", () => {
+    const markup = card({ request: { ...request, accessKeyTypes: [
+      { id: "packages", displayName: "Package downloads" },
+      { id: "inference", displayName: "Model inference" }
+    ] } });
+    expect(markup).toContain("Package downloads (packages), Model inference (inference)");
+    expect(markup).toContain("Its access keys can use these types when your account is eligible.");
+    expect(markup).toContain("An administrator can change the types.");
+    expect(markup).toContain("Approve");
   });
 
   test("states a read-only level plainly", () => {

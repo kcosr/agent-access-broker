@@ -46,11 +46,13 @@ work for authorized invocation. Disabling self-service does not revoke them.
 Approving a [registered application](applications.md) is its own permission.
 Any enabled human account can approve one whose level is not `none`, with
 self-service on or off and whatever its agent-token issuance policy: the
-application, not the person, receives the tokens. The person's own list of
+application, not the person, receives the Broker tokens and keys. The person's own list of
 connected applications and its removal are likewise not gated by self-service.
 Administrators set an access's Enabled and Read-only settings and remove it;
 auditors read it; service policy managers have no access to it. An
-application's tokens act only within the person's invocation grants.
+application's Broker tokens and forwarded Broker requests act only within the
+person's invocation grants. Approval does not require a username; minting
+keys requires current key standing and eligible registered types.
 
 ## Agent token issuance
 
@@ -153,17 +155,19 @@ defines the offered lifetimes and whether a key can have no expiry. An
 administrator who issues a key for a person or a service account needs
 that account's access to allow every requested type. The access key type's
 `self_service` key is a separate question: whether a person may create a
-key of a type they may hold. It does not apply to an administrator's
-issuance, so a type with `self_service = false` is one that only an
-administrator hands out, to people as well as to service accounts.
+key of a type they may hold. Administrator and registered-application
+issuance do not require `self_service`. An application's key uses the currently
+eligible subset of its registration's types and does not select a lifetime
+option; see [application key minting](applications.md#access-key-minting).
 
 A person's own access key routes (`/v1/access-keys`) take a signed-in
 browser session with the CSRF header, never a bearer token, and are not
 gated by the account's self-service flag, by agent-token issuance or by any
 service grant: this setting, the access key type's `self_service` and a usable
 [username](configuration.md#usernames) decide. Administrators issue for
-people and service accounts, administer usernames and list and revoke any
-access key; auditors read; the service policy manager role gives no access to
+people and service accounts, administer usernames and list and revoke portal
+and administrator keys. Application keys end through their application access
+or the client's revocation endpoint; auditors read key metadata; the service policy manager role gives no access to
 those administrative routes. See
 [the routes](http-api.md#usernames-and-access-keys).
 

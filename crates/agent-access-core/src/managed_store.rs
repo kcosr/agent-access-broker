@@ -108,7 +108,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_ACCESS_KEYS_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION;
+const MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION: &str = "041_application_access_keys";
 const MANAGED_STORE_ACCESS_KEYS_VERSION: &str = "040_access_keys";
 const MANAGED_STORE_RESOURCE_BROWSER_URLS_VERSION: &str = "039_resource_browser_urls";
 const MANAGED_STORE_CONTENT_RESOURCES_VERSION: &str = "038_confluence_content_resources";
@@ -366,6 +367,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/access_keys.sql"),
         seed: None,
         structural_validation: access_keys::validate_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION,
+        checksum: "09554a2f5e1318fdd467db5fe8dfddf337913addba68ea65dec97dfb5407bf57",
+        sql: include_str!("managed_store/application_access_keys.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_application_structure,
     },
 ];
 

@@ -202,6 +202,8 @@ fn caveats(resources: ResourceSelection) -> AgentInvokeTokenCaveats {
 fn token(caveats: &AgentInvokeTokenCaveats) -> IdentityContext {
     let mut identity = IdentityContext::anonymous();
     identity.source = Some(IdentitySourceAudit {
+        application_id: None,
+        key_id: None,
         read_only_access: None,
         namespace: None,
         binding_id: None,
@@ -231,6 +233,7 @@ fn effective(
     token: Option<&AgentInvokeTokenCaveats>,
 ) -> Vec<EffectiveAccessClause> {
     let token = token.map(|caveats| ParsedAgentInvokeTokenCaveats {
+        application_key: false,
         token_id: None,
         caveats: caveats.clone(),
         read_only_access: false,

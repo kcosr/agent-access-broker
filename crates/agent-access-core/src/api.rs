@@ -1506,7 +1506,7 @@ fn application_access_schema() -> Value {
             "updatedAt":{"type":"string","format":"date-time"},
             "updatedBy":{"type":"string"},
             "lastUsedAt":{"type":["string","null"],"format":"date-time"},
-            "liveTokenCount":{"type":"integer","minimum":0,"description":"Unexpired, unrevoked agent tokens the application holds through this access. They are not listed individually."}
+            "liveTokenCount":{"type":"integer","minimum":0,"description":"Unexpired, unrevoked Broker tokens and application keys minted through this access; neither kind is listed individually."}
         }
     })
 }
