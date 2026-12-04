@@ -15,12 +15,13 @@ mod provider_tests;
 use agent_access_provider::deps::{async_trait, url::Url};
 use agent_access_provider::{
     BackendConfig, BackendRegistration, BuildContext, ClientProfile, ContinuationSigner,
-    CredentialDescriptor, CredentialSource, EgressDeclaration, EgressProxyConfig, Provider,
-    ProviderBuildError, ProviderError, ProviderInvocation, ProviderResult, ReasonCode,
-    ResourceScopeCapabilities, ResourceScopes, ResourceSelector, ResourceType,
-    ResourceTypeDescriptor, ScopeRequest, ScopeResolution, ServiceDescriptor, StaticCredentialKind,
-    UpstreamClient, UpstreamClientSpec, ValidationContext, module_metadata, parse_backend_config,
-    url_allowed_by_patterns, validate_upstream_allowlist, validate_upstream_base_url,
+    CredentialDescriptor, CredentialProfile, CredentialSource, EgressDeclaration,
+    EgressProxyConfig, Provider, ProviderBuildError, ProviderError, ProviderInvocation,
+    ProviderResult, ReasonCode, ResourceScopeCapabilities, ResourceScopes, ResourceSelector,
+    ResourceType, ResourceTypeDescriptor, ScopeRequest, ScopeResolution, ServiceDescriptor,
+    StaticCredentialKind, UpstreamAuthority, UpstreamClient, UpstreamClientSpec, ValidationContext,
+    module_metadata, parse_backend_config, url_allowed_by_patterns, validate_upstream_allowlist,
+    validate_upstream_base_url,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -48,6 +49,7 @@ const API_ROUTES: &[&str] = &[
     TRANSITION_ROUTE,
 ];
 const BEARER_TOKEN: &str = "bearer_token";
+const USER_TOKEN_PROFILE: &str = "sonarqube-user-token";
 
 /// Links the SonarQube Server provider and its project resource type.
 pub static SONARQUBE_BACKEND: BackendRegistration = BackendRegistration::new(
@@ -126,30 +128,33 @@ impl BackendConfig for SonarConfig {
                 source,
                 CredentialSource::Static {
                     kind: BEARER_TOKEN,
-                    profile: None,
+                    profile: None | Some(USER_TOKEN_PROFILE),
                     ..
                 }
             )
         {
-            errors.push("credentials.service.sonarqube must be a static bearer_token".into());
+            errors.push(format!(
+                "credentials.service.sonarqube must be a static {BEARER_TOKEN}, with no profile or profile {USER_TOKEN_PROFILE}"
+            ));
         }
-        if !kinds.per_user_profiles.is_empty()
-            || kinds.per_user_delegated
+        if kinds.per_user_delegated
             || kinds.per_user_secret_store
+            || kinds
+                .per_user_profiles
+                .iter()
+                .any(|profile| profile.name != USER_TOKEN_PROFILE || profile.kind != BEARER_TOKEN)
         {
-            errors.push(
-                "credentials.per_user.sonarqube is unsupported; configure a service token".into(),
-            );
+            errors.push(format!(
+                "credentials.per_user.sonarqube must use a token-only connection for {USER_TOKEN_PROFILE}"
+            ));
         }
         if kinds.lookup.is_some() {
-            errors.push(
-                "credentials.lookup.sonarqube is unsupported; configure a service token".into(),
-            );
+            errors.push("credentials.lookup.sonarqube is unsupported".into());
         }
     }
 
     fn descriptor(&self) -> ServiceDescriptor {
-        ServiceDescriptor::new(SERVICE, "SonarQube")
+        let descriptor = ServiceDescriptor::new(SERVICE, "SonarQube")
             .with_resource_scopes(BTreeMap::from([(
                 PROJECT_SCOPE.into(),
                 ResourceScopeCapabilities::new(
@@ -160,9 +165,18 @@ impl BackendConfig for SonarConfig {
             .with_credentials(
                 CredentialDescriptor::default()
                     .service_kinds(&[BEARER_TOKEN])
+                    .with_profile(
+                        CredentialProfile::new(USER_TOKEN_PROFILE, BEARER_TOKEN)
+                            .with_label("SonarQube User token")
+                            .route_bound(),
+                    )
                     .without_verification(),
             )
-            .with_actions(actions::descriptors())
+            .with_actions(actions::descriptors());
+        match UpstreamAuthority::from_base_url(&self.base_url) {
+            Ok(authority) => descriptor.with_upstream_authority(authority),
+            Err(_) => descriptor,
+        }
     }
 
     fn egress_proxies(&self) -> Vec<(String, &EgressProxyConfig)> {
@@ -228,7 +242,7 @@ impl Provider for SonarProvider {
             _ => {
                 return Err(ProviderError::deny(
                     ReasonCode::CredentialNotProvisioned,
-                    "SonarQube requires a service bearer token",
+                    "SonarQube requires a User bearer token",
                 ));
             }
         };
@@ -272,7 +286,7 @@ impl Provider for SonarProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_access_provider::{CredentialProfile, ProviderLimits, ServiceCredentialKinds};
+    use agent_access_provider::{ProviderLimits, ServiceCredentialKinds};
 
     fn config(base_url: &str, allowlist: &str) -> SonarConfig {
         SonarConfig {
@@ -344,31 +358,102 @@ mod tests {
     }
 
     #[test]
-    fn config_accepts_only_static_service_bearer_credentials() {
+    fn config_accepts_shared_and_managed_personal_bearer_credentials() {
         let config = config(
             "https://sonar.example.test/sq",
             "https://sonar.example.test/sq/api/**",
         );
         let kinds = ServiceCredentialKinds::default();
-        assert!(errors(&config, "production", kinds).is_empty());
-        assert!(
-            errors(
-                &config,
-                "production",
-                kinds.with_service(Some(CredentialSource::static_kind(BEARER_TOKEN)))
-            )
-            .is_empty()
-        );
-        let profile = [CredentialProfile::new("personal", BEARER_TOKEN)];
-        for unsupported in [
-            kinds.with_service(Some(CredentialSource::static_kind("basic_api_token"))),
-            kinds.with_service(Some(CredentialSource::SecretStore)),
-            kinds.with_per_user_profiles(&profile),
-            kinds.with_per_user_delegated(true),
-            kinds.with_per_user_secret_store(true),
-            kinds.with_lookup(Some(CredentialSource::static_kind(BEARER_TOKEN))),
+        let profiles = [CredentialProfile::new(USER_TOKEN_PROFILE, BEARER_TOKEN).route_bound()];
+        let shared = CredentialSource::static_kind(BEARER_TOKEN);
+        let profiled = CredentialSource::static_profile(BEARER_TOKEN, USER_TOKEN_PROFILE);
+        let personal = kinds.with_per_user_profiles(&profiles);
+        for supported in [
+            kinds,
+            kinds.with_service(Some(shared)),
+            kinds.with_service(Some(profiled)),
+            personal,
+            personal.with_service(Some(shared)),
+            personal.with_service(Some(profiled)),
         ] {
-            assert!(!errors(&config, "production", unsupported).is_empty());
+            assert!(errors(&config, "production", supported).is_empty());
         }
+    }
+
+    #[test]
+    fn config_rejects_unsupported_credential_sources() {
+        let config = config(
+            "https://sonar.example.test/sq",
+            "https://sonar.example.test/sq/api/**",
+        );
+        let kinds = ServiceCredentialKinds::default();
+        let profiles = [CredentialProfile::new(USER_TOKEN_PROFILE, BEARER_TOKEN).route_bound()];
+        let other_profile = [CredentialProfile::new("other-user-token", BEARER_TOKEN)];
+        let wrong_kind = [CredentialProfile::new(
+            USER_TOKEN_PROFILE,
+            "basic_api_token",
+        )];
+        let personal = kinds.with_per_user_profiles(&profiles);
+        for (unsupported, section) in [
+            (
+                kinds.with_service(Some(CredentialSource::static_kind("basic_api_token"))),
+                "service",
+            ),
+            (
+                kinds.with_service(Some(CredentialSource::static_profile(
+                    BEARER_TOKEN,
+                    "other-user-token",
+                ))),
+                "service",
+            ),
+            (
+                kinds.with_service(Some(CredentialSource::SecretStore)),
+                "service",
+            ),
+            (kinds.with_per_user_profiles(&other_profile), "per_user"),
+            (kinds.with_per_user_profiles(&wrong_kind), "per_user"),
+            (kinds.with_per_user_delegated(true), "per_user"),
+            (personal.with_per_user_delegated(true), "per_user"),
+            (kinds.with_per_user_secret_store(true), "per_user"),
+            (
+                kinds.with_lookup(Some(CredentialSource::static_kind(BEARER_TOKEN))),
+                "lookup",
+            ),
+        ] {
+            let errors = errors(&config, "production", unsupported);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].starts_with(&format!("credentials.{section}.sonarqube ")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_publishes_one_route_bound_token_profile_and_instance_authority() {
+        let descriptor = config(
+            "https://SONAR.example.test:443/sq/",
+            "https://sonar.example.test/sq/api/**",
+        )
+        .descriptor();
+        descriptor.validate().unwrap();
+
+        let credentials = descriptor.credentials;
+        assert!(credentials.execution_required);
+        assert_eq!(credentials.service_kinds, [BEARER_TOKEN]);
+        assert!(credentials.delegated.is_none());
+        assert!(!credentials.verification_supported);
+        assert!(credentials.verification_inputs.is_empty());
+        let [profile] = credentials.profiles.as_slice() else {
+            panic!("expected one SonarQube token profile");
+        };
+        assert_eq!(profile.name, "sonarqube-user-token");
+        assert_eq!(profile.kind, BEARER_TOKEN);
+        assert_eq!(profile.label.as_deref(), Some("SonarQube User token"));
+        assert!(profile.route_bound);
+
+        let authority = descriptor.upstream_authority.unwrap();
+        assert_eq!(authority.origin(), "https://sonar.example.test");
+        assert_eq!(authority.instance_path(), "/sq");
     }
 }

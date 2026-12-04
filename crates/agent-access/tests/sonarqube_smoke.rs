@@ -15,6 +15,8 @@ use wiremock::{
     matchers::{header, method, path, query_param},
 };
 
+#[path = "sonarqube_smoke/credentials.rs"]
+mod credentials;
 #[path = "common/list_mcp.rs"]
 mod list_mcp;
 #[path = "sonarqube_smoke/reads.rs"]
@@ -269,6 +271,43 @@ fn issue_fixture_tokens<const N: usize>(
     principal: &str,
     tokens: [(&str, Value); N],
 ) -> [String; N] {
+    let (store, contexts, hasher) = configure_managed_token_store(directory, config);
+    let subject = format!("user:{principal}");
+    config["policy"]["grants"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|grant| grant["subjects"][0].as_str() == Some(subject.as_str()));
+    create_fixture_principal(&store, &contexts, principal, PrincipalRole::User);
+
+    let policy: PolicyConfig = config["policy"].clone().try_into().unwrap();
+    let catalog = ManagedResourceCatalog {
+        resources: policy.resources,
+        resource_groups: policy.resource_groups,
+        ..Default::default()
+    };
+    tokens.map(|(name, scopes)| {
+        store
+            .issue_broker_token_with_catalog(
+                &hasher,
+                BrokerTokenIssueRequest {
+                    principal_id: principal.into(),
+                    name: name.into(),
+                    token_class: BrokerTokenClass::AgentInvoke,
+                    scopes,
+                    expires_at: None,
+                    created_by: "test".into(),
+                },
+                Some(&catalog),
+            )
+            .unwrap()
+            .token
+    })
+}
+
+fn configure_managed_token_store(
+    directory: &FixtureDir,
+    config: &mut toml::Value,
+) -> (ManagedStore, ConfiguredExecutionContexts, BrokerTokenHasher) {
     let hash_key = directory
         .secret_file("token-hash-key", URL_SAFE_NO_PAD.encode([41_u8; 32]))
         .unwrap();
@@ -291,11 +330,6 @@ fn issue_fixture_tokens<const N: usize>(
         "scheme": "Bearer"
     }]))
     .unwrap();
-    let subject = format!("user:{principal}");
-    config["policy"]["grants"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|grant| grant["subjects"][0].as_str() == Some(subject.as_str()));
     for (name, value) in [
         (
             "managed_store",
@@ -322,54 +356,40 @@ fn issue_fixture_tokens<const N: usize>(
             .insert(name.into(), toml::Value::try_from(value).unwrap());
     }
 
-    let policy: PolicyConfig = config["policy"].clone().try_into().unwrap();
-    let catalog = ManagedResourceCatalog {
-        resources: policy.resources,
-        resource_groups: policy.resource_groups,
-        ..Default::default()
-    };
     let contexts = config["execution_context"].clone().try_into().unwrap();
     let contexts = ConfiguredExecutionContexts::from_config(Some(&contexts)).unwrap();
     let store =
         ManagedStore::open(&store_config, &contexts, ManagedStoreOpenMode::Startup).unwrap();
+    let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
+        hash_key_ref: hash_ref,
+        ..Default::default()
+    })
+    .unwrap();
+    (store, contexts, hasher)
+}
+
+fn create_fixture_principal(
+    store: &ManagedStore,
+    contexts: &ConfiguredExecutionContexts,
+    principal: &str,
+    role: PrincipalRole,
+) {
     store
         .create_principal(
             PrincipalWriteRequest {
                 agent_token_issuance: Default::default(),
                 principal_id: principal.into(),
                 kind: "user".into(),
-                role: PrincipalRole::User,
+                role,
                 display_name: None,
                 email: None,
                 external_subject: None,
                 self_service_enabled: None,
                 created_by: "test".into(),
             },
-            &contexts,
+            contexts,
         )
         .unwrap();
-    let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
-        hash_key_ref: hash_ref,
-        ..Default::default()
-    })
-    .unwrap();
-    tokens.map(|(name, scopes)| {
-        store
-            .issue_broker_token_with_catalog(
-                &hasher,
-                BrokerTokenIssueRequest {
-                    principal_id: principal.into(),
-                    name: name.into(),
-                    token_class: BrokerTokenClass::AgentInvoke,
-                    scopes,
-                    expires_at: None,
-                    created_by: "test".into(),
-                },
-                Some(&catalog),
-            )
-            .unwrap()
-            .token
-    })
 }
 
 fn project_show(project_key: &str) -> Value {

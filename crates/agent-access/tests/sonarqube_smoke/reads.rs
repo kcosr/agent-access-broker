@@ -10,9 +10,17 @@ const PRIVATE_FIELD: &str = "PRIVATE_UNPROJECTED_SONAR_DATA";
 const CURSOR_PROJECTS: &str = "cursor-token-projects";
 
 fn sonar_read(route: &str, query: &[(&str, &str)]) -> MockBuilder {
+    sonar_read_with_token(route, query, SONAR_TOKEN)
+}
+
+pub(super) fn sonar_read_with_token(
+    route: &str,
+    query: &[(&str, &str)],
+    token: &str,
+) -> MockBuilder {
     let mut builder = Mock::given(method("GET"))
         .and(path(route))
-        .and(header("authorization", format!("Bearer {SONAR_TOKEN}")));
+        .and(header("authorization", format!("Bearer {token}")));
     for (name, value) in query {
         builder = builder.and(query_param(*name, *value));
     }
@@ -20,11 +28,20 @@ fn sonar_read(route: &str, query: &[(&str, &str)]) -> MockBuilder {
 }
 
 pub(super) fn assert_read(request: &Request, route: &str, query: &[(&str, &str)]) {
+    assert_read_with_token(request, route, query, SONAR_TOKEN);
+}
+
+pub(super) fn assert_read_with_token(
+    request: &Request,
+    route: &str,
+    query: &[(&str, &str)],
+    token: &str,
+) {
     assert_eq!(request.method.as_str(), "GET");
     assert_eq!(request.url.path(), route);
     assert_eq!(
         request.headers["authorization"].to_str().unwrap(),
-        format!("Bearer {SONAR_TOKEN}")
+        format!("Bearer {token}")
     );
     assert!(request.body.is_empty());
     let mut actual: Vec<_> = request.url.query_pairs().collect();

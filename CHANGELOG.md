@@ -286,12 +286,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- **SonarQube Server project access.** Configure a shared SonarQube User token
-  and grant individual actions on `sonarqube_project` resources to read project
-  metadata, quality gates, measures, and issues. Issue reads include MQR impacts,
-  and searches paginate within one project. Separate write grants allow issue
-  comments and the `accept`, `falsepositive`, and `reopen` transitions. See
-  [SonarQube setup](docs/providers-sonarqube.md).
+- **SonarQube Server project access.** Use a shared or portal-managed personal
+  SonarQube User token and grant individual actions on `sonarqube_project`
+  resources to read project metadata, quality gates, measures, and issues.
+  Issue reads include MQR impacts, and searches paginate within one project.
+  Separate write grants allow issue comments and the `accept`, `falsepositive`,
+  and `reopen` transitions. See [SonarQube setup](docs/providers-sonarqube.md).
   ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
 
 - **Registered applications can mint short-lived access keys and inspect or

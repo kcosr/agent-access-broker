@@ -773,9 +773,21 @@ credential_mode = "service"
 # base_url = "https://sonar.example.test/sonarqube"
 # allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"]
 #
+# Optional shared User token for service grants.
 # [credentials.service.sonarqube]
 # type = "bearer_token"
 # token_ref = "env:SONARQUBE_USER_TOKEN"
+#
+# Optional personal User tokens for per_user grants. Requires managed_store
+# and credential_encryption. The implicit profile is sonarqube-user-token.
+# With self-service enabled, a user with a per_user grant saves their token
+# under My access > Credentials in the portal.
+# [credentials.connections.sonarqube]
+# display_name = "SonarQube"
+#
+# [credentials.per_user.sonarqube]
+# type = "connection"
+# connection = "sonarqube"
 
 # [providers.cloudbees_ci]
 # allowed_upstream_hosts = ["https://ci.example.com/team-ci/**"]

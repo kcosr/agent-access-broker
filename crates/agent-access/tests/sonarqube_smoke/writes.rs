@@ -1,12 +1,12 @@
 use super::reads::{
-    FOREIGN_PROJECT, ISSUE_SEARCH_PATH, PR, assert_read, config, issue, mount_page, mount_project,
-    page_result, reload,
+    FOREIGN_PROJECT, ISSUE_SEARCH_PATH, PR, assert_read, assert_read_with_token, config, issue,
+    mount_page, mount_project, page_result, reload,
 };
 use super::*;
 
 const COMMENT: &str = "issue.comment.add";
 const TRANSITION: &str = "issue.transition.apply";
-const COMMENT_PATH: &str = "/sonarqube/api/issues/add_comment";
+pub(super) const COMMENT_PATH: &str = "/sonarqube/api/issues/add_comment";
 const TRANSITION_PATH: &str = "/sonarqube/api/issues/do_transition";
 const COMMENT_TEXT: &str = "  PRIVATE_COMMENT_TEXT +&= % ☀\r\n\tKeep spacing  ";
 const PR_REF: (&str, &str) = ("pullRequest", PR);
@@ -18,7 +18,7 @@ fn issue_at_ref(owner: &str, issue_key: &str, reference: (&str, &str)) -> Value 
     row
 }
 
-fn exact_lookup(issue_key: &str, transitions: bool) -> Vec<(&str, &str)> {
+pub(super) fn exact_lookup(issue_key: &str, transitions: bool) -> Vec<(&str, &str)> {
     let mut query = vec![
         ("components", FIRST_PROJECT),
         ("issues", issue_key),
@@ -71,12 +71,29 @@ async fn mount_post(
 }
 
 fn assert_write_requests(requests: &[Request], issue_key: &str, route: &str, field: (&str, &str)) {
+    assert_write_requests_with_token(requests, issue_key, route, field, SONAR_TOKEN);
+}
+
+pub(super) fn assert_write_requests_with_token(
+    requests: &[Request],
+    issue_key: &str,
+    route: &str,
+    field: (&str, &str),
+    token: &str,
+) {
     assert_eq!(requests.len(), 3);
-    assert_show_call(&requests[0], FIRST_PROJECT);
-    assert_read(
+    assert_read_with_token(
+        &requests[0],
+        SHOW_PATH,
+        &[("component", FIRST_PROJECT)],
+        token,
+    );
+    assert_eq!(requests[0].headers["accept"], "application/json");
+    assert_read_with_token(
         &requests[1],
         ISSUE_SEARCH_PATH,
         &exact_lookup(issue_key, route == TRANSITION_PATH),
+        token,
     );
     let post = &requests[2];
     assert_eq!(post.method.as_str(), "POST");
@@ -84,7 +101,7 @@ fn assert_write_requests(requests: &[Request], issue_key: &str, route: &str, fie
     assert!(post.url.query().is_none());
     assert_eq!(
         post.headers["authorization"].to_str().unwrap(),
-        format!("Bearer {SONAR_TOKEN}")
+        format!("Bearer {token}")
     );
     assert_eq!(
         post.headers["content-type"],

@@ -1,7 +1,11 @@
 use super::{Fixture, PRIVATE_MESSAGE, PROJECT, SHOW_PATH, TOKEN, resources};
-use crate::{SERVICE, upstream::scope_unresolved};
-use agent_access_provider::test_support::{InvocationBuilder, bearer_credential};
-use agent_access_provider::{Decision, ProviderLimits, ReasonCode};
+use crate::{SERVICE, USER_TOKEN_PROFILE, upstream::scope_unresolved};
+use agent_access_provider::test_support::{
+    InvocationBuilder, bearer_credential, credential_with_profile,
+};
+use agent_access_provider::{
+    CredentialMode, Decision, InvocationIdentity, ProviderLimits, ReasonCode,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -241,6 +245,68 @@ async fn issue_search_rejects_inconsistent_paging_before_releasing_rows() {
         ISSUES_PATH,
         &format!("components={PROJECT_QUERY_VALUE}&s=CREATION_DATE&asc=true&p=2&ps=1"),
     );
+}
+
+#[tokio::test]
+async fn issue_search_cursors_reject_a_different_credential_mode_for_the_same_principal() {
+    const PERSONAL_TOKEN: &str = "sonar-personal-fixture-token";
+    let server = MockServer::start().await;
+    let fixture = Fixture::new(&server.uri(), ProviderLimits::default());
+    for (initial_mode, different_mode, token, credential) in [
+        (
+            CredentialMode::Service,
+            CredentialMode::PerUser,
+            TOKEN,
+            bearer_credential(TOKEN),
+        ),
+        (
+            CredentialMode::PerUser,
+            CredentialMode::Service,
+            PERSONAL_TOKEN,
+            credential_with_profile(bearer_credential(PERSONAL_TOKEN), USER_TOKEN_PROFILE),
+        ),
+    ] {
+        mount_read_pair(
+            &server,
+            None,
+            ISSUES_PATH,
+            page(1, 1, 2, vec![issue_row(ISSUE)]),
+        )
+        .await;
+        let search = |mode| {
+            read_call(
+                "issue.search",
+                json!({"projectKey": PROJECT, "pageSize": 1}),
+            )
+            .identity(InvocationIdentity::new("fixture-user", true))
+            .credential_mode(mode)
+            .credential(credential.clone())
+        };
+        let first = fixture.invoke(search(initial_mode)).await.unwrap();
+        let cursor = first.result["nextCursor"].as_str().unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let [proof, data] = requests.as_slice() else {
+            panic!("expected one project proof and one search for {initial_mode:?}");
+        };
+        for (request, route) in [(proof, SHOW_PATH), (data, ISSUES_PATH)] {
+            assert_eq!(request.url.path(), route);
+            assert_eq!(
+                request.headers["authorization"].to_str().unwrap(),
+                format!("Bearer {token}")
+            );
+        }
+
+        // Keep the same bearer material and caller so only the admitted mode changes.
+        let error = fixture
+            .invoke(search(different_mode).input("cursor", json!(cursor)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.decision(), Decision::Deny);
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+        assert!(error.result.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
 }
 
 #[tokio::test]

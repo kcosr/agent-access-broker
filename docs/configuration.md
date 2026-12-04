@@ -745,13 +745,14 @@ takes (see [`[providers.jira]`](#providersjira)).
 ### The implicit token type
 
 A connection that sets neither `oauth` nor a list accepts the one token profile
-its consumers could accept, as if listed in `token_profiles`: a profile that
-every consumer other than a Git gateway declares, that the declaring consumers
-agree on the kind of, and that a Git gateway consumer can present (so not a
-route-bound profile). Credential targets and lists report it like a listed
-profile. For example, a connection that GitLab REST and a GitLab Git gateway
+its consumers could accept, as if listed in `token_profiles`. Every consumer
+other than a Git gateway must declare it, and the declaring consumers must
+agree on its credential kind. A consuming Git gateway must be able to present
+it. Credential targets and lists report it like a listed profile. For example,
+a connection that GitLab REST and a GitLab Git gateway
 share implies `gitlab-access-token`, and one that Jira and Confluence without a
-`cloud_id` share implies `atlassian-api-token`. Validation fails when there is
+`cloud_id` share implies `atlassian-api-token`. A SonarQube connection implies
+`sonarqube-user-token`. Validation fails when there is
 none, with `credentials.connections.<id> has no method: set oauth or
 token_profiles; its consumers declare no token profile it could accept`, and
 when there are several, such as for Jira or Confluence with a `cloud_id`, with
@@ -777,6 +778,7 @@ depend on the consumers and the surrounding config:
 | `jira`, `confluence` | `atlassian-bearer-token` (label "Service account token (gateway)") | `bearer_token` | the provider sets `cloud_id`; a service account's bearer token reaches the gateway |
 | `gitlab` | `gitlab-access-token` | `bearer_token` | `[providers.gitlab]` present |
 | `cloudbees_ci` | `cloudbees-ci-api-token` | `basic_api_token` | `[providers.cloudbees_ci]` present |
+| `sonarqube` | `sonarqube-user-token` (label "SonarQube User token") | `bearer_token` | `[providers.sonarqube]` present, route-bound to the SonarQube provider |
 | any Git HTTP gateway | `git-basic-api-token` | `basic_api_token` | the `gateways.<service>` entry has `kind = "git_http"` and allows `per_user` |
 | any Git HTTP gateway | `git-bearer-token` | `bearer_token` | the `gateways.<service>` entry has `kind = "git_http"` and allows `per_user` |
 
@@ -2063,17 +2065,29 @@ Depth beyond 64 below the chosen root,
 base_url = "https://sonar.example.test/sonarqube"
 allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"]
 
+# Optional shared token for service grants.
 [credentials.service.sonarqube]
 type = "bearer_token"
 token_ref = "env:SONARQUBE_USER_TOKEN"
+
+# Optional managed connection for per_user grants.
+[credentials.connections.sonarqube]
+display_name = "SonarQube"
+
+[credentials.per_user.sonarqube]
+type = "connection"
+connection = "sonarqube"
 ```
 
 Use the SonarQube Server instance URL, including its context path when present.
 The provider uses HTTPS in production and permits loopback HTTP for local
 fixtures. The allowlist must cover the provider's Web API routes beneath the
-instance URL. The shared execution credential is a SonarQube User token for
-an account with Browse on the private projects it serves. Grant that account
-Administer Issues on projects where the integration will apply transitions.
+instance URL. Configure either credential source or both. The `per_user`
+source requires a managed credential connection with the
+`sonarqube-user-token` profile, inferred in the example. The winning grant
+selects the credential mode for proof and execution. Use a SonarQube User
+token with Browse on its private projects and Administer Issues where it
+will apply transitions. [SonarQube credential setup](providers-sonarqube.md#operator-setup)
 
 Register exact `sonarqube_project` resources by their case-sensitive project
 keys. A Broker grant can cover registered projects, groups with exclusions, or

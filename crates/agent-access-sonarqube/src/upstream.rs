@@ -318,7 +318,7 @@ fn shared_status_failure(response: &Response) -> Option<ProviderError> {
         200..=299 => return None,
         401 => ProviderError::deny(
             ReasonCode::UpstreamUnauthorized,
-            "SonarQube rejected the Broker service credential",
+            "SonarQube rejected the selected bearer token",
         ),
         403 => ProviderError::deny(
             ReasonCode::UpstreamForbidden,

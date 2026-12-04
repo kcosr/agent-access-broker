@@ -11,29 +11,68 @@ individual actions on projects addressed by their exact SonarQube keys.
 [providers.sonarqube]
 base_url = "https://sonar.example.test/sonarqube"
 allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"]
+```
 
+Use an HTTPS instance URL in production and include its context path if it has
+one. The allowlist must cover the Web API routes under that instance URL. For
+local development fixtures, the Broker accepts loopback HTTP.
+[Configuration](configuration.md#providerssonarqube)
+
+Configure a shared token, a personal credential connection, or both. Every
+action uses the credential mode on the winning grant. The Broker sends the
+selected SonarQube **User** token as a Bearer credential for project and issue
+proof and the subsequent read or write. Configuration validation and caller
+discovery are offline.
+[SonarQube Web API authentication](https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api)
+
+### Shared service token
+
+Use a dedicated SonarQube account's User token for actions granted in
+`credential_mode = "service"`.
+
+```toml
 [credentials.service.sonarqube]
 type = "bearer_token"
 token_ref = "env:SONARQUBE_USER_TOKEN"
 ```
 
-Use an HTTPS instance URL in production and include its context path if it has
-one. The allowlist must cover the Web API routes under that instance URL. For
-local development fixtures, the Broker accepts loopback HTTP. The Broker keeps
-the token in its configured secret reference and sends it as a Bearer
-credential on requests to the instance. [Configuration](configuration.md#providerssonarqube)
+### Personal User tokens
 
-Use a dedicated SonarQube **User** token whose account has Browse permission
-on the target private projects. Commenting requires an authenticated account
-with Browse. Applying a transition also requires Administer Issues. The provider
-uses a static service credential and grants select `credential_mode = "service"`.
-Configuration validation and caller discovery are offline. An authorized read
-verifies access to the requested project with that token.
-[SonarQube Web API authentication](https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api)
+Use the Broker's managed store and credential encryption for personal tokens.
+The connection selects the implicit `sonarqube-user-token` profile, displayed
+as **SonarQube User token**.
+[Credential connections](configuration.md#credential-connections)
 
-SonarQube attributes writes to the token's service account. Broker audit records
-the calling principal and verified target. SonarQube receives comments as entered,
-and the Broker rejects `sonarqube` entries in `[attribution.actions]`.
+```toml
+[credentials.connections.sonarqube]
+display_name = "SonarQube"
+
+[credentials.per_user.sonarqube]
+type = "connection"
+connection = "sonarqube"
+```
+
+Enable self-service for the owner and give them an active SonarQube
+`per_user` action grant. The owner opens **My access > Credentials** in the
+portal, selects **SonarQube**, and saves their User token for the configured
+instance. A winning `per_user` grant requires that principal's saved token.
+A missing token returns `credential_not_found` on invocation.
+[User credential setup](end-user-guide.md#store-a-credential-or-connect-oauth)
+
+The portal saves the credential as **Not verified**. Invoke a granted
+`project.view` on a private project to qualify the saved token's Browse
+access. SonarQube's generic authentication probe can succeed for anonymous
+requests or analysis tokens. [Project view](#project-view)
+[SonarQube authentication probe source](https://github.com/SonarSource/sonarqube/blob/94766f42c013a6b115ca9b17669da178e7d24cb9/server/sonar-webserver-webapi/src/main/java/org/sonar/server/authentication/ws/ValidateAction.java#L95-L104)
+
+### Upstream permissions and attribution
+
+The account selected by the grant needs Browse on the target private projects.
+Commenting requires authentication and Browse. Applying a transition also
+requires Administer Issues. SonarQube attributes writes to the account that
+owns the selected token. Broker audit records the calling principal and
+verified target. SonarQube receives comments as entered. The Broker rejects
+`sonarqube` entries in `[attribution.actions]`.
 
 ## Project grants
 
@@ -48,8 +87,10 @@ the permitted actions. The project key is the grant boundary for every action.
 
 This TOML example uses existing Broker principals `alice` and `bob` in the
 `default` execution context. Both can read one registered project. Bob has a
-separate grant to add comments and apply transitions. For managed policy,
-create the resource and grants in the administration portal.
+separate grant to add comments and apply transitions. The example uses the
+shared token. Set `credential_mode = "per_user"` on a grant to use the
+owner's saved token. For managed policy, create the resource and grants in the
+administration portal.
 [Resource policy](resources.md)
 
 ```toml
@@ -89,7 +130,7 @@ restrictions before key reuse or instance replacement.
 | `project.view` | None | Project name and available last analysis time for main. |
 | `quality_gate.view` | Optional `branch` or `pullRequest` | Current quality gate status and conditions. |
 | `measure.list` | Optional `branch` or `pullRequest`, and optional `metricKeys` | Selected metrics and available values. |
-| `issue.view` | Required `issueKey` | One exact issue belonging to the authorized project and upstream transition names available to the service account. |
+| `issue.view` | Required `issueKey` | One exact issue belonging to the authorized project and upstream transition names available to the selected SonarQube account. |
 | `issue.search` | Optional `branch` or `pullRequest`, search filters, and pagination options | A page of issues in the selected ref. |
 
 Use generic CLI invocation, HTTP, or MCP with the caller's runtime catalog.
@@ -147,7 +188,8 @@ issues on branches or pull requests. An issue key has 1 to 128 ASCII letters,
 digits, `_` or `-`. The result requires exactly one issue with the requested
 key and project. `upstreamTransitions` includes any of `accept`,
 `falsepositive`, and `reopen` that SonarQube reports as available to the
-service account. Applying one requires a separate `issue.transition.apply` grant.
+account selected for the read. Applying one requires a separate
+`issue.transition.apply` grant.
 
 Issue results include the issue, project, component, and rule keys plus the
 message. Optional details include workflow `status`, line, creation and update
@@ -200,7 +242,7 @@ To write to a finding from a pull request analysis, use that pull request key
 in `issue.search`, then pass the same `projectKey` and the returned
 `issueKey` to the write. Writes use the exact issue's verified ref. The
 Broker first verifies the project, then looks up the issue within it and
-requires one result with the same key and owner. The same service credential
+requires one result with the same key and owner. The selected credential
 performs both checks and submits the single form-encoded POST.
 
 ### Add a comment
@@ -229,11 +271,11 @@ agent-access invoke sonarqube.issue.transition.apply --input-json '{"projectKey"
 | `falsepositive` | `FALSE_POSITIVE` |
 | `reopen` | `OPEN` |
 
-The fresh issue lookup must report the transition as available for the service
-account and current issue state. The same rule covers eligible issues in
-`IN_SANDBOX`, where `reopen` can move an issue to `OPEN`. The Broker sends
-`issue` and `transition` to `POST /api/issues/do_transition` and checks the
-returned issue key, project, ref identity, and expected status.
+The fresh issue lookup must report the transition as available to the account
+selected for the write in the current issue state. The same rule covers
+eligible issues in `IN_SANDBOX`, where `reopen` can move an issue to `OPEN`.
+The Broker sends `issue` and `transition` to `POST /api/issues/do_transition`
+and checks the returned issue key, project, ref identity, and expected status.
 
 ### Write receipts and uncertainty
 
@@ -297,9 +339,10 @@ cargo test --locked -p agent-access-sonarqube
 cargo test --locked -p agent-access --test sonarqube_smoke
 ```
 
-Qualify the deployed Server build and service token with two private fixture
-projects, an analyzed branch, and an analyzed pull request. Verify the exact
-project and issue lookups, per-ref reads, the MQR fields and pagination.
+Qualify the deployed Server build and each enabled credential mode with two
+private fixture projects, an analyzed branch, and an analyzed pull request.
+Verify the exact project and issue lookups, per-ref reads, the MQR fields and
+pagination.
 Exercise comments and each available transition on disposable issues, including
 eligible sandboxed issues. Check that an action outside the caller's grant and
 a write using an upstream token without the necessary SonarQube permission

@@ -67,7 +67,7 @@ create permission to invoke an action. For each integration:
 | Confluence | API token with username, or configured Atlassian bearer token; service/per-user, or per-user delegated Atlassian OAuth through the gateway, shared with Jira | Confluence spaces plus individual actions | [Confluence setup](providers-confluence.md#operator-setup) and [OAuth](providers-confluence.md#oauth-connections) |
 | GitLab REST | Bearer token; service/per-user, or per-user delegated GitLab OAuth | Canonical repositories plus individual actions | [GitLab setup](providers-gitlab-rest.md#operator-setup) |
 | CloudBees CI | Username/API token; service/per-user | Controller/job resources plus individual actions | [CloudBees setup](providers-cloudbees-ci.md#configuration) |
-| SonarQube Server | SonarQube User token in service mode | SonarQube projects and individual read and write actions | [SonarQube setup](providers-sonarqube.md#operator-setup) |
+| SonarQube Server | SonarQube User token in service or per-user mode | SonarQube projects and individual read and write actions | [SonarQube setup](providers-sonarqube.md#operator-setup) |
 | Gmail | Per-user delegated Google OAuth | Individual mailbox actions; no resource selection | [Gmail setup](providers-gmail.md#setup) |
 | Teams | Signed Workflow URL held in a private managed resource; service mode | Destination resources and `notification.send` | [Teams setup](providers-teams.md#operator-setup) |
 | Git HTTP | Gateway execution credential; service/per-user, or per-user delegated GitLab OAuth shared with GitLab REST | Canonical repositories and fetch/push actions | [Gateway configuration](configuration.md#gateways) and [Git setup](git-http-gateway.md#access-surfaces-and-examples) |

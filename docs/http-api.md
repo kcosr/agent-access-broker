@@ -826,11 +826,11 @@ method returns HTTP 400 `input_invalid`.
 
 A connection lists its *consumers*: the consuming services the caller holds an
 active `per_user` grant on, each with `service`, `displayName`,
-`credentialVerificationSupported` (whether the consumer supports verification;
-false for a push-only Git gateway), and `credentialVerificationInputs` (inputs
-verifying through that service needs besides the credential, such as `["repository"]` for a Git gateway; `[]` when it
-needs none). `otherConsumers` counts the consuming services the caller is not
-entitled to, which the connection serves too.
+`credentialVerificationSupported` (whether the consumer supports verification,
+false for SonarQube and push-only Git gateways), and
+`credentialVerificationInputs` (additional inputs needed to verify through
+that service, such as `["repository"]` for a Git gateway, or `[]` when none are
+needed). `otherConsumers` counts consuming services outside the caller's grants.
 
 `GET /v1/credentials` returns the caller's connections and retained rows:
 
@@ -1025,8 +1025,10 @@ never authorize a probe. `service` names the consumer to probe. Without it, the
 broker probes the owner's entitled consumers in service ID order, other than
 those needing a `repository`, until one whose backend has an identity probe
 answers (GitLab REST `/user`, Jira `myself`, Confluence `user/current`); when
-none has a probe, the token is checked locally only (`local_verified`). A
-`repository` selects a Git gateway consumer: the broker authorizes that
+the eligible consumers support local verification only, the token reports
+`local_verified`. A connection with no eligible verification consumer, such as
+SonarQube, returns HTTP 403 `service_action_denied`. A `repository` selects a
+Git gateway consumer: the broker authorizes that
 repository against the owner's `repo.fetch` policy before issuing a minimal
 read-only Git smart-HTTP discovery request upstream, for example
 `{"service": "gitlab_git", "repository": "team/project"}`. The verified
@@ -3525,8 +3527,8 @@ they occur.
 
 `upstream_rate_limited` means the upstream service throttled the request; the
 Broker's own limits use `rate_limited`. Jira, Confluence, GitLab REST, CloudBees
-CI, Gmail, and Teams report it for an upstream HTTP 429 and for rate-limit
-signals the provider recognizes (Gmail's 403 `rateLimitExceeded`,
+CI, SonarQube Server, Gmail, and Teams report it for an upstream HTTP 429 and
+for rate-limit signals the provider recognizes (Gmail's 403 `rateLimitExceeded`,
 `userRateLimitExceeded`, and `dailyLimitExceeded`). Delegated OAuth token
 refresh reports it when the authorization server throttles refresh, including
 during the cooldown that follows; a refresh cooldown after any other failure

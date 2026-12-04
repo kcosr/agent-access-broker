@@ -537,6 +537,12 @@ it become a **Not used** row when a reload stops accepting its type and active
 again when the type is accepted again, and an administrator saves a service
 account's token of a chosen type.
 
+To exercise the SonarQube personal credential journey, run
+`npm --prefix apps/portal run test:e2e -- sonarqube-credentials-live.spec.ts`.
+The scenario runs a real Broker and portal with a synthetic SonarQube endpoint.
+It signs in as the owner, saves a **SonarQube User token**, and invokes
+`project.view` with the owner's agent token on a granted project.
+
 `apps/portal/tests/resource-audit.spec.ts` uses a real temporary Broker and
 SQLite audit store, with no mocked API responses or seeded audit rows. Its
 resource/group journey creates a named repository, includes it in a group, and
@@ -967,8 +973,11 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   upstream failure mapping, and configuration reload refusal when a grant
   lacks its service credential. Write cases cover grant separation, issue
   ownership before POST, availability checks, form encoding, response
-  verification, and mutation receipts. These fixtures model Enterprise
-  `2026.4.0.125744` in MQR mode. See the
+  verification, and mutation receipts. Use the `credentials` case to check
+  the advertised personal token profile, owner-only credential storage, disabled
+  verification, missing-token denial, selection of personal or shared
+  credentials by the winning grant, and audit attribution. These fixtures
+  model Enterprise `2026.4.0.125744` in MQR mode. See the
   [deployment fixture checks](providers-sonarqube.md#verification).
   Run it with
   `cargo test --locked -p agent-access --test sonarqube_smoke`.

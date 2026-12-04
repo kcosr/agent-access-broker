@@ -259,7 +259,7 @@ impl Action {
         let id = self.id();
         let mut descriptor = ActionDescriptor::new(id, description, self.input_schema())
             .scope(PROJECT_SCOPE)
-            .credential_modes(["service"])
+            .credential_modes(["service", "per_user"])
             .audit_input("projectKey", "Project key")
             .documentation(documentation::for_action(id))
             .result_schemas(RESULT_SCHEMAS.action(id));
@@ -375,7 +375,7 @@ impl Action {
                 properties["transition"] = json!({
                     "type": "string",
                     "enum": IssueTransition::SUPPORTED.map(IssueTransition::key),
-                    "description": "Workflow transition currently available to the service credential on this issue"
+                    "description": "Workflow transition currently available to the selected SonarQube account on this issue"
                 });
             }
         }
@@ -887,7 +887,16 @@ mod tests {
     }
 
     #[test]
-    fn write_descriptors_publish_service_project_scope_and_audit_only_locators() {
+    fn every_action_uses_project_scope_with_both_grant_credential_modes() {
+        for descriptor in descriptors() {
+            assert_eq!(descriptor.resource_scope.as_deref(), Some(PROJECT_SCOPE));
+            assert_eq!(descriptor.credential_modes, ["service", "per_user"]);
+            assert!(!descriptor.lookup.credential_required());
+        }
+    }
+
+    #[test]
+    fn write_descriptors_audit_only_locators_and_transition() {
         for (action, audit_inputs) in [
             (Action::IssueCommentAdd, &["projectKey", "issueKey"][..]),
             (
@@ -897,8 +906,6 @@ mod tests {
         ] {
             let descriptor = action.descriptor();
             assert!(!descriptor.read_only);
-            assert_eq!(descriptor.resource_scope.as_deref(), Some(PROJECT_SCOPE));
-            assert_eq!(descriptor.credential_modes, ["service"]);
             assert!(descriptor.attribution.is_none());
             let declared: Vec<_> = descriptor
                 .audit_inputs
