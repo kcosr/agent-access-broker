@@ -2607,8 +2607,8 @@ redact sensitive headers, and mark bounded request/response truncation.
 The broker does not add new response headers for tracing. Response envelopes and
 raw-download metadata already carry both `agentRequestId` and `brokerRequestId`.
 
-For broker-owned upstream HTTP requests, Jira, Confluence, GitLab REST, and
-CloudBees CI providers propagate:
+For broker-owned upstream HTTP requests, the Jira, Confluence, GitLab REST,
+CloudBees CI, and SonarQube Server providers propagate:
 
 ```text
 X-Agent-Access-Request-Id: <agentRequestId>

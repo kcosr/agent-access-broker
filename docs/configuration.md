@@ -1283,13 +1283,13 @@ and `enabled`.
 - `resource_type` must name a registered resource type (see
   [resources.md](resources.md#resource-entries)); this build registers
   `git_repository`, `jira_project`, `confluence_space`, `confluence_content`,
-  `cloudbees_ci_job`,
-  `fake_project`, `teams_notification_destination`, and the development
-  `oauth_collection`.
+  `cloudbees_ci_job`, `fake_project`, `teams_notification_destination`,
+  `sonarqube_project`, and the development `oauth_collection`.
 - Exact selectors are `{ kind = "exact", value = "engineering/payments" }`.
 - Namespace selectors apply to Git repositories and CloudBees CI jobs, for example
   `{ kind = "namespace", value = "engineering/platform" }` for a repository group.
-  Matching uses complete path segments. OAuth collections support exact/all only.
+  Matching uses complete path segments. OAuth collections and SonarQube projects
+  support exact and all selectors.
 - All selectors are `{ kind = "all" }`. They have no value and cover new,
   unregistered upstream objects. Only types advertising `all` accept it;
   `confluence_content` does not.

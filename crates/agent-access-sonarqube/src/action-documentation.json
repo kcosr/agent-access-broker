@@ -1,7 +1,7 @@
 {
   "project.view": {
     "authorization": "Requires access to the exact, case-sensitive projectKey and a SonarQube User token with Browse on the project. An exact Broker project selector uses the same key.",
-    "result": "Returns the key, name, and last analysis timestamp of the project's main branch. lastAnalysisAt is omitted when SonarQube supplies no timestamp.",
+    "result": "Returns the key, name, and last analysis timestamp of the project's main branch. When present, lastAnalysisAt is a 24-character timestamp in YYYY-MM-DDTHH:MM:SS+HHMM or YYYY-MM-DDTHH:MM:SS-HHMM form.",
     "inputExamples": [
       {
         "label": "Read a project by its exact key",

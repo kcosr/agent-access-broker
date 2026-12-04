@@ -961,8 +961,10 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
 - `sonarqube_smoke.rs` runs the production Broker assembly against a synthetic
   SonarQube Server HTTP endpoint. It checks project grant admission before
   outbound requests, exact and all selectors, group exclusions, project
-  proof denials, and metadata projection through the real CLI and HTTP
-  invocation. Run it with
+  proof denials, and metadata projection through the real CLI, HTTP, and stdio
+  MCP. It also checks OpenAPI projection, upstream failure mapping, and
+  configuration reload refusal when a grant lacks its service credential.
+  Run it with
   `cargo test --locked -p agent-access --test sonarqube_smoke`.
 - `command_import_smoke.rs` imports the reference command through the real CLI
   and broker; see [command imports](#command-imports).

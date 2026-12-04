@@ -1121,7 +1121,9 @@ continuations, CLI/send/HTTP and both MCP transports.
 
 The SonarQube smoke (`sonarqube_smoke.rs`) uses the production assembly and
 synthetic HTTP responses to test project grants, project proof, and metadata
-projection through the real CLI and HTTP.
+projection through the real CLI, HTTP, and stdio MCP. It checks OpenAPI
+projection, upstream failure mapping, and configuration reload refusal when a
+grant lacks its service credential.
 
 The command import smoke (`command_import_smoke.rs`) is included in `cargo
 test`; it imports the reference command through the real `agent-access`
