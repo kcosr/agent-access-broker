@@ -13,6 +13,7 @@ import {
   chosenTokenType,
   connectionTokenType,
   consumerSummary,
+  credentialNeedsAttention,
   initialTokenType,
   oauthRowKey,
   repositoryConsumers,
@@ -121,7 +122,8 @@ function rowState(row: CredentialRow): { label: string; tone: Tone; quiet: boole
   switch (row.kind) {
     case "token": {
       const label = credentialStatus(row.connection.credential);
-      return { label, tone: row.connection.credential ? credentialTone(row.connection.credential) : "neutral", quiet: label === "Upstream verified" || label === "Local verified" };
+      const tone = label === "Not verified" && !credentialNeedsAttention(row.connection) ? "neutral" : credentialTone(row.connection.credential);
+      return { label, tone, quiet: label === "Upstream verified" || label === "Local verified" };
     }
     case "unavailable":
       return { label: "Unavailable", tone: "neutral", quiet: false };
@@ -146,10 +148,7 @@ function rowRevocationProblem(row: CredentialRow, principal?: string) {
 }
 
 export function needsAttention(row: CredentialRow) {
-  if (row.kind === "token") {
-    const status = credentialStatus(row.connection.credential);
-    return Boolean(row.connection.credential) && (status === "Not verified" || status === "Verification failed");
-  }
+  if (row.kind === "token") return credentialNeedsAttention(row.connection);
   if (row.kind === "oauth") {
     // An ended connection whose upstream revocation failed or is unconfirmed
     // needs provider-side cleanup, whatever the current connection's status.

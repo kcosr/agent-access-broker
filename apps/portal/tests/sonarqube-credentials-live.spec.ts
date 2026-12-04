@@ -199,6 +199,14 @@ test("a user saves a SonarQube token and uses it for a granted project read", as
   await expect(row).toContainText("Not verified");
   await expect(row).toContainText("SonarQube User token");
   await expect(drawer.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
+  const statusFilter = page.getByRole("group", { name: "Credential status", exact: true });
+  await expect(statusFilter.getByRole("button", { name: /^Needs attention/ })).toContainText("0");
+  const tabs = page.getByRole("navigation", { name: "My access", exact: true });
+  await expect(tabs.getByRole("link", { name: "Credentials", exact: true })).toBeVisible();
+  await tabs.getByRole("link", { name: "Access", exact: true }).click();
+  const access = page.getByRole("main", { name: "Access", exact: true });
+  await expect(access.getByRole("table", { name: "Access", exact: true })).toContainText("SonarQube");
+  await expect(access.getByText(/credentials? (is|are) not verified/)).toHaveCount(0);
   expect(requests).toEqual([]);
 
   const stored = await manage<CredentialList>(page, session, "/v1/credentials");

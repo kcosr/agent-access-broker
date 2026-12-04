@@ -4,6 +4,7 @@
 // configuration no longer selects, and the wording that names consumers.
 import type { ConnectionConsumer, CredentialConnection, CredentialList, CredentialTokenProfile } from "../types";
 import { plural } from "../workbench";
+import { credentialStatus } from "./helpers";
 
 export const EMPTY_CREDENTIAL_LIST: CredentialList = { connections: [], retained: [] };
 
@@ -33,6 +34,13 @@ export function repositoryConsumers(consumers: ConnectionConsumer[]): Connection
 /** Eligible consumers whose probe requires no additional form fields. */
 export function directVerificationConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.length === 0);
+}
+
+/** Flag failed checks and unchecked tokens that can be verified in the portal. */
+export function credentialNeedsAttention({ credential, consumers }: Pick<CredentialConnection, "credential" | "consumers">): boolean {
+  const status = credentialStatus(credential);
+  return status === "Verification failed" ||
+    (status === "Not verified" && (directVerificationConsumers(consumers).length > 0 || repositoryConsumers(consumers).length > 0));
 }
 
 /** A token type (profile) as the portal names it: its label, else its profile ID. */

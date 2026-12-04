@@ -59,7 +59,8 @@ instance. A winning `per_user` grant requires that principal's saved token.
 A missing token returns `credential_not_found` on invocation.
 [User credential setup](end-user-guide.md#store-a-credential-or-connect-oauth)
 
-The portal saves the credential as **Not verified**. Invoke a granted
+The portal shows the saved credential as **Not verified** without a
+verification warning. Invoke a granted
 `project.view` on a private project to qualify the saved token's Browse
 access. SonarQube's generic authentication probe can succeed for anonymous
 requests or analysis tokens. [Project view](#project-view)

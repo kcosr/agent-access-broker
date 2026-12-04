@@ -270,7 +270,7 @@
                 "reopen"
               ]
             },
-            "description": "Supported transitions currently available to the SonarQube service account"
+            "description": "Supported transitions currently available to the selected SonarQube account"
           }
         },
         "required": [

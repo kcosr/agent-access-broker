@@ -1,7 +1,7 @@
 // My access › Access: what your agent tokens can reach, by service.
 import { useMemo } from "react";
 import { Banner, Button, List, Main } from "../../workbench";
-import { credentialStatus } from "../../lib/helpers";
+import { credentialNeedsAttention } from "../../lib/credentials";
 import { PortalPage } from "../../app/top-bar";
 import { useSelfSubject } from "../../app/active-route";
 import { ROUTE } from "../../app/paths";
@@ -10,8 +10,7 @@ import { AccessDrawer, AccessRows, AccessSidebar, AccessToolbar, useAccessList }
 export function AccessPage() {
   const model = useAccessList(useSelfSubject());
   const attention = useMemo(
-    () =>
-      model.data.credentials.connections.filter((connection) => connection.credential && ["Not verified", "Verification failed"].includes(credentialStatus(connection.credential))).length,
+    () => model.data.credentials.connections.filter(credentialNeedsAttention).length,
     [model.data.credentials]
   );
   return (

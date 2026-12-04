@@ -1,10 +1,26 @@
 import { describe, expect, test } from "vitest";
-import type { ConnectionConsumer } from "../src/types";
-import { directVerificationConsumers, repositoryConsumers } from "../src/lib/credentials";
+import type { ConnectionConsumer, ConnectionCredential } from "../src/types";
+import { credentialNeedsAttention, directVerificationConsumers, repositoryConsumers } from "../src/lib/credentials";
 
 const gateway: ConnectionConsumer = { service: "inventory", displayName: "Inventory gateway", credentialVerificationSupported: false, credentialVerificationInputs: [] };
 const git: ConnectionConsumer = { service: "git", displayName: "Git", credentialVerificationSupported: true, credentialVerificationInputs: ["repository"] };
 const rest: ConnectionConsumer = { service: "gitlab", displayName: "GitLab REST", credentialVerificationSupported: true, credentialVerificationInputs: [] };
+const saved: ConnectionCredential = {
+  credentialId: "credential-1",
+  connection: "example",
+  ownerPrincipal: "casey",
+  ownerKind: "user",
+  profile: "example-token",
+  label: null,
+  credentialKind: "bearer_token",
+  metadata: {},
+  status: "active",
+  verificationStatus: "not_verified",
+  createdAt: "2026-10-01T00:00:00Z",
+  updatedAt: "2026-10-01T00:00:00Z",
+  createdBy: "casey",
+  updatedBy: "casey"
+};
 
 describe("credential verification eligibility", () => {
   test("an empty input list does not make an unsupported gateway verifiable", () => {
@@ -20,5 +36,17 @@ describe("credential verification eligibility", () => {
   test("ineligible repository consumers and unrenderable forms do not acquire a direct Verify button", () => {
     expect(repositoryConsumers([{ ...git, credentialVerificationSupported: false }])).toEqual([]);
     expect(directVerificationConsumers([{ ...rest, credentialVerificationInputs: ["account"] }])).toEqual([]);
+  });
+
+  test("an unchecked token needs attention when a consumer offers a portal check", () => {
+    expect(credentialNeedsAttention({ credential: saved, consumers: [gateway] })).toBe(false);
+    expect(credentialNeedsAttention({ credential: saved, consumers: [gateway, rest] })).toBe(true);
+    expect(credentialNeedsAttention({ credential: saved, consumers: [git] })).toBe(true);
+    expect(credentialNeedsAttention({ credential: null, consumers: [rest] })).toBe(false);
+  });
+
+  test("a failed check needs attention even when verification is now unavailable", () => {
+    const credential = { ...saved, verificationStatus: "verification_failed" };
+    expect(credentialNeedsAttention({ credential, consumers: [gateway] })).toBe(true);
   });
 });

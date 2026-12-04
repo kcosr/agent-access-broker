@@ -311,7 +311,9 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
         let records = audit.require_request(request, "sonarqube", action);
         assert!(
             records.iter().any(|record| {
-                record["credentialMode"] == mode && record["credentialConnection"] == connection
+                record["principal"] == OWNER
+                    && record["credentialMode"] == mode
+                    && record["credentialConnection"] == connection
             }),
             "{records:?}"
         );
