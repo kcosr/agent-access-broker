@@ -3261,9 +3261,9 @@ expected destination. Its `applied_unverified` receipt sets
 `verificationStage = "mutation_response"` and includes the verified
 `projectKey` and `issueKey` under `safeLocators`.
 
-A direct or single-item review mutation's upstream 5xx after the request uses
-this applied-unverified 409 contract rather than an ordinary retryable upstream
-error. CloudBees CI `build.trigger` does the same when its POST may have reached
+For GitLab direct and single-item review mutations, an upstream 5xx after
+dispatch uses this applied-unverified 409 contract. CloudBees CI
+`build.trigger` does the same when its POST may have reached
 the controller without a confirming response (a timeout or transport failure
 after sending, or a 5xx); its `safeLocators` are the `controller` and `job`
 inputs. A trigger proven not to have been sent keeps its ordinary upstream
