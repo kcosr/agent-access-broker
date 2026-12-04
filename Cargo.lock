@@ -115,6 +115,7 @@ dependencies = [
  "agent-access-openapi-gateway-import",
  "agent-access-openapi-upstream",
  "agent-access-provider",
+ "agent-access-sonarqube",
  "agent-access-teams",
  "base64 0.22.1",
  "reqwest",
@@ -146,6 +147,7 @@ dependencies = [
  "agent-access-openapi-gateway-import",
  "agent-access-openapi-upstream",
  "agent-access-provider",
+ "agent-access-sonarqube",
  "agent-access-teams",
  "anyhow",
  "arc-swap",
@@ -546,6 +548,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wiremock",
+]
+
+[[package]]
+name = "agent-access-sonarqube"
+version = "0.2.0"
+dependencies = [
+ "agent-access-provider",
+ "serde",
+ "serde_json",
+ "tokio",
  "wiremock",
 ]
 

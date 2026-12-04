@@ -1,0 +1,29 @@
+{
+  "actions": {
+    "project.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400,
+            "description": "Exact project key"
+          },
+          "name": {
+            "type": "string",
+            "description": "SonarQube project name"
+          },
+          "lastAnalysisAt": {
+            "type": "string",
+            "description": "SonarQube analysis timestamp, present when reported"
+          }
+        },
+        "required": [
+          "projectKey",
+          "name"
+        ]
+      }
+    }
+  }
+}

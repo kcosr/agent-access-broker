@@ -2056,6 +2056,30 @@ Depth beyond 64 below the chosen root,
 `upstream_window` (incomplete coverage), never false exhaustion. See
 [live job listing](providers-cloudbees-ci.md#live-job-listing).
 
+### `[providers.sonarqube]`
+
+```toml
+[providers.sonarqube]
+base_url = "https://sonar.example.test/sonarqube"
+allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"]
+
+[credentials.service.sonarqube]
+type = "bearer_token"
+token_ref = "env:SONARQUBE_USER_TOKEN"
+```
+
+Use the SonarQube Server instance URL, including its context path when present.
+The provider uses HTTPS in production and permits loopback HTTP for local
+fixtures. The allowlist must cover the provider's Web API routes beneath the
+instance URL. The shared execution credential is a SonarQube User token for
+an account with Browse on the private projects it serves.
+
+Register exact `sonarqube_project` resources by their case-sensitive project
+keys. A Broker grant can cover registered projects, groups with exclusions, or
+the explicit `all` selector. The provider verifies the exact project before
+returning metadata. `project.view` takes one `projectKey` and returns its
+project name and available last analysis time.
+
 ### `[providers.teams]`
 
 ```toml

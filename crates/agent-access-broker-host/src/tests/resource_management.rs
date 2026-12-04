@@ -470,6 +470,7 @@ async fn runtime_catalog_and_resource_types_route_publish_registered_types() {
             "cloudbees_ci_job",
             "fake_project",
             "teams_notification_destination",
+            "sonarqube_project",
             "oauth_collection",
         ]
     );

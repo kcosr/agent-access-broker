@@ -769,6 +769,14 @@ credential_mode = "service"
 # smoke tests; requires deployment.enable_fake_service = true.
 # [providers.fake]
 
+# [providers.sonarqube]
+# base_url = "https://sonar.example.test/sonarqube"
+# allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"]
+#
+# [credentials.service.sonarqube]
+# type = "bearer_token"
+# token_ref = "env:SONARQUBE_USER_TOKEN"
+
 # [providers.cloudbees_ci]
 # allowed_upstream_hosts = ["https://ci.example.com/team-ci/**"]
 # max_log_scan_bytes = 16777216 # default 16 MiB; must be <= limits.max_upstream_response_bytes

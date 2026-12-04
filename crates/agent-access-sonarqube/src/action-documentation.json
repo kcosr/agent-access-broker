@@ -1,0 +1,14 @@
+{
+  "project.view": {
+    "authorization": "Requires access to the exact, case-sensitive projectKey and a SonarQube User token with Browse on the project. An exact Broker project selector uses the same key.",
+    "result": "Returns the key, name, and last analysis timestamp of the project's main branch. lastAnalysisAt is omitted when SonarQube supplies no timestamp.",
+    "inputExamples": [
+      {
+        "label": "Read a project by its exact key",
+        "inputs": {
+          "projectKey": "platform:Payments-API"
+        }
+      }
+    ]
+  }
+}
