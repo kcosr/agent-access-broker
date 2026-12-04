@@ -1366,8 +1366,8 @@ rejected if the final broker-mutated body exceeds that cap.
 ## `[providers]`
 
 `[providers]` configures the backends the broker binary registers: Jira,
-Confluence, GitLab REST, CloudBees CI, Gmail, Teams, and the development `fake`
-and `oauth_stub` backends. Each
+Confluence, GitLab REST, CloudBees CI, SonarQube Server, Gmail, Teams, and the
+development `fake` and `oauth_stub` backends. Each
 `[providers.<kind>]` table enables one backend, whose service ID is its kind.
 All sub-tables are optional, but a provider must be present for any
 `policy.grant` to target its service: a grant against an absent provider fails
@@ -2072,13 +2072,15 @@ Use the SonarQube Server instance URL, including its context path when present.
 The provider uses HTTPS in production and permits loopback HTTP for local
 fixtures. The allowlist must cover the provider's Web API routes beneath the
 instance URL. The shared execution credential is a SonarQube User token for
-an account with Browse on the private projects it serves.
+an account with Browse on the private projects it serves. Grant that account
+Administer Issues on projects where the integration will apply transitions.
 
 Register exact `sonarqube_project` resources by their case-sensitive project
 keys. A Broker grant can cover registered projects, groups with exclusions, or
 the explicit `all` selector. The provider verifies the exact project before
-returning data. Every action takes one `projectKey`. See the
-[SonarQube guide](providers-sonarqube.md#read-actions) for action inputs and outputs.
+returning data or dispatching a write. Every action takes one `projectKey`.
+See the [SonarQube guide](providers-sonarqube.md#project-grants) for separate
+read and write grant examples and action contracts.
 
 ### `[providers.teams]`
 

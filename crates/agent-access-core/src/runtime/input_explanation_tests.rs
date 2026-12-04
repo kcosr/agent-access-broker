@@ -1096,7 +1096,7 @@ fn native_documentation_preserves_every_spec_and_tool_projection() {
         );
     }
     assert_eq!(cases, native_schemas().len());
-    assert_eq!(unique.len(), 235);
+    assert_eq!(unique.len(), 237);
     println!(
         "largest native MCP action detail including HTTP framing reserve: {} bytes ({})",
         largest_detail.0, largest_detail.1
@@ -1461,7 +1461,7 @@ fn sonarqube_project_view_explains_inputs_with_the_shipped_schema() {
 }
 
 #[test]
-fn sonarqube_read_actions_explain_invalid_inputs_with_shipped_schemas() {
+fn sonarqube_reads_and_writes_explain_invalid_inputs_with_shipped_schemas() {
     let cases = native_schemas();
     for (action, inputs, detail) in [
         (
@@ -1483,6 +1483,16 @@ fn sonarqube_read_actions_explain_invalid_inputs_with_shipped_schemas() {
             "issue.search",
             json!({"projectKey": "Payments", "cursor": {"value": SECRET}}),
             "inputs.cursor must be a string",
+        ),
+        (
+            "issue.comment.add",
+            json!({"projectKey": "Payments", "issueKey": "issue_1", "text": SECRET.repeat(1024)}),
+            "inputs.text must be at most 8192 characters long",
+        ),
+        (
+            "issue.transition.apply",
+            json!({"projectKey": "Payments", "issueKey": "issue_1", "transition": SECRET}),
+            "inputs.transition must be one of: accept, falsepositive, reopen",
         ),
     ] {
         let case = cases

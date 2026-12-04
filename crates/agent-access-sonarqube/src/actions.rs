@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 const PROJECT_KEY_MAX_BYTES: usize = 400;
 const PROJECT_KEY_PATTERN: &str = "^[A-Za-z0-9._:-]*[A-Za-z._:-][A-Za-z0-9._:-]*$";
 const ISSUE_KEY_MAX_BYTES: usize = 128;
+const COMMENT_TEXT_MAX_BYTES: usize = 8 * 1024;
 const BRANCH_MAX_BYTES: usize = 255;
 const PULL_REQUEST_MAX_BYTES: usize = 128;
 const UTC_SECONDS_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
@@ -40,6 +41,8 @@ pub(crate) enum Action {
     MeasureList,
     IssueView,
     IssueSearch,
+    IssueCommentAdd,
+    IssueTransitionApply,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +50,39 @@ pub(crate) enum ProjectRef<'a> {
     Main,
     Branch(&'a str),
     PullRequest(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IssueTransition {
+    Accept,
+    FalsePositive,
+    Reopen,
+}
+
+impl IssueTransition {
+    pub(crate) const SUPPORTED: [Self; 3] = [Self::Accept, Self::FalsePositive, Self::Reopen];
+
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|transition| transition.key() == key)
+    }
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::FalsePositive => "falsepositive",
+            Self::Reopen => "reopen",
+        }
+    }
+
+    pub(crate) const fn destination(self) -> &'static str {
+        match self {
+            Self::Accept => "ACCEPTED",
+            Self::FalsePositive => "FALSE_POSITIVE",
+            Self::Reopen => "OPEN",
+        }
+    }
 }
 
 pub(crate) struct Target<'a> {
@@ -80,6 +116,14 @@ pub(crate) enum Inputs<'a> {
     },
     IssueView(IssueLocator<'a>),
     IssueSearch(SearchInputs<'a>),
+    IssueCommentAdd {
+        locator: IssueLocator<'a>,
+        text: &'a str,
+    },
+    IssueTransitionApply {
+        locator: IssueLocator<'a>,
+        transition: IssueTransition,
+    },
 }
 
 impl<'a> Inputs<'a> {
@@ -87,19 +131,23 @@ impl<'a> Inputs<'a> {
         match self {
             Self::ProjectView { project_key } => project_key,
             Self::QualityGateView(target) | Self::MeasureList { target, .. } => target.project_key,
-            Self::IssueView(locator) => locator.project_key,
+            Self::IssueView(locator)
+            | Self::IssueCommentAdd { locator, .. }
+            | Self::IssueTransitionApply { locator, .. } => locator.project_key,
             Self::IssueSearch(search) => search.target.project_key,
         }
     }
 }
 
 impl Action {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::ProjectView,
         Self::QualityGateView,
         Self::MeasureList,
         Self::IssueView,
         Self::IssueSearch,
+        Self::IssueCommentAdd,
+        Self::IssueTransitionApply,
     ];
 
     fn id(self) -> &'static str {
@@ -109,6 +157,8 @@ impl Action {
             Self::MeasureList => "measure.list",
             Self::IssueView => "issue.view",
             Self::IssueSearch => "issue.search",
+            Self::IssueCommentAdd => "issue.comment.add",
+            Self::IssueTransitionApply => "issue.transition.apply",
         }
     }
 
@@ -128,11 +178,11 @@ impl Action {
         let object = inputs
             .as_object()
             .ok_or_else(|| input_invalid("SonarQube action inputs must be an object"))?;
-        let supplemental = match self {
-            Self::ProjectView => &[][..],
-            Self::QualityGateView => &["branch", "pullRequest"][..],
-            Self::MeasureList => &["branch", "pullRequest", "metricKeys"][..],
-            Self::IssueView => &["issueKey"][..],
+        let supplemental: &[&str] = match self {
+            Self::ProjectView => &[],
+            Self::QualityGateView => &["branch", "pullRequest"],
+            Self::MeasureList => &["branch", "pullRequest", "metricKeys"],
+            Self::IssueView => &["issueKey"],
             Self::IssueSearch => &[
                 "branch",
                 "pullRequest",
@@ -142,7 +192,9 @@ impl Action {
                 "createdBefore",
                 "pageSize",
                 "cursor",
-            ][..],
+            ],
+            Self::IssueCommentAdd => &["issueKey", "text"],
+            Self::IssueTransitionApply => &["issueKey", "transition"],
         };
         if object
             .keys()
@@ -162,12 +214,32 @@ impl Action {
                 metric_keys: string_list(object, "metricKeys", &METRICS)?
                     .unwrap_or_else(|| DEFAULT_METRICS.to_vec()),
             }),
-            Self::IssueView => Ok(Inputs::IssueView(IssueLocator {
-                project_key,
-                issue_key: issue_key(object)?,
-            })),
+            Self::IssueView => Ok(Inputs::IssueView(issue_locator(object, project_key)?)),
             Self::IssueSearch => Ok(Inputs::IssueSearch(search_inputs(object, project_key)?)),
+            Self::IssueCommentAdd => Ok(Inputs::IssueCommentAdd {
+                locator: issue_locator(object, project_key)?,
+                text: comment_text(object)?,
+            }),
+            Self::IssueTransitionApply => Ok(Inputs::IssueTransitionApply {
+                locator: issue_locator(object, project_key)?,
+                transition: object
+                    .get("transition")
+                    .and_then(Value::as_str)
+                    .and_then(IssueTransition::parse)
+                    .ok_or_else(|| {
+                        input_invalid(
+                            "SonarQube transition must be accept, falsepositive, or reopen",
+                        )
+                    })?,
+            }),
         }
+    }
+
+    fn has_issue_locator(self) -> bool {
+        matches!(
+            self,
+            Self::IssueView | Self::IssueCommentAdd | Self::IssueTransitionApply
+        )
     }
 
     fn descriptor(self) -> ActionDescriptor {
@@ -179,17 +251,26 @@ impl Action {
             Self::MeasureList => "Read code size, coverage, and duplication measures",
             Self::IssueView => "Read one SonarQube issue and its upstream workflow options",
             Self::IssueSearch => "Search a SonarQube project's issues with scoped pagination",
+            Self::IssueCommentAdd => "Add a comment to a SonarQube issue",
+            Self::IssueTransitionApply => {
+                "Accept, mark false positive, or reopen a SonarQube issue"
+            }
         };
         let id = self.id();
-        let descriptor = ActionDescriptor::new(id, description, self.input_schema())
+        let mut descriptor = ActionDescriptor::new(id, description, self.input_schema())
             .scope(PROJECT_SCOPE)
             .credential_modes(["service"])
-            .read_only()
             .audit_input("projectKey", "Project key")
             .documentation(documentation::for_action(id))
             .result_schemas(RESULT_SCHEMAS.action(id));
-        if self == Self::IssueView {
-            return descriptor.audit_input("issueKey", "Issue key");
+        if !matches!(self, Self::IssueCommentAdd | Self::IssueTransitionApply) {
+            descriptor = descriptor.read_only();
+        }
+        if self.has_issue_locator() {
+            descriptor = descriptor.audit_input("issueKey", "Issue key");
+        }
+        if self == Self::IssueTransitionApply {
+            descriptor = descriptor.audit_input("transition", "Transition");
         }
         descriptor
     }
@@ -223,8 +304,18 @@ impl Action {
                 "description": "Exact pull request key. Provide branch or pullRequest. Omit both for main."
             });
         }
+        if self.has_issue_locator() {
+            required.push("issueKey");
+            properties["issueKey"] = json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": ISSUE_KEY_MAX_BYTES,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "description": "Exact issue key returned by issue.search"
+            });
+        }
         match self {
-            Self::ProjectView | Self::QualityGateView => {}
+            Self::ProjectView | Self::QualityGateView | Self::IssueView => {}
             Self::MeasureList => {
                 properties["metricKeys"] = json!({
                     "type": "array",
@@ -233,16 +324,6 @@ impl Action {
                     "uniqueItems": true,
                     "default": DEFAULT_METRICS,
                     "items": {"type": "string", "enum": METRICS}
-                });
-            }
-            Self::IssueView => {
-                required.push("issueKey");
-                properties["issueKey"] = json!({
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": ISSUE_KEY_MAX_BYTES,
-                    "pattern": "^[A-Za-z0-9_-]+$",
-                    "description": "Exact issue key returned by issue.search"
                 });
             }
             Self::IssueSearch => {
@@ -278,6 +359,23 @@ impl Action {
                     "minLength": 1,
                     "maxLength": SEARCH_CURSOR.max_token_bytes(),
                     "description": "nextCursor from a prior search with the same project, ref, filters, and page size"
+                });
+            }
+            Self::IssueCommentAdd => {
+                required.push("text");
+                properties["text"] = json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": COMMENT_TEXT_MAX_BYTES,
+                    "description": "Nonblank comment text up to 8192 UTF-8 bytes. Newline, carriage return, and tab are the permitted control characters."
+                });
+            }
+            Self::IssueTransitionApply => {
+                required.push("transition");
+                properties["transition"] = json!({
+                    "type": "string",
+                    "enum": IssueTransition::SUPPORTED.map(IssueTransition::key),
+                    "description": "Workflow transition currently available to the service credential on this issue"
                 });
             }
         }
@@ -340,13 +438,38 @@ fn project_key(object: &Map<String, Value>) -> Result<&str, ProviderError> {
         })
 }
 
-fn issue_key(object: &Map<String, Value>) -> Result<&str, ProviderError> {
-    object
+fn issue_locator<'a>(
+    object: &'a Map<String, Value>,
+    project_key: &'a str,
+) -> Result<IssueLocator<'a>, ProviderError> {
+    let issue_key = object
         .get("issueKey")
         .and_then(Value::as_str)
         .filter(|key| is_issue_key(key))
         .ok_or_else(|| {
             input_invalid("SonarQube issueKey must contain 1–128 ASCII letters, digits, '_' or '-'")
+        })?;
+    Ok(IssueLocator {
+        project_key,
+        issue_key,
+    })
+}
+
+fn comment_text(object: &Map<String, Value>) -> Result<&str, ProviderError> {
+    object
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| {
+            text.len() <= COMMENT_TEXT_MAX_BYTES
+                && !text.trim().is_empty()
+                && !text
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        })
+        .ok_or_else(|| {
+            input_invalid(
+                "SonarQube text must be nonblank and at most 8192 UTF-8 bytes with only newline, carriage return, or tab as control characters",
+            )
         })
 }
 
@@ -691,6 +814,128 @@ mod tests {
         ] {
             assert_invalid(Action::IssueSearch, &input);
         }
+    }
+
+    #[test]
+    fn comment_text_keeps_whitespace_and_enforces_the_utf8_byte_budget() {
+        let boundary = "é".repeat(COMMENT_TEXT_MAX_BYTES / 2);
+        for text in ["  première\tligne\r\n  deuxième ligne  ", boundary.as_str()] {
+            let input = json!({"projectKey": "Payments", "issueKey": "issue_1", "text": text});
+            let Inputs::IssueCommentAdd {
+                locator,
+                text: parsed,
+            } = Action::IssueCommentAdd.parse_inputs(&input).unwrap()
+            else {
+                panic!("issue comment");
+            };
+            assert_eq!(locator.project_key, "Payments");
+            assert_eq!(locator.issue_key, "issue_1");
+            assert_eq!(parsed, text);
+        }
+        let oversized = format!("{boundary}é");
+        for text in [
+            json!(""),
+            json!(" \t\r\n\u{2003}"),
+            json!(null),
+            json!("private\u{0000}text"),
+            json!("private\u{007f}text"),
+            json!("private\u{009f}text"),
+            json!(oversized),
+        ] {
+            assert_invalid(
+                Action::IssueCommentAdd,
+                &json!({"projectKey": "Payments", "issueKey": "issue_1", "text": text}),
+            );
+        }
+    }
+
+    #[test]
+    fn transitions_require_exact_supported_keys_for_the_authorized_issue() {
+        for (key, expected) in [
+            ("accept", "ACCEPTED"),
+            ("falsepositive", "FALSE_POSITIVE"),
+            ("reopen", "OPEN"),
+        ] {
+            let input = json!({"projectKey": "Payments", "issueKey": "issue_1", "transition": key});
+            let Inputs::IssueTransitionApply {
+                locator,
+                transition,
+            } = Action::IssueTransitionApply.parse_inputs(&input).unwrap()
+            else {
+                panic!("issue transition");
+            };
+            assert_eq!(locator.project_key, "Payments");
+            assert_eq!(locator.issue_key, "issue_1");
+            assert_eq!(transition.key(), key);
+            assert_eq!(transition.destination(), expected);
+        }
+        for transition in [
+            json!("ACCEPT"),
+            json!("false_positive"),
+            json!("resolve"),
+            json!(null),
+        ] {
+            assert_invalid(
+                Action::IssueTransitionApply,
+                &json!({"projectKey": "Payments", "issueKey": "issue_1", "transition": transition}),
+            );
+        }
+        assert_invalid(
+            Action::IssueTransitionApply,
+            &json!({"projectKey": "Payments", "issueKey": "issue_1", "transition": "accept", "branch": "main"}),
+        );
+    }
+
+    #[test]
+    fn write_descriptors_publish_service_project_scope_and_audit_only_locators() {
+        for (action, audit_inputs) in [
+            (Action::IssueCommentAdd, &["projectKey", "issueKey"][..]),
+            (
+                Action::IssueTransitionApply,
+                &["projectKey", "issueKey", "transition"][..],
+            ),
+        ] {
+            let descriptor = action.descriptor();
+            assert!(!descriptor.read_only);
+            assert_eq!(descriptor.resource_scope.as_deref(), Some(PROJECT_SCOPE));
+            assert_eq!(descriptor.credential_modes, ["service"]);
+            assert!(descriptor.attribution.is_none());
+            let declared: Vec<_> = descriptor
+                .audit_inputs
+                .iter()
+                .map(|input| input.input())
+                .collect();
+            assert_eq!(declared, audit_inputs);
+        }
+    }
+
+    #[test]
+    fn write_success_schemas_require_the_expected_issue_receipts() {
+        use agent_access_provider::{
+            MutationReceipt, ProviderResult,
+            test_support::{assert_result_conforms, check_result_conforms},
+        };
+
+        let comment = Action::IssueCommentAdd.descriptor();
+        let mut commented = json!({"projectKey": "Payments", "issueKey": "issue_1"});
+        MutationReceipt::applied_unverified("mutation_response", commented.clone())
+            .write_into(&mut commented);
+        assert_result_conforms(&comment, &Ok(ProviderResult::new(commented.clone())));
+        commented["safeLocators"]["commentId"] = json!("undeclared");
+        assert!(check_result_conforms(&comment, &Ok(ProviderResult::new(commented))).is_err());
+
+        let transition = Action::IssueTransitionApply.descriptor();
+        let mut transitioned = json!({
+            "projectKey": "Payments",
+            "issueKey": "issue_1",
+            "status": "ACCEPTED"
+        });
+        MutationReceipt::applied().write_into(&mut transitioned);
+        assert_result_conforms(&transition, &Ok(ProviderResult::new(transitioned.clone())));
+        transitioned["status"] = json!("FIXED");
+        assert!(
+            check_result_conforms(&transition, &Ok(ProviderResult::new(transitioned))).is_err()
+        );
     }
 
     fn assert_invalid(action: Action, input: &Value) {

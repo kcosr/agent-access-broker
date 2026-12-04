@@ -1,8 +1,9 @@
 # SonarQube Server provider
 
 The built-in `sonarqube` provider reads project metadata, quality gate status,
-measures, and issues from one configured SonarQube Server instance. Broker grants
-authorize individual actions on projects addressed by their exact SonarQube keys.
+measures, and issues from one configured SonarQube Server instance. It can add
+issue comments and apply selected issue transitions. Broker grants authorize
+individual actions on projects addressed by their exact SonarQube keys.
 
 ## Operator setup
 
@@ -23,10 +24,16 @@ the token in its configured secret reference and sends it as a Bearer
 credential on requests to the instance. [Configuration](configuration.md#providerssonarqube)
 
 Use a dedicated SonarQube **User** token whose account has Browse permission
-on the target private projects. The provider uses a static service credential
-and grants select `credential_mode = "service"`. Configuration validation and
-caller discovery are offline. An authorized read verifies access to the
-requested project with that token. [SonarQube Web API authentication](https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api)
+on the target private projects. Commenting requires an authenticated account
+with Browse. Applying a transition also requires Administer Issues. The provider
+uses a static service credential and grants select `credential_mode = "service"`.
+Configuration validation and caller discovery are offline. An authorized read
+verifies access to the requested project with that token.
+[SonarQube Web API authentication](https://docs.sonarsource.com/sonarqube-server/2026.4/extension-guide/web-api)
+
+SonarQube attributes writes to the token's service account. Broker audit records
+the calling principal and verified target. SonarQube receives comments as entered,
+and the Broker rejects `sonarqube` entries in `[attribution.actions]`.
 
 ## Project grants
 
@@ -39,9 +46,10 @@ restrictions. Each invocation specifies one `projectKey`. Project grants cover
 main, branches, analyzed pull requests, and issues in that project according to
 the permitted actions. The project key is the grant boundary for every action.
 
-For TOML policy, grant access to one registered project with the following
-resource and grant entries. For managed policy, register the resource and
-grant in the administration portal. [Resource policy](resources.md)
+This TOML example grants Alice and Bob read access to one registered project.
+Bob has a separate grant to add comments and apply transitions. For managed
+policy, create the resource and grants in the administration portal.
+[Resource policy](resources.md)
 
 ```toml
 [[policy.resources]]
@@ -51,9 +59,17 @@ selector = { kind = "exact", value = "payments-api" }
 allowed_execution_contexts = ["default"]
 
 [[policy.grants]]
-subjects = ["user:alice"]
+subjects = ["user:alice", "user:bob"]
 service = "sonarqube"
 actions = ["project.view", "issue.search", "issue.view"]
+resources = { resource_ids = ["sonarqube-payments"] }
+execution_contexts = ["default"]
+credential_mode = "service"
+
+[[policy.grants]]
+subjects = ["user:bob"]
+service = "sonarqube"
+actions = ["issue.comment.add", "issue.transition.apply"]
 resources = { resource_ids = ["sonarqube-payments"] }
 execution_contexts = ["default"]
 credential_mode = "service"
@@ -130,7 +146,7 @@ issues on branches or pull requests. An issue key has 1 to 128 ASCII letters,
 digits, `_` or `-`. The result requires exactly one issue with the requested
 key and project. `upstreamTransitions` includes any of `accept`,
 `falsepositive`, and `reopen` that SonarQube reports as available to the
-service account.
+service account. Applying one requires a separate `issue.transition.apply` grant.
 
 Issue results include the issue, project, component, and rule keys plus the
 message. Optional details include workflow `status`, line, creation and update
@@ -172,9 +188,83 @@ returns `input_invalid`, start a fresh search by omitting `cursor`.
 10,000-result window. Start a fresh search with narrower filters to reach more
 matches. Index changes can affect which issues appear on each page.
 
+## Issue writes
+
+| Action | Required inputs | Successful result |
+| --- | --- | --- |
+| `issue.comment.add` | `projectKey`, `issueKey`, `text` | The project and issue keys with an `applied_unverified` receipt. |
+| `issue.transition.apply` | `projectKey`, `issueKey`, `transition` | The project and issue keys, resulting `status`, and an `applied` receipt. |
+
+To write to a finding from a pull request analysis, use that pull request key
+in `issue.search`, then pass the same `projectKey` and the returned
+`issueKey` to the write. Writes use the exact issue's verified ref. The
+Broker first verifies the project, then looks up the issue within it and
+requires one result with the same key and owner. The same service credential
+performs both checks and submits the single form-encoded POST.
+
+### Add a comment
+
+```bash
+agent-access invoke sonarqube.issue.comment.add --input-json '{"projectKey":"payments-api","issueKey":"AY-opaque_123","text":"Reproduced on the current pull request."}'
+```
+
+Supply nonblank `text` of up to 8 KiB in UTF-8. Newline, carriage return, and
+tab are the allowed control characters. The Broker sends the verified key in
+`issue` and the caller's verbatim `text` to `POST /api/issues/add_comment`.
+The Broker records the verified project and issue keys in audit and returns
+those keys with the receipt. SonarQube acknowledges the comment by echoing the
+issue's key, project, and ref identity. The receipt records that acknowledgment
+as `applied_unverified` at `mutation_response`.
+
+### Apply a transition
+
+```bash
+agent-access invoke sonarqube.issue.transition.apply --input-json '{"projectKey":"payments-api","issueKey":"AY-opaque_123","transition":"accept"}'
+```
+
+| `transition` | Expected resulting `status` |
+| --- | --- |
+| `accept` | `ACCEPTED` |
+| `falsepositive` | `FALSE_POSITIVE` |
+| `reopen` | `OPEN` |
+
+The fresh issue lookup must report the transition as available for the service
+account and current issue state. The same rule covers eligible issues in
+`IN_SANDBOX`, where `reopen` can move an issue to `OPEN`. The Broker sends
+`issue` and `transition` to `POST /api/issues/do_transition` and checks the
+returned issue key, project, ref identity, and expected status.
+
+### Write receipts and uncertainty
+
+SonarQube carries out the lookup and POST separately. Project or issue state
+can change between them, and the write endpoint addresses the issue by its
+opaque key. The Broker checks the response against the lookup and makes a
+single POST attempt.
+
+| Outcome | Broker reason and HTTP status | Receipt |
+| --- | --- | --- |
+| Project or issue preflight fails | The applicable read or scope outcome | — |
+| Transition unavailable at lookup or transition POST returns HTTP 400 | `version_conflict`, 409 | — |
+| Comment POST returns HTTP 400 | `input_invalid`, 400 | — |
+| POST returns HTTP 403 or 404 | `upstream_forbidden`, 424 or `scope_unresolved`, 403 | — |
+| POST returns a redirect or HTTP 5xx | `upstream_protocol_failed`, 502 or `upstream_failed`, 424 | `unknown` |
+| POST connection fails or times out before a response | `upstream_connection_failed`, 502 or `upstream_timeout`, 504 | `not_applied` if proven unsent, otherwise `unknown` |
+| POST returns 2xx with an unreadable or malformed response | The applicable response failure | `applied_unverified` |
+| POST returns 2xx with unproven issue identity | `scope_unresolved`, 403 | `applied_unverified` |
+| Transition POST returns a different final status for the verified issue | `mutation_verification_failed`, 409 | `applied_unverified` |
+
+The shared `mutationStatus` and `retrySafe` fields describe what may have
+applied. Only `not_applied` has `retrySafe: true`. `applied_unverified`
+includes `verificationStage: "mutation_response"` and `safeLocators` from the
+verified project and issue. Inspect the issue in SonarQube before repeating a
+write with `unknown` or `applied_unverified`.
+[Mutation receipts](http-api.md#mutation-receipts)
+
 ## Failures
 
-Errors carry sanitized messages.
+Errors carry sanitized messages. The table covers reads, preflight, and the
+remaining upstream outcomes for POST requests. HTTP 4xx responses to a POST,
+including 429 throttling, carry no mutation receipt.
 
 | Upstream outcome | Broker reason | Broker HTTP status |
 | --- | --- | --- |
@@ -198,11 +288,18 @@ retry window. [Broker reason codes](http-api.md#reason-code-table)
 The deterministic tests use synthetic SonarQube HTTP responses modeled on
 Server Enterprise Edition `2026.4.0.125744` in MQR mode. The Broker smoke
 exercises project grant admission, project and issue proof, pull request
-reads, MQR fields, and search continuation through the production assembly.
-Qualify the deployed Server build and service token with a private fixture
-project and analyzed pull request.
+reads, MQR fields, search continuation, and write dispatch and receipts through
+the production assembly.
 
 ```bash
 cargo test --locked -p agent-access-sonarqube
 cargo test --locked -p agent-access --test sonarqube_smoke
 ```
+
+Qualify the deployed Server build and service token with two private fixture
+projects, an analyzed branch, and an analyzed pull request. Verify the exact
+project and issue lookups, per-ref reads, the MQR fields and pagination.
+Exercise comments and each available transition on disposable issues, including
+eligible sandboxed issues. Check that an action outside the caller's grant and
+a write using an upstream token without the necessary SonarQube permission
+leave the issue unchanged.

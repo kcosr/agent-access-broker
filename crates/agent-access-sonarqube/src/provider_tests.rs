@@ -1,5 +1,6 @@
 mod read_failures;
 mod read_pages;
+mod writes;
 
 use super::*;
 use agent_access_provider::deps::toml::de::ValueDeserializer;

@@ -965,7 +965,11 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   MCP. It also checks pull request reads, MQR issue projection, issue ownership
   and ref denials, cursor binding and reauthorization, OpenAPI projection,
   upstream failure mapping, and configuration reload refusal when a grant
-  lacks its service credential.
+  lacks its service credential. Write cases cover grant separation, issue
+  ownership before POST, availability checks, form encoding, response
+  verification, and mutation receipts. These fixtures model Enterprise
+  `2026.4.0.125744` in MQR mode. See the
+  [deployment fixture checks](providers-sonarqube.md#verification).
   Run it with
   `cargo test --locked -p agent-access --test sonarqube_smoke`.
 - `command_import_smoke.rs` imports the reference command through the real CLI

@@ -7,6 +7,7 @@ mod project;
 mod reads;
 mod search;
 mod upstream;
+mod writes;
 
 #[cfg(test)]
 mod provider_tests;
@@ -36,11 +37,15 @@ const COMPONENT_ROUTE: &str = "api/components/show";
 const QUALITY_GATE_ROUTE: &str = "api/qualitygates/project_status";
 const MEASURE_ROUTE: &str = "api/measures/component";
 const ISSUE_SEARCH_ROUTE: &str = "api/issues/search";
+const COMMENT_ROUTE: &str = "api/issues/add_comment";
+const TRANSITION_ROUTE: &str = "api/issues/do_transition";
 const API_ROUTES: &[&str] = &[
     COMPONENT_ROUTE,
     QUALITY_GATE_ROUTE,
     MEASURE_ROUTE,
     ISSUE_SEARCH_ROUTE,
+    COMMENT_ROUTE,
+    TRANSITION_ROUTE,
 ];
 const BEARER_TOKEN: &str = "bearer_token";
 
@@ -227,7 +232,11 @@ impl Provider for SonarProvider {
                 ));
             }
         };
-        let budget = if action == Action::ProjectView { 1 } else { 2 };
+        let budget = match &inputs {
+            Inputs::ProjectView { .. } => 1,
+            Inputs::IssueCommentAdd { .. } | Inputs::IssueTransitionApply { .. } => 3,
+            _ => 2,
+        };
         let operation = self.upstream.operation(&authorization, budget);
         match inputs {
             Inputs::ProjectView { .. } => project::view_project(&operation, admitted).await,
@@ -239,6 +248,20 @@ impl Provider for SonarProvider {
                 metric_keys,
             } => reads::list_measures(&operation, admitted, target.reference, &metric_keys).await,
             Inputs::IssueView(locator) => issue::view_issue(&operation, locator).await,
+            Inputs::IssueCommentAdd { locator, text } => {
+                writes::write_issue(&operation, locator, writes::IssueWrite::Comment(text)).await
+            }
+            Inputs::IssueTransitionApply {
+                locator,
+                transition,
+            } => {
+                writes::write_issue(
+                    &operation,
+                    locator,
+                    writes::IssueWrite::Transition(transition),
+                )
+                .await
+            }
             Inputs::IssueSearch(search) => {
                 search::search_issues(&operation, &self.signer, request.context(), search).await
             }

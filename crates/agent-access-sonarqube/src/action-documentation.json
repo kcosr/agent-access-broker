@@ -81,5 +81,35 @@
         }
       }
     ]
+  },
+  "issue.comment.add": {
+    "authorization": "Requires a separate comment grant on projectKey and a SonarQube User token with Browse on the project. Broker verifies that issueKey belongs to the authorized project before writing.",
+    "text": "Pass nonblank comment text up to 8192 UTF-8 bytes. Newline, carriage return, and tab are the permitted control characters. Broker sends the text verbatim and records the calling principal in its audit. SonarQube records the service account.",
+    "result": "A successful call returns applied_unverified and retrySafe false because the response identifies the issue without a distinct new comment ID. The receipt includes safe project and issue locators.",
+    "inputExamples": [
+      {
+        "label": "Add a triage comment",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "issueKey": "AY-opaque_123",
+          "text": "Reviewed this finding with the team."
+        }
+      }
+    ]
+  },
+  "issue.transition.apply": {
+    "authorization": "Requires a separate transition grant on projectKey and a SonarQube User token with Browse and Administer Issues. Broker verifies issue ownership and current transition availability before writing.",
+    "workflow": "Pass accept for ACCEPTED, falsepositive for FALSE_POSITIVE, or reopen for OPEN. issue.view lists supported transitions currently available to the service account. A permitted transition can also update a sandboxed finding.",
+    "result": "A successful call returns the matching issue's destination status and an applied receipt with retrySafe false. SonarQube evaluates the transition against the issue's current state.",
+    "inputExamples": [
+      {
+        "label": "Accept a finding",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "issueKey": "AY-opaque_123",
+          "transition": "accept"
+        }
+      }
+    ]
   }
 }

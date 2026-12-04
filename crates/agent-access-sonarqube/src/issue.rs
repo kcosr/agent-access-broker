@@ -1,9 +1,9 @@
 //! Scoped issue lookup and projection shared by issue reads and triage.
 use crate::SERVICE;
-use crate::actions::{IssueLocator, ProjectRef, is_issue_key};
+use crate::actions::{IssueLocator, IssueTransition, ProjectRef, is_issue_key};
 use crate::project::{is_sonar_datetime, verify_project};
 use crate::upstream::{
-    ReadResponse, ReadStage, SonarOperation, protocol_failure, scope_unresolved,
+    ReadStage, SonarOperation, SonarResponse, protocol_failure, scope_unresolved,
 };
 use agent_access_provider::{ProviderError, ProviderResult};
 use serde_json::{Map, Value, json};
@@ -14,7 +14,6 @@ const IMPACTS_MAX: usize = 3;
 // Size of COMPONENTS.KEE and the two RULES key columns plus the ':' separator.
 const COMPONENT_KEY_MAX: usize = 1000;
 const RULE_KEY_MAX: usize = 456;
-const SUPPORTED_TRANSITIONS: [&str; 3] = ["accept", "falsepositive", "reopen"];
 
 pub(crate) async fn view_issue(
     operation: &SonarOperation<'_>,
@@ -41,7 +40,7 @@ pub(crate) async fn lookup_issue<T>(
     locator: &IssueLocator<'_>,
     include_transitions: bool,
     project_result: impl FnOnce(IssueRecord<'_>) -> Result<T, ProviderError>,
-) -> Result<ReadResponse<T>, ProviderError> {
+) -> Result<SonarResponse<T>, ProviderError> {
     verify_project(operation, locator.project_key, ProjectRef::Main).await?;
     let mut query = vec![
         ("components", locator.project_key),
@@ -157,8 +156,8 @@ impl<'a> IssueRecord<'a> {
         if end < message.len() {
             result.insert("messageTruncated".into(), json!(true));
         }
-        if let Some(value) = self.fields.get("issueStatus") {
-            result.insert("status".into(), json!(classification(value)?));
+        if let Some(status) = self.status()? {
+            result.insert("status".into(), json!(status));
         }
         for (upstream, output) in [("creationDate", "createdAt"), ("updateDate", "updatedAt")] {
             if let Some(value) = self.fields.get(upstream) {
@@ -200,6 +199,13 @@ impl<'a> IssueRecord<'a> {
         Ok(result.into())
     }
 
+    pub(crate) fn status(&self) -> Result<Option<&str>, ProviderError> {
+        self.fields
+            .get("issueStatus")
+            .map(classification)
+            .transpose()
+    }
+
     pub(crate) fn supported_transitions(&self) -> Result<Vec<&'static str>, ProviderError> {
         let Some(transitions) = self.fields.get("transitions") else {
             return Ok(Vec::new());
@@ -208,8 +214,9 @@ impl<'a> IssueRecord<'a> {
         if transitions.iter().any(|transition| !transition.is_string()) {
             return Err(invalid_issue());
         }
-        Ok(SUPPORTED_TRANSITIONS
+        Ok(IssueTransition::SUPPORTED
             .into_iter()
+            .map(IssueTransition::key)
             .filter(|key| transitions.iter().any(|value| value.as_str() == Some(*key)))
             .collect())
     }

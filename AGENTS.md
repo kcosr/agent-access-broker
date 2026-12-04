@@ -1124,7 +1124,8 @@ synthetic HTTP responses to test project grants, project proof, and metadata
 projection through the real CLI, HTTP, and stdio MCP. It checks pull request
 reads, MQR issue projection, ownership and ref denials, search continuation,
 OpenAPI projection, upstream failure mapping, and configuration reload refusal
-when a grant lacks its service credential.
+when a grant lacks its service credential. Write cases cover separate action
+grants, preflight ownership and transition checks, and response receipts.
 
 The command import smoke (`command_import_smoke.rs`) is included in `cargo
 test`; it imports the reference command through the real `agent-access`
@@ -1333,7 +1334,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 - `crates/agent-access-cloudbees-ci`: the CloudBees CI backend; `listing` owns
   bounded recursive live inventory and confidential traversal continuations.
 - `crates/agent-access-sonarqube`: the SonarQube Server backend, project and
-  issue verification, read projections, and search continuation.
+  issue verification, read projections, search continuation, issue comments,
+  and issue transitions.
 - `crates/agent-access-gmail`: Gmail actions, bounded mail projection and the Google OAuth dialect.
 - `crates/agent-access-mcp-upstream`: generic imported MCP HTTP discovery and
   single-attempt execution over the host transport with the pinned SDK. Its
@@ -1574,7 +1576,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   job/build/Pipeline/test reads, log/report/artifact downloads, queue inspection,
   and trigger actions.
 - `docs/providers-sonarqube.md`: SonarQube Server configuration, project grants,
-  project verification, scoped reads, and issue search.
+  project verification, scoped reads and search, and issue writes and receipts.
 - `docs/providers-gitlab-rest.md`: GitLab REST project, issue, merge-request,
   note, discussion, branch, file, commit, pipeline, and job behavior.
 - `docs/git-http-gateway.md`: Git smart HTTP gateway behavior for

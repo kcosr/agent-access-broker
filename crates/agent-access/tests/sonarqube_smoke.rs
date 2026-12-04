@@ -19,6 +19,8 @@ use wiremock::{
 mod list_mcp;
 #[path = "sonarqube_smoke/reads.rs"]
 mod reads;
+#[path = "sonarqube_smoke/writes.rs"]
+mod writes;
 
 const SONAR_TOKEN: &str = "sonarqube-fixture-user-token";
 const CALLER_HEADER: &str = "X-Agent-Access-Identity-Token";

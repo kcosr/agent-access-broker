@@ -6,13 +6,17 @@
       "maxLength": 400,
       "description": "Exact project key"
     },
+    "issueKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Exact issue key"
+    },
     "issue": {
       "type": "object",
       "properties": {
         "issueKey": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+          "$ref": "#/definitions/issueKey"
         },
         "projectKey": {
           "$ref": "#/definitions/projectKey"
@@ -314,6 +318,78 @@
           "projectKey",
           "issues",
           "windowLimited"
+        ]
+      }
+    },
+    "issue.comment.add": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "issueKey": {
+            "$ref": "#/definitions/issueKey"
+          },
+          "mutationStatus": {
+            "const": "applied_unverified"
+          },
+          "retrySafe": {
+            "const": false
+          },
+          "verificationStage": {
+            "const": "mutation_response"
+          },
+          "safeLocators": {
+            "type": "object",
+            "properties": {
+              "projectKey": {
+                "$ref": "#/definitions/projectKey"
+              },
+              "issueKey": {
+                "$ref": "#/definitions/issueKey"
+              }
+            },
+            "required": ["projectKey", "issueKey"]
+          }
+        },
+        "required": [
+          "projectKey",
+          "issueKey",
+          "mutationStatus",
+          "retrySafe",
+          "verificationStage",
+          "safeLocators"
+        ]
+      }
+    },
+    "issue.transition.apply": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "issueKey": {
+            "$ref": "#/definitions/issueKey"
+          },
+          "status": {
+            "enum": ["ACCEPTED", "FALSE_POSITIVE", "OPEN"],
+            "description": "Verified SonarQube destination status"
+          },
+          "mutationStatus": {
+            "const": "applied"
+          },
+          "retrySafe": {
+            "const": false
+          }
+        },
+        "required": [
+          "projectKey",
+          "issueKey",
+          "status",
+          "mutationStatus",
+          "retrySafe"
         ]
       }
     }

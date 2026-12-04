@@ -1,11 +1,11 @@
 use super::*;
 
-const ISSUE_SEARCH_PATH: &str = "/sonarqube/api/issues/search";
+pub(super) const ISSUE_SEARCH_PATH: &str = "/sonarqube/api/issues/search";
 const GATE_PATH: &str = "/sonarqube/api/qualitygates/project_status";
 const MEASURES_PATH: &str = "/sonarqube/api/measures/component";
-const PR: &str = "42";
+pub(super) const PR: &str = "42";
 const OTHER_PR: &str = "43";
-const FOREIGN_PROJECT: &str = "Private:Foreign-project";
+pub(super) const FOREIGN_PROJECT: &str = "Private:Foreign-project";
 const PRIVATE_FIELD: &str = "PRIVATE_UNPROJECTED_SONAR_DATA";
 const CURSOR_PROJECTS: &str = "cursor-token-projects";
 
@@ -19,7 +19,7 @@ fn sonar_read(route: &str, query: &[(&str, &str)]) -> MockBuilder {
     builder
 }
 
-fn assert_read(request: &Request, route: &str, query: &[(&str, &str)]) {
+pub(super) fn assert_read(request: &Request, route: &str, query: &[(&str, &str)]) {
     assert_eq!(request.method.as_str(), "GET");
     assert_eq!(request.url.path(), route);
     assert_eq!(
@@ -38,7 +38,11 @@ fn assert_read(request: &Request, route: &str, query: &[(&str, &str)]) {
     assert_eq!(actual, expected);
 }
 
-async fn mount_project(fixture: &SonarFixture, project: &str, pull_request: Option<&str>) {
+pub(super) async fn mount_project(
+    fixture: &SonarFixture,
+    project: &str,
+    pull_request: Option<&str>,
+) {
     let mut query = vec![("component", project)];
     let mut body = project_show(project);
     if let Some(pull_request) = pull_request {
@@ -51,7 +55,7 @@ async fn mount_project(fixture: &SonarFixture, project: &str, pull_request: Opti
         .await;
 }
 
-fn issue(project: &str, key: &str, pull_request: Option<&str>) -> Value {
+pub(super) fn issue(project: &str, key: &str, pull_request: Option<&str>) -> Value {
     let mut issue = json!({
         "key": key,
         "project": project,
@@ -77,7 +81,7 @@ fn issue(project: &str, key: &str, pull_request: Option<&str>) -> Value {
     issue
 }
 
-fn page_result(index: u64, size: u64, total: u64, items: Vec<Value>) -> Value {
+pub(super) fn page_result(index: u64, size: u64, total: u64, items: Vec<Value>) -> Value {
     json!({
         "paging": {"pageIndex": index, "pageSize": size, "total": total},
         "issues": items,
@@ -106,18 +110,18 @@ fn page_query<'a>(
     query
 }
 
-async fn mount_page(fixture: &SonarFixture, query: &[(&str, &str)], body: Value) {
+pub(super) async fn mount_page(fixture: &SonarFixture, query: &[(&str, &str)], body: Value) {
     sonar_read(ISSUE_SEARCH_PATH, query)
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
         .mount(&fixture.server)
         .await;
 }
 
-fn config(fixture: &SonarFixture) -> toml::Value {
+pub(super) fn config(fixture: &SonarFixture) -> toml::Value {
     toml::from_str(&std::fs::read_to_string(fixture.broker.config_path()).unwrap()).unwrap()
 }
 
-async fn reload(fixture: &SonarFixture, document: &toml::Value) {
+pub(super) async fn reload(fixture: &SonarFixture, document: &toml::Value) {
     fixture
         .broker
         .rewrite_config(toml::to_string(document).unwrap())
