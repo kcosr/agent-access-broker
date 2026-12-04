@@ -160,10 +160,14 @@ on every page, then requires every returned issue to belong to that scope.
 A verification failure denies the entire page, including its continuation.
 
 Pass `nextCursor` as `cursor` with the same project, ref, filters, and page size,
-including after short or empty pages. The cursor is bound to the caller,
-execution context, and upstream configuration. It expires 15 minutes after
-the first request. Broker reloads and restarts invalidate it. If a cursor
+including after short or empty pages. The encrypted cursor binds the caller,
+action, execution context, credential mode and kind, Server base URL, and
+search inputs. All pages share the 15-minute deadline set on the first page.
+The cursor belongs to the issuing Broker instance and its current runtime
+generation. Multi-instance deployments need session affinity for pagination.
+A different instance, reload, or restart makes the cursor invalid. If a cursor
 returns `input_invalid`, start a fresh search by omitting `cursor`.
+
 `windowLimited: true` marks the final reachable page when matches exceed the
 10,000-result window. Start a fresh search with narrower filters to reach more
 matches. Index changes can affect which issues appear on each page.

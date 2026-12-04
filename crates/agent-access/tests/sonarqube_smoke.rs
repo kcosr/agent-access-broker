@@ -1,7 +1,12 @@
 //! Production Broker admission and HTTP transport against a synthetic SonarQube Server.
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
-use agent_access_core::EXECUTION_CONTEXT_HEADER;
+use agent_access_core::{
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    ConfiguredExecutionContexts, EXECUTION_CONTEXT_HEADER, ManagedResourceCatalog, ManagedStore,
+    ManagedStoreConfig, ManagedStoreOpenMode, PolicyConfig, PrincipalRole, PrincipalWriteRequest,
+};
 use agent_access_provider::REQUEST_ID_HEADER;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
 use serde_json::{Value, json};
 use std::process::Command;
@@ -36,6 +41,13 @@ struct SonarFixture {
 
 impl SonarFixture {
     async fn start(actions: &[&str]) -> Self {
+        Self::start_configured(actions, |_, _| ()).await.0
+    }
+
+    async fn start_configured<T>(
+        actions: &[&str],
+        configure: impl FnOnce(&FixtureDir, &mut toml::Value) -> T,
+    ) -> (Self, T) {
         let server = MockServer::start().await;
         let application = IsolatedBroker::new(
             agent_access_broker::composition().unwrap(),
@@ -153,16 +165,31 @@ path = {audit}
             spool = toml_string(directory.join("upload-spool").display()),
             audit = toml_string(directory.join("audit.jsonl").display()),
         );
+        let mut document: toml::Value = toml::from_str(&document).unwrap();
+        let configured = configure(directory, &mut document);
         let broker = application
-            .config_document(document)
+            .config_document(toml::to_string(&document).unwrap())
             .start()
             .await
             .unwrap_or_else(|error| panic!("{error:#}"));
-        Self {
-            server,
-            broker,
-            client: Client::builder().no_proxy().build().unwrap(),
-        }
+        (
+            Self {
+                server,
+                broker,
+                client: Client::builder().no_proxy().build().unwrap(),
+            },
+            configured,
+        )
+    }
+
+    fn request(&self, action: &str, inputs: Value) -> RequestBuilder {
+        self.client
+            .post(format!(
+                "{}/v1/invoke/sonarqube/{action}",
+                self.broker.public_url()
+            ))
+            .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .json(&json!({"inputs": inputs}))
     }
 
     fn invocation(
@@ -172,15 +199,7 @@ path = {audit}
         action: &str,
         inputs: Value,
     ) -> RequestBuilder {
-        let request = self
-            .client
-            .post(format!(
-                "{}/v1/invoke/sonarqube/{action}",
-                self.broker.public_url()
-            ))
-            .header(CALLER_HEADER, caller)
-            .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
-            .json(&json!({"inputs": inputs}));
+        let request = self.request(action, inputs).header(CALLER_HEADER, caller);
         if context == "default" {
             request
         } else {
@@ -208,6 +227,21 @@ path = {audit}
         (response.status(), response.json().await.unwrap())
     }
 
+    async fn invoke_with_broker_token(
+        &self,
+        token: &str,
+        action: &str,
+        inputs: Value,
+    ) -> (StatusCode, Value) {
+        let response = self
+            .request(action, inputs)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.json().await.unwrap())
+    }
+
     async fn requests(&self) -> Vec<Request> {
         self.server.received_requests().await.unwrap()
     }
@@ -225,6 +259,115 @@ fn toml_string(value: impl std::fmt::Display) -> String {
 fn secret_ref(directory: &FixtureDir, name: &str, value: &str) -> String {
     let path = directory.secret_file(name, value).unwrap();
     toml_string(format!("file:{}", path.display()))
+}
+
+fn issue_fixture_tokens<const N: usize>(
+    directory: &FixtureDir,
+    config: &mut toml::Value,
+    principal: &str,
+    tokens: [(&str, Value); N],
+) -> [String; N] {
+    let hash_key = directory
+        .secret_file("token-hash-key", URL_SAFE_NO_PAD.encode([41_u8; 32]))
+        .unwrap();
+    let encryption_key = directory
+        .secret_file("encryption-key", URL_SAFE_NO_PAD.encode([42_u8; 32]))
+        .unwrap();
+    let hash_ref = format!("file:{}", hash_key.display());
+    let store_config = ManagedStoreConfig {
+        kind: "sqlite".into(),
+        path: directory.join("broker-tokens.sqlite").display().to_string(),
+        auto_migrate: true,
+        require_registered_principal_for_invocation: true,
+    };
+
+    config["identity"]["authority"] = "managed".into();
+    config["identity"]["sources"] = toml::Value::try_from(json!([{
+        "name": "broker-tokens",
+        "type": "broker_tokens",
+        "header": "Authorization",
+        "scheme": "Bearer"
+    }]))
+    .unwrap();
+    let subject = format!("user:{principal}");
+    config["policy"]["grants"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|grant| grant["subjects"][0].as_str() == Some(subject.as_str()));
+    for (name, value) in [
+        (
+            "managed_store",
+            json!({
+                "type": store_config.kind,
+                "path": store_config.path,
+                "auto_migrate": store_config.auto_migrate,
+                "require_registered_principal_for_invocation":
+                    store_config.require_registered_principal_for_invocation
+            }),
+        ),
+        ("broker_tokens", json!({"hash_key_ref": hash_ref})),
+        (
+            "credential_encryption",
+            json!({
+                "active_key": "fixture",
+                "keys": [{"id": "fixture", "provider": "file", "path": encryption_key}]
+            }),
+        ),
+    ] {
+        config
+            .as_table_mut()
+            .unwrap()
+            .insert(name.into(), toml::Value::try_from(value).unwrap());
+    }
+
+    let policy: PolicyConfig = config["policy"].clone().try_into().unwrap();
+    let catalog = ManagedResourceCatalog {
+        resources: policy.resources,
+        resource_groups: policy.resource_groups,
+        ..Default::default()
+    };
+    let contexts = config["execution_context"].clone().try_into().unwrap();
+    let contexts = ConfiguredExecutionContexts::from_config(Some(&contexts)).unwrap();
+    let store =
+        ManagedStore::open(&store_config, &contexts, ManagedStoreOpenMode::Startup).unwrap();
+    store
+        .create_principal(
+            PrincipalWriteRequest {
+                agent_token_issuance: Default::default(),
+                principal_id: principal.into(),
+                kind: "user".into(),
+                role: PrincipalRole::User,
+                display_name: None,
+                email: None,
+                external_subject: None,
+                self_service_enabled: None,
+                created_by: "test".into(),
+            },
+            &contexts,
+        )
+        .unwrap();
+    let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
+        hash_key_ref: hash_ref,
+        ..Default::default()
+    })
+    .unwrap();
+    tokens.map(|(name, scopes)| {
+        store
+            .issue_broker_token_with_catalog(
+                &hasher,
+                BrokerTokenIssueRequest {
+                    principal_id: principal.into(),
+                    name: name.into(),
+                    token_class: BrokerTokenClass::AgentInvoke,
+                    scopes,
+                    expires_at: None,
+                    created_by: "test".into(),
+                },
+                Some(&catalog),
+            )
+            .unwrap()
+            .token
+    })
 }
 
 fn project_show(project_key: &str) -> Value {

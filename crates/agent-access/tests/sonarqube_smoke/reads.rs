@@ -7,6 +7,7 @@ const PR: &str = "42";
 const OTHER_PR: &str = "43";
 const FOREIGN_PROJECT: &str = "Private:Foreign-project";
 const PRIVATE_FIELD: &str = "PRIVATE_UNPROJECTED_SONAR_DATA";
+const CURSOR_PROJECTS: &str = "cursor-token-projects";
 
 fn sonar_read(route: &str, query: &[(&str, &str)]) -> MockBuilder {
     let mut builder = Mock::given(method("GET"))
@@ -562,4 +563,124 @@ async fn issue_cursor_is_bound_to_authorized_inputs_and_reauthorized_on_every_pa
     audit.require_action("sonarqube", "issue.search");
     assert!(!audit.text().contains(cursor));
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn issue_cursor_continuation_enforces_current_broker_token_resources() {
+    let (fixture, [original, equivalent, narrowed]) =
+        SonarFixture::start_configured(&["issue.search"], |directory, document| {
+            document["policy"]["resource_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(
+                    toml::Value::try_from(json!({
+                        "id": CURSOR_PROJECTS,
+                        "name": "Cursor token projects",
+                        "included_resource_ids": ["all-projects"],
+                        "excluded_resource_ids": []
+                    }))
+                    .unwrap(),
+                );
+            let scopes = |group| {
+                json!({
+                    "readOnly": false,
+                    "allowedServices": ["sonarqube"],
+                    "allowedExecutionContexts": ["default"],
+                    "serviceRestrictions": {
+                        "sonarqube": {
+                            "actions": ["issue.search"],
+                            "resources": {"resourceGroupIds": [group]}
+                        }
+                    }
+                })
+            };
+            issue_fixture_tokens(
+                directory,
+                document,
+                "all-agent",
+                [
+                    ("Original cursor token", scopes(CURSOR_PROJECTS)),
+                    ("Equivalent cursor token", scopes(CURSOR_PROJECTS)),
+                    ("Narrower cursor token", scopes("projects-except-payments")),
+                ],
+            )
+        })
+        .await;
+
+    mount_project(&fixture, FIRST_PROJECT, Some(PR)).await;
+    let first = page_query(FIRST_PROJECT, Some(PR), "1", "1");
+    let second = page_query(FIRST_PROJECT, Some(PR), "2", "1");
+    mount_page(
+        &fixture,
+        &first,
+        page_result(1, 1, 2, vec![issue(FIRST_PROJECT, "page-one", Some(PR))]),
+    )
+    .await;
+    mount_page(
+        &fixture,
+        &second,
+        page_result(2, 1, 2, vec![issue(FIRST_PROJECT, "page-two", Some(PR))]),
+    )
+    .await;
+    let generation = fixture.broker.config_generation();
+    let mut inputs = json!({"projectKey": FIRST_PROJECT, "pullRequest": PR, "pageSize": 1});
+    let (status, response) = fixture
+        .invoke_with_broker_token(&original, "issue.search", inputs.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["result"]["issues"][0]["issueKey"], "page-one");
+    inputs["cursor"] = json!(response["result"]["nextCursor"].as_str().unwrap());
+    assert_eq!(fixture.requests().await.len(), 2);
+
+    let (status, response) = fixture
+        .invoke_with_broker_token(&narrowed, "issue.search", inputs.clone())
+        .await;
+    assert_token_resource_denial(status, &response);
+    assert_eq!(fixture.requests().await.len(), 2);
+
+    let (status, response) = fixture
+        .invoke_with_broker_token(&equivalent, "issue.search", inputs.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["result"]["issues"][0]["issueKey"], "page-two");
+    assert!(response["result"].get("nextCursor").is_none(), "{response}");
+    assert_eq!(fixture.broker.config_generation(), generation);
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 4);
+    let root = [("component", FIRST_PROJECT), ("pullRequest", PR)];
+    assert_read(&requests[0], SHOW_PATH, &root);
+    assert_read(&requests[1], ISSUE_SEARCH_PATH, &first);
+    assert_read(&requests[2], SHOW_PATH, &root);
+    assert_read(&requests[3], ISSUE_SEARCH_PATH, &second);
+
+    // The original token's group ID stays fixed, but its live membership narrows.
+    let mut document = config(&fixture);
+    let group = document["policy"]["resource_groups"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|group| group["id"].as_str() == Some(CURSOR_PROJECTS))
+        .unwrap();
+    group["excluded_resource_ids"] = toml::Value::try_from(["payments"]).unwrap();
+    reload(&fixture, &document).await;
+    assert!(fixture.broker.config_generation() > generation);
+    let (status, response) = fixture
+        .invoke_with_broker_token(&original, "issue.search", inputs)
+        .await;
+    assert_token_resource_denial(status, &response);
+    assert_eq!(fixture.requests().await.len(), 4);
+    fixture.stop().await;
+}
+
+fn assert_token_resource_denial(status: StatusCode, response: &Value) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    assert_eq!(
+        response["reasonCode"], "service_action_denied",
+        "{response}"
+    );
+    assert_eq!(
+        response["reason"], "broker token is not allowed to invoke the resolved resource",
+        "{response}"
+    );
+    assert!(response.get("result").is_none(), "{response}");
 }

@@ -1,3 +1,6 @@
+mod read_failures;
+mod read_pages;
+
 use super::*;
 use agent_access_provider::deps::toml::de::ValueDeserializer;
 use agent_access_provider::test_support::{
