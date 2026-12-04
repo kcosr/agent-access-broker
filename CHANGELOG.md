@@ -292,6 +292,7 @@ All notable changes to this project are documented in this file.
   and searches paginate within one project. Separate write grants allow issue
   comments and the `accept`, `falsepositive`, and `reopen` transitions. See
   [SonarQube setup](docs/providers-sonarqube.md).
+  ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
 
 - **Registered applications can mint short-lived access keys and inspect or
   revoke their own keys and Broker tokens.** Registration `access_key_types`
