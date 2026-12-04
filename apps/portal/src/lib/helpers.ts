@@ -16,7 +16,7 @@ import type {
   PolicyValidationMessage,
   Session,
 } from "../types";
-import type { BadgeTone, ModalState, PolicyGrantDraft, PolicySubjectKind } from "../app-types";
+import type { ModalState, PolicyGrantDraft, PolicySubjectKind } from "../app-types";
 
 export const GENERATED_PASSWORD_LENGTH = 24;
 export const GENERATED_PASSWORD_GROUPS = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%^&*_-+="] as const;
@@ -182,14 +182,6 @@ export function credentialStatus(credential?: CredentialState | null) {
 /** The toast after a verification: a service without upstream verification checks the credential locally only. */
 export function credentialVerifiedMessage(status: CredentialState["verificationStatus"]) {
   return status === "local_verified" ? "Credential checked locally; the service does not verify it upstream" : "Credential verified";
-}
-
-export function credentialTone(credential?: CredentialState | null): BadgeTone {
-  if (!credential) return "neutral";
-  if (credential.status !== "active") return "neutral";
-  if (credential.verificationStatus === "verification_failed") return "danger";
-  if (credential.verificationStatus === "upstream_verified" || credential.verificationStatus === "local_verified") return "success";
-  return "warning";
 }
 
 export function splitCommaValues(value: string) {

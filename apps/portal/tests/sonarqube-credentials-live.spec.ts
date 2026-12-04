@@ -205,8 +205,12 @@ test("a user saves a SonarQube token and uses it for a granted project read", as
   await expect(tabs.getByRole("link", { name: "Credentials", exact: true })).toBeVisible();
   await tabs.getByRole("link", { name: "Access", exact: true }).click();
   const access = page.getByRole("main", { name: "Access", exact: true });
-  await expect(access.getByRole("table", { name: "Access", exact: true })).toContainText("SonarQube");
+  const accessTable = access.getByRole("table", { name: "Access", exact: true });
+  await expect(accessTable).toContainText("SonarQube");
   await expect(access.getByText(/credentials? (is|are) not verified/)).toHaveCount(0);
+  await accessTable.getByRole("link", { name: "project.view", exact: true }).click();
+  const accessDrawer = page.getByRole("complementary", { name: "project.view on SonarQube", exact: true });
+  await expect(accessDrawer.getByText("Not verified", { exact: true })).toHaveClass(/\bwb-tone-neutral\b/);
   expect(requests).toEqual([]);
 
   const stored = await manage<CredentialList>(page, session, "/v1/credentials");

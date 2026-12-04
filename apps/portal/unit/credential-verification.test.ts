@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { ConnectionConsumer, ConnectionCredential } from "../src/types";
-import { credentialNeedsAttention, directVerificationConsumers, repositoryConsumers } from "../src/lib/credentials";
+import { credentialNeedsAttention, credentialTone, directVerificationConsumers, repositoryConsumers } from "../src/lib/credentials";
 
 const gateway: ConnectionConsumer = { service: "inventory", displayName: "Inventory gateway", credentialVerificationSupported: false, credentialVerificationInputs: [] };
 const git: ConnectionConsumer = { service: "git", displayName: "Git", credentialVerificationSupported: true, credentialVerificationInputs: ["repository"] };
@@ -48,5 +48,12 @@ describe("credential verification eligibility", () => {
   test("a failed check needs attention even when verification is now unavailable", () => {
     const credential = { ...saved, verificationStatus: "verification_failed" };
     expect(credentialNeedsAttention({ credential, consumers: [gateway] })).toBe(true);
+  });
+
+  test("badges use neutral tone for an unchecked token without a portal check", () => {
+    expect(credentialTone({ credential: saved, consumers: [gateway] })).toBe("neutral");
+    expect(credentialTone({ credential: saved, consumers: [rest] })).toBe("warning");
+    expect(credentialTone({ credential: { ...saved, verificationStatus: "verification_failed" }, consumers: [gateway] })).toBe("danger");
+    expect(credentialTone({ credential: { ...saved, verificationStatus: "upstream_verified" }, consumers: [rest] })).toBe("success");
   });
 });

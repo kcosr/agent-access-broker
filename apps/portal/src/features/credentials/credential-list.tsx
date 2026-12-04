@@ -8,12 +8,13 @@ import { canWriteSubject } from "../../lib/capabilities";
 import { useSession } from "../../app/session";
 import { useEffect, useMemo, useState } from "react";
 import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialMetadata, CredentialTarget, CredentialTokenProfile, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
-import { credentialStatus, credentialTone, errorMessage } from "../../lib/helpers";
+import { credentialStatus, errorMessage } from "../../lib/helpers";
 import {
   chosenTokenType,
   connectionTokenType,
   consumerSummary,
   credentialNeedsAttention,
+  credentialTone,
   initialTokenType,
   oauthRowKey,
   repositoryConsumers,
@@ -122,8 +123,7 @@ function rowState(row: CredentialRow): { label: string; tone: Tone; quiet: boole
   switch (row.kind) {
     case "token": {
       const label = credentialStatus(row.connection.credential);
-      const tone = label === "Not verified" && !credentialNeedsAttention(row.connection) ? "neutral" : credentialTone(row.connection.credential);
-      return { label, tone, quiet: label === "Upstream verified" || label === "Local verified" };
+      return { label, tone: credentialTone(row.connection), quiet: label === "Upstream verified" || label === "Local verified" };
     }
     case "unavailable":
       return { label: "Unavailable", tone: "neutral", quiet: false };

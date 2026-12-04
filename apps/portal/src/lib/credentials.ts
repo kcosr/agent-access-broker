@@ -2,6 +2,7 @@
 // connections (one credential slot several services consume), the token types
 // they accept and the token form's choice among them, its stored rows the
 // configuration no longer selects, and the wording that names consumers.
+import type { BadgeTone } from "../app-types";
 import type { ConnectionConsumer, CredentialConnection, CredentialList, CredentialTokenProfile } from "../types";
 import { plural } from "../workbench";
 import { credentialStatus } from "./helpers";
@@ -41,6 +42,15 @@ export function credentialNeedsAttention({ credential, consumers }: Pick<Credent
   const status = credentialStatus(credential);
   return status === "Verification failed" ||
     (status === "Not verified" && (directVerificationConsumers(consumers).length > 0 || repositoryConsumers(consumers).length > 0));
+}
+
+/** Unchecked tokens without a portal check use the neutral status tone. */
+export function credentialTone(connection: Pick<CredentialConnection, "credential" | "consumers">): BadgeTone {
+  const { credential } = connection;
+  if (credential?.status !== "active") return "neutral";
+  if (credential.verificationStatus === "verification_failed") return "danger";
+  if (credential.verificationStatus === "upstream_verified" || credential.verificationStatus === "local_verified") return "success";
+  return credentialNeedsAttention(connection) ? "warning" : "neutral";
 }
 
 /** A token type (profile) as the portal names it: its label, else its profile ID. */
