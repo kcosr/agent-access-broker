@@ -1,4 +1,4 @@
-use crate::{COMPONENT_ROUTE, SERVICE};
+use crate::{COMPONENT_ROUTE, ISSUE_SEARCH_ROUTE, MEASURE_ROUTE, QUALITY_GATE_ROUTE, SERVICE};
 use agent_access_provider::deps::http::Method;
 use agent_access_provider::deps::reqwest::Response;
 use agent_access_provider::deps::url::Url;
@@ -25,62 +25,134 @@ impl SonarUpstream {
         }
     }
 
-    pub(crate) fn egress_route(&self) -> &EgressRoute {
-        self.client.egress_route()
+    pub(crate) fn operation<'a>(
+        &'a self,
+        authorization: &'a UpstreamAuthorization,
+        max_requests: u32,
+    ) -> SonarOperation<'a> {
+        SonarOperation {
+            upstream: self,
+            authorization,
+            budget: UpstreamRequestBudget::new(max_requests),
+        }
+    }
+}
+
+/// The credential and request budget of one admitted operation.
+pub(crate) struct SonarOperation<'a> {
+    upstream: &'a SonarUpstream,
+    authorization: &'a UpstreamAuthorization,
+    budget: UpstreamRequestBudget,
+}
+
+impl SonarOperation<'_> {
+    pub(crate) fn base(&self) -> &Url {
+        self.upstream.client.base()
     }
 
-    pub(crate) async fn get_project(
+    pub(crate) fn egress_route(&self) -> &EgressRoute {
+        self.upstream.client.egress_route()
+    }
+
+    pub(crate) async fn get<T>(
         &self,
-        project_key: &str,
-        authorization: &UpstreamAuthorization,
-        budget: &UpstreamRequestBudget,
-        project_result: impl FnOnce(&Value) -> Result<ProviderResult, ProviderError>,
-    ) -> Result<ProviderResult, ProviderError> {
-        let url = endpoint(self.client.base(), COMPONENT_ROUTE)
-            .ok_or_else(|| protocol_failure("The SonarQube project endpoint is invalid"))?;
-        let request = self
-            .client
+        stage: ReadStage,
+        query: &[(&str, &str)],
+        validate: impl FnOnce(&Value) -> Result<T, ProviderError>,
+    ) -> Result<ReadResponse<T>, ProviderError> {
+        let client = &self.upstream.client;
+        let url = endpoint(client.base(), stage.path())
+            .ok_or_else(|| protocol_failure("The SonarQube endpoint is invalid"))?;
+        let request = client
             .request(Method::GET, url)
             .header("Accept", "application/json")
-            .query(&[("component", project_key)]);
+            .query(query);
         let started = Instant::now();
-        let mut response = self
-            .client
+        let mut response = client
             .send(
                 request,
-                UpstreamCall::new("components.show")
-                    .with_authorization(authorization)
-                    .with_request_budget(budget),
+                UpstreamCall::new(stage.operation())
+                    .with_authorization(self.authorization)
+                    .with_request_budget(&self.budget),
             )
             .await
             .map_err(request_failure)?;
         let status = response.status().as_u16();
         let trace = take_upstream_trace(&mut response);
-        let result = match project_status_failure(&response) {
+        let result = match status_failure(stage, &response) {
             Some(error) => Err(error),
-            None => read_bounded_body(response, self.max_response_bytes, None)
+            None => read_bounded_body(response, self.upstream.max_response_bytes, None)
                 .await
                 .map_err(body_failure)
                 .and_then(|body| {
-                    let decoded = serde_json::from_slice(&body).map_err(|_| {
-                        protocol_failure("SonarQube returned invalid JSON for the project")
-                    })?;
-                    project_result(&decoded)
+                    let decoded = serde_json::from_slice(&body)
+                        .map_err(|_| protocol_failure("SonarQube returned invalid JSON"))?;
+                    validate(&decoded)
                 }),
         };
         if let Some(trace) = trace {
             trace.complete(result.as_ref().err().map(ProviderError::reason_code));
         }
-        let duration_ms = Some(started.elapsed().as_millis() as u64);
+        let duration_ms = started.elapsed().as_millis() as u64;
         result
-            .map(|result| result.with_upstream(Some(status), duration_ms))
+            .map(|value| ReadResponse {
+                value,
+                status,
+                duration_ms,
+            })
             .map_err(|error| {
                 if error.reason_code() == ReasonCode::ScopeUnresolved {
                     error
                 } else {
-                    error.with_upstream(Some(status), duration_ms)
+                    error.with_upstream(Some(status), Some(duration_ms))
                 }
             })
+    }
+}
+
+pub(crate) struct ReadResponse<T> {
+    value: T,
+    status: u16,
+    duration_ms: u64,
+}
+
+impl<T> ReadResponse<T> {
+    pub(crate) fn into_value(self) -> T {
+        self.value
+    }
+
+    pub(crate) fn into_result(self, project: impl FnOnce(T) -> ProviderResult) -> ProviderResult {
+        project(self.value).with_upstream(Some(self.status), Some(self.duration_ms))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadStage {
+    ProjectProof,
+    QualityGate,
+    Measures,
+    IssueLookup,
+    IssueSearch { has_created_from: bool },
+}
+
+impl ReadStage {
+    fn path(self) -> &'static str {
+        match self {
+            Self::ProjectProof => COMPONENT_ROUTE,
+            Self::QualityGate => QUALITY_GATE_ROUTE,
+            Self::Measures => MEASURE_ROUTE,
+            Self::IssueLookup | Self::IssueSearch { .. } => ISSUE_SEARCH_ROUTE,
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::ProjectProof => "components.show",
+            Self::QualityGate => "qualitygates.project_status",
+            Self::Measures => "measures.component",
+            Self::IssueLookup => "issues.lookup",
+            Self::IssueSearch { .. } => "issues.search",
+        }
     }
 }
 
@@ -105,22 +177,40 @@ pub(crate) fn protocol_failure(message: &'static str) -> ProviderError {
     ProviderError::error(ReasonCode::UpstreamProtocolFailed, message)
 }
 
-fn project_status_failure(response: &Response) -> Option<ProviderError> {
-    Some(match response.status().as_u16() {
-        200..=299 => return None,
-        400 | 403 | 404 => scope_unresolved(),
-        401 => ProviderError::deny(
+fn status_failure(stage: ReadStage, response: &Response) -> Option<ProviderError> {
+    Some(match (stage, response.status().as_u16()) {
+        (_, 200..=299) => return None,
+        (ReadStage::ProjectProof, 400 | 403 | 404) | (ReadStage::IssueLookup, 403 | 404) => {
+            scope_unresolved()
+        }
+        (ReadStage::IssueSearch { has_created_from }, 400) => ProviderError::deny(
+            ReasonCode::InputInvalid,
+            if has_created_from {
+                "SonarQube rejected the issue search. Check createdFrom against the SonarQube Server clock"
+            } else {
+                "SonarQube rejected the issue search filters"
+            },
+        ),
+        (_, 401) => ProviderError::deny(
             ReasonCode::UpstreamUnauthorized,
             "SonarQube rejected the Broker service credential",
         ),
-        429 => upstream_rate_limited(
+        (_, 403) => ProviderError::deny(
+            ReasonCode::UpstreamForbidden,
+            "SonarQube denied access to the requested resource",
+        ),
+        (_, 404) => ProviderError::deny(
+            ReasonCode::ResourceNotFound,
+            "SonarQube could not find the requested resource",
+        ),
+        (_, 429) => upstream_rate_limited(
             SERVICE,
             UpstreamRetryAfter::from_headers(response.headers()),
         ),
-        300..=399 => protocol_failure("SonarQube redirected the project request"),
+        (_, 300..=399) => protocol_failure("SonarQube redirected the request"),
         _ => ProviderError::error(
             ReasonCode::UpstreamFailed,
-            "SonarQube returned an error for the project request",
+            "SonarQube returned an error for the request",
         ),
     })
 }
@@ -129,7 +219,7 @@ fn request_failure(error: UpstreamError) -> ProviderError {
     if let UpstreamError::Authorization(error) = error {
         return *error;
     }
-    ProviderError::error(error.reason_code(), "The SonarQube project request failed")
+    ProviderError::error(error.reason_code(), "The SonarQube request failed")
 }
 
 fn body_failure(error: BodyReadError) -> ProviderError {
@@ -155,6 +245,13 @@ fn body_failure(error: BodyReadError) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::ProjectRef;
+    use crate::project::verify_project;
+    use agent_access_provider::test_support::{TestHost, bearer_credential, in_invocation_hook};
+    use agent_access_provider::{ClientProfile, EgressDeclaration, UpstreamClientSpec};
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn appends_fixed_route_to_the_instance_base() {
@@ -179,5 +276,49 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn operation_refuses_to_send_after_its_budget_is_exhausted() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/components/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "component": {"key": "sample", "qualifier": "TRK"},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let host = TestHost::default();
+        let base = Url::parse(&server.uri()).unwrap();
+        let allowed = [format!("{}/api/**", server.uri())];
+        let client = UpstreamClient::build(
+            UpstreamClientSpec::new(
+                "providers.sonarqube",
+                SERVICE,
+                &base,
+                EgressDeclaration::Ordinary(None),
+                &allowed,
+                ClientProfile::SingleAttempt,
+            ),
+            host.context().clients(),
+        )
+        .unwrap();
+        let upstream = SonarUpstream::new(client, 2048);
+        let authorization = bearer_credential("fixture-token").authorization();
+        let operation = upstream.operation(&authorization, 1);
+        in_invocation_hook(SERVICE, "project.view", async {
+            verify_project(&operation, "sample", ProjectRef::Main)
+                .await
+                .unwrap();
+            let error = verify_project(&operation, "sample", ProjectRef::Main)
+                .await
+                .err()
+                .expect("the second request must exceed the budget");
+            assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+            assert!(error.upstream_status.is_none());
+        })
+        .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

@@ -392,8 +392,13 @@ mod tests {
                 "agent-access-openapi-gateway",
                 "agent-access-openapi-gateway-import",
                 "agent-access-openapi-upstream",
+                "agent-access-sonarqube",
                 "agent-access-teams",
             ]
+        );
+        assert_eq!(
+            module(&status, "agent-access-sonarqube")["roles"],
+            json!([{"role": "native", "id": "sonarqube"}])
         );
         assert_eq!(
             module(&status, "agent-access-git-http")["roles"],

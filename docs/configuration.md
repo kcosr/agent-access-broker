@@ -2077,8 +2077,8 @@ an account with Browse on the private projects it serves.
 Register exact `sonarqube_project` resources by their case-sensitive project
 keys. A Broker grant can cover registered projects, groups with exclusions, or
 the explicit `all` selector. The provider verifies the exact project before
-returning metadata. `project.view` takes one `projectKey` and returns its
-project name and available last analysis time.
+returning data. Every action takes one `projectKey`. See the
+[SonarQube guide](providers-sonarqube.md#read-actions) for action inputs and outputs.
 
 ### `[providers.teams]`
 

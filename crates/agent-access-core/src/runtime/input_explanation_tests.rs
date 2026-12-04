@@ -1096,7 +1096,7 @@ fn native_documentation_preserves_every_spec_and_tool_projection() {
         );
     }
     assert_eq!(cases, native_schemas().len());
-    assert_eq!(unique.len(), 231);
+    assert_eq!(unique.len(), 235);
     println!(
         "largest native MCP action detail including HTTP framing reserve: {} bytes ({})",
         largest_detail.0, largest_detail.1
@@ -1456,6 +1456,49 @@ fn sonarqube_project_view_explains_inputs_with_the_shipped_schema() {
         assert_eq!(
             explain_project_view(inputs),
             format!("sonarqube.project.view inputs are invalid: {detail}")
+        );
+    }
+}
+
+#[test]
+fn sonarqube_read_actions_explain_invalid_inputs_with_shipped_schemas() {
+    let cases = native_schemas();
+    for (action, inputs, detail) in [
+        (
+            "quality_gate.view",
+            json!({"projectKey": "Payments", "pullRequest": 42}),
+            "inputs.pullRequest must be a string",
+        ),
+        (
+            "measure.list",
+            json!({"projectKey": "Payments", "metricKeys": ["coverage", "coverage"]}),
+            "inputs.metricKeys must not contain duplicate items",
+        ),
+        (
+            "issue.view",
+            json!({"projectKey": "Payments"}),
+            "inputs.issueKey is required",
+        ),
+        (
+            "issue.search",
+            json!({"projectKey": "Payments", "cursor": {"value": SECRET}}),
+            "inputs.cursor must be a string",
+        ),
+    ] {
+        let case = cases
+            .iter()
+            .find(|case| case.key() == ("default", "sonarqube", action))
+            .unwrap_or_else(|| panic!("missing shipped SonarQube {action} schema"));
+        let explained = explain(
+            &case.service,
+            &case.action.action,
+            &case.action.input_schema,
+            &inputs,
+            denial(),
+        );
+        assert_eq!(
+            explained.message,
+            format!("sonarqube.{action} inputs are invalid: {detail}")
         );
     }
 }

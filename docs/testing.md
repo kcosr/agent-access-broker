@@ -962,8 +962,10 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   SonarQube Server HTTP endpoint. It checks project grant admission before
   outbound requests, exact and all selectors, group exclusions, project
   proof denials, and metadata projection through the real CLI, HTTP, and stdio
-  MCP. It also checks OpenAPI projection, upstream failure mapping, and
-  configuration reload refusal when a grant lacks its service credential.
+  MCP. It also checks pull request reads, MQR issue projection, issue ownership
+  and ref denials, cursor binding and reauthorization, OpenAPI projection,
+  upstream failure mapping, and configuration reload refusal when a grant
+  lacks its service credential.
   Run it with
   `cargo test --locked -p agent-access --test sonarqube_smoke`.
 - `command_import_smoke.rs` imports the reference command through the real CLI

@@ -27,7 +27,7 @@ Built-in provider contracts:
 | [providers-confluence.md](providers-confluence.md) | Confluence live space listing, page, blog, draft, comment, attachment, CQL, URL locator, and attribution behavior. |
 | [providers-gitlab-rest.md](providers-gitlab-rest.md) | GitLab repository discovery/content search, uploads, project, issue, merge-request review, repository/CI, and project-webhook behavior. |
 | [providers-cloudbees-ci.md](providers-cloudbees-ci.md) | CloudBees CI live job listing, builds, Pipelines, logs, test reports, downloads, queue items, and parameterless triggers. |
-| [providers-sonarqube.md](providers-sonarqube.md) | SonarQube Server configuration, project grants, and project metadata. |
+| [providers-sonarqube.md](providers-sonarqube.md) | SonarQube Server configuration, project grants, and scoped reads. |
 
 Configurable broker surfaces:
 
@@ -67,7 +67,7 @@ create permission to invoke an action. For each integration:
 | Confluence | API token with username, or configured Atlassian bearer token; service/per-user, or per-user delegated Atlassian OAuth through the gateway, shared with Jira | Confluence spaces plus individual actions | [Confluence setup](providers-confluence.md#operator-setup) and [OAuth](providers-confluence.md#oauth-connections) |
 | GitLab REST | Bearer token; service/per-user, or per-user delegated GitLab OAuth | Canonical repositories plus individual actions | [GitLab setup](providers-gitlab-rest.md#operator-setup) |
 | CloudBees CI | Username/API token; service/per-user | Controller/job resources plus individual actions | [CloudBees setup](providers-cloudbees-ci.md#configuration) |
-| SonarQube Server | SonarQube User token in service mode | SonarQube projects and `project.view` | [SonarQube setup](providers-sonarqube.md#operator-setup) |
+| SonarQube Server | SonarQube User token in service mode | SonarQube projects and individual read actions | [SonarQube setup](providers-sonarqube.md#operator-setup) |
 | Gmail | Per-user delegated Google OAuth | Individual mailbox actions; no resource selection | [Gmail setup](providers-gmail.md#setup) |
 | Teams | Signed Workflow URL held in a private managed resource; service mode | Destination resources and `notification.send` | [Teams setup](providers-teams.md#operator-setup) |
 | Git HTTP | Gateway execution credential; service/per-user, or per-user delegated GitLab OAuth shared with GitLab REST | Canonical repositories and fetch/push actions | [Gateway configuration](configuration.md#gateways) and [Git setup](git-http-gateway.md#access-surfaces-and-examples) |
@@ -155,7 +155,7 @@ provider:
 | GitLab REST | `project.list` lists live authorized projects, including archived projects, using only pagination. It is independently grantable from `project.search` and object reads. `project.search` discovers/browses authorized upstream repositories. The six native `search.*` actions use the effective repository boundary; `project` is required when the configured selected/default engine lacks an instance route (basic code/commits/wiki/comments). `issue.search` and `merge_request.search` list/filter within one required project. |
 | Gmail | `message.search` already searches the connected user's mailbox without a resource selector. The provider has action-level grants and does not inject resource predicates into Gmail queries. |
 | CloudBees CI | Reads and log searches require a concrete controller/job, plus a build where applicable. All-job grants do not turn them into searches across jobs. |
-| SonarQube Server | `project.view` requires a concrete project key, including under all-project grants. |
+| SonarQube Server | `issue.search` requires one concrete `projectKey` even under an all-project grant. It accepts an optional branch or pull request key. |
 | Teams | Sends to one managed destination; no search action. |
 | Imported MCP/OpenAPI | Accepted upstream inputs remain authoritative. These adapters provide action-level authorization, not resource/query containment or automatic scope injection. |
 

@@ -2,7 +2,10 @@
 
 mod actions;
 mod documentation;
+mod issue;
 mod project;
+mod reads;
+mod search;
 mod upstream;
 
 #[cfg(test)]
@@ -10,26 +13,35 @@ mod provider_tests;
 
 use agent_access_provider::deps::{async_trait, url::Url};
 use agent_access_provider::{
-    BackendConfig, BackendRegistration, BuildContext, ClientProfile, CredentialDescriptor,
-    CredentialSource, EgressDeclaration, EgressProxyConfig, Provider, ProviderBuildError,
-    ProviderError, ProviderInvocation, ProviderResult, ReasonCode, ResourceScopeCapabilities,
-    ResourceScopes, ResourceSelector, ResourceType, ResourceTypeDescriptor, ScopeRequest,
-    ScopeResolution, ServiceDescriptor, StaticCredentialKind, UpstreamClient, UpstreamClientSpec,
-    ValidationContext, module_metadata, parse_backend_config, url_allowed_by_patterns,
-    validate_upstream_allowlist, validate_upstream_base_url,
+    BackendConfig, BackendRegistration, BuildContext, ClientProfile, ContinuationSigner,
+    CredentialDescriptor, CredentialSource, EgressDeclaration, EgressProxyConfig, Provider,
+    ProviderBuildError, ProviderError, ProviderInvocation, ProviderResult, ReasonCode,
+    ResourceScopeCapabilities, ResourceScopes, ResourceSelector, ResourceType,
+    ResourceTypeDescriptor, ScopeRequest, ScopeResolution, ServiceDescriptor, StaticCredentialKind,
+    UpstreamClient, UpstreamClientSpec, ValidationContext, module_metadata, parse_backend_config,
+    url_allowed_by_patterns, validate_upstream_allowlist, validate_upstream_base_url,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use actions::Action;
+use actions::{Action, Inputs};
 use upstream::{SonarUpstream, endpoint, scope_unresolved};
 
 const SERVICE: &str = "sonarqube";
 const CONFIG: &str = "providers.sonarqube";
 const PROJECT_SCOPE: &str = "project";
 const COMPONENT_ROUTE: &str = "api/components/show";
+const QUALITY_GATE_ROUTE: &str = "api/qualitygates/project_status";
+const MEASURE_ROUTE: &str = "api/measures/component";
+const ISSUE_SEARCH_ROUTE: &str = "api/issues/search";
+const API_ROUTES: &[&str] = &[
+    COMPONENT_ROUTE,
+    QUALITY_GATE_ROUTE,
+    MEASURE_ROUTE,
+    ISSUE_SEARCH_ROUTE,
+];
 const BEARER_TOKEN: &str = "bearer_token";
 
 /// Links the SonarQube Server provider and its project resource type.
@@ -91,13 +103,16 @@ impl BackendConfig for SonarConfig {
             context.production(),
             errors,
         );
-        if let Some(base) = base
-            && let Some(route) = endpoint(&base, COMPONENT_ROUTE)
-            && !url_allowed_by_patterns(&route, &self.allowed_upstream_hosts)
-        {
-            errors.push(format!(
-                "{CONFIG}.allowed_upstream_hosts must cover {COMPONENT_ROUTE} under {CONFIG}.base_url"
-            ));
+        if let Some(base) = base {
+            for route in API_ROUTES {
+                if let Some(url) = endpoint(&base, route)
+                    && !url_allowed_by_patterns(&url, &self.allowed_upstream_hosts)
+                {
+                    errors.push(format!(
+                        "{CONFIG}.allowed_upstream_hosts must cover {route} under {CONFIG}.base_url"
+                    ));
+                }
+            }
         }
 
         let kinds = context.credentials;
@@ -167,12 +182,14 @@ impl BackendConfig for SonarConfig {
         )?;
         Ok(Arc::new(SonarProvider {
             upstream: SonarUpstream::new(client, host.limits().max_upstream_response_bytes),
+            signer: ContinuationSigner::new(host.stable_signing_key().cloned()),
         }))
     }
 }
 
 struct SonarProvider {
     upstream: SonarUpstream,
+    signer: ContinuationSigner,
 }
 
 #[async_trait]
@@ -182,21 +199,21 @@ impl Provider for SonarProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         let action = Action::parse(request.action())?;
-        let key = action.project_key(request.inputs())?;
+        let inputs = action.parse_inputs(request.inputs())?;
         Ok(ScopeResolution::resources(ResourceScopes::from([(
             PROJECT_SCOPE.into(),
-            vec![key.to_owned()],
+            vec![inputs.project_key().to_owned()],
         )])))
     }
 
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
         let action = Action::parse(request.action())?;
-        let key = action.project_key(request.inputs())?;
+        let inputs = action.parse_inputs(request.inputs())?;
         let scopes = request.resource_scopes()?;
         let Some([admitted]) = scopes.get(PROJECT_SCOPE).map(Vec::as_slice) else {
             return Err(scope_unresolved());
         };
-        if admitted != key {
+        if admitted != inputs.project_key() {
             return Err(scope_unresolved());
         }
         let authorization = match request.execution().static_credential() {
@@ -210,9 +227,20 @@ impl Provider for SonarProvider {
                 ));
             }
         };
-        match action {
-            Action::ProjectView => {
-                project::view_project(&self.upstream, &authorization, admitted).await
+        let budget = if action == Action::ProjectView { 1 } else { 2 };
+        let operation = self.upstream.operation(&authorization, budget);
+        match inputs {
+            Inputs::ProjectView { .. } => project::view_project(&operation, admitted).await,
+            Inputs::QualityGateView(target) => {
+                reads::view_quality_gate(&operation, admitted, target.reference).await
+            }
+            Inputs::MeasureList {
+                target,
+                metric_keys,
+            } => reads::list_measures(&operation, admitted, target.reference, &metric_keys).await,
+            Inputs::IssueView(locator) => issue::view_issue(&operation, locator).await,
+            Inputs::IssueSearch(search) => {
+                search::search_issues(&operation, &self.signer, request.context(), search).await
             }
         }
     }

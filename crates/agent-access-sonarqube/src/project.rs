@@ -1,53 +1,153 @@
 use crate::SERVICE;
-use crate::upstream::{SonarUpstream, protocol_failure, scope_unresolved};
-use agent_access_provider::{
-    ProviderError, ProviderResult, UpstreamAuthorization, UpstreamRequestBudget,
-};
+use crate::actions::{ProjectRef, is_branch_name, is_pull_request_key};
+use crate::upstream::{ReadStage, SonarOperation, protocol_failure, scope_unresolved};
+use agent_access_provider::{ProviderError, ProviderResult};
 use chrono::DateTime;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 // ComponentValidator limits names in Java UTF-16 code units.
 const PROJECT_NAME_MAX: usize = 500;
 const ANALYSIS_DATE_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%z";
 const ANALYSIS_DATE_BYTES: usize = 24;
 
-pub(crate) async fn view_project(
-    upstream: &SonarUpstream,
-    authorization: &UpstreamAuthorization,
-    project_key: &str,
-) -> Result<ProviderResult, ProviderError> {
-    let budget = UpstreamRequestBudget::new(1);
-    upstream
-        .get_project(project_key, authorization, &budget, |body| {
-            project_result(body, project_key).map(|result| {
-                result.with_audit(json!({
-                    "provider": SERVICE,
-                    "operation": "project.view",
-                    "egressProxy": upstream.egress_route().audit_value(),
-                }))
-            })
-        })
-        .await
+impl<'a> ProjectRef<'a> {
+    pub(crate) fn query_pair(self) -> Option<(&'static str, &'a str)> {
+        match self {
+            Self::Main => None,
+            Self::Branch(branch) => Some(("branch", branch)),
+            Self::PullRequest(pull_request) => Some(("pullRequest", pull_request)),
+        }
+    }
+
+    pub(crate) fn from_response(object: &'a Map<String, Value>) -> Result<Self, ProviderError> {
+        match (object.get("branch"), object.get("pullRequest")) {
+            (None, None) => Ok(Self::Main),
+            (Some(Value::String(branch)), None) if is_branch_name(branch) => {
+                Ok(Self::Branch(branch))
+            }
+            (None, Some(Value::String(pull_request))) if is_pull_request_key(pull_request) => {
+                Ok(Self::PullRequest(pull_request))
+            }
+            _ => Err(scope_unresolved()),
+        }
+    }
+
+    pub(crate) fn insert_into(self, result: &mut Map<String, Value>) {
+        if let Some((field, value)) = self.query_pair() {
+            result.insert(field.to_owned(), Value::String(value.to_owned()));
+        }
+    }
 }
 
-fn project_result(body: &Value, project_key: &str) -> Result<ProviderResult, ProviderError> {
-    let protocol = || protocol_failure("SonarQube returned an invalid project response");
-    let response = body.as_object().ok_or_else(protocol)?;
+/// The admitted project and ref proven by a fresh components/show response.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectProof<'a> {
+    project_key: &'a str,
+    requested: ProjectRef<'a>,
+    resolved: ProjectRef<'a>,
+}
+
+impl<'a> ProjectProof<'a> {
+    pub(crate) fn project_key(self) -> &'a str {
+        self.project_key
+    }
+
+    pub(crate) fn requested_ref(self) -> ProjectRef<'a> {
+        self.requested
+    }
+
+    pub(crate) fn resolved_ref(self) -> ProjectRef<'a> {
+        self.resolved
+    }
+}
+
+pub(crate) async fn verify_project<'a>(
+    operation: &SonarOperation<'_>,
+    project_key: &'a str,
+    requested: ProjectRef<'a>,
+) -> Result<ProjectProof<'a>, ProviderError> {
+    let mut query = vec![("component", project_key)];
+    query.extend(requested.query_pair());
+    operation
+        .get(ReadStage::ProjectProof, &query, |body| {
+            classify_project(body, project_key, requested).map(|(proof, _)| proof)
+        })
+        .await
+        .map(|response| response.into_value())
+}
+
+pub(crate) async fn view_project(
+    operation: &SonarOperation<'_>,
+    project_key: &str,
+) -> Result<ProviderResult, ProviderError> {
+    let response = operation
+        .get(
+            ReadStage::ProjectProof,
+            &[("component", project_key)],
+            |body| project_result(body, project_key),
+        )
+        .await?;
+    Ok(response.into_result(|result| {
+        result.with_audit(json!({
+            "provider": SERVICE,
+            "operation": "project.view",
+            "egressProxy": operation.egress_route().audit_value(),
+        }))
+    }))
+}
+
+pub(crate) fn matching_component<'a>(
+    response: &'a Map<String, Value>,
+    project_key: &str,
+) -> Result<&'a Map<String, Value>, ProviderError> {
     let component = response
         .get("component")
         .and_then(Value::as_object)
         .ok_or_else(scope_unresolved)?;
     if component.get("key").and_then(Value::as_str) != Some(project_key)
         || component.get("qualifier").and_then(Value::as_str) != Some("TRK")
-        || response
-            .get("ancestors")
-            .is_some_and(|ancestors| !ancestors.as_array().is_some_and(Vec::is_empty))
-        || component.contains_key("branch")
-        || component.contains_key("pullRequest")
     {
         return Err(scope_unresolved());
     }
+    Ok(component)
+}
 
+fn classify_project<'input, 'body>(
+    body: &'body Value,
+    project_key: &'input str,
+    requested: ProjectRef<'input>,
+) -> Result<(ProjectProof<'input>, &'body Map<String, Value>), ProviderError> {
+    let response = body
+        .as_object()
+        .ok_or_else(|| protocol_failure("SonarQube returned an invalid project response"))?;
+    let component = matching_component(response, project_key)?;
+    if response
+        .get("ancestors")
+        .is_some_and(|ancestors| !ancestors.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err(scope_unresolved());
+    }
+    let actual = ProjectRef::from_response(component)?;
+    let resolved = match (requested, actual) {
+        // The exact component lookup omits both ref markers for the main
+        // branch even when it was explicitly named.
+        (ProjectRef::Branch(_), ProjectRef::Main) => ProjectRef::Main,
+        (requested, actual) if requested == actual => requested,
+        _ => return Err(scope_unresolved()),
+    };
+    Ok((
+        ProjectProof {
+            project_key,
+            requested,
+            resolved,
+        },
+        component,
+    ))
+}
+
+fn project_result(body: &Value, project_key: &str) -> Result<ProviderResult, ProviderError> {
+    let (_, component) = classify_project(body, project_key, ProjectRef::Main)?;
+    let protocol = || protocol_failure("SonarQube returned an invalid project response");
     let name = component
         .get("name")
         .and_then(Value::as_str)
@@ -57,14 +157,14 @@ fn project_result(body: &Value, project_key: &str) -> Result<ProviderResult, Pro
     if let Some(date) = component.get("analysisDate") {
         let date = date
             .as_str()
-            .filter(|date| valid_analysis_date(date))
+            .filter(|date| is_sonar_datetime(date))
             .ok_or_else(protocol)?;
         result["lastAnalysisAt"] = json!(date);
     }
     Ok(ProviderResult::new(result).with_object_ids(json!({"projectKey": project_key})))
 }
 
-fn valid_analysis_date(date: &str) -> bool {
+pub(crate) fn is_sonar_datetime(date: &str) -> bool {
     date.len() == ANALYSIS_DATE_BYTES
         && DateTime::parse_from_str(date, ANALYSIS_DATE_FORMAT)
             .is_ok_and(|parsed| parsed.format(ANALYSIS_DATE_FORMAT).to_string() == date)
@@ -130,6 +230,33 @@ mod tests {
                 project_result(&body, "p").unwrap_err().reason_code(),
                 ReasonCode::UpstreamProtocolFailed,
             );
+        }
+    }
+
+    #[test]
+    fn component_proof_preserves_requested_ref_and_normalizes_named_main() {
+        let named_main = ProjectRef::Branch("main");
+        let body = json!({"component": {"key": "p", "qualifier": "TRK"}});
+        let (proof, _) = classify_project(&body, "p", named_main).unwrap();
+        assert_eq!(proof.requested_ref().query_pair(), Some(("branch", "main")));
+        assert_eq!(proof.resolved_ref(), ProjectRef::Main);
+
+        let pull_request = ProjectRef::PullRequest("42");
+        let body = json!({"component": {"key": "p", "qualifier": "TRK", "pullRequest": "42"}});
+        let (proof, _) = classify_project(&body, "p", pull_request).unwrap();
+        assert_eq!(proof.resolved_ref(), pull_request);
+    }
+
+    #[test]
+    fn component_proof_denies_unknown_wrong_or_ambiguous_ref_identity() {
+        for body in [
+            json!({"component": {"key": "p", "qualifier": "TRK"}}),
+            json!({"component": {"key": "p", "qualifier": "TRK", "branch": "42"}}),
+            json!({"component": {"key": "p", "qualifier": "TRK", "pullRequest": "43"}}),
+            json!({"component": {"key": "p", "qualifier": "TRK", "branch": "main", "pullRequest": "42"}}),
+        ] {
+            let result = classify_project(&body, "p", ProjectRef::PullRequest("42"));
+            assert_eq!(result.err().unwrap(), scope_unresolved());
         }
     }
 

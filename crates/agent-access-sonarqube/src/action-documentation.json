@@ -10,5 +10,76 @@
         }
       }
     ]
+  },
+  "quality_gate.view": {
+    "authorization": "Requires access to projectKey and a SonarQube User token with Browse on the project. The grant covers the project's main branch, branches, and analyzed pull requests.",
+    "result": "Reads the current quality gate status and conditions for main or the requested branch or pull request. NONE is a SonarQube status. Condition metric keys and numeric strings are preserved as reported.",
+    "inputExamples": [
+      {
+        "label": "Read a pull request's quality gate",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "pullRequest": "42"
+        }
+      }
+    ]
+  },
+  "measure.list": {
+    "authorization": "Requires access to projectKey and a SonarQube User token with Browse on the project.",
+    "result": "Defaults to ncloc, coverage, and duplicated_lines_density. Request new_coverage or new_duplicated_lines_density for new-code metrics. The result keeps the requested order and includes available values. value and newCodeValue are strings when SonarQube supplies them.",
+    "inputExamples": [
+      {
+        "label": "Read selected measures for a branch",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "branch": "release/2.3",
+          "metricKeys": [
+            "coverage",
+            "new_coverage"
+          ]
+        }
+      }
+    ]
+  },
+  "issue.view": {
+    "authorization": "Requires projectKey and issueKey. Broker verifies that the issue belongs to the exact authorized project, including for an issue on a branch or pull request.",
+    "result": "Includes upstreamTransitions for supported transitions available on the current issue to the SonarQube service account. In MQR mode, use each software quality and severity in impacts for triage.",
+    "inputExamples": [
+      {
+        "label": "Read a finding found in issue.search",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "issueKey": "AY-opaque_123"
+        }
+      }
+    ]
+  },
+  "issue.search": {
+    "authorization": "Requires access to projectKey and a SonarQube User token with Browse on the project. Each page is scoped to that project and the selected ref.",
+    "filters": "Omit branch and pullRequest to select main. newCodeOnly is available for main and branch searches when both creation bounds are omitted. A pull request search uses the pull request's new-code scope. Use YYYY-MM-DDTHH:MM:SSZ UTC timestamps for inclusive createdFrom and exclusive createdBefore.",
+    "triage": "issueStatuses filters the workflow status. For MQR triage, the results include each software quality and severity from impacts when SonarQube reports them.",
+    "pagination": "Pass the opaque nextCursor as cursor with the same project, ref, filters, and page size. Broker binds the cursor to the caller and execution context and reauthorizes each page, including after a short or empty page with nextCursor. The cursor expires 15 minutes after the first request. When windowLimited is true, start a fresh search with narrower filters to reach results beyond the 10,000-result window. The result reflects the live index and can change during pagination.",
+    "inputExamples": [
+      {
+        "label": "Search a pull request for open issues",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "pullRequest": "42",
+          "issueStatuses": [
+            "OPEN"
+          ],
+          "pageSize": 25
+        }
+      },
+      {
+        "label": "Search findings created in a UTC date window",
+        "inputs": {
+          "projectKey": "platform:Payments-API",
+          "branch": "release/2.3",
+          "createdFrom": "2026-01-01T00:00:00Z",
+          "createdBefore": "2026-02-01T00:00:00Z"
+        }
+      }
+    ]
   }
 }
