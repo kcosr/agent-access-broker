@@ -46,9 +46,10 @@ restrictions. Each invocation specifies one `projectKey`. Project grants cover
 main, branches, analyzed pull requests, and issues in that project according to
 the permitted actions. The project key is the grant boundary for every action.
 
-This TOML example grants Alice and Bob read access to one registered project.
-Bob has a separate grant to add comments and apply transitions. For managed
-policy, create the resource and grants in the administration portal.
+This TOML example uses existing Broker principals `alice` and `bob` in the
+`default` execution context. Both can read one registered project. Bob has a
+separate grant to add comments and apply transitions. For managed policy,
+create the resource and grants in the administration portal.
 [Resource policy](resources.md)
 
 ```toml

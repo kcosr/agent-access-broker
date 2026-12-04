@@ -434,6 +434,53 @@ async fn issue_transition_receipts_distinguish_rejection_uncertainty_and_unverif
 }
 
 #[tokio::test]
+async fn issue_comment_denies_a_success_echo_from_another_project() {
+    let fixture = SonarFixture::start(&[COMMENT]).await;
+    let key = "comment-wrong-owner";
+    let foreign_comment = "PRIVATE_FOREIGN_SONAR_COMMENT";
+    mount_project(&fixture, FIRST_PROJECT, None).await;
+    mount_exact_issue(&fixture, key, FIRST_PROJECT, PR_REF, None).await;
+    let mut echo = mutation_body(key, FOREIGN_PROJECT, "IN_SANDBOX", PR_REF);
+    echo["issue"]["comments"][0]["markdown"] = json!(foreign_comment);
+    mount_post(
+        &fixture,
+        COMMENT_PATH,
+        key,
+        ResponseTemplate::new(200).set_body_json(echo),
+    )
+    .await;
+
+    let (status, response) = fixture
+        .invoke(EXACT_CALLER, "default", COMMENT, comment_inputs(key))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    assert_eq!(response["decision"], "deny", "{response}");
+    assert_eq!(response["reasonCode"], "scope_unresolved", "{response}");
+    assert_unverified(&response["result"], key);
+    assert_write_requests(
+        &fixture.requests().await,
+        key,
+        COMMENT_PATH,
+        ("text", COMMENT_TEXT),
+    );
+
+    let audit = fixture.broker.audit().unwrap();
+    audit.require_action("sonarqube", COMMENT);
+    let audit_text = audit.text();
+    let response_text = response.to_string();
+    for private in [
+        FOREIGN_PROJECT,
+        foreign_comment,
+        "PRIVATE_COMMENT_TEXT",
+        PRIVATE_UPSTREAM_VALUE,
+    ] {
+        assert!(!response_text.contains(private), "{response}");
+        assert!(!audit_text.contains(private));
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn read_only_broker_token_can_view_an_issue_but_cannot_send_a_write() {
     let (fixture, [token]) = SonarFixture::start_configured(
         &["issue.view", COMMENT, TRANSITION],

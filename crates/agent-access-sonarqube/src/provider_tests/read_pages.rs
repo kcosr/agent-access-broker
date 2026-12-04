@@ -298,14 +298,15 @@ async fn issue_search_cursors_stop_at_the_window_and_report_truncation_only_when
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 200, "total {total}");
-        for (index, pair) in requests.chunks_exact(2).enumerate() {
+        let (request_pairs, _) = requests.as_chunks::<2>();
+        for (index, [proof, data]) in request_pairs.iter().enumerate() {
             assert_read(
-                &pair[0],
+                proof,
                 SHOW_PATH,
                 &format!("component={PROJECT_QUERY_VALUE}"),
             );
             assert_read(
-                &pair[1],
+                data,
                 ISSUES_PATH,
                 &format!(
                     "components={PROJECT_QUERY_VALUE}&s=CREATION_DATE&asc=true&p={}&ps=100",
