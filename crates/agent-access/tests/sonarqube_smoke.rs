@@ -2,13 +2,16 @@
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_core::EXECUTION_CONTEXT_HEADER;
 use agent_access_provider::REQUEST_ID_HEADER;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
 use serde_json::{Value, json};
 use std::process::Command;
 use wiremock::{
     Mock, MockBuilder, MockServer, Request, ResponseTemplate,
     matchers::{header, method, path, query_param},
 };
+
+#[path = "common/list_mcp.rs"]
+mod list_mcp;
 
 const SONAR_TOKEN: &str = "sonarqube-fixture-user-token";
 const CALLER_HEADER: &str = "X-Agent-Access-Identity-Token";
@@ -20,6 +23,8 @@ const NO_GRANT_CALLER: &str = "broker-no-grant-token";
 const FIRST_PROJECT: &str = "Example:Payments-v2._";
 const SECOND_PROJECT: &str = "Example:Operations";
 const SHOW_PATH: &str = "/sonarqube/api/components/show";
+const ANALYSIS_DATE: &str = "2026-05-05T12:34:56+0530";
+const PRIVATE_UPSTREAM_VALUE: &str = "PRIVATE_UPSTREAM_SONAR_DATA";
 
 struct SonarFixture {
     server: MockServer,
@@ -158,13 +163,13 @@ path = {audit}
         }
     }
 
-    async fn invoke(
+    fn invocation(
         &self,
         caller: &str,
         context: &str,
         action: &str,
         inputs: Value,
-    ) -> (StatusCode, Value) {
+    ) -> RequestBuilder {
         let request = self
             .client
             .post(format!(
@@ -174,7 +179,7 @@ path = {audit}
             .header(CALLER_HEADER, caller)
             .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
             .json(&json!({"inputs": inputs}));
-        let request = if context == "default" {
+        if context == "default" {
             request
         } else {
             request
@@ -183,8 +188,21 @@ path = {audit}
                     format!("Bearer {CONTEXT_CALLER}"),
                 )
                 .header(EXECUTION_CONTEXT_HEADER, context)
-        };
-        let response = request.send().await.unwrap();
+        }
+    }
+
+    async fn invoke(
+        &self,
+        caller: &str,
+        context: &str,
+        action: &str,
+        inputs: Value,
+    ) -> (StatusCode, Value) {
+        let response = self
+            .invocation(caller, context, action, inputs)
+            .send()
+            .await
+            .unwrap();
         (response.status(), response.json().await.unwrap())
     }
 
@@ -215,11 +233,35 @@ fn project_show(project_key: &str) -> Value {
             "key": project_key,
             "qualifier": "TRK",
             "name": "Synthetic project",
-            "description": "UNPROJECTED_SONAR_DESCRIPTION",
+            "analysisDate": ANALYSIS_DATE,
+            "description": PRIVATE_UPSTREAM_VALUE,
+            "version": "2.6.0",
+            "tags": ["payments", PRIVATE_UPSTREAM_VALUE],
             "visibility": "private"
         },
         "ancestors": []
     })
+}
+
+fn sonar_error(status: u16) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(json!({
+        "errors": [{"msg": PRIVATE_UPSTREAM_VALUE}]
+    }))
+}
+
+fn cli(fixture: &SonarFixture) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));
+    command.args([
+        "--url",
+        &fixture.broker.public_url(),
+        "--token-value",
+        EXACT_CALLER,
+        "--identity-header",
+        CALLER_HEADER,
+        "--identity-scheme",
+        "raw",
+    ]);
+    command
 }
 
 fn project_request(project_key: &str) -> MockBuilder {
@@ -242,6 +284,7 @@ fn assert_show_call(request: &Request, project_key: &str) {
         request.headers["authorization"].to_str().unwrap(),
         format!("Bearer {SONAR_TOKEN}")
     );
+    assert_eq!(request.headers["accept"], "application/json");
     assert!(request.body.is_empty());
 }
 
@@ -283,12 +326,36 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
         .find(|action| action["action"] == "project.view")
         .unwrap();
     assert_eq!(action["readOnly"], true);
+    let openapi = fixture
+        .client
+        .get(format!(
+            "{}/v1/spec/openapi.json",
+            fixture.broker.public_url()
+        ))
+        .header(CALLER_HEADER, EXACT_CALLER)
+        .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let operation = &openapi["paths"]["/v1/invoke/sonarqube/project.view"]["post"];
+    assert_eq!(operation["x-agent-access-read-only"], true);
+    assert!(action["documentation"].is_object());
+    assert_eq!(
+        operation["x-agent-access-documentation"],
+        action["documentation"]
+    );
     assert!(fixture.requests().await.is_empty());
 
     for (caller, context, key) in [
         (EXACT_CALLER, "default", SECOND_PROJECT),
         (EXACT_CALLER, "default", "example:Payments-v2._"),
         (EXACT_CALLER, "internal", FIRST_PROJECT),
+        (ALL_CALLER, "internal", FIRST_PROJECT),
         (NO_GRANT_CALLER, "default", FIRST_PROJECT),
     ] {
         let (status, response) = fixture
@@ -296,6 +363,10 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
         assert_eq!(response["decision"], "deny", "{response}");
+        assert_eq!(
+            response["reasonCode"], "service_action_denied",
+            "{response}"
+        );
         assert!(fixture.requests().await.is_empty());
     }
 
@@ -307,21 +378,15 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
             json!({"projectKey": FIRST_PROJECT}),
         )
         .await;
-    let expected = json!({"projectKey": FIRST_PROJECT, "name": "Synthetic project"});
+    let expected = json!({
+        "projectKey": FIRST_PROJECT, "name": "Synthetic project", "lastAnalysisAt": ANALYSIS_DATE
+    });
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["decision"], "allow", "{response}");
     assert_eq!(response["result"], expected);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_agent-access"))
+    let output = cli(&fixture)
         .args([
-            "--url",
-            &fixture.broker.public_url(),
-            "--token-value",
-            EXACT_CALLER,
-            "--identity-header",
-            CALLER_HEADER,
-            "--identity-scheme",
-            "raw",
             "invoke",
             "sonarqube.project.view",
             "--input-json",
@@ -334,18 +399,66 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let cli = serde_json::from_slice::<Value>(&output.stdout).unwrap();
-    assert_eq!(cli["result"], expected);
+    let cli_response = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    assert_eq!(cli_response["result"], expected);
+
+    let mut mcp = list_mcp::StdioMcp::start(cli(&fixture));
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "sonarqube-project-smoke", "version": "1"}
+        }),
+    )
+    .await;
+    mcp.notify("notifications/initialized", json!({}));
+    let listing = mcp.request("tools/list", json!({})).await;
+    let tool = listing["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool["_meta"]["agent-access/service"] == "sonarqube"
+                && tool["_meta"]["agent-access/action"] == "project.view"
+        })
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["inputs"]["required"],
+        json!(["projectKey"])
+    );
+    let described = mcp
+        .request(
+            "tools/call",
+            json!({
+                "name": "actions_describe",
+                "arguments": {"service": "sonarqube", "action": "project.view"}
+            }),
+        )
+        .await;
+    let detail = &described["result"]["structuredContent"];
+    assert_eq!(detail["mcpTool"]["name"], tool["name"]);
+    assert_eq!(detail["mcpTool"]["inputSchema"], tool["inputSchema"]);
+    assert_eq!(detail["documentation"], action["documentation"]);
+    assert_eq!(fixture.requests().await.len(), 2);
+    let called = mcp
+        .request(
+            "tools/call",
+            json!({"name": tool["name"], "arguments": {"inputs": {"projectKey": FIRST_PROJECT}}}),
+        )
+        .await;
+    assert_eq!(called["result"]["isError"], false, "{called}");
+    assert_eq!(called["result"]["structuredContent"]["result"], expected);
+    mcp.finish().await;
 
     let requests = fixture.requests().await;
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for request in &requests {
         assert_show_call(request, FIRST_PROJECT);
     }
     let audit = fixture.broker.audit().unwrap();
     audit.require_action("sonarqube", "project.view");
     let audit_text = audit.text();
-    for private in [SONAR_TOKEN, EXACT_CALLER, "UNPROJECTED_SONAR_DESCRIPTION"] {
+    for private in [SONAR_TOKEN, EXACT_CALLER, PRIVATE_UPSTREAM_VALUE] {
         assert!(!audit_text.contains(private));
     }
     fixture.stop().await;
@@ -369,6 +482,10 @@ async fn project_view_all_grants_include_unregistered_projects_and_respect_group
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
     assert_eq!(response["decision"], "deny", "{response}");
+    assert_eq!(
+        response["reasonCode"], "service_action_denied",
+        "{response}"
+    );
     assert!(fixture.requests().await.is_empty());
 
     for caller in [ALL_CALLER, RESTRICTED_CALLER] {
@@ -394,28 +511,26 @@ async fn project_view_all_grants_include_unregistered_projects_and_respect_group
 #[tokio::test]
 async fn project_view_conceals_failed_upstream_project_proofs() {
     let fixture = SonarFixture::start(&["project.view"]).await;
+    let qualifiers = [
+        ("apparent:application", "APP"),
+        ("apparent:file", "FIL"),
+        ("apparent:portfolio", "VW"),
+        ("apparent:subportfolio", "SVW"),
+    ];
+    let typed_components = qualifiers.map(|(key, qualifier)| {
+        (
+            key,
+            ResponseTemplate::new(200).set_body_json(json!({
+                "component": {"key": key, "qualifier": qualifier, "name": PRIVATE_UPSTREAM_VALUE}
+            })),
+        )
+    });
     let cases = [
-        (
-            "apparent:application",
-            ResponseTemplate::new(200).set_body_json(json!({
-                "component": {
-                    "key": "apparent:application", "qualifier": "APP", "name": "PRIVATE_PROOF_VALUE"
-                }
-            })),
-        ),
-        (
-            "apparent:file",
-            ResponseTemplate::new(200).set_body_json(json!({
-                "component": {
-                    "key": "apparent:file", "qualifier": "FIL", "name": "PRIVATE_PROOF_VALUE"
-                }
-            })),
-        ),
         (
             "apparent:wrong-casing",
             ResponseTemplate::new(200).set_body_json(json!({
                 "component": {
-                    "key": "Apparent:Wrong-Casing", "qualifier": "TRK", "name": "PRIVATE_PROOF_VALUE"
+                    "key": "Apparent:Wrong-Casing", "qualifier": "TRK", "name": PRIVATE_UPSTREAM_VALUE
                 }
             })),
         ),
@@ -423,31 +538,30 @@ async fn project_view_conceals_failed_upstream_project_proofs() {
             "apparent:ancestor",
             ResponseTemplate::new(200).set_body_json(json!({
                 "component": {
-                    "key": "apparent:ancestor", "qualifier": "TRK", "name": "PRIVATE_PROOF_VALUE"
+                    "key": "apparent:ancestor", "qualifier": "TRK", "name": PRIVATE_UPSTREAM_VALUE
                 },
-                "ancestors": [{"key": "PRIVATE_PROOF_VALUE"}]
+                "ancestors": [{"key": PRIVATE_UPSTREAM_VALUE}]
             })),
         ),
         (
             "apparent:ref",
             ResponseTemplate::new(200).set_body_json(json!({
                 "component": {
-                    "key": "apparent:ref", "qualifier": "TRK", "name": "PRIVATE_PROOF_VALUE",
+                    "key": "apparent:ref", "qualifier": "TRK", "name": PRIVATE_UPSTREAM_VALUE,
                     "pullRequest": "42"
                 }
             })),
         ),
         (
-            "apparent:forbidden",
-            ResponseTemplate::new(403).set_body_json(json!({"message": "PRIVATE_PROOF_VALUE"})),
+            "apparent:missing-component",
+            ResponseTemplate::new(200).set_body_json(json!({"diagnostic": PRIVATE_UPSTREAM_VALUE})),
         ),
-        (
-            "apparent:absent",
-            ResponseTemplate::new(404).set_body_json(json!({"message": "PRIVATE_PROOF_VALUE"})),
-        ),
+        ("apparent:invalid", sonar_error(400)),
+        ("apparent:forbidden", sonar_error(403)),
+        ("apparent:absent", sonar_error(404)),
     ];
     let mut expected_message = None;
-    for (index, (key, upstream)) in cases.into_iter().enumerate() {
+    for (index, (key, upstream)) in typed_components.into_iter().chain(cases).enumerate() {
         project_request(key)
             .respond_with(upstream)
             .mount(&fixture.server)
@@ -470,13 +584,139 @@ async fn project_view_conceals_failed_upstream_project_proofs() {
                 .get_or_insert_with(|| message.to_string())
                 .as_str()
         );
-        assert!(!response.to_string().contains("PRIVATE_PROOF_VALUE"));
+        assert!(!response.to_string().contains(PRIVATE_UPSTREAM_VALUE));
         let requests = fixture.requests().await;
         assert_eq!(requests.len(), index + 1);
         assert_show_call(requests.last().unwrap(), key);
     }
     let audit = fixture.broker.audit().unwrap();
-    audit.require_action("sonarqube", "project.view");
-    assert!(!audit.text().contains("PRIVATE_PROOF_VALUE"));
+    let records = audit.require_action("sonarqube", "project.view");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.get("upstreamStatus").is_none())
+    );
+    assert!(!audit.text().contains(PRIVATE_UPSTREAM_VALUE));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn project_view_reports_upstream_failures_without_retrying_or_following_redirects() {
+    let fixture = SonarFixture::start(&["project.view"]).await;
+    let redirect = format!("{}/sonarqube/api/redirect-target", fixture.server.uri());
+    for (index, (key, upstream_status, broker_status, reason, decision)) in [
+        (
+            "upstream:unauthorized",
+            401,
+            StatusCode::FAILED_DEPENDENCY,
+            "upstream_unauthorized",
+            "deny",
+        ),
+        (
+            "upstream:throttle",
+            429,
+            StatusCode::TOO_MANY_REQUESTS,
+            "upstream_rate_limited",
+            "error",
+        ),
+        (
+            "upstream:error",
+            500,
+            StatusCode::FAILED_DEPENDENCY,
+            "upstream_failed",
+            "error",
+        ),
+        (
+            "upstream:redirect",
+            302,
+            StatusCode::BAD_GATEWAY,
+            "upstream_protocol_failed",
+            "error",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let upstream = match upstream_status {
+            429 => sonar_error(429).insert_header("Retry-After", "11"),
+            302 => sonar_error(302).insert_header("Location", redirect.as_str()),
+            status => sonar_error(status),
+        };
+        project_request(key)
+            .respond_with(upstream)
+            .mount(&fixture.server)
+            .await;
+        let raw = fixture
+            .invocation(
+                ALL_CALLER,
+                "default",
+                "project.view",
+                json!({"projectKey": key}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), broker_status);
+        if upstream_status == 429 {
+            assert_eq!(raw.headers()[RETRY_AFTER], "11");
+        } else {
+            assert!(!raw.headers().contains_key(RETRY_AFTER));
+        }
+        let response = raw.json::<Value>().await.unwrap();
+        assert_eq!(response["decision"], decision, "{response}");
+        assert_eq!(response["reasonCode"], reason, "{response}");
+        if upstream_status == 429 {
+            assert_eq!(response["result"]["retryAfterSeconds"], 11, "{response}");
+        }
+        assert!(!response.to_string().contains(PRIVATE_UPSTREAM_VALUE));
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), index + 1);
+        assert_show_call(requests.last().unwrap(), key);
+
+        let audit = fixture.broker.audit().unwrap();
+        let request_id = response["agentRequestId"].as_str().unwrap();
+        let records = audit.require_request(request_id, "sonarqube", "project.view");
+        assert!(
+            records
+                .iter()
+                .any(|record| record["upstreamStatus"] == upstream_status),
+            "{records:?}"
+        );
+        assert!(!audit.text().contains(PRIVATE_UPSTREAM_VALUE));
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn project_view_grant_without_service_credential_fails_offline_validation() {
+    let fixture = SonarFixture::start(&["project.view"]).await;
+    let generation = fixture.broker.config_generation();
+    let mut config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(fixture.broker.config_path()).unwrap()).unwrap();
+    config["credentials"]["service"]
+        .as_table_mut()
+        .unwrap()
+        .remove("sonarqube")
+        .unwrap();
+    fixture
+        .broker
+        .rewrite_config(toml::to_string(&config).unwrap())
+        .unwrap();
+    let rejected = fixture.broker.reload().await.unwrap();
+    assert_eq!(rejected.status(), 400, "{rejected:?}");
+    assert_eq!(
+        rejected.reason_code(),
+        Some("config_validation_failed"),
+        "{rejected:?}"
+    );
+    assert!(
+        rejected
+            .message()
+            .unwrap()
+            .contains("uses service credentials for sonarqube but they are not configured"),
+        "{rejected:?}"
+    );
+    assert_eq!(fixture.broker.config_generation(), generation);
+    assert!(fixture.requests().await.is_empty());
     fixture.stop().await;
 }

@@ -198,7 +198,7 @@ also includes a same-origin browser portal frontend:
   Markdown/plain-text conversion into those formats; and attribution footers.
 - **Backend crates** — `agent-access-jira`, `agent-access-confluence`,
   `agent-access-gitlab`, `agent-access-cloudbees-ci`, `agent-access-gmail`,
-  `agent-access-teams`, and the development
+  `agent-access-teams`, `agent-access-sonarqube`, and the development
   `agent-access-fake` depend on `agent-access-provider` (Jira, Confluence, and
   GitLab also on `agent-access-content`; Jira and Confluence on
   `agent-access-atlassian`), never on core; the broker binary registers them.
@@ -409,8 +409,9 @@ documentation, not field-level enforcement. See the
 ## Naming contracts
 
 - **Service names** match `^[a-z][a-z0-9_-]{0,62}$`. The built-in providers are
-  `jira`, `confluence`, `gitlab`, and `cloudbees_ci`; Git gateway services and the test-only
-  `fake` provider use the same grammar.
+  `jira`, `confluence`, `gitlab`, `cloudbees_ci`, `sonarqube`, `gmail`, and
+  `teams`. Git gateway services and the test-only `fake` provider use the same
+  grammar.
 - **Identity source names** match `^[A-Za-z0-9._-]{1,128}$` and must be unique.
   `browser-session` is reserved in any letter case for portal sign-in sessions.
 - **Policy subjects** are `user:<principal>` or `group:<group>`;

@@ -5,6 +5,9 @@ mod documentation;
 mod project;
 mod upstream;
 
+#[cfg(test)]
+mod provider_tests;
+
 use agent_access_provider::deps::{async_trait, url::Url};
 use agent_access_provider::{
     BackendConfig, BackendRegistration, BuildContext, ClientProfile, CredentialDescriptor,

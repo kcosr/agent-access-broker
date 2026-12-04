@@ -12,11 +12,15 @@
           },
           "name": {
             "type": "string",
-            "description": "SonarQube project name"
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "SonarQube project name of at most 500 UTF-16 code units"
           },
           "lastAnalysisAt": {
             "type": "string",
-            "description": "SonarQube analysis timestamp, present when reported"
+            "minLength": 24,
+            "maxLength": 24,
+            "description": "SonarQube analysis timestamp in YYYY-MM-DDTHH:MM:SS+HHMM form with a signed numeric offset, present when reported"
           }
         },
         "required": [

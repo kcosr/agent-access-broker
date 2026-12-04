@@ -1119,6 +1119,10 @@ and audit checks through the real `agent-access` binary. Its `job_list` module
 uses the production provider for service/personal listing, exclusions, bounded
 continuations, CLI/send/HTTP and both MCP transports.
 
+The SonarQube smoke (`sonarqube_smoke.rs`) uses the production assembly and
+synthetic HTTP responses to test project grants, project proof, and metadata
+projection through the real CLI and HTTP.
+
 The command import smoke (`command_import_smoke.rs`) is included in `cargo
 test`; it imports the reference command through the real `agent-access`
 binary and needs `python3`, whose absence fails it. Its `downloads.rs` module
@@ -1325,6 +1329,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   handles, whose classic, bearer and OAuth encodings are durable.
 - `crates/agent-access-cloudbees-ci`: the CloudBees CI backend; `listing` owns
   bounded recursive live inventory and confidential traversal continuations.
+- `crates/agent-access-sonarqube`: the SonarQube Server backend, project
+  verification, and bounded project metadata projection.
 - `crates/agent-access-gmail`: Gmail actions, bounded mail projection and the Google OAuth dialect.
 - `crates/agent-access-mcp-upstream`: generic imported MCP HTTP discovery and
   single-attempt execution over the host transport with the pinned SDK. Its
@@ -1564,6 +1570,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 - `docs/providers-cloudbees-ci.md`: CloudBees CI job resources and
   job/build/Pipeline/test reads, log/report/artifact downloads, queue inspection,
   and trigger actions.
+- `docs/providers-sonarqube.md`: SonarQube Server configuration, project grants,
+  project verification, and metadata reads.
 - `docs/providers-gitlab-rest.md`: GitLab REST project, issue, merge-request,
   note, discussion, branch, file, commit, pipeline, and job behavior.
 - `docs/git-http-gateway.md`: Git smart HTTP gateway behavior for

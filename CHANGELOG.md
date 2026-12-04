@@ -286,6 +286,10 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **SonarQube Server project access.** Configure a shared SonarQube User
+  token and grant `project.view` on `sonarqube_project` resources to read
+  project metadata and last analysis time. See [SonarQube setup](docs/providers-sonarqube.md).
+
 - **Registered applications can mint short-lived access keys and inspect or
   revoke their own keys and Broker tokens.** Registration `access_key_types`
   controls the currently eligible types; consent displays them. Broker-tools

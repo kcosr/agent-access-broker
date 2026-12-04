@@ -355,7 +355,7 @@ Core `runtime::input_explanation` tests cover the message for each JSON Schema
 error kind, alternative forms, path rendering, the three-problem cap, the
 provider-message fallback and secret-like values that must never appear.
 `native_schemas_fit_the_diagnostic_profile` holds shipped native action
-schemas (Jira, Confluence, GitLab, CloudBees CI, Gmail and Teams), including
+schemas (Jira, Confluence, GitLab, CloudBees CI, SonarQube Server, Gmail and Teams), including
 representative optional-feature and content/search configurations, to the
 diagnostic profile and budget. `native_schema_cases_cover_optional_actions_and_content_formats`
 checks coverage of those configuration classes. `native_schemas_have_plain_roots`
@@ -958,6 +958,12 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   This deterministic fixture does not qualify a deployed GitLab search engine,
   index completeness, or the documented timing/progress side channels.
 - `cloudbees_smoke.rs`
+- `sonarqube_smoke.rs` runs the production Broker assembly against a synthetic
+  SonarQube Server HTTP endpoint. It checks project grant admission before
+  outbound requests, exact and all selectors, group exclusions, project
+  proof denials, and metadata projection through the real CLI and HTTP
+  invocation. Run it with
+  `cargo test --locked -p agent-access --test sonarqube_smoke`.
 - `command_import_smoke.rs` imports the reference command through the real CLI
   and broker; see [command imports](#command-imports).
 - `rate_limit_errors.rs` answers the real CLI with synthetic broker 429
