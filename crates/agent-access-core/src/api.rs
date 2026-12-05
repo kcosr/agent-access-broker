@@ -3656,7 +3656,11 @@ fn connection_consumers_schema() -> Value {
                 "credentialVerificationSupported": {"type":"boolean", "description":"Whether this service supports active credential verification, independently of required verification inputs."},
                 "credentialVerificationInputs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Inputs verifying through this service needs besides the credential, such as repository for a Git gateway or projectKey for a private project check."
+                    "description": "Additional verification inputs. A Git gateway uses repository, a private project check uses projectKey, and a job check uses controller and job."
+                },
+                "credentialVerificationControllers": {
+                    "type": "array", "items": service_name_schema(), "uniqueItems": true,
+                    "description": "Configured controller aliases the token owner may use for job verification under applicable per_user grants. Each submitted job is authorized when verification runs."
                 }
             }
         }
@@ -3677,11 +3681,24 @@ fn credential_put_body_schema() -> Value {
 fn credential_verify_body_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
-        "not": {"required": ["repository", "projectKey"]},
+        "dependentRequired": {"controller": ["job"], "job": ["controller"]},
+        "not": {"anyOf": [
+            {"required": ["repository", "projectKey"]},
+            {"required": ["repository", "controller"]},
+            {"required": ["projectKey", "controller"]}
+        ]},
         "properties": {
             "service": {"type": "string", "description": "The consuming service whose probe verifies the token as the credential owner. The default selects an eligible consumer for the supplied inputs."},
             "repository": {"type": "string", "description": "The repository a Git gateway probe fetches under the owner's repo.fetch policy."},
-            "projectKey": {"type": "string", "description": "The exact key of a private project covered by the owner's per_user grant."}
+            "projectKey": {"type": "string", "description": "The exact key of a private project covered by the owner's per_user grant."},
+            "controller": {
+                "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+                "description": "The configured controller alias for verifying job access."
+            },
+            "job": {
+                "type": "string", "minLength": 1,
+                "description": "The exact full job path under controller, covered by the owner's per_user grant."
+            }
         }
     })
 }

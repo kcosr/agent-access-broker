@@ -106,5 +106,21 @@ pub trait Provider: Send + Sync {
         ))
     }
 
+    /// Verifies a stored credential against the exact controller and job the
+    /// host authorized for its owner. The service must opt in with
+    /// [`crate::CredentialDescriptor::with_job_verification`].
+    async fn verify_job_credential(
+        &self,
+        _credential: &ExecutionCredential,
+        _controller: &str,
+        _job: &str,
+        _correlation: &CorrelationContext,
+    ) -> Result<ProviderCredentialVerification, ProviderError> {
+        Err(ProviderError::deny(
+            ReasonCode::ServiceActionDenied,
+            "service does not support job credential verification",
+        ))
+    }
+
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError>;
 }

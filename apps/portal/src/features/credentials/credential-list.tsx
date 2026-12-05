@@ -16,6 +16,7 @@ import {
   credentialNeedsAttention,
   credentialTone,
   initialTokenType,
+  jobVerificationConsumer,
   oauthRowKey,
   projectKeyConsumers,
   repositoryConsumers,
@@ -623,6 +624,8 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
   }
   const connection = row.connection;
   const credential = connection.credential;
+  const jobConsumer = jobVerificationConsumer(connection.consumers);
+  const verify = (input: CredentialVerificationInput) => actions.verify(connection.connection, input);
   return (
     <>
       {credential ? (
@@ -643,8 +646,16 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
       <UsedBy consumers={connection.consumers} otherConsumers={connection.otherConsumers} administered={subject.administered} />
       {writable && credential ? (
         <>
-          <ScopedVerification connection={connection} field="repository" onVerify={(input) => actions.verify(connection.connection, input)} />
-          <ScopedVerification connection={connection} field="projectKey" onVerify={(input) => actions.verify(connection.connection, input)} />
+          <ScopedVerification connection={connection} field="repository" onVerify={verify} />
+          <ScopedVerification connection={connection} field="projectKey" onVerify={verify} />
+          {jobConsumer ? (
+            <JobVerification
+              key={JSON.stringify([subject.principalId, connection.connection, jobConsumer.service, jobConsumer.credentialVerificationControllers])}
+              service={jobConsumer.service}
+              controllers={jobConsumer.credentialVerificationControllers}
+              onVerify={verify}
+            />
+          ) : null}
         </>
       ) : null}
       {writable && row.target ? (
@@ -705,6 +716,41 @@ function ScopedVerification({ connection, field, onVerify }: {
         </Field>
         <Button type="submit" icon="shield-check" disabled={!target} pending={runner.isPending("verify")}>
           {git ? "Verify" : "Verify project access"}
+        </Button>
+      </form>
+    </DrawerSection>
+  );
+}
+
+function JobVerification({ service, controllers, onVerify }: {
+  service: string;
+  controllers: string[];
+  onVerify: (input: CredentialVerificationInput) => Promise<void>;
+}) {
+  const runner = useActionRunner();
+  const [controller, setController] = useState(controllers.length === 1 ? controllers[0] : "");
+  const [job, setJob] = useState("");
+  const ready = controllers.includes(controller) && job.trim().length > 0;
+  return (
+    <DrawerSection title="Verify job access">
+      <form
+        className="wb-form-row"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (ready) void runner.run("verify", () => onVerify({ service, controller, job }));
+        }}
+      >
+        <Field label="Controller">
+          <Select value={controller} onChange={(event) => setController(event.target.value)}>
+            {controllers.length > 1 ? <option value="" disabled>Select a controller</option> : null}
+            {controllers.map((alias) => <option key={alias} value={alias}>{alias}</option>)}
+          </Select>
+        </Field>
+        <Field label="Job path" hint="Full job name under the controller, such as payments/build-api.">
+          <Input mono value={job} onChange={(event) => setJob(event.target.value)} autoCapitalize="none" spellCheck={false} />
+        </Field>
+        <Button type="submit" icon="shield-check" disabled={!ready} pending={runner.isPending("verify")}>
+          Verify job access
         </Button>
       </form>
     </DrawerSection>

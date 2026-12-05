@@ -544,6 +544,10 @@ It signs in as the owner, saves a **SonarQube User token**, uses
 **Verify project access** on a granted private project, and invokes
 `project.view` with the owner's agent token.
 
+The CloudBees CI cases in `apps/portal/tests/credentials.spec.ts` use mocked
+Broker responses to exercise the server-provided controller choices, exact
+job path submission, and credential status for owner and administrator flows.
+
 `apps/portal/tests/resource-audit.spec.ts` uses a real temporary Broker and
 SQLite audit store, with no mocked API responses or seeded audit rows. Its
 resource/group journey creates a named repository, includes it in a group, and
@@ -1072,6 +1076,12 @@ and personal Basic credentials through typed CLI, invoke/send, HTTP and both MCP
 transports, with metadata/audit filtering and no credential fallback. A managed
 Broker-token fixture checks action and resource ceilings against the production
 provider; it does not exercise CloudBees OAuth. No external tenant is required.
+
+Run `cargo test --locked -p agent-access --test cloudbees_smoke credentials::`
+to exercise CloudBees CI job verification using a synthetic controller.
+The suite checks the credential owner's exact job grant on the self-service
+and administrator routes, authenticated identity before job proof, and
+verification status and timestamps after upstream denials or invalid proofs.
 
 CloudBees CI coverage includes deterministic provider, policy/config,
 managed-store migration, typed CLI parser/lowering, and an in-process Broker

@@ -39,6 +39,18 @@ export function projectKeyConsumers(consumers: ConnectionConsumer[]): Connection
   );
 }
 
+/** A consumer offering job verification through a controller available to the owner. */
+export function jobVerificationConsumer(consumers: ConnectionConsumer[]) {
+  return consumers.find((consumer): consumer is ConnectionConsumer & { credentialVerificationControllers: string[] } => {
+    const { credentialVerificationSupported, credentialVerificationInputs, credentialVerificationControllers } = consumer;
+    return credentialVerificationSupported &&
+      credentialVerificationInputs.length === 2 &&
+      credentialVerificationInputs.includes("controller") &&
+      credentialVerificationInputs.includes("job") &&
+      Boolean(credentialVerificationControllers?.length);
+  });
+}
+
 /** Eligible consumers whose probe requires no additional form fields. */
 export function directVerificationConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.length === 0);
@@ -51,7 +63,8 @@ export function credentialNeedsAttention({ credential, consumers }: Pick<Credent
     (status === "Not verified" && (
       directVerificationConsumers(consumers).length > 0 ||
       repositoryConsumers(consumers).length > 0 ||
-      projectKeyConsumers(consumers).length > 0
+      projectKeyConsumers(consumers).length > 0 ||
+      Boolean(jobVerificationConsumer(consumers))
     ));
 }
 

@@ -1,3 +1,5 @@
+#[path = "cloudbees_smoke/credentials.rs"]
+mod credentials;
 #[path = "cloudbees_smoke/job_list.rs"]
 mod job_list;
 #[path = "cloudbees_smoke/plain_inputs.rs"]

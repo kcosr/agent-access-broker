@@ -56,6 +56,56 @@ allowlisted storage redirects. The default trusts the Broker process's native
 system CA store; use `system_plus_custom` to add an internal CA bundle while
 retaining public system roots.
 
+## Verify job access
+
+Save a personal CloudBees CI username and API token under **My access >
+Credentials**. Saving is offline. On the saved credential, choose a
+**Controller**, enter the exact Jenkins full name in **Job path**, and select
+**Verify job access**. The controller picker shows aliases reachable by the
+credential owner's applicable `per_user` grants. The CLI can run the same check.
+
+```bash
+agent-access credentials verify cloudbees_ci --controller team-ci --job payments/build-api
+```
+
+The Broker authorizes the exact controller and job against an applicable
+scoped `per_user` grant before it reads the saved credential. It evaluates
+the owner's grants in their allowed execution contexts and applies each
+grant's resource exclusions. An administrator verifying a saved credential
+uses its owner's grants and token.
+
+The Broker uses the same saved Basic credential for up to two bounded,
+single-attempt GET requests under the configured controller API root.
+
+1. `whoAmI/api/json?tree=authenticated,anonymous` must return
+   `authenticated: true` and `anonymous: false`.
+2. After the identity check passes, the selected job's
+   `api/json?tree=fullName` must return the exact `fullName`. For
+   `payments/build-api`, this request goes to
+   `job/payments/job/build-api/api/json?tree=fullName`.
+
+A successful check marks the credential **Upstream verified**. It confirms
+that the controller recognizes the saved credential and serves the selected
+job, including jobs that are also readable anonymously. Verification
+confirms read access at the time of the check. Build triggers and other
+actions have their own Broker grants and upstream permissions. The response
+contains credential verification metadata. The audit captures the admitted
+locator and safe probe outcome.
+[Jenkins authentication](https://www.jenkins.io/doc/book/system-administration/authenticating-scripted-clients/)
+[Jenkins WhoAmI API](https://javadoc.jenkins.io/hudson/security/WhoAmI.html)
+
+Make sure a narrow `allowed_upstream_hosts` list covers both endpoint paths
+under the configured controller API root. The usual controller routing,
+egress, TLS, and response limits apply.
+
+An upstream HTTP 401 or a valid identity reply reporting an unauthenticated
+or anonymous session returns `upstream_unauthorized`. An upstream HTTP 403
+returns `upstream_forbidden`. These failures record **Verification failed**
+with an attempt timestamp and sanitized error code. A 404, mismatched job
+full name, or invalid proof fails the check and preserves the previous
+credential verification record.
+[HTTP API reference](http-api.md)
+
 ## Resource permissions
 
 Actions other than `job.list` resolve a single `job` scope of resource type

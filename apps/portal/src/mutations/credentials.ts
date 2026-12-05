@@ -46,7 +46,9 @@ export function useCredentialActions(subject: AccountSubject) {
             ? brokerApi.adminPrincipalVerifyCredential(current, principalId, connection, input)
             : brokerApi.verifyCredential(current, connection, input)
         );
-        const message = input.projectKey ? "Project access verified" : credentialVerifiedMessage(verified.verificationStatus);
+        const message = input.job && verified.verificationStatus === "upstream_verified"
+          ? "Job access verified"
+          : input.projectKey ? "Project access verified" : credentialVerifiedMessage(verified.verificationStatus);
         toast(message, { tone: "success" });
       } finally {
         // Some failures change the saved verification status.

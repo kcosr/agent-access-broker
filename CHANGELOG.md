@@ -286,6 +286,17 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **CloudBees CI credential verification.** Verify a saved username and API
+  token against a granted job on a configured controller through the portal,
+  CLI, or HTTP API. Include the controller identity and job endpoints when
+  using a narrow upstream allowlist.
+  [Verify job access](docs/providers-cloudbees-ci.md#verify-job-access)
+
+- **SDK:** Native providers can declare paired `controller` and `job`
+  verification inputs with `CredentialDescriptor::with_job_verification` and
+  implement `Provider::verify_job_credential` for the probe.
+  [Credential verification](docs/provider-sdk.md#credential-verification)
+
 - **SonarQube Server project access.** Use a shared or portal-managed personal
   SonarQube User token and grant individual actions on `sonarqube_project`
   resources to read project metadata, quality gates, measures, and issues.

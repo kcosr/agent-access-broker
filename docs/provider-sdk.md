@@ -411,6 +411,17 @@ verification support and the required `projectKey` input. Implement
 validation reserves `projectKey` for services that declare a project
 verification scope.
 
+Declare a job probe with `.with_job_verification(scope)` and implement
+`Provider::verify_job_credential`. The declared scope must be scalar and
+referenced by at least one invocation action that accepts `per_user` credentials.
+Descriptor validation reserves the paired `["controller","job"]` inputs
+for this probe. The resource type must accept `controller/job` as an exact
+target. For controller choices in token credential management, expose each
+configured controller alias through `Provider::resource_roots` for that
+resource type and make the alias a valid namespace selector. The host
+projects the aliases reachable by the owner's grants in
+`credentialVerificationControllers`.
+
 Declare a token profile with `.profile(name, kind)`, or with
 `.with_profile(CredentialProfile::new(name, kind))` to add the options below.
 Declare each name once: descriptor validation rejects a repeated profile.
@@ -1402,8 +1413,8 @@ fingerprints.
 ### Credential verification
 
 `verify_execution_credential(&ExecutionCredential, &CorrelationContext)`
-checks selected static material upstream for consumers without a scoped
-project probe. Return `Ok(Some(ProviderCredentialVerification::new(...)))`
+checks selected static material upstream for consumers that verify without a
+scope input. Return `Ok(Some(ProviderCredentialVerification::new(...)))`
 with upstream status, duration and safe audit data. The default `Ok(None)`
 signals that no upstream probe ran.
 
@@ -1421,6 +1432,17 @@ records verification failures for recognized upstream errors such as
 `scope_unresolved` or `input_invalid` preserve the existing verification
 record.
 [SonarQube example](providers-sonarqube.md#personal-user-tokens)
+
+`verify_job_credential(&ExecutionCredential, &str, &str, &CorrelationContext)`
+returns `Result<ProviderCredentialVerification, ProviderError>` for the
+native job probe. The string arguments are the controller alias and exact
+job name. The host validates the paired inputs and authorizes the combined
+target against an applicable `per_user` job grant for the credential's owner.
+Controller options are a discovery aid. The host checks the exact job
+before reading the stored credential and rechecks before dispatching the
+hook. Use read-only proof of authentication and access to the named job
+and keep the raw responses out of verification metadata and audit.
+[CloudBees CI example](providers-cloudbees-ci.md#verify-job-access)
 
 ## Network
 

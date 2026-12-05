@@ -27,6 +27,10 @@ pub(super) struct ConnectionConsumer {
     /// such as `repository` for a Git gateway. Empty when it needs none.
     pub(super) credential_verification_inputs: Vec<String>,
     pub(super) credential_verification_supported: bool,
+    /// Configured controller aliases reached by the credential owner's grants
+    /// for a job verifier. Omitted for other consumers and OAuth methods.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) credential_verification_controllers: Option<Vec<String>>,
 }
 
 /// One token profile a connection accepts from the principal, with the
@@ -134,6 +138,7 @@ pub(super) fn consumer_view(
     runtime: &BrokerRuntime,
     connection: &str,
     entitled: &[String],
+    token_owner: Option<&IdentityContext>,
 ) -> (Vec<ConnectionConsumer>, usize) {
     let all = consumers(runtime, connection);
     let views = entitled
@@ -145,6 +150,8 @@ pub(super) fn consumer_view(
                 display_name: descriptor.display_name.clone(),
                 credential_verification_inputs: descriptor.credential_verification_inputs(),
                 credential_verification_supported: descriptor.credentials.verification_supported,
+                credential_verification_controllers: token_owner
+                    .and_then(|owner| runtime.job_verification_controllers(service, owner)),
             })
         })
         .collect::<Vec<_>>();
@@ -211,21 +218,21 @@ pub(super) fn token_profile_views(
         .collect()
 }
 
-/// The setup target of `connection` for a principal of `kind` with the
+/// The setup target of `connection` for `identity` with the
 /// given entitled consumers, when the connection selects the token method
 /// for that kind.
 pub(super) fn target(
     runtime: &BrokerRuntime,
     connection: &str,
-    kind: Option<PrincipalKind>,
+    identity: &IdentityContext,
     entitled: &[String],
 ) -> Option<ConnectionTarget> {
-    let profiles = token_selection(runtime, connection, kind)?;
+    let profiles = token_selection(runtime, connection, identity.principal_kind)?;
     let token_profiles = token_profile_views(runtime, connection, &profiles);
     if token_profiles.is_empty() {
         return None;
     }
-    let (consumers, other_consumers) = consumer_view(runtime, connection, entitled);
+    let (consumers, other_consumers) = consumer_view(runtime, connection, entitled, Some(identity));
     Some(ConnectionTarget {
         connection: connection.to_string(),
         display_name: display_name(runtime, connection),
@@ -370,7 +377,12 @@ pub(super) fn credential_list(
         if !include {
             continue;
         }
-        let (consumers, other_consumers) = consumer_view(runtime, &connection, &entitled);
+        let (consumers, other_consumers) = consumer_view(
+            runtime,
+            &connection,
+            &entitled,
+            (method == ConnectionMethod::Token).then_some(identity),
+        );
         let token_profiles = match selection {
             Selection::Token(_) => token_selection(runtime, &connection, kind)
                 .map(|profiles| token_profile_views(runtime, &connection, &profiles))

@@ -653,7 +653,7 @@ literal or alternate token sources").
   token you can store now, each with the token profiles (token types) it
   accepts from you in `tokenProfiles`, their labels and input forms.
 - `credentials inspect <connection>` — `GET /v1/credentials/connections/{connection}`.
-- `credentials put <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY>]`
+- `credentials put <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>]`
   — fetches the broker-owned input schema of the chosen profile first
   (`GET /v1/credentials/connections/{connection}/input-schema`, with
   `?profile=...` when `--profile` is set), builds the secret body from the field
@@ -664,19 +664,24 @@ literal or alternate token sources").
   broker refuses a profile the connection does not accept from you. With
   `--verify`, it follows up with
   `POST /v1/credentials/connections/{connection}/verify`. Use
-  `--verify-service` to select a consumer and either `--verify-repository`
-  or `--verify-project-key` to supply its scope when required.
+  `--verify-service` to select a consumer and supply its required scope
+  with `--verify-repository`, `--verify-project-key`, or the pair
+  `--verify-controller` and `--verify-job`.
 - `credentials delete <connection>` — `DELETE /v1/credentials/connections/{connection}`.
-- `credentials verify <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY>]` —
+- `credentials verify <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY> | --controller <ALIAS> --job <FULL-NAME>]` —
   `POST /v1/credentials/connections/{connection}/verify`, probing as you through
   a service using the connection that you hold a `per_user` grant on. Without
   `--service`, the Broker tries eligible consumers that accept the supplied
-  input. With neither scope option, this can run an identity probe or check the
+  input. With no scope option, this can run an identity probe or check the
   token locally. Use `--repository <namespace/repository>` for a Git gateway,
   as in `credentials verify gitlab --service gitlab_git --repository team/project`.
   Use `--project-key <KEY>` for SonarQube, as in
   `credentials verify sonarqube --project-key payments-api`, to check Browse
   access on that granted private project. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+  Use `--controller <ALIAS> --job <FULL-NAME>` for CloudBees CI, as in
+  `credentials verify cloudbees_ci --controller team-ci --job payments/build-api`,
+  to check authentication and read access to the granted job.
+  [CloudBees CI job verification](providers-cloudbees-ci.md#verify-job-access)
 - `credentials delete-retained <credential-id>` —
   `DELETE /v1/credentials/retained/{credentialId}`, for a retained row that
   `credentials list` shows. A connection's active token is deleted with
@@ -1102,7 +1107,7 @@ the same effective group.
   token-boundary JSON file flag.
   Pause and resume likewise accept only `agent_invoke`; authentication,
   management, and browser-session backing tokens cannot be paused.
-- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
+- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY> | --verify-controller <ALIAS> --verify-job <FULL-NAME>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY> | --controller <ALIAS> --job <FULL-NAME>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
   `admin credentials put` mirrors the self-service `credentials put` field-source
   set, `--profile` choice and `--verify` follow-up, with a leading `<principal>`
   positional; the principal's kind decides which profiles it accepts, and
@@ -1314,8 +1319,8 @@ Field sources:
   is allowed across the whole command).
 - Convenience aliases: `--username`, `--username-env`, and
   `--username-file`, plus `--profile`, `--display-name`, `--expires-at`,
-  `--verify`, `--verify-service`, `--verify-repository`, and
-  `--verify-project-key`.
+  `--verify`, `--verify-service`, `--verify-repository`,
+  `--verify-project-key`, `--verify-controller`, and `--verify-job`.
 
 Rules:
 

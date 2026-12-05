@@ -607,12 +607,11 @@ pub(crate) async fn user_credential_targets(
         Err(response) => return *response,
     };
     let runtime = &context.snapshot.runtime;
-    let kind = context.identity.principal_kind;
     let candidates = connections::connection_ids(runtime)
         .into_iter()
         .filter_map(|connection| {
             let entitled = connections::entitled_consumers(runtime, &context.identity, &connection);
-            let target = connections::target(runtime, &connection, kind, &entitled)?;
+            let target = connections::target(runtime, &connection, &context.identity, &entitled)?;
             Some((target, !entitled.is_empty()))
         })
         .collect::<Vec<_>>();
