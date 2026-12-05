@@ -59,6 +59,7 @@ const INVOCATION_TIMEOUT_MESSAGE: &str = "broker request timed out; the Broker r
 const CLI_STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const NORMALIZED_CONTENT_FILE_MAX_BYTES: u64 = 536_870_912;
 const NORMALIZED_CONTENT_FILE_HELP: &str = "Read normalized rich content from PATH (maximum 512 MiB / 536870912 bytes; provider and server limits may be lower; '-' is a literal path, not stdin)";
+const JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES: u64 = 64 * 1024;
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -2172,6 +2173,48 @@ enum JiraIssueTypeCommand {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
         max_results: Option<u32>,
     },
+    Fields {
+        #[command(subcommand)]
+        command: JiraIssueTypeFieldsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JiraIssueTypeFieldsCommand {
+    /// List create-field metadata for a project and issue type.
+    List {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        issue_type_id: String,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(0..=2_147_483_647))]
+        start_at: Option<u32>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
+        max_results: Option<u32>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct JiraIssueCreateArgs {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    issue_type_id: String,
+    #[arg(long)]
+    summary: String,
+    #[arg(long, group = "content_source", requires = "content_format")]
+    content: Option<String>,
+    #[arg(
+        long,
+        group = "content_source",
+        requires = "content_format",
+        help = NORMALIZED_CONTENT_FILE_HELP
+    )]
+    content_file: Option<PathBuf>,
+    #[arg(long, value_enum, requires = "content_source")]
+    content_format: Option<JiraContentFormatArg>,
+    #[arg(long, value_enum)]
+    output_content_format: Option<OutputContentFormatArg>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2189,25 +2232,18 @@ enum JiraIssueCommand {
         output_content_format: Option<OutputContentFormatArg>,
     },
     Create {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        issue_type_id: String,
-        #[arg(long)]
-        summary: String,
-        #[arg(long, group = "content_source", requires = "content_format")]
-        content: Option<String>,
+        #[command(flatten)]
+        create: JiraIssueCreateArgs,
+    },
+    /// Create an issue with approved custom fields.
+    CreateWithFields {
+        #[command(flatten)]
+        create: JiraIssueCreateArgs,
         #[arg(
             long,
-            group = "content_source",
-            requires = "content_format",
-            help = NORMALIZED_CONTENT_FILE_HELP
+            help = "Read a JSON array of custom fields from a file (maximum 64 KiB; provider limits may be lower; '-' is a literal path, not stdin)"
         )]
-        content_file: Option<PathBuf>,
-        #[arg(long, value_enum, requires = "content_source")]
-        content_format: Option<JiraContentFormatArg>,
-        #[arg(long, value_enum)]
-        output_content_format: Option<OutputContentFormatArg>,
+        custom_fields_file: PathBuf,
     },
     Child {
         #[command(subcommand)]
@@ -4860,6 +4896,17 @@ enum GitlabJobCommand {
     Trace {
         project: String,
         job_id: u64,
+    },
+    /// Read a bounded text tail of a job trace.
+    TraceRead {
+        project: String,
+        job_id: u64,
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u32).range(1_024..=65_536),
+            help = "Maximum UTF-8 bytes to return (default: 16384)"
+        )]
+        max_bytes: Option<u32>,
     },
     Retry {
         project: String,
@@ -8863,6 +8910,20 @@ async fn run_gitlab_command(ctx: &CliContext<'_>, command: &GitlabCommand) -> Re
                     required_output(ctx),
                 )
                 .await
+            }
+            GitlabJobCommand::TraceRead {
+                project,
+                job_id,
+                max_bytes,
+            } => {
+                let mut inputs = serde_json::json!({
+                    "project": project,
+                    "jobId": job_id,
+                });
+                if let Some(max_bytes) = max_bytes {
+                    inputs["maxBytes"] = serde_json::json!(max_bytes);
+                }
+                run_typed_invoke_value(ctx, "gitlab.job.trace.read", inputs, None).await
             }
             GitlabJobCommand::Retry { project, job_id } => {
                 run_invoke_value(
@@ -15030,6 +15091,44 @@ fn insert_jira_content_inputs(
     Ok(true)
 }
 
+impl JiraIssueCreateArgs {
+    fn inputs(&self, command: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let mut inputs = serde_json::Map::new();
+        inputs.insert("project".to_string(), serde_json::json!(self.project));
+        inputs.insert(
+            "issueTypeId".to_string(),
+            serde_json::json!(self.issue_type_id),
+        );
+        inputs.insert("summary".to_string(), serde_json::json!(self.summary));
+        insert_jira_content_inputs(
+            &mut inputs,
+            self.content.as_deref(),
+            self.content_file.as_deref(),
+            self.content_format,
+            false,
+            command,
+        )?;
+        Ok(inputs)
+    }
+}
+
+fn read_jira_create_fields_file(path: &Path) -> Result<serde_json::Value> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .context("failed to open --custom-fields-file")?
+        .take(JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("failed to read --custom-fields-file")?;
+    if bytes.len() as u64 > JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES {
+        anyhow::bail!(
+            "--custom-fields-file exceeds the CLI safety limit of {JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES} bytes"
+        );
+    }
+    let fields = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+        .map_err(|_| anyhow::anyhow!("--custom-fields-file must contain a valid JSON array"))?;
+    Ok(serde_json::Value::Array(fields))
+}
+
 async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result<()> {
     match command {
         JiraCommand::Project {
@@ -15092,6 +15191,25 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
             }
             run_typed_invoke_value(ctx, "jira.issue_type.list", inputs.into(), None).await
         }
+        JiraCommand::IssueType {
+            command:
+                JiraIssueTypeCommand::Fields {
+                    command:
+                        JiraIssueTypeFieldsCommand::List {
+                            project,
+                            issue_type_id,
+                            start_at,
+                            max_results,
+                        },
+                },
+        } => {
+            let mut inputs = serde_json::Map::new();
+            inputs.insert("project".to_string(), serde_json::json!(project));
+            inputs.insert("issueTypeId".to_string(), serde_json::json!(issue_type_id));
+            insert_optional_json_u32(&mut inputs, "startAt", *start_at);
+            insert_optional_json_u32(&mut inputs, "maxResults", *max_results);
+            run_typed_invoke_value(ctx, "jira.issue_type.fields.list", inputs.into(), None).await
+        }
         JiraCommand::Issue { command } => match command {
             JiraIssueCommand::View {
                 issue,
@@ -15111,32 +15229,30 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 }
                 run_typed_invoke_value(ctx, "jira.issue.view", inputs, *output_content_format).await
             }
-            JiraIssueCommand::Create {
-                project,
-                issue_type_id,
-                summary,
-                content,
-                content_file,
-                content_format,
-                output_content_format,
-            } => {
-                let mut inputs = serde_json::Map::new();
-                inputs.insert("project".to_string(), serde_json::json!(project));
-                inputs.insert("issueTypeId".to_string(), serde_json::json!(issue_type_id));
-                inputs.insert("summary".to_string(), serde_json::json!(summary));
-                require_cli_input(insert_jira_content_inputs(
-                    &mut inputs,
-                    content.as_deref(),
-                    content_file.as_deref(),
-                    *content_format,
-                    false,
-                    "jira issue create",
-                ));
+            JiraIssueCommand::Create { create } => {
+                let inputs = require_cli_input(create.inputs("jira issue create"));
                 run_typed_invoke_value(
                     ctx,
                     "jira.issue.create",
-                    serde_json::Value::Object(inputs),
-                    *output_content_format,
+                    inputs.into(),
+                    create.output_content_format,
+                )
+                .await
+            }
+            JiraIssueCommand::CreateWithFields {
+                create,
+                custom_fields_file,
+            } => {
+                let mut inputs = require_cli_input(create.inputs("jira issue create-with-fields"));
+                inputs.insert(
+                    "customFields".to_string(),
+                    require_cli_input(read_jira_create_fields_file(custom_fields_file)),
+                );
+                run_typed_invoke_value(
+                    ctx,
+                    "jira.issue.create.with_fields",
+                    inputs.into(),
+                    create.output_content_format,
                 )
                 .await
             }
@@ -19250,6 +19366,195 @@ mod tests {
             legacy_description.kind(),
             clap::error::ErrorKind::UnknownArgument
         );
+    }
+
+    #[test]
+    fn jira_create_fields_cli_parses_the_list_and_separate_create() {
+        let list = [
+            "agent-access",
+            "jira",
+            "issue-type",
+            "fields",
+            "list",
+            "--project",
+            "SUPPORT",
+            "--issue-type-id",
+            "10003",
+        ];
+        let cli = Cli::try_parse_from(list.into_iter().chain([
+            "--start-at",
+            "2147483647",
+            "--max-results",
+            "50",
+        ]))
+        .unwrap();
+        let Command::Jira {
+            command:
+                JiraCommand::IssueType {
+                    command:
+                        JiraIssueTypeCommand::Fields {
+                            command:
+                                JiraIssueTypeFieldsCommand::List {
+                                    project,
+                                    issue_type_id,
+                                    start_at,
+                                    max_results,
+                                },
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected Jira create fields list");
+        };
+        assert_eq!(project, "SUPPORT");
+        assert_eq!(issue_type_id, "10003");
+        assert_eq!(start_at, Some(2_147_483_647));
+        assert_eq!(max_results, Some(50));
+        for args in [["--start-at", "2147483648"], ["--max-results", "51"]] {
+            assert!(Cli::try_parse_from(list.into_iter().chain(args)).is_err());
+        }
+
+        let create = [
+            "agent-access",
+            "jira",
+            "issue",
+            "create-with-fields",
+            "--project",
+            "SUPPORT",
+            "--issue-type-id",
+            "10003",
+            "--summary",
+            "Payment receipt is missing",
+        ];
+        let missing_file = Cli::try_parse_from(create).unwrap_err();
+        assert_eq!(
+            missing_file.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from(create.into_iter().chain([
+            "--custom-fields-file",
+            "fields.json",
+            "--content",
+            "Reproduced at checkout",
+            "--content-format",
+            "plain_text",
+            "--output-content-format",
+            "markdown",
+        ]))
+        .unwrap();
+        let Command::Jira {
+            command:
+                JiraCommand::Issue {
+                    command:
+                        JiraIssueCommand::CreateWithFields {
+                            create,
+                            custom_fields_file,
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected Jira create-with-fields");
+        };
+        assert_eq!(custom_fields_file, Path::new("fields.json"));
+        assert!(matches!(
+            create.output_content_format,
+            Some(OutputContentFormatArg::Markdown)
+        ));
+        assert_eq!(
+            serde_json::Value::Object(create.inputs("test").unwrap()),
+            serde_json::json!({
+                "project": "SUPPORT",
+                "issueTypeId": "10003",
+                "summary": "Payment receipt is missing",
+                "content": "Reproduced at checkout",
+                "contentFormat": "plain_text"
+            })
+        );
+    }
+
+    #[test]
+    fn jira_create_fields_file_is_bounded_and_reports_only_safe_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("fields.json");
+        let text = br#"[{"fieldId":"customfield_10421","value":{"optionId":"10114"}}]"#;
+        fs::write(&file, text).unwrap();
+        assert_eq!(
+            read_jira_create_fields_file(&file).unwrap(),
+            serde_json::json!([{
+                "fieldId": "customfield_10421",
+                "value": {"optionId": "10114"}
+            }])
+        );
+        let mut padded = text.to_vec();
+        padded.resize(JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES as usize, b' ');
+        fs::write(&file, &padded).unwrap();
+        assert!(read_jira_create_fields_file(&file).is_ok());
+        padded.push(b' ');
+        fs::write(&file, padded).unwrap();
+        let error = read_jira_create_fields_file(&file).unwrap_err();
+        assert!(error.to_string().contains("65536 bytes"));
+        for bytes in [
+            b"\"private text\"".as_slice(),
+            b"[\"private text\"" as &[u8],
+        ] {
+            fs::write(&file, bytes).unwrap();
+            let error = read_jira_create_fields_file(&file).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "--custom-fields-file must contain a valid JSON array"
+            );
+        }
+    }
+
+    #[test]
+    fn gitlab_job_trace_read_has_an_optional_budget_and_no_required_output() {
+        let command = [
+            "agent-access",
+            "gitlab",
+            "job",
+            "trace-read",
+            "team/project",
+            "1234",
+        ];
+        let omitted = Cli::try_parse_from(command).unwrap();
+        validate_output_command(&omitted).unwrap();
+        assert!(matches!(
+            omitted.command,
+            Command::Gitlab {
+                command: GitlabCommand::Job {
+                    command: GitlabJobCommand::TraceRead {
+                        job_id: 1234,
+                        max_bytes: None,
+                        ..
+                    },
+                },
+            }
+        ));
+        for budget in ["1024", "65536"] {
+            let cli = Cli::try_parse_from(command.into_iter().chain([
+                "--max-bytes",
+                budget,
+                "--output",
+                "tail.json",
+            ]))
+            .unwrap();
+            validate_output_command(&cli).unwrap();
+        }
+        for budget in ["1023", "65537"] {
+            assert!(
+                Cli::try_parse_from(command.into_iter().chain(["--max-bytes", budget])).is_err()
+            );
+        }
+        let raw = Cli::try_parse_from([
+            "agent-access",
+            "gitlab",
+            "job",
+            "trace",
+            "team/project",
+            "1234",
+        ])
+        .unwrap();
+        assert!(validate_output_command(&raw).is_err());
     }
 
     #[test]

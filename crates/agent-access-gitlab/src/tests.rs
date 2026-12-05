@@ -1,5 +1,6 @@
 mod documentation;
 mod file_reads;
+mod job_trace;
 mod plain_inputs;
 mod webhook_results;
 
@@ -2399,6 +2400,7 @@ fn gitlab_descriptor_marks_issued_tokens_and_transfer_io() {
         .filter(|action| {
             !action.sensitive_output_pointers.is_empty()
                 && !search::is_search_action(&action.action)
+                && action.action != "job.trace.read"
         })
         .map(|action| {
             assert_eq!(
@@ -2432,6 +2434,9 @@ fn gitlab_descriptor_marks_issued_tokens_and_transfer_io() {
         .map(|action| action.action.as_str())
         .collect::<BTreeSet<_>>();
     assert_eq!(token_only, sensitive);
+    let trace_read = descriptor.action("job.trace.read").unwrap();
+    assert!(trace_read.read_only);
+    assert_eq!(trace_read.sensitive_output_pointers, ["/result/text"]);
 
     let raw_downloads = [
         "file.raw.download",

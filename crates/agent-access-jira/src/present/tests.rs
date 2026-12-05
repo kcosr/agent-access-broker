@@ -45,6 +45,7 @@ fn descriptors_cover_exact_body_actions_and_concrete_formats() {
         BTreeSet::from([
             "issue.view",
             "issue.create",
+            "issue.create.with_fields",
             "issue.update",
             "comment.view",
             "comment.add",
@@ -151,7 +152,7 @@ fn comments_and_mutation_readbacks_keep_null_missing_and_empty_distinct() {
             json!({"format":"text","value":""})
         );
     }
-    for action in ["issue.create", "issue.update"] {
+    for action in ["issue.create", "issue.create.with_fields", "issue.update"] {
         let mut result = json!({"operation":action,"issue":{"description":adf("description")}});
         select(
             action,

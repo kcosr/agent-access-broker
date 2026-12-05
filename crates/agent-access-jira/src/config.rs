@@ -25,12 +25,13 @@ pub struct JiraProviderConfig {
     pub custom_fields: JiraCustomFieldsConfig,
 }
 
-/// Custom fields this provider may write or clear. Ordinary project/action grants
-/// still authorize each request; an empty allowlist disables all field writes.
+/// Independently allowlisted custom fields for editing and creating issues.
+/// Ordinary project and action grants still authorize each request.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JiraCustomFieldsConfig {
     pub allowed_field_ids: Vec<String>,
+    pub create_allowed_field_ids: Vec<String>,
 }
 
 /// Work limits for live project enumeration.
@@ -388,6 +389,15 @@ impl BackendConfig for JiraProviderConfig {
             .any(|id| !custom_fields::is_custom_field_id(id) || !field_ids.insert(id))
         {
             errors.push("providers.jira.custom_fields.allowed_field_ids must contain unique canonical custom-field IDs".to_string());
+        }
+        field_ids.clear();
+        let create_ids = &self.custom_fields.create_allowed_field_ids;
+        if create_ids.len() > 100
+            || create_ids
+                .iter()
+                .any(|id| !create_fields::valid_field_id(id) || !field_ids.insert(id))
+        {
+            errors.push("providers.jira.custom_fields.create_allowed_field_ids must contain at most 100 unique canonical custom-field IDs of at most 128 bytes".to_string());
         }
         validate_provider_limit_relation("jira", &self.attachments, context.limits, errors);
     }

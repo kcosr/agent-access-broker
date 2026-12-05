@@ -1251,7 +1251,10 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
         dependency_outward,
         dependency_inward,
     } = issue_links;
-    let JiraCustomFieldsConfig { allowed_field_ids } = custom_fields;
+    let JiraCustomFieldsConfig {
+        allowed_field_ids,
+        create_allowed_field_ids,
+    } = custom_fields;
     Fields::default()
         .put("tenant_host", tenant_host.as_str())
         .opt("cloud_id", cloud_id.clone())
@@ -1322,6 +1325,10 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
             "custom_fields",
             Fields::default()
                 .put("allowed_field_ids", strings(allowed_field_ids))
+                .put(
+                    "create_allowed_field_ids",
+                    strings(create_allowed_field_ids),
+                )
                 .value(),
         )
         .value()
@@ -1489,6 +1496,7 @@ fn gitlab_value(gitlab: &GitlabProviderConfig) -> Value {
         max_file_bytes,
         max_inline_text_bytes,
         max_raw_download_bytes,
+        max_log_scan_bytes,
     } = content;
     Fields::default()
         .put(
@@ -1537,6 +1545,7 @@ fn gitlab_value(gitlab: &GitlabProviderConfig) -> Value {
                 .int("max_file_bytes", *max_file_bytes)
                 .int("max_inline_text_bytes", *max_inline_text_bytes)
                 .int("max_raw_download_bytes", *max_raw_download_bytes)
+                .opt_int("max_log_scan_bytes", *max_log_scan_bytes)
                 .value(),
         )
         .put("search", gitlab_search_value(search))

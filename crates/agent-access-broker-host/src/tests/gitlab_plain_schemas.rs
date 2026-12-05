@@ -116,7 +116,7 @@ async fn gitlab_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "gitlab")
         .unwrap();
-    assert_eq!(gitlab.actions.len(), 110);
+    assert_eq!(gitlab.actions.len(), 111);
     for action in &gitlab.actions {
         let schema = &action.input_schema;
         assert_eq!(schema["type"], "object", "{}", action.action);

@@ -7513,6 +7513,7 @@ fn provider_read_only_metadata_is_conservative_across_action_families() {
             "jira",
             vec![
                 "project.list",
+                "issue_type.fields.list",
                 "issue.view",
                 "search",
                 "comment.view",
@@ -7522,6 +7523,7 @@ fn provider_read_only_metadata_is_conservative_across_action_families() {
             ],
             vec![
                 "issue.create",
+                "issue.create.with_fields",
                 "comment.add",
                 "comment.property.set",
                 "attachment.add",
@@ -7563,6 +7565,7 @@ fn provider_read_only_metadata_is_conservative_across_action_families() {
                 "merge_request.draft_note.view",
                 "protected_branch.verify",
                 "file.raw.download",
+                "job.trace.read",
                 "job.trace.download",
                 "webhook.event.list",
                 "project.access_token.view",

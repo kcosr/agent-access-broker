@@ -1776,6 +1776,14 @@ The JSON result contains the returned list. Follow `nextStartAt` until
 permission; broker grants still authorize reads and writes separately.
 See [project issue types](providers-jira.md#project-issue-types).
 
+Use `jira issue-type fields list --project PROJ --issue-type-id 10001` to
+inspect that type's reported required fields and enabled options. With the
+separate write grant, `jira issue create-with-fields` takes the same project,
+type, summary, and content options as create and reads a JSON array of field
+entries from `--custom-fields-file`.
+[Create-field metadata](providers-jira.md#create-field-metadata) ·
+[Creating with approved fields](providers-jira.md#create-with-approved-custom-fields)
+
 ```bash
 agent-access --url http://127.0.0.1:8787 jira issue view PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue view PROJ-123 --include-comments
@@ -1946,8 +1954,12 @@ agent-access --url http://127.0.0.1:8787 gitlab file view team/project --path RE
 agent-access --url http://127.0.0.1:8787 gitlab commit list team/project --ref-name main --first-parent true --max-results 10
 agent-access --url http://127.0.0.1:8787 gitlab pipeline list team/project --ref work/docs --status success --max-results 10
 agent-access --url http://127.0.0.1:8787 gitlab job list team/project --pipeline-id 12345 --scope failed --max-results 10
+agent-access --url http://127.0.0.1:8787 gitlab job trace-read team/project 67890 --max-bytes 16384
 agent-access --url http://127.0.0.1:8787 gitlab job trace team/project 67890 --output job-trace.txt
 ```
+
+Use `gitlab job trace-read` for a bounded JSON tail. It has its own
+repository grant. [Bounded job trace reads](providers-gitlab-rest.md#bounded-job-trace-reads)
 
 #### GitLab repository discovery and native content search
 

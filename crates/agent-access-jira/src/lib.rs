@@ -6,6 +6,9 @@ mod access_tests;
 mod backend;
 mod comment_pages;
 mod config;
+mod create_fields;
+#[cfg(test)]
+mod create_fields_backend_tests;
 mod custom_field;
 mod custom_fields;
 mod documentation;
@@ -27,6 +30,7 @@ mod validation;
 
 pub use backend::*;
 pub use config::*;
+pub use create_fields::JiraIssueCreateWithFieldsRequest;
 pub use issue_view_context::{
     JiraIssueViewContext, JiraIssueViewNamedValue, JiraIssueViewReference,
     JiraIssueViewStatusCategory,
@@ -786,6 +790,8 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.push(project_list::descriptor(&config.listing));
     actions.push(project_view::descriptor());
     actions.push(custom_field::descriptor(&config.custom_fields));
+    actions.push(create_fields::list_descriptor());
+    actions.push(create_fields::create_descriptor(&config.custom_fields));
     actions.extend(transitions::descriptors());
     if !config
         .content
@@ -871,6 +877,17 @@ impl JiraProvider {
                     vec![inputs.project],
                 )]))
             }
+            create_fields::LIST => {
+                let inputs = create_fields::parse_list(inputs)?;
+                Ok(BTreeMap::from([(
+                    "project".to_string(),
+                    vec![inputs.project],
+                )]))
+            }
+            create_fields::CREATE => Ok(BTreeMap::from([(
+                "project".to_string(),
+                vec![create_fields::parse_project(inputs)?],
+            )])),
             "issue.create" => {
                 let inputs = parse_issue_create_scope_inputs(inputs)?;
                 let mut scopes = ResourceScopes::new();
@@ -959,9 +976,13 @@ impl JiraProvider {
                     issue_scopes_from_metadata(&response.value)
                 }
             }
-            "project.list" | "project.view" | "issue_type.list" | "issue.create" | "search" => {
-                self.local_scopes(action, inputs)
-            }
+            "project.list"
+            | "project.view"
+            | "issue_type.list"
+            | "issue.create"
+            | "search"
+            | create_fields::LIST
+            | create_fields::CREATE => self.local_scopes(action, inputs),
             _ => Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Jira action is not supported",
@@ -1037,6 +1058,8 @@ impl Provider for JiraProvider {
             "project.list" => self.invoke_project_list(request).await,
             "project.view" => self.invoke_project_view(request).await,
             "issue_type.list" => self.invoke_issue_type_list(request).await,
+            create_fields::LIST => self.invoke_create_field_list(request).await,
+            create_fields::CREATE => self.invoke_create_with_fields(request).await,
             "issue.view" => self.invoke_issue_view(request).await,
             "issue.create" => self.invoke_issue_create(request).await,
             "issue.child.create" => self.invoke_issue_child_create(request).await,
@@ -6126,11 +6149,11 @@ fn upload_may_have_applied(error: &JiraBackendError) -> bool {
 /// receipt gains `applied_unverified` at `stage`, keeping its reason unless
 /// delegated access or throttling stopped the verification
 /// ([`AtlassianWriteVerification`]).
-async fn after_accepted_write(
+async fn after_accepted_write<T>(
     stage: &str,
     locators: Value,
-    tail: impl Future<Output = Result<ProviderResult, ProviderError>>,
-) -> Result<ProviderResult, ProviderError> {
+    tail: impl Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
     tail.await
         .map_err(|error| error.unverified_after_atlassian_write(stage, locators))
 }

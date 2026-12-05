@@ -691,6 +691,35 @@
         "required": ["project", "projectId", "jobId", "pipelineId", "ref", "contentType", "size"]
       }
     },
+    "job.trace.read": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "project": {"type": "string"},
+          "projectId": {"type": "integer"},
+          "jobId": {"type": "integer"},
+          "pipelineId": {"$ref": "#/definitions/nullableInteger"},
+          "jobStatus": {"$ref": "#/definitions/nullableString"},
+          "text": {"type": "string", "maxLength": 65536},
+          "sourceStart": {"type": "integer", "minimum": 0},
+          "sourceEnd": {"type": "integer", "minimum": 0},
+          "scannedBytes": {"type": "integer", "minimum": 0},
+          "leadingTextOmitted": {"type": "boolean"},
+          "pendingUtf8Bytes": {"type": "integer", "minimum": 0, "maximum": 3},
+          "reachedEnd": {"const": true}
+        },
+        "required": ["project", "projectId", "jobId", "pipelineId", "jobStatus", "text", "sourceStart", "sourceEnd", "scannedBytes", "leadingTextOmitted", "pendingUtf8Bytes", "reachedEnd"]
+      },
+      "error": {
+        "type": "object",
+        "properties": {
+          "scannedBytes": {"type": "integer", "minimum": 0},
+          "maxLogScanBytes": {"type": "integer", "minimum": 1},
+          "reachedEnd": {"const": false}
+        },
+        "required": ["scannedBytes", "maxLogScanBytes", "reachedEnd"]
+      }
+    },
     "job.retry": {
       "success": {
         "type": "object",

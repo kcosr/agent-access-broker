@@ -510,6 +510,7 @@ agent-access --url http://127.0.0.1:8787 gitlab merge-request diff-raw team/proj
 agent-access --url http://127.0.0.1:8787 gitlab merge-request comment team/project 45 --content-file review.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 gitlab merge-request discussion team/project 45 --content-file discussion.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 gitlab file view team/project --path README.md --ref main
+agent-access --url http://127.0.0.1:8787 gitlab job trace-read team/project 67890
 agent-access --url http://127.0.0.1:8787 gitlab job trace team/project 67890 --output job-trace.txt
 ```
 
@@ -678,6 +679,7 @@ Current GitLab REST actions:
 | `pipeline.cancel` | `repository` | yes |
 | `job.list` | `repository` | yes |
 | `job.view` | `repository` | yes |
+| `job.trace.read` | `repository` | yes |
 | `job.trace.download` | `repository` | yes |
 | `job.retry` | `repository` | yes |
 | `job.cancel` | `repository` | yes |
@@ -1660,6 +1662,41 @@ known size fail closed. Job play accepts only `project` and `jobId`;
 caller-supplied variables are not exposed. The broker looks up the job, pipeline,
 and ref before play and applies the same default/protected branch denial used by
 `pipeline.run`.
+
+### Bounded job trace reads
+
+Use `job.trace.read` to diagnose a failed job after finding its ID with
+`job.list`. The action takes `project`, `jobId`, and optional `maxBytes`
+(1 KiB to 64 KiB, default 16 KiB). Grant the read separately from job metadata
+and raw download. The Broker confirms the job belongs to the authorized
+repository and fetches the trace with the selected execution credential.
+The JSON action works through HTTP and stdio MCP, generic invocation, and
+JSON send.
+
+```bash
+agent-access gitlab job trace-read team/project 67890 --max-bytes 16384
+agent-access invoke gitlab.job.trace.read --input-json '{"project":"team/project","jobId":67890}'
+```
+
+The result includes the project, job and pipeline identifiers, observed job
+status, and the tail in `text`. The inclusive `sourceStart` and exclusive
+`sourceEnd` refer to bytes in the upstream response before decoding.
+`leadingTextOmitted` indicates that earlier bytes were dropped.
+`scannedBytes` includes bytes scanned and discarded. Malformed UTF-8 inside
+the response is replaced for display. An incomplete final UTF-8 sequence
+is withheld and reported as `pendingUtf8Bytes`.
+`reachedEnd` means the response ended. A running job can add more output
+after that observation.
+
+The provider streams the trace and retains only the suffix. The configured
+`content.max_log_scan_bytes` limits the upstream bytes it processes, separately
+from `maxBytes` and MCP response limits. A known oversized trace, or a scan
+that cannot reach the end within budget, returns HTTP 413 with
+`gitlab_job_trace_scan_exceeded` and no excerpt. Increasing `maxBytes` affects
+the excerpt alone. Use the separately authorized download when a full
+trace is needed. Trace text is marked sensitive and stays out of Broker audit.
+[GitLab content settings](configuration.md#providersgitlab) ·
+[MCP sensitive output](mcp.md#sensitive-data-and-errors)
 
 ## Results and audit
 

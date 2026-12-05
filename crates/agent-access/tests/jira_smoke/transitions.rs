@@ -366,42 +366,121 @@ async fn jira_transitions_run_through_both_mcp_transports() {
     stop(broker).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jira_read_only_token_lists_but_refuses_transition_before_upstream_work() {
+pub(super) fn configure_read_only_token(
+    application: &IsolatedBroker,
+    document: &mut toml::Value,
+) -> String {
     use agent_access_core::{
         BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
         ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole,
         PrincipalWriteRequest,
     };
-    let (broker, backend, token) = start_configured(JiraAccess::AgentService, &[LIST, APPLY], |application, document| {
-        let key = application.directory().secret_file("transition-token-key", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([41_u8;32])).unwrap();
-        let path = application.directory().join("transition-tokens.sqlite");
-        for (name, value) in [
-            ("identity",json!({"mode":"required","authority":"managed","sources":[{"name":"broker","type":"broker_tokens","header":"Authorization","scheme":"Bearer"}]})),
-            ("managed_store",json!({"type":"sqlite","path":path,"auto_migrate":true})),
-            ("broker_tokens",json!({"hash_key_ref":format!("file:{}",key.display())})),
-            ("credential_encryption",json!({"active_key":"fixture","keys":[{"id":"fixture","provider":"file","path":key}]})),
-            ("execution_context",json!({"allowed_values":["default"],"default_context":"default"})),
-        ] { document.as_table_mut().unwrap().insert(name.into(),toml::Value::try_from(value).unwrap()); }
-        document["policy"]["grants"][0]["subjects"] = toml::Value::try_from(vec!["user:agent-one"]).unwrap();
-        document["policy"]["grants"][0].as_table_mut().unwrap().insert("execution_contexts".into(),toml::Value::try_from(vec!["default"]).unwrap());
-        let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-        let store = ManagedStore::open(&ManagedStoreConfig {
-            kind:"sqlite".into(),path:path.display().to_string(),auto_migrate:true,
-            require_registered_principal_for_invocation:false,
-        }, &contexts, ManagedStoreOpenMode::Startup).unwrap();
-        store.create_principal(PrincipalWriteRequest {
-            agent_token_issuance:Default::default(),principal_id:"agent-one".into(),kind:"user".into(),
-            role:PrincipalRole::User,display_name:None,email:None,external_subject:None,
-            self_service_enabled:None,created_by:"test".into(),
-        }, &contexts).unwrap();
-        let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {hash_key_ref:format!("file:{}",key.display()),..Default::default()}).unwrap();
-        store.issue_broker_token_with_catalog(&hasher,BrokerTokenIssueRequest {
-            principal_id:"agent-one".into(),name:"read-only transitions".into(),token_class:BrokerTokenClass::AgentInvoke,
-            scopes:json!({"readOnly":true,"allowedServices":["jira"],"allowedExecutionContexts":["default"]}),
-            expires_at:None,created_by:"test".into(),
-        },None).unwrap().token
-    }).await;
+    let key = application
+        .directory()
+        .secret_file(
+            "jira-read-only-token-key",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([41_u8; 32]),
+        )
+        .unwrap();
+    let path = application.directory().join("jira-read-only-tokens.sqlite");
+    for (name, value) in [
+        (
+            "identity",
+            json!({"mode":"required","authority":"managed","sources":[{"name":"broker","type":"broker_tokens","header":"Authorization","scheme":"Bearer"}]}),
+        ),
+        (
+            "managed_store",
+            json!({"type":"sqlite","path":path,"auto_migrate":true}),
+        ),
+        (
+            "broker_tokens",
+            json!({"hash_key_ref":format!("file:{}",key.display())}),
+        ),
+        (
+            "credential_encryption",
+            json!({"active_key":"fixture","keys":[{"id":"fixture","provider":"file","path":key}]}),
+        ),
+        (
+            "execution_context",
+            json!({"allowed_values":["default"],"default_context":"default"}),
+        ),
+    ] {
+        document
+            .as_table_mut()
+            .unwrap()
+            .insert(name.into(), toml::Value::try_from(value).unwrap());
+    }
+    document["policy"]["grants"][0]["subjects"] =
+        toml::Value::try_from(vec!["user:agent-one"]).unwrap();
+    document["policy"]["grants"][0]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "execution_contexts".into(),
+            toml::Value::try_from(vec!["default"]).unwrap(),
+        );
+    let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
+    let store = ManagedStore::open(
+        &ManagedStoreConfig {
+            kind: "sqlite".into(),
+            path: path.display().to_string(),
+            auto_migrate: true,
+            require_registered_principal_for_invocation: false,
+        },
+        &contexts,
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
+    store
+        .create_principal(
+            PrincipalWriteRequest {
+                agent_token_issuance: Default::default(),
+                principal_id: "agent-one".into(),
+                kind: "user".into(),
+                role: PrincipalRole::User,
+                display_name: None,
+                email: None,
+                external_subject: None,
+                self_service_enabled: None,
+                created_by: "test".into(),
+            },
+            &contexts,
+        )
+        .unwrap();
+    let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
+        hash_key_ref: format!("file:{}", key.display()),
+        ..Default::default()
+    })
+    .unwrap();
+    store
+        .issue_broker_token_with_catalog(
+            &hasher,
+            BrokerTokenIssueRequest {
+                principal_id: "agent-one".into(),
+                name: "read-only Jira fixture".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({
+                    "readOnly":true,
+                    "allowedServices":["jira"],
+                    "allowedExecutionContexts":["default"],
+                }),
+                expires_at: None,
+                created_by: "test".into(),
+            },
+            None,
+        )
+        .unwrap()
+        .token
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jira_read_only_token_lists_but_refuses_transition_before_upstream_work() {
+    let (broker, backend, token) = start_configured(
+        JiraAccess::AgentService,
+        &[LIST, APPLY],
+        configure_read_only_token,
+    )
+    .await;
     let client = reqwest::Client::new();
     let base = broker.public_url();
     let listed = client

@@ -107,6 +107,52 @@ pub trait JiraBackend: Send + Sync {
         include_issue_references: bool,
     ) -> Result<JiraBackendResponse<JiraIssueView>, JiraBackendError>;
 
+    /// Project identity used by create-field operations, resolved by key or ID.
+    async fn create_field_project(
+        &self,
+        project: &str,
+        _action: &'static str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        self.project_details(project, false, credential).await
+    }
+
+    /// One bounded metadata page for the confirmed project ID and selected issue type.
+    async fn issue_create_fields(
+        &self,
+        _project_id: u64,
+        _issue_type_id: &str,
+        _page: &JiraIssueTypeListRequest,
+        _action: &'static str,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Jira create-field metadata is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Create with typed, validated fields in the confirmed project.
+    async fn create_issue_with_fields(
+        &self,
+        _request: JiraIssueCreateWithFieldsRequest,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Jira create with custom fields is not supported by this backend".to_string(),
+        ))
+    }
+
+    /// Compact issue readback and its numeric project ID, addressed by immutable issue ID.
+    async fn issue_create_readback(
+        &self,
+        _issue_id: &str,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<(JiraIssue, u64)>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Jira create with custom fields readback is not supported by this backend".to_string(),
+        ))
+    }
+
     async fn issue_types(
         &self,
         _project: &str,
@@ -1183,6 +1229,87 @@ impl JiraBackend for HttpJiraBackend {
             .unwrap_or_else(|_| EgressRoute::direct().audit_value())
     }
 
+    async fn create_field_project(
+        &self,
+        project: &str,
+        action: &'static str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let project = jira_path_segment(project);
+        let url = self
+            .api_base(credential)?
+            .join(&format!("project/{project}"))
+            .map_err(|_| {
+                JiraBackendError::Protocol("invalid create-field project URL".to_string())
+            })?;
+        let started = Instant::now();
+        let client = self.request_client(credential)?;
+        let response = send_jira_request(
+            client,
+            credential,
+            client
+                .request(Method::GET, url)
+                .header("Accept", "application/json"),
+            UpstreamCall::new(action),
+        )
+        .await?;
+        let status = response.status().as_u16();
+        let value = jira_response_value(response, self.create_metadata_byte_cap()).await?;
+        Ok(JiraBackendResponse {
+            value,
+            status,
+            duration_ms: elapsed_ms(started),
+        })
+    }
+
+    async fn issue_create_fields(
+        &self,
+        project_id: u64,
+        issue_type_id: &str,
+        page: &JiraIssueTypeListRequest,
+        action: &'static str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let issue_type_id = jira_path_segment(issue_type_id);
+        let mut url = self
+            .api_base(credential)?
+            .join(&format!(
+                "issue/createmeta/{project_id}/issuetypes/{issue_type_id}"
+            ))
+            .map_err(|_| {
+                JiraBackendError::Protocol("invalid create-field metadata URL".to_string())
+            })?;
+        url.query_pairs_mut()
+            .append_pair("startAt", &page.start_at.to_string())
+            .append_pair("maxResults", &page.max_results.to_string());
+        let started = Instant::now();
+        let client = self.request_client(credential)?;
+        let mut response = send_jira_request(
+            client,
+            credential,
+            client
+                .request(Method::GET, url)
+                .header("Accept", "application/json"),
+            UpstreamCall::new(action),
+        )
+        .await?;
+        let status = response.status().as_u16();
+        if status == 400 {
+            complete_upstream_trace(&mut response, Some(ReasonCode::InputInvalid.into()));
+            return Err(JiraBackendError::Validation {
+                status,
+                message: "create-field metadata is unavailable for this issue type. Check issue_type.list".to_string(),
+                body_malformed: false,
+            });
+        }
+        let value = jira_response_value(response, self.create_metadata_byte_cap()).await?;
+        Ok(JiraBackendResponse {
+            value,
+            status,
+            duration_ms: elapsed_ms(started),
+        })
+    }
+
     async fn issue_types(
         &self,
         project: &str,
@@ -1300,31 +1427,37 @@ impl JiraBackend for HttpJiraBackend {
         issue_key: &str,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraIssue>, JiraBackendError> {
-        let mut url = self
-            .api_base(credential)?
-            .join(&format!("issue/{issue_key}"))
-            .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
-        url.query_pairs_mut().append_pair(
-            "fields",
-            "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels,description",
-        );
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_jira_request(
-            client,
-            credential,
-            client
-                .request(Method::GET, url.clone())
-                .header("Accept", "application/json"),
-            UpstreamCall::new("issue.get"),
-        )
-        .await?;
-        let status = response.status().as_u16();
-        let value = jira_response_value(response, self.limits.max_upstream_response_bytes).await?;
+        let response = self
+            .compact_issue_value(issue_key, "issue.get", credential)
+            .await?;
         Ok(JiraBackendResponse {
-            value: issue_from_value(value)?,
-            status,
-            duration_ms: elapsed_ms(started),
+            value: issue_from_value(response.value)?,
+            status: response.status,
+            duration_ms: response.duration_ms,
+        })
+    }
+
+    async fn issue_create_readback(
+        &self,
+        issue_id: &str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<(JiraIssue, u64)>, JiraBackendError> {
+        let response = self
+            .compact_issue_value(issue_id, create_fields::CREATE, credential)
+            .await?;
+        let project_id = response
+            .value
+            .pointer("/fields/project")
+            .and_then(create_fields::project_id)
+            .ok_or_else(|| {
+                JiraBackendError::Protocol(
+                    "Jira create readback did not include a valid project ID".to_string(),
+                )
+            })?;
+        Ok(JiraBackendResponse {
+            value: (issue_from_value(response.value)?, project_id),
+            status: response.status,
+            duration_ms: response.duration_ms,
         })
     }
 
@@ -1384,88 +1517,17 @@ impl JiraBackend for HttpJiraBackend {
         request: JiraIssueCreateRequest,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
-        let url = self
-            .api_base(credential)?
-            .join("issue")
-            .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
-        let body = issue_create_body(&request);
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let mut response = send_jira_request(
-            client,
-            credential,
-            client
-                .request(Method::POST, url.clone())
-                .header("Accept", "application/json")
-                .json(&body),
-            UpstreamCall::new("issue.create"),
-        )
-        .await?;
-        let status = response.status().as_u16();
-        if response.status().is_success() && status != 201 {
-            let trace = take_upstream_trace(&mut response);
-            let partial = match jira_response_bytes_untraced(
-                response,
-                self.limits.max_upstream_response_bytes,
-                None,
-            )
+        self.post_issue_create(issue_create_body(&request), "issue.create", credential)
             .await
-            {
-                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .map(|value| partial_created_issue_from_value(&value))
-                    .unwrap_or(PartialJiraCreatedIssue {
-                        id: None,
-                        key: None,
-                    }),
-                Err(_) => PartialJiraCreatedIssue {
-                    id: None,
-                    key: None,
-                },
-            };
-            if let Some(trace) = trace {
-                trace.complete(Some(ReasonCode::UpstreamProtocolFailed.into()));
-            }
-            return Err(JiraBackendError::IssueCreateResponseInvalid {
-                id: partial.id,
-                key: partial.key,
-                status: Some(status),
-                duration_ms: elapsed_ms(started),
-            });
-        }
-        let value =
-            match jira_response_value(response, self.limits.max_upstream_response_bytes).await {
-                Ok(value) => value,
-                Err(error)
-                    if status == 201
-                        && matches!(
-                            error,
-                            JiraBackendError::Protocol(_) | JiraBackendError::ResponseTooLarge
-                        ) =>
-                {
-                    return Err(JiraBackendError::IssueCreateResponseInvalid {
-                        id: None,
-                        key: None,
-                        status: Some(status),
-                        duration_ms: elapsed_ms(started),
-                    });
-                }
-                Err(error) => return Err(accepted_if_success(status)(error)),
-            };
-        let partial = partial_created_issue_from_value(&value);
-        let created = created_issue_from_value(value).map_err(|_| {
-            JiraBackendError::IssueCreateResponseInvalid {
-                id: partial.id,
-                key: partial.key,
-                status: Some(status),
-                duration_ms: elapsed_ms(started),
-            }
-        })?;
-        Ok(JiraBackendResponse {
-            value: created,
-            status,
-            duration_ms: elapsed_ms(started),
-        })
+    }
+
+    async fn create_issue_with_fields(
+        &self,
+        request: JiraIssueCreateWithFieldsRequest,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
+        self.post_issue_create(request.body(), create_fields::CREATE, credential)
+            .await
     }
 
     async fn update_issue(
@@ -2236,6 +2298,153 @@ impl JiraBackend for HttpJiraBackend {
 }
 
 impl HttpJiraBackend {
+    fn create_metadata_byte_cap(&self) -> u64 {
+        self.limits
+            .max_upstream_response_bytes
+            .min(create_fields::RESPONSE_CAP)
+    }
+
+    async fn compact_issue_value(
+        &self,
+        issue_key: &str,
+        action: &'static str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let mut url = self
+            .api_base(credential)?
+            .join(&format!("issue/{issue_key}"))
+            .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
+        url.query_pairs_mut().append_pair(
+            "fields",
+            "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels,description",
+        );
+        let started = Instant::now();
+        let client = self.request_client(credential)?;
+        let response = send_jira_request(
+            client,
+            credential,
+            client
+                .request(Method::GET, url.clone())
+                .header("Accept", "application/json"),
+            UpstreamCall::new(action),
+        )
+        .await?;
+        let status = response.status().as_u16();
+        let value = jira_response_value(response, self.limits.max_upstream_response_bytes).await?;
+        Ok(JiraBackendResponse {
+            value,
+            status,
+            duration_ms: elapsed_ms(started),
+        })
+    }
+
+    async fn post_issue_create(
+        &self,
+        body: Value,
+        operation: &'static str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
+        let url = self
+            .api_base(credential)?
+            .join("issue")
+            .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
+        let started = Instant::now();
+        let client = self.request_client(credential)?;
+        let mut response = send_jira_request(
+            client,
+            credential,
+            client
+                .request(Method::POST, url.clone())
+                .header("Accept", "application/json")
+                .json(&body),
+            UpstreamCall::new(operation),
+        )
+        .await?;
+        let status = response.status().as_u16();
+        if operation == create_fields::CREATE && matches!(status, 400 | 422) {
+            let trace = take_upstream_trace(&mut response);
+            let value = if response_has_json_content_type(&response) {
+                read_validation_json(response, self.limits.max_upstream_response_bytes)
+                    .await
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            if let Some(trace) = trace {
+                trace.complete(Some(ReasonCode::InputInvalid.into()));
+            }
+            return Err(JiraBackendError::Validation {
+                status,
+                message: create_fields::create_validation_message(&value),
+                body_malformed: false,
+            });
+        }
+        if response.status().is_success() && status != 201 {
+            let trace = take_upstream_trace(&mut response);
+            let partial = match jira_response_bytes_untraced(
+                response,
+                self.limits.max_upstream_response_bytes,
+                None,
+            )
+            .await
+            {
+                Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .map(|value| partial_created_issue_from_value(&value))
+                    .unwrap_or(PartialJiraCreatedIssue {
+                        id: None,
+                        key: None,
+                    }),
+                Err(_) => PartialJiraCreatedIssue {
+                    id: None,
+                    key: None,
+                },
+            };
+            if let Some(trace) = trace {
+                trace.complete(Some(ReasonCode::UpstreamProtocolFailed.into()));
+            }
+            return Err(JiraBackendError::IssueCreateResponseInvalid {
+                id: partial.id,
+                key: partial.key,
+                status: Some(status),
+                duration_ms: elapsed_ms(started),
+            });
+        }
+        let value =
+            match jira_response_value(response, self.limits.max_upstream_response_bytes).await {
+                Ok(value) => value,
+                Err(error)
+                    if status == 201
+                        && matches!(
+                            error,
+                            JiraBackendError::Protocol(_) | JiraBackendError::ResponseTooLarge
+                        ) =>
+                {
+                    return Err(JiraBackendError::IssueCreateResponseInvalid {
+                        id: None,
+                        key: None,
+                        status: Some(status),
+                        duration_ms: elapsed_ms(started),
+                    });
+                }
+                Err(error) => return Err(accepted_if_success(status)(error)),
+            };
+        let partial = partial_created_issue_from_value(&value);
+        let created = created_issue_from_value(value).map_err(|_| {
+            JiraBackendError::IssueCreateResponseInvalid {
+                id: partial.id,
+                key: partial.key,
+                status: Some(status),
+                duration_ms: elapsed_ms(started),
+            }
+        })?;
+        Ok(JiraBackendResponse {
+            value: created,
+            status,
+            duration_ms: elapsed_ms(started),
+        })
+    }
+
     /// Downloads `url`, following up to 5 of Atlassian's media redirects.
     /// The credential reaches only hops within the route's site, each with
     /// freshly revalidated delegated access, and a redirect to another site

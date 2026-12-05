@@ -467,6 +467,50 @@
         "required": ["operation", "project"]
       }
     },
+    "issue_type.fields.list": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue_type.fields.list"},
+          "project": {"type": "string"},
+          "issueTypeId": {"type": "string"},
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "type": {"type": ["string", "null"]},
+                "required": {"type": "boolean"},
+                "hasDefaultValue": {"type": ["boolean", "null"]},
+                "brokerInput": {"type": ["string", "null"]},
+                "options": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {"type": "string"},
+                      "label": {"type": "string"}
+                    },
+                    "required": ["id", "label"]
+                  }
+                },
+                "optionsStatus": {"enum": ["complete", "truncated", "unavailable"]}
+              },
+              "required": ["id", "name", "type", "required", "hasDefaultValue", "brokerInput"]
+            }
+          },
+          "startAt": {"type": "integer"},
+          "maxResults": {"type": "integer"},
+          "total": {"type": "integer"},
+          "count": {"type": "integer"},
+          "isLast": {"type": "boolean"},
+          "nextStartAt": {"type": ["integer", "null"]}
+        },
+        "required": ["operation", "project", "issueTypeId", "fields", "startAt", "maxResults", "total", "count", "isLast", "nextStartAt"]
+      }
+    },
     "issue_type.list": {
       "success": {
         "type": "object",
@@ -572,6 +616,17 @@
           "issue": {"$ref": "#/definitions/issueReadback"}
         },
         "required": ["operation", "issue"]
+      }
+    },
+    "issue.create.with_fields": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.create.with_fields"},
+          "issue": {"$ref": "#/definitions/issueReadback"},
+          "customFieldIds": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["operation", "issue", "customFieldIds"]
       }
     },
     "issue.transition.list": {

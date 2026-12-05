@@ -1511,7 +1511,8 @@ dependency_outward = "blocks"
 dependency_inward = "is blocked by"
 
 [providers.jira.custom_fields]
-allowed_field_ids = [] # default: no writable custom fields
+allowed_field_ids = [] # update existing issues
+create_allowed_field_ids = [] # supply approved fields when creating an issue
 ```
 
 - `tenant_host` is required and must be a lowercase, normalized bare host name
@@ -1651,6 +1652,12 @@ allowed_field_ids = [] # default: no writable custom fields
   The Broker adds no comment/description attribution to custom ADF values.
   Serialized values must fit `content.max_body_bytes`. See
   [custom-field updates](providers-jira.md#issuecustom_fieldset).
+- `[providers.jira.custom_fields].create_allowed_field_ids` separately limits
+  `issue.create.with_fields`. It defaults to an empty list, accepts up to
+  100 unique canonical IDs of up to 128 bytes each, and requires an explicit
+  action and project grant. The action also checks Jira's live field metadata
+  and accepts only the supported typed values.
+  See [creating with custom fields](providers-jira.md#create-with-approved-custom-fields).
 
 ### `[providers.confluence]`
 
@@ -1824,6 +1831,7 @@ max_commit_actions = 25       # default
 max_file_bytes = 10485760     # 10 MiB; default
 max_inline_text_bytes = 1048576  # 1 MiB; file.view ceiling, 64 KiB caller default
 max_raw_download_bytes = 104857600  # 100 MiB; default
+# max_log_scan_bytes = 16777216  # optional; job.trace.read upstream scan ceiling
 
 [providers.gitlab.search]
 max_results = 50            # default
@@ -1894,6 +1902,13 @@ allow_disable_ssl_verification = false
   bounds GitLab raw file, current merge-request raw diff, and CI job trace
   downloads. It must not exceed
   `limits.max_download_bytes`.
+- `[providers.gitlab.content].max_log_scan_bytes` limits bytes processed for
+  `job.trace.read`. The default is the smaller of 16 MiB and
+  `limits.max_upstream_response_bytes`. An explicit value must be positive
+  and fit that response limit. Trace reads also respect the streaming idle
+  timeout and an operation-local limit of 20 seconds or the configured
+  request timeout, whichever is shorter.
+  See [bounded job trace reads](providers-gitlab-rest.md#bounded-job-trace-reads).
 - `[providers.gitlab.content].max_inline_text_bytes` defaults to 1 MiB and
   limits complete text returned by `file.view` with `includeContent = true`.
   The request budget defaults to the smaller of 64 KiB and this ceiling;
