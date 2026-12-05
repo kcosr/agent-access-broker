@@ -1,6 +1,6 @@
 //! A person's approval of a registered client application: pending browser
-//! authorization requests, one-use codes, the refresh token and the agent
-//! tokens minted through it. Raw request IDs, codes, verifiers and refresh
+//! authorization requests, one-use codes and grants with the credentials
+//! minted through them. Raw request IDs, codes, verifiers and refresh
 //! tokens are never stored and never reach errors or `Debug` output.
 use super::*;
 use crate::{AccessKeyTypes, AccountUsernamePolicy, ApplicationRegistration};
@@ -35,7 +35,7 @@ pub struct ApplicationAccessRecord {
     pub enabled: bool,
     pub read_only: bool,
     pub version: i64,
-    /// Whether the application holds a refresh token for this access.
+    /// Whether the access has a grant.
     pub connected: bool,
     pub created_at: String,
     pub connected_at: String,
@@ -385,7 +385,8 @@ fn access_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApplicationAcces
 
 const ACCESS_COLUMNS: &str =
     "a.access_id, a.principal_id, a.application_id, a.enabled, a.read_only,
-    a.version, a.refresh_token_hash IS NOT NULL, a.created_at, a.connected_at, a.updated_at,
+    a.version, EXISTS (SELECT 1 FROM application_grants g WHERE g.access_id = a.access_id),
+    a.created_at, a.connected_at, a.updated_at,
     a.updated_by, a.last_used_at,
     (SELECT COUNT(1) FROM broker_tokens t WHERE t.application_access_id = a.access_id
        AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))
@@ -419,8 +420,8 @@ fn access_for_principal(
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)
 }
 
-/// The access linked to a key, including its current connection and settings.
-/// A removed access deliberately leaves its key's link intact.
+/// The access and its settings, provided the key's grant still belongs to it.
+/// The key keeps both links after the access or grant is removed.
 pub(super) fn key_access(
     conn: &Connection,
     key_id: &str,
@@ -429,7 +430,10 @@ pub(super) fn key_access(
     conn.query_row(
         &format!(
             "SELECT {ACCESS_COLUMNS} FROM application_access a
-            JOIN access_keys k ON k.application_access_id = a.access_id WHERE k.key_id = ?2"
+             JOIN access_keys k ON k.application_access_id = a.access_id
+             JOIN application_grants g ON g.grant_id = k.application_grant_id
+               AND g.access_id = a.access_id
+             WHERE k.key_id = ?2"
         ),
         params![now, key_id],
         access_from_row,
@@ -438,8 +442,8 @@ pub(super) fn key_access(
     .map_err(sql_unavailable)
 }
 
-/// Ends every live token of `access_id` and returns how many it ended.
-fn revoke_access_tokens(
+/// Ends the grants and every live credential of the access.
+fn end_access_grants(
     conn: &Connection,
     access_id: &str,
     actor: &str,
@@ -447,7 +451,56 @@ fn revoke_access_tokens(
 ) -> Result<u64, ManagedStoreError> {
     let tokens = revoke_access_broker_tokens(conn, access_id, actor, now)?;
     let keys = revoke_access_keys(conn, access_id, actor, now)?;
+    conn.execute(
+        "DELETE FROM application_grants WHERE access_id = ?1",
+        [access_id],
+    )
+    .map_err(sql_unavailable)?;
     Ok(tokens + keys)
+}
+
+struct ConfidentialGrant {
+    grant_id: String,
+    access_id: String,
+    last_used_at: String,
+}
+
+fn confidential_grant_by_hash(
+    conn: &Connection,
+    token_hash: &str,
+) -> Result<Option<ConfidentialGrant>, ManagedStoreError> {
+    conn.query_row(
+        "SELECT grant_id, access_id, last_used_at FROM application_grants
+         WHERE refresh_token_hash = ?1 AND rotates = 0",
+        [token_hash],
+        |row| {
+            Ok(ConfidentialGrant {
+                grant_id: row.get(0)?,
+                access_id: row.get(1)?,
+                last_used_at: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_unavailable)
+}
+
+fn record_refresh_use(
+    conn: &Connection,
+    grant: &ConfidentialGrant,
+    now: &str,
+) -> Result<(), ManagedStoreError> {
+    conn.execute(
+        "UPDATE application_grants SET last_used_at = ?2 WHERE grant_id = ?1",
+        params![grant.grant_id, now],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
+        "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
+        params![grant.access_id, now],
+    )
+    .map_err(sql_unavailable)?;
+    Ok(())
 }
 
 fn revoke_access_keys(
@@ -501,7 +554,9 @@ fn purge(conn: &Connection, now: DateTime<Utc>) -> Result<(), ManagedStoreError>
     // restricted by an administrator records nothing.
     conn.execute(
         "DELETE FROM application_access
-         WHERE refresh_token_hash IS NULL AND enabled = 1 AND read_only = 0
+         WHERE enabled = 1 AND read_only = 0
+           AND NOT EXISTS (SELECT 1 FROM application_grants g
+             WHERE g.access_id = application_access.access_id)
            AND NOT EXISTS (SELECT 1 FROM application_authorization_codes c
              WHERE c.access_id = application_access.access_id)
            AND NOT EXISTS (SELECT 1 FROM broker_tokens t
@@ -622,9 +677,10 @@ impl ManagedStore {
         }
         tx.execute(
             "INSERT INTO application_authorization_requests
-             (request_hash, application_id, encrypted_payload, encryption_nonce, created_at,
+             (request_hash, application_id, client_id, client_type, encrypted_payload,
+              encryption_nonce, created_at,
               expires_at, consumed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+             VALUES (?1, ?2, ?2, 'confidential', ?3, ?4, ?5, ?6, NULL)",
             params![
                 hash,
                 application_id,
@@ -744,9 +800,8 @@ impl ManagedStore {
                 tx.execute(
                     "INSERT INTO application_access
                      (access_id, principal_id, application_id, enabled, read_only, version,
-                      refresh_token_hash, created_at, connected_at, updated_at, updated_by,
-                      last_used_at)
-                     VALUES (?1, ?2, ?3, 1, 0, 1, NULL, ?4, ?4, ?4, ?2, NULL)",
+                      created_at, connected_at, updated_at, updated_by, last_used_at)
+                     VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?4, ?4, ?2, NULL)",
                     params![access_id, principal, pending.application_id, current],
                 )
                 .map_err(sql_unavailable)?;
@@ -756,9 +811,9 @@ impl ManagedStore {
         let code = generate_application_secret(AUTHORIZATION_CODE_PREFIX);
         tx.execute(
             "INSERT INTO application_authorization_codes
-             (code_hash, access_id, application_id, redirect_uri, code_challenge, created_at,
-              expires_at, consumed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+             (code_hash, access_id, application_id, client_id, client_type, redirect_uri,
+              code_challenge, created_at, expires_at, consumed_at)
+             VALUES (?1, ?2, ?3, ?3, 'confidential', ?4, ?5, ?6, ?7, NULL)",
             params![
                 hasher.hash(&code)?,
                 access_id,
@@ -885,8 +940,9 @@ impl ManagedStore {
                 access_id,
                 key_id,
             }
-        } else if let Some(access) = access_by(&tx, "a.refresh_token_hash", &token_hash, &now)?
-            .filter(|access| access.application_id == application_id)
+        } else if let Some(grant) = confidential_grant_by_hash(&tx, &token_hash)?
+            && let Some(access) = access_by(&tx, "a.access_id", &grant.access_id, &now)?
+                .filter(|access| access.application_id == application_id)
         {
             let (revoked_tokens, row_removed) = disconnect_access(&tx, &access, &actor, &now)?;
             ApplicationRevocation::Access {
@@ -1008,7 +1064,7 @@ impl ManagedStore {
     }
 
     /// An administrator removes the access, whatever its settings, with its
-    /// refresh token and live tokens, fenced by `expected_version`.
+    /// grants and live credentials, fenced by `expected_version`.
     pub fn remove_application_access(
         &self,
         principal: &str,
@@ -1032,7 +1088,7 @@ impl ManagedStore {
         if expected_version != previous.version {
             return Err(ManagedStoreError::VersionConflict);
         }
-        revoke_access_tokens(&tx, access_id, actor, &now)?;
+        end_access_grants(&tx, access_id, actor, &now)?;
         tx.execute(
             "DELETE FROM application_access WHERE access_id = ?1",
             [access_id],
@@ -1178,7 +1234,7 @@ fn token_within_terms(scopes: &str, terms: &crate::ApplicationAccessTerms) -> bo
         && caveats.service_restrictions.is_none()
 }
 
-/// Ends a consent: its live tokens, codes and refresh token. The row goes
+/// Ends a consent: its live credentials, codes and grants. The row goes
 /// too unless it carries an administrator's restriction (disabled or
 /// read-only), which then stays for a later approval to reuse. Returns the
 /// tokens ended and whether the row was removed.
@@ -1188,7 +1244,7 @@ fn disconnect_access(
     actor: &str,
     now: &str,
 ) -> Result<(u64, bool), ManagedStoreError> {
-    let revoked = revoke_access_tokens(conn, &access.access_id, actor, now)?;
+    let revoked = end_access_grants(conn, &access.access_id, actor, now)?;
     let unrestricted = access.enabled && !access.read_only;
     if unrestricted {
         conn.execute(
@@ -1199,11 +1255,6 @@ fn disconnect_access(
     } else {
         conn.execute(
             "DELETE FROM application_authorization_codes WHERE access_id = ?1",
-            [&access.access_id],
-        )
-        .map_err(sql_unavailable)?;
-        conn.execute(
-            "UPDATE application_access SET refresh_token_hash = NULL WHERE access_id = ?1",
             [&access.access_id],
         )
         .map_err(sql_unavailable)?;
@@ -1261,6 +1312,42 @@ struct MintConfig<'a> {
     usernames: &'a AccountUsernamePolicy,
 }
 
+/// A redeemed confidential code replaces the old grant and any outstanding
+/// codes. The caller inserts the new Broker token in the same transaction.
+fn replace_confidential_grant(
+    conn: &Connection,
+    hasher: &BrokerTokenHasher,
+    access: &ApplicationAccessRecord,
+    now: &str,
+) -> Result<(String, String, u64), ManagedStoreError> {
+    conn.execute(
+        "DELETE FROM application_authorization_codes WHERE access_id = ?1",
+        [&access.access_id],
+    )
+    .map_err(sql_unavailable)?;
+    let replaced = end_access_grants(conn, &access.access_id, &access.principal_id, now)?;
+    let grant_id = Uuid::new_v4().to_string();
+    let refresh_token = generate_application_secret(REFRESH_TOKEN_PREFIX);
+    conn.execute(
+        "INSERT INTO application_grants
+         (grant_id, access_id, rotates, created_at, last_used_at, refresh_token_hash)
+         VALUES (?1, ?2, 0, ?3, ?3, ?4)",
+        params![
+            grant_id,
+            access.access_id,
+            now,
+            hasher.hash(&refresh_token)?
+        ],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
+        "UPDATE application_access SET connected_at = ?2, last_used_at = ?2 WHERE access_id = ?1",
+        params![access.access_id, now],
+    )
+    .map_err(sql_unavailable)?;
+    Ok((grant_id, refresh_token, replaced))
+}
+
 fn mint_tx(
     tx: &rusqlite::Transaction<'_>,
     hasher: &BrokerTokenHasher,
@@ -1278,7 +1365,7 @@ fn mint_tx(
             access_id: access.map(|access| access.access_id.clone()),
         }))
     };
-    let access = match grant {
+    let (access, refresh_grant) = match grant {
         ApplicationGrant::AuthorizationCode {
             code,
             redirect_uri,
@@ -1313,18 +1400,17 @@ fn mint_tx(
             {
                 return refused(ApplicationGrantRefusal::GrantInvalid, access.as_ref());
             }
-            access
+            (access, None)
         }
         ApplicationGrant::RefreshToken { refresh_token, .. } => {
             if !valid_application_secret(REFRESH_TOKEN_PREFIX, refresh_token) {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             }
-            access_by(
-                tx,
-                "a.refresh_token_hash",
-                &hasher.hash(refresh_token)?,
-                &current,
-            )?
+            let Some(grant) = confidential_grant_by_hash(tx, &hasher.hash(refresh_token)?)? else {
+                return refused(ApplicationGrantRefusal::GrantInvalid, None);
+            };
+            let access = access_by(tx, "a.access_id", &grant.access_id, &current)?;
+            (access, Some(grant))
         }
     };
     let Some(access) = access.filter(|access| access.application_id == application_id) else {
@@ -1343,13 +1429,9 @@ fn mint_tx(
     if principal.kind != "user" || principal.status != "active" {
         return refused(ApplicationGrantRefusal::PrincipalUnavailable, Some(&access));
     }
-    if matches!(grant, ApplicationGrant::RefreshToken { .. }) {
-        let last = access
-            .last_used_at
-            .as_deref()
-            .unwrap_or(&access.connected_at);
-        let idle_from = DateTime::parse_from_rfc3339(last)
-            .map_err(|_| ManagedStoreError::SchemaInvalid("application access is invalid".into()))?
+    let (grant_id, refresh_token, replaced_tokens) = if let Some(refresh_grant) = refresh_grant {
+        let idle_from = DateTime::parse_from_rfc3339(&refresh_grant.last_used_at)
+            .map_err(|_| ManagedStoreError::SchemaInvalid("application grant is invalid".into()))?
             .with_timezone(&Utc);
         let idle = i64::try_from(terms.refresh_idle_ttl_seconds).unwrap_or(i64::MAX);
         if idle_from
@@ -1358,61 +1440,48 @@ fn mint_tx(
         {
             return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
         }
-    }
-    if let ApplicationGrant::RefreshToken {
-        target: ApplicationTokenTarget::AccessKey { broker_tools },
-        ..
-    } = grant
-    {
-        let minted = access_keys::mint_application_key(
-            tx,
-            hasher,
-            config.usernames,
-            config.access_key_types,
-            access_keys::ApplicationKeyRequest {
-                access: &access,
-                terms,
-                broker_tools,
-            },
-            now,
-        )?;
-        let minted = match minted {
-            Ok(minted) => minted,
-            Err(refusal) => return refused(refusal, Some(&access)),
-        };
-        tx.execute(
-            "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
-            params![access.access_id, current],
-        )
-        .map_err(sql_unavailable)?;
-        return Ok(Ok(ApplicationMint::AccessKey(minted)));
-    }
-    // A redeemed code is the new grant: it ends the previous refresh token
-    // (replaced below), the tokens minted through it and every other code
-    // outstanding for the access. Until here an approval changed nothing.
-    let replaced_tokens = match grant {
-        ApplicationGrant::AuthorizationCode { .. } => {
-            tx.execute(
-                "DELETE FROM application_authorization_codes WHERE access_id = ?1",
-                [&access.access_id],
+        if let ApplicationGrant::RefreshToken {
+            target: ApplicationTokenTarget::AccessKey { broker_tools },
+            ..
+        } = grant
+        {
+            let minted = access_keys::mint_application_key(
+                tx,
+                hasher,
+                config.usernames,
+                config.access_key_types,
+                access_keys::ApplicationKeyRequest {
+                    access: &access,
+                    grant_id: &refresh_grant.grant_id,
+                    terms,
+                    broker_tools,
+                },
+                now,
+            )?;
+            let minted = match minted {
+                Ok(minted) => minted,
+                Err(refusal) => return refused(refusal, Some(&access)),
+            };
+            record_refresh_use(tx, &refresh_grant, &current)?;
+            return Ok(Ok(ApplicationMint::AccessKey(minted)));
+        }
+        let live_broker_tokens: i64 = tx
+            .query_row(
+                "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
+                 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
+                params![access.access_id, current],
+                |row| row.get(0),
             )
             .map_err(sql_unavailable)?;
-            revoke_access_tokens(tx, &access.access_id, &access.principal_id, &current)?
+        if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
+            return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
         }
-        ApplicationGrant::RefreshToken { .. } => {
-            let live_broker_tokens: i64 = tx
-                .query_row(
-                    "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
-                     AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
-                    params![access.access_id, current],
-                    |row| row.get(0),
-                )
-                .map_err(sql_unavailable)?;
-            if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
-                return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
-            }
-            0
-        }
+        record_refresh_use(tx, &refresh_grant, &current)?;
+        (refresh_grant.grant_id, None, 0)
+    } else {
+        let (grant_id, refresh_token, replaced_tokens) =
+            replace_confidential_grant(tx, hasher, &access, &current)?;
+        (grant_id, Some(refresh_token), replaced_tokens)
     };
     let read_only = terms.read_only || access.read_only;
     let scopes = token_scopes(terms, access.read_only);
@@ -1427,8 +1496,9 @@ fn mint_tx(
     tx.execute(
         "INSERT INTO broker_tokens
          (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
-          expires_at, revoked_at, revoked_by, last_used_at, created_by, application_access_id)
-         VALUES (?1, ?2, ?3, ?4, 'agent_invoke', ?5, ?6, ?7, NULL, NULL, NULL, ?3, ?8)",
+          expires_at, revoked_at, revoked_by, last_used_at, created_by, application_access_id,
+          application_grant_id)
+         VALUES (?1, ?2, ?3, ?4, 'agent_invoke', ?5, ?6, ?7, NULL, NULL, NULL, ?3, ?8, ?9)",
         params![
             token_id,
             hasher.hash(&token)?,
@@ -1437,30 +1507,11 @@ fn mint_tx(
             scopes.to_string(),
             now_string(),
             normalized_timestamp(now + Duration::seconds(ttl)),
-            access.access_id
+            access.access_id,
+            grant_id,
         ],
     )
     .map_err(sql_unavailable)?;
-    let refresh_token = match grant {
-        ApplicationGrant::AuthorizationCode { .. } => {
-            let refresh_token = generate_application_secret(REFRESH_TOKEN_PREFIX);
-            tx.execute(
-                "UPDATE application_access SET refresh_token_hash = ?2, connected_at = ?3,
-                 last_used_at = ?3 WHERE access_id = ?1",
-                params![access.access_id, hasher.hash(&refresh_token)?, current],
-            )
-            .map_err(sql_unavailable)?;
-            Some(refresh_token)
-        }
-        ApplicationGrant::RefreshToken { .. } => {
-            tx.execute(
-                "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
-                params![access.access_id, current],
-            )
-            .map_err(sql_unavailable)?;
-            None
-        }
-    };
     let access = access_by(tx, "a.access_id", &access.access_id, &current)?
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)?;
     Ok(Ok(ApplicationMint::Broker(ApplicationTokenMint {

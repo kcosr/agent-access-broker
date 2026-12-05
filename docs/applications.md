@@ -8,9 +8,9 @@ application then obtains fresh, short-lived Broker tokens or access keys for
 its workloads. The person never holds those credentials.
 
 In this document an *application* is the inbound client and an *application
-access* is one person's approval of it. Both are unrelated to
-[credential connections](providers.md), which are the Broker's outbound
-accounts at provider services.
+access* is one person's approval of it. A *grant* is a sign-in under that
+access and holds its refresh token. The Broker's outbound accounts at provider
+services are called [credential connections](providers.md).
 
 The Broker acts as an OAuth 2.0 authorization server for these applications:
 authorization code with PKCE (S256), confidential preregistered clients,
@@ -131,14 +131,12 @@ codes for it become invalid.
 6. Whenever it needs another credential, the application uses the refresh
    token, selecting a resource for an access key or omitting it for a Broker token.
 
-An approval only issues the code. The code exchange is what connects: it
-installs the new refresh token and, in the same transaction, ends the previous
-refresh token, every Broker token and access key minted through it, and any code still
-outstanding for that person and application. The last successful exchange is
-therefore always the live grant. An approval whose code the application never
-redeems (a closed tab, a client error, a superseded attempt) changes nothing:
-an existing connection keeps working, and the approval expires with its code
-after 60 seconds. Reconnecting keeps the access, its ID and its administrator
+An approval issues the code. Exchanging the code connects the application by
+creating a grant with the new refresh token. The same transaction ends any
+prior grant, its refresh token, Broker tokens and keys, and every other
+outstanding code for that person and application. An existing sign-in keeps
+working while a new code awaits exchange. An unredeemed code expires after
+60 seconds. Reconnecting keeps the access, its ID and its administrator
 settings. Ending the consent, by the person or by the application, never lifts
 an administrator's restriction; see [managing access](#managing-access).
 
@@ -352,10 +350,11 @@ its own tokens across people. `token_type_hint` is ignored. The response has
 ```
 
 Key status runs the same complete active test as resolution. Broker-token
-status checks stored revocation, expiry and pause, a live access and current
-registration terms; it does not check a request execution context. Unknown,
-other-client and refresh tokens are inactive. Status writes no last-use or
-refresh timestamp, renews no membership and audits no ordinary answer.
+status checks stored revocation, expiry and pause, enabled access, the
+credential's own grant and current registration terms. Status applies across
+request execution contexts. Unknown, other-client and refresh tokens are
+inactive. Status writes no last-use or refresh timestamp, renews no membership
+and audits no ordinary answer.
 
 Invalid client credentials return 401 `invalid_client` with
 `WWW-Authenticate: Basic`; a missing or repeated `token`, a non-form body or
@@ -405,10 +404,10 @@ indicates a client configuration problem.
 | Username changed or released | Unaffected | Inactive |
 | Client revokes one credential | That credential only | That credential only |
 
-Keys also require a connected, enabled access, a connecting registration,
+Keys also require their own grant, an enabled access, a connecting registration,
 usable unchanged username and at least one currently eligible type within its
-deadline. A missing, disabled or disconnected access yields `revoked`; a
-removed or non-connecting registration yields `no_access_key_type`.
+deadline. A missing grant or a missing or disabled access yields `revoked`.
+A removed or non-connecting registration yields `no_access_key_type`.
 
 ## Managing access
 
@@ -439,18 +438,17 @@ A person, and the application by revoking its refresh token, can end the
 consent but cannot remove an administrator's restriction. When they
 disconnect:
 
-- the refresh token and every live Broker token and key end, and the access leaves the
-  person's own list, which holds only connected applications;
+- the grant, its refresh token and every live Broker token and key end, and
+  the access leaves the person's own list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
 - an access that is disabled or read-only is kept, disconnected, with its
   settings and its ID. The administrator's list still shows it, with
   `connected: false`. A later approval reuses it: a disabled access still
   cannot be connected, and a read-only one stays read-only.
 
-`connected` is true while the application holds a working refresh token: from
-its first successful code exchange until a disconnect. It stays true through a
-new approval, and a first approval is not connected until its code is
-redeemed. `connectedAt` is the time of the latest successful code exchange
+`connected` is true while the access has a grant, from its first successful
+code exchange until a disconnect. It stays true through a new approval.
+`connectedAt` is the time of the latest successful code exchange
 (for an access that was never connected, the time of its first approval).
 
 Only an administrator's delete removes a restricted access, after which the

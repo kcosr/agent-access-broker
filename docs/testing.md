@@ -1600,6 +1600,10 @@ binary and administers the access with
 `admin principals application-access`.
 
 Core `managed_store/application_access_tests.rs` covers migration 041.
+`managed_store/application_grants_tests.rs` upgrades a migration-041 store
+with live credentials, a restricted access and an outstanding first exchange.
+It also checks re-approval, immutable credential links and grant checks in
+status and key resolution alongside normal Broker-token admission.
 `managed_store/application_access_key_tests.rs` covers both resource choices,
 mint ordering, fixed expiry and dynamic type deadlines,
 independent key caps under concurrent inserts, lifecycle and retention,

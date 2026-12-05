@@ -232,7 +232,7 @@ fn application_key_migration_preserves_keys_and_enforces_immutable_private_links
     );
     let before = old.access_key("ak_portal").unwrap().unwrap();
     drop(old);
-    let store = store_at(&path, None);
+    let store = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
     assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
     assert_eq!(store.access_key("ak_portal").unwrap().unwrap(), before);
     let fingerprint = format!("sha256:{}", "a".repeat(64));
@@ -284,7 +284,7 @@ fn application_key_migration_preserves_keys_and_enforces_immutable_private_links
         );
     }
     drop(store);
-    let reopened = store_at(&path, None);
+    let reopened = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
     assert!(!reopened.migration_applied_this_open(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
 }
 
@@ -841,13 +841,16 @@ fn mint_rechecks_the_application_the_person_idleness_and_the_live_bound() {
     // Idle expiry counts from the last use.
     sql(
         &store,
-        "UPDATE application_access SET last_used_at = '2000-01-01T00:00:00Z'",
+        "UPDATE application_grants SET last_used_at = '2000-01-01T00:00:00Z'",
     );
     assert_eq!(
         refusal(refresh(&store, Some(&registration(false)), &refresh_token)),
         ApplicationGrantRefusal::RefreshTokenIdle
     );
-    sql(&store, "UPDATE application_access SET last_used_at = NULL");
+    sql(
+        &store,
+        "UPDATE application_grants SET last_used_at = created_at",
+    );
     assert!(refresh(&store, Some(&registration(false)), &refresh_token).is_ok());
 
     // The live-token bound.
@@ -1268,10 +1271,11 @@ fn pending_requests_are_bounded() {
             hash[..8].copy_from_slice(&index.to_be_bytes());
             conn.execute(
                 "INSERT INTO application_authorization_requests
-                 (request_hash, application_id, encrypted_payload, encryption_nonce, created_at,
-                  expires_at) VALUES (?1, 'example-runner', x'00', x'000000000000000000000000',
+                 (request_hash, application_id, client_id, client_type, encrypted_payload,
+                  encryption_nonce, created_at, expires_at)
+                 VALUES (?1, ?2, ?2, 'confidential', x'00', x'000000000000000000000000',
                   '2000-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
-                params![hash.as_slice()],
+                params![hash.as_slice(), APP],
             )
             .unwrap();
         }

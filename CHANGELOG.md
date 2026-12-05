@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Application sign-ins require managed-store migration `042_application_grants`.**
+  Back up before startup with `auto_migrate = true`. Existing refresh tokens
+  and their credentials keep working. Rollback requires the matching
+  pre-migration database and executable. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+
 - **Gateway supplemental-action and compound scalar projection contracts.**
   SDK preflight returns typed forward/refusal outcomes with required actions;
   gateway authors must update to `GatewayPreflightOutcome`. Action metadata

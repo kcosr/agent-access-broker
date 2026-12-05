@@ -1809,6 +1809,14 @@ ledger; rollback requires the matching pre-migration database, configuration,
 keys and binary. Do not remove columns or edit the ledger. See
 [application access storage](database.md#application-access).
 
+Migration `042_application_grants` stores each connected access as a grant and
+keeps its existing refresh token, Broker tokens and application keys usable.
+Back up before starting the new Broker with `auto_migrate = true`. Check
+`agent-access admin store status` for `042_application_grants` and verify
+refresh on the isolated restored copy. For rollback, restore the pre-042
+database with its matching executable, configuration and keys. See
+[application access storage](database.md#application-access).
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained

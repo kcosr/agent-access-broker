@@ -1650,7 +1650,8 @@ the raw key is never a Broker credential.
 Registrations are TOML (`[applications.<id>]`), loaded with their client
 secrets into each runtime generation beside the trusted callers
 (`applications_config.rs`). The managed store owns everything else
-(`managed_store/application_access.rs`, migration `037_application_access`):
+(`managed_store/application_access.rs`, migrations `037_application_access`,
+`041_application_access_keys` and `042_application_grants`):
 
 - **Pending requests.** The authorization endpoint validates the client and its
   exact redirect URI, stores the request for 10 minutes and redirects the
@@ -1670,13 +1671,12 @@ secrets into each runtime generation beside the trusted callers
   current registration's access key type IDs and display names in configured
   order. Consent shows those types and that an administrator can change them;
   eligibility and username standing do not gate approval.
-- **Minting.** Code exchange and refresh share one transaction that consumes
-  the code or finds the refresh-token hash and re-checks the application, the
-  access, the person, refresh idleness and the live-token bound before
-  inserting the token. A redeemed code is the new grant: the same transaction
-  installs its refresh token and ends the previous one, the Broker tokens and
-  access keys minted through it and the access's other pending codes. A Broker
-  token's caveats are the application's contexts and services
+- **Minting.** Code exchange and refresh run in an immediate transaction that
+  consumes the code or finds the grant by its refresh-token hash and checks
+  the application, access, person, refresh idleness and live-token bound. A
+  successful code exchange creates a grant and ends any earlier grant, its
+  Broker tokens and keys, and the access's other outstanding codes in that
+  transaction. A Broker token's caveats are the application's contexts and services
   and `readOnly` when the application's level is `read_only` or the access is
   read-only. The host runs it through the reload fence used for token issuance
   (`token_store_call_from_snapshot`), so the registration it was admitted with
@@ -1688,11 +1688,12 @@ secrets into each runtime generation beside the trusted callers
   for a resolving-service key or a Broker-tools key; absent `resource` selects
   a Broker token. The mint transaction checks the current registration's
   types, the person's key standing and eligibility, then its independent cap
-  of 256 live keys per access. The key records the access link and username
-  incarnation, no type links, and a fixed expiry bounded by the registration
+  of 256 live keys per access. The key records the access link, its grant ID,
+  the username incarnation and a fixed expiry bounded by the registration
   TTL and eligible types' current maxima. Only a Broker-tools key stores a
   fingerprint (migration `041_application_access_keys`). Resolution and status
-  evaluate current standing, linked access, registration and eligible types.
+  evaluate current standing, linked access and grant, registration and eligible
+  types.
 - **Ending tokens.** Every actual access-settings change revokes its live
   Broker tokens; it ends keys only when disabling the access. Removal,
   disconnect, redeemed re-approval and refresh-token revocation end both kinds
@@ -1712,8 +1713,8 @@ secrets into each runtime generation beside the trusted callers
   `revokedTokens` result and audit count includes keys. Startup has published
   nothing, so it stops instead of serving when the step fails.
 - **Restrictions outlive consent.** A disconnect by the person or the
-  application clears the refresh token but keeps a disabled or read-only row
-  for the next approval to reuse; only an administrator deletes it. The
+  application ends the grant. A disabled or read-only access stays available
+  for the next approval, and only an administrator can delete it. The
   settings version does not move for connecting or disconnecting.
 - **Current registration.** The decision and the code exchange check the
   stored redirect URI against the fenced generation's registration, so nothing

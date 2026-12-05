@@ -410,7 +410,7 @@ the secret while retaining the committed row; never retry issuance automatically
 
 `docs/applications.md` is the contract for registered applications
 (`[applications.<id>]`, `applications_config.rs`,
-`managed_store/application_access.rs`, migration `037`, host
+`managed_store/application_access.rs`, migrations `037`, `041` and `042`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
 The wire contract is fixed for clients: metadata, authorization code with PKCE
 S256, `client_secret_basic`, non-rotating refresh tokens, revocation, client
@@ -419,12 +419,13 @@ including those made before their handlers. In this repository "connection"
 means an outbound provider account; the inbound objects are an application and
 a person's application access.
 
-An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row,
-so every admission path works unchanged; never add an identity path or special
-admission for that token. Its caveats are fixed at mint: the application's contexts
-and services, and `readOnly` when the level is `read_only` or the access is
-read-only. Per-person settings only narrow. Connecting is independent of
-self-service and of the agent-token issuance policy: the personal routes use
+An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row.
+Ordinary admission checks the token's stored state and caveats independently
+of the application, access and grant. Minting fixes its caveats using the
+application's contexts and services, and sets `readOnly` when the level is
+`read_only` or the access is read-only. Per-person settings only narrow.
+Connecting is independent of self-service and agent-token issuance policy.
+The personal routes use
 `ManagementAccess::Account`, and consent requires a browser session with CSRF,
 never a bearer token.
 
@@ -437,12 +438,13 @@ never authenticate a Broker principal or caller directly.
 Approval, mint and refresh re-check inside their transaction that the
 application is registered and not `none`, the access is enabled, the person is
 an enabled human and the refresh token is not idle. An approval only issues a
-code (with a not-yet-connected placeholder row for a first approval); the code
-exchange installs the new refresh token and, in the same transaction, ends the
-previous refresh token, its tokens and the access's other codes, so an
-unredeemed approval never ends a working consent. The decision (approve and
-cancel alike) and the code exchange also require the stored redirect URI to be
-registered still; never return a browser or a code to an address the fenced
+code, creating a disconnected placeholder for a first approval. The code
+exchange creates the access's one non-rotating grant and in the same
+transaction replaces any prior grant, revokes the earlier Broker tokens and
+keys, and cancels the access's other codes. A grant holds the refresh-token
+hash and its creation and last-use times. Grant presence makes the access
+connected. Approval, cancellation and code exchange require the stored
+redirect URI to be registered still. Never return a browser or a code to an address the fenced
 registration no longer lists. Mint and revocation run in owners that keep the
 request's admission permit through store completion and audit; mint also
 holds the token-issuance reload fence. A failed mint audit keeps the committed
@@ -496,9 +498,12 @@ a full key cap is
 `temporarily_unavailable`. Application keys do not consume the account's
 100-key allowance or make its Keys page visible or troubled; username live and
 ended counts still include them. Purge both kinds seven days after they end,
-and retain a disconnected access row while either kind has live tokens.
-Both tables' `application_access_id` links deliberately have no foreign key;
-the key's link is immutable and retained after its access is removed.
+and retain a disconnected access row while either kind has live tokens,
+while a code awaits exchange or while an administrator's restriction applies.
+Both tables store `application_access_id` without a foreign key. The key's
+access link is immutable. Both tables also carry an indexed,
+immutable `application_grant_id` without a foreign key. Credentials retain
+the links through retention.
 
 A refresh without `resource` mints a Broker token. The fixed resources
 `urn:agent-access-broker:access-key` and
@@ -515,10 +520,10 @@ previous registration. Key mint ignores `self_service`, stores the application
 ID as its name and no type links, and fixes expiry at the minimum of the
 registration TTL and eligible types' finite maxima. Lifetime options are not
 selected by application issuance. Resolution reads the current eligible types
-and their validity through the shared key evaluator. Missing, disabled or
-disconnected access is `revoked`; a missing or non-connecting registration is
-`no_access_key_type`. Broker-tools mint stores the SHA-256 fingerprint of the
-whole raw key, in canonical `sha256:` form; the other resource stores none.
+and their validity through the shared key evaluator. A missing or disabled
+access or a missing grant for that key yields `revoked`. An absent or
+non-connecting registration yields `no_access_key_type`. Broker-tools mint
+stores the SHA-256 fingerprint of the whole raw key in canonical `sha256:` form.
 The nullable unique fingerprint is immutable, permitted only on application
 keys and never serialized, audited, logged or included in `Debug`.
 
@@ -528,10 +533,11 @@ in metadata. Return only `{active:false}` or `{active:true,exp,token_use}`, wher
 `token_use` is `access_key` or `broker`, within 1 KiB and with no-store headers.
 An application can inspect its own tokens across people; unknown, other-client
 and refresh tokens are inactive. Key status shares resolution's complete active
-test; Broker status checks stored revocation, expiry and pause, live access and
-current registration terms. Never update usage or renew membership. Ordinary
-status answers are unaudited; client-authentication and form refusals retain
-the revocation endpoint's audit behavior.
+test. Broker status checks stored revocation, expiry and pause, enabled
+access, the token's own grant and current registration terms. Never update
+usage or renew membership. Ordinary status answers are unaudited.
+Client-authentication and form refusals retain the revocation endpoint's audit
+behavior.
 
 Codes, refresh tokens and client secrets stay outside the `aab_` namespace and
 are never accepted as caller credentials. Store only keyed hashes of codes and
@@ -1880,9 +1886,9 @@ Broker credential boundary and identity-token import/readiness.
 
 At admission and every proof revalidation, run the shared key evaluator with the
 current registrations and access-key types, including expiry, username standing,
-identity-access pause, linked access and eligible-type deadlines. Read current
-application limits through the same scope builder as Broker-token minting; carry
-contexts, services and effective read-only into the existing agent-invoke
+identity-access pause, linked access and grant, and eligible-type deadlines.
+Read current application limits through the same scope builder as Broker-token
+minting. Carry contexts, services and effective read-only into the existing agent-invoke
 ceiling. Lookup writes no usage or membership state. The private proof binds the
 person, identity-access gate, fingerprint, key ID, application/access ID, access
 version and limits digest. Match the supplied fingerprint first, then recheck

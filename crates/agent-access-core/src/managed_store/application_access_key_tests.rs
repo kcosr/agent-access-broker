@@ -1,6 +1,8 @@
 use super::*;
 use crate::AccessKeyType;
 
+#[path = "application_grants_tests.rs"]
+mod grants;
 #[path = "application_key_identity_tests.rs"]
 mod identity;
 
@@ -701,7 +703,7 @@ fn resolution_refuses_missing_connections_and_unavailable_registrations_without_
     assert!(stored_key(&store, &minted).revoked_at.is_none());
     for statement in [
         "UPDATE application_access SET enabled = 0",
-        "UPDATE application_access SET enabled = 1, refresh_token_hash = NULL",
+        "UPDATE application_access SET enabled = 1; DELETE FROM application_grants",
         "DELETE FROM application_access",
     ] {
         sql(&store, statement);
@@ -765,7 +767,7 @@ fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days()
             .with_timezone(&Utc);
     sql(
         &store,
-        "UPDATE application_access SET refresh_token_hash = NULL;
+        "DELETE FROM application_grants;
         UPDATE broker_tokens SET revoked_at = created_at, revoked_by = 'alice';",
     );
     let conn = store.connection.lock().unwrap();

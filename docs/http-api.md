@@ -4307,8 +4307,8 @@ connected, createdAt, connectedAt, updatedAt, updatedBy, lastUsedAt,
 liveTokenCount}`. `applicationName` and `connect` are null and
 `applicationAvailable` is false while the application is not registered.
 `effectiveReadOnly` is true when the application's level is `read_only` or the
-access is read-only. `connected` is true while the application holds a working
-refresh token: from its first successful code exchange until a disconnect,
+access is read-only. `connected` is true while the access holds a grant, from
+its first successful code exchange until a disconnect,
 including while a newer approval awaits its exchange. `connectedAt` is the
 time of the latest successful exchange. `liveTokenCount` counts the unexpired,
 unrevoked Broker tokens and application keys minted through the access, which
@@ -4329,8 +4329,8 @@ removal). `connected` is false for a first approval whose code has not been
 redeemed and after a disconnect.
 
 The personal removal needs no version and applies only to a connected access;
-any other answers 404 `application_access_not_found`. It ends the consent (the
-refresh token and live tokens) and deletes the access unless an administrator
+any other answers 404 `application_access_not_found`. It ends the grant, its
+refresh token and live credentials and deletes the access unless an administrator
 disabled it or made it read-only. A restricted access is kept, disconnected,
 with its ID, settings and version, stays in the administrator's list with
 `connected: false`, and is reused by a later approval. The application's
