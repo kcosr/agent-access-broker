@@ -595,13 +595,32 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
         tool["inputSchema"]["properties"]["inputs"]["required"],
         json!(["projectKey"])
     );
-    let issue_search = &find_tool("issue.search")["inputSchema"]["properties"]["inputs"];
+    let issue_search_tool = find_tool("issue.search");
+    let issue_search = &issue_search_tool["inputSchema"]["properties"]["inputs"];
     let pull_request = &issue_search["properties"]["pullRequest"];
     assert_eq!(issue_search["required"], json!(["projectKey"]));
-    assert_eq!(pull_request["type"], "string");
     assert_eq!(
-        pull_request["description"],
-        "Exact pull request key. Provide branch or pullRequest. Omit both for main."
+        pull_request,
+        &json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[!-~]+$",
+            "description": "Exact pull request key. Provide branch or pullRequest. Omit both for main."
+        })
+    );
+    let described_search = mcp
+        .request(
+            "tools/call",
+            json!({
+                "name": "actions_describe",
+                "arguments": {"service": "sonarqube", "action": "issue.search"}
+            }),
+        )
+        .await;
+    assert_eq!(
+        described_search["result"]["structuredContent"]["mcpTool"]["inputSchema"],
+        issue_search_tool["inputSchema"]
     );
     let described = mcp
         .request(

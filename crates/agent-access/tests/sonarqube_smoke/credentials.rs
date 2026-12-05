@@ -10,13 +10,14 @@ const CREDENTIAL_PATH: &str = "/v1/credentials/connections/sonar-account";
 const VERIFY_PATH: &str = "/v1/credentials/connections/sonar-account/verify";
 const PROFILE: &str = "sonarqube-user-token";
 const PROFILE_LABEL: &str = "SonarQube User token";
+const ADMIN: &str = "fixture-admin";
 const OWNER: &str = "exact-agent";
 const PEER: &str = "peer-agent";
 const OWNER_TOKEN: &str = "fixture-sonar-personal-bearer";
 const COMMENT: &str = "issue.comment.add";
 const COMMENT_TEXT: &str = "  PRIVATE_PERSONAL_SONAR_COMMENT &=+ ☀  ";
 
-fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [String; 4] {
+fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [String; 5] {
     let credentials = config["credentials"].as_table_mut().unwrap();
     credentials.insert(
         "connections".into(),
@@ -68,7 +69,7 @@ fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [S
     for (principal, role) in [
         (OWNER, PrincipalRole::User),
         (PEER, PrincipalRole::User),
-        ("fixture-admin", PrincipalRole::Admin),
+        (ADMIN, PrincipalRole::Admin),
     ] {
         create_fixture_principal(&store, &contexts, principal, role);
     }
@@ -82,6 +83,7 @@ fn configure_credentials(directory: &FixtureDir, config: &mut toml::Value) -> [S
         (OWNER, BrokerTokenClass::UserManage, json!({})),
         (PEER, BrokerTokenClass::AgentInvoke, invoke_scopes),
         (PEER, BrokerTokenClass::UserManage, json!({})),
+        (ADMIN, BrokerTokenClass::Admin, json!({})),
     ]
     .map(|(principal, token_class, scopes)| {
         store
@@ -134,9 +136,36 @@ async fn save_owner_token(fixture: &SonarFixture, owner_manage: &str) -> Value {
     saved
 }
 
+async fn stored_owner_credential(fixture: &SonarFixture, owner_manage: &str) -> Value {
+    let (status, stored) =
+        manage_credentials(fixture, owner_manage, Method::GET, CREDENTIAL_PATH, None).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    stored["result"].clone()
+}
+
+async fn verify_owner_project(
+    fixture: &SonarFixture,
+    caller: &str,
+    verify_path: &str,
+    inputs: Value,
+    upstream: ResponseTemplate,
+) -> (StatusCode, Value) {
+    let query = [("component", FIRST_PROJECT)];
+    let before = fixture.requests().await.len();
+    let _mock = sonar_read_with_token(SHOW_PATH, &query, OWNER_TOKEN)
+        .respond_with(upstream)
+        .mount_as_scoped(&fixture.server)
+        .await;
+    let result = manage_credentials(fixture, caller, Method::POST, verify_path, Some(inputs)).await;
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), before + 1);
+    assert_read_with_token(&requests[before], SHOW_PATH, &query, OWNER_TOKEN);
+    result
+}
+
 #[tokio::test]
 async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_winning_grant() {
-    let (fixture, [owner_invoke, owner_manage, peer_invoke, peer_manage]) =
+    let (fixture, [owner_invoke, owner_manage, peer_invoke, peer_manage, _]) =
         SonarFixture::start_configured(&["project.view", COMMENT], configure_credentials).await;
     let (status, targets) = manage_credentials(
         &fixture,
@@ -328,7 +357,7 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
 
 #[tokio::test]
 async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_grant() {
-    let (fixture, [_, owner_manage, _, peer_manage]) =
+    let (fixture, [_, owner_manage, _, peer_manage, admin_manage]) =
         SonarFixture::start_configured(&[COMMENT], |directory, config| {
             let tokens = configure_credentials(directory, config);
             config["policy"]["resource_groups"]
@@ -343,9 +372,8 @@ async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_
                     }))
                     .unwrap(),
                 );
-            let personal_grant = config["policy"]["grants"]
-                .as_array_mut()
-                .unwrap()
+            let grants = config["policy"]["grants"].as_array_mut().unwrap();
+            let personal_grant = grants
                 .iter_mut()
                 .find(|grant| grant["credential_mode"].as_str() == Some("per_user"))
                 .unwrap();
@@ -353,47 +381,66 @@ async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_
             personal_grant["resources"] =
                 toml::Value::try_from(json!({"resource_group_ids": ["personal-projects"]}))
                     .unwrap();
+            let mut admin_grant = personal_grant.clone();
+            admin_grant["subjects"] = toml::Value::try_from([format!("user:{ADMIN}")]).unwrap();
+            admin_grant["resources"] =
+                toml::Value::try_from(json!({"resource_ids": ["operations"]})).unwrap();
+            grants.push(admin_grant);
             tokens
         })
         .await;
+    let admin_verify_path =
+        format!("/v1/admin/principals/{OWNER}/credentials/connections/{CONNECTION}/verify");
 
     let saved = save_owner_token(&fixture, &owner_manage).await;
     assert_eq!(saved["result"]["verificationStatus"], "not_verified");
     assert!(fixture.requests().await.is_empty());
-    for (token, inputs, expected_status, expected_reason) in [
+    for (token, verify_path, inputs, expected_status, expected_reason) in [
         (
             &owner_manage,
+            VERIFY_PATH,
             json!({"service": "sonarqube"}),
             StatusCode::BAD_REQUEST,
             "input_invalid",
         ),
         (
             &owner_manage,
+            VERIFY_PATH,
             json!({"service": "sonarqube", "repository": "team/app", "projectKey": FIRST_PROJECT}),
             StatusCode::BAD_REQUEST,
             "input_invalid",
         ),
         (
             &peer_manage,
+            VERIFY_PATH,
             json!({"service": "sonarqube", "projectKey": SECOND_PROJECT}),
             StatusCode::FORBIDDEN,
             "service_action_denied",
         ),
         (
             &owner_manage,
+            VERIFY_PATH,
             json!({"service": "sonarqube", "projectKey": "example:Payments-v2._"}),
             StatusCode::FORBIDDEN,
             "service_action_denied",
         ),
         (
             &peer_manage,
+            VERIFY_PATH,
             json!({"service": "sonarqube", "projectKey": FIRST_PROJECT}),
             StatusCode::NOT_FOUND,
             "credential_not_found",
         ),
+        (
+            &admin_manage,
+            admin_verify_path.as_str(),
+            json!({"service": "sonarqube", "projectKey": SECOND_PROJECT}),
+            StatusCode::FORBIDDEN,
+            "service_action_denied",
+        ),
     ] {
         let (status, denied) =
-            manage_credentials(&fixture, token, Method::POST, VERIFY_PATH, Some(inputs)).await;
+            manage_credentials(&fixture, token, Method::POST, verify_path, Some(inputs)).await;
         assert_eq!(status, expected_status, "{denied}");
         assert_eq!(denied["reasonCode"], expected_reason, "{denied}");
         assert_eq!(denied["decision"], "deny", "{denied}");
@@ -402,43 +449,51 @@ async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_
         assert!(fixture.requests().await.is_empty());
     }
 
-    let query = [("component", FIRST_PROJECT)];
     let mut public_project = project_show(FIRST_PROJECT);
     public_project["component"]["visibility"] = json!("public");
-    let public_mock = sonar_read_with_token(SHOW_PATH, &query, OWNER_TOKEN)
-        .respond_with(ResponseTemplate::new(200).set_body_json(public_project))
-        .mount_as_scoped(&fixture.server)
-        .await;
     let inputs = json!({"service": "sonarqube", "projectKey": FIRST_PROJECT});
-    let (status, refused) = manage_credentials(
+    let (status, refused) = verify_owner_project(
         &fixture,
         &owner_manage,
-        Method::POST,
         VERIFY_PATH,
-        Some(inputs.clone()),
+        inputs.clone(),
+        ResponseTemplate::new(200).set_body_json(public_project),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["reasonCode"], "input_invalid", "{refused}");
     assert!(refused.get("result").is_none(), "{refused}");
     let refused = refused.to_string();
-    let requests = fixture.requests().await;
-    assert_eq!(requests.len(), 1);
-    assert_read_with_token(&requests[0], SHOW_PATH, &query, OWNER_TOKEN);
-    drop(public_mock);
 
-    sonar_read_with_token(SHOW_PATH, &query, OWNER_TOKEN)
-        .respond_with(ResponseTemplate::new(200).set_body_json(project_show(FIRST_PROJECT)))
-        .mount(&fixture.server)
-        .await;
-    for inputs in [inputs, json!({"projectKey": FIRST_PROJECT})] {
-        let before = fixture.requests().await.len();
-        let (status, verified) = manage_credentials(
-            &fixture,
+    for (caller, verify_path, actor, operation, inputs) in [
+        (
             &owner_manage,
-            Method::POST,
             VERIFY_PATH,
-            Some(inputs),
+            OWNER,
+            "credentials.verify",
+            inputs.clone(),
+        ),
+        (
+            &owner_manage,
+            VERIFY_PATH,
+            OWNER,
+            "credentials.verify",
+            json!({"projectKey": FIRST_PROJECT}),
+        ),
+        (
+            &admin_manage,
+            admin_verify_path.as_str(),
+            ADMIN,
+            "admin.credentials.verify",
+            inputs,
+        ),
+    ] {
+        let (status, verified) = verify_owner_project(
+            &fixture,
+            caller,
+            verify_path,
+            inputs,
+            ResponseTemplate::new(200).set_body_json(project_show(FIRST_PROJECT)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{verified}");
@@ -456,23 +511,21 @@ async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_
             verified["result"]["lastVerifiedAt"].as_str().is_some(),
             "{verified}"
         );
-        let requests = fixture.requests().await;
-        assert_eq!(requests.len(), before + 1);
-        assert_read_with_token(&requests[before], SHOW_PATH, &query, OWNER_TOKEN);
 
         let audit = fixture.broker.audit().unwrap();
         let request_id = verified["requestId"].as_str().unwrap();
-        let records = audit.require_request(request_id, "broker", "credentials.verify");
+        let records = audit.require_request(request_id, "broker", operation);
         let record = records
             .iter()
             .find(|record| {
                 record["providerAudit"]["management"]["phase"] == "upstream_verification"
             })
             .unwrap_or_else(|| panic!("no upstream verification audit in {records:?}"));
-        assert_eq!(record["principal"], OWNER);
+        assert_eq!(record["principal"], actor);
         assert_eq!(record["decision"], "allow");
         assert_eq!(record["upstreamStatus"], 200);
         let target = &record["providerAudit"]["management"]["target"];
+        assert_eq!(target["principal"], OWNER);
         assert_eq!(target["connection"], CONNECTION);
         assert_eq!(target["probeService"], "sonarqube");
         assert_eq!(target["projectKey"], FIRST_PROJECT);
@@ -482,11 +535,122 @@ async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_
         );
         let audit_text = audit.text();
         let verified = verified.to_string();
-        for private in [OWNER_TOKEN, SONAR_TOKEN, PRIVATE_UPSTREAM_VALUE] {
+        for private in [
+            OWNER_TOKEN,
+            SONAR_TOKEN,
+            PRIVATE_UPSTREAM_VALUE,
+            caller.as_str(),
+        ] {
             assert!(!verified.contains(private));
             assert!(!refused.contains(private));
             assert!(!audit_text.contains(private));
         }
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn records_bearer_rejection_and_preserves_verification_when_project_proof_is_inconclusive() {
+    let (fixture, [_, owner_manage, _, _, _]) =
+        SonarFixture::start_configured(&["project.view"], configure_credentials).await;
+    save_owner_token(&fixture, &owner_manage).await;
+    let inputs = json!({"service": "sonarqube", "projectKey": FIRST_PROJECT});
+    let (status, verified) = verify_owner_project(
+        &fixture,
+        &owner_manage,
+        VERIFY_PATH,
+        inputs.clone(),
+        ResponseTemplate::new(200).set_body_json(project_show(FIRST_PROJECT)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    let verified = &verified["result"];
+    assert_eq!(verified["verificationStatus"], "upstream_verified");
+    assert!(verified["lastVerifiedAt"].as_str().is_some(), "{verified}");
+    assert_eq!(
+        verified["lastVerificationAttemptAt"],
+        verified["lastVerifiedAt"]
+    );
+    assert!(
+        verified["lastVerificationErrorCode"].is_null(),
+        "{verified}"
+    );
+
+    let mut missing_visibility = project_show(FIRST_PROJECT);
+    missing_visibility["component"]
+        .as_object_mut()
+        .unwrap()
+        .remove("visibility")
+        .unwrap();
+    let mut invalid_visibility = project_show(FIRST_PROJECT);
+    invalid_visibility["component"]["visibility"] = json!("internal");
+    for (upstream, expected_status, reason) in [
+        (sonar_error(404), StatusCode::FORBIDDEN, "scope_unresolved"),
+        (
+            ResponseTemplate::new(200).set_body_json(missing_visibility),
+            StatusCode::BAD_GATEWAY,
+            "upstream_protocol_failed",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(invalid_visibility),
+            StatusCode::BAD_GATEWAY,
+            "upstream_protocol_failed",
+        ),
+    ] {
+        let (status, inconclusive) = verify_owner_project(
+            &fixture,
+            &owner_manage,
+            VERIFY_PATH,
+            inputs.clone(),
+            upstream,
+        )
+        .await;
+        assert_eq!(status, expected_status, "{inconclusive}");
+        assert_eq!(inconclusive["reasonCode"], reason, "{inconclusive}");
+        assert!(inconclusive.get("result").is_none(), "{inconclusive}");
+        let stored = stored_owner_credential(&fixture, &owner_manage).await;
+        for field in [
+            "verificationStatus",
+            "lastVerifiedAt",
+            "lastVerificationAttemptAt",
+            "lastVerificationErrorCode",
+        ] {
+            assert_eq!(stored[field], verified[field], "{field}: {stored}");
+        }
+    }
+
+    for (upstream_status, reason) in [(401, "upstream_unauthorized"), (403, "upstream_forbidden")] {
+        let saved = save_owner_token(&fixture, &owner_manage).await;
+        assert_eq!(saved["result"]["verificationStatus"], "not_verified");
+        assert!(saved["result"]["lastVerificationAttemptAt"].is_null());
+        assert!(saved["result"]["lastVerificationErrorCode"].is_null());
+
+        let (status, rejected) = verify_owner_project(
+            &fixture,
+            &owner_manage,
+            VERIFY_PATH,
+            inputs.clone(),
+            sonar_error(upstream_status),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{rejected}");
+        assert_eq!(rejected["decision"], "deny", "{rejected}");
+        assert_eq!(rejected["reasonCode"], reason, "{rejected}");
+        assert!(rejected.get("result").is_none(), "{rejected}");
+        let stored = stored_owner_credential(&fixture, &owner_manage).await;
+        assert_eq!(stored["credentialId"], saved["result"]["credentialId"]);
+        assert_eq!(
+            stored["verificationStatus"], "verification_failed",
+            "{stored}"
+        );
+        assert!(
+            stored["lastVerificationAttemptAt"]
+                .as_str()
+                .is_some_and(|timestamp| !timestamp.is_empty()),
+            "{stored}"
+        );
+        assert_eq!(stored["lastVerificationErrorCode"], reason, "{stored}");
+        assert!(stored["lastVerifiedAt"].is_null(), "{stored}");
     }
     fixture.stop().await;
 }

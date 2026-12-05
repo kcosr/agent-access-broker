@@ -209,6 +209,7 @@ impl SonarResponse<()> {
 #[derive(Clone, Copy)]
 pub(crate) enum ReadStage {
     ProjectProof,
+    CredentialProjectProof,
     QualityGate,
     Measures,
     IssueLookup,
@@ -218,7 +219,7 @@ pub(crate) enum ReadStage {
 impl ReadStage {
     fn path(self) -> &'static str {
         match self {
-            Self::ProjectProof => COMPONENT_ROUTE,
+            Self::ProjectProof | Self::CredentialProjectProof => COMPONENT_ROUTE,
             Self::QualityGate => QUALITY_GATE_ROUTE,
             Self::Measures => MEASURE_ROUTE,
             Self::IssueLookup | Self::IssueSearch { .. } => ISSUE_SEARCH_ROUTE,
@@ -227,7 +228,7 @@ impl ReadStage {
 
     fn operation(self) -> &'static str {
         match self {
-            Self::ProjectProof => "components.show",
+            Self::ProjectProof | Self::CredentialProjectProof => "components.show",
             Self::QualityGate => "qualitygates.project_status",
             Self::Measures => "measures.component",
             Self::IssueLookup => "issues.lookup",
@@ -288,9 +289,9 @@ pub(crate) fn protocol_failure(message: &'static str) -> ProviderError {
 
 fn read_status_failure(stage: ReadStage, response: &Response) -> Option<ProviderError> {
     Some(match (stage, response.status().as_u16()) {
-        (ReadStage::ProjectProof, 400 | 403 | 404) | (ReadStage::IssueLookup, 403 | 404) => {
-            scope_unresolved()
-        }
+        (ReadStage::ProjectProof, 400 | 403 | 404)
+        | (ReadStage::CredentialProjectProof, 400 | 404)
+        | (ReadStage::IssueLookup, 403 | 404) => scope_unresolved(),
         (ReadStage::IssueSearch { has_created_from }, 400) => ProviderError::deny(
             ReasonCode::InputInvalid,
             if has_created_from {

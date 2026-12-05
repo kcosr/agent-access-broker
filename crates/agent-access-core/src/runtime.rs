@@ -4863,24 +4863,39 @@ impl BrokerRuntime {
         identity: &IdentityContext,
         project_key: &str,
     ) -> Result<(), ProviderError> {
-        let (descriptor, scope, resource_type) = self
+        let unavailable = || {
+            ProviderError::deny(
+                ReasonCode::ServiceActionDenied,
+                "service has no eligible project credential verification consumer",
+            )
+        };
+        let provider_available = self.providers.contains_key(service);
+        let descriptor = self
             .services
             .get(service)
             .filter(|descriptor| {
                 descriptor.credentials.verification_supported
-                    && self.providers.contains_key(service)
+                    && (provider_available || self.gateway_config(service).is_some())
             })
-            .and_then(|descriptor| {
-                let scope = descriptor.credentials.project_verification_scope?;
-                let (resource_type, _) = descriptor.resource_scopes.get(scope)?.as_scalar()?;
-                Some((descriptor, scope, self.resource_types.get(resource_type)?))
-            })
+            .ok_or_else(unavailable)?;
+        let scope = descriptor
+            .credentials
+            .project_verification_scope
             .ok_or_else(|| {
                 ProviderError::deny(
-                    ReasonCode::ServiceActionDenied,
-                    "service has no eligible project credential verification consumer",
+                    ReasonCode::InputInvalid,
+                    "credential verification input is not supported for service",
                 )
             })?;
+        if !provider_available {
+            return Err(unavailable());
+        }
+        let resource_type = descriptor
+            .resource_scopes
+            .get(scope)
+            .and_then(ResourceScopeCapabilities::as_scalar)
+            .and_then(|(resource_type, _)| self.resource_types.get(resource_type))
+            .ok_or_else(unavailable)?;
         if !resource_type.accepts(&ResourceSelector::Exact {
             value: project_key.to_owned(),
         }) {

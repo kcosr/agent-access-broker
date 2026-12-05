@@ -296,6 +296,13 @@ All notable changes to this project are documented in this file.
   and `reopen` transitions. See [SonarQube setup](docs/providers-sonarqube.md).
   ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
 
+- **SDK:** Native providers can declare a project credential probe with
+  `CredentialDescriptor::with_project_verification` and implement
+  `Provider::verify_project_credential`. The `projectKey` verification input
+  is reserved for descriptors that declare a project verification scope.
+  [Credential verification](docs/provider-sdk.md#credential-verification)
+  ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
+
 - **Registered applications can mint short-lived access keys and inspect or
   revoke their own keys and Broker tokens.** Registration `access_key_types`
   controls the currently eligible types; consent displays them. Broker-tools

@@ -6831,6 +6831,47 @@ fn retained_invoke_descriptor_without_provider_is_unavailable_for_verification()
     assert_eq!(error.decision(), Decision::Deny);
     assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
     assert_eq!(error.message, "service is not supported");
+    let project_error = runtime
+        .preflight_project_credential_verification(
+            "retained_import",
+            &IdentityContext::anonymous(),
+            "TEST",
+        )
+        .unwrap_err();
+    assert_eq!(project_error.reason_code(), ReasonCode::ServiceActionDenied);
+}
+
+#[test]
+fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
+    let mut config = base_fake_config();
+    config.credentials.service.insert(
+        "gitlab_git".into(),
+        fake_service_credential("env:TEST_GITLAB_SERVICE_TOKEN"),
+    );
+    config
+        .gateways
+        .insert("gitlab_git".into(), git_gateway_config());
+    let mut runtime = BrokerRuntime::new(config).unwrap();
+    let identity = IdentityContext::anonymous();
+    for (service, reason) in [
+        ("fake", ReasonCode::InputInvalid),
+        ("gitlab_git", ReasonCode::InputInvalid),
+        ("unknown", ReasonCode::ServiceActionDenied),
+    ] {
+        let error = runtime
+            .preflight_project_credential_verification(service, &identity, "TEST")
+            .unwrap_err();
+        assert_eq!(error.decision(), Decision::Deny);
+        assert_eq!(error.reason_code(), reason, "{service}");
+    }
+
+    let services = Arc::make_mut(&mut runtime.services);
+    let fake = Arc::make_mut(services.get_mut("fake").unwrap());
+    fake.credentials.verification_supported = false;
+    let error = runtime
+        .preflight_project_credential_verification("fake", &identity, "TEST")
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
 }
 
 #[tokio::test]

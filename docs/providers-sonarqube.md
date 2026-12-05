@@ -76,6 +76,12 @@ the specific private SonarQube project at verification time. SonarQube write
 permissions and GitLab permissions require their own checks.
 [SonarQube project permissions](https://docs.sonarsource.com/sonarqube-server/2026.4/project-administration/setting-project-permissions#project-level-permissions)
 
+If SonarQube returns HTTP 401 or 403, the Broker records **Verification
+failed**, the attempt time, and `upstream_unauthorized` or
+`upstream_forbidden`, respectively. A check that receives HTTP 400 or 404,
+finds a public or mismatched project, or receives invalid visibility fails
+and preserves the credential's previous verification record.
+
 Verification audit records the authorized project key and probe service,
 plus upstream status and timing when available. The token and upstream
 payload stay out of audit. [HTTP API reference](http-api.md)
@@ -320,9 +326,10 @@ write with `unknown` or `applied_unverified`.
 
 ## Failures
 
-Errors carry sanitized messages. The table covers reads, preflight, and the
-remaining upstream outcomes for POST requests. HTTP 4xx responses to a POST,
-including 429 throttling, carry no mutation receipt.
+Errors carry sanitized messages. The table covers provider action reads,
+preflight, and the remaining upstream outcomes for POST requests. HTTP 4xx
+responses to a POST, including 429 throttling, carry no mutation receipt.
+[Personal credential verification outcomes](#personal-user-tokens)
 
 | Upstream outcome | Broker reason | Broker HTTP status |
 | --- | --- | --- |

@@ -241,9 +241,11 @@ portal, enter the **Project key** on the saved SonarQube credential and select
 **Verify project access**. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
 
 Credential metadata keeps the stored secret private.
-`lastVerificationAttemptAt` records attempts, `lastVerifiedAt` records
-success, and `verificationStatus` distinguishes local verification, upstream
-verification, and failure. Check the sanitized error code after a failed attempt.
+`lastVerificationAttemptAt` records successful checks and upstream failures
+that update credential status. `lastVerifiedAt` records the last success.
+`verificationStatus` distinguishes local verification, upstream verification,
+and recorded failure. The response to a failed check includes a sanitized error
+code.
 
 ## Issue a token for the agent
 

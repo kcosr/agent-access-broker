@@ -84,7 +84,7 @@ pub(crate) async fn verify_credential_access(
 ) -> Result<ProviderCredentialVerification, ProviderError> {
     let response = operation
         .get(
-            ReadStage::ProjectProof,
+            ReadStage::CredentialProjectProof,
             &[("component", project_key)],
             |body| require_private_project(body, project_key),
         )

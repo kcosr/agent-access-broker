@@ -699,7 +699,7 @@ function ScopedVerification({ connection, field, onVerify }: {
         <Field label={git ? "Repository" : "Project key"} hint={
           git
             ? `A repository the credential should reach through ${consumer.displayName}, as namespace/repository.`
-            : "Use the exact key of a private project covered by a per-user SonarQube grant."
+            : `Use the exact key of a private project covered by your per-user ${consumer.displayName} grant.`
         }>
           <Input mono value={locator} onChange={(event) => setLocator(event.target.value)} placeholder={git ? "namespace/repository" : undefined} autoCapitalize="none" spellCheck={false} />
         </Field>

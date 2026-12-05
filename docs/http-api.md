@@ -1042,7 +1042,18 @@ for the owner, the route returns HTTP 403 `service_action_denied`.
   applicable `per_user` project policy. The probe makes one authenticated
   read and requires the exact main project root with private visibility.
   Success reports `upstream_verified` and establishes Browse access to
-  that private SonarQube project. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+  that private SonarQube project. Sending `projectKey` to an eligible
+  `service` that supports verification without a project probe returns
+  HTTP 400 `input_invalid`.
+
+A SonarQube verification probe maps upstream HTTP 401 to
+`upstream_unauthorized` and HTTP 403 to `upstream_forbidden`. The Broker
+returns HTTP 424 for both and records the credential's failure status,
+attempt timestamp, and error code. Upstream HTTP 400 and 404 return
+`scope_unresolved`. These responses, a public or mismatched project, and
+invalid visibility fail the check and preserve the previous credential
+verification record.
+[SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
 
 The verified credential's response adds `probeService`, the consumer whose
 probe answered, or `null` for a local check.

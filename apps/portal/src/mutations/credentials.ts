@@ -49,7 +49,7 @@ export function useCredentialActions(subject: AccountSubject) {
         const message = input.projectKey ? "Project access verified" : credentialVerifiedMessage(verified.verificationStatus);
         toast(message, { tone: "success" });
       } finally {
-        // A failed verification is recorded on the credential too.
+        // Some failures change the saved verification status.
         refresh();
       }
     }

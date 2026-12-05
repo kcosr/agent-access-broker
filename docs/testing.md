@@ -976,9 +976,11 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   ownership before POST, availability checks, form encoding, response
   verification, and mutation receipts. Use the `credentials` case to check
   the advertised personal token profile and project verification input,
-  owner-only credential storage, private-project verification with the saved
-  token, missing-token denial, selection of personal or shared credentials
-  by the winning grant, and audit attribution. These fixtures model
+  owner-only credential storage, and private-project verification through
+  both owner and administrator routes under the owner's grant. Exercise
+  verification metadata after credential denials and invalid project proof,
+  missing-token denial, selection of personal or shared credentials by the
+  winning grant, and audit attribution. These fixtures model
   Enterprise `2026.4.0.125744` in MQR mode. See the
   [deployment fixture checks](providers-sonarqube.md#verification).
   Run it with

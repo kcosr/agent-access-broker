@@ -407,7 +407,9 @@ Declare an exact project probe with `.with_project_verification(scope)`.
 The scope must be a declared scalar resource scope used by at least one
 invocation action that supports `per_user` credentials. Discovery exposes
 verification support and the required `projectKey` input. Implement
-`Provider::verify_project_credential` to perform the probe.
+`Provider::verify_project_credential` to perform the probe. Descriptor
+validation reserves `projectKey` for services that declare a project
+verification scope.
 
 Declare a token profile with `.profile(name, kind)`, or with
 `.with_profile(CredentialProfile::new(name, kind))` to add the options below.
@@ -1413,7 +1415,11 @@ an action that uses the declared scope. The provider uses the selected
 credential to make a read-only request that establishes access to that
 project. Return successful verification only after proving the exact upstream
 project and access. Use sanitized provider errors for failures and keep
-response payloads and credentials out of verification audit data.
+response payloads and credentials out of verification audit data. The host
+records verification failures for recognized upstream errors such as
+`upstream_unauthorized` and `upstream_forbidden`. Failures with
+`scope_unresolved` or `input_invalid` preserve the existing verification
+record.
 [SonarQube example](providers-sonarqube.md#personal-user-tokens)
 
 ## Network
