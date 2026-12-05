@@ -1,7 +1,14 @@
 import type { ResourcesCheckedBy } from "../types";
 
 /** Classification describes upstream effects; it never changes a grant's actions. */
-export type ClassifiedAction = { action: string; description?: string; readOnly?: boolean; available?: boolean; unavailableReason?: string; resourcesCheckedBy?: ResourcesCheckedBy };
+export type ClassifiedAction = { action: string; description?: string; supplementalTo?: string; readOnly?: boolean; available?: boolean; unavailableReason?: string; resourcesCheckedBy?: ResourcesCheckedBy };
+
+export function supplementalActionLabel(action: ClassifiedAction): string | null {
+  if (!action.supplementalTo) return null;
+  return action.action === "repo.tag.create" && action.supplementalTo === "repo.push"
+    ? "Create tags (requires Push on the same repository)"
+    : `Requires ${action.supplementalTo} on the same resource`;
+}
 
 export function actionSelectionCounts(available: readonly ClassifiedAction[], selected: readonly string[]) {
   const reviewedReads = new Set(available.filter((action) => action.readOnly === true).map((action) => action.action));

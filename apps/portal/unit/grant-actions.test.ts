@@ -14,6 +14,20 @@ const actions = [
 ];
 
 describe("grant action classification and selection", () => {
+  test("labels supplemental tag permission while preserving a tag-only selection", () => {
+    const available = [
+      { action: "repo.push", readOnly: false, description: "Push" },
+      { action: "repo.tag.create", supplementalTo: "repo.push", readOnly: false, description: "Create new tags" }
+    ];
+    const selected = ["repo.tag.create"];
+    const html = renderToStaticMarkup(createElement(GrantActionSelector, { available, selected, disabled: false, onChange: () => undefined }));
+    expect(html).toContain("Create tags (requires Push on the same repository)");
+    expect(html).toContain("same independently winning credential mode");
+    expect(html.match(/<input[^>]*aria-label="repo.tag.create"[^>]*>/)?.[0]).toContain('checked=""');
+    expect(html.match(/<input[^>]*aria-label="repo.push"[^>]*>/)?.[0]).not.toContain('checked=""');
+    expect(selected).toEqual(["repo.tag.create"]);
+  });
+
   test("only explicit read-only metadata qualifies, even when names suggest a read", () => {
     expect(actionSelectionCounts(actions, ["issue.view", "issue.update", "unreviewed.read", "removed.action"])).toEqual({ readOnly: 1, writeCapable: 3 });
     expect(actionSelectionCounts([], ["issue.view"])).toEqual({ readOnly: 0, writeCapable: 1 });

@@ -1053,6 +1053,7 @@ async fn git_fetch_credential(
                 ("repository".to_string(), vec!["sip/service".to_string()]),
                 ("namespace".to_string(), vec!["sip".to_string()]),
             ]),
+            &[],
         )
         .await?;
     match &prepared.access {

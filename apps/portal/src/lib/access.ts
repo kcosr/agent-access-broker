@@ -1,4 +1,4 @@
-import type { AgentTokenOptions, ConnectionConsumer, EffectiveAccessItem, EffectiveAccessScope } from "../types";
+import type { AgentTokenOptions, ConnectionConsumer, EffectiveAccessItem, EffectiveAccessResult, EffectiveAccessScope } from "../types";
 
 /**
  * Service display names from the services consuming the principal's credential
@@ -22,6 +22,7 @@ export type AccessActionSummary = {
   description: string;
   /** Explicitly classified read-only; anything else may write. */
   readOnly: boolean;
+  supplementalTo?: string;
   contexts: string[];
   coverage: EffectiveAccessScope;
 };
@@ -29,33 +30,34 @@ export type AccessServiceSummary = { service: string; actions: AccessActionSumma
 
 function hasCoverage(coverage: EffectiveAccessScope): boolean {
   return coverage.scope === "unscoped" ||
-    (coverage.scope === "location" && coverage.projectionStatus === "too_complex") ||
+    (coverage.projectionStatus === "too_complex") ||
     coverage.clauses.length > 0;
 }
 
-/** Presentation-only grouping of the broker's compiled effective boundaries. */
-export function buildAccessSummary(options: AgentTokenOptions, executionContext: string | null = null): AccessServiceSummary[] {
-  return options.services.flatMap((service) => {
-    const actions = service.actions.flatMap((action) => {
-      const grouped = new Map<string, AccessActionSummary>();
-      for (const context of action.executionContexts) {
-        if (executionContext !== null && context !== executionContext) continue;
-        if (!options.executionContexts.includes(context) || !service.executionContexts.includes(context)) continue;
-        const location = action.scope === "location" ? action.effectiveAccessByExecutionContext[context] : undefined;
-        const coverage: EffectiveAccessScope | undefined = action.scope === "unscoped"
-          ? { scope: "unscoped" }
-          : action.scope === "location" ? location ? { scope: "location", ...location } : undefined
-          : { scope: "resource", resourceType: action.resourceType, clauses: action.effectiveAccessByExecutionContext[context] ?? [] };
-        if (!coverage || !hasCoverage(coverage)) continue;
-        const key = JSON.stringify(coverage);
-        const existing = grouped.get(key);
-        if (existing) existing.contexts.push(context);
-        else grouped.set(key, { action: action.action, description: action.description, readOnly: action.readOnly === true, contexts: [context], coverage });
-      }
-      return [...grouped.values()];
+/** Presentation-only grouping of effective coverage, with constituent options used only for metadata. */
+export function buildAccessSummary(options: AgentTokenOptions, result: EffectiveAccessResult, executionContext: string | null = null): AccessServiceSummary[] {
+  const services = new Map<string, Map<string, AccessActionSummary>>();
+  for (const { service, action, executionContext: context, ...coverage } of result.access) {
+    if (executionContext !== null && context !== executionContext) continue;
+    if (!hasCoverage(coverage)) continue;
+    const metadata = options.services.find((entry) => entry.service === service)?.actions.find((entry) => entry.action === action);
+    const actions = services.get(service) ?? new Map<string, AccessActionSummary>();
+    services.set(service, actions);
+    const key = JSON.stringify([action, coverage]);
+    const supplementalTo = coverage.scope === "resource" ? coverage.supplementalTo : undefined;
+    const existing = actions.get(key);
+    if (existing) {
+      if (!existing.contexts.includes(context)) existing.contexts.push(context);
+    } else actions.set(key, {
+      action,
+      description: metadata?.description ?? "",
+      readOnly: metadata?.readOnly === true,
+      ...(supplementalTo ? { supplementalTo } : {}),
+      contexts: [context],
+      coverage
     });
-    return actions.length ? [{ service: service.service, actions }] : [];
-  });
+  }
+  return [...services].map(([service, actions]) => ({ service, actions: [...actions.values()] }));
 }
 
 /**

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "required_actions_tests.rs"]
+mod required_actions;
 use crate::router::build_gateway_router;
 use crate::state::ReloadableState;
 use crate::tests::test_temp_dir;
@@ -228,6 +230,10 @@ async fn gateway_upstream_url_normalizes_clone_bases_for_every_git_operation() {
                     .preflight(protocol_body(body, &gateway_test_limits(1024)))
                     .await
                     .unwrap();
+                let agent_access_provider::GatewayPreflightOutcome::Forward { plan, .. } = plan
+                else {
+                    panic!("expected a forward plan");
+                };
                 let url = gateway.upstream_url(&plan.relative_target).unwrap();
                 let canonical_query = query.replace("ser%76ice", "service");
                 assert_eq!(
@@ -943,6 +949,7 @@ async fn receive_pack_probe_is_forwarded_with_the_credential_and_audited() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -1521,6 +1528,7 @@ async fn gateway_forwarding_maps_dispatched_upload_pack_cap_to_uncertain_error()
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -1597,6 +1605,7 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".into(), vec!["sip/service".into()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -1706,6 +1715,7 @@ async fn gateway_forwarding_preserves_upload_pack_content_encoding() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2063,6 +2073,7 @@ async fn gateway_forwarding_sanitizes_headers_and_audits_before_upstream_respons
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2202,6 +2213,7 @@ async fn gateway_streaming_response_outlives_global_request_timeout_while_data_f
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2282,6 +2294,7 @@ async fn gateway_forwarding_holds_permits_until_response_body_finishes() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2370,6 +2383,7 @@ async fn gateway_upstream_429_passes_through_and_is_audited_as_upstream_rate_lim
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2463,6 +2477,7 @@ async fn gateway_streaming_response_cap_applies_without_content_length() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2571,6 +2586,7 @@ async fn gateway_forwarding_streams_receive_pack_after_prefix_authorization() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2729,6 +2745,7 @@ async fn gateway_forwarding_receive_pack_upload_outlives_idle_timeout_while_data
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -2887,6 +2904,7 @@ async fn forwarded_upstream_authorization(
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -3648,6 +3666,11 @@ async fn fixture_git_plan(
         .into_request()
         .preflight(protocol_body(body, limits))
         .await
+        .and_then(|outcome| match outcome {
+            agent_access_provider::GatewayPreflightOutcome::Forward { plan, .. } => Ok(*plan),
+            agent_access_provider::GatewayPreflightOutcome::Refused { error, .. } => Err(error),
+            _ => Err(contract_failure()),
+        })
 }
 async fn parse_receive_pack_body(
     body: Body,
@@ -3956,6 +3979,7 @@ async fn refused_connection_does_not_claim_uncertain_upload_processing() {
                 source: agent_access_core::SourceContext::unknown(),
             }),
             ResourceScopes::from([("repository".into(), vec!["sip/service".into()])]),
+            &[],
         )
         .await
         .unwrap();
@@ -4046,6 +4070,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
                     source: agent_access_core::SourceContext::unknown(),
                 }),
                 ResourceScopes::from([("repository".into(), vec!["sip/service".into()])]),
+                &[],
             )
             .await
             .unwrap();

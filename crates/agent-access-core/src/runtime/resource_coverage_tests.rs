@@ -726,9 +726,7 @@ fn compound_only_authority_is_not_misreported_as_unscoped_or_single_target_acces
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
     assert_eq!(page.access.len(), 1);
-    assert!(
-        matches!(&page.access[0], ActionResourceAccess::Resource { coverage, .. } if coverage.is_empty())
-    );
+    assert!(page.access[0].coverage().is_some_and(<[_]>::is_empty));
     assert!(page.registered_resources.items.is_empty());
     let parsed = parsed_agent_invoke_token_caveats(&identity).unwrap();
     let clauses = runtime.effective_resource_clauses(

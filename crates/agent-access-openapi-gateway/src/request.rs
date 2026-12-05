@@ -1,9 +1,9 @@
 use crate::protocol::Operation;
 use agent_access_openapi_common::{GATEWAY_COMMON_RESPONSE_HEADERS, GatewayPathMatch};
 use agent_access_provider::{
-    GatewayBody, GatewayBodyError, GatewayBodyFrame, GatewayForwardPlan, GatewayReplayProfile,
-    GatewayRequest, GatewayResponseProfile, GatewayResponseValidator, GatewayStatusHeaders,
-    GatewayStatusMatch, ProviderError, ReasonCode,
+    GatewayBody, GatewayBodyError, GatewayBodyFrame, GatewayForwardPlan, GatewayPreflightOutcome,
+    GatewayReplayProfile, GatewayRequest, GatewayResponseProfile, GatewayResponseValidator,
+    GatewayStatusHeaders, GatewayStatusMatch, ProviderError, ReasonCode,
 };
 use async_trait::async_trait;
 use http::{HeaderMap, HeaderValue, Method, header::ACCEPT_ENCODING};
@@ -26,7 +26,7 @@ impl GatewayRequest for Request {
     async fn preflight(
         self: Box<Self>,
         mut body: GatewayBody,
-    ) -> Result<GatewayForwardPlan, ProviderError> {
+    ) -> Result<GatewayPreflightOutcome, ProviderError> {
         let plan = &self.operation.plan;
         let matched = GatewayPathMatch {
             template: &plan.path,
@@ -113,16 +113,18 @@ impl GatewayRequest for Request {
             "routeManifestGeneration": self.manifest_generation,
             "parametersPresent": validated.present_parameters,
         });
-        Ok(GatewayForwardPlan::new(
-            Method::from_bytes(plan.method.as_bytes()).map_err(|_| invalid_plan())?,
-            validated.relative_target,
-            body,
-        )
-        .with_headers(validated.headers)
-        .with_response(response)
-        .with_replay(GatewayReplayProfile::ConfirmedUnprocessed)
-        .with_audit(audit)
-        .with_audit_target(plan.path.clone()))
+        Ok(GatewayPreflightOutcome::forward(
+            GatewayForwardPlan::new(
+                Method::from_bytes(plan.method.as_bytes()).map_err(|_| invalid_plan())?,
+                validated.relative_target,
+                body,
+            )
+            .with_headers(validated.headers)
+            .with_response(response)
+            .with_replay(GatewayReplayProfile::ConfirmedUnprocessed)
+            .with_audit(audit)
+            .with_audit_target(plan.path.clone()),
+        ))
     }
 }
 

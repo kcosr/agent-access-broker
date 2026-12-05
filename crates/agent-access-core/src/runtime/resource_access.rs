@@ -1,5 +1,7 @@
 //! Resource selection discovery and previews share the runtime's compiled boundaries.
 use super::*;
+mod compound;
+pub(super) use compound::CompoundProjectionBudget;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +34,10 @@ pub enum EffectiveAccessScope {
     Resource {
         #[serde(rename = "resourceType")]
         resource_type: ResourceType,
-        clauses: Vec<EffectiveAccessClause>,
+        #[serde(rename = "supplementalTo", skip_serializing_if = "Option::is_none")]
+        supplemental_to: Option<String>,
+        #[serde(flatten)]
+        projection: ScalarAccessProjection,
     },
     Location(LocationAccess),
 }
@@ -46,9 +51,48 @@ impl EffectiveAccessEntry {
     }
     pub fn clauses(&self) -> Option<&[EffectiveAccessClause]> {
         match &self.scope {
-            EffectiveAccessScope::Resource { clauses, .. } => Some(clauses),
+            EffectiveAccessScope::Resource { projection, .. } => projection.clauses(),
             _ => None,
         }
+    }
+}
+
+/// Independent scalar permissions retain their constituent clause shape. A compound
+/// permission reports an exact projection or explicit unknown coverage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ScalarAccessProjection {
+    Compound(CompoundAccessProjection),
+    Constituent { clauses: Vec<EffectiveAccessClause> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "projectionStatus",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum CompoundAccessProjection {
+    Complete {
+        clauses: Vec<EffectiveAccessClause>,
+    },
+    TooComplex {
+        #[serde(rename = "reasonCode")]
+        reason_code: LocationProjectionFailure,
+    },
+}
+
+impl ScalarAccessProjection {
+    pub fn clauses(&self) -> Option<&[EffectiveAccessClause]> {
+        match self {
+            Self::Constituent { clauses }
+            | Self::Compound(CompoundAccessProjection::Complete { clauses }) => Some(clauses),
+            Self::Compound(CompoundAccessProjection::TooComplex { .. }) => None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.clauses().is_some_and(<[_]>::is_empty)
     }
 }
 
@@ -454,7 +498,12 @@ impl BrokerRuntime {
                         execution_context: context.clone(),
                         scope: EffectiveAccessScope::Resource {
                             resource_type: resource_type.clone(),
-                            clauses: vec![EffectiveAccessClause::from_boundary(boundary)],
+                            supplemental_to: self
+                                .action_descriptor(service, action)
+                                .and_then(|action| action.supplemental_to.clone()),
+                            projection: ScalarAccessProjection::Constituent {
+                                clauses: vec![EffectiveAccessClause::from_boundary(boundary)],
+                            },
                         },
                     });
                 }
@@ -559,22 +608,45 @@ impl BrokerRuntime {
                     continue;
                 };
                 for context in &configured_contexts {
-                    let clauses = self.effective_resource_clauses(
-                        &snapshot,
-                        identity,
-                        context,
-                        &service.service,
-                        &action.action,
-                        Some(&token),
-                    );
-                    if !clauses.is_empty() {
+                    let projection = if action.supplemental_to.is_some() {
+                        ScalarAccessProjection::Compound(
+                            match self.compound_resource_clauses(
+                                &snapshot,
+                                identity,
+                                context,
+                                &service.service,
+                                &action.action,
+                                Some(&token),
+                                |_| true,
+                            ) {
+                                Ok(clauses) => CompoundAccessProjection::Complete { clauses },
+                                Err(()) => CompoundAccessProjection::TooComplex {
+                                    reason_code:
+                                        LocationProjectionFailure::ResourceAccessTooComplex,
+                                },
+                            },
+                        )
+                    } else {
+                        ScalarAccessProjection::Constituent {
+                            clauses: self.effective_resource_clauses(
+                                &snapshot,
+                                identity,
+                                context,
+                                &service.service,
+                                &action.action,
+                                Some(&token),
+                            ),
+                        }
+                    };
+                    if !projection.is_empty() {
                         access.push(EffectiveAccessEntry {
                             service: service.service.clone(),
                             action: action.action.clone(),
                             execution_context: context.clone(),
                             scope: EffectiveAccessScope::Resource {
                                 resource_type: resource_type.clone(),
-                                clauses,
+                                supplemental_to: action.supplemental_to.clone(),
+                                projection,
                             },
                         });
                     }

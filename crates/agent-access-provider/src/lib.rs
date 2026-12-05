@@ -287,10 +287,11 @@ pub use finalization::{
 pub use gateway::{
     GatewayBody, GatewayBodyError, GatewayBodyFrame, GatewayBodyStream, GatewayClassification,
     GatewayConfig, GatewayConfigParser, GatewayForwardPlan, GatewayHookPhase, GatewayManagedAction,
-    GatewayManagedInput, GatewayManagedPlanBuilder, GatewayProbeRequest, GatewayProbeStatus,
-    GatewayProtocol, GatewayRegistration, GatewayReplayProfile, GatewayRequest, GatewayRequestHead,
-    GatewayRequestKind, GatewayResponseProfile, GatewayResponseValidator, GatewayServiceContext,
-    GatewayStatusHeaders, GatewayStatusMatch, GatewayVerificationProbe, GatewayVersionedData,
+    GatewayManagedInput, GatewayManagedPlanBuilder, GatewayPreflightOutcome, GatewayProbeRequest,
+    GatewayProbeStatus, GatewayProtocol, GatewayRegistration, GatewayReplayProfile, GatewayRequest,
+    GatewayRequestHead, GatewayRequestKind, GatewayRequiredAction, GatewayResponseProfile,
+    GatewayResponseValidator, GatewayServiceContext, GatewayStatusHeaders, GatewayStatusMatch,
+    GatewayVerificationProbe, GatewayVersionedData,
 };
 pub use identifiers::{ResourceScopes, is_action_name, is_service_name};
 pub use invocation::{

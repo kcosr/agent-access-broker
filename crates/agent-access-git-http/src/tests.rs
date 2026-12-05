@@ -66,11 +66,13 @@ async fn inspected_and_overread_bytes_are_forwarded_once_in_original_order() {
         GIT_HTTP_GATEWAY.counted(classified.request_kind()),
         Some(true)
     );
-    let plan = classified
-        .into_request()
-        .preflight(test_support::synthetic_gateway_body(frames, 4096))
-        .await
-        .unwrap();
+    let plan = expect_forward(
+        classified
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(frames, 4096))
+            .await
+            .unwrap(),
+    );
     assert_eq!(plan.relative_target, "/team/project.git/git-receive-pack");
     assert_eq!(plan.replay, GatewayReplayProfile::Never);
     assert_eq!(
@@ -103,16 +105,18 @@ async fn large_pack_frame_after_a_small_prefix_budget_is_replayed_without_trunca
     let mut expected = push_prefix();
     expected.extend(b"PACK");
     expected.extend(vec![b'x'; 2048]);
-    let plan = classify_push(protocol.as_ref())
-        .into_request()
-        .preflight(test_support::synthetic_gateway_body(
-            vec![Ok(GatewayBodyFrame::Data(Bytes::copy_from_slice(
-                &expected,
-            )))],
-            4096,
-        ))
-        .await
-        .unwrap();
+    let plan = expect_forward(
+        classify_push(protocol.as_ref())
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(
+                vec![Ok(GatewayBodyFrame::Data(Bytes::copy_from_slice(
+                    &expected,
+                )))],
+                4096,
+            ))
+            .await
+            .unwrap(),
+    );
     let mut body = test_support::replay_gateway_body(plan.body);
     let mut actual = Vec::new();
     while let Some(frame) = body.next().await {
@@ -127,11 +131,13 @@ async fn large_pack_frame_after_a_small_prefix_budget_is_replayed_without_trunca
 async fn exact_flush_probe_is_counted_and_trailers_do_not_make_it_valid() {
     let protocol = protocol();
     let frames = vec![Ok(GatewayBodyFrame::Data(Bytes::from_static(b"0000")))];
-    let plan = classify_push(protocol.as_ref())
-        .into_request()
-        .preflight(test_support::synthetic_gateway_body(frames.clone(), 4096))
-        .await
-        .unwrap();
+    let plan = expect_forward(
+        classify_push(protocol.as_ref())
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(frames.clone(), 4096))
+            .await
+            .unwrap(),
+    );
     assert_eq!(plan.audit.unwrap()["probe"], true);
     assert_eq!(plan.replay, GatewayReplayProfile::Never);
     let mut frames = frames;
@@ -272,11 +278,13 @@ async fn discovery_is_bodyless_exempt_and_the_only_oauth_recovery_profile() {
             GIT_HTTP_GATEWAY.counted(classified.request_kind()),
             Some(false)
         );
-        let plan = classified
-            .into_request()
-            .preflight(test_support::synthetic_gateway_body(Vec::new(), 4096))
-            .await
-            .unwrap();
+        let plan = expect_forward(
+            classified
+                .into_request()
+                .preflight(test_support::synthetic_gateway_body(Vec::new(), 4096))
+                .await
+                .unwrap(),
+        );
         assert_eq!(
             plan.replay,
             GatewayReplayProfile::BodylessCredentialRecovery
@@ -339,14 +347,16 @@ async fn discovery_rejects_unannounced_trailers_as_a_client_body_denial() {
 #[tokio::test]
 async fn response_metadata_preserves_only_the_first_upstream_content_type() {
     let protocol = protocol();
-    let plan = classify_push(protocol.as_ref())
-        .into_request()
-        .preflight(test_support::synthetic_gateway_body(
-            vec![Ok(GatewayBodyFrame::Data(Bytes::from(push_prefix())))],
-            4096,
-        ))
-        .await
-        .unwrap();
+    let plan = expect_forward(
+        classify_push(protocol.as_ref())
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(
+                vec![Ok(GatewayBodyFrame::Data(Bytes::from(push_prefix())))],
+                4096,
+            ))
+            .await
+            .unwrap(),
+    );
     assert!(plan.response.bounded_retry_after);
     let validator = plan.response.validator.as_ref().unwrap();
     let first = HeaderValue::from_static("application/x-git-receive-pack-result");
@@ -456,4 +466,219 @@ fn credential_probe_declares_fetch_authority_and_validates_the_git_advertisement
             reason
         );
     }
+}
+
+fn expect_forward(
+    outcome: agent_access_provider::GatewayPreflightOutcome,
+) -> agent_access_provider::GatewayForwardPlan {
+    match outcome {
+        agent_access_provider::GatewayPreflightOutcome::Forward {
+            plan,
+            required_actions,
+        } => {
+            assert!(required_actions.is_empty());
+            *plan
+        }
+        other => panic!("expected an ordinary forward candidate: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn typed_tag_requirements_survive_complete_refusals_but_not_structural_failures() {
+    let protocol = protocol();
+    for capabilities in ["report-status", "atomic"] {
+        let command = format!(
+            "{} {} refs/tags/release\0{capabilities}",
+            "0".repeat(40),
+            "1".repeat(40)
+        );
+        let prefix = format!("{:04x}{command}", command.len() + 4).into_bytes();
+        for complete in [false, true] {
+            let mut bytes = prefix.clone();
+            if complete {
+                bytes.extend(b"0000PACK-OPAQUE");
+            }
+            let outcome = classify_push(protocol.as_ref())
+                .into_request()
+                .preflight(test_support::synthetic_gateway_body(
+                    vec![Ok(GatewayBodyFrame::Data(Bytes::copy_from_slice(&bytes)))],
+                    4096,
+                ))
+                .await;
+            if !complete {
+                assert_eq!(
+                    outcome.unwrap_err().reason_code(),
+                    ReasonCode::GitPktLineMalformed
+                );
+                continue;
+            }
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.required_actions().len(), 1);
+            assert_eq!(outcome.required_actions()[0].action(), "repo.tag.create");
+            match outcome {
+                GatewayPreflightOutcome::Forward { plan, .. }
+                    if capabilities == "report-status" =>
+                {
+                    assert_eq!(plan.replay, GatewayReplayProfile::Never);
+                    let frames: Vec<_> =
+                        test_support::replay_gateway_body(plan.body).collect().await;
+                    let actual: Vec<u8> = frames
+                        .into_iter()
+                        .flat_map(|frame| match frame.unwrap() {
+                            GatewayBodyFrame::Data(bytes) => bytes.to_vec(),
+                            other => panic!("unexpected frame: {other:?}"),
+                        })
+                        .collect();
+                    assert_eq!(actual, bytes);
+                }
+                GatewayPreflightOutcome::Refused { error, .. } if capabilities == "atomic" => {
+                    assert_eq!(error.reason_code(), ReasonCode::GitCapabilityDenied);
+                    GIT_HTTP_GATEWAY
+                        .check_failure(GatewayHookPhase::Preflight, &error)
+                        .unwrap();
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn tag_permission_is_advertised_only_with_push_and_uses_its_contract() {
+    let context = GatewayServiceContext::new("git", "Git", "https://git.example")
+        .with_credential_modes(vec!["service".into(), "per_user".into()]);
+    for (fetch, push) in [(true, false), (true, true), (false, true)] {
+        let config = GIT_HTTP_GATEWAY
+            .parse_config(
+                toml::from_str(&format!(
+                    "[git]\nallow_fetch = {fetch}\nallow_push = {push}"
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let descriptor = config.descriptor(&context);
+        descriptor.validate().unwrap();
+        let tag = descriptor.action("repo.tag.create");
+        assert_eq!(tag.is_some(), push);
+        if let Some(tag) = tag {
+            let primary = descriptor.action("repo.push").unwrap();
+            assert_eq!(tag.supplemental_to.as_deref(), Some("repo.push"));
+            assert!(!tag.read_only);
+            assert_eq!(tag.resource_scope, primary.resource_scope);
+            assert_eq!(tag.credential_modes, primary.credential_modes);
+        }
+    }
+}
+
+#[tokio::test]
+async fn header_refusal_after_complete_tag_inventory_keeps_the_requirement() {
+    let protocol = protocol();
+    let mut headers = HeaderMap::from_iter([(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-git-receive-pack-request"),
+    )]);
+    headers.append("accept", HeaderValue::from_static("*/*"));
+    headers.append(
+        "accept",
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    let command = format!(
+        "{} {} refs/tags/release\0report-status",
+        "0".repeat(40),
+        "1".repeat(40)
+    );
+    let body = format!("{:04x}{command}0000PACK", command.len() + 4).into_bytes();
+    let outcome = protocol
+        .classify(test_support::synthetic_gateway_request_head(
+            &Method::POST,
+            "/team/project.git/git-receive-pack",
+            &headers,
+        ))
+        .unwrap()
+        .into_request()
+        .preflight(test_support::synthetic_gateway_body(
+            vec![Ok(GatewayBodyFrame::Data(Bytes::from(body)))],
+            4096,
+        ))
+        .await
+        .unwrap();
+    match outcome {
+        GatewayPreflightOutcome::Refused {
+            error,
+            required_actions,
+        } => {
+            assert_eq!(error.reason_code(), ReasonCode::GatewayHeaderDenied);
+            assert_eq!(required_actions.len(), 1);
+            assert_eq!(required_actions[0].action(), "repo.tag.create");
+            assert_eq!(
+                error.audit.unwrap()["git"]["updates"][0]["ref"],
+                "refs/tags/release"
+            );
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn retained_local_refusal_does_not_hide_later_body_bounds_or_timeout() {
+    let protocol = protocol();
+    let command = format!(
+        "{} {} refs/tags/release\0atomic",
+        "0".repeat(40),
+        "1".repeat(40)
+    );
+    let prefix = Bytes::from(format!("{:04x}{command}", command.len() + 4));
+    for (failure, reason) in [
+        (
+            GatewayBodyError::TooLarge,
+            ReasonCode::GatewayRequestCapExceeded,
+        ),
+        (
+            GatewayBodyError::Timeout,
+            ReasonCode::GatewayRequestBodyDenied,
+        ),
+        (
+            GatewayBodyError::IdleTimeout,
+            ReasonCode::GatewayRequestBodyDenied,
+        ),
+        (GatewayBodyError::Read, ReasonCode::GitPktLineMalformed),
+    ] {
+        let error = classify_push(protocol.as_ref())
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(
+                vec![Ok(GatewayBodyFrame::Data(prefix.clone())), Err(failure)],
+                4096,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), reason);
+        assert_eq!(
+            error.audit.unwrap()["git"]["updates"][0]["ref"],
+            "refs/tags/release"
+        );
+    }
+    let context = GatewayServiceContext::new("git", "Git", "https://git.example");
+    let protocol = GIT_HTTP_GATEWAY
+        .parse_config(
+            toml::from_str(&format!(
+                "[git]\nallow_push = true\nreceive_pack_prefix_max_bytes = {}",
+                prefix.len()
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+        .build(&context)
+        .unwrap();
+    let error = classify_push(protocol.as_ref())
+        .into_request()
+        .preflight(test_support::synthetic_gateway_body(
+            vec![
+                Ok(GatewayBodyFrame::Data(prefix)),
+                Ok(GatewayBodyFrame::Data(Bytes::from_static(b"0000"))),
+            ],
+            4096,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::GitPrefixCapExceeded);
 }

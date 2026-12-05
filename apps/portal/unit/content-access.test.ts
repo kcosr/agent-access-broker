@@ -1,3 +1,4 @@
+import { independentEffectiveAccess } from "./access.fixture";
 import { describe, expect, test } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -41,7 +42,7 @@ describe("content location presentation", () => {
   });
 
   test("unavailable coverage remains visible without becoming no access or action-only access", () => {
-    const action = buildAccessSummary(options)[0].actions[0];
+    const action = buildAccessSummary(options, independentEffectiveAccess(options))[0].actions[0];
     expect(action.coverage).toEqual(unavailable);
     expect(coverageLabels(types, action.coverage)).toEqual(["Coverage preview unavailable"]);
     const markup = renderToStaticMarkup(createElement(AccessCoverage, { coverage: action.coverage }));
@@ -67,8 +68,8 @@ describe("content location presentation", () => {
     const action = emptyOptions.services[0].actions[0];
     if (action.scope !== "location") throw new Error("location fixture required");
     action.effectiveAccessByExecutionContext.default = emptyDetails;
-    expect(buildAccessSummary(emptyOptions)).toEqual([]);
-    expect(buildAccessSummary(options)[0].actions[0].coverage).toEqual(unavailable);
+    expect(buildAccessSummary(emptyOptions, independentEffectiveAccess(emptyOptions))).toEqual([]);
+    expect(buildAccessSummary(options, independentEffectiveAccess(options))[0].actions[0].coverage).toEqual(unavailable);
 
     const entry = { ...empty, service: "confluence", action: "page.view", executionContext: "default" };
     expect(mergeEffectiveAccess([entry])).toEqual([]);

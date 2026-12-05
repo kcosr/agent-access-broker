@@ -1,4 +1,5 @@
-//! Real Git smart-HTTP regression coverage. Requires `git` (including http-backend).
+//! Real Git smart-HTTP regression coverage. Requires `git` (including http-backend)
+//! and `ssh-keygen` for an isolated signed-tag fixture.
 //! All repositories, credentials, configuration, listeners, and TLS trust are test-owned.
 use agent_access_broker_host::test_support::IsolatedBroker;
 use agent_access_broker_host::{AssemblyIdentity, BrokerComposition};
@@ -36,6 +37,8 @@ const REPOSITORY: &str = "group/repo";
 const LARGE_PUSH_BYTES: usize = 2 * 1024 * 1024;
 const ORIGIN_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const INTERRUPTED_PUSH_ID: &str = "real-git-interrupted-receive-pack";
+const TAG_PUSH_ID: &str = "real-git-many-tags";
+const TAG_DENIAL_ID: &str = "real-git-tag-permission-denied";
 
 // Proxy environment is a process-wide input to the real Broker runtime. Isolate
 // it in a child instead of mutating the environment of a multithreaded test.
@@ -60,7 +63,7 @@ fn real_git_clone_fetch_and_push_normalize_repository_suffix_without_following_r
         }
     }
     command.env("NO_PROXY", "*").env("no_proxy", "*");
-    let output = run_command_with_timeout(&mut command, &[], Duration::from_secs(90));
+    let output = run_command_with_timeout(&mut command, &[], Duration::from_secs(120));
     assert!(
         output.status.success(),
         "Git gateway fixture failed: stdout={}; stderr={}",
@@ -104,9 +107,17 @@ async fn git_http_gateway_child() {
     let seed = root.join("seed");
     commit(&seed, "initial");
     git(&seed, &["push", upstream_repo.to_str().unwrap(), "main"]);
+    git(
+        root,
+        &["clone", "--bare", "group/repo.git", "group/repo-b.git"],
+    );
+    let other_repo = root.join("group/repo-b.git");
+    git(&other_repo, &["config", "http.receivepack", "true"]);
 
     let origin = GitOrigin::start(root);
-    let (config_path, token, read_only_token) = broker_config(root, origin.address);
+    let (config_path, tokens) = broker_config(root, origin.address);
+    let token = &tokens.push_only;
+    let read_only_token = &tokens.read_only;
     // A downstream assembly explicitly selects the Git gateway module and
     // needs no native provider module.
     let broker = IsolatedBroker::new(
@@ -287,6 +298,8 @@ async fn git_http_gateway_child() {
         );
     }
 
+    exercise_tag_permissions(root, &base, &origin, &upstream_repo, &other_repo, &tokens);
+
     // With default settings, Git precedes a push larger than `http.postBuffer`
     // with a probe POST whose whole body is a flush packet, then streams the
     // pack. Both must reach the upstream with the Broker's credential.
@@ -376,7 +389,8 @@ async fn git_http_gateway_child() {
     assert!(!requests.is_empty());
     for request in &requests {
         assert!(
-            request.target.starts_with("/group/repo.git/"),
+            request.target.starts_with("/group/repo.git/")
+                || request.target.starts_with("/group/repo-b.git/"),
             "{request:?}"
         );
         assert!(
@@ -467,8 +481,56 @@ async fn git_http_gateway_child() {
         probes, 1,
         "the large-push probe must enter counted admission"
     );
+    let tag_audit: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["agentRequestId"] == TAG_PUSH_ID
+                && record["providerAudit"]["gateway"]["method"] == "POST"
+        })
+        .collect();
+    assert_eq!(
+        tag_audit.len(),
+        2,
+        "many tags share one start/terminal pair"
+    );
+    assert_eq!(
+        tag_audit[0]["brokerRequestId"],
+        tag_audit[1]["brokerRequestId"]
+    );
+    for record in &tag_audit {
+        assert_eq!(record["action"], "repo.push");
+        assert_eq!(record["providerAudit"]["admission"]["outcome"], "admitted");
+        assert_eq!(record["requiredActions"].as_array().unwrap().len(), 1);
+        assert_eq!(record["requiredActions"][0]["action"], "repo.tag.create");
+        assert_eq!(record["requiredActions"][0]["decision"], "allow");
+        assert_eq!(record["credentialMode"], "service");
+        assert_eq!(record["requiredActions"][0]["credentialMode"], "service");
+        assert_eq!(
+            record["requiredActions"][0]["policyGeneration"],
+            record["policyGeneration"]
+        );
+        assert_eq!(
+            record["requiredActions"][0]["matchedGrant"]["policyGeneration"],
+            record["matchedGrant"]["policyGeneration"]
+        );
+    }
+    let denied_tag_audit: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["agentRequestId"] == TAG_DENIAL_ID
+                && record["action"] == "repo.push"
+                && record["decision"] == "deny"
+        })
+        .collect();
+    assert_eq!(denied_tag_audit.len(), 1, "{denied_tag_audit:?}");
+    assert_eq!(denied_tag_audit[0]["reasonCode"], "service_action_denied");
+    assert_eq!(
+        denied_tag_audit[0]["requiredActions"][0]["decision"],
+        "deny"
+    );
+
     let interrupted_audit: Vec<_> = records
-        .into_iter()
+        .iter()
         .filter(|record| {
             record["agentRequestId"] == INTERRUPTED_PUSH_ID
                 && record["providerAudit"]["gateway"]["method"] == "POST"
@@ -509,7 +571,244 @@ fn assert_fetch_requests(requests: &[UpstreamRequest]) {
     );
 }
 
-fn broker_config(root: &Path, origin: SocketAddr) -> (PathBuf, String, String) {
+struct TestTokens {
+    push_only: String,
+    read_only: String,
+    both_actions: String,
+    follow_grants: String,
+    tag_only: String,
+}
+
+fn exercise_tag_permissions(
+    root: &Path,
+    base: &str,
+    origin: &GitOrigin,
+    upstream_repo: &Path,
+    other_repo: &Path,
+    tokens: &TestTokens,
+) {
+    let clone = root.join("clone-0");
+    let authorization = |token: &str| {
+        format!(
+            "http.extraHeader=Authorization: Basic {}",
+            STANDARD.encode(format!("agent-access:{token}"))
+        )
+    };
+    let both = authorization(&tokens.both_actions);
+    let follow = authorization(&tokens.follow_grants);
+    let push_only = authorization(&tokens.push_only);
+
+    git(&clone, &["tag", "lightweight"]);
+    git(
+        &clone,
+        &["tag", "-a", "annotated", "-m", "annotated fixture"],
+    );
+    let blob = git_text(&clone, &["rev-parse", "HEAD:file.txt"]);
+    git(&clone, &["tag", "blob", &blob]);
+
+    // Use a fresh SSH signing key, never the user's Git or signing configuration.
+    let signing_key = root.join("tag-signing-key");
+    let keygen = run_command(
+        Command::new("ssh-keygen").args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            signing_key.to_str().unwrap(),
+        ]),
+        &[],
+    );
+    assert!(keygen.status.success(), "signed tags require ssh-keygen");
+    git(
+        &clone,
+        &[
+            "-c",
+            "gpg.format=ssh",
+            "-c",
+            &format!("user.signingkey={}", signing_key.display()),
+            "tag",
+            "-s",
+            "signed",
+            "-m",
+            "signed fixture",
+        ],
+    );
+    assert!(git_text(&clone, &["cat-file", "tag", "signed"]).contains("BEGIN SSH SIGNATURE"));
+
+    let many_tags: Vec<_> = (0..12).map(|index| format!("many-{index}")).collect();
+    for tag in &many_tags {
+        git(&clone, &["tag", tag]);
+    }
+    let request_header = format!("http.extraHeader=X-Agent-Access-Request-Id: {TAG_PUSH_ID}");
+    let mut args = vec![
+        "-c",
+        &both,
+        "-c",
+        &request_header,
+        "push",
+        "origin",
+        "HEAD:refs/heads/with-tags",
+        "refs/tags/lightweight",
+        "refs/tags/annotated",
+        "refs/tags/blob",
+        "refs/tags/signed",
+    ];
+    args.extend(many_tags.iter().map(String::as_str));
+    let before = origin.requests();
+    git(&clone, &args);
+    let requests = origin.requests();
+    let posts: Vec<_> = requests[before.len()..]
+        .iter()
+        .filter(|request| request.method == "POST")
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "many refs remain one receive-pack: {posts:?}"
+    );
+    assert!(posts[0].has_pack && !posts[0].probe);
+    for tag in ["lightweight", "annotated", "blob", "signed"]
+        .into_iter()
+        .chain(many_tags.iter().map(String::as_str))
+    {
+        let reference = format!("refs/tags/{tag}");
+        assert_eq!(
+            git_text(upstream_repo, &["rev-parse", &reference]),
+            git_text(&clone, &["rev-parse", &reference]),
+            "tag objects and destination IDs must remain unchanged"
+        );
+    }
+    assert_eq!(
+        git_text(upstream_repo, &["cat-file", "-t", "refs/tags/blob"]),
+        "blob"
+    );
+
+    // A follow-current-grants token gets the separate supplemental grant;
+    // an existing explicit push-only token does not expand with that grant.
+    git(
+        &clone,
+        &[
+            "-c",
+            &follow,
+            "push",
+            "origin",
+            "HEAD:refs/tags/follow-grants",
+        ],
+    );
+    let denial_header = format!("http.extraHeader=X-Agent-Access-Request-Id: {TAG_DENIAL_ID}");
+    let before = origin.requests();
+    let denied = git_output(
+        &clone,
+        &[
+            "-c",
+            &push_only,
+            "-c",
+            &denial_header,
+            "push",
+            "origin",
+            "HEAD:refs/tags/token-denied",
+            "HEAD:refs/heads/protected",
+        ],
+    );
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("403"));
+    assert_only_discovery_since(origin, before.len());
+    assert_missing_ref(upstream_repo, "refs/tags/token-denied");
+    assert_missing_ref(upstream_repo, "refs/heads/protected");
+
+    // Tag-only staged selections are valid tokens but cannot discover a push.
+    let before = origin.requests();
+    let denied = git_output(
+        &clone,
+        &[
+            "-c",
+            &authorization(&tokens.tag_only),
+            "push",
+            "origin",
+            "HEAD:refs/tags/tag-only",
+        ],
+    );
+    assert!(!denied.status.success());
+    assert_eq!(origin.requests().len(), before.len());
+    assert_missing_ref(upstream_repo, "refs/tags/tag-only");
+
+    // Push reaches both repositories, while the supplemental grant reaches A
+    // only. A mixed request to B must leave both its branch and tag absent.
+    let other_remote = format!("{base}/group/repo-b.git");
+    git(
+        &clone,
+        &[
+            "-c",
+            &follow,
+            "push",
+            &other_remote,
+            "HEAD:refs/heads/allowed",
+        ],
+    );
+    let before = origin.requests();
+    let denied = git_output(
+        &clone,
+        &[
+            "-c",
+            &follow,
+            "push",
+            &other_remote,
+            "HEAD:refs/heads/mixed-denied",
+            "HEAD:refs/tags/outside-tag-grant",
+        ],
+    );
+    assert!(!denied.status.success());
+    assert_only_discovery_since(origin, before.len());
+    assert_missing_ref(other_repo, "refs/heads/mixed-denied");
+    assert_missing_ref(other_repo, "refs/tags/outside-tag-grant");
+
+    let preserved = git_text(upstream_repo, &["show-ref"]);
+    // Create-only holds even with both actions, including a configured deny
+    // pattern. Forced replacement and deletion are never forwarded.
+    commit(&clone, "replacement-attempt");
+    for target in [
+        "+HEAD:refs/tags/lightweight",
+        ":refs/tags/lightweight",
+        "HEAD:refs/tags/protected/release",
+    ] {
+        let before = origin.requests();
+        let denied = git_output(&clone, &["-c", &both, "push", "origin", target]);
+        assert!(!denied.status.success(), "{target}");
+        assert_only_discovery_since(origin, before.len());
+        assert_eq!(git_text(upstream_repo, &["show-ref"]), preserved);
+    }
+    // Native Git detects an unchanged tag before sending a command; even a
+    // push-only token can complete this no-op without tag-create authority.
+    let before = origin.requests();
+    git(
+        &clone,
+        &["-c", &push_only, "push", "origin", "refs/tags/lightweight"],
+    );
+    assert_only_discovery_since(origin, before.len());
+}
+
+fn assert_only_discovery_since(origin: &GitOrigin, offset: usize) {
+    let requests = origin.requests();
+    assert!(
+        requests[offset..]
+            .iter()
+            .all(|request| request.method == "GET"),
+        "refused/no-op request forwarded a body: {:?}",
+        &requests[offset..]
+    );
+}
+
+fn assert_missing_ref(repo: &Path, reference: &str) {
+    assert!(
+        !git_output(repo, &["show-ref", "--verify", reference])
+            .status
+            .success()
+    );
+}
+
+fn broker_config(root: &Path, origin: SocketAddr) -> (PathBuf, TestTokens) {
     for (name, value) in [
         ("hash-key", URL_SAFE_NO_PAD.encode([17_u8; 32])),
         ("encryption-key", URL_SAFE_NO_PAD.encode([19_u8; 32])),
@@ -574,7 +873,7 @@ redirect_policy = "none"
 [gateways.git.git]
 allow_fetch = true
 allow_push = true
-deny_ref_patterns = ["refs/heads/protected"]
+deny_ref_patterns = ["refs/heads/protected", "refs/tags/protected/**"]
 [policy]
 authority = "toml"
 default_decision = "deny"
@@ -582,6 +881,11 @@ default_decision = "deny"
 id = "repo"
 resource_type = "git_repository"
 selector = {{ kind = "exact", value = "group/repo" }}
+allowed_execution_contexts = ["default"]
+[[policy.resources]]
+id = "repo-b"
+resource_type = "git_repository"
+selector = {{ kind = "exact", value = "group/repo-b" }}
 allowed_execution_contexts = ["default"]
 [[policy.resources]]
 id = "redirect"
@@ -592,7 +896,13 @@ allowed_execution_contexts = ["default"]
 subjects = ["user:git-tester"]
 service = "git"
 actions = ["repo.fetch", "repo.push"]
-resources = {{ resource_ids = ["repo", "redirect"] }}
+resources = {{ resource_ids = ["repo", "repo-b", "redirect"] }}
+credential_mode = "service"
+[[policy.grants]]
+subjects = ["user:git-tester"]
+service = "git"
+actions = ["repo.tag.create"]
+resources = {{ resource_ids = ["repo"] }}
 credential_mode = "service"
 [limits]
 upload_spool_dir = {spool}
@@ -646,14 +956,40 @@ path = {audit}
         ..Default::default()
     })
     .unwrap();
-    let issue = |read_only: bool| {
-        store.issue_broker_token(&hasher, BrokerTokenIssueRequest {
-            principal_id: "git-tester".into(), name: format!("test token read_only={read_only}"), token_class: BrokerTokenClass::AgentInvoke,
-            scopes: json!({"allowedServices": ["git"], "readOnly":read_only,"allowedExecutionContexts": ["default"]}),
-            expires_at: None, created_by: "test".into(),
-        }).unwrap().token
+    let issue = |name: &str, read_only: bool, actions: Option<Vec<&str>>| {
+        let mut scopes = json!({"allowedServices": ["git"], "readOnly":read_only,"allowedExecutionContexts": ["default"]});
+        if let Some(actions) = actions {
+            scopes["serviceRestrictions"] = json!({"git": {"actions": actions}});
+        }
+        store
+            .issue_broker_token(
+                &hasher,
+                BrokerTokenIssueRequest {
+                    principal_id: "git-tester".into(),
+                    name: name.into(),
+                    token_class: BrokerTokenClass::AgentInvoke,
+                    scopes,
+                    expires_at: None,
+                    created_by: "test".into(),
+                },
+            )
+            .unwrap()
+            .token
     };
-    (path, issue(false), issue(true))
+    (
+        path,
+        TestTokens {
+            push_only: issue("push only", false, Some(vec!["repo.fetch", "repo.push"])),
+            read_only: issue("read only", true, None),
+            both_actions: issue(
+                "both actions",
+                false,
+                Some(vec!["repo.fetch", "repo.push", "repo.tag.create"]),
+            ),
+            follow_grants: issue("follow grants", false, None),
+            tag_only: issue("tag only", false, Some(vec!["repo.tag.create"])),
+        },
+    )
 }
 
 fn private_permissions(path: &Path) {

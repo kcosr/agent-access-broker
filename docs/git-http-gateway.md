@@ -154,10 +154,13 @@ locally, and never forwards it to the upstream Git server. A token must allow
 the resolved context as well as the gateway service, and the matching grant
 must include that context.
 
-An immutable token boundary may further limit the gateway to `repo.fetch` or
-`repo.push` and to resource/group reference selections. The broker checks
-the action before consuming a request body and checks the canonical repository
-before opening the upstream connection. Current policy must
+An immutable token boundary may further limit the gateway to explicit actions
+and resource/group reference selections. Tag creation requires both `repo.push`
+and `repo.tag.create` in an explicit action list; a push-only token remains
+branch-only even after its principal receives a tag grant. The broker checks
+primary action ceilings before consuming a request body, then checks complete
+push and supplemental authority after the bounded command preflight and before
+opening the upstream connection. Current policy must
 still independently authorize the operation; the token selector never creates
 a grant or selects credentials.
 
@@ -169,6 +172,64 @@ The gateway registers these policy actions when enabled in `[gateways.<name>.git
 | --- | --- | --- |
 | `repo.fetch` | `repository` | `allow_fetch = true` |
 | `repo.push` | `repository` | `allow_push = true` |
+| `repo.tag.create` | `repository` | `allow_push = true`; additionally requires `repo.push` on the same repository |
+
+`repo.tag.create` is a supplemental write permission, declared with
+`supplementalTo: "repo.push"`. It uses the existing `git_repository` resources and
+credential modes. A single grant may contain both actions, or separate grants
+may supply them. Broker independently selects each action's ordinary winning
+grant; both winners must select the same credential mode. A higher-ranked or
+higher-priority incompatible winner cannot fall back to a lower compatible grant.
+Mode mismatch returns HTTP 403 `service_action_denied` with “Required gateway
+actions select incompatible credential modes.” before credential acquisition.
+
+For example, these two managed grants allow Alice to push branches to A and B,
+but create tags only in A. Assume the enabled resources `repo-a` and `repo-b`
+select `team/project-a` and `team/project-b` in `internal`, the principal
+`alice` exists, and `gitlab_git` has service credentials. Submit each object
+separately to `POST /v1/admin/policy/grants`:
+
+```json
+{
+  "grantId": "alice-push", "subjects": ["user:alice"], "service": "gitlab_git",
+  "actions": ["repo.push"],
+  "resources": {"resourceIds": ["repo-a", "repo-b"], "resourceGroupIds": []},
+  "executionContexts": ["internal"], "credentialMode": "service", "status": "active"
+}
+```
+
+```json
+{
+  "grantId": "alice-tags", "subjects": ["user:alice"], "service": "gitlab_git",
+  "actions": ["repo.tag.create"],
+  "resources": {"resourceIds": ["repo-a"], "resourceGroupIds": []},
+  "executionContexts": ["internal"], "credentialMode": "service", "status": "active"
+}
+```
+
+An explicit agent-token request can select both actions and both repositories:
+
+```json
+{
+  "name": "git-work", "readOnly": false, "ttl": "1h",
+  "allowedExecutionContexts": ["internal"], "allowedServices": ["gitlab_git"],
+  "serviceRestrictions": {
+    "gitlab_git": {
+      "actions": ["repo.push", "repo.tag.create"],
+      "resources": {"resourceIds": ["repo-a", "repo-b"], "resourceGroupIds": []}
+    }
+  }
+}
+```
+
+The token resource restriction is service-wide; the tag grant supplies A-only
+coverage. Neither grant implies fetch. Existing explicit token selections are
+immutable: issue a replacement to add the tag action. Tokens following current
+grants can gain it when policy changes. Token pickers show constituent permissions;
+a tag-only grant or staged token selection is valid but does not authorize a push.
+Effective token previews, My Access and known-service resource-access inspection
+show the same-mode intersection. “Access coverage too complex to display” means
+unknown coverage; it neither changes selections nor grants authority.
 
 Git clients authenticate with HTTP Basic auth. The username must equal
 `basic_broker_token_username` (default `agent-access`), and the password must be
@@ -236,12 +297,43 @@ repository. GitLab REST instead
 
 ## Push validation
 
-For receive-pack POSTs, the broker parses the command prefix before resolving or
-sending upstream credentials. It rejects malformed pkt-lines, unsupported
-capabilities, tag updates, delete-ref updates when `deny_delete_refs = true`
-(the default), and configured `deny_ref_patterns`. The broker buffers only the
-receive-pack command prefix; after authorization, the remaining pack body is
-streamed upstream with the configured request-body cap and idle timeout.
+For receive-pack POSTs, the broker parses the complete bounded command prefix
+through its flush before resolving or sending upstream credentials. A tag create
+is a validated `refs/tags/…` command with a zero old object ID and a nonzero new
+object ID. It requires `repo.push` and `repo.tag.create` on the identical canonical
+client-requested repository path. Branch-only pushes, receive-pack discovery and
+exact flush-only probes require only `repo.push`.
+
+Tag replacement, an update with equal nonzero IDs, and tag deletion always fail,
+even with tag-create permission or `deny_delete_refs = false`. Both IDs zero is
+malformed. Lightweight, annotated and signed tag objects, including tags pointing
+to non-commit objects, are accepted; Broker keeps the pack opaque and does not
+verify tag signatures. Signed push certificates remain unsupported.
+
+The broker also refuses unsupported capabilities, ordinary ref deletion when
+`deny_delete_refs = true` (the default), and configured `deny_ref_patterns`.
+Tag replacement/deletion rules precede deny patterns; ordinary refs retain
+deletion-before-pattern order. Structural validation completes before a retained
+ref/capability refusal is used, so a later malformed command cannot supply a
+partial inventory. A structurally complete inventory containing a tag create
+requires the tag permission even when another command is locally refused. Host
+authorization failures take precedence over local refusals. Structural failure
+checks primary push authority without inferring a supplemental permission.
+
+After preflight, one fresh policy snapshot supplies both decisions. Edits completed
+during prefix reading affect that snapshot; later edits do not retroactively
+invalidate its admitted decisions. Existing identity and credential checks still
+apply. There is no guarantee that revocation stops an already admitted upload.
+Read-only and other existing pre-body token refusals still do not poll the body.
+
+Once all checks pass, one credential forwards the original whole POST exactly
+once, including original command and pack bytes. A refused mixed branch/tag push
+forwards none of it. Upstream may still partially apply an accepted multi-ref
+request: local admission is not upstream atomicity, and the `atomic` capability
+remains unsupported. Broker does not look up existing tags, split pushes or
+retry pack POSTs; upstream's old-ID comparison handles concurrent creation.
+Only the bounded command prefix is buffered; the remaining pack is streamed
+under the request-body cap, idle timeout and total deadline.
 
 Shallow clones may send leading `shallow` declarations before ref updates. The
 broker validates their nonzero object IDs, includes them in the same prefix
@@ -285,7 +377,12 @@ before admission, including authentication, concurrency, rate and queue limits,
 never read the body; a large push refused there can end in a closed connection
 before the client reads the response. Git reports a failed pack POST by its HTTP
 status, for example `error: RPC failed; HTTP 403`, without the gateway's message
-line; the audit record carries the reason.
+line; the audit record carries the reason. Missing tag permission and incompatible
+winning modes remain HTTP 403 host authorization failures. Native Git can also
+show disconnect noise or `Everything up-to-date` while exiting nonzero; that text
+does not prove success. Check the command exit status and correlate its Broker
+request ID with the audit reason, primary `matchedGrant` and supplemental
+`requiredActions`. No readable per-ref denial is promised for missing authority.
 
 ## Request representation headers
 
@@ -492,6 +589,18 @@ upload later fails, the terminal transfer audit is failed and preserves the
 received `upstreamStatus`. The gateway does not replay the request after this
 failure. Classifier denials before a gateway action is known use the synthetic
 non-grantable action `gateway.classify`.
+
+An admitted receive-pack POST keeps top-level action `repo.push` and one counted
+admission regardless of tag count. A forwarded POST uses one credential binding
+and one start/terminal lifecycle; pre-dispatch refusals acquire no credential.
+The host-owned top-level `requiredActions` array contains at most one
+supplemental result: `action`, `decision`, optional `reasonCode`, `matchedGrant`
+(with grant identity/version), selected `credentialMode`, and `policyGeneration`.
+It appears when the supplement was evaluated, including post-preflight denial
+and started/terminal events; incomplete inventory asserts no supplemental decision.
+The primary grant and credential fields keep their meaning, and a mode mismatch
+never records a second credential. Protocol audit cannot overwrite this evidence.
+Independent probes and follow-on requests retain their own request IDs and counts.
 
 ## OAuth connections
 

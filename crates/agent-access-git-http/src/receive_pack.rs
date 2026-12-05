@@ -24,6 +24,7 @@ pub(crate) struct ReceivePackParser<'a> {
     prefix_cap: usize,
     request_cap: usize,
     updates: Vec<GitRefUpdate>,
+    local_refusal: Option<ProviderError>,
     state: PrefixState,
 }
 
@@ -48,12 +49,30 @@ impl<'a> ReceivePackParser<'a> {
                 .min(request_cap),
             request_cap,
             updates: Vec::new(),
+            local_refusal: None,
             state: PrefixState::Commands,
         }
     }
 
     pub(crate) fn complete(&self) -> bool {
         self.state == PrefixState::Complete
+    }
+
+    pub(crate) fn requires_tag_creation(&self) -> bool {
+        self.complete()
+            && self
+                .updates
+                .iter()
+                .any(|update| update.create && update.ref_name.starts_with("refs/tags/"))
+    }
+
+    pub(crate) fn take_local_refusal(&mut self) -> Option<ProviderError> {
+        if !self.complete() {
+            return None;
+        }
+        self.local_refusal
+            .take()
+            .map(|error| self.attach_audit(error))
     }
 
     pub(crate) fn needs_probe_eof(&self) -> bool {
@@ -190,13 +209,18 @@ impl<'a> ReceivePackParser<'a> {
             let parsed = parse_receive_pack_command(&packet[4..], self.updates.is_empty())
                 .map_err(|error| self.attach_audit(error))?;
             self.updates.push(parsed.update);
-            validate_receive_pack_update(
-                self.updates.last().expect("just pushed update"),
-                self.git,
-            )
-            .map_err(|error| self.attach_audit(error))?;
-            validate_receive_pack_capabilities(&parsed.capabilities)
-                .map_err(|error| self.attach_audit(error))?;
+            // Retain the first local verdict in command order, with refs
+            // before capabilities as before. Continue structural parsing so
+            // every complete inventory reports all required authority; a
+            // later malformed command must never yield partial authority.
+            if self.local_refusal.is_none() {
+                self.local_refusal = validate_receive_pack_update(
+                    self.updates.last().expect("just pushed update"),
+                    self.git,
+                )
+                .and_then(|()| validate_receive_pack_capabilities(&parsed.capabilities))
+                .err();
+            }
             self.prefix_len += length;
         }
     }
@@ -324,10 +348,10 @@ fn validate_receive_pack_update(
     update: &GitRefUpdate,
     git: &GitConfig,
 ) -> Result<(), ProviderError> {
-    if update.ref_name.starts_with("refs/tags/") {
+    if update.ref_name.starts_with("refs/tags/") && !update.create {
         return Err(ProviderError::deny(
             ReasonCode::GitRefDenied,
-            "gateway git receive-pack tag updates are denied",
+            "gateway git receive-pack tag replacement and deletion are denied",
         ));
     }
     if git.deny_delete_refs && update.delete {
@@ -616,9 +640,11 @@ mod tests {
                         .push(&packet(format!("shallow {OLD}\n").as_bytes()))
                         .unwrap();
                 }
-                let error = parser
-                    .push(&command(new, reference, capabilities))
-                    .unwrap_err();
+                parser.push(&command(new, reference, capabilities)).unwrap();
+                assert!(!parser.complete());
+                assert!(parser.take_local_refusal().is_none());
+                parser.push(b"0000").unwrap();
+                let error = parser.take_local_refusal().unwrap();
                 assert_eq!(error.reason_code(), reason);
                 let audit = error.audit.unwrap();
                 assert_eq!(audit["git"]["operation"], "receive-pack");
@@ -770,5 +796,147 @@ mod parity_tests {
             missing_capabilities.reason_code(),
             ReasonCode::GitPktLineMalformed
         );
+    }
+}
+
+#[cfg(test)]
+mod supplemental_tests {
+    use super::*;
+
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    fn config() -> GitConfig {
+        toml::from_str("allow_push = true").unwrap()
+    }
+
+    fn packet(old: &str, new: &str, reference: &str, capabilities: Option<&str>) -> Vec<u8> {
+        let mut text = format!("{old} {new} {reference}");
+        if let Some(capabilities) = capabilities {
+            text.push('\0');
+            text.push_str(capabilities);
+        }
+        format!("{:04x}{text}", text.len() + 4).into_bytes()
+    }
+
+    #[test]
+    fn tag_creations_require_one_supplement_only_after_complete_inventory() {
+        let git = config();
+        let mut bytes = packet(OLD, NEW, "refs/heads/topic", Some("report-status"));
+        // Duplicate destinations keep their existing behavior: the gateway
+        // neither rejects nor rewrites them, and the upstream decides.
+        bytes.extend(packet(ZERO, NEW, "refs/tags/release", None));
+        bytes.extend(packet(ZERO, OLD, "refs/tags/release", None));
+        for chunk_size in [1, 4, 31, bytes.len()] {
+            let mut parser = ReceivePackParser::new(&git, 4096);
+            for chunk in bytes.chunks(chunk_size) {
+                parser.push(chunk).unwrap();
+                assert!(!parser.requires_tag_creation());
+            }
+            parser.push(b"0000PACK-OPAQUE").unwrap();
+            assert!(parser.requires_tag_creation());
+            assert!(parser.take_local_refusal().is_none());
+            assert_eq!(parser.audit()["updates"].as_array().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn tag_replacement_equal_id_and_deletion_stay_denied_without_delete_ref_setting() {
+        let mut git = config();
+        git.deny_delete_refs = false;
+        git.deny_ref_patterns.push("refs/tags/**".into());
+        for (old, new) in [(OLD, NEW), (OLD, OLD), (OLD, ZERO)] {
+            let mut parser = ReceivePackParser::new(&git, 4096);
+            let mut bytes = packet(old, new, "refs/tags/release", Some("push-options"));
+            bytes.extend(b"0000");
+            parser.push(&bytes).unwrap();
+            assert!(!parser.requires_tag_creation());
+            let error = parser.take_local_refusal().unwrap();
+            assert_eq!(error.reason_code(), ReasonCode::GitRefDenied);
+            assert_eq!(
+                error.message,
+                "gateway git receive-pack tag replacement and deletion are denied"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_local_refusals_keep_tag_requirements_and_original_verdict_order() {
+        let mut git = config();
+        git.deny_ref_patterns.push("refs/tags/private/**".into());
+        let cases = [
+            (
+                packet(ZERO, NEW, "refs/tags/private/release", Some("push-options")),
+                packet(OLD, NEW, "refs/heads/topic", None),
+                ReasonCode::GitRefDenied,
+            ),
+            (
+                packet(OLD, NEW, "refs/heads/topic", Some("atomic")),
+                packet(ZERO, NEW, "refs/tags/release", None),
+                ReasonCode::GitCapabilityDenied,
+            ),
+            (
+                packet(OLD, NEW, "refs/tags/existing", Some("atomic")),
+                packet(ZERO, NEW, "refs/tags/release", None),
+                ReasonCode::GitRefDenied,
+            ),
+            (
+                packet(OLD, ZERO, "refs/heads/topic", Some("report-status")),
+                packet(ZERO, NEW, "refs/tags/release", None),
+                ReasonCode::GitRefDenied,
+            ),
+        ];
+        for (first, second, expected) in cases {
+            let mut parser = ReceivePackParser::new(&git, 4096);
+            parser.push(&first).unwrap();
+            parser.push(&second).unwrap();
+            assert!(parser.take_local_refusal().is_none());
+            parser.push(b"0000").unwrap();
+            assert!(parser.requires_tag_creation());
+            let error = parser.take_local_refusal().unwrap();
+            assert_eq!(error.reason_code(), expected);
+            assert_eq!(
+                error.audit.unwrap()["git"]["updates"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn later_structural_failures_never_expose_partial_tag_requirements() {
+        let git = config();
+        for later in [
+            b"zzzz".to_vec(),
+            b"0001".to_vec(),
+            packet(ZERO, ZERO, "refs/tags/invalid", None),
+            packet(OLD, NEW, "refs/tags/invalid", Some("report-status")),
+            packet(OLD, NEW, "bad/ref", None),
+        ] {
+            let mut parser = ReceivePackParser::new(&git, 4096);
+            parser
+                .push(&packet(ZERO, NEW, "refs/tags/release", Some("atomic")))
+                .unwrap();
+            assert_eq!(
+                parser.push(&later).unwrap_err().reason_code(),
+                ReasonCode::GitPktLineMalformed
+            );
+            assert!(!parser.complete());
+            assert!(!parser.requires_tag_creation());
+            assert!(parser.take_local_refusal().is_none());
+        }
+        let mut parser = ReceivePackParser::new(&git, 4096);
+        parser
+            .push(&packet(ZERO, NEW, "refs/tags/release", Some("atomic")))
+            .unwrap();
+        assert_eq!(
+            parser.end().unwrap_err().reason_code(),
+            ReasonCode::GitPktLineMalformed
+        );
+        assert!(!parser.requires_tag_creation());
+        assert!(parser.take_local_refusal().is_none());
     }
 }

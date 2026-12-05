@@ -208,6 +208,7 @@ fn action_capabilities_properties() -> Value {
         "requiredScopeTypes": strings(),
         "listingOf": string(),
         "companionReadActions": strings(),
+        "supplementalTo": string(),
         "credentialModes": strings(),
         "lookupRequired": {"type": "boolean"},
         "upstreamResourceOwnership": string(),
@@ -235,6 +236,9 @@ pub fn helper_result_schema(helper: HelperKind) -> Value {
             "access": {"type": "array", "items": {"type": "object", "properties": {
                 "scope": {"type": "string", "enum": ["resource", "unscoped", "location"]},
                 "action": string(),
+                "supplementalTo": string(),
+                "projectionStatus": {"type":"string", "enum":["complete","too_complex"]},
+                "reasonCode": {"type":"string", "const":"resource_access_too_complex"},
                 "resourceType": string(),
                 "resourceTypes": strings(),
                 "domain": string(),

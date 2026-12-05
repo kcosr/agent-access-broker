@@ -761,6 +761,9 @@ credential_mode = "service"
 # subjects = ["group:git-users"]
 # service = "gitlab_git"
 # actions = ["repo.fetch", "repo.push"]
+# To also create tags, explicitly add "repo.tag.create" here or in a separate
+# grant on the same repositories with the same winning credential mode.
+# Tag replacement and deletion remain forbidden.
 # resources = { resource_ids = ["git-project", "git-team"] }
 # execution_contexts = ["internal"]
 # credential_mode = "service"

@@ -9,7 +9,8 @@ The expected values were captured by executing the original `GatewayConfig`,
 commit `1bbaa55822025dfc96e683785d93f5ba224d95d3`. The fixture records the
 configuration and factory source hashes. The canonical SDK builders and
 projections retain their existing behavior; the added
-`credentialVerificationSupported` field is tested separately. Ordinary agent
+`credentialVerificationSupported` field and supplemental `repo.tag.create`
+action are tested separately. Ordinary agent
 discovery does not use these internal gateway policy descriptors.
 
 Keep these expected values fixed when changing the module. They check common

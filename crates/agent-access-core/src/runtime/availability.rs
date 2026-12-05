@@ -49,6 +49,8 @@ pub(super) struct AvailableService {
     pub descriptor: ServiceDescriptor,
     pub availability: ServiceAvailability,
     pub clauses: BTreeMap<String, Vec<EffectiveAccessClause>>,
+    pub complex_actions: BTreeSet<String>,
+    pub compound_budgets: BTreeMap<String, resource_access::CompoundProjectionBudget>,
     pub location_modes: BTreeMap<String, Vec<String>>,
 }
 
@@ -191,6 +193,8 @@ impl BrokerRuntime {
     ) -> AvailableService {
         let mut checks = BTreeMap::new();
         let mut clauses = BTreeMap::new();
+        let mut complex_actions = BTreeSet::new();
+        let mut compound_budgets = BTreeMap::new();
         let mut location_modes = BTreeMap::new();
         let mut requirements = Vec::new();
         let mut unknown = false;
@@ -212,8 +216,33 @@ impl BrokerRuntime {
                 )
             };
             let mut available = false;
+            let mut compound_budget = resource_access::CompoundProjectionBudget::default();
             for mode in ["service", "per_user"] {
-                let regions = if scoped && !location {
+                let mut mode_budget = compound_budget.for_mode();
+                let mut projection_unknown = false;
+                let mut disclosure_selectors = Vec::new();
+                let regions = if action.supplemental_to.is_some() {
+                    match self.compound_resource_clauses_with_budget(
+                        snapshot,
+                        identity,
+                        context,
+                        &descriptor.service,
+                        &action.action,
+                        token,
+                        |selected| selected == mode,
+                        &mut mode_budget,
+                        true,
+                    ) {
+                        Ok(projection) => {
+                            disclosure_selectors = projection.disclosure_selectors;
+                            projection.clauses
+                        }
+                        Err(()) => {
+                            projection_unknown = true;
+                            Vec::new()
+                        }
+                    }
+                } else if scoped && !location {
                     self.effective_resource_clauses_for_modes(
                         snapshot,
                         identity,
@@ -236,7 +265,7 @@ impl BrokerRuntime {
                         token,
                         |selected| selected == mode,
                     );
-                if (scoped && !location && regions.is_empty())
+                if (scoped && !location && regions.is_empty() && !projection_unknown)
                     || (location && !location_available)
                     || (!scoped && !unscoped_modes.iter().any(|selected| selected == mode))
                 {
@@ -293,6 +322,13 @@ impl BrokerRuntime {
                 }
                 if usable {
                     available = true;
+                    let disclosure_unknown = action.supplemental_to.is_some()
+                        && compound_budget
+                            .accept_mode(mode_budget, disclosure_selectors)
+                            .is_err();
+                    if projection_unknown || disclosure_unknown {
+                        complex_actions.insert(action.action.clone());
+                    }
                     if location {
                         location_modes
                             .entry(action.action.clone())
@@ -306,6 +342,13 @@ impl BrokerRuntime {
                 }
             }
             if available {
+                if complex_actions.contains(&action.action) {
+                    // No complete mode or registered resource may leak as partial coverage.
+                    clauses.remove(&action.action);
+                }
+                if action.supplemental_to.is_some() {
+                    compound_budgets.insert(action.action.clone(), compound_budget);
+                }
                 descriptor.actions.push(action);
             }
         }
@@ -342,6 +385,8 @@ impl BrokerRuntime {
                 message,
             },
             clauses,
+            complex_actions,
+            compound_budgets,
             location_modes,
         }
     }

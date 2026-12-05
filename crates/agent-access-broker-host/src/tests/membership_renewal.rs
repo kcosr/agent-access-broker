@@ -766,6 +766,9 @@ async fn expired_evidence_renews_once_on_every_entry_point() {
         }
         redemptions += 1;
         assert_eq!(f.provider.refresh_count(), redemptions, "{case}");
+        // Requests resume after the outcome write, before its tracked audit
+        // append finishes. Assert the audit after that same task completes.
+        f.state().membership_renewals.wait_idle().await;
         let audit = f.renewal_audit(&request_id);
         assert_eq!(audit["action"], RENEWED, "{case}");
         assert_eq!(audit["decision"], "allow", "{case}");

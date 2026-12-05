@@ -587,6 +587,7 @@ async fn append_audit(snapshot: &RuntimeSnapshot, event: AuditEvent<'_>) -> Resu
         observability::record_principal(principal);
     }
     let record = AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),

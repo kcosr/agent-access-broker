@@ -117,6 +117,7 @@ impl BrokerRuntime {
         require_stream: bool,
     ) -> BrokerResponse<Value> {
         let fallback = FinalizeContext {
+            required_actions: Vec::new(),
             admission: context.admission,
             search_authorization: None,
             location_authorization: None,

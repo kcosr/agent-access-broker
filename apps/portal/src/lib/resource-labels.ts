@@ -44,10 +44,12 @@ function boundaryLabel(types: ResourceTypes, boundary: LocationBoundary): string
   return `${boundary.included.length ? label(boundary.included) : "No locations"}${boundary.excluded.length ? ` except (${label(boundary.excluded)})` : ""}`;
 }
 
-/** Never interpret an unavailable location expression as action-only or empty access. */
+/** Never interpret unknown coverage as action-only or empty access. */
 export function coverageLabels(types: ResourceTypes, coverage: EffectiveAccessScope): string[] {
   if (coverage.scope === "unscoped") return ["Action grant"];
-  if (coverage.scope === "resource") return coverage.clauses.map((clause) => clauseLabel(types, coverage.resourceType, clause));
+  if (coverage.scope === "resource") return coverage.projectionStatus === "too_complex"
+    ? ["Access coverage too complex to display"]
+    : coverage.clauses.map((clause) => clauseLabel(types, coverage.resourceType, clause));
   if (coverage.projectionStatus === "too_complex") return ["Coverage preview unavailable"];
   return coverage.clauses.map((clause) => {
     const required = clause.required.map((index) => `(${boundaryLabel(types, coverage.boundaries[index])})`).join(" AND ");
