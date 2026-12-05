@@ -180,12 +180,61 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         "array"
     );
     assert!(!requires(&create["inputSchema"], "customFields"));
+    let standard_inputs = [
+        ("priorityId", json!("3")),
+        ("labels", json!(["billing", "triage"])),
+        (
+            "assigneeAccountId",
+            json!("712020:12345678-1234-1234-1234-123456789abc"),
+        ),
+        ("dueDate", json!("2027-01-15")),
+        ("componentIds", json!(["10008"])),
+        ("affectedVersionIds", json!(["10012"])),
+        ("fixVersionIds", json!(["10020"])),
+    ];
+    let create_inputs = &create["inputSchema"];
+    for (field, value) in &standard_inputs {
+        let property = &create_inputs["properties"][field];
+        assert!(!requires(create_inputs, field), "{field}");
+        if value.is_array() {
+            assert_eq!(property["type"], "array", "{field}");
+            assert_eq!(property["items"]["type"], "string", "{field}");
+        } else {
+            assert_eq!(property["type"], "string", "{field}");
+        }
+    }
     let create_result = &create["resultSchemas"]["success"];
     assert_eq!(
         create_result["properties"]["customFieldIds"]["type"],
         "array"
     );
     assert!(!requires(create_result, "customFieldIds"));
+    let standard_ids = &create_result["properties"]["standardFieldIds"];
+    assert_eq!(standard_ids["type"], "array");
+    assert_eq!(
+        standard_ids["items"]["enum"],
+        json!([
+            "priority",
+            "labels",
+            "assignee",
+            "duedate",
+            "components",
+            "versions",
+            "fixVersions"
+        ])
+    );
+    let create_response = &openapi["paths"]["/v1/invoke/jira/issue.create"]["post"]["responses"]["200"]
+        ["content"]["application/json"]["schema"];
+    for result in [
+        create_result,
+        &tool(&stdio, "issue.create")["outputSchema"]["anyOf"][0]["properties"]["result"]["anyOf"]
+            [0],
+        &tool(http, "issue.create")["outputSchema"]["anyOf"][0]["properties"]["result"]["anyOf"][0],
+        &create_response["properties"]["result"]["anyOf"][0],
+    ] {
+        assert_eq!(&result["properties"]["standardFieldIds"], standard_ids);
+        assert!(!requires(result, "standardFieldIds"));
+    }
     assert!(
         openapi["paths"]
             .get("/v1/invoke/jira/issue.create.with_fields")
@@ -259,6 +308,19 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
     create_request["inputs"]["customFields"] =
         json!([{"fieldId": "customfield_12345", "value": {"optionId": "10201"}}]);
     assert!(send_validator.is_valid(&create_request));
+    for (field, value) in &standard_inputs {
+        create_request["inputs"][field] = value.clone();
+    }
+    assert!(send_validator.is_valid(&create_request));
+    for (field, value) in &standard_inputs {
+        let mut invalid = create_request.clone();
+        invalid["inputs"][field] = Value::Null;
+        assert!(!send_validator.is_valid(&invalid), "{field}: null");
+        if value.is_array() {
+            invalid["inputs"][field] = json!([]);
+            assert!(!send_validator.is_valid(&invalid), "{field}: empty array");
+        }
+    }
     create_request["action"] = json!("issue.create.with_fields");
     assert!(!send_validator.is_valid(&create_request));
 

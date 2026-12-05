@@ -355,8 +355,9 @@ and project identity. Pages reflect current Jira configuration and can change
 between calls. Each field includes `id`, `name`, nullable `type`, `required`,
 and nullable `hasDefaultValue`. `brokerInput` identifies a supported Broker
 input mapping when one exists. The caller needs a separate write grant.
-Native single-select and radio fields can include up to 20 enabled choices
-with stable IDs and labels. `optionsStatus` describes the upstream array
+Priority, components, versions, and native single-select and radio fields can
+include up to 20 eligible choices with stable IDs and labels.
+`optionsStatus` describes the upstream array
 observed on that page and reports `complete`, `truncated`, or `unavailable`.
 
 Jira evaluates permissions, field configuration, and workflow rules on
@@ -569,8 +570,9 @@ is classified as `body_malformed`; other recognized safe field validation is
 `input_invalid`. The broker ignores Jira's free-form error-message list and
 never returns the raw response body. `issue.custom_field.set` uses the fixed
 `jira_custom_field_rejected` message for 400/422 responses. A create request
-with custom fields reports Jira validation rejections as `input_invalid` with
-safe field IDs when available. Transition writes use `jira_transition_rejected`. Lookup, readback,
+with additional standard or custom fields reports Jira validation rejections
+as `input_invalid` with safe field IDs when available. Transition writes use
+`jira_transition_rejected`. Lookup, readback,
 authentication, permission, existence, scope, conflict, throttling, and server-error bodies
 remain hidden. A Jira HTTP 429 returns `upstream_rate_limited` with the bounded
 `Retry-After` wait when Jira sends one; see
@@ -746,9 +748,10 @@ key and project. The Broker handles these references as follows:
   any Jira request, except that `issue.child.create` first looks up the parent
   issue, so that metadata request reaches Jira before the denial; the create
   request itself is never sent. If a grant still names `OLD` and a create
-  without custom fields succeeds in Jira as `NEW-5`, the Broker returns
+  with only the project, type, summary, and description succeeds in Jira as
+  `NEW-5`, the Broker returns
   `scope_unresolved` and an `applied_unverified` receipt. Field discovery
-  and creation with custom fields require a current project key after
+  and creation with additional fields require a current project key after
   authorization and use the confirmed numeric ID in Jira requests.
 - **Operator action.** Project resource entries name project keys. After a key
   change, update every entry, group exclusion, and token restriction that names
@@ -1114,7 +1117,8 @@ Search and mutation readbacks retain their existing contracts.
 
 `issue.create` creates an issue in an authorized Jira project. Required inputs
 are `project`, `issueTypeId`, and `summary`. Use `content` and `contentFormat`
-for an optional description and `customFields` for
+for an optional description. The same request accepts the supported
+[standard fields](#create-with-standard-fields) and
 [approved custom values](#create-with-approved-custom-fields).
 Use [`issue.child.create`](#issuechildcreate) to create an issue with a parent.
 
@@ -1125,10 +1129,10 @@ summary product limit; those upstream validation failures remain sanitized and
 do not log or return the submitted summary. When present, the content pair is
 processed through the normalized rich-content pipeline above.
 
-When `customFields` is omitted, the provider sends `POST /rest/api/3/issue`
-with `fields.project.key`, `fields.issuetype.id`, `fields.summary`, and optional
-`fields.description`. Jira must return `201 Created` with a created issue id and
-key. Before full readback, the broker validates that the created key is a valid
+For a create with only project, type, summary, and optional description, the
+provider uses the project key in `POST /rest/api/3/issue`. Jira must return
+`201 Created` with a created issue ID and key. Before full readback, the
+broker validates that the created key is a valid
 Jira issue key whose project prefix matches the authorized requested project.
 It then reads the issue back with the execution credential and returns
 `operation: "issue.create"` plus the bounded standard issue metadata and
@@ -1148,6 +1152,46 @@ when configured, and the submitted project and summary in `auditInputs`. It
 excludes source content, converted ADF, returned description ADF, and raw
 upstream error bodies.
 
+For requests with additional standard or custom fields, `issueTypeId` is
+limited to 32 bytes. The Broker confirms the numeric project ID and checks
+the supplied fields against live create metadata. It uses the selected
+execution credential and reconfirms the project by ID before sending one
+create POST with all validated fields. Preflight reads at most eight pages
+of 50 fields, with a 1 MiB cap per response. Large choice lists can exceed
+that cap even when the request uses a different field on the same page. The
+16 KiB cap on serialized additional fields is lowered by
+`content.max_body_bytes` when configured smaller. Jira validation errors
+can name safe field IDs and omit submitted values and raw error bodies.
+Audit records `standardFieldIds` and `standardFieldCount` for submitted
+standard fields, and `customFieldIds` and `customFieldCount` for submitted
+custom fields. Submitted field values, choice labels, and raw Jira errors
+stay out of the audit.
+
+### Create with standard fields
+
+Existing `issue.create` grants and action-capable tokens authorize these
+optional inputs in their approved projects. Provide one issue's values
+together in the create request. Jira applies its permissions and field
+configuration to the selected credential.
+
+| Input | Value |
+| --- | --- |
+| `priorityId` | A priority ID from the create field's choices. |
+| `labels` | One to twenty unique labels, each 1–255 UTF-8 bytes without whitespace or control characters. |
+| `assigneeAccountId` | An explicit Atlassian account ID. Jira checks account assignability and assignment permission. |
+| `dueDate` | A calendar date in `YYYY-MM-DD` form. Jira checks scheduling permission. |
+| `componentIds` | One to twenty unique component IDs from the create field's choices. |
+| `affectedVersionIds` | One to twenty unique affected version IDs from the create field's choices. |
+| `fixVersionIds` | One to twenty unique fix version IDs from the create field's choices. |
+
+Use `issue_type.fields.list` to inspect which inputs Jira reports as settable
+and to discover priority, component, and version IDs. These IDs are positive
+decimal strings of at most 32 bytes. The write checks the full bounded
+option array, including choices beyond the first twenty shown.
+The result's `standardFieldIds` lists the standard Jira fields sent in the
+accepted create request. Use `issue.view` to retrieve current due date,
+components, and versions.
+
 ### Create with approved custom fields
 
 The `issue.create` grant covers approved custom values in the initial Jira
@@ -1155,18 +1199,13 @@ request. Supply `customFields` as an array of 1–16 entries or omit it. Each
 entry contains a unique canonical `fieldId` and a `value`. Supported
 values are nonblank text up to 1,024 UTF-8 bytes, a finite JSON number, or a
 single-select value of the form `{"optionId":"10114"}` for an enabled option.
-The array and the serialized custom fields in the Jira body have a separate
-16 KiB cap, lowered by `content.max_body_bytes` when configured smaller.
+The input array has its own 16 KiB cap, lowered by `content.max_body_bytes`
+when configured smaller.
 
 Enable the intended field IDs with
 `[providers.jira.custom_fields].create_allowed_field_ids`. The action detail
-reports those IDs in `documentation.allowedFieldIds`. The Broker checks the
-submitted fields against live Jira metadata for the confirmed project and
-issue type using the selected credential. The metadata checks and the create
-request use the confirmed numeric project ID. Preflight inspects up to eight
-pages of 50 fields. An oversized metadata response or exhausted preflight
-budget prevents creation. Use a smaller `maxResults` when inspecting metadata
-with `issue_type.fields.list`.
+reports those IDs in `documentation.allowedFieldIds`. Use a smaller
+`maxResults` on `issue_type.fields.list` to inspect large metadata pages.
 
 ```json
 [

@@ -285,40 +285,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .audit_input("issue", "Issue")
         .audit_input("url", "URL")
         .audit_input("includeComments", "Include comments"),
-        jira_action(
-            "issue.create",
-            "Create a Jira issue in an authorized project with optional description and approved custom fields",
-            json!({
-                "type": "object",
-                "required": ["project", "issueTypeId", "summary"],
-                "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Uppercase Jira project key"
-                    },
-                    "issueTypeId": {
-                        "type": "string",
-                        "description": "Decimal ID from jira.issue_type.list for this project. Maximum 32 bytes when customFields is supplied."
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "1-1024 UTF-8 bytes after broker validation; must not contain NUL, CR, or LF"
-                    },
-                    "contentFormat": { "type": "string", "enum": ["adf", "markdown", "plain_text"], "description": "Required with content. Use adf for an ADF document object, or markdown or plain_text for a string." },
-                    "content": { "type": ["string", "object"], "description": "Text for markdown and plain_text; an ADF document object for adf. Required with contentFormat." },
-                    "customFields": create_fields::custom_fields_input_schema()
-                },
-                "additionalProperties": false
-            }),
-        )
-        .attribution(AttributionCapability::optional(
-            AttributionVerb::Add,
-            "description",
-            AttributionRepresentation::Adf,
-        ))
-        .documentation(json!({"allowedFieldIds": config.custom_fields.create_allowed_field_ids}))
-        .audit_input("project", "Project")
-        .audit_input("summary", "Summary"),
+        create_fields::create_descriptor(config),
         jira_action(
             "issue.child.create",
             "Create a Jira issue under an authorized parent issue using Jira parent",
@@ -1314,10 +1281,7 @@ impl JiraProvider {
         let scope_inputs = parse_issue_create_scope_inputs(request.inputs())?;
         ensure_authorized_project_scope(&scope_inputs.project, request.resource_scopes()?)?;
         let mut inputs = parse_issue_create_inputs(request.inputs(), &self.config)?;
-        let custom_fields = inputs.custom_fields.take();
-        if let Some(fields) = &custom_fields {
-            create_fields::check_create_fields_configuration(fields, &self.config)?;
-        }
+        inputs.additional_fields.check_configuration(&self.config)?;
         let description_provided = inputs.description.is_some();
         let attribution = if let Some(description) = inputs.description.as_mut() {
             self.apply_adf_attribution("issue.create", description, &request)?
@@ -1337,9 +1301,9 @@ impl JiraProvider {
             )?;
         }
 
-        if let Some(custom_fields) = custom_fields {
+        if !inputs.additional_fields.is_empty() {
             return self
-                .invoke_create_with_fields(request, inputs, custom_fields, attribution, credential)
+                .invoke_create_with_fields(request, inputs, attribution, credential)
                 .await;
         }
         let audit_context = IssueCreateAuditContext {
@@ -4123,10 +4087,24 @@ struct IssueCreateRawInputs {
     summary: String,
     content_format: Option<String>,
     content: Option<Value>,
-    // Validate custom fields from the original object so explicit null
+    // Validate additional fields from the original object so explicit null
     // remains distinct from omission.
     #[serde(rename = "customFields")]
     _custom_fields: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "priorityId")]
+    _priority_id: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "labels")]
+    _labels: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "assigneeAccountId")]
+    _assignee_account_id: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "dueDate")]
+    _due_date: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "componentIds")]
+    _component_ids: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "affectedVersionIds")]
+    _affected_version_ids: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "fixVersionIds")]
+    _fix_version_ids: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4148,7 +4126,7 @@ struct IssueCreateInputs {
     summary: String,
     description: Option<Value>,
     content_audit: Option<ContentWriteAudit>,
-    custom_fields: Option<Vec<create_fields::CustomField>>,
+    additional_fields: create_fields::AdditionalFields,
 }
 
 #[derive(Debug)]
@@ -4585,18 +4563,8 @@ fn parse_issue_create_inputs(
     let project = validate_project_key(&parsed.project)?;
     validate_issue_type_id("jira.issue.create", &parsed.issue_type_id)?;
     validate_issue_summary("jira.issue.create", &parsed.summary)?;
-    let custom_fields = object
-        .get("customFields")
-        .map(|fields| {
-            if parsed.issue_type_id.len() > create_fields::TYPE_ID_CAP {
-                return Err(ProviderError::deny(
-                    ReasonCode::InputInvalid,
-                    "jira.issue.create issueTypeId must fit 32 bytes when customFields is supplied",
-                ));
-            }
-            create_fields::parse_custom_fields(fields, &config.content)
-        })
-        .transpose()?;
+    let additional_fields =
+        create_fields::AdditionalFields::parse(object, &parsed.issue_type_id, &config.content)?;
     let prepared_content =
         prepare_optional_jira_content(object, "jira.issue.create", config.content.max_body_bytes)?;
     let (description, content_audit) = prepared_content
@@ -4608,7 +4576,7 @@ fn parse_issue_create_inputs(
         summary: parsed.summary,
         description,
         content_audit,
-        custom_fields,
+        additional_fields,
     })
 }
 

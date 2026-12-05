@@ -138,7 +138,7 @@ pub trait JiraBackend: Send + Sync {
         _credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
         Err(JiraBackendError::Protocol(
-            "Jira create with custom fields is not supported by this backend".to_string(),
+            "Jira create with additional fields is not supported by this backend".to_string(),
         ))
     }
 
@@ -149,7 +149,8 @@ pub trait JiraBackend: Send + Sync {
         _credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<(JiraIssue, u64)>, JiraBackendError> {
         Err(JiraBackendError::Protocol(
-            "Jira create with custom fields readback is not supported by this backend".to_string(),
+            "Jira create with additional fields readback is not supported by this backend"
+                .to_string(),
         ))
     }
 
@@ -2341,7 +2342,7 @@ impl HttpJiraBackend {
     async fn post_issue_create(
         &self,
         body: Value,
-        with_custom_fields: bool,
+        with_additional_fields: bool,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
         let url = self
@@ -2361,7 +2362,7 @@ impl HttpJiraBackend {
         )
         .await?;
         let status = response.status().as_u16();
-        if with_custom_fields && matches!(status, 400 | 422) {
+        if with_additional_fields && matches!(status, 400 | 422) {
             let trace = take_upstream_trace(&mut response);
             let value = if response_has_json_content_type(&response) {
                 read_validation_json(response, self.limits.max_upstream_response_bytes)
@@ -2375,7 +2376,7 @@ impl HttpJiraBackend {
             }
             return Err(JiraBackendError::Validation {
                 status,
-                message: create_fields::create_validation_message(&value),
+                message: create_fields::create_validation_message(&value, &body["fields"]),
                 body_malformed: false,
             });
         }

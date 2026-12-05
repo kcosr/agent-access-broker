@@ -253,6 +253,10 @@ Before starting a managed deployment:
   lookup-backed grant for that service uses `credential_mode = "service"`.
   Per-user-only lookup-backed policy configurations use the caller's stored
   upstream credential for metadata lookup.
+- Existing Jira `issue.create` grants and action-capable tokens cover the
+  supported standard create fields in their authorized projects. Jira checks
+  the selected credential's assignment and scheduling permissions, including
+  for service-mode grants. [Jira standard create fields](providers-jira.md#create-with-standard-fields)
 - Avoid anonymous identity in production unless this is an intentional and
   documented exception.
 
