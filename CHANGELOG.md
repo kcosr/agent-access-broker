@@ -291,11 +291,13 @@ All notable changes to this project are documented in this file.
   CLI, or HTTP API. Include the controller identity and job endpoints when
   using a narrow upstream allowlist.
   [Verify job access](docs/providers-cloudbees-ci.md#verify-job-access)
+  ([#137](https://github.com/kcosr/agent-access-broker/pull/137))
 
 - **SDK:** Native providers can declare paired `controller` and `job`
   verification inputs with `CredentialDescriptor::with_job_verification` and
   implement `Provider::verify_job_credential` for the probe.
   [Credential verification](docs/provider-sdk.md#credential-verification)
+  ([#137](https://github.com/kcosr/agent-access-broker/pull/137))
 
 - **SonarQube Server project access.** Use a shared or portal-managed personal
   SonarQube User token and grant individual actions on `sonarqube_project`
