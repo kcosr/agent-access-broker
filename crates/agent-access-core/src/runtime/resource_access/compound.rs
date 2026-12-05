@@ -388,7 +388,9 @@ impl CompoundProjectionBudget {
         selector: &ScalarResourceSelector,
     ) -> Result<bool, ()> {
         for clause in clauses {
-            self.pair()?;
+            // Reach checks compare selectors but do not construct, intersect or
+            // subtract boundaries. Keep them within the selector-work budget.
+            self.work(1)?;
             if !clause.excluded_requests.is_empty() {
                 return Err(());
             }
@@ -511,6 +513,7 @@ impl BrokerRuntime {
             token,
             mode_available,
             &mut CompoundProjectionBudget::default(),
+            false,
         )
         .map(|projection| projection.clauses)
     }
@@ -526,6 +529,7 @@ impl BrokerRuntime {
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
         mode_available: impl Fn(&str) -> bool,
         budget: &mut CompoundProjectionBudget,
+        collect_disclosure: bool,
     ) -> Result<CompoundResourceProjection, ()> {
         let primary = self
             .action_descriptor(service, action)
@@ -573,16 +577,18 @@ impl BrokerRuntime {
                 .into_iter()
                 .map(EffectiveAccessClause::from_boundary)
                 .collect::<Vec<_>>();
-            let selectors = budget.collect_disclosure_selectors(
-                &primary_clauses,
-                &supplemental_clauses,
-                &mode_clauses,
-            )?;
-            if disclosure_selectors.len().saturating_add(selectors.len()) > MAX_BOUNDARIES {
-                return Err(());
+            if collect_disclosure {
+                let selectors = budget.collect_disclosure_selectors(
+                    &primary_clauses,
+                    &supplemental_clauses,
+                    &mode_clauses,
+                )?;
+                if disclosure_selectors.len().saturating_add(selectors.len()) > MAX_BOUNDARIES {
+                    return Err(());
+                }
+                budget.work(selectors.len())?;
+                disclosure_selectors.extend(selectors);
             }
-            budget.work(selectors.len())?;
-            disclosure_selectors.extend(selectors);
             for clause in mode_clauses {
                 budget.work(clause.included.len().saturating_add(clause.excluded.len()))?;
                 budget.retain(&mut boundaries, clause.boundary())?;

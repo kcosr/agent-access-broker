@@ -445,10 +445,13 @@ repository. A compound scalar entry with `projectionStatus: "too_complex"` omits
 unknown coverage, never empty or unrestricted access; unrelated actions and
 explicit selections remain usable. Each compound entry permits at most 4,096
 boundary operations, 1,048,576 selector/comparison work units and 4,096 retained
-boundaries, including registered-resource disclosure work. Exact singleton grants
-use bounded set union and sorted intersection, so independently granting hundreds
-of repositories does not require a boundary cross product. Resource-access
-coverage names only positive constituent selectors or their intersections that
+boundaries, including registered-resource disclosure work. When a mode's clauses
+contain only exact selectors and have no exclusions or precedence blockers,
+bounded set union and sorted intersection let independent grants cover hundreds
+of repositories without a boundary cross product. Effective previews skip the
+additional disclosure work. Resource-access proofs for broad coverage can exhaust
+their budget even when the corresponding effective preview completes. Coverage
+names only positive constituent selectors or their intersections that
 reach a target in the same locally usable credential mode; precedence-blocker
 exclusions never become disclosed identities. Unrestricted
 broad selectors suppress contained narrower coverage entries. Known-service

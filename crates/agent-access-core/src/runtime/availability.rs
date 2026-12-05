@@ -230,6 +230,7 @@ impl BrokerRuntime {
                         token,
                         |selected| selected == mode,
                         &mut compound_budget,
+                        true,
                     ) {
                         Ok(projection) => {
                             disclosure_selectors = projection.disclosure_selectors;

@@ -691,6 +691,155 @@ fn compound_coverage_completes_for_512_repositories_in_group_and_individual_gran
     }
 }
 
+fn independent_projection_grants(count: usize, namespaces: bool) -> BrokerConfig {
+    let mut config = config();
+    for index in 0..count {
+        let id = format!("independent-{index:03}");
+        let value = format!("independent/team-{index:03}");
+        config.policy.resources.push(ResourceDefinition {
+            id: id.clone(),
+            display_name: None,
+            browser_url: None,
+            resource_type: agent_access_provider::GIT_REPOSITORY_RESOURCE.id().clone(),
+            selector: if namespaces {
+                ResourceSelector::Namespace { value }
+            } else {
+                ResourceSelector::Exact {
+                    value: format!("{value}/project"),
+                }
+            },
+            allowed_execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
+            enabled: true,
+        });
+        config.policy.grants.push(grant(PUSH, "service", &[&id], 0));
+    }
+    config
+        .policy
+        .grants
+        .push(grant(TAG, "service", &["repository-all"], 0));
+    config
+}
+
+#[test]
+fn compound_namespace_preview_completes_without_resource_disclosure_work() {
+    for count in [128, 64] {
+        let runtime = BrokerRuntime::new(independent_projection_grants(count, true)).unwrap();
+        let identity = agent_one_identity();
+        let context = default_execution_context();
+        let preview = runtime
+            .preview_agent_token_access(&identity, &caveats(None, None, false))
+            .unwrap();
+        let clauses = preview
+            .access
+            .iter()
+            .find(|entry| entry.action == TAG)
+            .unwrap()
+            .clauses()
+            .expect("independent namespace preview must complete");
+        assert_eq!(clauses.len(), count);
+        for index in 0..count {
+            assert!(
+                clauses.iter().any(|clause| {
+                    clause.matches(&format!("independent/team-{index:03}/project"))
+                })
+            );
+        }
+        assert!(
+            !clauses
+                .iter()
+                .any(|clause| clause.matches("outside/project"))
+        );
+        let page = runtime
+            .service_discovery(&identity, &context, SERVICE)
+            .unwrap()
+            .resource_access(&ResourceAccessQuery {
+                action: Some(TAG.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        if count == 64 {
+            let coverage = page.access[0].coverage().unwrap();
+            assert_eq!(coverage.len(), count);
+            assert!(coverage.iter().all(|entry| !entry.restricted));
+        } else {
+            // Broad disclosure separately proves complete coverage by subtracting
+            // reach boundaries. Its unchanged pair budget may still be exhausted.
+            let wire = serde_json::to_value(&page).unwrap();
+            assert_eq!(wire["access"][0]["projectionStatus"], "too_complex");
+            assert!(wire["access"][0].get("coverage").is_none());
+            assert!(page.registered_resources.items.is_empty());
+        }
+    }
+}
+
+#[test]
+fn compound_exact_views_complete_with_a_higher_band_competitor() {
+    let mut config = independent_projection_grants(96, false);
+    for grant in config
+        .policy
+        .grants
+        .iter_mut()
+        .filter(|grant| grant.actions == [PUSH])
+    {
+        grant
+            .resources
+            .resource_ids
+            .push("repository-sip-service".into());
+    }
+    config
+        .policy
+        .grants
+        .push(grant(PUSH, "per_user", &["repository-sip-service"], 1));
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let preview = runtime
+        .preview_agent_token_access(&identity, &caveats(None, None, false))
+        .unwrap();
+    let clauses = preview
+        .access
+        .iter()
+        .find(|entry| entry.action == TAG)
+        .unwrap()
+        .clauses()
+        .expect("independent exact preview must complete with precedence blockers");
+    for index in 0..96 {
+        assert!(
+            clauses
+                .iter()
+                .any(|clause| { clause.matches(&format!("independent/team-{index:03}/project")) })
+        );
+    }
+    assert!(!clauses.iter().any(|clause| clause.matches("sip/service")));
+    let page = runtime
+        .service_discovery(&identity, &context, SERVICE)
+        .unwrap()
+        .resource_access(&ResourceAccessQuery {
+            action: Some(TAG.into()),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    let coverage = page.access[0]
+        .coverage()
+        .expect("independent exact disclosure must complete with precedence blockers");
+    assert_eq!(coverage.len(), 96);
+    assert!(coverage.iter().all(|entry| !entry.restricted));
+    assert!(coverage.iter().all(|entry| {
+        entry.selector
+            != (ResourceSelector::Exact {
+                value: "sip/service".into(),
+            })
+    }));
+    assert_eq!(page.registered_resources.items.len(), 96);
+    assert!(
+        page.registered_resources
+            .items
+            .iter()
+            .all(|entry| entry.value != "sip/service")
+    );
+}
+
 #[test]
 fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
     let mut config = config();
