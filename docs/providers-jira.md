@@ -330,9 +330,10 @@ an ID from a type name or hard-code IDs across Jira sites or projects.
 When `isLast` is false, request the same project with `startAt` set to
 `nextStartAt`. Each page is independently authorized; project configuration may
 change between pages. Use the same credential context for discovery and create.
-Discovery does not grant write access or guarantee creation succeeds: the
-broker's create actions do not expose arbitrary required custom fields, and
-Jira still validates parent/subtask compatibility and current permissions.
+Creation requires the matching project write grant. Use
+[`issue_type.fields.list`](#create-field-metadata) to check which required
+fields the Broker can supply. Jira still validates parent and subtask
+compatibility and current permissions.
 
 ### Create-field metadata
 
@@ -894,11 +895,11 @@ in Jira's returned `fields`; metadata alone creates no entry. The array is
 ordered by the numeric field-ID suffix, without an integer-size limit. An empty
 array means no custom fields were returned, not that the project defines none.
 Custom fields are automatic: no label mapping, input flag, configuration, or
-additional credential is needed. Search and mutation readbacks do not include
-this array, and create/update do not accept custom-field writes. The separate
-[`issue.custom_field.set`](#issuecustom_fieldset) action writes an operator-allowed
-custom field and returns its ID and an acceptance acknowledgement alongside the
-issue identity.
+additional credential is needed. The full field array appears in `issue.view`.
+Use [`issue.create`](#create-with-approved-custom-fields) to supply approved
+custom fields on a new issue. For an existing issue,
+[`issue.custom_field.set`](#issuecustom_fieldset) writes one operator-allowed
+field and returns its ID, an acceptance acknowledgement, and the issue identity.
 
 Each entry has `id`, nullable `name`, nullable `type`, and `status`. `name` is
 Jira's display text, so duplicate names are valid; use `id` for identity. A
