@@ -444,8 +444,14 @@ repository. A compound scalar entry with `projectionStatus: "too_complex"` omits
 `clauses` and displays **Access coverage too complex to display**. This means
 unknown coverage, never empty or unrestricted access; unrelated actions and
 explicit selections remain usable. Each compound entry permits at most 4,096
-boundary operations, 65,536 selector/comparison work units and 4,096 retained
-boundaries, including registered-resource disclosure work. Known-service
+boundary operations, 1,048,576 selector/comparison work units and 4,096 retained
+boundaries, including registered-resource disclosure work. Exact singleton grants
+use bounded set union and sorted intersection, so independently granting hundreds
+of repositories does not require a boundary cross product. Resource-access
+coverage names only positive constituent selectors or their intersections that
+reach a target in the same locally usable credential mode; precedence-blocker
+exclusions never become disclosed identities. Unrestricted
+broad selectors suppress contained narrower coverage entries. Known-service
 resource-access inspection uses the same status with `coverage` omitted and does not infer registered resources
 from that unknown entry. See [Git permissions](git-http-gateway.md#actions-and-authentication).
 

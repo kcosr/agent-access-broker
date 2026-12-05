@@ -332,7 +332,7 @@ fn compound_projection_matches_independent_policy_for_finite_rank_mode_ceiling_m
 fn compound_projection_complexity_is_unknown_and_never_partial() {
     let mut config = config();
     let mut ids = Vec::new();
-    for index in 0..256 {
+    for index in 0..96 {
         let id = format!("large-{index}");
         ids.push(id.clone());
         config.policy.resources.push(ResourceDefinition {
@@ -340,18 +340,25 @@ fn compound_projection_complexity_is_unknown_and_never_partial() {
             display_name: None,
             browser_url: None,
             resource_type: agent_access_provider::GIT_REPOSITORY_RESOURCE.id().clone(),
-            selector: ResourceSelector::Exact {
-                value: format!("large/project-{index}"),
+            selector: ResourceSelector::Namespace {
+                value: format!("large/group-{index}"),
             },
             allowed_execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
             enabled: true,
         });
     }
     let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-    config.policy.grants = vec![
-        grant(PUSH, "service", &ids, 0),
-        grant(TAG, "service", &ids, 0),
-    ];
+    // Distinct symbolic boundaries require the bounded generic cross product;
+    // unlike exact singletons, they cannot use the exact-set union/merge path.
+    config.policy.grants = ids
+        .iter()
+        .flat_map(|id| {
+            [
+                grant(PUSH, "service", &[id], 0),
+                grant(TAG, "service", &[id], 0),
+            ]
+        })
+        .collect();
     let runtime = BrokerRuntime::new(config).unwrap();
     let start = std::time::Instant::now();
     let preview = view(&runtime, &caveats(None, None, false));
@@ -395,7 +402,7 @@ fn compound_projection_complexity_is_unknown_and_never_partial() {
         2
     );
     eprintln!(
-        "compound 256-selector exhaustion, both effective and resource-access views: {:?}",
+        "compound 96-by-96 namespace exhaustion, both effective and resource-access views: {:?}",
         start.elapsed()
     );
 }
@@ -501,4 +508,309 @@ fn compound_effective_visibility_uses_singletons_after_union_of_precedence_block
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
     assert!(page.access.iter().all(|entry| entry.action() != TAG));
+}
+
+#[test]
+fn compound_resource_coverage_never_names_an_exclusion_from_a_competing_mode() {
+    let mut config = config();
+    let mut competitor = grant(PUSH, "per_user", &[], 1);
+    competitor.resources.resource_group_ids = vec!["sip-except-service".into()];
+    config.policy.grants = vec![
+        grant(PUSH, "service", &["repository-all"], 0),
+        competitor,
+        grant(TAG, "service", &["repository-all"], 0),
+    ];
+    config
+        .policy
+        .resources
+        .iter_mut()
+        .find(|resource| resource.id == "repository-sip-service")
+        .unwrap()
+        .enabled = false;
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let discovery = runtime
+        .service_discovery(&identity, &context, SERVICE)
+        .unwrap();
+    for action in [PUSH, TAG] {
+        let page = discovery
+            .resource_access(&ResourceAccessQuery {
+                action: Some(action.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coverage = page.access[0].coverage().unwrap();
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].selector, ResourceSelector::All);
+        assert!(coverage[0].restricted);
+        assert!(
+            !serde_json::to_string(&page)
+                .unwrap()
+                .contains("sip/service"),
+            "a disabled exclusion identity must not become positive disclosure"
+        );
+    }
+    // The hidden identity is nevertheless reachable by the lower service grant;
+    // disclosure filtering does not change actual authority.
+    let snapshot = runtime.policy_snapshot();
+    let reach = runtime
+        .compound_resource_clauses(&snapshot, &identity, &context, SERVICE, TAG, None, |_| true)
+        .unwrap();
+    assert!(reach.iter().any(|clause| clause.matches("sip/service")));
+}
+
+#[test]
+fn compound_resource_coverage_omits_exact_entries_contained_by_unrestricted_namespace() {
+    let mut config = config();
+    config.policy.grants = vec![
+        grant(PUSH, "service", &["repository-all"], 0),
+        grant(TAG, "service", &["repository-namespace-sip"], 0),
+        grant(TAG, "service", &["repository-sip-service"], 0),
+    ];
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let page = runtime
+        .service_discovery(&identity, &context, SERVICE)
+        .unwrap()
+        .resource_access(&ResourceAccessQuery {
+            action: Some(TAG.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let coverage = page.access[0].coverage().unwrap();
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(
+        coverage[0].selector,
+        ResourceSelector::Namespace {
+            value: "sip".into()
+        }
+    );
+    assert!(!coverage[0].restricted);
+    assert!(
+        page.registered_resources
+            .items
+            .iter()
+            .any(|entry| entry.value == "sip/service")
+    );
+}
+
+#[test]
+fn compound_coverage_completes_for_512_repositories_in_group_and_individual_grants() {
+    for individual_grants in [false, true] {
+        let mut config = config();
+        let mut ids = Vec::new();
+        for index in 0..512 {
+            let id = format!("scale-{index:04}");
+            ids.push(id.clone());
+            config.policy.resources.push(ResourceDefinition {
+                id,
+                display_name: None,
+                browser_url: None,
+                resource_type: agent_access_provider::GIT_REPOSITORY_RESOURCE.id().clone(),
+                selector: ResourceSelector::Exact {
+                    value: format!("scale/project-{index:04}"),
+                },
+                allowed_execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
+                enabled: true,
+            });
+        }
+        if individual_grants {
+            config.policy.grants = ids
+                .iter()
+                .flat_map(|id| {
+                    [
+                        grant(PUSH, "service", &[id], 0),
+                        grant(TAG, "service", &[id], 0),
+                    ]
+                })
+                .collect();
+        } else {
+            config
+                .policy
+                .resource_groups
+                .push(crate::ResourceGroupDefinition {
+                    id: "all-scale-repositories".into(),
+                    name: "Scale repositories".into(),
+                    included_resource_ids: ids,
+                    excluded_resource_ids: Vec::new(),
+                });
+            config.policy.grants = [PUSH, TAG]
+                .iter()
+                .map(|action| {
+                    let mut grant = grant(action, "service", &[], 0);
+                    grant.resources.resource_group_ids = vec!["all-scale-repositories".into()];
+                    grant
+                })
+                .collect();
+        }
+        let runtime = BrokerRuntime::new(config).unwrap();
+        let identity = agent_one_identity();
+        let context = default_execution_context();
+        let start = std::time::Instant::now();
+        let preview = runtime
+            .preview_agent_token_access(&identity, &caveats(None, None, false))
+            .unwrap();
+        let tag = preview
+            .access
+            .iter()
+            .find(|entry| entry.action == TAG)
+            .unwrap();
+        let clauses = tag.clauses().expect("exact coverage must complete");
+        for index in 0..512 {
+            assert!(
+                clauses
+                    .iter()
+                    .any(|clause| clause.matches(&format!("scale/project-{index:04}")))
+            );
+        }
+        let preview_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        let page = runtime
+            .service_discovery(&identity, &context, SERVICE)
+            .unwrap()
+            .resource_access(&ResourceAccessQuery {
+                action: Some(TAG.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coverage = page.access[0]
+            .coverage()
+            .expect("exact disclosure must complete");
+        assert_eq!(coverage.len(), 512);
+        assert!(coverage.iter().all(|entry| !entry.restricted));
+        assert_eq!(
+            serde_json::to_value(&page).unwrap()["access"][0]["projectionStatus"],
+            "complete"
+        );
+        eprintln!(
+            "compound 512 repositories, individual_grants={individual_grants}: preview={preview_elapsed:?}, resource_access={:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn compound_disclosure_candidates_cannot_borrow_reach_from_a_different_mode() {
+    let mut config = config();
+    configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-mode-token");
+    config
+        .policy
+        .resource_groups
+        .push(crate::ResourceGroupDefinition {
+            id: "sip-except-tool".into(),
+            name: "SIP except tool".into(),
+            included_resource_ids: vec!["repository-namespace-sip".into()],
+            excluded_resource_ids: vec!["repository-sip-tool".into()],
+        });
+    config.policy.grants = [PUSH, TAG]
+        .iter()
+        .map(|action| {
+            let mut grant = grant(action, "service", &[], 1);
+            grant.resources.resource_group_ids = vec!["sip-except-tool".into()];
+            grant
+        })
+        .collect();
+    config.policy.grants.extend([
+        grant(
+            PUSH,
+            "per_user",
+            &["repository-sip-service", "repository-other-tool"],
+            0,
+        ),
+        grant(
+            TAG,
+            "per_user",
+            &["repository-sip-service", "repository-target-service"],
+            0,
+        ),
+    ]);
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    let page = runtime
+        .service_discovery(&identity, &context, SERVICE)
+        .unwrap()
+        .resource_access(&ResourceAccessQuery {
+            action: Some(TAG.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let coverage = page.access[0].coverage().unwrap();
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(
+        coverage[0].selector,
+        ResourceSelector::Namespace {
+            value: "sip".into()
+        }
+    );
+    assert!(coverage[0].restricted);
+    // The personal constituents independently reach other/tool and target/service;
+    // their common authored exact selector is blocked under that mode.
+    let snapshot = runtime.policy_snapshot();
+    assert!(
+        runtime
+            .compound_resource_clauses(&snapshot, &identity, &context, SERVICE, TAG, None, |mode| {
+                mode == "per_user"
+            })
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_union() {
+    for personal_ready in [false, true] {
+        let mut config = config();
+        if personal_ready {
+            configure_lookup_trace_per_user_for_service(
+                &mut config,
+                SERVICE,
+                "synthetic-ready-token",
+            );
+        }
+        config
+            .policy
+            .resource_groups
+            .push(crate::ResourceGroupDefinition {
+                id: "all-except-tool".into(),
+                name: "Repositories except tool".into(),
+                included_resource_ids: vec!["repository-all".into()],
+                excluded_resource_ids: vec!["repository-sip-tool".into()],
+            });
+        config.policy.grants = [PUSH, TAG]
+            .iter()
+            .flat_map(|action| {
+                let mut shared = grant(action, "service", &[], 1);
+                shared.resources.resource_group_ids = vec!["all-except-tool".into()];
+                [
+                    shared,
+                    grant(action, "per_user", &["repository-namespace-sip"], 0),
+                ]
+            })
+            .collect();
+        let runtime = BrokerRuntime::new(config).unwrap();
+        let identity = agent_one_identity();
+        let context = default_execution_context();
+        let page = runtime
+            .service_discovery(&identity, &context, SERVICE)
+            .unwrap()
+            .resource_access(&ResourceAccessQuery {
+                action: Some(TAG.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let coverage = page.access[0].coverage().unwrap();
+        assert_eq!(
+            coverage.len(),
+            1,
+            "unavailable personal namespace must not lend a label"
+        );
+        assert_eq!(coverage[0].selector, ResourceSelector::All);
+        assert_eq!(
+            coverage[0].restricted, !personal_ready,
+            "a ready personal mode fills the shared mode's hole"
+        );
+    }
 }

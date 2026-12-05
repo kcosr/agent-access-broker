@@ -5,7 +5,7 @@
 use super::super::tests::{TEST_NODE_ID, temp_path, test_audit_record, test_limits};
 use super::super::{
     AuditOpenMode, AuditRecord, AuditRuntimeRegistry, AuditSink, AuditStoreInfo,
-    IdentitySourceAudit, MatchedGrantAudit,
+    IdentitySourceAudit, MatchedGrantAudit, RequiredActionAudit,
 };
 use super::query::{list_sql, timeline_sql};
 use super::reader::AuditReaderPool;
@@ -368,6 +368,95 @@ async fn search_terms_phrases_and_prefixes_never_interpret_fts_syntax() {
     ] {
         let query = query.replace(' ', "+");
         assert_eq!(fixture.global(&query).await, names(&expected), "{query}");
+    }
+}
+
+#[tokio::test]
+async fn required_actions_are_searchable_while_exact_filters_keep_primary_identity() {
+    let fixture = Fixture::new("required-actions.audit.sqlite");
+    let grant = |id: &str, subject: &str| MatchedGrantAudit {
+        config_index: None,
+        grant_id: Some(id.into()),
+        grant_version: Some(1),
+        policy_generation: Some(5),
+        subject: subject.into(),
+        priority: None,
+        resources: Default::default(),
+        execution_contexts: vec![],
+    };
+    for (id, seconds, decision, tag_requirement, tag_grant) in [
+        ("branch", 10, Decision::Allow, false, false),
+        ("tag-allowed", 20, Decision::Allow, true, true),
+        ("tag-missing-grant", 30, Decision::Deny, true, false),
+        ("tag-mode-denied", 40, Decision::Deny, true, true),
+    ] {
+        let mut record = record(id, seconds, "alice", "gitlab_git", "repo.push");
+        record.decision = decision.clone();
+        record.reason_code =
+            (decision == Decision::Deny).then(|| ReasonCode::ServiceActionDenied.into());
+        record.matched_grant = Some(grant("branch-push", "user:alice"));
+        if tag_requirement {
+            record.required_actions = vec![RequiredActionAudit {
+                action: "repo.tag.create".into(),
+                decision: decision.clone(),
+                reason_code: record.reason_code.clone(),
+                matched_grant: tag_grant.then(|| grant("release-tags", "group:release-managers")),
+                credential_mode: tag_grant.then(|| {
+                    if decision == Decision::Deny {
+                        "per_user".into()
+                    } else {
+                        "service".into()
+                    }
+                }),
+                policy_generation: 5,
+            }];
+        }
+        fixture.append(record).await;
+    }
+    for (query, expected) in [
+        (
+            "q=repo.tag.create",
+            vec!["tag-mode-denied", "tag-missing-grant", "tag-allowed"],
+        ),
+        ("q=repo.tag.create&decision=allow", vec!["tag-allowed"]),
+        (
+            "q=repo.tag.create&decision=deny",
+            vec!["tag-mode-denied", "tag-missing-grant"],
+        ),
+        (
+            "q=%22release-tags%22",
+            vec!["tag-mode-denied", "tag-allowed"],
+        ),
+        (
+            "q=group:release-managers",
+            vec!["tag-mode-denied", "tag-allowed"],
+        ),
+        (
+            "grantId=branch-push",
+            vec![
+                "tag-mode-denied",
+                "tag-missing-grant",
+                "tag-allowed",
+                "branch",
+            ],
+        ),
+        ("grantId=release-tags", vec![]),
+        (
+            "grantId=branch-push&q=%22release-tags%22",
+            vec!["tag-mode-denied", "tag-allowed"],
+        ),
+        (
+            "action=repo.push",
+            vec![
+                "tag-mode-denied",
+                "tag-missing-grant",
+                "tag-allowed",
+                "branch",
+            ],
+        ),
+        ("action=repo.tag.create", vec![]),
+    ] {
+        assert_eq!(fixture.global(query).await, names(&expected), "{query}");
     }
 }
 

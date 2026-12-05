@@ -223,6 +223,9 @@ fn fts_text(record: &AuditRecord) -> String {
     }
     text.push(&record.service);
     text.push(&record.action);
+    for required in &record.required_actions {
+        text.push(&required.action);
+    }
     if let Some(reason_code) = &record.reason_code {
         text.push(reason_code.as_str());
     }
@@ -242,7 +245,16 @@ fn fts_text(record: &AuditRecord) -> String {
         .search_authorization
         .iter()
         .flat_map(|plan| plan.matched_grants().iter());
-    for grant in record.matched_grant.iter().chain(search_grants) {
+    let required_grants = record
+        .required_actions
+        .iter()
+        .filter_map(|required| required.matched_grant.as_ref());
+    for grant in record
+        .matched_grant
+        .iter()
+        .chain(search_grants)
+        .chain(required_grants)
+    {
         if let Some(grant_id) = &grant.grant_id {
             text.push(grant_id);
         }
@@ -385,6 +397,66 @@ fn cap_at_token_boundary(mut text: String, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{MatchedGrantAudit, RequiredActionAudit};
+    use agent_access_provider::Decision;
+
+    fn tag_requirement(subject: &str) -> RequiredActionAudit {
+        RequiredActionAudit {
+            action: "repo.tag.create".into(),
+            decision: Decision::Allow,
+            reason_code: None,
+            matched_grant: Some(MatchedGrantAudit {
+                config_index: None,
+                grant_id: Some("release-tags".into()),
+                grant_version: Some(2),
+                policy_generation: Some(3),
+                subject: subject.into(),
+                priority: None,
+                resources: Default::default(),
+                execution_contexts: vec![],
+            }),
+            credential_mode: Some("service".into()),
+            policy_generation: 3,
+        }
+    }
+
+    #[test]
+    fn required_actions_index_action_and_grant_without_changing_primary_columns() {
+        let mut record = crate::runtime::tests::test_audit_record();
+        record.action = "repo.push".into();
+        record.required_actions = vec![tag_requirement("group:release-managers")];
+        // Later, oversized provider facts must not displace the host-owned evidence.
+        record.provider_audit = Some(serde_json::json!({
+            "note": format!("{} beyondcap", "providerfact ".repeat(FTS_TEXT_MAX_BYTES))
+        }));
+        let stamped = StampedAuditRecord::new(record, "node-1");
+        let row = PreparedRow::prepare(&stamped).unwrap();
+        assert_eq!(row.action, "repo.push");
+        assert_eq!(row.grant_id, None);
+        assert_eq!(row.record_json, serde_json::to_string(&stamped).unwrap());
+        for term in ["repo.tag.create", "release-tags", "group:release-managers"] {
+            assert!(row.fts_text.contains(term), "{term}: {}", row.fts_text);
+        }
+        assert!(row.fts_text.len() <= FTS_TEXT_MAX_BYTES);
+        assert!(!row.fts_text.contains("beyondcap"));
+        assert!(!row.fts_text.contains("requiredActions"));
+    }
+
+    #[test]
+    fn required_action_values_share_the_existing_full_text_cap() {
+        let mut record = crate::runtime::tests::test_audit_record();
+        let subject = format!("{} beyondcap", "équipe ".repeat(FTS_TEXT_MAX_BYTES));
+        record.required_actions = vec![tag_requirement(&subject)];
+        record.provider_audit = Some(serde_json::json!({"note": "providerfact"}));
+        let text = fts_text(&record);
+        assert!(text.contains("repo.tag.create"));
+        assert!(text.contains("release-tags"));
+        assert!(text.contains("équipe"));
+        assert!(text.len() <= FTS_TEXT_MAX_BYTES);
+        assert!(text.ends_with("équipe"));
+        assert!(!text.contains("beyondcap"));
+        assert!(!text.contains("providerfact"));
+    }
 
     #[test]
     fn prepared_auth_rows_expose_write_phase_without_changing_record_json() {

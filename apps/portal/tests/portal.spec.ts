@@ -2855,6 +2855,22 @@ test("access resource details disclose exclusions with their own alternative", a
       }] }]
     })
   }));
+  await page.route("**/v1/tokens/effective-access", (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ readOnly: false, allowedExecutionContexts: ["internal", "external"] });
+    return route.fulfill({
+      contentType: "application/json",
+      body: envelope({ policyGeneration: 1, access: [
+        { service: "jira", action: "issue.view", executionContext: "internal", scope: "resource", resourceType: "jira_project", clauses: [
+          { included: [{ kind: "all" }], excluded: [], excludedRequests: [{ included: [{ kind: "exact", value: "SECRET" }], excluded: [] }] },
+          { included: [{ kind: "exact", value: "ENG" }], excluded: [] }
+        ] },
+        { service: "confluence", action: "page.view", executionContext: "external", scope: "resource", resourceType: "confluence_space", clauses: [
+          { included: [{ kind: "all" }], excluded: [], excludedRequests: [{ included: [{ kind: "exact", value: "PRIVATE" }], excluded: [] }] }
+        ] }
+      ] })
+    });
+  });
   for (const path of ["/v1/credentials/targets", "/v1/credentials", "/v1/tokens"]) {
     await page.route(`**${path}`, (route) => route.fulfill({ contentType: "application/json", body: envelope(path === "/v1/credentials" ? EMPTY_CREDENTIALS : []) }));
   }

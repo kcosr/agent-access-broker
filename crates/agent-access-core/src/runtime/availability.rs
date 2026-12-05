@@ -219,6 +219,7 @@ impl BrokerRuntime {
             let mut compound_budget = resource_access::CompoundProjectionBudget::default();
             for mode in ["service", "per_user"] {
                 let mut projection_unknown = false;
+                let mut disclosure_selectors = Vec::new();
                 let regions = if action.supplemental_to.is_some() {
                     match self.compound_resource_clauses_with_budget(
                         snapshot,
@@ -230,7 +231,10 @@ impl BrokerRuntime {
                         |selected| selected == mode,
                         &mut compound_budget,
                     ) {
-                        Ok(clauses) => clauses,
+                        Ok(projection) => {
+                            disclosure_selectors = projection.disclosure_selectors;
+                            projection.clauses
+                        }
                         Err(()) => {
                             projection_unknown = true;
                             Vec::new()
@@ -316,7 +320,12 @@ impl BrokerRuntime {
                 }
                 if usable {
                     available = true;
-                    if projection_unknown {
+                    if projection_unknown
+                        || (action.supplemental_to.is_some()
+                            && compound_budget
+                                .include_disclosure(disclosure_selectors)
+                                .is_err())
+                    {
                         complex_actions.insert(action.action.clone());
                     }
                     if location {

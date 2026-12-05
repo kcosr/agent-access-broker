@@ -634,8 +634,8 @@ impl ServiceDiscovery<'_> {
                 } else {
                     self.compound_budgets
                         .get(&action.action)
-                        .cloned()
                         .ok_or(())
+                        .and_then(|budget| budget.for_disclosure())
                         .and_then(|mut budget| budget.coverage(&clauses, descriptor))
                 };
                 ScalarCoverageProjection::Compound(match coverage {
