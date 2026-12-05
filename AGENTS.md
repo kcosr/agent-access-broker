@@ -1290,11 +1290,16 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   Return a value-free acknowledgement without reading the field. Preserve write
   uncertainty receipts; never audit field values or raw Jira validation errors.
   Optional custom fields on `issue.create` have an empty-by-default allowlist,
-  checked after Broker authorization and before upstream requests. Use the selected
-  execution credential and confirmed numeric project ID for bounded preflight
-  and creation, with a project-key recheck by ID. Keep preflight denials free
-  of POSTs, known Jira rejects value-free, and unverified response IDs out of
-  safe reconciliation locators.
+  checked after Broker authorization and before upstream requests. The
+  existing create grant covers supported standard fields. Match their exact
+  Jira system schema and observed `set` operation. Use the full bounded
+  `id` and `name` choice lists and exclude archived versions. Reject
+  malformed archive flags. Use one bounded preflight with the selected
+  execution credential and confirmed numeric project ID for both field
+  families. Apply the combined serialized field cap before upstream work,
+  recheck the project by ID, and send one create POST. Audit records field
+  IDs and counts. Keep known Jira rejects value-free and unverified response
+  IDs out of safe reconciliation locators.
   Transition discovery and apply use the selected execution credential and the
   confirmed immutable issue ID. Apply rechecks its own credential's transition
   availability and destination; only resolution is a supported submitted field.

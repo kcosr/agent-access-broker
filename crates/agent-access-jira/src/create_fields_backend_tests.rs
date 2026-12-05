@@ -698,6 +698,56 @@ async fn issue_create_rejects_present_null_and_empty_fields_and_retired_action()
 }
 
 #[tokio::test]
+async fn additional_create_fields_share_a_byte_cap_before_jira_requests() {
+    let ids: Vec<_> = (10421..10433)
+        .map(|id| format!("customfield_{id}"))
+        .collect();
+    let mut fixture =
+        Fixture::with_custom_fields(4096, json!({"create_allowed_field_ids": ids})).await;
+    let custom = json!(
+        ids.iter()
+            .map(|id| json!({"fieldId": id, "value": "c".repeat(1024)}))
+            .collect::<Vec<_>>()
+    );
+    assert!(serde_json::to_vec(&custom).unwrap().len() < 16 * 1024);
+
+    let labels = json!(
+        (0..20)
+            .map(|index| format!("{index:02}{}", "s".repeat(253)))
+            .collect::<Vec<_>>()
+    );
+    let mut mixed = ordinary_create_inputs();
+    mixed["labels"] = labels.clone();
+    mixed["customFields"] = custom.clone();
+    let error = fixture.invoke(CREATE, mixed).await.unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::BodySizeDenied);
+    assert_eq!(
+        error.message,
+        "Jira additional create fields exceed the configured byte cap"
+    );
+
+    fixture.provider.config.content.max_body_bytes = 512;
+    let mut standard_only = ordinary_create_inputs();
+    standard_only["labels"] = labels;
+    let error = fixture.invoke(CREATE, standard_only).await.unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::BodySizeDenied);
+    assert_eq!(
+        error.message,
+        "Jira additional create fields exceed the configured byte cap"
+    );
+
+    let mut custom_only = ordinary_create_inputs();
+    custom_only["customFields"] = custom;
+    let error = fixture.invoke(CREATE, custom_only).await.unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::BodySizeDenied);
+    assert_eq!(
+        error.message,
+        "Jira create custom fields exceed the configured byte cap"
+    );
+    assert!(fixture.requests().await.is_empty());
+}
+
+#[tokio::test]
 async fn create_field_allowlist_denies_without_contacting_jira() {
     for config in [
         json!({"allowed_field_ids": [FIELD_ID]}),

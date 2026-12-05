@@ -1162,6 +1162,10 @@ that cap even when the request uses a different field on the same page. The
 16 KiB cap on serialized additional fields is lowered by
 `content.max_body_bytes` when configured smaller. Jira validation errors
 can name safe field IDs and omit submitted values and raw error bodies.
+Audit records `standardFieldIds` and `standardFieldCount` for submitted
+standard fields, and `customFieldIds` and `customFieldCount` for submitted
+custom fields. Submitted field values, choice labels, and raw Jira errors
+stay out of the audit.
 
 ### Create with standard fields
 
