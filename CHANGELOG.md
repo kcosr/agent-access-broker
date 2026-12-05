@@ -307,7 +307,7 @@ All notable changes to this project are documented in this file.
   `customFields`. Use `jira issue create --custom-fields-file` to supply them
   from a JSON file.
   [Jira create-field metadata](docs/providers-jira.md#create-field-metadata).
-  ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
+  ([#139](https://github.com/kcosr/agent-access-broker/pull/139), [#140](https://github.com/kcosr/agent-access-broker/pull/140))
 
 - **Repository-scoped Git tag creation.** `repo.tag.create` supplements
   `repo.push` on the same repository with matching independently winning
