@@ -24,11 +24,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new(response_cap: u64) -> Self {
+        Self::with_custom_fields(
+            response_cap,
+            json!({"create_allowed_field_ids": [FIELD_ID]}),
+        )
+        .await
+    }
+
+    async fn with_custom_fields(response_cap: u64, custom_fields: Value) -> Self {
         let api = MockServer::start().await;
         let config: JiraProviderConfig = serde_json::from_value(json!({
             "tenant_host": "example.atlassian.net",
             "allowed_upstream_hosts": [format!("{}/rest/api/3/**", api.uri())],
-            "custom_fields": {"create_allowed_field_ids": [FIELD_ID]}
+            "custom_fields": custom_fields
         }))
         .unwrap();
         let limits = ProviderLimits::default().with_max_upstream_response_bytes(response_cap);
@@ -298,6 +306,10 @@ async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids(
     assert_eq!(response.result["issue"]["id"], "12001");
     assert_eq!(response.result["issue"]["key"], "PROJ-1");
     assert_eq!(response.result["customFieldIds"], json!([FIELD_ID]));
+    assert_eq!(
+        response.presentation_recovery_receipt,
+        Some(MutationReceipt::applied())
+    );
     assert!(!response.result.to_string().contains(SENTINEL));
     assert!(!format!("{:?}", response.audit).contains("10134"));
     let requests = fixture.requests().await;
@@ -327,28 +339,115 @@ async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids(
 }
 
 #[tokio::test]
-async fn create_field_preflight_refuses_disabled_option_and_mismatched_schema_id() {
-    let mut disabled = select_field();
-    disabled["allowedValues"][0]["disabled"] = json!(true);
-    let mut mismatched = select_field();
-    mismatched["schema"]["customId"] = json!(10422);
-    for field in [disabled, mismatched] {
-        let fixture = Fixture::new(4096).await;
-        fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
-        fixture
-            .fields(0, 50, fields_response(0, 50, 1, vec![field]))
-            .await;
+async fn create_field_allowlist_denies_without_contacting_jira() {
+    for config in [
+        json!({"allowed_field_ids": [FIELD_ID]}),
+        json!({"allowed_field_ids": [FIELD_ID], "create_allowed_field_ids": ["customfield_10422"]}),
+    ] {
+        let fixture = Fixture::with_custom_fields(4096, config).await;
         let error = fixture
             .invoke(CREATE, create_inputs(OPTION_ID))
             .await
             .unwrap_err();
-        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+        assert_eq!(
+            error.reason_code().as_str(),
+            "jira_custom_field_not_allowed"
+        );
         assert!(error.result.is_none());
-        assert!(!format!("{error:?}").contains(OPTION_ID));
+        assert!(fixture.requests().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn create_field_preflight_refuses_invalid_or_incomplete_metadata() {
+    let mut disabled = select_field();
+    disabled["allowedValues"][0]["disabled"] = json!(true);
+    let mut mismatched = select_field();
+    mismatched["schema"]["customId"] = json!(10422);
+    let mut wrong_key = select_field();
+    wrong_key["key"] = json!("customfield_10422");
+    let mut no_set = select_field();
+    no_set["operations"] = json!(["add"]);
+    let eight_pages: Vec<_> = (0..8)
+        .map(|start| {
+            let mut field = summary_field();
+            field["fieldId"] = json!(format!("summary{start}"));
+            fields_response(start, 1, 9, vec![field])
+        })
+        .collect();
+    for (responses, reason, message) in [
+        (
+            vec![fields_response(0, 50, 1, vec![disabled])],
+            ReasonCode::InputInvalid,
+            "is not enabled",
+        ),
+        (
+            vec![fields_response(0, 50, 1, vec![mismatched])],
+            ReasonCode::InputInvalid,
+            "does not have supported Jira create metadata",
+        ),
+        (
+            vec![fields_response(0, 50, 1, vec![wrong_key])],
+            ReasonCode::InputInvalid,
+            "does not have supported Jira create metadata",
+        ),
+        (
+            vec![fields_response(0, 50, 1, vec![no_set])],
+            ReasonCode::InputInvalid,
+            "does not have supported Jira create metadata",
+        ),
+        (
+            vec![fields_response(0, 50, 1, vec![summary_field()])],
+            ReasonCode::InputInvalid,
+            "is absent from the Jira create metadata",
+        ),
+        (
+            vec![
+                fields_response(0, 1, 2, vec![summary_field()]),
+                fields_response(1, 1, 3, vec![select_field()]),
+            ],
+            ReasonCode::UpstreamProtocolFailed,
+            "metadata page was invalid",
+        ),
+        (
+            vec![
+                fields_response(0, 1, 2, vec![summary_field()]),
+                fields_response(1, 1, 2, vec![summary_field()]),
+            ],
+            ReasonCode::UpstreamProtocolFailed,
+            "metadata page was invalid",
+        ),
+        (
+            vec![ResponseTemplate::new(200).set_body_string(SENTINEL.repeat(200))],
+            ReasonCode::UpstreamProtocolFailed,
+            "response exceeded the configured byte cap",
+        ),
+        (
+            eight_pages,
+            ReasonCode::UpstreamProtocolFailed,
+            "preflight page limit was reached",
+        ),
+    ] {
+        let fixture = Fixture::new(4096).await;
+        fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+        let expected_requests = 1 + responses.len();
+        for (start, response) in responses.into_iter().enumerate() {
+            fixture.fields(start as u32, 50, response).await;
+        }
+        let error = fixture
+            .invoke(CREATE, create_inputs(OPTION_ID))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), reason, "{error:?}");
+        assert!(error.message.contains(message), "{error:?}");
+        assert!(error.result.is_none());
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains(OPTION_ID));
+        assert!(!diagnostic.contains(SENTINEL));
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), expected_requests);
         assert!(
-            fixture
-                .requests()
-                .await
+            requests
                 .iter()
                 .all(|request| request.method.as_str() == "GET")
         );
@@ -436,6 +535,61 @@ async fn create_field_post_rejections_report_safe_keys_without_reflecting_values
 }
 
 #[tokio::test]
+async fn create_field_invalid_create_response_keeps_only_the_project_in_safe_locators() {
+    for (response, issue_id, issue_key, reason) in [
+        (
+            json!({"id": "12001"}),
+            Some("12001"),
+            None,
+            ReasonCode::UpstreamProtocolFailed,
+        ),
+        (
+            json!({"id": SENTINEL, "key": "PROJ-1"}),
+            None,
+            Some("PROJ-1"),
+            ReasonCode::UpstreamProtocolFailed,
+        ),
+        (
+            json!({"id": "12001", "key": "OTHER-1"}),
+            Some("12001"),
+            Some("OTHER-1"),
+            ReasonCode::ScopeUnresolved,
+        ),
+    ] {
+        let fixture = Fixture::new(4096).await;
+        fixture.create_preflight().await;
+        fixture
+            .create(ResponseTemplate::new(201).set_body_json(response))
+            .await;
+        let error = fixture
+            .invoke(CREATE, create_inputs(OPTION_ID))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), reason);
+        assert_eq!(
+            *error.result.as_deref().unwrap(),
+            json!({
+                "mutationStatus": "applied_unverified",
+                "retrySafe": false,
+                "verificationStage": "mutation_response",
+                "safeLocators": {"project": "PROJ"}
+            })
+        );
+        let locators = error.object_ids.as_ref().unwrap();
+        let audit = error.audit.as_ref().unwrap();
+        assert_eq!(audit["failurePhase"], "create_response_validation");
+        for (key, evidence) in [("issueId", issue_id), ("issueKey", issue_key)] {
+            assert_eq!(locators.get(key).and_then(Value::as_str), evidence);
+            assert_eq!(audit.get(key).and_then(Value::as_str), evidence);
+        }
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].method.as_str(), "POST");
+    }
+}
+
+#[tokio::test]
 async fn create_field_write_on_wrong_readback_project_keeps_accepted_receipt() {
     let fixture = Fixture::new(4096).await;
     fixture.create_preflight().await;
@@ -461,8 +615,13 @@ async fn create_field_write_on_wrong_readback_project_keeps_accepted_receipt() {
         .unwrap_err();
     assert_eq!(error.reason_code(), ReasonCode::ScopeUnresolved);
     assert_eq!(
-        error.result.as_deref().unwrap()["mutationStatus"],
-        "applied_unverified"
+        *error.result.as_deref().unwrap(),
+        json!({
+            "mutationStatus": "applied_unverified",
+            "retrySafe": false,
+            "verificationStage": "post_create_readback",
+            "safeLocators": {"project": "PROJ", "issueId": "12001", "issueKey": "PROJ-1"}
+        })
     );
     assert!(!format!("{error:?}").contains(SENTINEL));
     assert_eq!(fixture.requests().await.len(), 5);

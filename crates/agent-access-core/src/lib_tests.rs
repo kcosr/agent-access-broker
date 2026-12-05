@@ -2260,6 +2260,55 @@ fn cloudbees_log_scan_budget_is_bounded_by_global_response_limit() {
 }
 
 #[test]
+fn gitlab_log_scan_budget_is_bounded_by_global_response_limit() {
+    let mut config = sample_broker();
+    let cap = config.limits.max_upstream_response_bytes;
+    for budget in [None, Some(cap), Some(0), Some(cap + 1)] {
+        config
+            .providers
+            .get_mut::<agent_access_gitlab::GitlabProviderConfig>()
+            .unwrap()
+            .content
+            .max_log_scan_bytes = budget;
+        let validation = validate_broker_config(&config);
+        if budget.is_some_and(|value| !(1..=cap).contains(&value)) {
+            assert_contains(&validation_errors(validation), "max_log_scan_bytes");
+        } else {
+            validation.unwrap();
+        }
+    }
+}
+
+#[test]
+fn jira_create_field_allowlist_is_bounded_and_canonical() {
+    let mut config = sample_broker();
+    for invalid_ids in [
+        (1..=101).map(|id| format!("customfield_{id}")).collect(),
+        vec!["customfield_1".into(), "customfield_1".into()],
+        vec!["customfield_01".into()],
+        vec![format!("customfield_{}", "1".repeat(117))],
+    ] {
+        config
+            .providers
+            .get_mut::<agent_access_jira::JiraProviderConfig>()
+            .unwrap()
+            .custom_fields
+            .create_allowed_field_ids = invalid_ids;
+        assert_contains(
+            &validation_errors(validate_broker_config(&config)),
+            "create_allowed_field_ids",
+        );
+    }
+    config
+        .providers
+        .get_mut::<agent_access_jira::JiraProviderConfig>()
+        .unwrap()
+        .custom_fields
+        .create_allowed_field_ids = vec![format!("customfield_{}", "1".repeat(116))];
+    validate_broker_config(&config).unwrap();
+}
+
+#[test]
 fn cloudbees_ci_credentials_and_actions_use_job_scope() {
     let mut config = sample_cloudbees_config();
     config.credentials.service.insert(

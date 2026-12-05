@@ -1687,6 +1687,8 @@ the response is replaced for display. An incomplete final UTF-8 sequence
 is withheld and reported as `pendingUtf8Bytes`.
 `reachedEnd` means the response ended. A running job can add more output
 after that observation.
+HTTP/1.x trace responses need a declared length or chunked framing. A
+connection close alone provides insufficient evidence of a complete trace.
 
 The provider streams the trace and retains only the suffix. The configured
 `content.max_log_scan_bytes` limits the upstream bytes it processes, separately

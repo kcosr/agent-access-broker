@@ -4,7 +4,7 @@ use super::*;
 mod files;
 mod job_trace;
 pub(crate) use files::GITLAB_FILE_METADATA_MAX_BYTES;
-pub use job_trace::{GitlabJobTraceReadRequest, GitlabJobTraceTail};
+pub use job_trace::{GitlabJobTraceReadError, GitlabJobTraceReadRequest, GitlabJobTraceTail};
 
 #[async_trait]
 pub trait GitlabBackend: Send + Sync {
@@ -767,7 +767,7 @@ pub trait GitlabBackend: Send + Sync {
         project_id: u64,
         request: GitlabJobTraceReadRequest,
         credential: &GitlabCredential,
-    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabBackendError>;
+    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError>;
 
     async fn retry_job(
         &self,
@@ -4206,7 +4206,7 @@ impl GitlabBackend for HttpGitlabBackend {
         project_id: u64,
         request: GitlabJobTraceReadRequest,
         credential: &GitlabCredential,
-    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabBackendError> {
+    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError> {
         self.read_job_trace(project_id, request, credential).await
     }
 
@@ -4889,8 +4889,8 @@ pub(crate) async fn send_gitlab_request(
     map_gitlab_status(response, validation_fields, response_byte_cap).await
 }
 
-/// [`send_gitlab_request`] without mapping the final status, for the one
-/// caller that interprets a redirect status itself ([`project_lookup`]).
+/// [`send_gitlab_request`] without mapping the final status so callers can
+/// interpret or record it themselves.
 async fn send_gitlab_unmapped(
     client: &UpstreamClient,
     credential: &GitlabCredential,

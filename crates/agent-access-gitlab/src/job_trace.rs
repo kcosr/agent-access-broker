@@ -86,9 +86,7 @@ impl GitlabProvider {
             max_scan_bytes,
             deadline,
         };
-        tokio::time::timeout_at(deadline, self.read_job_trace(invocation, request))
-            .await
-            .map_err(|_| gitlab_backend_error(GitlabBackendError::Timeout))?
+        self.read_job_trace(invocation, request).await
     }
 
     async fn read_job_trace(
@@ -96,16 +94,24 @@ impl GitlabProvider {
         invocation: ProviderInvocation,
         request: GitlabJobTraceReadRequest,
     ) -> Result<ProviderResult, ProviderError> {
-        let project = self
-            .lookup_project_for_invoke(invocation.admitted())
-            .await?;
-        let lookup = &self.lookup_credential(&invocation)?;
-        let job = self
-            .backend
-            .job(project.id, request.job_id, lookup)
-            .await
-            .map_err(gitlab_lookup_backend_error)?
-            .value;
+        // The backend enforces the same deadline for the GET and body. Bound
+        // the preceding lookups here so a timeout after headers reaches the
+        // audit record with its observed status and elapsed time.
+        let (project, job, lookup) = tokio::time::timeout_at(request.deadline, async {
+            let project = self
+                .lookup_project_for_invoke(invocation.admitted())
+                .await?;
+            let lookup = self.lookup_credential(&invocation)?;
+            let job = self
+                .backend
+                .job(project.id, request.job_id, &lookup)
+                .await
+                .map_err(gitlab_lookup_backend_error)?
+                .value;
+            Ok::<_, ProviderError>((project, job, lookup))
+        })
+        .await
+        .map_err(|_| gitlab_backend_error(GitlabBackendError::Timeout))??;
         ensure_job_in_project(&project, &job)?;
         if job.id != request.job_id {
             return Err(ProviderError::deny(
@@ -125,7 +131,7 @@ impl GitlabProvider {
                 "maxBytes": request.max_bytes,
                 "maxLogScanBytes": request.max_scan_bytes,
                 "credentialMode": invocation.credential_mode(),
-                "egressProxy": self.backend.egress_proxy_audit(lookup),
+                "egressProxy": self.backend.egress_proxy_audit(&lookup),
             }
         });
         if job
@@ -145,13 +151,17 @@ impl GitlabProvider {
             .await;
         let response = match response {
             Ok(response) => response,
-            Err(error) => {
-                if let GitlabBackendError::JobTraceScanExceeded { scanned_bytes, .. } = &error {
+            Err(failure) => {
+                if let GitlabBackendError::JobTraceScanExceeded { scanned_bytes, .. } =
+                    &failure.error
+                {
                     audit["gitlab"]["scannedBytes"] = json!(scanned_bytes);
                 }
-                return Err(gitlab_backend_error(error)
-                    .with_audit(audit)
-                    .with_object_ids(object_ids));
+                let mut error = gitlab_backend_error(failure.error);
+                if let Some((status, duration_ms)) = failure.upstream {
+                    error = error.with_upstream(Some(status), Some(duration_ms));
+                }
+                return Err(error.with_audit(audit).with_object_ids(object_ids));
             }
         };
         let trace = response.value;

@@ -34,7 +34,7 @@ fn request(scan_bytes: u64) -> GitlabJobTraceReadRequest {
 async fn trace(
     backend: &HttpGitlabBackend,
     request: GitlabJobTraceReadRequest,
-) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabBackendError> {
+) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError> {
     let credential = GitlabCredential::from_static(bearer_credential("execution-token"));
     backend.job_trace_read(42, request, &credential).await
 }
@@ -83,8 +83,10 @@ async fn bounded_trace_requests_plain_identity_and_returns_the_tail_at_the_exact
     assert_eq!(tail.pending_utf8_bytes, 0);
     assert!(matches!(
         trace(backend, request(size - 1)).await,
-        Err(GitlabBackendError::JobTraceScanExceeded { scanned_bytes: 0, max_scan_bytes })
-            if max_scan_bytes == size - 1
+        Err(GitlabJobTraceReadError {
+            error: GitlabBackendError::JobTraceScanExceeded { scanned_bytes: 0, max_scan_bytes },
+            upstream: Some((200, _)),
+        }) if max_scan_bytes == size - 1
     ));
 }
 
@@ -118,7 +120,9 @@ async fn ambiguous_or_partial_responses_cannot_return_trace_text() {
             "HTTP/1.1 {status} Status\r\nConnection: close\r\nContent-Length: 5\r\n{extra}\r\nvalue",
         );
         let result = raw_trace(bytes.as_bytes(), 1024).await;
-        let error = result.err().expect("invalid trace response was accepted");
+        let failure = result.err().expect("invalid trace response was accepted");
+        assert_eq!(failure.upstream.map(|(status, _)| status), Some(status));
+        let error = failure.error;
         match status {
             302 => assert_eq!(error, GitlabBackendError::HttpStatus(302)),
             404 => assert_eq!(error, GitlabBackendError::NotFound),
@@ -143,9 +147,27 @@ async fn unknown_length_needs_eof_below_the_scan_cap() {
     for cap in [2, 3] {
         assert!(matches!(
             raw_trace(response, cap).await,
-            Err(GitlabBackendError::JobTraceScanExceeded { scanned_bytes, max_scan_bytes })
-                if scanned_bytes == cap && max_scan_bytes == cap
+            Err(GitlabJobTraceReadError {
+                error: GitlabBackendError::JobTraceScanExceeded { scanned_bytes, max_scan_bytes },
+                upstream: Some((200, _)),
+            }) if scanned_bytes == cap && max_scan_bytes == cap
         ));
+    }
+}
+
+#[tokio::test]
+async fn close_delimited_trace_cannot_prove_its_end() {
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let response = format!(
+            "{version} 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\ntrace prefix",
+        );
+        let failure = raw_trace(response.as_bytes(), 1024)
+            .await
+            .err()
+            .expect("a close-delimited trace returned a tail");
+        assert_eq!(failure.upstream.map(|(status, _)| status), Some(200));
+        assert!(matches!(failure.error, GitlabBackendError::Protocol(_)));
+        assert!(!failure.error.to_string().contains("trace prefix"));
     }
 }
 
@@ -169,7 +191,10 @@ async fn empty_trace_is_complete_but_incomplete_framing_returns_no_tail() {
     .as_bytes();
     assert!(matches!(
         raw_trace(short, 10).await,
-        Err(GitlabBackendError::Transport(_))
+        Err(GitlabJobTraceReadError {
+            error: GitlabBackendError::Transport(_),
+            upstream: Some((200, _)),
+        })
     ));
 }
 
@@ -192,14 +217,18 @@ async fn elapsed_header_and_body_deadlines_and_idle_timeout_read_no_tail() {
         );
         let mut request = request(64);
         request.deadline = tokio::time::Instant::now() + Duration::from_millis(total);
-        let error = trace(backend, request)
+        let failure = trace(backend, request)
             .await
             .err()
             .expect("stalled upstream returned a trace");
         assert_eq!(
-            error,
+            failure.error,
             GitlabBackendError::Timeout,
             "headers={send_headers}, idle={idle}, deadline={total}",
+        );
+        assert_eq!(
+            failure.upstream.map(|(status, _)| status),
+            send_headers.then_some(200),
         );
         wait_for_disconnect(task).await;
     }
@@ -264,7 +293,7 @@ async fn accept_trace(listener: TcpListener) -> TcpStream {
 async fn raw_trace(
     response: &[u8],
     cap: u64,
-) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabBackendError> {
+) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError> {
     let (listener, address) = listener().await;
     let response = response.to_owned();
     let server = tokio::spawn(async move {

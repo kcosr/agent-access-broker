@@ -851,11 +851,9 @@ impl JiraProvider {
                 id, key, status, ..
             }) => {
                 let locators = create_locators(&project, id.as_deref(), key.as_deref());
+                record_create_response_failure(&mut audit, &locators);
                 return Err(protocol("Jira issue create response was invalid")
-                    .with_mutation_receipt(MutationReceipt::applied_unverified(
-                        "mutation_response",
-                        locators.clone(),
-                    ))
+                    .with_mutation_receipt(write.receipt())
                     .with_audit(audit)
                     .with_upstream(status, Some(elapsed_ms(started)))
                     .with_object_ids(locators));
@@ -871,11 +869,9 @@ impl JiraProvider {
             created_issue_scope_error(&created.key, &project)
         };
         if let Some(error) = shape_error {
+            record_create_response_failure(&mut audit, &locators);
             return Err(error
-                .with_mutation_receipt(MutationReceipt::applied_unverified(
-                    "mutation_response",
-                    locators.clone(),
-                ))
+                .with_mutation_receipt(write.receipt())
                 .with_audit(audit)
                 .with_upstream(Some(status), Some(elapsed_ms(started)))
                 .with_object_ids(locators));
@@ -932,6 +928,15 @@ impl JiraProvider {
             .with_audit(audit)
             .with_upstream(Some(status), Some(elapsed_ms(started)))
             .with_object_ids(locators))
+    }
+}
+
+fn record_create_response_failure(audit: &mut Value, locators: &Value) {
+    audit["failurePhase"] = json!("create_response_validation");
+    for field in ["issueId", "issueKey"] {
+        if let Some(value) = locators.get(field) {
+            audit[field] = value.clone();
+        }
     }
 }
 

@@ -1,6 +1,9 @@
 //! Consume the documented full trace response with bounded memory and work.
 use super::*;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE};
+use reqwest::Version;
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, TRANSFER_ENCODING,
+};
 use std::collections::VecDeque;
 
 #[cfg(test)]
@@ -23,19 +26,35 @@ pub struct GitlabJobTraceTail {
     pub pending_utf8_bytes: u8,
 }
 
+/// A trace read failure with optional facts from an observed response.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GitlabJobTraceReadError {
+    pub(crate) error: GitlabBackendError,
+    pub(crate) upstream: Option<(u16, u64)>,
+}
+
+impl From<GitlabBackendError> for GitlabJobTraceReadError {
+    fn from(error: GitlabBackendError) -> Self {
+        Self {
+            error,
+            upstream: None,
+        }
+    }
+}
+
 impl HttpGitlabBackend {
     pub(super) async fn read_job_trace(
         &self,
         project_id: u64,
         request: GitlabJobTraceReadRequest,
         credential: &GitlabCredential,
-    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabBackendError> {
+    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError> {
         let started = Instant::now();
         let job_id = request.job_id;
         let url = self.endpoint(&format!("projects/{project_id}/jobs/{job_id}/trace"))?;
         let response = tokio::time::timeout_at(
             request.deadline,
-            send_gitlab_request(
+            send_gitlab_unmapped(
                 &self.client,
                 credential,
                 self.client
@@ -43,19 +62,25 @@ impl HttpGitlabBackend {
                     .header(ACCEPT, "text/plain")
                     .header(ACCEPT_ENCODING, "identity"),
                 "job.trace.read",
-                None,
-                request.max_scan_bytes,
             ),
         )
         .await
         .map_err(|_| GitlabBackendError::Timeout)??;
         let status = response.status().as_u16();
-        let trace = scan_trace(
-            response,
-            request,
-            Duration::from_millis(self.limits.streaming_idle_timeout_ms),
-        )
-        .await?;
+        let trace = async {
+            let response = map_gitlab_status(response, None, request.max_scan_bytes).await?;
+            scan_trace(
+                response,
+                request,
+                Duration::from_millis(self.limits.streaming_idle_timeout_ms),
+            )
+            .await
+        }
+        .await
+        .map_err(|error| GitlabJobTraceReadError {
+            error,
+            upstream: Some((status, elapsed_ms(started))),
+        })?;
         Ok(GitlabBackendResponse {
             value: trace,
             status,
@@ -87,6 +112,26 @@ fn validate_headers(response: &reqwest::Response) -> Result<(), GitlabBackendErr
         return Err(GitlabBackendError::Protocol(
             "GitLab job trace response was content-encoded".to_string(),
         ));
+    }
+    if matches!(
+        response.version(),
+        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11
+    ) {
+        // A clean socket close cannot prove a complete HTTP/1.x trace. A
+        // transfer coding takes precedence over any declared length.
+        let has_framing = match headers.get_all(TRANSFER_ENCODING).iter().last() {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|value| value.rsplit(',').next())
+                .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked")),
+            None => headers.contains_key(CONTENT_LENGTH) && response.content_length().is_some(),
+        };
+        if !has_framing {
+            return Err(GitlabBackendError::Protocol(
+                "GitLab job trace response did not declare complete body framing".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -150,10 +195,11 @@ async fn scan_trace(
             }
         }
         scanned_bytes += admitted;
-        if scanned_bytes == max_scan_bytes {
-            if expected == Some(scanned_bytes) && admitted == chunk_bytes {
-                break;
-            }
+        // Let the HTTP decoder confirm framed EOF when the expected length
+        // is consumed, including an end-of-stream frame on HTTP/2.
+        if scanned_bytes == max_scan_bytes
+            && (expected != Some(scanned_bytes) || admitted != chunk_bytes)
+        {
             return Err(scan_exceeded(scanned_bytes));
         }
     }

@@ -9022,11 +9022,13 @@ impl GitlabBackend for StubGitlabBackend {
         project_id: u64,
         request: agent_access_gitlab::GitlabJobTraceReadRequest,
         credential: &agent_access_gitlab::GitlabCredential,
-    ) -> Result<GitlabBackendResponse<agent_access_gitlab::GitlabJobTraceTail>, GitlabBackendError>
-    {
+    ) -> Result<
+        GitlabBackendResponse<agent_access_gitlab::GitlabJobTraceTail>,
+        agent_access_gitlab::GitlabJobTraceReadError,
+    > {
         self.record_credential("job_trace_read", credential);
         if project_id != 42 || request.job_id != 9001 {
-            return Err(GitlabBackendError::NotFound);
+            return Err(GitlabBackendError::NotFound.into());
         }
         assert_eq!(request.max_bytes, 1024);
         let size = trace_read::TAIL.len() as u64;

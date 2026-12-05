@@ -2340,6 +2340,7 @@ command against an authorized CI job with synthetic output on a representative
 deployment, or verify a sanitized capture of its upstream trace response.
 Check that the job's trace uses HTTP 200, `text/plain`, identity or absent
 content encoding, and complete response framing without a content range.
+For HTTP/1.x, confirm a declared length or chunked framing.
 Include a known-length trace and, where available, a running job with unknown
 length. Keep the version, ingress, and framing record outside the public
 repository. Use synthetic hosts, headers, projects, and log text in
