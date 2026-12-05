@@ -251,6 +251,7 @@ impl AuditFixture {
 
 fn synthetic(id: &str, seconds: i64, principal: &str, service: &str, action: &str) -> AuditRecord {
     AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: timestamp(seconds),

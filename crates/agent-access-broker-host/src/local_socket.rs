@@ -665,6 +665,7 @@ async fn audit(
 ) -> Result<(), agent_access_core::RuntimeError> {
     let request_id = agent_access_core::new_broker_request_id();
     let record = AuditRecord {
+        required_actions: Vec::new(),
         search_authorization: None,
         timestamp: chrono::Utc::now().to_rfc3339(),
         agent_request_id: request_id.clone(),

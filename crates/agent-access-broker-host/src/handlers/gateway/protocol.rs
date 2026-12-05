@@ -213,6 +213,9 @@ pub(super) fn classify_gateway_request(
     let action = descriptor
         .action(classified.action())
         .ok_or_else(contract_failure)?;
+    if action.supplemental_to.is_some() {
+        return Err(contract_failure());
+    }
     match &action.resource_scope {
         None if !classified.scopes().is_empty() => return Err(contract_failure()),
         Some(scope)

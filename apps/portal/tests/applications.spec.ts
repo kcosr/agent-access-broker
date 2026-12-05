@@ -160,6 +160,7 @@ async function fixture(page: Page, configure: (model: Model) => void = () => und
       return route.fulfill(ok(next));
     }
     if (path === "/v1/credentials") return route.fulfill(ok({ connections: [], retained: [] }));
+    if (path === "/v1/tokens/effective-access") return route.fulfill(ok({ policyGeneration: 1, access: [] }));
     if (path === "/v1/tokens/options") return route.fulfill(ok({ policyGeneration: 1, agentTokenIssuancePolicy: { source: "default", contexts: [] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] }));
     if (path === "/v1/admin/policy/catalog") return route.fulfill(ok({ services: [], subjects: { users: [], groups: [], anonymous: false }, resources: [], resourceGroups: [], executionContexts: { allowedValues: ["default"], defaultContext: "default" } }));
     const status = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp, configHash: "fixture", bodyHardCapBytes: 1024, reloadTimeoutMs: 1000, shutdownTimeoutMs: 1000 };

@@ -51,7 +51,10 @@ export function AccessClauses({ type, clauses }: { type: ResourceType | null; cl
 export function AccessCoverage({ coverage }: { coverage: EffectiveAccessScope }) {
   const types = useResourceTypes();
   if (coverage.scope === "unscoped") return <span>{ACTION_GRANT_LABEL}</span>;
-  if (coverage.scope === "resource") return <AccessClauses type={coverage.resourceType} clauses={coverage.clauses} />;
+  if (coverage.scope === "resource") {
+    if (coverage.projectionStatus === "too_complex") return <p className="pt-prose">Access coverage too complex to display. Existing selections still apply; current policy is checked at invocation.</p>;
+    return <AccessClauses type={coverage.resourceType} clauses={coverage.clauses} />;
+  }
   if (coverage.projectionStatus === "complete" && coverage.clauses.length === 0) return <span>No access currently</span>;
   const rootVisibilityWarning = coverage.requiresRuntimeRootVisibility
     ? <p className="pt-clause-note">Moves require runtime visibility of relevant excluded roots. This offline preview does not check whether those roots are current or readable. A stale, absent or unreadable root can block moves throughout the site. A root may be unreadable because the selected user legitimately lacks access. An administrator can inspect protected diagnostics and deliberately adjust visibility or policy when appropriate.</p>
@@ -96,11 +99,13 @@ const LISTED_ACTIONS = 6;
 export function EffectiveAccessSummary({
   result,
   serviceNames,
-  grantedActions
+  grantedActions,
+  constituent = false
 }: {
   result: EffectiveAccessResult;
   serviceNames?: ReadonlyMap<string, string> | undefined;
   grantedActions?: ReadonlyMap<string, readonly string[]> | undefined;
+  constituent?: boolean;
 }) {
   const rows = mergeEffectiveAccess(result.access);
   const everyGrantedAction = (service: string, actions: string[]) => {
@@ -111,6 +116,7 @@ export function EffectiveAccessSummary({
   return (
     <div className="flex flex-col gap-3">
       <p className="pt-prose">Current access at policy generation {result.policyGeneration}. Later policy changes apply to subsequent requests.</p>
+      {constituent && result.access.some((entry) => entry.scope === "resource" && entry.supplementalTo) ? <p className="pt-prose">This preview shows this grant’s permissions. Supplemental actions also need their primary permission on the same resource, with the same winning credential mode.</p> : null}
       {rows.length === 0 ? (
         <EmptyState compact icon="ban" title="No access currently" />
       ) : (
@@ -194,6 +200,7 @@ function PreviewBody({ input, enabled, serviceNames, grantedActions }: { input: 
       result={query.data}
       serviceNames={serviceNames}
       grantedActions={input.grant ? new Map([[input.grant.service, input.grant.actions]]) : grantedActions}
+      constituent={Boolean(input.grant)}
     />
   );
 }

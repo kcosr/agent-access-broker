@@ -1,3 +1,4 @@
+import { independentEffectiveAccess } from "./access.fixture";
 import { describe, expect, test } from "vitest";
 import { buildAccessSummary } from "../src/lib/access";
 import { createElement } from "react";
@@ -33,7 +34,7 @@ function scopedAction(options: AgentTokenOptions): Extract<AgentTokenActionOptio
 
 describe("effective access presentation", () => {
   test("preserves separate grant clauses instead of applying exclusions globally", () => {
-    const external = buildAccessSummary(options, "external")[0].actions[0];
+    const external = buildAccessSummary(options, independentEffectiveAccess(options), "external")[0].actions[0];
     expect(external.coverage).toMatchObject({ scope: "resource", clauses: scopedAction(options).effectiveAccessByExecutionContext.external });
     expect(coverageLabels(types, external.coverage)).toEqual([
       "All Git repositories except Repositories under private", "private/approved"
@@ -41,18 +42,18 @@ describe("effective access presentation", () => {
   });
 
   test("combines contexts only when their compiled boundaries match", () => {
-    expect(buildAccessSummary(options)[0].actions).toHaveLength(2);
+    expect(buildAccessSummary(options, independentEffectiveAccess(options))[0].actions).toHaveLength(2);
     const identical = structuredClone(options);
     scopedAction(identical).effectiveAccessByExecutionContext.external = scopedAction(identical).effectiveAccessByExecutionContext.internal;
-    expect(buildAccessSummary(identical)[0].actions[0].contexts).toEqual(["internal", "external"]);
+    expect(buildAccessSummary(identical, independentEffectiveAccess(identical))[0].actions[0].contexts).toEqual(["internal", "external"]);
   });
 
   test("retains whole-request conditions separately from resource exclusions", () => {
     const conditional = structuredClone(options);
     const clause = scopedAction(conditional).effectiveAccessByExecutionContext.external[0];
     clause.excludedRequests = [{ included: [{ kind: "namespace", value: "engineering" }], excluded: [] }];
-    const coverage = buildAccessSummary(conditional, "external")[0].actions[0].coverage;
-    if (coverage.scope !== "resource") throw new Error("Expected resource coverage");
+    const coverage = buildAccessSummary(conditional, independentEffectiveAccess(conditional), "external")[0].actions[0].coverage;
+    if (coverage.scope !== "resource" || coverage.projectionStatus === "too_complex") throw new Error("Expected complete resource coverage");
     const displayed = coverage.clauses[0];
     expect(displayed.excludedRequests).toEqual(clause.excludedRequests);
     expect(displayed.excluded).toEqual([{ kind: "namespace", value: "private" }]);
@@ -64,8 +65,8 @@ describe("effective access presentation", () => {
   test("keeps empty effective access empty", () => {
     const empty = structuredClone(options);
     scopedAction(empty).effectiveAccessByExecutionContext = {};
-    expect(buildAccessSummary(empty)).toEqual([]);
-    expect(buildAccessSummary(options, "missing")).toEqual([]);
+    expect(buildAccessSummary(empty, independentEffectiveAccess(empty))).toEqual([]);
+    expect(buildAccessSummary(options, independentEffectiveAccess(options), "missing")).toEqual([]);
   });
 
   test("labels wildcard coverage without enumerating catalog resources", () => {
@@ -108,5 +109,5 @@ describe("resource type metadata", () => {
 
 test("scope-free actions remain visible with explicit action grants", () => {
   const gmail: AgentTokenOptions = {policyGeneration:1,agentTokenIssuancePolicy:{ source: "user", contexts: [{ executionContext: "internal", mode: "write_capable", groupIds: [] }, { executionContext: "external", mode: "write_capable", groupIds: [] }] },resources:[],resourceGroups:[],executionContexts:["default"],services:[{service:"gmail",displayName:"Gmail",brokerHosts:[],executionContexts:["default"],actions:[{ scope: "unscoped" as const,action:"thread.trash",readOnly:false,description:"Trash",requiredScopeTypes:[],executionContexts:["default"],}]}],mcp:null};
-  expect(buildAccessSummary(gmail)[0].actions[0]).toMatchObject({action:"thread.trash",coverage:{scope:"unscoped"},contexts:["default"]});
+  expect(buildAccessSummary(gmail, independentEffectiveAccess(gmail))[0].actions[0]).toMatchObject({action:"thread.trash",coverage:{scope:"unscoped"},contexts:["default"]});
 });

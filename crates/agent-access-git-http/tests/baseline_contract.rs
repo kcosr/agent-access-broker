@@ -10,6 +10,13 @@ fn descriptor_projection(descriptor: &ServiceDescriptor) -> serde_json::Value {
         .as_object_mut()
         .unwrap()
         .remove("credentialVerificationSupported");
+    // Tag creation is an explicit additional permission. The existing primary
+    // actions and their contracts still match the extraction baseline; the new
+    // action is asserted independently by the tag-permission descriptor test.
+    capabilities["actions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|action| action["action"] != "repo.tag.create");
     // Verify the SDK's explicit matching tag before comparing the historical
     // descriptor shape: every Git scope still has scalar policy semantics.
     for scope in capabilities["resourceScopes"]

@@ -2,14 +2,18 @@
 // write-capability badge shown for a selection. A command import's actions
 // also say whether the Broker or the command checks their resources.
 import { useId, useState } from "react";
-import { actionSelectionCounts, grantActionGroups, selectMatchingActions, type ClassifiedAction } from "../lib/grant-actions";
+import { actionSelectionCounts, grantActionGroups, selectMatchingActions, supplementalActionLabel, type ClassifiedAction } from "../lib/grant-actions";
 import { Badge, Button, Checkbox, FilterInput } from "../workbench";
 import { ActionName } from "./action-name";
 
 export const ACTION_COLUMNS_HINT = "All / None apply to the matching actions in that column. Actions without reviewed read-only metadata are write-capable.";
 
-const actionDescription = (action: ClassifiedAction) =>
-  action.available === false ? `Unavailable · ${action.unavailableReason ?? "Not currently executable"}` : action.description;
+function actionDescription(action: ClassifiedAction) {
+  if (action.available === false) return `Unavailable · ${action.unavailableReason ?? "Not currently executable"}`;
+  const label = supplementalActionLabel(action);
+  const description = action.description ?? "";
+  return label && !description.startsWith(label) ? `${label}. ${description}` : description;
+}
 
 const CHECKED_BY: Record<NonNullable<ClassifiedAction["resourcesCheckedBy"]>, string> = { broker: "Broker", command: "Command" };
 
@@ -39,6 +43,7 @@ export function GrantActionSelector({
     <div className="pt-action-selector">
       <FilterInput value={search} onChange={setSearch} placeholder="Filter actions…" label={filterLabel} hotkey={null} />
       {hint ? <p className="pt-prose">{ACTION_COLUMNS_HINT}</p> : null}
+      {available.some((action) => action.supplementalTo) ? <p className="pt-prose">Supplemental permissions require the primary action on the same resource, with the same independently winning credential mode. You can select either permission separately.</p> : null}
       <div className="pt-action-columns">
         {groups.map((group) => {
           const matching = group.matching.map((action) => action.action);

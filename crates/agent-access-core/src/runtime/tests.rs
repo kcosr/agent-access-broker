@@ -1,4 +1,8 @@
 use super::*;
+#[path = "compound_access_tests.rs"]
+mod compound_access;
+#[path = "gateway_required_action_tests.rs"]
+mod gateway_required_actions;
 use agent_access_provider::test_support::{basic_credential, bearer_credential};
 #[path = "access_key_credential_tests.rs"]
 mod access_key_credential_tests;
@@ -1445,6 +1449,7 @@ fn runtime_exposes_its_audit_store_type_path_and_database_id() {
 /// instants would differ in serialized size.
 pub(super) fn test_audit_record() -> AuditRecord {
     AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
@@ -6463,6 +6468,7 @@ async fn gateway_operation_preparation_authorizes_policy_and_resolves_credential
                 ("repository".to_string(), vec!["sip/service".to_string()]),
                 ("namespace".to_string(), vec!["sip".to_string()]),
             ]),
+            &[],
         )
         .await
         .unwrap();
@@ -6616,6 +6622,7 @@ async fn started_gateway_operation_drop_appends_canceled_terminal_audit() {
                 ("repository".to_string(), vec!["sip/service".to_string()]),
                 ("namespace".to_string(), vec!["sip".to_string()]),
             ]),
+            &[],
         )
         .await
         .unwrap();
@@ -7046,6 +7053,7 @@ async fn gateway_operation_requires_classified_required_scopes_before_credential
                 source: SourceContext::unknown(),
             }),
             ResourceScopes::from([("namespace".to_string(), vec!["sip".to_string()])]),
+            &[],
         )
         .await
     {

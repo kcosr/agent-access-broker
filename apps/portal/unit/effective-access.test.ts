@@ -3,15 +3,18 @@
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { mergeEffectiveAccess } from "../src/lib/access";
+import { buildAccessSummary, mergeEffectiveAccess } from "../src/lib/access";
 import { EffectiveAccessSummary } from "../src/components/effective-access";
 import { indexResourceTypes, ResourceTypesProvider } from "../src/lib/resource-types";
-import type { EffectiveAccessClause, EffectiveAccessItem } from "../src/types";
+import type { AgentTokenOptions, EffectiveAccessClause, EffectiveAccessItem, EffectiveAccessResult } from "../src/types";
+import { coverageLabels } from "../src/lib/resource-labels";
+import { tokenActionChoices } from "../src/lib/token-draft";
+import { buildAgentTokenServiceRestrictions } from "../src/lib/helpers";
 import { RESOURCE_TYPES } from "./resource-types.fixture";
 
 const sbc: EffectiveAccessClause[] = [{ included: [{ kind: "exact", value: "SBC" }], excluded: [] }];
 const eng: EffectiveAccessClause[] = [{ included: [{ kind: "exact", value: "ENG" }], excluded: [] }];
-const item = (action: string, executionContext: string, clauses: EffectiveAccessClause[], service = "jira"): Extract<EffectiveAccessItem, {scope: "resource"}> => ({ scope: "resource" as const,
+const item = (action: string, executionContext: string, clauses: EffectiveAccessClause[], service = "jira"): Extract<EffectiveAccessItem, {scope: "resource"; clauses: EffectiveAccessClause[]}> => ({ scope: "resource" as const,
   service,
   action,
   executionContext,
@@ -27,6 +30,45 @@ function expand(rows: ReturnType<typeof mergeEffectiveAccess>) {
 }
 
 describe("merged effective access", () => {
+  it("distinguishes a single grant's constituent tag coverage from compound access", () => {
+    const result: EffectiveAccessResult = { policyGeneration: 3, access: [{
+      ...item("repo.tag.create", "internal", sbc, "git"), resourceType: "git_repository", supplementalTo: "repo.push"
+    }] };
+    const html = renderToStaticMarkup(createElement(EffectiveAccessSummary, { result, constituent: true }));
+    expect(html).toContain("This preview shows this grant’s permissions");
+    expect(html).toContain("same winning credential mode");
+    expect(html).not.toContain("No access currently");
+    expect(renderToStaticMarkup(createElement(EffectiveAccessSummary, { result, constituent: false }))).not.toContain("This preview shows this grant’s permissions");
+    expect(renderToStaticMarkup(createElement(EffectiveAccessSummary, { result: { policyGeneration: 3, access: [item("issue.view", "internal", sbc)] }, constituent: true }))).not.toContain("This preview shows this grant’s permissions");
+  });
+
+  it("retains unknown compound coverage without displaying constituent or partial reach", () => {
+    const options: AgentTokenOptions = {
+      policyGeneration: 3, agentTokenIssuancePolicy: { source: "user", contexts: [] },
+      executionContexts: ["internal", "external"], resources: [], resourceGroups: [], mcp: null,
+      services: [{ service: "git", displayName: "Git", brokerHosts: [], executionContexts: ["internal", "external"], actions: [{
+        action: "repo.tag.create", supplementalTo: "repo.push", description: "Create tags", readOnly: false,
+        requiredScopeTypes: ["repository"], scope: "resource", resourceType: "git_repository", executionContexts: ["internal", "external"],
+        effectiveAccessByExecutionContext: { internal: [{ included: [{ kind: "all" }], excluded: [] }], external: sbc }
+      }] }]
+    };
+    const unknown: EffectiveAccessItem = { service: "git", action: "repo.tag.create", executionContext: "internal", scope: "resource", resourceType: "git_repository", supplementalTo: "repo.push", projectionStatus: "too_complex", reasonCode: "resource_access_too_complex" };
+    const result: EffectiveAccessResult = { policyGeneration: 4, access: [unknown,
+      { ...item("repo.tag.create", "external", [], "git"), resourceType: "git_repository", supplementalTo: "repo.push", projectionStatus: "complete" },
+      { ...item("repo.push", "internal", sbc, "git"), resourceType: "git_repository" }
+    ] };
+    const summary = buildAccessSummary(options, result);
+    expect(summary[0].actions.map((action) => [action.action, action.contexts])).toEqual([["repo.tag.create", ["internal"]], ["repo.push", ["internal"]]]);
+    expect(coverageLabels(indexResourceTypes(RESOURCE_TYPES), summary[0].actions[0].coverage)).toEqual(["Access coverage too complex to display"]);
+    const html = renderToStaticMarkup(createElement(EffectiveAccessSummary, { result }));
+    expect(html).toContain("Access coverage too complex to display");
+    expect(html).toContain("repo.<wbr/>push");
+    expect(html).not.toContain("All Git repositories");
+    // An effective-display failure cannot erase staged token choices or add Push.
+    expect(tokenActionChoices(options, "git", ["internal"], ["repo.tag.create"])[0]).toMatchObject({ available: true, supplementalTo: "repo.push" });
+    expect(buildAgentTokenServiceRestrictions(["git"], { git: ["repo.tag.create"] }, { git: { resourceIds: ["repo-a"], resourceGroupIds: [] } }, options)).toEqual({ git: { actions: ["repo.tag.create"], resources: { resourceIds: ["repo-a"], resourceGroupIds: [] } } });
+  });
+
   it("merges an action's contexts with identical clauses", () => {
     const rows = mergeEffectiveAccess([item("attachment.add", "internal", sbc), item("attachment.add", "external", sbc)]);
     expect(rows).toEqual([{ service: "jira", actions: ["attachment.add"], contexts: ["internal", "external"], coverage: { scope: "resource", resourceType: "jira_project", clauses: sbc } }]);
@@ -51,7 +93,7 @@ describe("merged effective access", () => {
       item("comment.add", "default", sbc)
     ];
     const rows = mergeEffectiveAccess(items);
-    expect(rows.map((row) => [row.actions, row.contexts, row.coverage.scope === "resource" ? row.coverage.clauses : null])).toEqual([
+    expect(rows.map((row) => [row.actions, row.contexts, row.coverage.scope === "resource" && row.coverage.projectionStatus !== "too_complex" ? row.coverage.clauses : null])).toEqual([
       [["issue.view", "search"], ["default", "internal"], sbc],
       [["issue.create", "comment.add"], ["default"], sbc],
       [["issue.create"], ["internal"], eng]

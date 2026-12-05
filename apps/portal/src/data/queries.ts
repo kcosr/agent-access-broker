@@ -15,6 +15,7 @@ import type {
   CredentialList,
   CredentialTarget,
   ExternalGroupBinding,
+  EffectiveAccessResult,
   GroupDetail,
   GroupRecord,
   IdentityTokenMetadata,
@@ -168,6 +169,19 @@ export function useAgentTokenOptions(subject: AccountSubject, enabled = true, re
   });
   const query = subject.administered ? managed : self;
   return { query, options: query.data ?? null, loading: query.isPending && query.fetchStatus !== "idle" };
+}
+
+/** My Access uses the complete follow-grants projection, independently of token issuance choices. */
+export function useAccountEffectiveAccess(subject: AccountSubject, options: AgentTokenOptions | null) {
+  const { viewer, selfService, admin, runQuery } = useQueryAccess();
+  const boundary = { readOnly: false, allowedExecutionContexts: options?.executionContexts ?? [] };
+  const noContexts = options !== null && options.executionContexts.length === 0;
+  const query = useQuery<EffectiveAccessResult>({
+    queryKey: [...portalQueryKeys.effectiveAccessRoot, "account", viewer, subject.administered ? subject.principalId : "self", options?.policyGeneration, boundary],
+    enabled: Boolean(options) && !noContexts && (subject.administered ? admin && Boolean(subject.principalId) : selfService),
+    queryFn: () => runQuery((current) => brokerApi.tokenEffectiveAccess(current, boundary, subject.administered ? subject.principalId : undefined))
+  });
+  return { query, result: noContexts ? { policyGeneration: options.policyGeneration, access: [] } : query.data ?? null, loading: query.isPending && query.fetchStatus !== "idle" };
 }
 
 /**

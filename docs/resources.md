@@ -428,6 +428,38 @@ that selection's resource coverage by service, action, and context. A token
 preview additionally applies the principal's current grants, credential
 precedence, and the token caveats. Both report the policy generation used.
 
+Gateway supplemental permissions expose `supplementalTo` in management and token
+options. For Git, **Create tags (requires Push on the same repository)** names
+`repo.tag.create`, which requires `repo.push` with the same independently winning
+credential mode. A grant selection preview shows only that grant's constituent
+coverage; separate grants may provide the two permissions. Tag-only grants and
+staged tag-only token selections remain valid. Token options keep each action's
+own resources and groups and never select a primary permission automatically.
+
+Token effective previews and My Access show the intersection of the two actions'
+actual single-repository reach within each credential mode, then union those
+modes. Higher-priority and conflicting-mode blockers remain effective. Different
+winning modes give no tag access, even when both actions individually cover a
+repository. A compound scalar entry with `projectionStatus: "too_complex"` omits
+`clauses` and displays **Access coverage too complex to display**. This means
+unknown coverage, never empty or unrestricted access; unrelated actions and
+explicit selections remain usable. Usable modes share one compound-entry budget
+of at most 4,096 boundary operations, 1,048,576 selector/comparison work units and
+4,096 retained boundaries, including registered-resource disclosure work. At most
+two modes are evaluated within the remaining limits; work discarded for an
+unavailable mode does not reduce the usable coverage budget. When a mode's clauses
+contain only exact selectors and have no exclusions or precedence blockers,
+bounded set union and sorted intersection let independent grants cover hundreds
+of repositories without a boundary cross product. Effective previews skip the
+additional disclosure work. Resource-access proofs for broad coverage can exhaust
+their budget even when the corresponding effective preview completes. Coverage
+names only positive constituent selectors or their intersections that
+reach a target in the same locally usable credential mode; precedence-blocker
+exclusions never become disclosed identities. Unrestricted
+broad selectors suppress contained narrower coverage entries. Known-service
+resource-access inspection uses the same status with `coverage` omitted and does not infer registered resources
+from that unknown entry. See [Git permissions](git-http-gateway.md#actions-and-authentication).
+
 The grant editor offers direct resources of the selected service's resource
 types. It offers groups with matching included or excluded members, including
 mixed-type groups, and keeps empty groups available for future membership.

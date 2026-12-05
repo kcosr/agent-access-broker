@@ -247,9 +247,12 @@ rejected. For `repo.push`, push discovery uses
 `POST /<repo>.git/git-receive-pack` parses the receive-pack command prefix
 before resolving upstream credentials. Receive-pack `Content-Encoding` and all
 gateway `Trailer` headers are rejected before credential resolution. Malformed
-pkt-lines, denied capabilities, tag updates, delete-ref updates, and configured
-denied ref patterns return plain-text gateway errors without opening a
-credentialed upstream request.
+pkt-lines, denied capabilities, tag replacement/deletion, forbidden ordinary-ref
+deletion, and configured denied ref patterns return plain-text gateway errors
+without opening a credentialed upstream request. Creating tags additionally
+requires `repo.tag.create` on the same repository, with the same independently
+winning credential mode as `repo.push`; missing authority remains HTTP 403.
+See [Git push validation](git-http-gateway.md#push-validation).
 
 All four routes also accept repository paths without `.git`. The broker uses
 the same canonical repository for authorization and adds `.git` when building
@@ -1133,7 +1136,10 @@ classifies the action as read-only, as for `readOnly` in the runtime catalog; it
 classifies upstream effects and never grants access. `displayName`,
 `brokerHosts`, and `readOnly` describe the configured service and action, so
 they do not depend on the caller's execution context or grants. This
-effective-policy projection also backs the portal's **Your Access** page.
+constituent projection supplies metadata for the portal’s **My Access** page,
+which loads combined coverage separately from the effective-access preview.
+Optional `supplementalTo` identifies an action’s primary requirement; it does not
+automatically add that action or change token resource choices.
 
 Resources in token options contain `id`, optional `displayName`, `resourceType`,
 `selector`, `allowedExecutionContexts`, and `enabled`. Authored group exclusions
@@ -2058,6 +2064,23 @@ Do not flatten them into global resource exclusions or combine partial clauses.
 Search and grant-selection previews ordinarily need only included/excluded
 selectors; token previews can carry whole-request conditions.
 
+Gateway action metadata includes optional `supplementalTo` in management and
+personal/administrative token options. It names a primary action required on the
+same resource with the same independently winning credential mode. Token options
+and grant-selection previews keep the action's constituent coverage and do not
+add primary actions or resources to a selection. Token effective previews instead
+report combined reach: for each supported mode, intersect the exact single-target
+coverage of the action and its primary, then union modes.
+
+Compound scalar token-preview entries include `supplementalTo` and
+`projectionStatus: "complete"` alongside exact `clauses`. When that entry exceeds
+its projection budget, `projectionStatus: "too_complex"` and
+`reasonCode: "resource_access_too_complex"` replace `clauses`. The entry stays
+present and its coverage is unknown; do not interpret the absent payload as no
+access or unrestricted access. Other scalar entries retain their existing shape. A single-grant scalar preview
+includes `supplementalTo` when declared but keeps its constituent `clauses` without
+a compound `projectionStatus`.
+
 Location entries have `resourceTypes`, `domain`, `enforcement` and
 `containmentVerification: "at_invocation"`. A complete entry has
 `projectionStatus: "complete"`, indexed typed `boundaries`, and clauses whose
@@ -2239,12 +2262,12 @@ AND. Unknown, empty, or repeated parameters return 400 `input_invalid`.
 | `principal` | Exact principal ID. Admin route only; `/v1/audit/events` rejects it. |
 | `service` | Exact record `service` (for example `jira` or `broker`). |
 | `scopeService` | Exact scope service. |
-| `action` | Exact action, or every action with a prefix when the value ends in `.*` (`admin.policy.*`). |
+| `action` | Exact primary record action, or every primary action with a prefix when the value ends in `.*` (`admin.policy.*`). |
 | `decision` | `allow`, `deny`, or `error`. |
 | `reasonCode` | Exact snake_case reason code. |
 | `phase` | `started`, `completed`, `failed`, `canceled`, `preflight`, `upstream_verification`, or `success`. |
 | `tokenId` | Exact `identitySource.tokenId`. |
-| `grantId` | Exact matched grant ID (the first grant of a search band). |
+| `grantId` | Exact primary `matchedGrant.grantId` (the first grant of a search band); does not match `requiredActions[].matchedGrant`. Use `q` to search supplemental grant IDs. |
 | `node` | Exact node ID. |
 | `requestId` | Matches `brokerRequestId` or `agentRequestId`. |
 | `q` | Full-text search, at most 256 characters, split on whitespace into at most 16 terms; a double-quoted segment is one phrase (an unmatched quote runs to the end). Every term or phrase must match; a trailing `*` makes a term a prefix. Text is matched literally: full-text operators (`AND`, `OR`, `NOT`, `NEAR`, `^`) and column syntax are never interpreted. |
@@ -2256,8 +2279,11 @@ are newest first by record timestamp, then insertion order. The full-text index
 covers the principal, subject, groups, identity source and token ID, source
 addresses, service, action, reason code, execution context, resource scopes,
 object IDs, matched grants and subjects, search scopes, and `providerAudit`
-string values (not hashes). Filters so long that their cursor would exceed 4096
-characters are rejected with `input_invalid`.
+string values (not hashes). It also includes `requiredActions[].action` and each
+supplemental matched grant's ID and subject, so `q=repo.tag.create` finds tag-create
+decisions whose primary `action` remains `repo.push`. All indexed text shares the
+existing 32 KiB per-record cap. Filters so long that their cursor would exceed
+4096 characters are rejected with `input_invalid`.
 
 **Response.** A successful list returns the management envelope with
 `result = {"items": [...], "nextCursor": "..." | null}`. Each item is the stored
@@ -2965,6 +2991,13 @@ optional `inputs`, and `restricted`. Exact and namespace selectors carry `value`
 identities are never named. Restricted broad entries retain useful exact/narrower
 granted entries; containment removes an entry only under unrestricted coverage.
 Unscoped entries are `{action,scope:"unscoped"}`.
+Supplemental scalar actions also expose `supplementalTo` and
+`projectionStatus: "complete"` with their same-mode combined `coverage`.
+An expensive entry remains present as `projectionStatus: "too_complex"` with
+`reasonCode: "resource_access_too_complex"` and no `coverage`; no partial
+projection or registered-resource visibility is derived from that entry.
+The status means unknown, while other entries remain independently usable.
+The existing aggregate 16 MiB HTTP 422 limit remains unchanged.
 Location entries instead have `action`, `scope: "location"`, `resourceTypes`,
 `domain`, `enforcement`, `containmentVerification: "at_invocation"`, and
 `coverage`. Each positive coverage entry carries `resourceType`, `selector`,

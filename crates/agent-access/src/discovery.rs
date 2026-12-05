@@ -798,6 +798,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resource_access_preserves_compound_scalar_complete_and_unknown_coverage() {
+        for projection in [
+            json!({"projectionStatus":"complete","coverage":[{"selector":{"kind":"exact","value":"team/a"},"restricted":false}]}),
+            json!({"projectionStatus":"too_complex","reasonCode":"resource_access_too_complex"}),
+        ] {
+            let server = MockServer::start().await;
+            let mut action = json!({
+                "action":"repo.tag.create", "supplementalTo":"repo.push", "scope":"resource",
+                "resourceType":"git_repository", "enforcement":"request"
+            });
+            action
+                .as_object_mut()
+                .unwrap()
+                .extend(projection.as_object().unwrap().clone());
+            let page = json!({
+                "service":"git", "executionContext":"default",
+                "availability":{"state":"available","requirements":[],"message":"Locally available"},
+                "coverageSemantics":"single_target", "access":[action],
+                "registeredResources":{"source":"broker_configuration","items":[],"nextCursor":null}, "liveListings":[]
+            });
+            Mock::given(method("GET"))
+                .and(path("/v1/services/git/resource-access"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let actual =
+                resource_access_describe(&settings(&server), "git", None, None, None, None, None)
+                    .await
+                    .unwrap();
+            assert_eq!(actual, page);
+            if projection["projectionStatus"] == "too_complex" {
+                assert!(actual["access"][0].get("coverage").is_none());
+            }
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
     async fn resource_access_rejects_live_listing_links_to_another_service() {
         let server = MockServer::start().await;
         mount(

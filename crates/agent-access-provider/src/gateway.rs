@@ -482,10 +482,92 @@ impl fmt::Debug for GatewayClassification {
 
 #[async_trait]
 pub trait GatewayRequest: Send {
+    /// Inspect a bounded request prefix without deciding policy. An error has
+    /// no complete inventory and therefore supplies no additional authority
+    /// requirements. Complete inventories retain their requirements even when
+    /// protocol-local validation refuses the request.
     async fn preflight(
         self: Box<Self>,
         body: GatewayBody,
-    ) -> Result<GatewayForwardPlan, ProviderError>;
+    ) -> Result<GatewayPreflightOutcome, ProviderError>;
+}
+
+/// A declared supplemental action on the classified request's exact service
+/// and scalar target. Protocol modules cannot replace that target or assert an
+/// authorization decision. The host validates the declaration and the bounded
+/// requirement set before consulting policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayRequiredAction {
+    action: String,
+}
+
+impl GatewayRequiredAction {
+    pub fn new(action: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+        }
+    }
+
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+}
+
+/// A structurally complete protocol inventory. Required actions are facts to
+/// check, never host-issued authorization. Both variants are authorized before
+/// the host either acquires a credential or finalizes a retained local refusal.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum GatewayPreflightOutcome {
+    Forward {
+        plan: Box<GatewayForwardPlan>,
+        required_actions: Vec<GatewayRequiredAction>,
+    },
+    Refused {
+        error: ProviderError,
+        required_actions: Vec<GatewayRequiredAction>,
+    },
+}
+
+impl GatewayPreflightOutcome {
+    pub fn forward(plan: GatewayForwardPlan) -> Self {
+        Self::Forward {
+            plan: Box::new(plan),
+            required_actions: Vec::new(),
+        }
+    }
+
+    pub fn refused(error: ProviderError) -> Self {
+        Self::Refused {
+            error,
+            required_actions: Vec::new(),
+        }
+    }
+
+    pub fn require_action(mut self, action: GatewayRequiredAction) -> Self {
+        match &mut self {
+            Self::Forward {
+                required_actions, ..
+            }
+            | Self::Refused {
+                required_actions, ..
+            } => {
+                required_actions.push(action);
+            }
+        }
+        self
+    }
+
+    pub fn required_actions(&self) -> &[GatewayRequiredAction] {
+        match self {
+            Self::Forward {
+                required_actions, ..
+            }
+            | Self::Refused {
+                required_actions, ..
+            } => required_actions,
+        }
+    }
 }
 
 /// Trailer values are deliberately withheld; a protocol can reject their presence.
@@ -937,8 +1019,12 @@ mod tests {
         async fn preflight(
             self: Box<Self>,
             body: GatewayBody,
-        ) -> Result<GatewayForwardPlan, ProviderError> {
-            Ok(GatewayForwardPlan::new(Method::GET, "/items", body))
+        ) -> Result<GatewayPreflightOutcome, ProviderError> {
+            Ok(GatewayPreflightOutcome::forward(GatewayForwardPlan::new(
+                Method::GET,
+                "/items",
+                body,
+            )))
         }
     }
     #[tokio::test]

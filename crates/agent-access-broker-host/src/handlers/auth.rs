@@ -2032,6 +2032,7 @@ async fn append_auth_audit(
         auth_audit["derivedAccountUsername"] = name;
     }
     let record = AuditRecord {
+        required_actions: Vec::new(),
         caller_id: identity.caller_id.clone(),
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),

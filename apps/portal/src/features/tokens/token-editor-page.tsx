@@ -421,6 +421,7 @@ function TokenServiceCard({ service, name, draft, options, disabled, update, ope
       {open ? (
         <fieldset className="pt-fieldset--bare pt-card-body" id={bodyId} aria-label={`${service} token access`} disabled={disabled}>
           <GrantActionSelector available={actions} selected={selected} disabled={disabled} hint={false} filterLabel={`Filter ${service} actions`} onChange={(selectedActions) => update({ ...draft, selectedActions: { ...draft.selectedActions, [service]: selectedActions } })} />
+          {actions.some((action) => action.supplementalTo) ? <p className="pt-prose">These choices show each permission separately. Selecting a permission does not prove that every requirement for a push is met; the effective-access preview shows their combined coverage.</p> : null}
           {selected.length === 0 ? <p className="wb-small wb-muted m-0">Select at least one action.</p> : null}
           {resourceScoped ? (
             <>
