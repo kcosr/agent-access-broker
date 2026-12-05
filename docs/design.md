@@ -846,8 +846,9 @@ existence, ownership of a particular object, or an authorization outcome.
   of creation metadata using the execution credential, with IDs, names,
   descriptions, subtask flags, and explicit continuation offsets.
   `issue_type.fields.list` reads field metadata for a confirmed project and
-  issue type. When `issue.create` receives `customFields`, it validates the
-  approved values against that metadata and submits them in the create request.
+  issue type. When `issue.create` receives supported standard fields or
+  approved custom values, it checks them against that metadata and submits
+  them together in the native create request.
   `attachment.list` is a single fetch, not paginated. Issue
   description and comment writes use canonical `content` plus an explicit
   `contentFormat`. `issue.create`, `issue.child.create`, `issue.update`,

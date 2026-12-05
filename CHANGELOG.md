@@ -307,13 +307,14 @@ All notable changes to this project are documented in this file.
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.
   [GitLab job trace reads](docs/providers-gitlab-rest.md#bounded-job-trace-reads).
   ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
-- **Jira create-field discovery and approved writes.** Inspect the fields
+- **Jira create-field discovery and typed writes.** Inspect the fields
   Jira reports for a project and issue type with `issue_type.fields.list`.
-  The project-scoped `issue.create` grant covers optional, operator-approved
-  `customFields`. Use `jira issue create --custom-fields-file` to supply them
-  from a JSON file.
+  Existing `issue.create` grants and action-capable tokens cover priority,
+  labels, assignee, due date, components, affected versions, and fix versions
+  in their authorized projects. Supply supported custom fields using
+  `customFields` or `jira issue create --custom-fields-file`.
   [Jira create-field metadata](docs/providers-jira.md#create-field-metadata).
-  ([#139](https://github.com/kcosr/agent-access-broker/pull/139), [#140](https://github.com/kcosr/agent-access-broker/pull/140))
+  ([#139](https://github.com/kcosr/agent-access-broker/pull/139), [#140](https://github.com/kcosr/agent-access-broker/pull/140), [#141](https://github.com/kcosr/agent-access-broker/pull/141))
 
 - **Repository-scoped Git tag creation.** `repo.tag.create` supplements
   `repo.push` on the same repository with matching independently winning

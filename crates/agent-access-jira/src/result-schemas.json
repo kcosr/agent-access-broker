@@ -614,6 +614,10 @@
         "properties": {
           "operation": {"const": "issue.create"},
           "issue": {"$ref": "#/definitions/issueReadback"},
+          "standardFieldIds": {
+            "type": "array",
+            "items": {"enum": ["priority", "labels", "assignee", "duedate", "components", "versions", "fixVersions"]}
+          },
           "customFieldIds": {"type": "array", "items": {"type": "string"}}
         },
         "required": ["operation", "issue"]

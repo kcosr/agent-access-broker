@@ -1,12 +1,14 @@
-//! Project-scoped create-field metadata and typed, allowlisted Jira writes.
+//! Project-scoped Jira create-field metadata and typed writes.
+mod standard;
+
 use super::*;
 use custom_fields::FieldType;
-use serde_json::Number;
+use serde_json::{Map, Number};
 
 pub(super) const LIST: &str = "issue_type.fields.list";
 pub(super) const RESPONSE_CAP: u64 = 1024 * 1024;
 const FIELD_ID_CAP: usize = 128;
-pub(super) const TYPE_ID_CAP: usize = 32;
+const TYPE_ID_CAP: usize = 32;
 const OPTION_ID_CAP: usize = 32;
 const PAGE_SIZE: u32 = 50;
 const DEFAULT_PAGE_SIZE: u32 = 20;
@@ -15,7 +17,48 @@ const PREFLIGHT_PAGES: usize = 8;
 const CHOICE_LIMIT: usize = 20;
 const LABEL_CAP: usize = 256;
 const CUSTOM_LIMIT: usize = 16;
-const CUSTOM_BYTE_CAP: u64 = 16 * 1024;
+const FIELD_BYTE_CAP: u64 = 16 * 1024;
+
+pub(super) fn create_descriptor(config: &JiraProviderConfig) -> ActionDescriptor {
+    let mut properties = json!({
+        "project": {
+            "type": "string",
+            "description": "Uppercase Jira project key"
+        },
+        "issueTypeId": {
+            "type": "string",
+            "description": "Decimal ID from jira.issue_type.list for this project. Maximum 32 bytes when standard or custom fields are supplied."
+        },
+        "summary": {
+            "type": "string",
+            "description": "1-1024 UTF-8 bytes after broker validation; must not contain NUL, CR, or LF"
+        },
+        "contentFormat": { "type": "string", "enum": ["adf", "markdown", "plain_text"], "description": "Required with content. Use adf for an ADF document object, or markdown or plain_text for a string." },
+        "content": { "type": ["string", "object"], "description": "Text for markdown and plain_text; an ADF document object for adf. Required with contentFormat." },
+        "customFields": custom_fields_input_schema(),
+    });
+    for field in standard::FIELDS {
+        properties[field.input] = field.input_schema();
+    }
+    jira_action(
+        "issue.create",
+        "Create a Jira issue in an authorized project with optional description, standard fields, and approved custom fields",
+        json!({
+            "type": "object",
+            "required": ["project", "issueTypeId", "summary"],
+            "properties": properties,
+            "additionalProperties": false
+        }),
+    )
+    .attribution(AttributionCapability::optional(
+        AttributionVerb::Add,
+        "description",
+        AttributionRepresentation::Adf,
+    ))
+    .documentation(json!({"allowedFieldIds": config.custom_fields.create_allowed_field_ids}))
+    .audit_input("project", "Project")
+    .audit_input("summary", "Summary")
+}
 
 pub(super) fn list_descriptor() -> ActionDescriptor {
     jira_read_action(
@@ -38,7 +81,7 @@ pub(super) fn list_descriptor() -> ActionDescriptor {
     .audit_input("issueTypeId", "Issue Type ID")
 }
 
-pub(super) fn custom_fields_input_schema() -> Value {
+fn custom_fields_input_schema() -> Value {
     json!({
         "type": "array",
         "minItems": 1,
@@ -121,7 +164,7 @@ fn parse_type_id(inputs: &Value) -> Result<String, ProviderError> {
         .ok_or_else(|| invalid("issueTypeId must be a decimal string of at most 32 bytes"))
 }
 
-fn invalid(message: &'static str) -> ProviderError {
+fn invalid(message: impl Into<String>) -> ProviderError {
     ProviderError::deny(ReasonCode::InputInvalid, message)
 }
 
@@ -151,7 +194,7 @@ enum FieldValue {
     OptionId(String),
 }
 
-pub(super) struct CustomField {
+struct CustomField {
     id: String,
     value: FieldValue,
 }
@@ -170,7 +213,6 @@ impl std::fmt::Debug for CustomField {
 pub struct JiraIssueCreateWithFieldsRequest {
     project_id: u64,
     issue: IssueCreateInputs,
-    custom_fields: Vec<CustomField>,
 }
 
 impl JiraIssueCreateWithFieldsRequest {
@@ -182,26 +224,92 @@ impl JiraIssueCreateWithFieldsRequest {
             None,
             self.issue.description.as_ref(),
         );
-        fields.extend(custom_field_values(&self.custom_fields));
+        fields.extend(self.issue.additional_fields.jira_values());
         json!({"fields": fields})
     }
 }
 
-fn custom_field_values(fields: &[CustomField]) -> serde_json::Map<String, Value> {
-    fields
-        .iter()
-        .map(|field| {
+#[derive(Debug)]
+pub(super) struct AdditionalFields {
+    standard: Vec<standard::Selection>,
+    custom: Vec<CustomField>,
+}
+
+impl AdditionalFields {
+    pub(super) fn parse(
+        inputs: &Map<String, Value>,
+        issue_type_id: &str,
+        config: &JiraContentConfig,
+    ) -> Result<Self, ProviderError> {
+        let has_standard = standard::FIELDS
+            .iter()
+            .any(|field| inputs.contains_key(field.input));
+        let custom_fields = inputs.get("customFields");
+        if (has_standard || custom_fields.is_some()) && issue_type_id.len() > TYPE_ID_CAP {
+            return Err(invalid(if has_standard {
+                "jira.issue.create issueTypeId must fit 32 bytes when additional fields are supplied"
+            } else {
+                "jira.issue.create issueTypeId must fit 32 bytes when customFields is supplied"
+            }));
+        }
+        let custom = custom_fields
+            .map(|fields| parse_custom_fields(fields, config))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            standard: standard::parse(inputs)?,
+            custom,
+        })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.standard.is_empty() && self.custom.is_empty()
+    }
+
+    fn jira_values(&self) -> Map<String, Value> {
+        let mut fields: Map<_, _> = self
+            .standard
+            .iter()
+            .map(|field| (field.id().to_string(), field.jira_value()))
+            .collect();
+        fields.extend(self.custom.iter().map(|field| {
             let value = match &field.value {
                 FieldValue::Text(text) => json!(text),
                 FieldValue::Number(number) => json!(number),
                 FieldValue::OptionId(id) => json!({"id": id}),
             };
             (field.id.clone(), value)
-        })
-        .collect()
+        }));
+        fields
+    }
+
+    pub(super) fn check_configuration(
+        &self,
+        config: &JiraProviderConfig,
+    ) -> Result<(), ProviderError> {
+        if self.custom.iter().any(|field| {
+            !config
+                .custom_fields
+                .create_allowed_field_ids
+                .contains(&field.id)
+        }) {
+            return Err(ProviderError::domain(
+                &custom_field::NOT_ALLOWED,
+                "Jira custom field is not allowlisted for issue creation",
+            ));
+        }
+        if self.is_empty() {
+            return Ok(());
+        }
+        check_field_bytes(
+            &self.jira_values(),
+            &config.content,
+            !self.standard.is_empty(),
+        )
+    }
 }
 
-pub(super) fn parse_custom_fields(
+fn parse_custom_fields(
     inputs: &Value,
     config: &JiraContentConfig,
 ) -> Result<Vec<CustomField>, ProviderError> {
@@ -209,7 +317,7 @@ pub(super) fn parse_custom_fields(
         .as_array()
         .filter(|fields| (1..=CUSTOM_LIMIT).contains(&fields.len()))
         .ok_or_else(|| invalid("customFields must contain 1 to 16 entries"))?;
-    check_custom_bytes(raw_fields, config)?;
+    check_field_bytes(raw_fields, config, false)?;
     let mut seen = BTreeSet::new();
     let mut fields = Vec::with_capacity(raw_fields.len());
     for field in raw_fields {
@@ -257,35 +365,27 @@ pub(super) fn parse_custom_fields(
     Ok(fields)
 }
 
-pub(super) fn check_create_fields_configuration(
-    fields: &[CustomField],
-    config: &JiraProviderConfig,
-) -> Result<(), ProviderError> {
-    if fields.iter().any(|field| {
-        !config
-            .custom_fields
-            .create_allowed_field_ids
-            .contains(&field.id)
-    }) {
-        return Err(ProviderError::domain(
-            &custom_field::NOT_ALLOWED,
-            "Jira custom field is not allowlisted for issue creation",
-        ));
-    }
-    check_custom_bytes(&custom_field_values(fields), &config.content)
-}
-
-fn check_custom_bytes(
+fn check_field_bytes(
     value: &impl Serialize,
     config: &JiraContentConfig,
+    includes_standard_fields: bool,
 ) -> Result<(), ProviderError> {
-    let cap = CUSTOM_BYTE_CAP.min(config.max_body_bytes);
-    let bytes =
-        serde_json::to_vec(value).map_err(|_| invalid("customFields must be valid JSON"))?;
+    let cap = FIELD_BYTE_CAP.min(config.max_body_bytes);
+    let bytes = serde_json::to_vec(value).map_err(|_| {
+        invalid(if includes_standard_fields {
+            "Jira create fields must be valid JSON"
+        } else {
+            "customFields must be valid JSON"
+        })
+    })?;
     if bytes.len() as u64 > cap {
         return Err(ProviderError::deny(
             ReasonCode::BodySizeDenied,
-            "Jira create custom fields exceed the configured byte cap",
+            if includes_standard_fields {
+                "Jira additional create fields exceed the configured byte cap"
+            } else {
+                "Jira create custom fields exceed the configured byte cap"
+            },
         ));
     }
     Ok(())
@@ -468,6 +568,17 @@ impl Field<'_> {
         FieldType::from_schema(self.value.get("schema")?)
     }
 
+    fn has_set_operation(&self) -> bool {
+        self.value
+            .get("operations")
+            .and_then(Value::as_array)
+            .is_some_and(|operations| {
+                operations
+                    .iter()
+                    .any(|operation| operation.as_str() == Some("set"))
+            })
+    }
+
     fn writable_kind(&self) -> Option<FieldType> {
         let kind = self.custom_kind()?;
         if !self.same_key()
@@ -485,15 +596,11 @@ impl Field<'_> {
                 return None;
             }
         }
-        let operations = self.value.get("operations")?.as_array()?;
-        operations
-            .iter()
-            .any(|operation| operation.as_str() == Some("set"))
-            .then_some(kind)
+        self.has_set_operation().then_some(kind)
     }
 
     fn projection(&self, config: &JiraCustomFieldsConfig) -> Value {
-        let (standard_type, standard_input) = match self.id {
+        let (mut standard_type, mut broker_input) = match self.id {
             "project" if self.same_key() => (Some("project"), Some("project")),
             "issuetype" if self.same_key() => (Some("issueType"), Some("issueTypeId")),
             "summary" if self.same_key() => (Some("text"), Some("summary")),
@@ -501,32 +608,20 @@ impl Field<'_> {
             _ => (None, None),
         };
         let kind = self.custom_kind();
-        let mut broker_input = standard_input;
-        let mut choice_metadata = None;
-        let mut choices_usable = true;
-        if matches!(kind, Some(FieldType::Option)) {
-            let choices = options(self.value);
-            choices_usable = choices.as_ref().is_some_and(|choices| !choices.is_empty());
-            choice_metadata = Some(match choices {
-                Some(choices) => {
-                    let status = if choices.len() > CHOICE_LIMIT {
-                        "truncated"
-                    } else {
-                        "complete"
-                    };
-                    let choices: Vec<_> = choices
-                        .into_iter()
-                        .take(CHOICE_LIMIT)
-                        .map(
-                            |choice| json!({"id": choice.id, "label": clipped_label(choice.label)}),
-                        )
-                        .collect();
-                    (choices, status)
-                }
-                None => (vec![], "unavailable"),
-            });
-        }
-        if choices_usable
+        let standard = standard::FIELDS
+            .into_iter()
+            .find(|field| field.matches(self));
+        let choices = standard
+            .filter(|field| field.has_choices())
+            .map(|field| field.choices(self.value))
+            .or_else(|| matches!(kind, Some(FieldType::Option)).then(|| options(self.value)));
+        let choices_usable = choices
+            .as_ref()
+            .is_none_or(|choices| choices.as_ref().is_some_and(|choices| !choices.is_empty()));
+        if let Some(field) = standard {
+            standard_type = Some(field.result_type());
+            broker_input = (choices_usable && self.has_set_operation()).then_some(field.input);
+        } else if choices_usable
             && self.writable_kind().is_some()
             && config
                 .create_allowed_field_ids
@@ -543,7 +638,25 @@ impl Field<'_> {
             "hasDefaultValue": self.value.get("hasDefaultValue").and_then(Value::as_bool),
             "brokerInput": broker_input,
         });
-        if let Some((choices, status)) = choice_metadata {
+        if let Some(choices) = choices {
+            let (choices, status) = match choices {
+                Some(choices) => {
+                    let status = if choices.len() > CHOICE_LIMIT {
+                        "truncated"
+                    } else {
+                        "complete"
+                    };
+                    let choices: Vec<_> = choices
+                        .into_iter()
+                        .take(CHOICE_LIMIT)
+                        .map(
+                            |choice| json!({"id": choice.id, "label": clipped_label(choice.label)}),
+                        )
+                        .collect();
+                    (choices, status)
+                }
+                None => (vec![], "unavailable"),
+            };
             row["options"] = json!(choices);
             row["optionsStatus"] = json!(status);
         }
@@ -574,13 +687,22 @@ impl Field<'_> {
     }
 }
 
-pub(super) fn create_validation_message(response: &Value) -> String {
+pub(super) fn create_validation_message(response: &Value, submitted_fields: &Value) -> String {
     const GENERIC: &str = "issue create inputs were invalid";
     let Some(errors) = response.get("errors").and_then(Value::as_object) else {
         return GENERIC.to_string();
     };
+    let includes_standard_fields = standard::FIELDS
+        .iter()
+        .any(|field| submitted_fields.get(field.id).is_some());
     let mut fields: Vec<&str> = ["summary", "description"]
         .into_iter()
+        .chain(
+            standard::FIELDS
+                .into_iter()
+                .filter(|_| includes_standard_fields)
+                .map(|field| field.id),
+        )
         .filter(|key| errors.contains_key(*key))
         .collect();
     let mut custom_ids: Vec<_> = errors
@@ -687,11 +809,11 @@ impl JiraProvider {
         matching_project(&response.value, project, expected_id)
     }
 
-    async fn preflight_custom_fields(
+    async fn preflight_additional_fields(
         &self,
         project_id: u64,
         type_id: &str,
-        fields: &[CustomField],
+        fields: &AdditionalFields,
         credential: &AtlassianCredential,
     ) -> Result<(), ProviderError> {
         let mut seen = BTreeSet::new();
@@ -716,15 +838,29 @@ impl JiraProvider {
                 if !seen.insert(row.id.to_string()) {
                     return Err(page_protocol());
                 }
-                if let Some(submitted) = fields.iter().find(|field| field.id == row.id) {
+                if let Some(submitted) = fields.standard.iter().find(|field| field.id() == row.id) {
+                    submitted.verify(&row)?;
+                    validated += 1;
+                } else if let Some(submitted) =
+                    fields.custom.iter().find(|field| field.id == row.id)
+                {
                     row.verify_value(&submitted.value)?;
                     validated += 1;
                 }
             }
-            if validated == fields.len() {
+            if validated == fields.standard.len() + fields.custom.len() {
                 return Ok(());
             }
             let Some(next) = page.next else {
+                if fields
+                    .standard
+                    .iter()
+                    .any(|field| !seen.contains(field.id()))
+                {
+                    return Err(invalid(
+                        "a submitted standard field is absent from the Jira create metadata",
+                    ));
+                }
                 return Err(invalid(
                     "a submitted custom field is absent from the Jira create metadata",
                 ));
@@ -740,7 +876,6 @@ impl JiraProvider {
         &self,
         request: ProviderInvocation,
         issue: IssueCreateInputs,
-        custom_fields: Vec<CustomField>,
         attribution: Option<Value>,
         credential: &AtlassianCredential,
     ) -> Result<ProviderResult, ProviderError> {
@@ -749,37 +884,45 @@ impl JiraProvider {
         let project_id = self
             .confirm_create_field_project(&project, None, "issue.create", credential)
             .await?;
-        let create = JiraIssueCreateWithFieldsRequest {
+        self.preflight_additional_fields(
             project_id,
-            issue,
-            custom_fields,
-        };
-        self.preflight_custom_fields(
-            project_id,
-            &create.issue.issue_type_id,
-            &create.custom_fields,
+            &issue.issue_type_id,
+            &issue.additional_fields,
             credential,
         )
         .await?;
         self.confirm_create_field_project(&project, Some(project_id), "issue.create", credential)
             .await?;
-
-        let custom_field_ids: Vec<_> = create
-            .custom_fields
+        let custom_field_ids: Vec<_> = issue
+            .additional_fields
+            .custom
             .iter()
             .map(|field| field.id.clone())
+            .collect();
+        let standard_field_ids: Vec<_> = issue
+            .additional_fields
+            .standard
+            .iter()
+            .map(standard::Selection::id)
             .collect();
         let mut audit = json!({
             "provider": "jira",
             "operation": "issue.create",
             "project": project,
-            "issueTypeId": create.issue.issue_type_id,
-            "customFieldIds": custom_field_ids,
-            "customFieldCount": custom_field_ids.len(),
-            "descriptionProvided": create.issue.description.is_some(),
+            "issueTypeId": issue.issue_type_id,
+            "descriptionProvided": issue.description.is_some(),
             "credentialMode": request.credential_mode(),
             "egressProxy": self.backend.egress_proxy_audit(credential),
         });
+        if !custom_field_ids.is_empty() {
+            audit["customFieldIds"] = json!(custom_field_ids);
+            audit["customFieldCount"] = json!(custom_field_ids.len());
+        }
+        if !standard_field_ids.is_empty() {
+            audit["standardFieldIds"] = json!(standard_field_ids);
+            audit["standardFieldCount"] = json!(standard_field_ids.len());
+        }
+        let create = JiraIssueCreateWithFieldsRequest { project_id, issue };
         merge_attribution_audit(&mut audit, attribution);
         merge_content_write_audit(&mut audit, create.issue.content_audit.as_ref());
         let write = JiraWrite::new(json!({"project": project}));
@@ -853,11 +996,16 @@ impl JiraProvider {
                 .with_object_ids(locators.clone())
                 .with_upstream(Some(status), Some(elapsed_ms(started)))
         })?;
-        let result = json!({
+        let mut result = json!({
             "operation": "issue.create",
             "issue": issue_view_result(&readback, &self.config),
-            "customFieldIds": custom_field_ids,
         });
+        if !custom_field_ids.is_empty() {
+            result["customFieldIds"] = json!(custom_field_ids);
+        }
+        if !standard_field_ids.is_empty() {
+            result["standardFieldIds"] = json!(standard_field_ids);
+        }
         enforce_result_size(&result, self.limits.max_upstream_response_bytes).map_err(|error| {
             error
                 .with_mutation_receipt(MutationReceipt::applied())
@@ -913,8 +1061,8 @@ mod tests {
                 {"fieldId": "customfield_10003", "value": {"optionId": "10114"}}
             ]
         });
-        let mut issue = parse_issue_create_inputs(&inputs, &crate::tests::jira_config()).unwrap();
-        let custom_fields = issue.custom_fields.take().unwrap();
+        let issue = parse_issue_create_inputs(&inputs, &crate::tests::jira_config()).unwrap();
+        let custom_fields = &issue.additional_fields.custom;
         let upstream = json!({"fields": [
             {"fieldId": "customfield_10001", "key": "customfield_10001", "required": true,
              "name": "Text", "operations": ["set"], "schema": {"type": "string",
@@ -935,7 +1083,7 @@ mod tests {
             },
         )
         .unwrap();
-        for (metadata, submitted) in page.fields.iter().zip(&custom_fields) {
+        for (metadata, submitted) in page.fields.iter().zip(custom_fields) {
             metadata.verify_value(&submitted.value).unwrap();
         }
         for (metadata, wrong_index) in page.fields.iter().zip([1, 0, 0]) {
@@ -950,7 +1098,6 @@ mod tests {
         let request = JiraIssueCreateWithFieldsRequest {
             project_id: 77,
             issue,
-            custom_fields,
         };
         assert_eq!(
             request.body(),

@@ -16,6 +16,7 @@ agent-access-atlassian = { path = "../agent-access-atlassian" }
 agent-access-content = { path = "../agent-access-content" }
 agent-access-provider = { path = "../agent-access-provider" }
 async-trait.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true

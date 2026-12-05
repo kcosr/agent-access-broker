@@ -15,6 +15,23 @@ const FIELD: &str = "customfield_10421";
 const OPTION_ID: &str = "84001234567890";
 const OPTION_LABEL: &str = "Private fixture option label";
 const SUMMARY: &str = "Synthetic issue from create field discovery";
+const DESCRIPTION_ADF: &str = r#"{"type":"doc","version":1,"content":[{"type":"paragraph","content":[{"type":"text","text":"Fixture description"}]}]}"#;
+const PRIORITY_ID: &str = "3";
+const LABELS: [&str; 2] = ["fixture-billing", "fixture-triage"];
+const ASSIGNEE_ID: &str = "712020:12345678-1234-1234-1234-123456789abc";
+const DUE_DATE: &str = "2027-01-15";
+const COMPONENT_IDS: [&str; 2] = ["41001", "41021"];
+const AFFECTED_VERSION_IDS: [&str; 2] = ["51010", "51011"];
+const FIX_VERSION_IDS: [&str; 2] = ["51012", "51013"];
+const STANDARD_FIELD_IDS: [&str; 7] = [
+    "priority",
+    "labels",
+    "assignee",
+    "duedate",
+    "components",
+    "versions",
+    "fixVersions",
+];
 
 async fn mount(server: &MockServer) {
     let created_issue = json!({"id":"20001","key":"PROJ-9","fields":{
@@ -45,25 +62,70 @@ async fn mount(server: &MockServer) {
             .mount(server)
             .await;
     }
+    let components: Vec<_> = (41001..=41021)
+        .map(|id| json!({"id":id.to_string(),"name":format!("Fixture component {id}")}))
+        .collect();
+    let metadata = json!([
+        {
+            "fieldId":FIELD,"key":FIELD,"name":"Customer impact",
+            "schema":{"type":"option",
+                "custom":"com.atlassian.jira.plugin.system.customfieldtypes:select",
+                "customId":10421},
+            "operations":["set"],"required":true,"hasDefaultValue":false,
+            "allowedValues":[{"id":OPTION_ID,"value":OPTION_LABEL,"disabled":false}]
+        },
+        {
+            "fieldId":"priority","key":"priority","name":"Priority",
+            "schema":{"type":"priority","system":"priority"},"operations":["set"],"required":false,
+            "allowedValues":[{"id":PRIORITY_ID,"name":"Fixture priority"}]
+        },
+        {
+            "fieldId":"labels","key":"labels","name":"Labels",
+            "schema":{"type":"array","items":"string","system":"labels"},
+            "operations":["set"],"required":false
+        },
+        {
+            "fieldId":"assignee","key":"assignee","name":"Assignee",
+            "schema":{"type":"user","system":"assignee"},"operations":["set"],"required":false
+        },
+        {
+            "fieldId":"duedate","key":"duedate","name":"Due date",
+            "schema":{"type":"date","system":"duedate"},"operations":["set"],"required":false
+        },
+        {
+            "fieldId":"components","key":"components","name":"Components",
+            "schema":{"type":"array","items":"component","system":"components"},
+            "operations":["set"],"required":false,"allowedValues":components
+        },
+        {
+            "fieldId":"versions","key":"versions","name":"Affected versions",
+            "schema":{"type":"array","items":"version","system":"versions"},
+            "operations":["set"],"required":false,"allowedValues":[
+                {"id":AFFECTED_VERSION_IDS[0],"name":"Fixture released version","released":true},
+                {"id":AFFECTED_VERSION_IDS[1],"name":"Fixture affected version","archived":false},
+                {"id":"51014","name":"Fixture archived version","archived":true}
+            ]
+        },
+        {
+            "fieldId":"fixVersions","key":"fixVersions","name":"Fix versions",
+            "schema":{"type":"array","items":"version","system":"fixVersions"},
+            "operations":["set"],"required":false,"allowedValues":[
+                {"id":FIX_VERSION_IDS[0],"name":"Fixture fix version"},
+                {"id":FIX_VERSION_IDS[1],"name":"Fixture next fix version"}
+            ]
+        }
+    ]);
     Mock::given(method("GET"))
         .and(path(format!(
             "{API}/issue/createmeta/10001/issuetypes/10003"
         )))
-        .respond_with(|request: &Request| {
+        .respond_with(move |request: &Request| {
             let query: BTreeMap<_, _> = request.url.query_pairs().collect();
             let max_results = query["maxResults"].parse::<u32>().unwrap();
             assert_eq!(query["startAt"], "0");
-            assert!(matches!(max_results, 1 | 50));
+            assert!(matches!(max_results, 8 | 50));
             ResponseTemplate::new(200).set_body_json(json!({
-                "startAt":0,"maxResults":max_results,"total":1,
-                "fields":[{
-                    "fieldId":FIELD,"key":FIELD,"name":"Customer impact",
-                    "schema":{"type":"option",
-                        "custom":"com.atlassian.jira.plugin.system.customfieldtypes:select",
-                        "customId":10421},
-                    "operations":["set"],"required":true,"hasDefaultValue":false,
-                    "allowedValues":[{"id":OPTION_ID,"value":OPTION_LABEL,"disabled":false}]
-                }]
+                "startAt":0,"maxResults":max_results,"total":8,"fields":metadata
             }))
         })
         .mount(server)
@@ -136,12 +198,15 @@ async fn start(server: &MockServer, read_only: bool) -> (RunningBroker, String) 
 }
 
 fn read_inputs() -> Value {
-    json!({"project":"PROJ","issueTypeId":"10003","maxResults":1})
+    json!({"project":"PROJ","issueTypeId":"10003","maxResults":8})
 }
 
 fn write_inputs() -> Value {
     json!({
         "project":"PROJ","issueTypeId":"10003","summary":SUMMARY,
+        "priorityId":PRIORITY_ID,"labels":LABELS,"assigneeAccountId":ASSIGNEE_ID,"dueDate":DUE_DATE,
+        "componentIds":COMPONENT_IDS,"affectedVersionIds":AFFECTED_VERSION_IDS,"fixVersionIds":FIX_VERSION_IDS,
+        "contentFormat":"adf","content":serde_json::from_str::<Value>(DESCRIPTION_ADF).unwrap(),
         "customFields":[{"fieldId":FIELD,"value":{"optionId":OPTION_ID}}]
     })
 }
@@ -164,15 +229,43 @@ fn assert_read(envelope: &Value) {
     assert_eq!(envelope["decision"], "allow", "{envelope}");
     let result = &envelope["result"];
     assert_eq!(result["operation"], READ);
-    assert_eq!(result["count"], 1);
+    assert_eq!(result["count"], 8);
     assert_eq!(result["isLast"], true);
+    let fields = result["fields"].as_array().unwrap();
     assert_eq!(
-        result["fields"],
-        json!([{
+        fields[0],
+        json!({
             "id":FIELD,"name":"Customer impact","type":"option",
             "required":true,"hasDefaultValue":false,"brokerInput":"customFields",
             "options":[{"id":OPTION_ID,"label":OPTION_LABEL}],"optionsStatus":"complete"
-        }])
+        })
+    );
+    for (field, (id, kind, input)) in fields[1..].iter().zip([
+        ("priority", "priority", "priorityId"),
+        ("labels", "labels", "labels"),
+        ("assignee", "user", "assigneeAccountId"),
+        ("duedate", "date", "dueDate"),
+        ("components", "component", "componentIds"),
+        ("versions", "version", "affectedVersionIds"),
+        ("fixVersions", "version", "fixVersionIds"),
+    ]) {
+        assert_eq!(field["id"], id);
+        assert_eq!(field["type"], kind);
+        assert_eq!(field["brokerInput"], input);
+    }
+    assert_eq!(
+        fields[1]["options"],
+        json!([{"id":PRIORITY_ID,"label":"Fixture priority"}])
+    );
+    assert_eq!(fields[5]["optionsStatus"], "truncated");
+    assert_eq!(fields[5]["options"].as_array().unwrap().len(), 20);
+    assert_eq!(fields[5]["options"][19]["id"], "41020");
+    assert_eq!(
+        fields[6]["options"],
+        json!([
+            {"id":AFFECTED_VERSION_IDS[0],"label":"Fixture released version"},
+            {"id":AFFECTED_VERSION_IDS[1],"label":"Fixture affected version"}
+        ])
     );
 }
 
@@ -189,6 +282,7 @@ fn assert_write(envelope: &Value) {
     assert_create(envelope);
     let result = &envelope["result"];
     assert_eq!(result["customFieldIds"], json!([FIELD]));
+    assert_eq!(result["standardFieldIds"], json!(STANDARD_FIELD_IDS));
     assert!(!result.to_string().contains(OPTION_ID));
 }
 
@@ -211,6 +305,17 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         write_spec["inputSchema"]["properties"]["customFields"]["type"],
         "array"
     );
+    for (field, kind) in [
+        ("priorityId", "string"),
+        ("labels", "array"),
+        ("assigneeAccountId", "string"),
+        ("dueDate", "string"),
+        ("componentIds", "array"),
+        ("affectedVersionIds", "array"),
+        ("fixVersionIds", "array"),
+    ] {
+        assert_eq!(write_spec["inputSchema"]["properties"][field]["type"], kind);
+    }
     assert_eq!(
         write_spec["inputSchema"]["required"],
         json!(["project", "issueTypeId", "summary"])
@@ -229,7 +334,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
             "--issue-type-id",
             "10003",
             "--max-results",
-            "1",
+            "8",
         ],
     ));
     assert_read(&send(&broker, "jira", READ, &read_inputs()));
@@ -249,6 +354,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     let plain = run(&broker, &create);
     assert_create(&plain);
     assert!(plain["result"].get("customFieldIds").is_none());
+    assert!(plain["result"].get("standardFieldIds").is_none());
     let after_plain = server.received_requests().await.unwrap();
     let [post, readback] = &after_plain[before_plain..] else {
         panic!("ordinary create should only send the create and readback requests");
@@ -267,7 +373,30 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     let fields = broker.directory().join("create-fields.json");
     std::fs::write(&fields, write_inputs()["customFields"].to_string()).unwrap();
     let mut create_with_fields = create.to_vec();
-    create_with_fields.extend(["--custom-fields-file", fields.to_str().unwrap()]);
+    create_with_fields.extend([
+        "--custom-fields-file",
+        fields.to_str().unwrap(),
+        "--priority-id",
+        PRIORITY_ID,
+        "--assignee-account-id",
+        ASSIGNEE_ID,
+        "--due-date",
+        DUE_DATE,
+        "--content-format",
+        "adf",
+        "--content",
+        DESCRIPTION_ADF,
+    ]);
+    for (flag, values) in [
+        ("--label", LABELS),
+        ("--component-id", COMPONENT_IDS),
+        ("--affected-version-id", AFFECTED_VERSION_IDS),
+        ("--fix-version-id", FIX_VERSION_IDS),
+    ] {
+        for value in values {
+            create_with_fields.extend([flag, value]);
+        }
+    }
     assert_write(&run(&broker, &create_with_fields));
     assert_write(&send(&broker, "jira", WRITE, &write_inputs()));
 
@@ -324,7 +453,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     for (action, inputs) in [
         (
             READ,
-            json!({"project":"OPS","issueTypeId":"10003","maxResults":1}),
+            json!({"project":"OPS","issueTypeId":"10003","maxResults":8}),
         ),
         (WRITE, wrong_project),
     ] {
@@ -340,7 +469,13 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         .filter(|request| request.method.as_str() == "POST");
     let expected = json!({"fields":{
         "project":{"id":"10001"},"issuetype":{"id":"10003"},
-        "summary":SUMMARY,(FIELD):{"id":OPTION_ID}
+        "summary":SUMMARY,"description":serde_json::from_str::<Value>(DESCRIPTION_ADF).unwrap(),
+        "priority":{"id":PRIORITY_ID},"labels":LABELS,
+        "assignee":{"id":ASSIGNEE_ID},"duedate":DUE_DATE,
+        "components":COMPONENT_IDS.map(|id| json!({"id":id})),
+        "versions":AFFECTED_VERSION_IDS.map(|id| json!({"id":id})),
+        "fixVersions":FIX_VERSION_IDS.map(|id| json!({"id":id})),
+        (FIELD):{"id":OPTION_ID}
     }});
     let mut writes = 0;
     for post in posts {
@@ -355,7 +490,22 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     }));
     let audit = broker.audit().unwrap().text();
     assert!(audit.contains(READ) && audit.contains(WRITE));
-    assert!(!audit.contains(OPTION_ID) && !audit.contains(OPTION_LABEL));
+    for value in [
+        OPTION_ID,
+        OPTION_LABEL,
+        ASSIGNEE_ID,
+        DUE_DATE,
+        LABELS[0],
+        COMPONENT_IDS[1],
+        AFFECTED_VERSION_IDS[0],
+        FIX_VERSION_IDS[0],
+        "Fixture description",
+    ] {
+        assert!(
+            !audit.contains(value),
+            "audit exposed a submitted value or option label"
+        );
+    }
     stdio.finish().await;
     http.close().await;
     stop(broker).await;

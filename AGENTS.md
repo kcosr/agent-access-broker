@@ -1281,7 +1281,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `backend.rs` wire seam and HTTP client, `custom_fields.rs` issue-view custom-field projection and validation,
   `custom_field.rs` acknowledgement-only writes to one operator-allowlisted custom field,
   `create_fields.rs` project-and-type metadata discovery and typed create with
-  approved custom fields,
+  standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
   `issue_view_context.rs` standard context and guarded hierarchy projection,
   `jql.rs` search and JQL parser, `config.rs`, `present.rs`). Detailed context,
@@ -1296,11 +1296,17 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   Return a value-free acknowledgement without reading the field. Preserve write
   uncertainty receipts; never audit field values or raw Jira validation errors.
   Optional custom fields on `issue.create` have an empty-by-default allowlist,
-  checked after Broker authorization and before upstream requests. Use the selected
-  execution credential and confirmed numeric project ID for bounded preflight
-  and creation, with a project-key recheck by ID. Keep preflight denials free
-  of POSTs, known Jira rejects value-free, and unverified response IDs out of
-  safe reconciliation locators.
+  checked after Broker authorization and before upstream requests. The
+  existing create grant covers supported standard fields. Match their exact
+  Jira system schema and observed `set` operation. Use the full bounded
+  `id` and `name` choice lists and exclude archived versions. Reject
+  malformed archive flags. Use one bounded preflight with the selected
+  execution credential and confirmed numeric project ID for both field
+  families. Apply the combined serialized field cap before upstream work,
+  recheck the project by ID, and send one create POST after preflight succeeds.
+  End a denied preflight before any mutation. Audit records field IDs and
+  counts. Keep known Jira rejects value-free and unverified response IDs out
+  of safe reconciliation locators.
   Transition discovery and apply use the selected execution credential and the
   confirmed immutable issue ID. Apply rechecks its own credential's transition
   availability and destination; only resolution is a supported submitted field.
