@@ -2113,7 +2113,7 @@ pub(crate) async fn admin_principal_credential_targets(
             if entitled.is_empty() {
                 return None;
             }
-            connections::target(runtime, &connection, identity.principal_kind, &entitled)
+            connections::target(runtime, &connection, &identity, &entitled)
         })
         .collect::<Vec<_>>();
     management_success_response(&context, operation, target, json!(targets)).await

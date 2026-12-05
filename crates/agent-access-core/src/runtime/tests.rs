@@ -6881,6 +6881,125 @@ fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
     assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
 }
 
+fn cloudbees_job_verification_runtime() -> BrokerRuntime {
+    let mut config = base_fake_config();
+    config.identity = static_identity_config(
+        "required",
+        &write_temp_secret("agent-one-token"),
+        "agent-one",
+        vec!["agents".into()],
+    );
+    let store_path = write_temp_secret(r#"{"credentials":[]}"#);
+    config.credentials.per_user.insert(
+        "cloudbees_ci".into(),
+        fake_per_user_credential(store_path.to_str().unwrap()),
+    );
+    config
+        .providers
+        .insert(agent_access_cloudbees_ci::CloudbeesCiProviderConfig {
+            listing: Default::default(),
+            max_log_scan_bytes: 16 * 1024 * 1024,
+            controllers: ["team-ci", "restricted-ci"]
+                .into_iter()
+                .map(|alias| {
+                    (
+                        alias.into(),
+                        agent_access_cloudbees_ci::CloudbeesCiControllerConfig {
+                            base_url: format!("https://ci.example.test/{alias}/"),
+                            web_base_url: None,
+                        },
+                    )
+                })
+                .collect(),
+            egress_proxy: None,
+            allowed_upstream_hosts: vec!["https://ci.example.test/**".into()],
+        });
+    config.execution_context = Some(crate::ExecutionContextConfig {
+        allowed_values: vec!["default".into(), "builds".into()],
+        default_context: Some("default".into()),
+    });
+    let resource = |id: &str, selector| ResourceDefinition {
+        id: id.into(),
+        display_name: None,
+        browser_url: None,
+        resource_type: agent_access_cloudbees_ci::CLOUDBEES_CI_JOB_RESOURCE
+            .id()
+            .clone(),
+        selector,
+        allowed_execution_contexts: vec!["builds".into()],
+        enabled: true,
+    };
+    config.policy.resources = vec![
+        resource("all-jobs", ResourceSelector::All),
+        resource(
+            "restricted-jobs",
+            ResourceSelector::Namespace {
+                value: "restricted-ci".into(),
+            },
+        ),
+    ];
+    config.policy.resource_groups = vec![ResourceGroupDefinition {
+        id: "visible-jobs".into(),
+        name: "Visible jobs".into(),
+        included_resource_ids: vec!["all-jobs".into()],
+        excluded_resource_ids: vec!["restricted-jobs".into()],
+    }];
+    let mut grant =
+        lookup_trace_grant_for_service("cloudbees_ci", "job.view", "per_user", None, &[]);
+    grant
+        .resources
+        .resource_group_ids
+        .push("visible-jobs".into());
+    grant.execution_contexts = Some(vec!["builds".into()]);
+    config.policy.grants = vec![grant];
+    BrokerRuntime::new(config).unwrap()
+}
+
+#[test]
+fn job_verification_controllers_include_nondefault_grants_and_respect_namespace_exclusions() {
+    let runtime = cloudbees_job_verification_runtime();
+    let identity = agent_one_identity();
+    assert_eq!(
+        runtime.job_verification_controllers("cloudbees_ci", &identity),
+        Some(vec!["team-ci".into()])
+    );
+    runtime
+        .preflight_job_credential_verification(
+            "cloudbees_ci",
+            &identity,
+            "team-ci",
+            "payments/build",
+        )
+        .unwrap();
+    let excluded = runtime
+        .preflight_job_credential_verification(
+            "cloudbees_ci",
+            &identity,
+            "restricted-ci",
+            "payments/build",
+        )
+        .unwrap_err();
+    assert_eq!(excluded.reason_code(), ReasonCode::ServiceActionDenied);
+}
+
+#[test]
+fn job_verification_refuses_unconfigured_controllers_reached_by_all_jobs_grant() {
+    let runtime = cloudbees_job_verification_runtime();
+    let error = runtime
+        .preflight_job_credential_verification(
+            "cloudbees_ci",
+            &agent_one_identity(),
+            "missing-ci",
+            "payments/build",
+        )
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+    assert_eq!(
+        error.message,
+        "controller is not configured for this service"
+    );
+}
+
 #[tokio::test]
 async fn gateway_operation_requires_classified_required_scopes_before_credentials() {
     let identity_token_path = write_temp_secret("agent-one-token");

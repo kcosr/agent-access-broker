@@ -5,7 +5,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { portalDist } from "./support/binaries";
-import type { AdminOAuthConnectionTarget } from "../src/types";
+import type { AdminOAuthConnectionTarget, ConnectionCredential, CredentialConnection, CredentialTarget, OAuthConnectionTarget } from "../src/types";
 
 // Deterministic browser contract for the one Credentials list: one row per
 // credential connection naming the entitled services it serves, one row per
@@ -71,20 +71,22 @@ test.afterAll(async () => {
 
 /**
  * What the mocked Broker lists: the signed-in user's credentials and targets,
- * and the service account `bot`'s. `onPut` sees each token save, by path and
- * body, so a fixture can store it.
+ * and the service account `bot`'s. Save and verify callbacks update a
+ * fixture's credential state.
  */
 type Lists = {
   credentials: unknown;
   targets: unknown[];
   botCredentials: unknown;
   botTargets: unknown[];
+  ownOAuth?: OAuthConnectionTarget[];
   adminOAuth?: AdminOAuthConnectionTarget[];
   adminCredentials?: unknown;
   oauthUnavailable?: boolean;
   disconnectFailure?: boolean;
   principalDisabled?: boolean;
   onPut?: (pathname: string, body: { profile: string; secret: Record<string, string> }) => void;
+  onVerify?: () => ConnectionCredential;
 };
 
 /**
@@ -112,7 +114,8 @@ async function fixture(page: Page, role: "user" | "admin" | "auditor" = "user", 
     else if (pathname === "/v1/tokens/options") result = { policyGeneration: 1, agentTokenIssuancePolicy: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }] }, executionContexts: ["default"], services: [], resources: [], resourceGroups: [] };
     else if (pathname === "/v1/credentials/targets") result = lists.targets;
     else if (pathname === "/v1/credentials") result = lists.credentials;
-    else if (pathname === "/v1/oauth/connections") result = oauthConnections;
+    else if (pathname === "/v1/oauth/connections") result = lists.ownOAuth ?? oauthConnections;
+    else if (lists.onVerify && request.method() === "POST" && pathname.endsWith("/verify")) result = lists.onVerify();
     else if (pathname === "/v1/credentials/connections/gitlab/verify") result = { ...token, probeService: "gitlab_git" };
     else if (pathname === `/v1/credentials/retained/${retained.credentialId}`) result = retained;
     else if (pathname === "/v1/oauth/connections/google") result = { disconnected: true, remoteRevocation: "revoked" };
@@ -194,6 +197,61 @@ const row = (page: Page, name: string) => list(page).getByRole("row").filter({ h
 /** A row's Status cell, its first data cell (the connection name is the row header). */
 const statusCell = (page: Page, name: string) => row(page, name).getByRole("cell").first();
 
+function cloudbeesCredentialFixture(controllers: string[], ownerPrincipal = "viewer") {
+  const target: CredentialTarget = {
+    connection: "builds",
+    displayName: "CloudBees CI",
+    consumers: [{
+      service: "cloudbees_ci",
+      displayName: "CloudBees CI",
+      credentialVerificationSupported: true,
+      credentialVerificationInputs: ["controller", "job"],
+      credentialVerificationControllers: controllers
+    }],
+    otherConsumers: 0,
+    tokenProfiles: [{
+      profile: "cloudbees-ci-api-token",
+      label: null,
+      credentialKind: "basic_api_token",
+      inputSchema: {
+        connection: "builds",
+        profile: "cloudbees-ci-api-token",
+        credentialKind: "basic_api_token",
+        fields: [
+          { name: "username", required: true, secret: false, prompt: "CloudBees username", inputMethods: ["prompt"] },
+          { name: "token", required: true, secret: true, prompt: "CloudBees API token", inputMethods: ["prompt"] }
+        ]
+      }
+    }]
+  };
+  const credential: ConnectionCredential = {
+    ...stamp,
+    credentialId: "credential-cloudbees",
+    connection: target.connection,
+    ownerPrincipal,
+    ownerKind: "user",
+    profile: "cloudbees-ci-api-token",
+    label: null,
+    credentialKind: "basic_api_token",
+    metadata: {},
+    status: "active",
+    verificationStatus: "not_verified"
+  };
+  const connection: CredentialConnection = { ...target, method: "token", registration: null, remoteRevocation: null, credential };
+  const credentials = { connections: [connection], retained: [] };
+  function onVerify() {
+    connection.credential = {
+      ...credential,
+      verificationStatus: "upstream_verified",
+      lastVerificationAttemptAt: stamp.updatedAt,
+      lastVerifiedAt: stamp.updatedAt,
+      probeService: "cloudbees_ci"
+    };
+    return connection.credential;
+  }
+  return { target, credential, connection, credentials, onVerify };
+}
+
 test("one row per connection names the services it serves and verifies through a Git service", async ({ page }, testInfo) => {
   const { writes, errors } = await fixture(page);
   await expect(page.getByRole("main", { name: "Credentials" })).toBeVisible();
@@ -220,6 +278,96 @@ test("one row per connection names the services it serves and verifies through a
   await expect.poll(() => writes.find((write) => write.request === "PUT /v1/credentials/connections/gitlab")?.body).toEqual({ profile: "gitlab-access-token", secret: { token: "synthetic-gitlab-token" }, metadata: {} });
   expect(errors).toEqual([]);
 });
+
+test("CloudBees saves offline and verifies an exact job on a selected controller", async ({ page }) => {
+  const cloudbees = cloudbeesCredentialFixture(["release-ci", "team-ci"]);
+  cloudbees.connection.credential = null;
+  const { writes, errors } = await fixture(page, "user", "/ui/credentials", {
+    credentials: cloudbees.credentials,
+    targets: [cloudbees.target],
+    botCredentials,
+    botTargets: [],
+    ownOAuth: [],
+    onPut: () => { cloudbees.connection.credential = cloudbees.credential; },
+    onVerify: cloudbees.onVerify
+  });
+  const ci = row(page, "CloudBees CI");
+  await ci.getByRole("link", { name: "CloudBees CI", exact: true }).click();
+  const drawer = page.getByRole("complementary", { name: "CloudBees CI credential", exact: true });
+  const check = drawer.getByRole("region", { name: "Verify job access", exact: true });
+  await expect(check).toHaveCount(0);
+  await drawer.getByLabel("CloudBees username", { exact: true }).fill("viewer");
+  await drawer.getByLabel("CloudBees API token", { exact: true }).fill("synthetic-cloudbees-token");
+  await drawer.getByRole("button", { name: "Save credential", exact: true }).click();
+  await expect(ci).toContainText("Not verified");
+  expect(writes).toEqual([{
+    request: "PUT /v1/credentials/connections/builds",
+    body: { profile: "cloudbees-ci-api-token", secret: { username: "viewer", token: "synthetic-cloudbees-token" }, metadata: {} }
+  }]);
+  const attention = page.getByRole("group", { name: "Credential status", exact: true }).getByRole("button", { name: /^Needs attention/ });
+  await expect(attention).toContainText("1");
+  await expect(drawer.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
+  const controller = check.getByRole("combobox", { name: "Controller", exact: true });
+  await expect(controller).toHaveValue("");
+  await expect(controller.locator("option")).toHaveText(["Select a controller", "release-ci", "team-ci"]);
+  const verify = check.getByRole("button", { name: "Verify job access", exact: true });
+  const job = "payments/feature%2FBranch";
+  await check.getByRole("textbox", { name: "Job path", exact: true }).fill(`  ${job}  `);
+  await expect(verify).toBeDisabled();
+  await controller.selectOption("team-ci");
+  await verify.click();
+  await expect.poll(() => writes.at(-1)).toEqual({
+    request: "POST /v1/credentials/connections/builds/verify",
+    body: { service: "cloudbees_ci", controller: "team-ci", job }
+  });
+  await expect(page.getByText("Job access verified", { exact: true })).toBeVisible();
+  await expect(ci).toContainText("Upstream verified");
+  await expect(attention).toContainText("0");
+  expect(errors).toEqual([]);
+});
+
+test("CloudBees does not offer verification when the owner has no eligible controller", async ({ page }) => {
+  const cloudbees = cloudbeesCredentialFixture([]);
+  const { writes } = await fixture(page, "user", "/ui/credentials", {
+    credentials: cloudbees.credentials, targets: [cloudbees.target], botCredentials, botTargets: [], ownOAuth: []
+  });
+  await row(page, "CloudBees CI").getByRole("link", { name: "CloudBees CI", exact: true }).click();
+  const drawer = page.getByRole("complementary", { name: "CloudBees CI credential", exact: true });
+  await expect(drawer.getByRole("button", { name: /^Verify/ })).toHaveCount(0);
+  await expect(drawer.getByText("Not verified", { exact: true })).toHaveClass(/\bwb-tone-neutral\b/);
+  await expect(drawer.getByRole("button", { name: "Replace credential", exact: true })).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+for (const role of ["admin", "auditor"] as const) {
+  test(`CloudBees job verification respects ${role} access to the owner's credential`, async ({ page }) => {
+    const cloudbees = cloudbeesCredentialFixture(["team-ci"], "morgan");
+    const { writes, errors } = await fixture(page, role, "/ui/admin/principals/morgan/credentials", {
+      credentials, targets: [target], botCredentials, botTargets: [],
+      adminCredentials: cloudbees.credentials, adminOAuth: [], onVerify: cloudbees.onVerify
+    });
+    const ci = row(page, "CloudBees CI");
+    await ci.getByRole("link", { name: "CloudBees CI", exact: true }).click();
+    const drawer = page.getByRole("complementary", { name: "CloudBees CI credential", exact: true });
+    const check = drawer.getByRole("region", { name: "Verify job access", exact: true });
+    if (role === "auditor") {
+      await expect(check).toHaveCount(0);
+      expect(writes).toEqual([]);
+    } else {
+      await expect(check.getByRole("combobox", { name: "Controller", exact: true })).toHaveValue("team-ci");
+      const verify = check.getByRole("button", { name: "Verify job access", exact: true });
+      await expect(verify).toBeDisabled();
+      await check.getByRole("textbox", { name: "Job path", exact: true }).fill("payments/build-api");
+      await verify.click();
+      await expect.poll(() => writes.at(-1)).toEqual({
+        request: "POST /v1/admin/principals/morgan/credentials/connections/builds/verify",
+        body: { service: "cloudbees_ci", controller: "team-ci", job: "payments/build-api" }
+      });
+      await expect(ci).toContainText("Upstream verified");
+    }
+    expect(errors).toEqual([]);
+  });
+}
 
 test("gateway credentials remain editable without an active Verify probe", async ({ page }) => {
   const gatewayTarget = { ...target, consumers: [gateway] };

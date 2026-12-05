@@ -66,6 +66,8 @@ export type ConnectionConsumer = {
   credentialVerificationSupported: boolean;
   /** Inputs verifying through this service needs besides the credential (a Git gateway: `repository`); empty when none. */
   credentialVerificationInputs: string[];
+  /** Controller aliases available for job credential verification by this credential's owner. */
+  credentialVerificationControllers?: string[];
 };
 
 /** One OAuth registration the signed-in user's credential connections use. */
@@ -369,6 +371,8 @@ export type CredentialVerificationInput = {
   service?: string;
   repository?: string;
   projectKey?: string;
+  controller?: string;
+  job?: string;
 };
 
 export type BrokerTokenRecord = {

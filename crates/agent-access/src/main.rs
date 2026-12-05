@@ -902,6 +902,19 @@ struct CredentialPutArgs {
         help = "Private project to check with the stored token"
     )]
     verify_project_key: Option<String>,
+    #[arg(
+        long = "verify-controller",
+        requires_all = ["verify", "verify_job"],
+        conflicts_with_all = ["verify_repository", "verify_project_key"],
+        help = "Configured CloudBees CI controller alias"
+    )]
+    verify_controller: Option<String>,
+    #[arg(
+        long = "verify-job",
+        requires_all = ["verify", "verify_controller"],
+        help = "Full CloudBees CI job path below the controller"
+    )]
+    verify_job: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -916,6 +929,19 @@ struct CredentialVerifyArgs {
         help = "Private project to check with the stored token"
     )]
     project_key: Option<String>,
+    #[arg(
+        long,
+        requires = "job",
+        conflicts_with_all = ["repository", "project_key"],
+        help = "Configured CloudBees CI controller alias"
+    )]
+    controller: Option<String>,
+    #[arg(
+        long,
+        requires = "controller",
+        help = "Full CloudBees CI job path below the controller"
+    )]
+    job: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -11999,6 +12025,12 @@ fn credential_verify_body(verify: &CredentialVerifyArgs) -> serde_json::Value {
     if let Some(project_key) = &verify.project_key {
         body.insert("projectKey".to_string(), serde_json::json!(project_key));
     }
+    if let Some(controller) = &verify.controller {
+        body.insert("controller".to_string(), serde_json::json!(controller));
+    }
+    if let Some(job) = &verify.job {
+        body.insert("job".to_string(), serde_json::json!(job));
+    }
     serde_json::Value::Object(body)
 }
 
@@ -12050,6 +12082,8 @@ async fn put_connection_credential(
         service: input.verify_service.clone(),
         repository: input.verify_repository.clone(),
         project_key: input.verify_project_key.clone(),
+        controller: input.verify_controller.clone(),
+        job: input.verify_job.clone(),
     };
     let (verify_status, verify_value) = send_broker_json_method(
         ctx,
@@ -23718,6 +23752,59 @@ upload_spool_dir = "upload-spool"
         );
         assert!(
             Cli::try_parse_from(args.into_iter().chain(["--repository", "team/project"])).is_err()
+        );
+    }
+
+    #[test]
+    fn credential_verify_preserves_the_exact_cloudbees_job_path() {
+        let args = [
+            "agent-access",
+            "credentials",
+            "verify",
+            "cloudbees-ci",
+            "--controller",
+            "team-ci",
+            "--job",
+            "payments/feature%2Fbuild",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Command::Credentials {
+            command: CredentialsCommand::Verify { verify, .. },
+        } = cli.command
+        else {
+            panic!("expected credential verification");
+        };
+        assert_eq!(
+            credential_verify_body(&verify),
+            serde_json::json!({"controller": "team-ci", "job": "payments/feature%2Fbuild"})
+        );
+        assert!(Cli::try_parse_from(&args[..6]).is_err());
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--project-key", "payments"])).is_err()
+        );
+    }
+
+    #[test]
+    fn credential_put_requires_both_cloudbees_job_verification_inputs() {
+        let args = [
+            "agent-access",
+            "credentials",
+            "put",
+            "cloudbees-ci",
+            "--verify",
+            "--verify-job",
+            "payments/build-api",
+            "--verify-controller",
+            "team-ci",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(&args[..7]).is_err());
+        assert!(
+            Cli::try_parse_from(
+                args.into_iter()
+                    .chain(["--verify-repository", "team/project"])
+            )
+            .is_err()
         );
     }
 

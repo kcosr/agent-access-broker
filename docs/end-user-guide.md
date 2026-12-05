@@ -232,6 +232,8 @@ agent-access --config ~/.config/agent-access/setup.toml credentials verify atlas
   --service confluence
 agent-access --config ~/.config/agent-access/setup.toml credentials verify gitlab \
   --service gitlab_git --repository group/project
+agent-access --config ~/.config/agent-access/setup.toml credentials verify cloudbees_ci \
+  --controller team-ci --job payments/build-api
 ```
 
 Without `--service`, the Broker tries eligible consumers that accept the
@@ -239,6 +241,11 @@ inputs you supply. A Git gateway requires `--repository`. SonarQube requires
 `--project-key` to check Browse access on a granted private project. In the
 portal, enter the **Project key** on the saved SonarQube credential and select
 **Verify project access**. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+
+For CloudBees CI, supply the controller alias and exact Jenkins job full name.
+In the portal, select the **Controller** on the saved credential, enter the
+**Job path**, and select **Verify job access**.
+[CloudBees CI job verification](providers-cloudbees-ci.md#verify-job-access)
 
 Credential metadata keeps the stored secret private.
 `lastVerificationAttemptAt` records successful checks and upstream failures

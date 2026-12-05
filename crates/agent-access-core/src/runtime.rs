@@ -64,6 +64,7 @@ mod resource_attribute_tests;
 mod resource_coverage_tests;
 #[cfg(any(test, feature = "test-support"))]
 mod result_conformance;
+mod scoped_credential_verification;
 #[cfg(test)]
 mod search_authority_tests;
 #[cfg(test)]
@@ -4739,107 +4740,6 @@ impl BrokerRuntime {
             gateway.egress_proxy.as_ref(),
         )?;
         Ok((client, route.audit_value()))
-    }
-
-    /// Checks project verification authority locally for the credential
-    /// owner. An applicable per-user grant may authorize the exact key in
-    /// any configured execution context.
-    pub fn preflight_project_credential_verification(
-        &self,
-        service: &str,
-        identity: &IdentityContext,
-        project_key: &str,
-    ) -> Result<(), ProviderError> {
-        let unavailable = || {
-            ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "service has no eligible project credential verification consumer",
-            )
-        };
-        let provider_available = self.providers.contains_key(service);
-        let descriptor = self
-            .services
-            .get(service)
-            .filter(|descriptor| {
-                descriptor.credentials.verification_supported
-                    && (provider_available || self.gateway_config(service).is_some())
-            })
-            .ok_or_else(unavailable)?;
-        let scope = descriptor
-            .credentials
-            .project_verification_scope
-            .ok_or_else(|| {
-                ProviderError::deny(
-                    ReasonCode::InputInvalid,
-                    "credential verification input is not supported for service",
-                )
-            })?;
-        if !provider_available {
-            return Err(unavailable());
-        }
-        let resource_type = descriptor
-            .resource_scopes
-            .get(scope)
-            .and_then(ResourceScopeCapabilities::as_scalar)
-            .and_then(|(resource_type, _)| self.resource_types.get(resource_type))
-            .ok_or_else(unavailable)?;
-        if !resource_type.accepts(&ResourceSelector::Exact {
-            value: project_key.to_owned(),
-        }) {
-            return Err(ProviderError::deny(
-                ReasonCode::InputInvalid,
-                "projectKey must be a valid exact project key",
-            ));
-        }
-
-        let scopes = ResourceScopes::from([(scope.to_owned(), vec![project_key.to_owned()])]);
-        let policy_snapshot = self.policy_snapshot();
-        let permitted = descriptor.actions.iter().any(|action| {
-            action.resource_scope.as_deref() == Some(scope)
-                && action
-                    .credential_modes
-                    .iter()
-                    .any(|mode| mode == "per_user")
-                && self
-                    .policy_candidates_for_action_across_contexts(
-                        &policy_snapshot,
-                        identity,
-                        service,
-                        &action.action,
-                    )
-                    .into_iter()
-                    .any(|candidate| {
-                        candidate.credential_mode == "per_user"
-                            && candidate_authorizes_scopes(&candidate, &scopes)
-                    })
-        });
-        if !permitted {
-            return Err(ProviderError::deny(
-                ReasonCode::ServiceActionDenied,
-                "project credential verification requires a per_user grant for the project",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Verifies the credential owner's stored token against one authorized
-    /// project. Rechecks project authority just before running the probe.
-    pub async fn verify_project_credential(
-        &self,
-        service: &str,
-        credential: &ExecutionCredential,
-        identity: &IdentityContext,
-        project_key: &str,
-        correlation: CorrelationContext,
-    ) -> Result<ProviderCredentialVerification, ProviderError> {
-        self.preflight_project_credential_verification(service, identity, project_key)?;
-        let provider = &self.providers[service];
-        self.run_credential_verification_hook(
-            service,
-            &correlation,
-            provider.verify_project_credential(credential, project_key, &correlation),
-        )
-        .await
     }
 
     pub async fn verify_execution_credential(

@@ -2048,6 +2048,11 @@ Only `basic_api_token` execution credentials are supported, from a service
 secret or a credential connection with the `cloudbees-ci-api-token` profile. See
 [the provider contract](providers-cloudbees-ci.md).
 
+To verify a saved personal credential, the allowlist must cover
+`whoAmI/api/json` and the job's `api/json` under the same configured
+controller API root. Verification uses the controller's normal egress and
+TLS policy. [Verify job access](providers-cloudbees-ci.md#verify-job-access)
+
 Live `job.list` recursively filters jobs and containers through effective grants.
 Its listing limits bound each call, including error bodies.
 `limits.max_upstream_response_bytes` must be at least 11491 bytes for its

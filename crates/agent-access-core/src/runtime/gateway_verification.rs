@@ -117,6 +117,12 @@ impl BrokerRuntime {
                     "project credential verification requires projectKey",
                 ));
             }
+            if descriptor.credentials.job_verification_scope.is_some() {
+                return Err(ProviderError::deny(
+                    ReasonCode::InputInvalid,
+                    "job credential verification requires controller and job",
+                ));
+            }
             if !input.is_empty() {
                 return Err(ProviderError::deny(
                     ReasonCode::InputInvalid,
