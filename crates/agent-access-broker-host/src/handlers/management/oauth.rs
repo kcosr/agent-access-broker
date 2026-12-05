@@ -360,6 +360,7 @@ fn registration_consumer_view(
                 display_name: descriptor.display_name.clone(),
                 credential_verification_inputs: descriptor.credential_verification_inputs(),
                 credential_verification_supported: descriptor.credentials.verification_supported,
+                credential_verification_controllers: None,
             });
         }
     }

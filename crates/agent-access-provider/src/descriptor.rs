@@ -16,6 +16,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PROJECT_KEY_VERIFICATION_INPUT: &str = "projectKey";
+const JOB_VERIFICATION_INPUTS: [&str; 2] = ["controller", "job"];
 
 /// The definition of one service: its actions, resource scopes and
 /// credentials. The public fields are what the host reads; a backend builds
@@ -224,6 +225,9 @@ pub struct CredentialDescriptor {
     /// Scalar action scope authorizing an exact project credential probe.
     /// The host requires a matching `per_user` grant before running the probe.
     pub project_verification_scope: Option<&'static str>,
+    /// Scalar action scope authorizing an exact controller and job probe.
+    /// The host requires a matching `per_user` grant before running the probe.
+    pub job_verification_scope: Option<&'static str>,
 }
 
 impl CredentialDescriptor {
@@ -254,6 +258,20 @@ impl CredentialDescriptor {
         self.verification_supported = true;
         self.verification_inputs = vec![PROJECT_KEY_VERIFICATION_INPUT];
         self.project_verification_scope = Some(scope);
+        self
+    }
+
+    /// Verifies a stored credential against an exact `controller` and `job`.
+    /// At least one `per_user` action must use `scope`, whose resource type
+    /// must accept `controller/job` as an exact target. The host dispatches a
+    /// probe only for a configured controller alias matching
+    /// `^[a-z][a-z0-9_-]{0,62}$` that
+    /// [`Provider::resource_roots`](crate::Provider::resource_roots) returns
+    /// for that resource type.
+    pub fn with_job_verification(mut self, scope: &'static str) -> Self {
+        self.verification_supported = true;
+        self.verification_inputs = JOB_VERIFICATION_INPUTS.to_vec();
+        self.job_verification_scope = Some(scope);
         self
     }
 
@@ -302,6 +320,7 @@ impl Default for CredentialDescriptor {
             verification_inputs: Vec::new(),
             verification_supported: true,
             project_verification_scope: None,
+            job_verification_scope: None,
         }
     }
 }
@@ -822,39 +841,61 @@ impl ServiceDescriptor {
             ));
         }
         let verification = &self.credentials;
-        if let Some(scope) = verification.project_verification_scope {
-            if !verification.verification_supported
-                || verification.verification_inputs != [PROJECT_KEY_VERIFICATION_INPUT]
-            {
-                errors.push(format!(
-                    "service {service} project verification requires active verification with only projectKey"
-                ));
-            }
-            if !matches!(self.surface, ServiceSurface::Invoke)
-                || self
-                    .resource_scopes
-                    .get(scope)
-                    .and_then(ResourceScopeCapabilities::as_scalar)
-                    .is_none()
-                || !self.actions.iter().any(|action| {
-                    action.resource_scope.as_deref() == Some(scope)
-                        && action
-                            .credential_modes
-                            .iter()
-                            .any(|mode| mode == "per_user")
-                })
-            {
-                errors.push(format!(
-                    "service {service} project verification scope {scope} must be a scalar scope of a per_user invoke action"
-                ));
-            }
-        } else if verification
-            .verification_inputs
-            .contains(&PROJECT_KEY_VERIFICATION_INPUT)
+        if verification.project_verification_scope.is_some()
+            && verification.job_verification_scope.is_some()
         {
             errors.push(format!(
-                "service {service} projectKey verification input requires a project verification scope"
+                "service {service} cannot declare both project and job credential verification"
             ));
+        }
+        for (kind, scope, inputs) in [
+            (
+                "project",
+                verification.project_verification_scope,
+                &[PROJECT_KEY_VERIFICATION_INPUT][..],
+            ),
+            (
+                "job",
+                verification.job_verification_scope,
+                &JOB_VERIFICATION_INPUTS[..],
+            ),
+        ] {
+            if let Some(scope) = scope {
+                if !verification.verification_supported
+                    || verification.verification_inputs != inputs
+                {
+                    errors.push(format!(
+                        "service {service} {kind} verification requires active verification with only {}",
+                        inputs.join(", ")
+                    ));
+                }
+                if !matches!(self.surface, ServiceSurface::Invoke)
+                    || self
+                        .resource_scopes
+                        .get(scope)
+                        .and_then(ResourceScopeCapabilities::as_scalar)
+                        .is_none()
+                    || !self.actions.iter().any(|action| {
+                        action.resource_scope.as_deref() == Some(scope)
+                            && action
+                                .credential_modes
+                                .iter()
+                                .any(|mode| mode == "per_user")
+                    })
+                {
+                    errors.push(format!(
+                        "service {service} {kind} verification scope {scope} must be a scalar scope of a per_user invoke action"
+                    ));
+                }
+            } else if inputs
+                .iter()
+                .any(|input| verification.verification_inputs.contains(input))
+            {
+                errors.push(format!(
+                    "service {service} {} verification input requires a {kind} verification scope",
+                    inputs.join(", ")
+                ));
+            }
         }
         if let Some(location) = &self.location_entry
             && (!location.validate()
@@ -1424,6 +1465,35 @@ mod tests {
 
         descriptor.actions = vec![action("item.view")];
         assert!(descriptor.validate().is_err());
+    }
+
+    #[test]
+    fn job_verification_requires_the_controller_job_pair_and_one_scalar_scope() {
+        let expected = ["controller", "job"];
+        let credentials = CredentialDescriptor::default().with_job_verification("job");
+        let mut descriptor = service(vec![action("job.view").credential_modes(["per_user"])])
+            .with_credentials(credentials);
+        let scope = descriptor.resource_scopes.remove("project").unwrap();
+        descriptor.resource_scopes.insert("job".into(), scope);
+        descriptor.actions[0].resource_scope = Some("job".into());
+        descriptor.validate().unwrap();
+        assert_eq!(descriptor.credential_verification_inputs(), expected);
+
+        for credentials in [
+            CredentialDescriptor::default()
+                .verification_input("controller")
+                .verification_input("job"),
+            CredentialDescriptor::default().with_job_verification("unknown"),
+            CredentialDescriptor::default()
+                .with_job_verification("job")
+                .verification_input("repository"),
+            CredentialDescriptor::default()
+                .with_project_verification("job")
+                .with_job_verification("job"),
+        ] {
+            let invalid = descriptor.clone().with_credentials(credentials);
+            assert!(invalid.validate().is_err(), "{:?}", invalid.credentials);
+        }
     }
 
     #[test]

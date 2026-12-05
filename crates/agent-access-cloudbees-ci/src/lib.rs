@@ -3,13 +3,14 @@
 //! against `cloudbees_ci_job` resources.
 use agent_access_provider::{
     ActionDescriptor, BackendConfig, BackendRegistration, BodyReadError, BoundedDownload,
-    BuildContext, ClientProfile, CredentialDescriptor, CredentialPlacement, EgressDeclaration,
-    EgressProxyConfig, EgressRoute, ExecutionCredential, MutationReceipt, Provider,
-    ProviderBuildError, ProviderError, ProviderFailureStatus, ProviderInvocation, ProviderLimits,
-    ProviderReasonDefinition, ProviderResult, ProviderResultStream, ReasonCode, RedirectRules,
-    ResourceScopeCapabilities, ResourceScopes, ResourceType, ResultSchemaBundle, ScopeRequest,
-    ScopeResolution, ServiceDescriptor, UpstreamAuthorization, UpstreamCall, UpstreamClient,
-    UpstreamClientSpec, UpstreamError, UpstreamRetryAfter, ValidationContext,
+    BuildContext, ClientProfile, CorrelationContext, CredentialDescriptor, CredentialPlacement,
+    EgressDeclaration, EgressProxyConfig, EgressRoute, ExecutionCredential, MutationReceipt,
+    Provider, ProviderBuildError, ProviderCredentialVerification, ProviderError,
+    ProviderFailureStatus, ProviderInvocation, ProviderLimits, ProviderReasonDefinition,
+    ProviderResult, ProviderResultStream, ReasonCode, RedirectRules, ResourceScopeCapabilities,
+    ResourceScopes, ResourceType, ResultSchemaBundle, ScopeRequest, ScopeResolution,
+    ServiceDescriptor, UpstreamAuthorization, UpstreamCall, UpstreamClient, UpstreamClientSpec,
+    UpstreamError, UpstreamRequestBudget, UpstreamRetryAfter, ValidationContext,
     complete_upstream_trace, current_provider_action, is_service_name, parse_backend_config,
     read_bounded_body, upstream_rate_limited, url_allowed_by_patterns,
     validate_egress_proxy_config, validate_upstream_allowlist, validate_upstream_base_url,
@@ -30,6 +31,7 @@ mod listing;
 mod logs;
 pub use listing::CloudbeesCiListingConfig;
 mod reads;
+mod verification;
 
 use input::{JobInput, input_error};
 
@@ -46,7 +48,7 @@ struct Controller {
     web_base: Url,
     client: UpstreamClient,
     download_client: UpstreamClient,
-    listing_client: UpstreamClient,
+    single_attempt_client: UpstreamClient,
 }
 
 pub struct CloudbeesCiProvider {
@@ -83,7 +85,7 @@ impl CloudbeesCiProvider {
         Self::new(config, limits, &host)
     }
 
-    /// Request, single-attempt listing, and download clients per controller.
+    /// Request, single-attempt, and download clients per controller.
     pub(crate) fn new(
         config: CloudbeesCiProviderConfig,
         limits: ProviderLimits,
@@ -118,7 +120,7 @@ impl CloudbeesCiProvider {
                 )
             };
             let download_client = client(ClientProfile::Stream)?;
-            let listing_client = client(ClientProfile::SingleAttempt)?;
+            let single_attempt_client = client(ClientProfile::SingleAttempt)?;
             let client = client(ClientProfile::Request)?;
             controllers.insert(
                 alias,
@@ -127,7 +129,7 @@ impl CloudbeesCiProvider {
                     web_base,
                     client,
                     download_client,
-                    listing_client,
+                    single_attempt_client,
                 },
             );
         }
@@ -220,6 +222,7 @@ impl CloudbeesCiProvider {
             cap,
             response_too_large,
             None,
+            None,
         )
         .await
     }
@@ -242,6 +245,7 @@ impl CloudbeesCiProvider {
             4096,
             response_too_large,
             Some(safe_locators),
+            None,
         )
         .await
     }
@@ -256,6 +260,7 @@ impl CloudbeesCiProvider {
         cap: u64,
         size_error: fn() -> ProviderError,
         mutation: Option<&Value>,
+        budget: Option<&UpstreamRequestBudget>,
     ) -> Result<Reply, ProviderError> {
         let authorization = basic_authorization(credential)?;
         if url.origin() != controller.base.origin()
@@ -268,13 +273,16 @@ impl CloudbeesCiProvider {
         let operation = current_provider_action()
             .map(|(_, action)| action)
             .unwrap_or_else(|| "request".into());
-        let request = controller.client.request(method, url);
-        let mut response = controller
-            .client
-            .send(
-                request,
-                UpstreamCall::new(&operation).with_authorization(&authorization),
-            )
+        let call = UpstreamCall::new(&operation).with_authorization(&authorization);
+        let (client, call) = match budget {
+            Some(budget) => (
+                &controller.single_attempt_client,
+                call.with_request_budget(budget),
+            ),
+            None => (&controller.client, call),
+        };
+        let mut response = client
+            .send(client.request(method, url), call)
             .await
             .map_err(|error| send_failure(error, mutation))?;
         complete_upstream_trace(&mut response, None);
@@ -390,6 +398,7 @@ impl CloudbeesCiProvider {
                 url,
                 self.response_limit,
                 size_error,
+                None,
                 None,
             )
             .await?;
@@ -653,7 +662,8 @@ fn cloudbees_ci_service_descriptor(config: &CloudbeesCiListingConfig) -> Service
         .with_credentials(
             CredentialDescriptor::default()
                 .service_kinds(&["basic_api_token"])
-                .profile("cloudbees-ci-api-token", "basic_api_token"),
+                .profile("cloudbees-ci-api-token", "basic_api_token")
+                .with_job_verification("job"),
         )
 }
 
@@ -687,6 +697,16 @@ impl Provider for CloudbeesCiProvider {
         } else {
             Vec::new()
         }
+    }
+
+    async fn verify_job_credential(
+        &self,
+        credential: &ExecutionCredential,
+        controller: &str,
+        job: &str,
+        _correlation: &CorrelationContext,
+    ) -> Result<ProviderCredentialVerification, ProviderError> {
+        self.verify_job_access(credential, controller, job).await
     }
 
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
@@ -1191,13 +1211,18 @@ fn queue_id_from_location(base: &Url, web_base: &Url, location: &str) -> Option<
 
 fn check_job_identity(value: &Value, job: &str) -> Result<(), ProviderError> {
     if value.get("fullName").and_then(Value::as_str) != Some(job) {
-        return Err(ProviderError::deny(
-            ReasonCode::ScopeUnresolved,
-            "CloudBees CI item does not identify the authorized job",
-        ));
+        return Err(job_scope_unresolved());
     }
     Ok(())
 }
+
+fn job_scope_unresolved() -> ProviderError {
+    ProviderError::deny(
+        ReasonCode::ScopeUnresolved,
+        "CloudBees CI item does not identify the authorized job",
+    )
+}
+
 fn valid_artifact_path(path: &str) -> bool {
     !path.is_empty()
         && path.split('/').all(|segment| {
@@ -1798,6 +1823,10 @@ mod tests {
             );
         }
         assert_eq!(descriptor.credentials.service_kinds, ["basic_api_token"]);
+        assert_eq!(
+            descriptor.credential_verification_inputs(),
+            ["controller", "job"]
+        );
         assert_eq!(
             descriptor.credential_profile_kind("cloudbees-ci-api-token"),
             Some("basic_api_token")

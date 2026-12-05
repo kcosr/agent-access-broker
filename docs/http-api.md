@@ -827,6 +827,11 @@ method returns HTTP 400 `input_invalid`.
 A connection lists its *consumers*: the consuming services the caller holds an
 active `per_user` grant on, each with `service`, `displayName`,
 `credentialVerificationSupported`, and `credentialVerificationInputs`.
+CloudBees CI advertises `true` and `["controller","job"]`. Its token
+connection and setup target entries also include
+`credentialVerificationControllers`, the configured controller aliases
+reachable by the owner's applicable `per_user` grants. The array is empty
+when those grants reach none. Consumers without a job probe omit the field.
 SonarQube advertises `true` and `["projectKey"]`. Git gateways with a
 read-only probe advertise `true` and `["repository"]`. An empty input list
 means the consumer requires no additional inputs. Push-only Git gateways
@@ -1019,14 +1024,16 @@ returned. A failed upstream verify is one reporting `upstream_unauthorized`,
 with HTTP status 424, 502, 503, or 504.
 
 `POST /v1/credentials/connections/{connection}/verify` accepts an optional JSON
-body. Its fields are `service`, `repository`, and `projectKey`. Send at most
-one of `repository` and `projectKey`.
+body. It accepts an optional `service` and one scope choice when needed.
+Choose `repository`, `projectKey`, or the pair `controller` and `job`.
+Mixing scope choices or supplying half of the pair returns HTTP 400
+`input_invalid`.
 Verification uses the same management authorization as storing the token.
 The probe uses the saved token and the credential owner's `per_user` grants,
 including on the corresponding administrator route. `service` names the
 consumer to probe. If omitted, the Broker tries the owner's eligible
 consumers that accept the supplied inputs in service ID order until a probe
-answers. With neither scope input, eligible consumers include identity
+answers. With no scope input, eligible consumers include identity
 probes such as GitLab REST `/user`, Jira `myself`, and Confluence
 `user/current`. If the eligible consumers support only local checks, the
 token reports `local_verified`. When no consumer supports verification
@@ -1045,6 +1052,19 @@ for the owner, the route returns HTTP 403 `service_action_denied`.
   that private SonarQube project. Sending `projectKey` to an eligible
   `service` that supports verification without a project probe returns
   HTTP 400 `input_invalid`.
+- `controller` and `job` select a native job verification consumer. For
+  CloudBees CI, use
+  `{"service": "cloudbees_ci", "controller": "team-ci", "job": "payments/build-api"}`.
+  CloudBees CI requires both fields on the owner and administrator routes.
+  An inputless check for this consumer returns HTTP 400 `input_invalid`.
+  An existing `local_verified` value reflects an earlier local check
+  until a new verification result is recorded or the token is replaced.
+  The Broker validates the controller alias and exact Jenkins full name and
+  authorizes the target against the credential owner's scoped `per_user`
+  policy. It checks authenticated identity and then exact job readability on
+  that controller using the same saved Basic credential for both requests.
+  Success reports `upstream_verified` and returns verification metadata.
+  [CloudBees CI job verification](providers-cloudbees-ci.md#verify-job-access)
 
 A SonarQube verification probe maps upstream HTTP 401 to
 `upstream_unauthorized` and HTTP 403 to `upstream_forbidden`. The Broker
@@ -1054,6 +1074,13 @@ attempt timestamp, and error code. Upstream HTTP 400 and 404 return
 invalid visibility fail the check and preserve the previous credential
 verification record.
 [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+
+The CloudBees CI probe maps upstream HTTP 401 and valid unauthenticated or
+anonymous identity replies to `upstream_unauthorized`, and upstream HTTP
+403 to `upstream_forbidden`. The Broker returns HTTP 424 for these failures
+and records `verification_failed`, the attempt timestamp, and the error
+code. HTTP 404, a mismatched job, and invalid proof fail the check and preserve
+the previous credential verification record.
 
 The verified credential's response adds `probeService`, the consumer whose
 probe answered, or `null` for a local check.
@@ -1070,8 +1097,9 @@ verification queued for the command's concurrency slot is rejected with
 `service_action_denied`, without running the command, when a change or reload
 retired the import or its command entry in the meantime.
 
-Credential management audit targets name `{"principal": …, "connection": …}`
-(verification adds `probeService` and any authorized `projectKey`).
+Credential management audit targets name `{"principal": …, "connection": …}`.
+Verification adds `probeService` and, for authorized native probes, the
+`projectKey` or the pair `controller` and `job`.
 Retained-row deletes name `{"principal": …, "credentialId": …}`.
 Records of connection operations also list the connection's consuming services in
 `providerAudit.management.targetServices`, in service ID order. An administrator

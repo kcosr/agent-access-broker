@@ -1118,6 +1118,9 @@ stdio MCP output, bounded reads, build triggers, redirect rejection,
 and audit checks through the real `agent-access` binary. Its `job_list` module
 uses the production provider for service/personal listing, exclusions, bounded
 continuations, CLI/send/HTTP and both MCP transports.
+Keep saved job credential verification fixtures exercising the owner's grant
+on both management routes, explicit authenticated identity before job lookup
+on the same controller, exact job proof, and safe status and audit metadata.
 
 The SonarQube smoke (`sonarqube_smoke.rs`) uses the production assembly and
 synthetic HTTP responses to test project grants, project proof, and metadata
@@ -1578,7 +1581,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 - `docs/confluence-content-access.md`: offline URL entry, exact/subtree resources,
   precedence and exclusions, whole-operation authorization, current evidence,
   search/discovery, limits, and upgrade/qualification requirements.
-- `docs/providers-cloudbees-ci.md`: CloudBees CI job resources and
+- `docs/providers-cloudbees-ci.md`: CloudBees CI job resources, credential verification, and
   job/build/Pipeline/test reads, log/report/artifact downloads, queue inspection,
   and trigger actions.
 - `docs/providers-sonarqube.md`: SonarQube Server configuration, credential setup,

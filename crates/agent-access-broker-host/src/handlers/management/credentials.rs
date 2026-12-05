@@ -104,6 +104,54 @@ pub(super) struct ConnectionVerifyBody {
     /// The private project to check through a native project verifier.
     #[serde(default)]
     project_key: Option<String>,
+    /// The configured controller alias for a native job verifier.
+    #[serde(default)]
+    controller: Option<String>,
+    /// The full job path under that controller.
+    #[serde(default)]
+    job: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerificationLocator<'a> {
+    Unscoped,
+    Repository(&'a str),
+    Project(&'a str),
+    Job { controller: &'a str, job: &'a str },
+}
+
+impl<'a> VerificationLocator<'a> {
+    fn parse(body: &'a ConnectionVerifyBody) -> Result<Self, ProviderError> {
+        let (repository, project_key, controller, job) = (
+            body.repository.as_deref(),
+            body.project_key.as_deref(),
+            body.controller.as_deref(),
+            body.job.as_deref(),
+        );
+        match (repository, project_key, controller, job) {
+            (None, None, None, None) => Ok(Self::Unscoped),
+            (Some(repository), None, None, None) => Ok(Self::Repository(repository)),
+            (None, Some(project_key), None, None) => Ok(Self::Project(project_key)),
+            (None, None, Some(controller), Some(job)) => Ok(Self::Job { controller, job }),
+            (None, None, Some(_), None) | (None, None, None, Some(_)) => Err(ProviderError::deny(
+                ReasonCode::InputInvalid,
+                "provide both controller and job for verification",
+            )),
+            _ => Err(ProviderError::deny(
+                ReasonCode::InputInvalid,
+                "choose one verification locator: repository, projectKey, or controller and job",
+            )),
+        }
+    }
+
+    fn inputs(self) -> &'static [&'static str] {
+        match self {
+            Self::Unscoped => &[],
+            Self::Repository(_) => &["repository"],
+            Self::Project(_) => &["projectKey"],
+            Self::Job { .. } => &["controller", "job"],
+        }
+    }
 }
 
 pub(super) fn connection_verify_body(body: Bytes) -> Result<ConnectionVerifyBody, String> {
@@ -542,21 +590,12 @@ fn probe_candidates(
     runtime: &BrokerRuntime,
     connection: &str,
     owner: &IdentityContext,
-    body: &ConnectionVerifyBody,
+    requested_service: Option<&str>,
+    locator: VerificationLocator<'_>,
 ) -> Result<Vec<String>, ProviderError> {
-    let requested_inputs: &[&str] = match (&body.repository, &body.project_key) {
-        (None, None) => &[],
-        (Some(_), None) => &["repository"],
-        (None, Some(_)) => &["projectKey"],
-        (Some(_), Some(_)) => {
-            return Err(ProviderError::deny(
-                ReasonCode::InputInvalid,
-                "choose either a repository or a project key for verification",
-            ));
-        }
-    };
+    let requested_inputs = locator.inputs();
     let entitled = connections::entitled_consumers(runtime, owner, connection);
-    if let Some(service) = body.service.as_deref() {
+    if let Some(service) = requested_service {
         if !connections::consumers(runtime, connection)
             .iter()
             .any(|consumer| consumer == service)
@@ -632,31 +671,46 @@ pub(super) async fn verify_connection_credential(
     let runtime = &context.snapshot.runtime;
     // The probe always runs as the owner: an administrator's own grants
     // never authorize it.
-    let candidates = match probe_candidates(runtime, &request.connection, &admitted.owner, &body) {
+    let locator = match VerificationLocator::parse(&body) {
+        Ok(locator) => locator,
+        Err(error) => {
+            return management_provider_error_response(&context, operation, target, error).await;
+        }
+    };
+    let candidates = match probe_candidates(
+        runtime,
+        &request.connection,
+        &admitted.owner,
+        body.service.as_deref(),
+        locator,
+    ) {
         Ok(candidates) => candidates,
         Err(error) => {
             return management_provider_error_response(&context, operation, target, error).await;
         }
     };
     let input = CredentialVerificationInput {
-        repository: body.repository.clone(),
+        repository: match locator {
+            VerificationLocator::Repository(repository) => Some(repository.to_owned()),
+            _ => None,
+        },
     };
     // Scoped probes check the owner's grant before reading the secret.
-    let project_key = body.project_key.as_deref();
     let mut inputs = Vec::with_capacity(candidates.len());
     for service in &candidates {
-        let checked = if let Some(project_key) = project_key {
-            runtime
+        let checked = match locator {
+            VerificationLocator::Project(project_key) => runtime
                 .preflight_project_credential_verification(service, &admitted.owner, project_key)
-                .map(|()| input.clone())
-        } else if runtime.command_provider(service).is_some() {
-            Ok(input.clone())
-        } else {
-            runtime.preflight_execution_credential_verification(
+                .map(|()| input.clone()),
+            VerificationLocator::Job { controller, job } => runtime
+                .preflight_job_credential_verification(service, &admitted.owner, controller, job)
+                .map(|()| input.clone()),
+            _ if runtime.command_provider(service).is_some() => Ok(input.clone()),
+            _ => runtime.preflight_execution_credential_verification(
                 service,
                 &admitted.owner,
                 input.clone(),
-            )
+            ),
         };
         match checked {
             Ok(checked) => inputs.push(checked),
@@ -666,8 +720,17 @@ pub(super) async fn verify_connection_credential(
             }
         }
     }
-    if let (Some(Value::Object(object)), Some(project_key)) = (target.as_mut(), project_key) {
-        object.insert("projectKey".to_string(), json!(project_key));
+    if let Some(Value::Object(object)) = target.as_mut() {
+        match locator {
+            VerificationLocator::Project(project_key) => {
+                object.insert("projectKey".to_string(), json!(project_key));
+            }
+            VerificationLocator::Job { controller, job } => {
+                object.insert("controller".to_string(), json!(controller));
+                object.insert("job".to_string(), json!(job));
+            }
+            _ => {}
+        }
     }
     let Some(key_ring) = runtime.credential_key_ring().cloned() else {
         return management_context_error_response(
@@ -727,8 +790,8 @@ pub(super) async fn verify_connection_credential(
         // A command import receives the credential's plaintext on its
         // stdin, so core rereads exactly the material resolved here rather
         // than taking it from the opaque credential.
-        outcome = if let Some(project_key) = project_key {
-            runtime
+        outcome = match locator {
+            VerificationLocator::Project(project_key) => runtime
                 .verify_project_credential(
                     service,
                     &candidate.credential,
@@ -737,26 +800,39 @@ pub(super) async fn verify_connection_credential(
                     correlation.clone(),
                 )
                 .await
-                .map(Some)
-        } else if command {
-            runtime
-                .verify_command_credential(
-                    service,
-                    &admitted.owner,
-                    &candidate.target,
-                    correlation.clone(),
-                )
-                .await
-        } else {
-            runtime
-                .verify_execution_credential(
+                .map(Some),
+            VerificationLocator::Job { controller, job } => runtime
+                .verify_job_credential(
                     service,
                     &candidate.credential,
                     &admitted.owner,
-                    input,
+                    controller,
+                    job,
                     correlation.clone(),
                 )
                 .await
+                .map(Some),
+            _ if command => {
+                runtime
+                    .verify_command_credential(
+                        service,
+                        &admitted.owner,
+                        &candidate.target,
+                        correlation.clone(),
+                    )
+                    .await
+            }
+            _ => {
+                runtime
+                    .verify_execution_credential(
+                        service,
+                        &candidate.credential,
+                        &admitted.owner,
+                        input,
+                        correlation.clone(),
+                    )
+                    .await
+            }
         };
         if !matches!(outcome, Ok(None)) || command {
             probe_service = Some(service.clone());
@@ -881,17 +957,50 @@ pub(super) async fn delete_connection_credential(
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn verification_locator_accepts_the_exact_job_pair_and_rejects_other_locators_beside_it() {
+        let body = connection_verify_body(Bytes::from_static(
+            br#"{"service":"cloudbees_ci","controller":"team-ci","job":"Payments/feature%2Ffoo"}"#,
+        ))
+        .unwrap();
+        let locator = VerificationLocator::parse(&body).unwrap();
+        assert_eq!(
+            locator,
+            VerificationLocator::Job {
+                controller: "team-ci",
+                job: "Payments/feature%2Ffoo",
+            }
+        );
+        assert_eq!(locator.inputs(), ["controller", "job"]);
+
+        for invalid in [
+            json!({"controller": "team-ci"}),
+            json!({"job": "payments"}),
+            json!({"controller": "team-ci", "job": "payments", "repository": "team/service"}),
+            json!({"controller": "team-ci", "job": "payments", "projectKey": "payments"}),
+            json!({"repository": "team/service", "projectKey": "payments"}),
+        ] {
+            let body = serde_json::from_value(invalid).unwrap();
+            assert_eq!(
+                VerificationLocator::parse(&body).unwrap_err().reason_code(),
+                ReasonCode::InputInvalid
+            );
+        }
+    }
+
     pub(crate) fn selected_probes(
         runtime: &BrokerRuntime,
         connection: &str,
         owner: &IdentityContext,
         body: Value,
     ) -> Result<Vec<String>, ProviderError> {
+        let body: ConnectionVerifyBody = serde_json::from_value(body).unwrap();
         probe_candidates(
             runtime,
             connection,
             owner,
-            &serde_json::from_value(body).unwrap(),
+            body.service.as_deref(),
+            VerificationLocator::parse(&body)?,
         )
     }
 

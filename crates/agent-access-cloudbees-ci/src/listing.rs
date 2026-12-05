@@ -389,10 +389,10 @@ impl CloudbeesCiProvider {
         let fetch = async {
             let authorization = basic_authorization(credential)?;
             let mut response = controller
-                .listing_client
+                .single_attempt_client
                 .send(
                     controller
-                        .listing_client
+                        .single_attempt_client
                         .request(Method::GET, url)
                         .header("Accept", "application/json"),
                     UpstreamCall::new("job.list")
@@ -627,7 +627,7 @@ impl CloudbeesCiProvider {
             None
         };
         let audit = json!({"cloudbees_ci":{"operation":"job.list","jobs":items.iter().map(|i| &i["resource"]).collect::<Vec<_>>(),
-            "returnedCount":items.len(),"scanStatus":status,"continuationPresent":token.is_some(),"egressProxy":controller.listing_client.egress_route().audit_value()}});
+            "returnedCount":items.len(),"scanStatus":status,"continuationPresent":token.is_some(),"egressProxy":controller.single_attempt_client.egress_route().audit_value()}});
         let mut result = json!({"items":items,"count":items.len(),"maxResults":input.max_results,"scanStatus":status});
         if let Some(token) = token {
             result["nextPageToken"] = json!(token);
