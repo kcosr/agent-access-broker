@@ -19,7 +19,8 @@ async fn fixture() -> Fixture {
         let jira_config = serde_json::from_value::<agent_access_jira::JiraProviderConfig>(json!({
             "tenant_host": "example.atlassian.net",
             "allowed_upstream_hosts": ["https://example.atlassian.net/rest/api/3/**"],
-            "content": {"comment_formats": ["adf"]}
+            "content": {"comment_formats": ["adf"]},
+            "custom_fields": {"create_allowed_field_ids": ["customfield_12345"]}
         }))
         .unwrap();
         let actions = agent_access_jira::jira_descriptor(&jira_config)
@@ -81,7 +82,12 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "jira")
         .unwrap();
-    assert_eq!(jira.actions.len(), 29);
+    assert_eq!(jira.actions.len(), 28);
+    assert!(
+        jira.actions
+            .iter()
+            .all(|action| action.action != "issue.create.with_fields")
+    );
     for action in &jira.actions {
         let schema = &action.input_schema;
         assert_eq!(schema["type"], "object", "{}", action.action);
@@ -164,6 +170,28 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         }
     }
 
+    let create = catalog_action(&catalog_value, "jira", "issue.create");
+    assert_eq!(
+        create["documentation"]["allowedFieldIds"],
+        json!(["customfield_12345"])
+    );
+    assert_eq!(
+        create["inputSchema"]["properties"]["customFields"]["type"],
+        "array"
+    );
+    assert!(!requires(&create["inputSchema"], "customFields"));
+    let create_result = &create["resultSchemas"]["success"];
+    assert_eq!(
+        create_result["properties"]["customFieldIds"]["type"],
+        "array"
+    );
+    assert!(!requires(create_result, "customFieldIds"));
+    assert!(
+        openapi["paths"]
+            .get("/v1/invoke/jira/issue.create.with_fields")
+            .is_none()
+    );
+
     let list = &catalog_action(&catalog_value, "jira", "comment.list")["inputSchema"];
     for field in ["issue", "url"] {
         assert_eq!(list["properties"][field]["type"], "string");
@@ -220,6 +248,20 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
     }
 
     let send_validator = jsonschema::validator_for(&send).unwrap();
+    let mut create_request = json!({
+        "version": "agent-access.send.v2",
+        "kind": "invoke",
+        "service": "jira",
+        "action": "issue.create",
+        "inputs": {"project": "PROJ", "issueTypeId": "10001", "summary": "Create a fixture issue"}
+    });
+    assert!(send_validator.is_valid(&create_request));
+    create_request["inputs"]["customFields"] =
+        json!([{"fieldId": "customfield_12345", "value": {"optionId": "10201"}}]);
+    assert!(send_validator.is_valid(&create_request));
+    create_request["action"] = json!("issue.create.with_fields");
+    assert!(!send_validator.is_valid(&create_request));
+
     for action in ["comment.list", "issue.update"] {
         let mut request = json!({"version": "agent-access.send.v2", "kind": "invoke", "service": "jira", "action": action});
         assert!(send_validator.is_valid(&request));

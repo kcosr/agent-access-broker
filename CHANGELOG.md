@@ -303,8 +303,9 @@ All notable changes to this project are documented in this file.
   ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
 - **Jira create-field discovery and approved writes.** Inspect the fields
   Jira reports for a project and issue type with `issue_type.fields.list`.
-  Separately grant `issue.create.with_fields` to submit operator-approved
-  custom fields in the original create request.
+  The project-scoped `issue.create` grant covers optional, operator-approved
+  `customFields`. Use `jira issue create --custom-fields-file` to supply them
+  from a JSON file.
   [Jira create-field metadata](docs/providers-jira.md#create-field-metadata).
   ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
 

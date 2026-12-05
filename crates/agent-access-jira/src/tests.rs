@@ -9463,14 +9463,6 @@ fn jira_descriptor_declares_adf_attribution_for_content_writes() {
                 ),
             ),
             (
-                "issue.create.with_fields",
-                AttributionCapability::optional(
-                    AttributionVerb::Add,
-                    "description",
-                    AttributionRepresentation::Adf,
-                ),
-            ),
-            (
                 "issue.update",
                 AttributionCapability::optional(
                     AttributionVerb::Update,
@@ -9558,6 +9550,7 @@ fn jira_descriptor_audits_targets_searches_and_create_summaries_only() {
                     input.input(),
                     "content"
                         | "contentFormat"
+                        | "customFields"
                         | "visibility"
                         | "value"
                         | "attachments"

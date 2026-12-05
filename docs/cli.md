@@ -1777,10 +1777,11 @@ permission; broker grants still authorize reads and writes separately.
 See [project issue types](providers-jira.md#project-issue-types).
 
 Use `jira issue-type fields list --project PROJ --issue-type-id 10001` to
-inspect that type's reported required fields and enabled options. With the
-separate write grant, `jira issue create-with-fields` takes the same project,
-type, summary, and content options as create and reads a JSON array of field
-entries from `--custom-fields-file`.
+inspect that type's reported required fields and enabled options. With an
+`issue.create` grant for the project, pass `--custom-fields-file` to
+`jira issue create` to include approved custom fields. The file holds a JSON
+array of entries and has a 64 KiB CLI limit. The Broker caps the array at the
+smaller of 16 KiB and its Jira content body limit.
 [Create-field metadata](providers-jira.md#create-field-metadata) ·
 [Creating with approved fields](providers-jira.md#create-with-approved-custom-fields)
 

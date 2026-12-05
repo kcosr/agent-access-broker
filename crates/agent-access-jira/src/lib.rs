@@ -287,7 +287,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .audit_input("includeComments", "Include comments"),
         jira_action(
             "issue.create",
-            "Create a Jira issue in an authorized project with bounded summary and optional explicitly formatted content",
+            "Create a Jira issue in an authorized project with optional description and approved custom fields",
             json!({
                 "type": "object",
                 "required": ["project", "issueTypeId", "summary"],
@@ -298,14 +298,15 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
                     },
                     "issueTypeId": {
                         "type": "string",
-                        "description": "Decimal ID from jira.issue_type.list for this project"
+                        "description": "Decimal ID from jira.issue_type.list for this project. Maximum 32 bytes when customFields is supplied."
                     },
                     "summary": {
                         "type": "string",
                         "description": "1-1024 UTF-8 bytes after broker validation; must not contain NUL, CR, or LF"
                     },
                     "contentFormat": { "type": "string", "enum": ["adf", "markdown", "plain_text"], "description": "Required with content. Use adf for an ADF document object, or markdown or plain_text for a string." },
-                    "content": { "type": ["string", "object"], "description": "Text for markdown and plain_text; an ADF document object for adf. Required with contentFormat." }
+                    "content": { "type": ["string", "object"], "description": "Text for markdown and plain_text; an ADF document object for adf. Required with contentFormat." },
+                    "customFields": create_fields::custom_fields_input_schema()
                 },
                 "additionalProperties": false
             }),
@@ -315,6 +316,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
             "description",
             AttributionRepresentation::Adf,
         ))
+        .documentation(json!({"allowedFieldIds": config.custom_fields.create_allowed_field_ids}))
         .audit_input("project", "Project")
         .audit_input("summary", "Summary"),
         jira_action(
@@ -791,7 +793,6 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.push(project_view::descriptor());
     actions.push(custom_field::descriptor(&config.custom_fields));
     actions.push(create_fields::list_descriptor());
-    actions.push(create_fields::create_descriptor(&config.custom_fields));
     actions.extend(transitions::descriptors());
     if !config
         .content
@@ -884,10 +885,6 @@ impl JiraProvider {
                     vec![inputs.project],
                 )]))
             }
-            create_fields::CREATE => Ok(BTreeMap::from([(
-                "project".to_string(),
-                vec![create_fields::parse_project(inputs)?],
-            )])),
             "issue.create" => {
                 let inputs = parse_issue_create_scope_inputs(inputs)?;
                 let mut scopes = ResourceScopes::new();
@@ -981,8 +978,7 @@ impl JiraProvider {
             | "issue_type.list"
             | "issue.create"
             | "search"
-            | create_fields::LIST
-            | create_fields::CREATE => self.local_scopes(action, inputs),
+            | create_fields::LIST => self.local_scopes(action, inputs),
             _ => Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Jira action is not supported",
@@ -1059,7 +1055,6 @@ impl Provider for JiraProvider {
             "project.view" => self.invoke_project_view(request).await,
             "issue_type.list" => self.invoke_issue_type_list(request).await,
             create_fields::LIST => self.invoke_create_field_list(request).await,
-            create_fields::CREATE => self.invoke_create_with_fields(request).await,
             "issue.view" => self.invoke_issue_view(request).await,
             "issue.create" => self.invoke_issue_create(request).await,
             "issue.child.create" => self.invoke_issue_child_create(request).await,
@@ -1319,12 +1314,11 @@ impl JiraProvider {
         let scope_inputs = parse_issue_create_scope_inputs(request.inputs())?;
         ensure_authorized_project_scope(&scope_inputs.project, request.resource_scopes()?)?;
         let mut inputs = parse_issue_create_inputs(request.inputs(), &self.config)?;
+        let custom_fields = inputs.custom_fields.take();
+        if let Some(fields) = &custom_fields {
+            create_fields::check_create_fields_configuration(fields, &self.config)?;
+        }
         let description_provided = inputs.description.is_some();
-        let audit_context = IssueCreateAuditContext {
-            project: &inputs.project,
-            issue_type_id: &inputs.issue_type_id,
-            description_provided,
-        };
         let attribution = if let Some(description) = inputs.description.as_mut() {
             self.apply_adf_attribution("issue.create", description, &request)?
         } else if self.attribution.capability("issue.create").is_some() {
@@ -1343,6 +1337,16 @@ impl JiraProvider {
             )?;
         }
 
+        if let Some(custom_fields) = custom_fields {
+            return self
+                .invoke_create_with_fields(request, inputs, custom_fields, attribution, credential)
+                .await;
+        }
+        let audit_context = IssueCreateAuditContext {
+            project: &inputs.project,
+            issue_type_id: &inputs.issue_type_id,
+            description_provided,
+        };
         let write = JiraWrite::new(json!({ "project": inputs.project }));
         let create_response = match self
             .backend
@@ -4119,6 +4123,10 @@ struct IssueCreateRawInputs {
     summary: String,
     content_format: Option<String>,
     content: Option<Value>,
+    // Validate custom fields from the original object so explicit null
+    // remains distinct from omission.
+    #[serde(rename = "customFields")]
+    _custom_fields: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4140,6 +4148,7 @@ struct IssueCreateInputs {
     summary: String,
     description: Option<Value>,
     content_audit: Option<ContentWriteAudit>,
+    custom_fields: Option<Vec<create_fields::CustomField>>,
 }
 
 #[derive(Debug)]
@@ -4576,6 +4585,18 @@ fn parse_issue_create_inputs(
     let project = validate_project_key(&parsed.project)?;
     validate_issue_type_id("jira.issue.create", &parsed.issue_type_id)?;
     validate_issue_summary("jira.issue.create", &parsed.summary)?;
+    let custom_fields = object
+        .get("customFields")
+        .map(|fields| {
+            if parsed.issue_type_id.len() > create_fields::TYPE_ID_CAP {
+                return Err(ProviderError::deny(
+                    ReasonCode::InputInvalid,
+                    "jira.issue.create issueTypeId must fit 32 bytes when customFields is supplied",
+                ));
+            }
+            create_fields::parse_custom_fields(fields, &config.content)
+        })
+        .transpose()?;
     let prepared_content =
         prepare_optional_jira_content(object, "jira.issue.create", config.content.max_body_bytes)?;
     let (description, content_audit) = prepared_content
@@ -4587,6 +4608,7 @@ fn parse_issue_create_inputs(
         summary: parsed.summary,
         description,
         content_audit,
+        custom_fields,
     })
 }
 

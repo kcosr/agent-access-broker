@@ -4,10 +4,9 @@ use custom_fields::FieldType;
 use serde_json::Number;
 
 pub(super) const LIST: &str = "issue_type.fields.list";
-pub(super) const CREATE: &str = "issue.create.with_fields";
 pub(super) const RESPONSE_CAP: u64 = 1024 * 1024;
 const FIELD_ID_CAP: usize = 128;
-const TYPE_ID_CAP: usize = 32;
+pub(super) const TYPE_ID_CAP: usize = 32;
 const OPTION_ID_CAP: usize = 32;
 const PAGE_SIZE: u32 = 50;
 const DEFAULT_PAGE_SIZE: u32 = 20;
@@ -39,45 +38,25 @@ pub(super) fn list_descriptor() -> ActionDescriptor {
     .audit_input("issueTypeId", "Issue Type ID")
 }
 
-pub(super) fn create_descriptor(config: &JiraCustomFieldsConfig) -> ActionDescriptor {
-    jira_action(
-        CREATE,
-        "Create a Jira issue with typed custom-field values approved for issue creation",
-        json!({
+pub(super) fn custom_fields_input_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": CUSTOM_LIMIT,
+        "description": "Optional operator-approved custom fields. When supplied, Jira create metadata verifies each value.",
+        "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["project", "issueTypeId", "summary", "customFields"],
+            "required": ["fieldId", "value"],
             "properties": {
-                "project": {"type": "string", "pattern": JIRA_PROJECT_KEY_PATTERN},
-                "issueTypeId": {"type": "string", "pattern": "^[0-9]+$", "maxLength": TYPE_ID_CAP},
-                "summary": {"type": "string", "minLength": 1, "maxLength": MAX_JIRA_ISSUE_SUMMARY_BYTES},
-                "contentFormat": {"type": "string", "enum": ["adf", "markdown", "plain_text"], "description": "Required with content. Use adf for an ADF document or markdown/plain_text for a string."},
-                "content": {"type": ["string", "object"], "description": "Description in contentFormat. Required with contentFormat."},
-                "customFields": {
-                    "type": "array", "minItems": 1, "maxItems": CUSTOM_LIMIT,
-                    "items": {
-                        "type": "object", "additionalProperties": false, "required": ["fieldId", "value"],
-                        "properties": {
-                            "fieldId": {"type": "string", "pattern": "^customfield_[1-9][0-9]*$", "maxLength": FIELD_ID_CAP},
-                            "value": {
-                                "type": ["string", "number", "object"],
-                                "description": "A nonempty string for text, a JSON number for number, or an object containing only a string optionId for a single select. The type and allowed option are checked against Jira create metadata."
-                            }
-                        }
-                    }
+                "fieldId": {"type": "string", "pattern": "^customfield_[1-9][0-9]*$", "maxLength": FIELD_ID_CAP},
+                "value": {
+                    "type": ["string", "number", "object"],
+                    "description": "A nonempty string for text, a JSON number for number, or an object containing only a string optionId for a single select."
                 }
             }
-        }),
-    )
-    .attribution(AttributionCapability::optional(
-        AttributionVerb::Add,
-        "description",
-        AttributionRepresentation::Adf,
-    ))
-    .documentation(json!({"allowedFieldIds": config.create_allowed_field_ids}))
-    .audit_input("project", "Project")
-    .audit_input("issueTypeId", "Issue Type ID")
-    .audit_input("summary", "Summary")
+        }
+    })
 }
 
 pub(super) struct ListInputs {
@@ -121,7 +100,7 @@ pub(super) fn parse_list(inputs: &Value) -> Result<ListInputs, ProviderError> {
     })
 }
 
-pub(super) fn parse_project(inputs: &Value) -> Result<String, ProviderError> {
+fn parse_project(inputs: &Value) -> Result<String, ProviderError> {
     let project = inputs
         .get("project")
         .and_then(Value::as_str)
@@ -177,6 +156,15 @@ pub(super) struct CustomField {
     value: FieldValue,
 }
 
+impl std::fmt::Debug for CustomField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CustomField")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One validated issue-create request including the fields proved against Jira
 /// metadata. Its body is available to backend implementations and test fixtures.
 pub struct JiraIssueCreateWithFieldsRequest {
@@ -187,13 +175,14 @@ pub struct JiraIssueCreateWithFieldsRequest {
 
 impl JiraIssueCreateWithFieldsRequest {
     pub fn body(&self) -> Value {
-        let mut fields = custom_field_values(&self.custom_fields);
-        fields.insert("project".into(), json!({"id": self.project_id.to_string()}));
-        fields.insert("issuetype".into(), json!({"id": self.issue.issue_type_id}));
-        fields.insert("summary".into(), json!(self.issue.summary));
-        if let Some(description) = &self.issue.description {
-            fields.insert("description".into(), description.clone());
-        }
+        let mut fields = backend::issue_create_standard_fields(
+            json!({"id": self.project_id.to_string()}),
+            &self.issue.issue_type_id,
+            &self.issue.summary,
+            None,
+            self.issue.description.as_ref(),
+        );
+        fields.extend(custom_field_values(&self.custom_fields));
         json!({"fields": fields})
     }
 }
@@ -212,33 +201,12 @@ fn custom_field_values(fields: &[CustomField]) -> serde_json::Map<String, Value>
         .collect()
 }
 
-pub(super) fn parse_create(
+pub(super) fn parse_custom_fields(
     inputs: &Value,
     config: &JiraContentConfig,
-) -> Result<(IssueCreateInputs, Vec<CustomField>), ProviderError> {
-    let object = inputs
-        .as_object()
-        .ok_or_else(|| invalid("create-with-fields inputs must be an object"))?;
-    if object.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "project" | "issueTypeId" | "summary" | "content" | "contentFormat" | "customFields"
-        )
-    }) {
-        return Err(invalid(
-            "create-with-fields inputs contain an unsupported property",
-        ));
-    }
-    let project = parse_project(inputs)?;
-    let issue_type_id = parse_type_id(inputs)?;
-    let summary = object
-        .get("summary")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("summary must be a string"))?;
-    validate_issue_summary("jira.issue.create.with_fields", summary)?;
-    let raw_fields = object
-        .get("customFields")
-        .and_then(Value::as_array)
+) -> Result<Vec<CustomField>, ProviderError> {
+    let raw_fields = inputs
+        .as_array()
         .filter(|fields| (1..=CUSTOM_LIMIT).contains(&fields.len()))
         .ok_or_else(|| invalid("customFields must contain 1 to 16 entries"))?;
     check_custom_bytes(raw_fields, config)?;
@@ -286,23 +254,25 @@ pub(super) fn parse_create(
             value,
         });
     }
-    let (description, content_audit) = prepare_optional_jira_content(
-        object,
-        "jira.issue.create.with_fields",
-        config.max_body_bytes,
-    )?
-    .map(|(body, audit)| (Some(body), Some(audit)))
-    .unwrap_or((None, None));
-    Ok((
-        IssueCreateInputs {
-            project,
-            issue_type_id,
-            summary: summary.to_string(),
-            description,
-            content_audit,
-        },
-        fields,
-    ))
+    Ok(fields)
+}
+
+pub(super) fn check_create_fields_configuration(
+    fields: &[CustomField],
+    config: &JiraProviderConfig,
+) -> Result<(), ProviderError> {
+    if fields.iter().any(|field| {
+        !config
+            .custom_fields
+            .create_allowed_field_ids
+            .contains(&field.id)
+    }) {
+        return Err(ProviderError::domain(
+            &custom_field::NOT_ALLOWED,
+            "Jira custom field is not allowlisted for issue creation",
+        ));
+    }
+    check_custom_bytes(&custom_field_values(fields), &config.content)
 }
 
 fn check_custom_bytes(
@@ -734,7 +704,7 @@ impl JiraProvider {
         for _ in 0..PREFLIGHT_PAGES {
             let response = self
                 .backend
-                .issue_create_fields(project_id, type_id, &request, CREATE, credential)
+                .issue_create_fields(project_id, type_id, &request, "issue.create", credential)
                 .await
                 .map_err(jira_backend_error)?;
             let page = parse_page(&response.value, &request)?;
@@ -769,43 +739,15 @@ impl JiraProvider {
     pub(super) async fn invoke_create_with_fields(
         &self,
         request: ProviderInvocation,
+        issue: IssueCreateInputs,
+        custom_fields: Vec<CustomField>,
+        attribution: Option<Value>,
+        credential: &AtlassianCredential,
     ) -> Result<ProviderResult, ProviderError> {
-        let project = parse_project(request.inputs())?;
-        ensure_authorized_project_scope(&project, request.resource_scopes()?)?;
-        let (mut issue, custom_fields) = parse_create(request.inputs(), &self.config.content)?;
-        for field in &custom_fields {
-            if !self
-                .config
-                .custom_fields
-                .create_allowed_field_ids
-                .contains(&field.id)
-            {
-                return Err(ProviderError::domain(
-                    &custom_field::NOT_ALLOWED,
-                    "Jira custom field is not allowlisted for issue creation",
-                ));
-            }
-        }
-        check_custom_bytes(&custom_field_values(&custom_fields), &self.config.content)?;
-        let attribution = if let Some(description) = issue.description.as_mut() {
-            self.apply_adf_attribution(CREATE, description, &request)?
-        } else if self.attribution.capability(CREATE).is_some() {
-            Some(attribution_skip_target_absent_audit())
-        } else {
-            None
-        };
-        if let (Some(description), Some(audit)) = (&issue.description, &mut issue.content_audit) {
-            finalize_jira_content(
-                description,
-                audit,
-                self.config.content.max_body_bytes,
-                attribution_audit_applied(attribution.as_ref()),
-            )?;
-        }
-        let credential = self.execution_credential(request.admitted())?;
+        let project = issue.project.clone();
         let started = Instant::now();
         let project_id = self
-            .confirm_create_field_project(&project, None, CREATE, &credential)
+            .confirm_create_field_project(&project, None, "issue.create", credential)
             .await?;
         let create = JiraIssueCreateWithFieldsRequest {
             project_id,
@@ -816,10 +758,10 @@ impl JiraProvider {
             project_id,
             &create.issue.issue_type_id,
             &create.custom_fields,
-            &credential,
+            credential,
         )
         .await?;
-        self.confirm_create_field_project(&project, Some(project_id), CREATE, &credential)
+        self.confirm_create_field_project(&project, Some(project_id), "issue.create", credential)
             .await?;
 
         let custom_field_ids: Vec<_> = create
@@ -829,21 +771,21 @@ impl JiraProvider {
             .collect();
         let mut audit = json!({
             "provider": "jira",
-            "operation": CREATE,
+            "operation": "issue.create",
             "project": project,
             "issueTypeId": create.issue.issue_type_id,
             "customFieldIds": custom_field_ids,
             "customFieldCount": custom_field_ids.len(),
             "descriptionProvided": create.issue.description.is_some(),
             "credentialMode": request.credential_mode(),
-            "egressProxy": self.backend.egress_proxy_audit(&credential),
+            "egressProxy": self.backend.egress_proxy_audit(credential),
         });
         merge_attribution_audit(&mut audit, attribution);
         merge_content_write_audit(&mut audit, create.issue.content_audit.as_ref());
         let write = JiraWrite::new(json!({"project": project}));
         let response = match self
             .backend
-            .create_issue_with_fields(create, &credential)
+            .create_issue_with_fields(create, credential)
             .await
         {
             Ok(response) => response,
@@ -881,7 +823,7 @@ impl JiraProvider {
         let readback = after_accepted_write("post_create_readback", locators.clone(), async {
             let readback = self
                 .backend
-                .issue_create_readback(&created.id, &credential)
+                .issue_create_readback(&created.id, credential)
                 .await
                 .map_err(jira_backend_error)?;
             let (issue, confirmed_project_id) = readback.value;
@@ -912,7 +854,7 @@ impl JiraProvider {
                 .with_upstream(Some(status), Some(elapsed_ms(started)))
         })?;
         let result = json!({
-            "operation": CREATE,
+            "operation": "issue.create",
             "issue": issue_view_result(&readback, &self.config),
             "customFieldIds": custom_field_ids,
         });

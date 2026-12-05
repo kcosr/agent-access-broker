@@ -1443,7 +1443,7 @@ impl JiraBackend for HttpJiraBackend {
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<(JiraIssue, u64)>, JiraBackendError> {
         let response = self
-            .compact_issue_value(issue_id, create_fields::CREATE, credential)
+            .compact_issue_value(issue_id, "issue.create", credential)
             .await?;
         let project_id = response
             .value
@@ -1517,7 +1517,7 @@ impl JiraBackend for HttpJiraBackend {
         request: JiraIssueCreateRequest,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
-        self.post_issue_create(issue_create_body(&request), "issue.create", credential)
+        self.post_issue_create(issue_create_body(&request), false, credential)
             .await
     }
 
@@ -1526,7 +1526,7 @@ impl JiraBackend for HttpJiraBackend {
         request: JiraIssueCreateWithFieldsRequest,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
-        self.post_issue_create(request.body(), create_fields::CREATE, credential)
+        self.post_issue_create(request.body(), true, credential)
             .await
     }
 
@@ -2341,7 +2341,7 @@ impl HttpJiraBackend {
     async fn post_issue_create(
         &self,
         body: Value,
-        operation: &'static str,
+        with_custom_fields: bool,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<JiraCreatedIssue>, JiraBackendError> {
         let url = self
@@ -2357,11 +2357,11 @@ impl HttpJiraBackend {
                 .request(Method::POST, url.clone())
                 .header("Accept", "application/json")
                 .json(&body),
-            UpstreamCall::new(operation),
+            UpstreamCall::new("issue.create"),
         )
         .await?;
         let status = response.status().as_u16();
-        if operation == create_fields::CREATE && matches!(status, 400 | 422) {
+        if with_custom_fields && matches!(status, 400 | 422) {
             let trace = take_upstream_trace(&mut response);
             let value = if response_has_json_content_type(&response) {
                 read_validation_json(response, self.limits.max_upstream_response_bytes)
@@ -2516,20 +2516,34 @@ pub(crate) fn issue_parent_set_body(request: &JiraIssueParentSetRequest) -> Valu
 }
 
 pub(crate) fn issue_create_body(request: &JiraIssueCreateRequest) -> Value {
-    let mut fields = serde_json::Map::new();
-    fields.insert("project".to_string(), json!({ "key": request.project }));
-    fields.insert(
-        "issuetype".to_string(),
-        json!({ "id": request.issue_type_id }),
+    let fields = issue_create_standard_fields(
+        json!({ "key": request.project }),
+        &request.issue_type_id,
+        &request.summary,
+        request.parent_issue.as_deref(),
+        request.description.as_ref(),
     );
-    fields.insert("summary".to_string(), json!(request.summary));
-    if let Some(parent_issue) = &request.parent_issue {
+    json!({ "fields": fields })
+}
+
+pub(super) fn issue_create_standard_fields(
+    project: Value,
+    issue_type_id: &str,
+    summary: &str,
+    parent_issue: Option<&str>,
+    description: Option<&Value>,
+) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    fields.insert("project".to_string(), project);
+    fields.insert("issuetype".to_string(), json!({ "id": issue_type_id }));
+    fields.insert("summary".to_string(), json!(summary));
+    if let Some(parent_issue) = parent_issue {
         fields.insert("parent".to_string(), json!({ "key": parent_issue }));
     }
-    if let Some(description) = &request.description {
+    if let Some(description) = description {
         fields.insert("description".to_string(), description.clone());
     }
-    json!({ "fields": fields })
+    fields
 }
 
 pub(crate) fn issue_link_create_body(request: &JiraIssueLinkCreateRequest) -> Value {

@@ -866,7 +866,7 @@ dependency_inward = "is blocked by"
 # Empty by default; ordinary project/action grants remain required.
 # Each listed field permits any JSON value/clear Jira accepts and its field-specific effects.
 allowed_field_ids = [] # for example ["customfield_12345"]
-# Independently approved for issue.create.with_fields, with its own action grant.
+# Custom fields approved for callers with an issue.create project grant.
 create_allowed_field_ids = [] # for example ["customfield_10421"]
 
 # Visibility restrictions are denied unless explicitly allowlisted.

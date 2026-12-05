@@ -613,20 +613,10 @@
         "type": "object",
         "properties": {
           "operation": {"const": "issue.create"},
-          "issue": {"$ref": "#/definitions/issueReadback"}
-        },
-        "required": ["operation", "issue"]
-      }
-    },
-    "issue.create.with_fields": {
-      "success": {
-        "type": "object",
-        "properties": {
-          "operation": {"const": "issue.create.with_fields"},
           "issue": {"$ref": "#/definitions/issueReadback"},
           "customFieldIds": {"type": "array", "items": {"type": "string"}}
         },
-        "required": ["operation", "issue", "customFieldIds"]
+        "required": ["operation", "issue"]
       }
     },
     "issue.transition.list": {

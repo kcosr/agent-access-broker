@@ -8,7 +8,7 @@ use wiremock::{
 };
 
 const READ: &str = "issue_type.fields.list";
-const WRITE: &str = "issue.create.with_fields";
+const WRITE: &str = "issue.create";
 const CLOUD: &str = "11111111-2222-4333-8444-555555555555";
 const API: &str = "/ex/jira/11111111-2222-4333-8444-555555555555/rest/api/3";
 const FIELD: &str = "customfield_10421";
@@ -17,6 +17,11 @@ const OPTION_LABEL: &str = "Private fixture option label";
 const SUMMARY: &str = "Synthetic issue from create field discovery";
 
 async fn mount(server: &MockServer) {
+    let created_issue = json!({"id":"20001","key":"PROJ-9","fields":{
+        "project":{"id":"10001","key":"PROJ"},
+        "issuetype":{"id":"10003","name":"Task","subtask":false},
+        "summary":SUMMARY
+    }});
     for (method_name, route, status, body) in [
         (
             "GET",
@@ -31,16 +36,8 @@ async fn mount(server: &MockServer) {
             json!({"id":"10001","key":"PROJ","name":"Fixture project"}),
         ),
         ("POST", "issue", 201, json!({"id":"20001","key":"PROJ-9"})),
-        (
-            "GET",
-            "issue/20001",
-            200,
-            json!({"id":"20001","key":"PROJ-9","fields":{
-                "project":{"id":"10001","key":"PROJ"},
-                "issuetype":{"id":"10003","name":"Task","subtask":false},
-                "summary":SUMMARY
-            }}),
-        ),
+        ("GET", "issue/20001", 200, created_issue.clone()),
+        ("GET", "issue/PROJ-9", 200, created_issue),
     ] {
         Mock::given(method(method_name))
             .and(path(format!("{API}/{route}")))
@@ -179,13 +176,19 @@ fn assert_read(envelope: &Value) {
     );
 }
 
-fn assert_write(envelope: &Value) {
+fn assert_create(envelope: &Value) {
     assert_eq!(envelope["decision"], "allow", "{envelope}");
+    assert_eq!(envelope["action"], WRITE);
     let result = &envelope["result"];
     assert_eq!(result["operation"], WRITE);
-    assert_eq!(result["customFieldIds"], json!([FIELD]));
     assert_eq!(result["issue"]["key"], "PROJ-9");
     assert_eq!(result["issue"]["summary"], SUMMARY);
+}
+
+fn assert_write(envelope: &Value) {
+    assert_create(envelope);
+    let result = &envelope["result"];
+    assert_eq!(result["customFieldIds"], json!([FIELD]));
     assert!(!result.to_string().contains(OPTION_ID));
 }
 
@@ -203,6 +206,14 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     assert_eq!(
         write_spec["documentation"]["allowedFieldIds"],
         json!([FIELD])
+    );
+    assert_eq!(
+        write_spec["inputSchema"]["properties"]["customFields"]["type"],
+        "array"
+    );
+    assert_eq!(
+        write_spec["inputSchema"]["required"],
+        json!(["project", "issueTypeId", "summary"])
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 
@@ -223,24 +234,41 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     ));
     assert_read(&send(&broker, "jira", READ, &read_inputs()));
 
+    let create = [
+        "jira",
+        "issue",
+        "create",
+        "--project",
+        "PROJ",
+        "--issue-type-id",
+        "10003",
+        "--summary",
+        SUMMARY,
+    ];
+    let before_plain = server.received_requests().await.unwrap().len();
+    let plain = run(&broker, &create);
+    assert_create(&plain);
+    assert!(plain["result"].get("customFieldIds").is_none());
+    let after_plain = server.received_requests().await.unwrap();
+    let [post, readback] = &after_plain[before_plain..] else {
+        panic!("ordinary create should only send the create and readback requests");
+    };
+    assert_eq!(post.method.as_str(), "POST");
+    assert_eq!(post.url.path(), format!("{API}/issue"));
+    assert_eq!(
+        post.body_json::<Value>().unwrap(),
+        json!({"fields":{
+            "project":{"key":"PROJ"},"issuetype":{"id":"10003"},"summary":SUMMARY
+        }})
+    );
+    assert_eq!(readback.method.as_str(), "GET");
+    assert_eq!(readback.url.path(), format!("{API}/issue/PROJ-9"));
+
     let fields = broker.directory().join("create-fields.json");
     std::fs::write(&fields, write_inputs()["customFields"].to_string()).unwrap();
-    assert_write(&run(
-        &broker,
-        &[
-            "jira",
-            "issue",
-            "create-with-fields",
-            "--project",
-            "PROJ",
-            "--issue-type-id",
-            "10003",
-            "--summary",
-            SUMMARY,
-            "--custom-fields-file",
-            fields.to_str().unwrap(),
-        ],
-    ));
+    let mut create_with_fields = create.to_vec();
+    create_with_fields.extend(["--custom-fields-file", fields.to_str().unwrap()]);
+    assert_write(&run(&broker, &create_with_fields));
     assert_write(&send(&broker, "jira", WRITE, &write_inputs()));
 
     let mut stdio = list_mcp::StdioMcp::start(command(&broker));
@@ -276,12 +304,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
             read_inputs(),
             assert_read as fn(&Value),
         ),
-        (
-            WRITE,
-            "jira_issue_create_with_fields",
-            write_inputs(),
-            assert_write,
-        ),
+        (WRITE, "jira_issue_create", write_inputs(), assert_write),
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == action).unwrap();
         let arguments = json!({"inputs":inputs});
@@ -312,7 +335,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         server.received_requests().await.unwrap().len(),
         before.len()
     );
-    let posts = before
+    let posts = before[after_plain.len()..]
         .iter()
         .filter(|request| request.method.as_str() == "POST");
     let expected = json!({"fields":{

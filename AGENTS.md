@@ -1101,7 +1101,7 @@ grant, typed/generic writes and clears, omission and size denial on transport
 surfaces, projections, and audit omission of custom-field values.
 The `create_fields` smoke uses synthetic HTTP on the production Jira backend
 to exercise project identity, the CLI, send, both MCP transports, and read-only
-token admission for these separate actions.
+token admission for create-field discovery and `issue.create`.
 The ignored `real_jira_smoke` test is only for a live broker that has already
 been configured with real Jira credentials.
 
@@ -1289,8 +1289,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   and send exactly one fields entry. Jira owns type/context/editability rules.
   Return a value-free acknowledgement without reading the field. Preserve write
   uncertainty receipts; never audit field values or raw Jira validation errors.
-  Create with fields has its own empty-by-default allowlist, checked after
-  Broker authorization and before upstream requests. Use the selected
+  Optional custom fields on `issue.create` have an empty-by-default allowlist,
+  checked after Broker authorization and before upstream requests. Use the selected
   execution credential and confirmed numeric project ID for bounded preflight
   and creation, with a project-key recheck by ID. Keep preflight denials free
   of POSTs, known Jira rejects value-free, and unverified response IDs out of

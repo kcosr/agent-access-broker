@@ -193,7 +193,10 @@
   "issue.create": {
     "scope": "Authorization is by Jira project. Use the Jira project key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
     "content": "Supply content with explicit contentFormat for the description. The pair is optional; omit both for no description. When advertised, adf is a JSON document object; markdown and plain_text are strings converted to ADF. Format is never inferred; read this action's contentFormat enum. Do not append your own attribution footer; configured attribution is applied in native ADF when content is written. Oversize content returns body_size_denied/413 and an unsupported format returns body_format_unsupported/415; source and converted content are omitted from audit and diagnostics.",
-    "workflow": "Discover issueTypeId with jira.issue_type.list using the intended credential context and pass its decimal-string ID unchanged. Use issue_type.fields.list to inspect requirements and the separately authorized issue.create.with_fields for approved custom fields. Creating an Epic, creating children and adding dependencies are separate authorized mutations without a multi-call rollback. Use issue.child.create for a new child or issue.parent.set for an existing issue.",
+    "workflow": "Discover issueTypeId with jira.issue_type.list using the intended credential context and pass its decimal-string ID unchanged. With its read grant, use issue_type.fields.list to inspect create requirements and options for the same project and issue type. Creating an Epic, creating children and adding dependencies are separate authorized mutations. Use issue.child.create for a new child or issue.parent.set for an existing issue.",
+    "customFields": "The project-scoped create grant covers optional customFields. Omit the array when you have no custom values. Supply one to sixteen entries with fieldId and value. Use a field ID in documentation.allowedFieldIds and a supported text, JSON number, or single-select value with an enabled decimal-string optionId. The Broker validates submitted values against live Jira create metadata. Jira evaluates omitted fields, defaults, and workflow rules. Use --custom-fields-file with the typed CLI to pass a JSON array of entries.",
+    "limits": "The custom fields array and serialized custom values in the Jira body are each bounded by the smaller of content.max_body_bytes and 16 KiB. The write checks up to eight Jira metadata pages of 50 fields each. Use issue_type.fields.list with a smaller maxResults to inspect oversized metadata pages.",
+    "result": "Returns the verified issue. When customFields is supplied, customFieldIds lists the fields Jira accepted in request order. Jira workflows may change the values after creation. A definitive Jira validation failure for a request with custom fields reports sanitized field IDs when available. Reconcile an uncertain or unverified mutation before retrying.",
     "inputExamples": [
       {
         "label": "Canonical inputs",
@@ -211,6 +214,17 @@
           "summary": "Document rollout",
           "contentFormat": "markdown",
           "content": "## Rollout\n\nFollow the approved checklist."
+        }
+      }
+    ],
+    "inputTemplates": [
+      {
+        "label": "Replace project, type, field and option IDs with the authorized Jira values",
+        "inputs": {
+          "project": "<PROJECT>",
+          "issueTypeId": "<ISSUE_TYPE_ID>",
+          "summary": "Document rollout",
+          "customFields": [{"fieldId": "<FIELD_ID>", "value": {"optionId": "<OPTION_ID>"}}]
         }
       }
     ],
@@ -267,25 +281,6 @@
     ],
     "typedCommand": "Typed CLI wrapper: agent-access jira issue update [OPTIONS] [ISSUE]; run agent-access jira issue update --help for flags and input alternatives.",
     "outputContent": "The common outputContentFormat selects each declared rich body as {format,value}; metadata remains structured JSON. Jira supports markdown, text, and adf, with Markdown as the built-in preference. No extra provider fetch occurs; inputs.contentFormat controls writes independently."
-  },
-  "issue.create.with_fields": {
-    "authorization": "Requires a separate write grant for the project and field IDs in providers.jira.custom_fields.create_allowed_field_ids. The allowlist applies to every caller with this action and project authority. The existing update-only allowlist is independent.",
-    "workflow": "Read issue_type.fields.list with the same project, type and credential. Supply one to sixteen approved customFields entries as fieldId and value. Use text, a JSON number, or a single-select object whose optionId is an enabled decimal-string Jira choice. The Broker verifies the supplied values against live metadata before dispatch. Jira validates omitted fields, defaults and workflow requirements.",
-    "content": "The description takes content with an explicit contentFormat. Omit both for no description. Configured attribution applies to the native ADF description.",
-    "result": "Returns the verified issue and the submitted customFieldIds in request order. This confirms creation and acknowledges field acceptance by Jira. The response does not attest to field values after Jira workflows. A definitive Jira validation failure reports sanitized field IDs when available. Reconcile an uncertain or unverified mutation before retrying.",
-    "limits": "Custom fields are bounded by the smaller of content.max_body_bytes and 16 KiB. Preflight scans at most eight pages of 50 fields each. Use issue_type.fields.list with a smaller maxResults to inspect oversized metadata pages.",
-    "inputTemplates": [
-      {
-        "label": "Replace project, type, field and option IDs with the authorized Jira values",
-        "inputs": {
-          "project": "<PROJECT>",
-          "issueTypeId": "<ISSUE_TYPE_ID>",
-          "summary": "Document rollout",
-          "customFields": [{"fieldId": "<FIELD_ID>", "value": {"optionId": "<OPTION_ID>"}}]
-        }
-      }
-    ],
-    "typedCommand": "Typed CLI wrapper: agent-access jira issue create-with-fields [OPTIONS] --project <PROJECT> --issue-type-id <ISSUE_TYPE_ID> --summary <SUMMARY> --custom-fields-file <CUSTOM_FIELDS_FILE>; run agent-access jira issue create-with-fields --help for flags and input alternatives."
   },
   "issue.custom_field.set": {
     "scope": "Authorization is by Jira project; a grant for issue.update alone does not grant this action. The operator must allow fieldId in providers.jira.custom_fields.allowed_field_ids; the default empty list permits no custom-field writes. The provider-wide allowlist applies to every caller with matching action and project authority, allowing each caller to write every listed field. Use the issue key or accepted browser URL, not a policy resource ID.",
