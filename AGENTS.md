@@ -1297,9 +1297,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   malformed archive flags. Use one bounded preflight with the selected
   execution credential and confirmed numeric project ID for both field
   families. Apply the combined serialized field cap before upstream work,
-  recheck the project by ID, and send one create POST. Audit records field
-  IDs and counts. Keep known Jira rejects value-free and unverified response
-  IDs out of safe reconciliation locators.
+  recheck the project by ID, and send one create POST after preflight succeeds.
+  End a denied preflight before any mutation. Audit records field IDs and
+  counts. Keep known Jira rejects value-free and unverified response IDs out
+  of safe reconciliation locators.
   Transition discovery and apply use the selected execution credential and the
   confirmed immutable issue ID. Apply rechecks its own credential's transition
   availability and destination; only resolution is a supported submitted field.
