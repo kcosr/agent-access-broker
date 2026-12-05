@@ -8884,7 +8884,7 @@ async fn stream_bytes(stream: ProviderResultStream) -> Vec<u8> {
     }
 }
 
-fn jira_config() -> JiraProviderConfig {
+pub(super) fn jira_config() -> JiraProviderConfig {
     jira_config_with_search_cap(50)
 }
 

@@ -913,7 +913,8 @@ mod tests {
                 {"fieldId": "customfield_10003", "value": {"optionId": "10114"}}
             ]
         });
-        let (issue, custom_fields) = parse_create(&inputs, &JiraContentConfig::default()).unwrap();
+        let mut issue = parse_issue_create_inputs(&inputs, &crate::tests::jira_config()).unwrap();
+        let custom_fields = issue.custom_fields.take().unwrap();
         let upstream = json!({"fields": [
             {"fieldId": "customfield_10001", "key": "customfield_10001", "required": true,
              "name": "Text", "operations": ["set"], "schema": {"type": "string",
@@ -966,6 +967,7 @@ mod tests {
 
     #[test]
     fn custom_value_and_locator_parse_errors_withhold_submitted_values() {
+        let mut config = crate::tests::jira_config();
         let field = json!({"fieldId": "customfield_10001", "value": "redacted"});
         let valid = json!({
             "project": "PROJ", "issueTypeId": "10003", "summary": "Fix rollout",
@@ -980,21 +982,18 @@ mod tests {
         ] {
             let mut inputs = valid.clone();
             inputs["customFields"] = fields;
-            let error = parse_create(&inputs, &JiraContentConfig::default())
-                .err()
-                .unwrap();
+            let error = parse_issue_create_inputs(&inputs, &config).unwrap_err();
             assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
             assert!(!error.message.contains("redacted"));
         }
         let mut inputs = valid.clone();
         inputs["issueTypeId"] = json!("1".repeat(33));
-        assert!(parse_create(&inputs, &JiraContentConfig::default()).is_err());
-        let small = JiraContentConfig {
-            max_body_bytes: 32,
-            ..Default::default()
-        };
+        assert!(parse_issue_create_inputs(&inputs, &config).is_err());
+        config.content.max_body_bytes = 32;
         assert_eq!(
-            parse_create(&valid, &small).err().unwrap().reason_code(),
+            parse_issue_create_inputs(&valid, &config)
+                .unwrap_err()
+                .reason_code(),
             ReasonCode::BodySizeDenied
         );
     }
