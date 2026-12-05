@@ -9,12 +9,13 @@ use agent_access_gitlab::{GITLAB_BACKEND, GITLAB_OAUTH_DIALECT};
 use agent_access_gmail::{GMAIL_BACKEND, GOOGLE_OAUTH_DIALECT};
 use agent_access_jira::JIRA_BACKEND;
 use agent_access_provider::{BackendRegistration, OAuthDialectRegistration};
+use agent_access_sonarqube::SONARQUBE_BACKEND;
 use agent_access_teams::TEAMS_BACKEND;
 
 /// Native providers, in resource-type listing order. The development
 /// `oauth_stub` records backend comes last, so its resource type keeps the
 /// bundled listing order.
-static NATIVES: [&BackendRegistration; 8] = [
+static NATIVES: [&BackendRegistration; 9] = [
     &JIRA_BACKEND,
     &CONFLUENCE_BACKEND,
     &GITLAB_BACKEND,
@@ -22,6 +23,7 @@ static NATIVES: [&BackendRegistration; 8] = [
     &FAKE_BACKEND,
     &GMAIL_BACKEND,
     &TEAMS_BACKEND,
+    &SONARQUBE_BACKEND,
     &OAUTH_STUB_BACKEND,
 ];
 /// OAuth dialects selected on their own. The MCP import selection
@@ -87,6 +89,7 @@ mod tests {
                 "fake",
                 "gmail",
                 "teams",
+                "sonarqube",
                 "oauth_stub"
             ]
         );
@@ -162,6 +165,7 @@ mod tests {
                 "agent-access-openapi-gateway: gateway openapi_gateway",
                 "agent-access-openapi-gateway-import: import openapi_gateway",
                 "agent-access-openapi-upstream: import openapi_http",
+                "agent-access-sonarqube: native sonarqube",
                 "agent-access-teams: native teams",
             ]
         );
@@ -172,7 +176,7 @@ mod tests {
         // Exercise the actual registered configuration parsers and descriptors.
         // Parsing and projection do not resolve credentials or contact providers.
         let raw = format!(
-            "{}\n[providers.gmail]\n[providers.teams]\nallowed_upstream_hosts = []\n[providers.cloudbees_ci]\ncontrollers = {{}}\n[providers.fake]\n[providers.oauth_stub]\nbase_url = \"http://127.0.0.1:8099\"\n",
+            "{}\n[providers.gmail]\n[providers.teams]\nallowed_upstream_hosts = []\n[providers.cloudbees_ci]\ncontrollers = {{}}\n[providers.fake]\n[providers.sonarqube]\nbase_url = \"https://sonar.example.test/sonarqube\"\nallowed_upstream_hosts = [\"https://sonar.example.test/sonarqube/api/**\"]\n[providers.oauth_stub]\nbase_url = \"http://127.0.0.1:8099\"\n",
             include_str!("../../../agent-access-broker.sample.toml")
                 .replace("[deployment]", "[deployment]\nenable_fake_service = true")
         );
@@ -295,6 +299,7 @@ mod tests {
                 "fake",
                 "gmail",
                 "teams",
+                "sonarqube",
                 "oauth_stub"
             ]
             .into_iter()

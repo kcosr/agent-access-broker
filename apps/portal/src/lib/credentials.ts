@@ -2,8 +2,10 @@
 // connections (one credential slot several services consume), the token types
 // they accept and the token form's choice among them, its stored rows the
 // configuration no longer selects, and the wording that names consumers.
+import type { BadgeTone } from "../app-types";
 import type { ConnectionConsumer, CredentialConnection, CredentialList, CredentialTokenProfile } from "../types";
 import { plural } from "../workbench";
+import { credentialStatus } from "./helpers";
 
 export const EMPTY_CREDENTIAL_LIST: CredentialList = { connections: [], retained: [] };
 
@@ -30,9 +32,36 @@ export function repositoryConsumers(consumers: ConnectionConsumer[]): Connection
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.includes("repository"));
 }
 
+/** Eligible consumers whose probe requires an exact project key. */
+export function projectKeyConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
+  return consumers.filter(({ credentialVerificationSupported, credentialVerificationInputs }) =>
+    credentialVerificationSupported && credentialVerificationInputs.length === 1 && credentialVerificationInputs[0] === "projectKey"
+  );
+}
+
 /** Eligible consumers whose probe requires no additional form fields. */
 export function directVerificationConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.length === 0);
+}
+
+/** Flag failed checks and unchecked tokens that can be verified in the portal. */
+export function credentialNeedsAttention({ credential, consumers }: Pick<CredentialConnection, "credential" | "consumers">): boolean {
+  const status = credentialStatus(credential);
+  return status === "Verification failed" ||
+    (status === "Not verified" && (
+      directVerificationConsumers(consumers).length > 0 ||
+      repositoryConsumers(consumers).length > 0 ||
+      projectKeyConsumers(consumers).length > 0
+    ));
+}
+
+/** Unchecked tokens without a portal check use the neutral status tone. */
+export function credentialTone(connection: Pick<CredentialConnection, "credential" | "consumers">): BadgeTone {
+  const { credential } = connection;
+  if (credential?.status !== "active") return "neutral";
+  if (credential.verificationStatus === "verification_failed") return "danger";
+  if (credential.verificationStatus === "upstream_verified" || credential.verificationStatus === "local_verified") return "success";
+  return credentialNeedsAttention(connection) ? "warning" : "neutral";
 }
 
 /** A token type (profile) as the portal names it: its label, else its profile ID. */

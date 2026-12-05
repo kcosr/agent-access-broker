@@ -44,6 +44,8 @@ inclusion but cannot be used as an excluded group member. This build registers:
 - `cloudbees_ci_job` supports `exact`, `namespace`, and `all` selectors.
 - `teams_notification_destination` supports `exact` and `all` selectors; an
   exact entry binds its alias to one encrypted Workflow URL in managed storage.
+- `sonarqube_project` supports `exact` and `all` selectors. Exact selectors use
+  case-sensitive SonarQube project keys.
 - `fake_project` supports `exact` and `all` selectors; it belongs to the
   development `fake` service.
 - `oauth_collection` supports `exact` and `all` selectors; it belongs to the

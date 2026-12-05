@@ -12,10 +12,11 @@ use agent_access_gitlab::{GITLAB_BACKEND, GITLAB_OAUTH_DIALECT};
 use agent_access_gmail::{GMAIL_BACKEND, GOOGLE_OAUTH_DIALECT};
 use agent_access_jira::JIRA_BACKEND;
 use agent_access_provider::{BackendRegistration, OAuthDialectRegistration};
+use agent_access_sonarqube::SONARQUBE_BACKEND;
 use agent_access_teams::TEAMS_BACKEND;
 
 /// The natives the assembly selects, in its listing order.
-static NATIVES: [&BackendRegistration; 8] = [
+static NATIVES: [&BackendRegistration; 9] = [
     &JIRA_BACKEND,
     &CONFLUENCE_BACKEND,
     &GITLAB_BACKEND,
@@ -23,6 +24,7 @@ static NATIVES: [&BackendRegistration; 8] = [
     &FAKE_BACKEND,
     &GMAIL_BACKEND,
     &TEAMS_BACKEND,
+    &SONARQUBE_BACKEND,
     // Last, so its resource type keeps the bundled listing order.
     &OAUTH_STUB_BACKEND,
 ];
@@ -88,7 +90,7 @@ fn replacing_dialect(
 
 fn replacing_native(
     replacement: &'static BackendRegistration,
-) -> [&'static BackendRegistration; 8] {
+) -> [&'static BackendRegistration; 9] {
     NATIVES.map(|native| {
         if native.kind() == replacement.kind() {
             replacement
@@ -99,7 +101,7 @@ fn replacing_native(
 }
 
 fn registry_of(
-    natives: [&'static BackendRegistration; 8],
+    natives: [&'static BackendRegistration; 9],
     dialects: [&'static OAuthDialectRegistration; 4],
 ) -> BackendRegistry {
     BackendRegistry::new(natives)

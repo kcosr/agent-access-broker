@@ -286,6 +286,23 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **SonarQube Server project access.** Use a shared or portal-managed personal
+  SonarQube User token and grant individual actions on `sonarqube_project`
+  resources to read project metadata, quality gates, measures, and issues.
+  Verify a saved personal token's Browse access on a granted private project
+  through the portal, CLI, or HTTP API.
+  Issue reads include MQR impacts, and searches paginate within one project.
+  Separate write grants allow issue comments and the `accept`, `falsepositive`,
+  and `reopen` transitions. See [SonarQube setup](docs/providers-sonarqube.md).
+  ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
+
+- **SDK:** Native providers can declare a project credential probe with
+  `CredentialDescriptor::with_project_verification` and implement
+  `Provider::verify_project_credential`. The `projectKey` verification input
+  is reserved for descriptors that declare a project verification scope.
+  [Credential verification](docs/provider-sdk.md#credential-verification)
+  ([#136](https://github.com/kcosr/agent-access-broker/pull/136))
+
 - **Registered applications can mint short-lived access keys and inspect or
   revoke their own keys and Broker tokens.** Registration `access_key_types`
   controls the currently eligible types; consent displays them. Broker-tools

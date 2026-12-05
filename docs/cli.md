@@ -653,7 +653,7 @@ literal or alternate token sources").
   token you can store now, each with the token profiles (token types) it
   accepts from you in `tokenProfiles`, their labels and input forms.
 - `credentials inspect <connection>` — `GET /v1/credentials/connections/{connection}`.
-- `credentials put <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO>]`
+- `credentials put <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY>]`
   — fetches the broker-owned input schema of the chosen profile first
   (`GET /v1/credentials/connections/{connection}/input-schema`, with
   `?profile=...` when `--profile` is set), builds the secret body from the field
@@ -663,15 +663,20 @@ literal or alternate token sources").
   connection accepts several, and may be omitted when it accepts one. The
   broker refuses a profile the connection does not accept from you. With
   `--verify`, it follows up with
-  `POST /v1/credentials/connections/{connection}/verify`.
+  `POST /v1/credentials/connections/{connection}/verify`. Use
+  `--verify-service` to select a consumer and either `--verify-repository`
+  or `--verify-project-key` to supply its scope when required.
 - `credentials delete <connection>` — `DELETE /v1/credentials/connections/{connection}`.
-- `credentials verify <connection> [--service <SERVICE>] [--repository <REPO>]` —
+- `credentials verify <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY>]` —
   `POST /v1/credentials/connections/{connection}/verify`, probing as you through
   a service using the connection that you hold a `per_user` grant on. Without
-  `--service`, the broker picks the first such service with an identity probe,
-  or checks the token locally. `--repository <namespace/repository>` selects a
-  Git gateway service, for example
-  `credentials verify gitlab --service gitlab_git --repository team/project`.
+  `--service`, the Broker tries eligible consumers that accept the supplied
+  input. With neither scope option, this can run an identity probe or check the
+  token locally. Use `--repository <namespace/repository>` for a Git gateway,
+  as in `credentials verify gitlab --service gitlab_git --repository team/project`.
+  Use `--project-key <KEY>` for SonarQube, as in
+  `credentials verify sonarqube --project-key payments-api`, to check Browse
+  access on that granted private project. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
 - `credentials delete-retained <credential-id>` —
   `DELETE /v1/credentials/retained/{credentialId}`, for a retained row that
   `credentials list` shows. A connection's active token is deleted with
@@ -1097,7 +1102,7 @@ the same effective group.
   token-boundary JSON file flag.
   Pause and resume likewise accept only `agent_invoke`; authentication,
   management, and browser-session backing tokens cannot be paused.
-- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
+- `admin credentials list <principal> | list-stored [--principal <PRINCIPAL>] | targets <principal> | inspect <principal> <connection> | put <principal> <connection> [--profile <PROFILE>] [field flags] [--verify] [--verify-service <SERVICE>] [--verify-repository <REPO> | --verify-project-key <KEY>] | delete <principal> <connection> | verify <principal> <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY>] | inspect-by-id <credential-id> | delete-by-id <credential-id> | rewrap --from-key <ID> --to-key <ID>`.
   `admin credentials put` mirrors the self-service `credentials put` field-source
   set, `--profile` choice and `--verify` follow-up, with a leading `<principal>`
   positional; the principal's kind decides which profiles it accepts, and
@@ -1105,8 +1110,8 @@ the same effective group.
   the `/v1/admin/principals/{principal}/credentials/connections/{connection}`
   routes. These apply only when the connection selects a token for the
   principal, such as a service account's administrator-provisioned token.
-  Verification probes as the principal, so an administrator needs no invocation
-  grants of its own. `list <principal>` uses
+  The verification scope flags match self-service and the probe uses the
+  principal's grants. `list <principal>` uses
   `GET /v1/admin/principals/{principal}/credentials`, the principal's
   connections and retained rows in the shape of its own `credentials list`,
   including each OAuth connection's `remoteRevocation`, which shows whether
@@ -1309,7 +1314,8 @@ Field sources:
   is allowed across the whole command).
 - Convenience aliases: `--username`, `--username-env`, and
   `--username-file`, plus `--profile`, `--display-name`, `--expires-at`,
-  `--verify`, `--verify-service`, and `--verify-repository`.
+  `--verify`, `--verify-service`, `--verify-repository`, and
+  `--verify-project-key`.
 
 Rules:
 

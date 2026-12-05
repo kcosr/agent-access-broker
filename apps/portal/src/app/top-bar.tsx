@@ -21,7 +21,8 @@ import {
   formatDateTime,
   useToast
 } from "../workbench";
-import { credentialStatus, identityDisplayName } from "../lib/helpers";
+import { credentialNeedsAttention } from "../lib/credentials";
+import { identityDisplayName } from "../lib/helpers";
 import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, usePolicyStatus } from "../data/queries";
 import { useAuthActions } from "../mutations/auth";
 import { useActiveRoute, useSelfSubject } from "./active-route";
@@ -101,15 +102,10 @@ export function PortalTopBar() {
   );
 }
 
-/** Credentials that are saved but not verified, or failed verification. */
+/** The active verification warnings for saved credentials. */
 function useCredentialAttention(enabled: boolean) {
   const data = useConsoleData(useSelfSubject(), enabled);
-  if (!enabled) return 0;
-  return data.credentials.connections.filter((connection) => {
-    if (!connection.credential) return false;
-    const status = credentialStatus(connection.credential);
-    return status === "Not verified" || status === "Verification failed";
-  }).length;
+  return enabled ? data.credentials.connections.filter(credentialNeedsAttention).length : 0;
 }
 
 function RuntimeStatus() {

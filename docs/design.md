@@ -198,7 +198,7 @@ also includes a same-origin browser portal frontend:
   Markdown/plain-text conversion into those formats; and attribution footers.
 - **Backend crates** — `agent-access-jira`, `agent-access-confluence`,
   `agent-access-gitlab`, `agent-access-cloudbees-ci`, `agent-access-gmail`,
-  `agent-access-teams`, and the development
+  `agent-access-teams`, `agent-access-sonarqube`, and the development
   `agent-access-fake` depend on `agent-access-provider` (Jira, Confluence, and
   GitLab also on `agent-access-content`; Jira and Confluence on
   `agent-access-atlassian`), never on core; the broker binary registers them.
@@ -409,8 +409,9 @@ documentation, not field-level enforcement. See the
 ## Naming contracts
 
 - **Service names** match `^[a-z][a-z0-9_-]{0,62}$`. The built-in providers are
-  `jira`, `confluence`, `gitlab`, and `cloudbees_ci`; Git gateway services and the test-only
-  `fake` provider use the same grammar.
+  `jira`, `confluence`, `gitlab`, `cloudbees_ci`, `sonarqube`, `gmail`, and
+  `teams`. Git gateway services and the test-only `fake` provider use the same
+  grammar.
 - **Identity source names** match `^[A-Za-z0-9._-]{1,128}$` and must be unique.
   `browser-session` is reserved in any letter case for portal sign-in sessions.
 - **Policy subjects** are `user:<principal>` or `group:<group>`;
@@ -521,9 +522,10 @@ on redirect targets.
 The SDK provides a continuation envelope (`ContinuationFamily`,
 `ContinuationBinding`, `ContinuationSigner`) for native actions that return a
 resumable cursor, page token or handle. Every native provider that returns such
-a token uses it: CloudBees CI log cursors and job-list tokens, GitLab REST page tokens, Gmail and
-Jira search page tokens, and Confluence search cursors, list tokens and draft
-handles. A provider declares each token family once: its service and purpose, a
+a token uses it, including CloudBees CI log cursors and job-list tokens,
+GitLab REST page tokens, Gmail and Jira search page tokens, Confluence search
+cursors, list tokens and draft handles, and SonarQube issue-search cursors.
+A provider declares each token family once: its service and purpose, a
 version, an explicit payload cap (a family relaying an upstream token may
 instead derive it at construction from a configured limit), an optional expiry,
 and a signing lifetime:
@@ -550,15 +552,15 @@ gateway cloud ID for Atlassian gateway routes, so an Atlassian scoped API token
 tokens. A method switch, account
 replacement, disconnect and reconnect, or tenant change therefore invalidates
 their tokens, while routine refresh and, for stable-key families, a restart
-keep them; static token values are not bound. The binding is a
-canonical, length-delimited encoding whose digest enters the HMAC context with
-the service, purpose and version; the token itself carries only the version,
-the expiry, the provider payload and the MAC. Any other binding, purpose, key
-or version rejects the token, and obsolete versions are never decoded. The
-encoded size cap is derived exactly from the payload cap; an oversized payload
-or token is an error, never truncated. The effective grant boundary is not
-bound: the host authorizes every continuation under current policy and the
-provider re-applies its containment and result checks. Each provider's
+keep them; static token values are not bound. The binding is a canonical,
+length-delimited encoding. Its digest enters the authentication context with
+the service, purpose and version. Signed families use HMAC. Confidential
+families encrypt and authenticate the payload with AES-256-GCM and preserve
+the original expiry when sealing the next cursor. The SDK rejects mismatches
+in binding, purpose, key, or version. It derives the encoded size cap from
+the payload cap and rejects any oversized payload or token. The host authorizes
+every continuation under current policy. The provider re-applies the effective
+grant boundary and its containment and result checks. Each provider's
 documentation states its families' bindings and lifetimes.
 
 A family that relays an upstream service's own page token seals it as text,

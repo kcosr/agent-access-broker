@@ -826,11 +826,12 @@ method returns HTTP 400 `input_invalid`.
 
 A connection lists its *consumers*: the consuming services the caller holds an
 active `per_user` grant on, each with `service`, `displayName`,
-`credentialVerificationSupported` (whether the consumer supports verification;
-false for a push-only Git gateway), and `credentialVerificationInputs` (inputs
-verifying through that service needs besides the credential, such as `["repository"]` for a Git gateway; `[]` when it
-needs none). `otherConsumers` counts the consuming services the caller is not
-entitled to, which the connection serves too.
+`credentialVerificationSupported`, and `credentialVerificationInputs`.
+SonarQube advertises `true` and `["projectKey"]`. Git gateways with a
+read-only probe advertise `true` and `["repository"]`. An empty input list
+means the consumer requires no additional inputs. Push-only Git gateways
+advertise `false` for verification support. `otherConsumers` counts
+consuming services outside the caller's grants.
 
 `GET /v1/credentials` returns the caller's connections and retained rows:
 
@@ -1018,20 +1019,44 @@ returned. A failed upstream verify is one reporting `upstream_unauthorized`,
 with HTTP status 424, 502, 503, or 504.
 
 `POST /v1/credentials/connections/{connection}/verify` accepts an optional JSON
-body `{"service": "…", "repository": "…"}`. Verification is authorized like
-storing the token, and its probe always runs as the credential owner, through a
-consumer the owner holds a `per_user` grant on; an administrator's own grants
-never authorize a probe. `service` names the consumer to probe. Without it, the
-broker probes the owner's entitled consumers in service ID order, other than
-those needing a `repository`, until one whose backend has an identity probe
-answers (GitLab REST `/user`, Jira `myself`, Confluence `user/current`); when
-none has a probe, the token is checked locally only (`local_verified`). A
-`repository` selects a Git gateway consumer: the broker authorizes that
-repository against the owner's `repo.fetch` policy before issuing a minimal
-read-only Git smart-HTTP discovery request upstream, for example
-`{"service": "gitlab_git", "repository": "team/project"}`. The verified
-credential's response adds `probeService`, the consumer whose probe answered
-(`null` for a local check), which the audit target records too.
+body. Its fields are `service`, `repository`, and `projectKey`. Send at most
+one of `repository` and `projectKey`.
+Verification uses the same management authorization as storing the token.
+The probe uses the saved token and the credential owner's `per_user` grants,
+including on the corresponding administrator route. `service` names the
+consumer to probe. If omitted, the Broker tries the owner's eligible
+consumers that accept the supplied inputs in service ID order until a probe
+answers. With neither scope input, eligible consumers include identity
+probes such as GitLab REST `/user`, Jira `myself`, and Confluence
+`user/current`. If the eligible consumers support only local checks, the
+token reports `local_verified`. When no consumer supports verification
+for the owner, the route returns HTTP 403 `service_action_denied`.
+
+- `repository` selects a Git gateway consumer. The Broker authorizes the
+  repository against the owner's `repo.fetch` policy before issuing a
+  minimal read-only Git smart-HTTP discovery request. For example, use
+  `{"service": "gitlab_git", "repository": "team/project"}`.
+- `projectKey` selects a native project verification consumer. For SonarQube,
+  use `{"service": "sonarqube", "projectKey": "payments-api"}`. The Broker
+  validates the canonical project key and authorizes it against the owner's
+  applicable `per_user` project policy. The probe makes one authenticated
+  read and requires the exact main project root with private visibility.
+  Success reports `upstream_verified` and establishes Browse access to
+  that private SonarQube project. Sending `projectKey` to an eligible
+  `service` that supports verification without a project probe returns
+  HTTP 400 `input_invalid`.
+
+A SonarQube verification probe maps upstream HTTP 401 to
+`upstream_unauthorized` and HTTP 403 to `upstream_forbidden`. The Broker
+returns HTTP 424 for both and records the credential's failure status,
+attempt timestamp, and error code. Upstream HTTP 400 and 404 return
+`scope_unresolved`. These responses, a public or mismatched project, and
+invalid visibility fail the check and preserve the previous credential
+verification record.
+[SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+
+The verified credential's response adds `probeService`, the consumer whose
+probe answered, or `null` for a local check.
 
 An imported service's connection has the import as its only consumer. Verifying
 it through a command import whose accepted manifest declares `verify` runs the
@@ -1046,9 +1071,9 @@ verification queued for the command's concurrency slot is rejected with
 retired the import or its command entry in the meantime.
 
 Credential management audit targets name `{"principal": …, "connection": …}`
-(verification adds `probeService`); retained-row deletes name
-`{"principal": …, "credentialId": …}`. Records of connection operations also
-list the connection's consuming services in
+(verification adds `probeService` and any authorized `projectKey`).
+Retained-row deletes name `{"principal": …, "credentialId": …}`.
+Records of connection operations also list the connection's consuming services in
 `providerAudit.management.targetServices`, in service ID order. An administrator
 operation on a connection with exactly one consumer names it as `targetService`,
 its scope service; one on a connection several services share has no scope
@@ -2607,8 +2632,8 @@ redact sensitive headers, and mark bounded request/response truncation.
 The broker does not add new response headers for tracing. Response envelopes and
 raw-download metadata already carry both `agentRequestId` and `brokerRequestId`.
 
-For broker-owned upstream HTTP requests, Jira, Confluence, GitLab REST, and
-CloudBees CI providers propagate:
+For broker-owned upstream HTTP requests, the Jira, Confluence, GitLab REST,
+CloudBees CI, and SonarQube Server providers propagate:
 
 ```text
 X-Agent-Access-Request-Id: <agentRequestId>
@@ -3242,11 +3267,11 @@ than one decision: a `verification_mismatch` from a verify action returns
 `version_conflict` returns `decision = error`. Both map to HTTP 409; the HTTP
 status is fixed by the reason code, but the decision is not.
 
-`mutation_verification_failed` is always `decision = error`: GitLab may have
-accepted a mutation, or Jira or Confluence applied one before throttling or a
-failed OAuth connection stopped the requests that verify it, but the Broker
-could not prove its final state. Its
-HTTP status is 409 and CLI exit is 2. The closed result reports
+`mutation_verification_failed` has HTTP status 409, `decision = error`, and
+CLI exit 2. The write may have taken effect and its final state remains
+unverified. For example, GitLab may have accepted a mutation, or Jira or
+Confluence may have applied one before throttling or an OAuth failure stopped
+verification. The closed result reports
 `mutationStatus = "applied_unverified"`, `retrySafe = false`, a fixed
 `verificationStage`, and only proven IDs under `safeLocators`; a partial Jira
 or Confluence attachment batch also keeps its `status`, `attachments`, and
@@ -3254,9 +3279,16 @@ or Confluence attachment batch also keeps its `status`, `attachments`, and
 uses `userId`, `tokenId`, and `previousTokenId` when available. It never carries
 submitted bodies, paths, patches, messages, user names, or tokens. Callers must
 refresh by the returned IDs and must not automatically retry.
-A direct or single-item review mutation's upstream 5xx after the request uses
-this applied-unverified 409 contract rather than an ordinary retryable upstream
-error. CloudBees CI `build.trigger` does the same when its POST may have reached
+
+SonarQube `issue.transition.apply` uses this outcome when the 2xx response for
+the verified issue omits `issueStatus` or reports a status other than the
+expected destination. Its `applied_unverified` receipt sets
+`verificationStage = "mutation_response"` and includes the verified
+`projectKey` and `issueKey` under `safeLocators`.
+
+For GitLab direct and single-item review mutations, an upstream 5xx after
+dispatch uses this applied-unverified 409 contract. CloudBees CI
+`build.trigger` does the same when its POST may have reached
 the controller without a confirming response (a timeout or transport failure
 after sending, or a 5xx); its `safeLocators` are the `controller` and `job`
 inputs. A trigger proven not to have been sent keeps its ordinary upstream
@@ -3300,8 +3332,8 @@ known about the write:
 | `mutationStatus` | `retrySafe` | Meaning |
 | --- | --- | --- |
 | `not_applied` | `true` | The Broker proved the write's request never reached the upstream, for example because no connection was established. Nothing changed, and the request may be repeated. Native providers, Teams and imported MCP and OpenAPI writes report it with the failure's ordinary reason: usually `upstream_connection_failed` or `upstream_timeout`, but `upstream_failed` for a Jira or Confluence attachment batch whose first upload was never sent. |
-| `unknown` | `false` | The request may have reached the upstream, but nothing confirmed what happened: it timed out or failed after sending, its upload stalled, the client reported an unclassified failure, or the upstream answered a redirect (3xx), which the Broker never follows on a write and which can follow a committed write, or a 5xx, which a proxy can return after the upstream committed the write. Jira, Confluence, Gmail and Teams writes, GitLab writes without a verification contract, other CloudBees CI trigger failures and dispatched imported MCP and OpenAPI writes report it, and so does an attachment batch in which an upload may have applied, alongside its partial result. Inspect the target before repeating the write. |
-| `applied_unverified` | `false` | The upstream accepted the write, or may have, but the Broker could not verify it. `mutation_verification_failed` reports it (see above), and so does a failure that keeps its own reason after the upstream answered with a success status: an unreadable, oversized, unparseable or mismatched response, or a failed read-back. It then carries `verificationStage`, such as `mutation_response` or `post_update_readback`, and `safeLocators` from the request. A success can also report it, such as an imported write or a CloudBees CI trigger without a queue location. |
+| `unknown` | `false` | The request may have reached the upstream, but nothing confirmed what happened: it timed out or failed after sending, its upload stalled, the client reported an unclassified failure, or the upstream answered a redirect (3xx), which the Broker never follows on a write and which can follow a committed write, or a 5xx, which a proxy can return after the upstream committed the write. Jira, Confluence, SonarQube, Gmail and Teams writes, GitLab writes without a verification contract, other CloudBees CI trigger failures and dispatched imported MCP and OpenAPI writes report it, and so does an attachment batch in which an upload may have applied, alongside its partial result. Inspect the target before repeating the write. |
+| `applied_unverified` | `false` | The upstream accepted the write, or may have, but the Broker could not verify it. `mutation_verification_failed` reports it (see above), and so does a failure that keeps its own reason after the upstream answered with a success status: an unreadable, oversized, unparseable or mismatched response, or a failed read-back. It then carries `verificationStage`, such as `mutation_response` or `post_update_readback`, and `safeLocators` from the request. SonarQube `issue.comment.add` reports it on success after a matching issue echo. Imported writes and CloudBees CI triggers without a queue location can also report it on success. |
 | `applied` | `false` | The write succeeded; repeating it would apply it again. |
 
 A 4xx rejection, throttling of the write itself and a local failure before
@@ -3518,8 +3550,8 @@ they occur.
 
 `upstream_rate_limited` means the upstream service throttled the request; the
 Broker's own limits use `rate_limited`. Jira, Confluence, GitLab REST, CloudBees
-CI, Gmail, and Teams report it for an upstream HTTP 429 and for rate-limit
-signals the provider recognizes (Gmail's 403 `rateLimitExceeded`,
+CI, SonarQube Server, Gmail, and Teams report it for an upstream HTTP 429 and
+for rate-limit signals the provider recognizes (Gmail's 403 `rateLimitExceeded`,
 `userRateLimitExceeded`, and `dailyLimitExceeded`). Delegated OAuth token
 refresh reports it when the authorization server throttles refresh, including
 during the cooldown that follows; a refresh cooldown after any other failure

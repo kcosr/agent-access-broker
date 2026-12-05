@@ -27,6 +27,7 @@ Native integrations pair action permissions with the following resource controls
 | [Confluence](docs/providers-confluence.md) | Live space listing, pages, blogs, drafts, comments, and attachments | Spaces, exact pages/blogs, and page/folder subtrees |
 | [GitLab REST](docs/providers-gitlab-rest.md) | Repository discovery, content search, issues, merge requests, CI, uploads, and webhooks | Repositories and namespaces |
 | [CloudBees CI](docs/providers-cloudbees-ci.md) | Live job listing, builds, Pipelines, logs, artifacts, queues, and triggers | Jobs, folders, and controllers |
+| [SonarQube Server](docs/providers-sonarqube.md) | Project metadata, quality gates, measures, issue search, comments, and transitions | Projects |
 | [Teams Workflows](docs/providers-teams.md) | Notifications | Configured Workflow destinations |
 | [Git HTTP gateway](docs/git-http-gateway.md) | Git fetch and push | Repositories and namespaces |
 | [Gmail](docs/providers-gmail.md) | Mail reads and management through Google OAuth | Actions within the connected user's mailbox; no resource filters |

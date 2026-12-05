@@ -8058,6 +8058,101 @@ upload_spool_dir = "upload-spool"
 "#;
 
 #[test]
+fn sonarqube_accepts_grants_for_configured_credential_modes_offline() {
+    let registry =
+        Arc::new(BackendRegistry::new([&agent_access_sonarqube::SONARQUBE_BACKEND]).unwrap());
+    let base = r#"
+[identity]
+mode = "required"
+authority = "managed"
+[[identity.sources]]
+name = "broker"
+type = "broker_tokens"
+header = "Authorization"
+scheme = "Bearer"
+
+[broker_tokens]
+hash_key_ref = "env:TEST_BROKER_TOKEN_HASH_KEY"
+
+[managed_store]
+type = "sqlite"
+path = "/var/lib/agent-access-broker/test.sqlite3"
+
+[credential_encryption]
+active_key = "fixture"
+[[credential_encryption.keys]]
+id = "fixture"
+provider = "env"
+env = "TEST_BROKER_CREDENTIAL_KEY"
+
+[providers.sonarqube]
+base_url = "https://sonar.example.test/sq"
+allowed_upstream_hosts = ["https://sonar.example.test/sq/api/**"]
+
+[policy]
+authority = "toml"
+default_decision = "deny"
+[[policy.resources]]
+id = "payments"
+resource_type = "sonarqube_project"
+selector = { kind = "exact", value = "payments-api" }
+allowed_execution_contexts = ["default"]
+
+[limits]
+upload_spool_dir = "upload-spool"
+"#;
+    let shared = r#"
+[credentials.service.sonarqube]
+type = "bearer_token"
+token_ref = "env:TEST_SONARQUBE_USER_TOKEN"
+"#;
+    let personal = r#"
+[credentials.per_user.sonarqube]
+type = "connection"
+connection = "sonarqube"
+[credentials.connections.sonarqube]
+display_name = "SonarQube"
+"#;
+    let grant = |principal: &str, mode: &str| {
+        format!(
+            r#"
+[[policy.grants]]
+subjects = ["user:{principal}"]
+service = "sonarqube"
+actions = ["project.view", "issue.comment.add"]
+resources = {{ resource_ids = ["payments"] }}
+credential_mode = "{mode}"
+"#
+        )
+    };
+    let service_grant = grant("shared-reader", "service");
+    let personal_grant = grant("personal-reader", "per_user");
+    for suffix in [
+        format!("{shared}{service_grant}"),
+        format!("{personal}{personal_grant}"),
+        format!(
+            "{shared}profile = \"sonarqube-user-token\"\n{personal}token_profiles = [\"sonarqube-user-token\"]\n{service_grant}{personal_grant}"
+        ),
+    ] {
+        let config =
+            parse_broker_config_raw("sonarqube.toml", &format!("{base}{suffix}"), &registry)
+                .unwrap();
+        validate_broker_config(&config).unwrap();
+    }
+
+    let config = parse_broker_config_raw(
+        "sonarqube.toml",
+        &format!("{base}{shared}{personal_grant}"),
+        &registry,
+    )
+    .unwrap();
+    assert_contains(
+        validate_broker_config(&config).unwrap_err().errors(),
+        "uses per_user credentials for sonarqube but they are not configured",
+    );
+}
+
+#[test]
 fn provider_tables_for_unregistered_backends_fail_to_parse_with_their_position() {
     let raw = format!("{MINIMAL_BROKER_CONFIG}\n[providers.outlook]\ntenant = \"example\"\n");
     let error = parse_test_config(&raw).unwrap_err().to_string();

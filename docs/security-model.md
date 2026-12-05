@@ -788,17 +788,24 @@ Agent Access Broker applies these controls in the request path:
 - **Broker-owned query parsing**: Jira JQL and Confluence CQL are parsed into a
   broker AST, re-emitted canonically, scoped by policy, and result-validated.
 - **Provider continuation tokens**: SDK envelopes bind the service, purpose,
-  version, host-selected execution context, credential mode, caller, provider
-  configuration, and normalized resource/query settings. Existing families are
-  HMAC-signed. New GitLab discovery/content-search families encrypt a fixed
-  32-byte payload with AES-256-GCM; only the numeric scan position and route kind
-  enter that payload. Binding-separated HKDF keys and authenticated headers keep
+  version, admitted action, host-selected execution context, credential mode,
+  caller, provider configuration, and normalized resource/query settings.
+  Signed families use HMAC. GitLab discovery/content-search families encrypt a
+  fixed 32-byte payload with AES-256-GCM containing the numeric scan position
+  and route kind. Binding-separated HKDF keys and authenticated headers keep
   positions confidential and preserve the original 15-minute deadline across
   pages. A 60-second future-deadline allowance handles clock differences without
   accepting an expired token or renewing its expiry. The complete normalized
   repository boundary and any explicit confirmed project identity are bound.
   CloudBees job-list tokens encrypt an 8192-byte padded traversal stack, including
   necessary denied ancestor components, and bind the static credential method.
+  SonarQube issue-search cursors use AES-256-GCM and a `Generation` key to encrypt
+  a fixed 4-byte page number. The binding includes the configured Server base
+  URL, `bearer_token` credential kind, exact project key, requested branch or
+  pull request selector, normalized status filters, new-code flag, creation
+  bounds, and effective page size. Each page preserves the absolute 15-minute
+  deadline set at first admission. Cursors open on the issuing Broker
+  instance's current generation.
   GitLab, Jira and Confluence tokens also bind the credential method and, for
   OAuth, the connection and generation, so reconnection or a method change
   invalidates them while routine access refresh does not. Binding values never

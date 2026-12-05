@@ -1,0 +1,397 @@
+{
+  "definitions": {
+    "projectKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "Exact project key"
+    },
+    "issueKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Exact issue key"
+    },
+    "issue": {
+      "type": "object",
+      "properties": {
+        "issueKey": {
+          "$ref": "#/definitions/issueKey"
+        },
+        "projectKey": {
+          "$ref": "#/definitions/projectKey"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Resolved non-main branch name"
+        },
+        "pullRequest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Resolved pull request key"
+        },
+        "componentKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ruleKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 456
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "messageTruncated": {
+          "const": true,
+          "description": "Present when the message was shortened at its UTF-8 byte limit"
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "line": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 24,
+          "description": "Creation time in YYYY-MM-DDTHH:MM:SS+HHMM form with a signed numeric offset"
+        },
+        "updatedAt": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 24,
+          "description": "Last update time in YYYY-MM-DDTHH:MM:SS+HHMM form with a signed numeric offset"
+        },
+        "severity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "impacts": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "properties": {
+              "softwareQuality": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "severity": {
+                "type": "string",
+                "maxLength": 64
+              }
+            },
+            "required": [
+              "softwareQuality",
+              "severity"
+            ]
+          }
+        }
+      },
+      "required": [
+        "issueKey",
+        "projectKey",
+        "componentKey",
+        "ruleKey",
+        "message"
+      ]
+    }
+  },
+  "actions": {
+    "project.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "SonarQube project name of at most 500 UTF-16 code units"
+          },
+          "lastAnalysisAt": {
+            "type": "string",
+            "minLength": 24,
+            "maxLength": 24,
+            "description": "SonarQube analysis timestamp in YYYY-MM-DDTHH:MM:SS+HHMM form with a signed numeric offset, present when reported"
+          }
+        },
+        "required": [
+          "projectKey",
+          "name"
+        ]
+      }
+    },
+    "quality_gate.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Resolved non-main branch name"
+          },
+          "pullRequest": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Resolved pull request key"
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 16
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "metricKey": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "status": {
+                  "type": "string",
+                  "maxLength": 16
+                },
+                "comparator": {
+                  "type": "string",
+                  "maxLength": 16
+                },
+                "errorThreshold": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "actualValue": {
+                  "type": "string",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "metricKey",
+                "status"
+              ]
+            }
+          }
+        },
+        "required": [
+          "projectKey",
+          "status",
+          "conditions"
+        ]
+      }
+    },
+    "measure.list": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Resolved non-main branch name"
+          },
+          "pullRequest": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Resolved pull request key"
+          },
+          "measures": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "object",
+              "properties": {
+                "metricKey": {
+                  "enum": [
+                    "ncloc",
+                    "coverage",
+                    "duplicated_lines_density",
+                    "new_coverage",
+                    "new_duplicated_lines_density"
+                  ]
+                },
+                "value": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "newCodeValue": {
+                  "type": "string",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "metricKey"
+              ]
+            }
+          }
+        },
+        "required": [
+          "projectKey",
+          "measures"
+        ]
+      }
+    },
+    "issue.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "issue": {
+            "$ref": "#/definitions/issue"
+          },
+          "upstreamTransitions": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "accept",
+                "falsepositive",
+                "reopen"
+              ]
+            },
+            "description": "Supported transitions currently available to the selected SonarQube account"
+          }
+        },
+        "required": [
+          "issue",
+          "upstreamTransitions"
+        ]
+      }
+    },
+    "issue.search": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Resolved non-main branch name"
+          },
+          "pullRequest": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Resolved pull request key"
+          },
+          "issues": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/definitions/issue"
+            }
+          },
+          "nextCursor": {
+            "type": "string",
+            "description": "Continue with the same project, ref, filters, and page size"
+          },
+          "windowLimited": {
+            "type": "boolean",
+            "description": "True on the terminal page when the scoped total exceeds the 10,000-result window"
+          }
+        },
+        "required": [
+          "projectKey",
+          "issues",
+          "windowLimited"
+        ]
+      }
+    },
+    "issue.comment.add": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "issueKey": {
+            "$ref": "#/definitions/issueKey"
+          },
+          "mutationStatus": {
+            "const": "applied_unverified"
+          },
+          "retrySafe": {
+            "const": false
+          },
+          "verificationStage": {
+            "const": "mutation_response"
+          },
+          "safeLocators": {
+            "type": "object",
+            "properties": {
+              "projectKey": {
+                "$ref": "#/definitions/projectKey"
+              },
+              "issueKey": {
+                "$ref": "#/definitions/issueKey"
+              }
+            },
+            "required": ["projectKey", "issueKey"]
+          }
+        },
+        "required": [
+          "projectKey",
+          "issueKey",
+          "mutationStatus",
+          "retrySafe",
+          "verificationStage",
+          "safeLocators"
+        ]
+      }
+    },
+    "issue.transition.apply": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "projectKey": {
+            "$ref": "#/definitions/projectKey"
+          },
+          "issueKey": {
+            "$ref": "#/definitions/issueKey"
+          },
+          "status": {
+            "enum": ["ACCEPTED", "FALSE_POSITIVE", "OPEN"],
+            "description": "Verified SonarQube destination status"
+          },
+          "mutationStatus": {
+            "const": "applied"
+          },
+          "retrySafe": {
+            "const": false
+          }
+        },
+        "required": [
+          "projectKey",
+          "issueKey",
+          "status",
+          "mutationStatus",
+          "retrySafe"
+        ]
+      }
+    }
+  }
+}

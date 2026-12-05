@@ -355,7 +355,7 @@ Core `runtime::input_explanation` tests cover the message for each JSON Schema
 error kind, alternative forms, path rendering, the three-problem cap, the
 provider-message fallback and secret-like values that must never appear.
 `native_schemas_fit_the_diagnostic_profile` holds shipped native action
-schemas (Jira, Confluence, GitLab, CloudBees CI, Gmail and Teams), including
+schemas (Jira, Confluence, GitLab, CloudBees CI, SonarQube Server, Gmail and Teams), including
 representative optional-feature and content/search configurations, to the
 diagnostic profile and budget. `native_schema_cases_cover_optional_actions_and_content_formats`
 checks coverage of those configuration classes. `native_schemas_have_plain_roots`
@@ -536,6 +536,13 @@ connection two token types: a user saves one, replaces it with the other, sees
 it become a **Not used** row when a reload stops accepting its type and active
 again when the type is accepted again, and an administrator saves a service
 account's token of a chosen type.
+
+To exercise the SonarQube personal credential journey, run
+`npm --prefix apps/portal run test:e2e -- sonarqube-credentials-live.spec.ts`.
+The scenario runs a real Broker and portal with a synthetic SonarQube endpoint.
+It signs in as the owner, saves a **SonarQube User token**, uses
+**Verify project access** on a granted private project, and invokes
+`project.view` with the owner's agent token.
 
 `apps/portal/tests/resource-audit.spec.ts` uses a real temporary Broker and
 SQLite audit store, with no mocked API responses or seeded audit rows. Its
@@ -958,6 +965,26 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   This deterministic fixture does not qualify a deployed GitLab search engine,
   index completeness, or the documented timing/progress side channels.
 - `cloudbees_smoke.rs`
+- `sonarqube_smoke.rs` runs the production Broker assembly against a synthetic
+  SonarQube Server HTTP endpoint. It checks project grant admission before
+  outbound requests, exact and all selectors, group exclusions, project
+  proof denials, and metadata projection through the real CLI, HTTP, and stdio
+  MCP. It also checks pull request reads, MQR issue projection, issue ownership
+  and ref denials, cursor binding and reauthorization, OpenAPI projection,
+  upstream failure mapping, and configuration reload refusal when a grant
+  lacks its service credential. Write cases cover grant separation, issue
+  ownership before POST, availability checks, form encoding, response
+  verification, and mutation receipts. Use the `credentials` case to check
+  the advertised personal token profile and project verification input,
+  owner-only credential storage, and private-project verification through
+  both owner and administrator routes under the owner's grant. Exercise
+  verification metadata after credential denials and invalid project proof,
+  missing-token denial, selection of personal or shared credentials by the
+  winning grant, and audit attribution. These fixtures model
+  Enterprise `2026.4.0.125744` in MQR mode. See the
+  [deployment fixture checks](providers-sonarqube.md#verification).
+  Run it with
+  `cargo test --locked -p agent-access --test sonarqube_smoke`.
 - `command_import_smoke.rs` imports the reference command through the real CLI
   and broker; see [command imports](#command-imports).
 - `rate_limit_errors.rs` answers the real CLI with synthetic broker 429

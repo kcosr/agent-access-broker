@@ -56,6 +56,7 @@ agent-access-fake = { path = "../agent-access-fake" }
 agent-access-gitlab = { path = "../agent-access-gitlab" }
 agent-access-gmail = { path = "../agent-access-gmail" }
 agent-access-jira = { path = "../agent-access-jira" }
+agent-access-sonarqube = { path = "../agent-access-sonarqube" }
 agent-access-teams = { path = "../agent-access-teams" }
 agent-access-provider = { path = "../agent-access-provider", features = ["test-support"] }
 filetime.workspace = true

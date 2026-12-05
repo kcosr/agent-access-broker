@@ -4,8 +4,8 @@
 import { useId, useMemo } from "react";
 import type { AgentTokenOptions, CredentialConnection, EffectiveAccessScope } from "../../types";
 import { buildAccessSummary, serviceDisplayNames } from "../../lib/access";
-import { credentialStatus, credentialTone } from "../../lib/helpers";
-import { connectionForService, oauthRowKey } from "../../lib/credentials";
+import { credentialStatus } from "../../lib/helpers";
+import { connectionForService, credentialTone, oauthRowKey } from "../../lib/credentials";
 import { coverageLabels } from "../../lib/resource-labels";
 import { useResourceTypes } from "../../lib/resource-types";
 import { urlParam } from "../../lib/url-state";
@@ -261,7 +261,7 @@ function CredentialSummary({ connection, administered }: { connection: Credentia
   }
   return (
     <span className="inline-flex items-center gap-2">
-      <Badge tone={credentialTone(connection.credential)}>{credentialStatus(connection.credential)}</Badge>
+      <Badge tone={credentialTone(connection)}>{credentialStatus(connection.credential)}</Badge>
       <span className="wb-muted">{connection.displayName}</span>
       {manage(connection.connection)}
     </span>

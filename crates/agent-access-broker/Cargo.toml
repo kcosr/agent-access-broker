@@ -25,6 +25,7 @@ agent-access-openapi-upstream = { path = "../agent-access-openapi-upstream" }
 agent-access-openapi-gateway = { path = "../agent-access-openapi-gateway" }
 agent-access-openapi-gateway-import = { path = "../agent-access-openapi-gateway-import" }
 agent-access-provider = { path = "../agent-access-provider" }
+agent-access-sonarqube = { path = "../agent-access-sonarqube" }
 
 [dev-dependencies]
 agent-access-broker-host = { path = "../agent-access-broker-host", features = ["test-support"] }

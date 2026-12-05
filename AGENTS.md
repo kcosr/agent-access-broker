@@ -1119,6 +1119,20 @@ and audit checks through the real `agent-access` binary. Its `job_list` module
 uses the production provider for service/personal listing, exclusions, bounded
 continuations, CLI/send/HTTP and both MCP transports.
 
+The SonarQube smoke (`sonarqube_smoke.rs`) uses the production assembly and
+synthetic HTTP responses to test project grants, project proof, and metadata
+projection through the real CLI, HTTP, and stdio MCP. It checks pull request
+reads, MQR issue projection, ownership and ref denials, search continuation,
+OpenAPI projection, upstream failure mapping, and configuration reload refusal
+when a grant lacks its service credential. Write cases cover separate action
+grants, preflight ownership and transition checks, and response receipts.
+Keep the managed SonarQube credential fixture covering owner isolation, the
+`sonarqube-user-token` profile, scoped private-project verification, and
+winning-grant selection between personal and shared tokens. The portal's
+`sonarqube-credentials-live.spec.ts` exercises saving a personal token,
+verifying Browse access, and invoking a granted project read against a
+synthetic SonarQube endpoint.
+
 The command import smoke (`command_import_smoke.rs`) is included in `cargo
 test`; it imports the reference command through the real `agent-access`
 binary and needs `python3`, whose absence fails it. Its `downloads.rs` module
@@ -1325,6 +1339,9 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   handles, whose classic, bearer and OAuth encodings are durable.
 - `crates/agent-access-cloudbees-ci`: the CloudBees CI backend; `listing` owns
   bounded recursive live inventory and confidential traversal continuations.
+- `crates/agent-access-sonarqube`: the SonarQube Server backend, project and
+  issue verification, shared and personal User tokens, read projections,
+  search continuation, issue comments, and issue transitions.
 - `crates/agent-access-gmail`: Gmail actions, bounded mail projection and the Google OAuth dialect.
 - `crates/agent-access-mcp-upstream`: generic imported MCP HTTP discovery and
   single-attempt execution over the host transport with the pinned SDK. Its
@@ -1564,6 +1581,9 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 - `docs/providers-cloudbees-ci.md`: CloudBees CI job resources and
   job/build/Pipeline/test reads, log/report/artifact downloads, queue inspection,
   and trigger actions.
+- `docs/providers-sonarqube.md`: SonarQube Server configuration, credential setup,
+  project grants and verification, scoped reads and search, and issue writes and
+  receipts.
 - `docs/providers-gitlab-rest.md`: GitLab REST project, issue, merge-request,
   note, discussion, branch, file, commit, pipeline, and job behavior.
 - `docs/git-http-gateway.md`: Git smart HTTP gateway behavior for

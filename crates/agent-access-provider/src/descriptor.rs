@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+const PROJECT_KEY_VERIFICATION_INPUT: &str = "projectKey";
+
 /// The definition of one service: its actions, resource scopes and
 /// credentials. The public fields are what the host reads; a backend builds
 /// one with [`Self::new`] and the `with_*` builders.
@@ -219,6 +221,9 @@ pub struct CredentialDescriptor {
     pub verification_inputs: Vec<&'static str>,
     /// Whether the service implements active credential verification.
     pub verification_supported: bool,
+    /// Scalar action scope authorizing an exact project credential probe.
+    /// The host requires a matching `per_user` grant before running the probe.
+    pub project_verification_scope: Option<&'static str>,
 }
 
 impl CredentialDescriptor {
@@ -240,6 +245,15 @@ impl CredentialDescriptor {
 
     pub fn verification_input(mut self, input: &'static str) -> Self {
         self.verification_inputs.push(input);
+        self
+    }
+
+    /// Verifies a stored credential against the exact `projectKey` the
+    /// caller supplies. At least one `per_user` action must use `scope`.
+    pub fn with_project_verification(mut self, scope: &'static str) -> Self {
+        self.verification_supported = true;
+        self.verification_inputs = vec![PROJECT_KEY_VERIFICATION_INPUT];
+        self.project_verification_scope = Some(scope);
         self
     }
 
@@ -287,6 +301,7 @@ impl Default for CredentialDescriptor {
             profiles: Vec::new(),
             verification_inputs: Vec::new(),
             verification_supported: true,
+            project_verification_scope: None,
         }
     }
 }
@@ -804,6 +819,41 @@ impl ServiceDescriptor {
         {
             errors.push(format!(
                 "service {service} needs a delegated connection description of at most 512 bytes"
+            ));
+        }
+        let verification = &self.credentials;
+        if let Some(scope) = verification.project_verification_scope {
+            if !verification.verification_supported
+                || verification.verification_inputs != [PROJECT_KEY_VERIFICATION_INPUT]
+            {
+                errors.push(format!(
+                    "service {service} project verification requires active verification with only projectKey"
+                ));
+            }
+            if !matches!(self.surface, ServiceSurface::Invoke)
+                || self
+                    .resource_scopes
+                    .get(scope)
+                    .and_then(ResourceScopeCapabilities::as_scalar)
+                    .is_none()
+                || !self.actions.iter().any(|action| {
+                    action.resource_scope.as_deref() == Some(scope)
+                        && action
+                            .credential_modes
+                            .iter()
+                            .any(|mode| mode == "per_user")
+                })
+            {
+                errors.push(format!(
+                    "service {service} project verification scope {scope} must be a scalar scope of a per_user invoke action"
+                ));
+            }
+        } else if verification
+            .verification_inputs
+            .contains(&PROJECT_KEY_VERIFICATION_INPUT)
+        {
+            errors.push(format!(
+                "service {service} projectKey verification input requires a project verification scope"
             ));
         }
         if let Some(location) = &self.location_entry
@@ -1347,6 +1397,33 @@ mod tests {
 
     fn errors(actions: Vec<ActionDescriptor>) -> Vec<String> {
         service(actions).validate().err().unwrap_or_default()
+    }
+
+    #[test]
+    fn project_verification_declares_one_input_and_a_per_user_scalar_scope() {
+        let mut descriptor = service(vec![action("item.view").credential_modes(["per_user"])])
+            .with_credentials(CredentialDescriptor::default().with_project_verification("project"));
+        descriptor.validate().unwrap();
+        let capabilities = descriptor.capabilities();
+        assert!(capabilities.credential_verification_supported);
+        assert_eq!(capabilities.credential_verification_inputs, ["projectKey"]);
+
+        for credentials in [
+            CredentialDescriptor::default().verification_input("projectKey"),
+            CredentialDescriptor::default().with_project_verification("undeclared"),
+            CredentialDescriptor::default()
+                .with_project_verification("project")
+                .without_verification(),
+            CredentialDescriptor::default()
+                .with_project_verification("project")
+                .verification_input("repository"),
+        ] {
+            let invalid = descriptor.clone().with_credentials(credentials);
+            assert!(invalid.validate().is_err(), "{:?}", invalid.credentials);
+        }
+
+        descriptor.actions = vec![action("item.view")];
+        assert!(descriptor.validate().is_err());
     }
 
     #[test]

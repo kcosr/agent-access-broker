@@ -101,14 +101,20 @@ impl BrokerRuntime {
         input: CredentialVerificationInput,
     ) -> Result<CredentialVerificationInput, ProviderError> {
         if self.providers.contains_key(service) {
-            if !self
+            let descriptor = self
                 .services
                 .get(service)
-                .is_some_and(|descriptor| descriptor.credentials.verification_supported)
-            {
+                .filter(|descriptor| descriptor.credentials.verification_supported)
+                .ok_or_else(|| {
+                    ProviderError::deny(
+                        ReasonCode::ServiceActionDenied,
+                        "service has no eligible credential verification consumer",
+                    )
+                })?;
+            if descriptor.credentials.project_verification_scope.is_some() {
                 return Err(ProviderError::deny(
-                    ReasonCode::ServiceActionDenied,
-                    "service has no eligible credential verification consumer",
+                    ReasonCode::InputInvalid,
+                    "project credential verification requires projectKey",
                 ));
             }
             if !input.is_empty() {

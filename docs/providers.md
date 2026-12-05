@@ -27,6 +27,7 @@ Built-in provider contracts:
 | [providers-confluence.md](providers-confluence.md) | Confluence live space listing, page, blog, draft, comment, attachment, CQL, URL locator, and attribution behavior. |
 | [providers-gitlab-rest.md](providers-gitlab-rest.md) | GitLab repository discovery/content search, uploads, project, issue, merge-request review, repository/CI, and project-webhook behavior. |
 | [providers-cloudbees-ci.md](providers-cloudbees-ci.md) | CloudBees CI live job listing, builds, Pipelines, logs, test reports, downloads, queue items, and parameterless triggers. |
+| [providers-sonarqube.md](providers-sonarqube.md) | SonarQube Server configuration, project grants, scoped reads, issue comments, and transitions. |
 
 Configurable broker surfaces:
 
@@ -66,6 +67,7 @@ create permission to invoke an action. For each integration:
 | Confluence | API token with username, or configured Atlassian bearer token; service/per-user, or per-user delegated Atlassian OAuth through the gateway, shared with Jira | Confluence spaces plus individual actions | [Confluence setup](providers-confluence.md#operator-setup) and [OAuth](providers-confluence.md#oauth-connections) |
 | GitLab REST | Bearer token; service/per-user, or per-user delegated GitLab OAuth | Canonical repositories plus individual actions | [GitLab setup](providers-gitlab-rest.md#operator-setup) |
 | CloudBees CI | Username/API token; service/per-user | Controller/job resources plus individual actions | [CloudBees setup](providers-cloudbees-ci.md#configuration) |
+| SonarQube Server | SonarQube User token in service or per-user mode | SonarQube projects and individual read and write actions | [SonarQube setup](providers-sonarqube.md#operator-setup) |
 | Gmail | Per-user delegated Google OAuth | Individual mailbox actions; no resource selection | [Gmail setup](providers-gmail.md#setup) |
 | Teams | Signed Workflow URL held in a private managed resource; service mode | Destination resources and `notification.send` | [Teams setup](providers-teams.md#operator-setup) |
 | Git HTTP | Gateway execution credential; service/per-user, or per-user delegated GitLab OAuth shared with GitLab REST | Canonical repositories and fetch/push actions | [Gateway configuration](configuration.md#gateways) and [Git setup](git-http-gateway.md#access-surfaces-and-examples) |
@@ -89,12 +91,12 @@ use the narrowest upstream role that supports the approved workflow.
   the caller. GitLab repository discovery and native content search authorize
   the complete search boundary first, then retrieve and filter candidates using
   only the selected execution credential, including ownership confirmation.
-- **Resource scopes** - actions resolve concrete scope values such as Jira
+- **Resource scopes** - actions resolve concrete scope values such as Jira and SonarQube
   project keys, Confluence spaces, canonical Git repository paths, or a CloudBees
   CI controller alias plus full job name. Every required scope must be
   authorized by a single matching grant.
 - **Upstream throttling** - when an upstream service throttles a request, Jira,
-  Confluence, GitLab REST, CloudBees CI, Gmail, and Teams return
+  Confluence, GitLab REST, CloudBees CI, SonarQube Server, Gmail, and Teams return
   `upstream_rate_limited` (HTTP 429) with `result.limitScope = "upstream"`,
   `result.service`, and, when the upstream sent a valid `Retry-After`, the
   bounded `retryAfterSeconds` and `retryAt`. Upstream bodies stay hidden and no
@@ -114,8 +116,8 @@ use the narrowest upstream role that supports the approved workflow.
   response or a read-back could not be read or validated. Writes with their own
   verification contract keep it. See
   [mutation receipts](http-api.md#mutation-receipts).
-- **Correlation headers** - broker-owned upstream Jira, Confluence, GitLab REST, and CloudBees CI
-  requests include `X-Agent-Access-Request-Id` and
+- **Correlation headers** - broker-owned upstream Jira, Confluence, GitLab REST, CloudBees CI, and
+  SonarQube Server requests include `X-Agent-Access-Request-Id` and
   `X-Agent-Access-Broker-Request-Id`. Git HTTP gateways attach the same headers
   when `gateways.<service>.correlation_headers = true`.
 - **Content attribution** - when `[attribution.actions]` enables a provider
@@ -153,11 +155,13 @@ provider:
 | GitLab REST | `project.list` lists live authorized projects, including archived projects, using only pagination. It is independently grantable from `project.search` and object reads. `project.search` discovers/browses authorized upstream repositories. The six native `search.*` actions use the effective repository boundary; `project` is required when the configured selected/default engine lacks an instance route (basic code/commits/wiki/comments). `issue.search` and `merge_request.search` list/filter within one required project. |
 | Gmail | `message.search` already searches the connected user's mailbox without a resource selector. The provider has action-level grants and does not inject resource predicates into Gmail queries. |
 | CloudBees CI | Reads and log searches require a concrete controller/job, plus a build where applicable. All-job grants do not turn them into searches across jobs. |
+| SonarQube Server | `issue.search` requires one concrete `projectKey` even under an all-project grant. It accepts an optional branch or pull request key. |
 | Teams | Sends to one managed destination; no search action. |
 | Imported MCP/OpenAPI | Accepted upstream inputs remain authoritative. These adapters provide action-level authorization, not resource/query containment or automatic scope injection. |
 
-Jira, Confluence, GitLab REST, CloudBees CI, Gmail and Teams are built-in provider implementations. They
-are invoked through `/v1/invoke/{service}/{action}`, generic
+Jira, Confluence, GitLab REST, CloudBees CI, SonarQube Server, Gmail and Teams
+are built-in provider implementations. They are invoked through
+`/v1/invoke/{service}/{action}`, generic
 `agent-access invoke`, JSON `agent-access send`, and typed CLI wrappers where
 available. Their action contracts are reflected in `agent-access spec catalog`
 and `agent-access spec send-schema`.
@@ -178,8 +182,8 @@ route; credential *mode* still comes from policy (see
 services on the dedicated gateway listener. Normal Git clients use these
 services; they do not expose `/v1/invoke` and are not included in invoke/send
 runtime specs. GitLab REST and Git HTTP share `git_repository` resource entries.
-Jira uses `jira_project`; Confluence uses `confluence_space`; CloudBees CI uses
-`cloudbees_ci_job`. See
+Jira uses `jira_project`, Confluence uses `confluence_space`, CloudBees CI uses
+`cloudbees_ci_job`, and SonarQube Server uses `sonarqube_project`. See
 [Resources and resource groups](resources.md) for the shared policy model.
 
 ## Runtime Discovery

@@ -639,7 +639,7 @@ fn native_service_descriptors() -> Vec<(&'static str, agent_access_provider::Ser
         let credentials = match config.kind() {
             "jira" | "confluence" | "cloudbees_ci" => ServiceCredentialKinds::default()
                 .with_service(Some(CredentialSource::static_kind("basic_api_token"))),
-            "gitlab" => ServiceCredentialKinds::default()
+            "gitlab" | "sonarqube" => ServiceCredentialKinds::default()
                 .with_service(Some(CredentialSource::static_kind("bearer_token"))),
             "gmail" => ServiceCredentialKinds::default().with_per_user_delegated(true),
             "teams" => ServiceCredentialKinds::default(),
@@ -690,6 +690,15 @@ base_url = "https://ci.example.com/"
         r#"allowed_upstream_hosts = ["https://example.environment.api.powerplatform.com/**"]"#,
     )
     .unwrap();
+    let sonarqube = agent_access_sonarqube::SONARQUBE_BACKEND
+        .parse_config(
+            toml::de::ValueDeserializer::parse(concat!(
+                r#"{ base_url = "https://sonar.example.test/sonarqube", "#,
+                r#"allowed_upstream_hosts = ["https://sonar.example.test/sonarqube/api/**"] }"#,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
     let mut descriptors = vec![
         ("default", jira("default", "")),
         (
@@ -749,6 +758,10 @@ upload_media_types = ["text/plain", "application/json"]
         (
             "default",
             validated_descriptor("default", &agent_access_gmail::GmailConfig::default()),
+        ),
+        (
+            "default",
+            validated_descriptor("default", sonarqube.as_ref()),
         ),
         ("default", validated_descriptor("default", &teams)),
     ];
@@ -1083,7 +1096,7 @@ fn native_documentation_preserves_every_spec_and_tool_projection() {
         );
     }
     assert_eq!(cases, native_schemas().len());
-    assert_eq!(unique.len(), 230);
+    assert_eq!(unique.len(), 237);
     println!(
         "largest native MCP action detail including HTTP framing reserve: {} bytes ({})",
         largest_detail.0, largest_detail.1
@@ -1403,6 +1416,101 @@ fn the_most_expensive_native_schemas_are_still_explained() {
         ),
         "jira.comment.list inputs are invalid: inputs.maxResults must be an integer"
     );
+}
+
+#[test]
+fn sonarqube_project_view_explains_inputs_with_the_shipped_schema() {
+    let case = native_schemas()
+        .into_iter()
+        .find(|case| case.key() == ("default", "sonarqube", "project.view"))
+        .expect("shipped SonarQube project.view schema");
+    let original = ProviderError::deny(
+        ReasonCode::InputInvalid,
+        "SonarQube project.view inputs are invalid",
+    );
+    let explain_project_view = |inputs: Value| {
+        explain(
+            &case.service,
+            &case.action.action,
+            &case.action.input_schema,
+            &inputs,
+            original.clone(),
+        )
+        .message
+    };
+    assert_eq!(
+        explain_project_view(json!({"projectKey": "Platform:Payments-API_2.0"})),
+        original.message
+    );
+    for (inputs, detail) in [
+        (
+            json!({"projectKey": "123"}),
+            "inputs.projectKey does not match the required format",
+        ),
+        (
+            json!({"projectKey": "Platform:Payments-API", "extra": SECRET}),
+            "inputs.extra is not allowed; allowed: projectKey",
+        ),
+        (json!({}), "inputs.projectKey is required"),
+    ] {
+        assert_eq!(
+            explain_project_view(inputs),
+            format!("sonarqube.project.view inputs are invalid: {detail}")
+        );
+    }
+}
+
+#[test]
+fn sonarqube_reads_and_writes_explain_invalid_inputs_with_shipped_schemas() {
+    let cases = native_schemas();
+    for (action, inputs, detail) in [
+        (
+            "quality_gate.view",
+            json!({"projectKey": "Payments", "pullRequest": 42}),
+            "inputs.pullRequest must be a string",
+        ),
+        (
+            "measure.list",
+            json!({"projectKey": "Payments", "metricKeys": ["coverage", "coverage"]}),
+            "inputs.metricKeys must not contain duplicate items",
+        ),
+        (
+            "issue.view",
+            json!({"projectKey": "Payments"}),
+            "inputs.issueKey is required",
+        ),
+        (
+            "issue.search",
+            json!({"projectKey": "Payments", "cursor": {"value": SECRET}}),
+            "inputs.cursor must be a string",
+        ),
+        (
+            "issue.comment.add",
+            json!({"projectKey": "Payments", "issueKey": "issue_1", "text": SECRET.repeat(1024)}),
+            "inputs.text must be at most 8192 characters long",
+        ),
+        (
+            "issue.transition.apply",
+            json!({"projectKey": "Payments", "issueKey": "issue_1", "transition": SECRET}),
+            "inputs.transition must be one of: accept, falsepositive, reopen",
+        ),
+    ] {
+        let case = cases
+            .iter()
+            .find(|case| case.key() == ("default", "sonarqube", action))
+            .unwrap_or_else(|| panic!("missing shipped SonarQube {action} schema"));
+        let explained = explain(
+            &case.service,
+            &case.action.action,
+            &case.action.input_schema,
+            &inputs,
+            denial(),
+        );
+        assert_eq!(
+            explained.message,
+            format!("sonarqube.{action} inputs are invalid: {detail}")
+        );
+    }
 }
 
 /// An input whose footprint passes the budget is never validated.
