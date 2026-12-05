@@ -2968,8 +2968,30 @@ supply `with_head_audit` facts for these head-only refusals: an object of at mos
 16 KiB, placed under the registration's audit key. These facts must contain only
 bounded protocol metadata and cannot set host lifecycle fields. They require no
 body inspection and are omitted from the classification's Debug output.
-Preflight cannot change the classified action or scopes. Policy denial takes
-precedence over a preflight failure.
+Preflight cannot change the classified action or scopes. Gateway write actions
+may declare `.supplemental_to("primary.action")`, serialized as `supplementalTo`.
+The primary must be a nonsupplemental write in the same gateway with identical
+scope/type and supported credential modes; self-links, missing primaries, chains
+and cycles are invalid. A supplemental action cannot classify as the primary or
+serve as a read-only credential-verification probe.
+
+`GatewayRequest::preflight` returns `Result<GatewayPreflightOutcome, ProviderError>`.
+An error means structurally invalid or incomplete input and carries no actionable
+supplemental inventory. A complete inventory returns `GatewayPreflightOutcome::forward(plan)`
+or `GatewayPreflightOutcome::refused(error)`. Either can add
+`.require_action(GatewayRequiredAction::new("supplement.action"))`. The typed
+requirement contains only an action; it cannot replace the classified service,
+scopes or target. The host accepts at most one declared supplement and rejects
+duplicate, foreign or undeclared requirements as contract failures.
+
+Both complete-inventory variants must retain every required permission, including
+when a local refusal is known. The host checks primary authority and supplements
+once from the same fresh post-preflight snapshot; host denial takes precedence
+over local refusal. Each action's ordinary winning credential mode must agree,
+without fallback to a lower compatible grant. A retained local refusal acquires
+no credential; forwarding resolves one credential only after authorization and
+plan validation. Structural failures still check primary authority. Modules
+receive no policy callback and cannot assert an authorization decision.
 
 Use `GatewayBody::next_frame()` only for bounded protocol inspection. The host
 retains each inspected nonempty frame, including over-read bytes, and forwards
@@ -3038,8 +3060,10 @@ upstream execution may be partial or uncertain. An existing denial or error
 keeps its decision and reason while receiving this additional upload evidence.
 A confirmed connection failure before any byte handoff records no uncertainty;
 an early upstream response or cancellation without a send result does not supply
-that proof, even if the body has not yet been polled. Git retains its established
-audit shape; generated gateway records include request byte counts.
+that proof, even if the body has not yet been polled. Host-owned `requiredActions`
+records supplemental decision, reason, winning grant, mode and policy generation
+when evaluated; protocol audit cannot overwrite it. Primary action and credential
+fields retain their meaning. Generated gateway records include request byte counts.
 
 The independent fixture at
 [`tests/downstream-consumer/provider-repo/crates/example-gateway`](../tests/downstream-consumer/provider-repo/crates/example-gateway/src/lib.rs)

@@ -618,6 +618,7 @@ fn admin_audit_record(snapshot: &RuntimeSnapshot, input: &AdminAuditInput<'_>) -
         }
     });
     AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),
@@ -765,6 +766,7 @@ async fn append_application_reconciliation_record(
         None => ("system".to_string(), None, vec!["system".to_string()], None),
     };
     let record = AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),

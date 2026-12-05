@@ -2523,6 +2523,7 @@ async fn gateway_response_stream_completes_terminal_audit_with_byte_count() {
                 ("repository".to_string(), vec!["sip/service".to_string()]),
                 ("namespace".to_string(), vec!["sip".to_string()]),
             ]),
+            &[],
         )
         .await
         .unwrap();
@@ -2674,6 +2675,7 @@ async fn gateway_response_stream_drop_records_partial_cancel_audit() {
                 ("repository".to_string(), vec!["sip/service".to_string()]),
                 ("namespace".to_string(), vec!["sip".to_string()]),
             ]),
+            &[],
         )
         .await
         .unwrap();

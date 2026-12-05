@@ -2155,10 +2155,11 @@ Like `fake`, it is accepted only with `deployment.enable_fake_service = true`.
 are distinct from the normal broker API. The supported kind is `git_http` for
 Git smart HTTP. Fetch discovery/upload-pack and push discovery/receive-pack
 forwarding are implemented. Receive-pack POST bodies are parsed before upstream
-credential use so malformed command lists, denied refs, delete/tag updates, and
+credential use so malformed command lists, denied refs, forbidden tag replacements/deletions, and
 denied capabilities fail closed before forwarding. Each `[gateways.<name>]`
 entry becomes a service whose name is the config key and whose policy actions
-are `repo.fetch` and/or `repo.push`. The name must not be `broker` or any native
+are `repo.fetch` when fetch is enabled, and `repo.push` plus supplemental
+`repo.tag.create` when push is enabled. The name must not be `broker` or any native
 provider kind the binary selects, even one without a `[providers.<kind>]`
 table: this build reserves `jira`, `confluence`, `gitlab`, `cloudbees_ci`,
 `fake`, `gmail`, `teams` and `oauth_stub`, so configuring a provider never
@@ -2287,10 +2288,13 @@ Git settings (`[gateways.<name>.git]`):
 - Required for `kind = "git_http"`.
 - At least one of `allow_fetch` or `allow_push` must be `true`.
 - `allow_fetch = true` exposes and forwards `repo.fetch`.
-- `allow_push = true` exposes and forwards `repo.push`. Receive-pack command
-  prefixes are parsed before upstream credential use; malformed pkt-lines,
-  denied capabilities, tag updates, delete-ref updates, and configured denied
-  ref patterns are rejected before forwarding.
+- `allow_push = true` exposes `repo.push` and `repo.tag.create`. New tags require
+  both actions on the same `git_repository`, with the same independently winning
+  credential mode. Receive-pack command prefixes are structurally validated in
+  full before supplemental authorization and any retained local refusal.
+  Malformed pkt-lines, denied capabilities, tag replacements/deletions, ordinary
+  ref deletions when configured, and denied ref patterns fail before forwarding.
+  See [Git tag permissions](git-http-gateway.md#actions-and-authentication).
 - Upload-pack POSTs may forward one canonical `Content-Encoding: gzip` header
   with an opaque request body. Discovery requests, receive-pack POSTs, duplicate
   or unsupported `Content-Encoding` headers, and all `Trailer` headers are
@@ -2298,7 +2302,7 @@ Git settings (`[gateways.<name>.git]`):
 - `deny_ref_patterns` contains exact Git ref names or suffix `/**` patterns
   such as `refs/heads/release/**`.
 - `deny_delete_refs` denies zero-new-object ref updates when `true`; it defaults
-  to `true`.
+  to `true`. Tag deletion remains forbidden when it is `false`.
 - `receive_pack_prefix_max_bytes` caps the buffered receive-pack command prefix
   before the pack body is streamed upstream. When omitted, the broker uses a
   conservative 1 MiB default, further capped by `request_body_max_bytes`. Prefix

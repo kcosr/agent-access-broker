@@ -53,6 +53,17 @@ impl ProtocolConfig for HttpFixture {
                     .read_only()
                     .scope("repository")
                     .credential_modes(["service"]),
+                ActionDescriptor::new("push", "Fixture write", json!({"type":"object"}))
+                    .scope("repository")
+                    .credential_modes(["service"]),
+                ActionDescriptor::new(
+                    "tag",
+                    "Fixture supplemental write",
+                    json!({"type":"object"}),
+                )
+                .scope("repository")
+                .credential_modes(["service"])
+                .supplemental_to("push"),
             ])
             .with_credentials(
                 CredentialDescriptor::without_execution_credential().without_verification(),
@@ -83,13 +94,18 @@ impl GatewayProtocol for HttpFixture {
         assert!(!head.headers().contains_key(AUTHORIZATION));
         assert!(!head.headers().contains_key("cookie"));
         assert!(!head.headers().contains_key("x-aw-identity-token-sha256"));
-        let scopes = if path == "/unexpected-scope" || path == "/scoped" {
+        let scopes = if path == "/unexpected-scope"
+            || path == "/scoped"
+            || path == "/supplemental-primary"
+        {
             ResourceScopes::from([("repository".into(), vec!["team/project".into()])])
         } else {
             ResourceScopes::new()
         };
         let classification = GatewayClassification::new(
-            if path == "/unknown-action" {
+            if path == "/supplemental-primary" {
+                "tag"
+            } else if path == "/unknown-action" {
                 "unknown"
             } else if path.starts_with("/scoped") {
                 "scoped"
@@ -125,7 +141,7 @@ impl GatewayRequest for HttpRequest {
     async fn preflight(
         self: Box<Self>,
         mut body: GatewayBody,
-    ) -> Result<GatewayForwardPlan, ProviderError> {
+    ) -> Result<agent_access_provider::GatewayPreflightOutcome, ProviderError> {
         assert_ne!(
             self.path, "/known-overcap",
             "declared cap refusal must precede protocol inspection"
@@ -160,7 +176,26 @@ impl GatewayRequest for HttpRequest {
         if self.path == "/wrong-method" {
             plan.method = Method::DELETE;
         }
-        Ok(plan)
+        let mut outcome = if self.path == "/required-refused" {
+            drop(plan);
+            agent_access_provider::GatewayPreflightOutcome::refused(ProviderError::domain(
+                &MISSING,
+                "local refusal",
+            ))
+        } else {
+            agent_access_provider::GatewayPreflightOutcome::forward(plan)
+        };
+        if self.path.starts_with("/required-") {
+            outcome = outcome.require_action(agent_access_provider::GatewayRequiredAction::new(
+                "undeclared",
+            ));
+            if self.path == "/required-duplicate" {
+                outcome = outcome.require_action(
+                    agent_access_provider::GatewayRequiredAction::new("undeclared"),
+                );
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -1475,4 +1510,42 @@ fn valid_connection_nominations_are_removed_despite_invalid_sibling_tokens() {
         selected_response_headers(&HTTP_FIXTURE, &profile, 200, &headers).unwrap(),
         expected
     );
+}
+
+#[tokio::test]
+async fn gateway_module_cannot_promote_supplements_or_assert_undeclared_requirements() {
+    let temp = crate::tests::test_temp_dir();
+    let (runtime, state, authorization) = runtime_fixture("https://unused.example.test", &temp);
+    for path in [
+        "/supplemental-primary",
+        "/required-unknown",
+        "/required-duplicate",
+        "/required-refused",
+    ] {
+        let body = if path == "/supplemental-primary" {
+            Body::from_stream(futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Bytes, io::Error>>> {
+                    panic!("supplemental primary classification must fail before body polling")
+                },
+            ))
+        } else {
+            Body::empty()
+        };
+        let response = crate::router::build_gateway_router(state.clone())
+            .oneshot(request(Method::POST, path, &authorization, body))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[REASON_CODE_HEADER],
+            "broker_provider_contract_failed",
+            "{path}"
+        );
+        let _ = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+    }
+    runtime
+        .shutdown_audit(Duration::from_secs(5))
+        .await
+        .unwrap();
 }

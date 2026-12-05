@@ -3734,3 +3734,59 @@ fn resource_access_location_response_schema_preserves_conditions_without_private
         .remove("conditional");
     assert!(!validator.is_valid(&invalid));
 }
+
+#[test]
+fn compound_scalar_projection_schemas_require_exact_or_unknown_payloads() {
+    let schema = resource_access_response_schema(&["git_repository".into()]);
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut value = json!({
+        "service":"git","executionContext":"default",
+        "availability":{"state":"available","requirements":[],"message":"Local only"},
+        "coverageSemantics":"single_target","registeredResources":{"source":"broker_configuration","items":[],"nextCursor":null},
+        "access":[{"action":"repo.tag.create","scope":"resource","resourceType":"git_repository","enforcement":"request",
+            "supplementalTo":"repo.push","projectionStatus":"complete","coverage":[]}]
+    });
+    assert!(validator.is_valid(&value));
+    value["access"][0]["projectionStatus"] = json!("too_complex");
+    value["access"][0]["reasonCode"] = json!("resource_access_too_complex");
+    assert!(
+        !validator.is_valid(&value),
+        "unknown coverage must never carry a partial payload"
+    );
+    value["access"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("coverage");
+    assert!(validator.is_valid(&value));
+    value["access"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("supplementalTo");
+    assert!(!validator.is_valid(&value));
+
+    let validator = jsonschema::validator_for(&effective_access_preview_schema()).unwrap();
+    let mut value = json!({"policyGeneration":1,"access":[{
+        "service":"git","action":"repo.tag.create","executionContext":"default","scope":"resource","resourceType":"git_repository",
+        "supplementalTo":"repo.push","projectionStatus":"complete","clauses":[]
+    }]});
+    assert!(validator.is_valid(&value));
+    value["access"][0]["projectionStatus"] = json!("too_complex");
+    value["access"][0]["reasonCode"] = json!("resource_access_too_complex");
+    assert!(!validator.is_valid(&value));
+    value["access"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("clauses");
+    assert!(validator.is_valid(&value));
+    // Single-grant constituent previews retain their authored permission shape.
+    value["access"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("projectionStatus");
+    value["access"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("reasonCode");
+    value["access"][0]["clauses"] = json!([]);
+    assert!(validator.is_valid(&value));
+}

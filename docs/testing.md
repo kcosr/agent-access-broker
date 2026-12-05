@@ -466,14 +466,21 @@ to the dedicated gateway listener, checking credential separation and denial of
 an unaccepted literal route that shadows a template. Other gateway UI tests use
 mocked API contracts to cover editor states and errors.
 
-The `git_http_gateway` integration test requires Git, including `git http-backend`.
+The `git_http_gateway` integration test requires Git, including `git http-backend`,
+and `ssh-keygen` for its isolated signed-tag fixture.
 It drives real protocol-v2 clone, fetch, and push commands through an in-process
 Broker gateway to a disposable Git repository behind a local TLS origin. Both
 repository URL forms, with and without `.git`, must reach canonical `.git`
 upstream paths. Small pushes send one receive-pack POST; a push larger than
 Git's default `http.postBuffer` must forward Git's flush-only probe POST and
 then the streamed pack. It also checks upstream credential selection, repository
-denial before forwarding, and disabled redirect following. Git configuration, tokens,
+denial before forwarding, and disabled redirect following. Tag cases cover
+separate repository-scoped push/tag grants, explicit push-only/tag-only/both-action
+and follow-grants tokens, lightweight, annotated, blob-target and SSH-signed tags,
+many tags with a branch in one counted POST, and native no-op pushes. Refused
+replacement, deletion, deny-pattern and mixed-repository cases assert Git exit
+status and unchanged origin refs. Signatures are opaque to Broker; the fixture
+does not test signature verification. Git configuration, tokens,
 repositories, and certificate trust are isolated from the user's environment.
 Run it with `cargo test --locked -p agent-access-broker-host --test git_http_gateway`;
 the ordinary locked Rust suite includes it. Its ignored `git_http_gateway_child`
@@ -506,6 +513,13 @@ resource/user groups, nested navigation, service actions, imports, personal
 credentials, audit-search links, keyboard expansion, loading, and retry. A
 real-broker browser regression creates a resource group, searches its name and
 member selector, and opens its persisted details.
+
+Portal unit and mocked browser tests preserve supplemental Git action metadata,
+tag-only staged token selections and editable resource restrictions when compound
+coverage is unknown. My Access reads the effective preview separately from token
+choices, hides proven empty tag reach and retains `too_complex` entries alongside
+other actions. The audit drawer tests show supplemental winning-grant/mode evidence
+beside the primary grant. These mocked contracts do not validate Git transport.
 
 Audit filter tests cover raw service filtering, canonical broker suggestions on
 empty history, visibility tiers, editable prefixes, and dropdown alignment in

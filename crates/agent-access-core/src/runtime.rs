@@ -121,18 +121,18 @@ pub use containment::{
     LocationCoverage, LocationProjection, LocationProjectionFailure, LocationSelector,
 };
 pub use discovery::{
-    ActionList, ActionResourceAccess, DiscoveredResource, LiveResourceListing,
-    RegisteredResourcePage, RegisteredResourceSource, ResourceAccessDescription,
-    ResourceAccessEnforcement, ResourceAccessQuery, ResourceCoverage, ResourceCoverageSemantics,
-    ServiceDiscovery,
+    ActionList, ActionResourceAccess, CompoundCoverageProjection, DiscoveredResource,
+    LiveResourceListing, RegisteredResourcePage, RegisteredResourceSource,
+    ResourceAccessDescription, ResourceAccessEnforcement, ResourceAccessQuery, ResourceCoverage,
+    ResourceCoverageSemantics, ScalarCoverageProjection, ServiceDiscovery,
 };
 use futures_util::Stream;
 pub use gateway_access::{GatewayUpstreamPresentation, GatewayUpstreamRejection};
 use http::HeaderMap;
 use lookup_access::{PreScopeLookup, PreScopeLookupPlan};
 pub use resource_access::{
-    EffectiveAccessClause, EffectiveAccessEntry, EffectiveAccessPreview, EffectiveAccessScope,
-    ResourceGroupOption,
+    CompoundAccessProjection, EffectiveAccessClause, EffectiveAccessEntry, EffectiveAccessPreview,
+    EffectiveAccessScope, ResourceGroupOption, ScalarAccessProjection,
 };
 pub(crate) use resource_types::EffectiveResourceTypes;
 use serde::{Deserialize, Serialize};
@@ -422,6 +422,8 @@ pub struct AgentTokenServiceOption {
 #[serde(rename_all = "camelCase")]
 pub struct AgentTokenActionOption {
     pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplemental_to: Option<String>,
     pub description: String,
     /// Explicitly reviewed read operation (`ActionCapabilities::read_only`);
     /// false for actions the backend or import review has not classified.
@@ -477,6 +479,22 @@ impl AgentTokenActionOption {
             _ => None,
         }
     }
+}
+
+/// A mandatory gateway action checked against the primary operation's policy snapshot.
+/// This evidence is host-owned and never contains credential material.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RequiredActionAudit {
+    pub action: String,
+    pub decision: Decision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<ReasonCodeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_grant: Option<MatchedGrantAudit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_mode: Option<String>,
+    pub policy_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2194,6 +2212,7 @@ enum AuditAppendMode {
 
 #[derive(Clone)]
 struct FinalizeContext {
+    required_actions: Vec<RequiredActionAudit>,
     admission: Option<InvocationAdmissionAudit>,
     search_authorization: Option<SearchAuthorizationAudit>,
     location_authorization: Option<Value>,
@@ -3551,6 +3570,7 @@ impl BrokerRuntime {
         let policy_generation = self.policy_generation();
         self.finalize(
             FinalizeContext {
+                required_actions: Vec::new(),
                 admission: None,
                 search_authorization: None,
                 location_authorization: None,
@@ -3605,6 +3625,7 @@ impl BrokerRuntime {
         } = context;
         self.finalize(
             FinalizeContext {
+                required_actions: Vec::new(),
                 admission: admission_audit,
                 search_authorization: None,
                 location_authorization: None,
@@ -4027,6 +4048,7 @@ impl BrokerRuntime {
         };
         Some(AgentTokenActionOption {
             action: action.action.clone(),
+            supplemental_to: action.supplemental_to.clone(),
             description: action.description.clone(),
             read_only: action.read_only,
             required_scope_types: action.required_scope_types(),
@@ -4242,9 +4264,10 @@ impl BrokerRuntime {
         &self,
         context: GovernedOperationContext,
         resource_scopes: ResourceScopes,
+        required_actions: &[GatewayRequiredAction],
     ) -> Result<PreparedGatewayOperation, Box<BrokerResponse<Value>>> {
         let plan = self
-            .plan_gateway_operation(context, resource_scopes)
+            .plan_gateway_operation(context, resource_scopes, required_actions)
             .await?;
         let PlannedGatewayOperation {
             identity,
@@ -4296,9 +4319,13 @@ impl BrokerRuntime {
         &self,
         context: GovernedOperationContext,
         resource_scopes: ResourceScopes,
+        required_actions: &[GatewayRequiredAction],
         error: ProviderError,
     ) -> BrokerResponse<Value> {
-        match self.plan_gateway_operation(context, resource_scopes).await {
+        match self
+            .plan_gateway_operation(context, resource_scopes, required_actions)
+            .await
+        {
             Ok(plan) => self.finalize(plan.finalize_context, Err(error)).await,
             Err(response) => *response,
         }
@@ -4308,9 +4335,10 @@ impl BrokerRuntime {
         &self,
         context: GovernedOperationContext,
         resource_scopes: ResourceScopes,
+        required_actions: &[GatewayRequiredAction],
     ) -> Result<PlannedGatewayOperation, Box<BrokerResponse<Value>>> {
         let GovernedOperationContext {
-            admission: admission_audit,
+            admission,
             operation:
                 OperationContext {
                     agent_request_id,
@@ -4324,369 +4352,227 @@ impl BrokerRuntime {
         } = context;
         let correlation =
             CorrelationContext::new(agent_request_id.clone(), broker_request_id.clone());
-        let started = Instant::now();
+        // Preflight has completed before this entry point. Both independent policy
+        // selections use this one fresh snapshot, without a new dispatch fence.
         let policy_snapshot = self.policy_snapshot();
         let policy_generation = policy_snapshot.generation();
-
-        let Some(capabilities) = self.services.get(&service).cloned() else {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(ProviderError::deny(
-                        ReasonCode::ServiceActionDenied,
-                        "gateway service is not supported",
-                    )),
-                )
-                .await,
-            ));
+        let mut finalize_context = FinalizeContext {
+            required_actions: Vec::new(),
+            admission,
+            search_authorization: None,
+            location_authorization: None,
+            command: None,
+            agent_request_id,
+            broker_request_id,
+            policy_generation,
+            identity: identity.clone(),
+            service: service.clone(),
+            action: action.clone(),
+            upstream_resource_ownership: None,
+            resource_scopes: resource_scopes.clone(),
+            credential_mode: None,
+            matched_grant: None,
+            source,
+            execution_context: Some(execution_context.clone()),
+            redact_error_resource_scopes: false,
+            personal_lookup_connection: None,
+            audit_inputs: Vec::new(),
+            started: Instant::now(),
         };
-        let Some(action_capabilities) = capabilities.action(&action).cloned() else {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(ProviderError::deny(
-                        ReasonCode::ServiceActionDenied,
-                        "gateway action is not supported",
-                    )),
+        let primary = async {
+            let capabilities = self.services.get(&service).ok_or_else(|| {
+                ProviderError::deny(
+                    ReasonCode::ServiceActionDenied,
+                    "gateway service is not supported",
                 )
-                .await,
-            ));
-        };
-
-        if !identity.authenticated {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(ProviderError::deny(
-                        ReasonCode::GatewayAuthRequired,
-                        "gateway authenticated identity is required",
-                    )),
+            })?;
+            let action_capabilities = capabilities.action(&action).ok_or_else(|| {
+                ProviderError::deny(
+                    ReasonCode::ServiceActionDenied,
+                    "gateway action is not supported",
                 )
-                .await,
-            ));
-        }
-
-        if let Err(error) = self.enforce_invocation_identity_admission(&identity).await {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(error),
-                )
-                .await,
-            ));
-        }
-        let token_caveats = match parsed_agent_invoke_token_caveats(&identity).and_then(|parsed| {
+            })?;
+            self.validate_gateway_required_actions(
+                &service,
+                &action,
+                &resource_scopes,
+                required_actions,
+            )?;
+            if !identity.authenticated {
+                return Err(ProviderError::deny(
+                    ReasonCode::GatewayAuthRequired,
+                    "gateway authenticated identity is required",
+                ));
+            }
+            self.enforce_invocation_identity_admission(&identity)
+                .await?;
+            let token_caveats = parsed_agent_invoke_token_caveats(&identity)?;
             self.enforce_agent_invoke_token_caveats_with(
-                parsed.as_ref(),
+                token_caveats.as_ref(),
                 &service,
                 &action,
                 &execution_context,
             )?;
-            Ok(parsed)
-        }) {
-            Ok(parsed) => parsed,
+            if let Some(missing_scope) =
+                action_capabilities
+                    .required_scope_types()
+                    .iter()
+                    .find(|scope| {
+                        resource_scopes
+                            .get(scope.as_str())
+                            .is_none_or(Vec::is_empty)
+                    })
+            {
+                return Err(ProviderError::deny(
+                    ReasonCode::GatewayScopeUnresolved,
+                    format!("gateway required scope {missing_scope} is unresolved"),
+                ));
+            }
+            self.enforce_agent_invoke_token_resource_caveats_with(
+                &policy_snapshot,
+                &execution_context,
+                token_caveats.as_ref(),
+                &service,
+                &action,
+                &resource_scopes,
+            )?;
+            // Keep the primary's complete selection/provisioning path intact.
+            let policy = self.select_policy(
+                &policy_snapshot,
+                &identity,
+                &execution_context,
+                &service,
+                &action,
+                &resource_scopes,
+            )?;
+            if !action_capabilities
+                .credential_modes
+                .iter()
+                .any(|mode| mode == &policy.credential_mode)
+            {
+                finalize_context.credential_mode = Some(policy.credential_mode);
+                finalize_context.matched_grant = Some(policy.matched_grant);
+                return Err(policy_planning_drift_error());
+            }
+            Ok((policy, token_caveats))
+        }
+        .await;
+        let (policy, token_caveats) = match primary {
+            Ok(value) => value,
             Err(error) => {
                 return Err(Box::new(
-                    self.finalize_pre_dispatch(
-                        FinalizeContext {
-                            admission: admission_audit,
-                            search_authorization: None,
-                            location_authorization: None,
-                            command: None,
-                            agent_request_id,
-                            broker_request_id,
-                            policy_generation,
-                            identity,
-                            service,
-                            action,
-                            upstream_resource_ownership: None,
-                            resource_scopes,
-                            credential_mode: None,
-                            matched_grant: None,
-                            source,
-                            execution_context: Some(execution_context.clone()),
-                            redact_error_resource_scopes: false,
-                            personal_lookup_connection: None,
-                            audit_inputs: Vec::new(),
-                            started,
-                        },
-                        Err(error),
-                    )
-                    .await,
+                    self.finalize_pre_dispatch(finalize_context, Err(error))
+                        .await,
                 ));
             }
         };
-        if let Some(missing_scope) = action_capabilities
-            .required_scope_types()
-            .iter()
-            .find(|scope| {
-                resource_scopes
-                    .get(scope.as_str())
-                    .is_none_or(|values| values.is_empty())
-            })
-            .cloned()
-        {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(ProviderError::deny(
-                        ReasonCode::GatewayScopeUnresolved,
-                        format!("gateway required scope {missing_scope} is unresolved"),
-                    )),
-                )
-                .await,
-            ));
-        }
-
-        if let Err(error) = self.enforce_agent_invoke_token_resource_caveats_with(
-            &policy_snapshot,
-            &execution_context,
-            token_caveats.as_ref(),
-            &service,
-            &action,
-            &resource_scopes,
-        ) {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: None,
-                        matched_grant: None,
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(error),
-                )
-                .await,
-            ));
-        }
-
-        let policy = match self.select_policy(
-            &policy_snapshot,
-            &identity,
-            &execution_context,
-            &service,
-            &action,
-            &resource_scopes,
-        ) {
-            Ok(policy) => policy,
-            Err(error) => {
-                return Err(Box::new(
-                    self.finalize_pre_dispatch(
-                        FinalizeContext {
-                            admission: admission_audit,
-                            search_authorization: None,
-                            location_authorization: None,
-                            command: None,
-                            agent_request_id,
-                            broker_request_id,
-                            policy_generation,
-                            identity,
-                            service,
-                            action,
-                            upstream_resource_ownership: None,
-                            resource_scopes,
-                            credential_mode: None,
-                            matched_grant: None,
-                            source,
-                            execution_context: Some(execution_context.clone()),
-                            redact_error_resource_scopes: false,
-                            personal_lookup_connection: None,
-                            audit_inputs: Vec::new(),
-                            started,
-                        },
-                        Err(error),
-                    )
-                    .await,
-                ));
-            }
-        };
-        if !action_capabilities
-            .credential_modes
-            .iter()
-            .any(|mode| mode == &policy.credential_mode)
-        {
-            return Err(Box::new(
-                self.finalize_pre_dispatch(
-                    FinalizeContext {
-                        admission: admission_audit,
-                        search_authorization: None,
-                        location_authorization: None,
-                        command: None,
-                        agent_request_id,
-                        broker_request_id,
-                        policy_generation,
-                        identity,
-                        service,
-                        action,
-                        upstream_resource_ownership: None,
-                        resource_scopes,
-                        credential_mode: Some(policy.credential_mode),
-                        matched_grant: Some(policy.matched_grant),
-                        source,
-                        execution_context: Some(execution_context.clone()),
-                        redact_error_resource_scopes: false,
-                        personal_lookup_connection: None,
-                        audit_inputs: Vec::new(),
-                        started,
-                    },
-                    Err(policy_planning_drift_error()),
-                )
-                .await,
-            ));
-        }
-
-        Ok(PlannedGatewayOperation {
-            identity: identity.clone(),
-            service: service.clone(),
-            action: action.clone(),
-            correlation,
-            resource_scopes: resource_scopes.clone(),
-            credential_mode: policy.credential_mode.clone(),
-            matched_grant: policy.matched_grant.clone(),
-            finalize_context: FinalizeContext {
-                admission: admission_audit,
-                search_authorization: None,
-                location_authorization: None,
-                command: None,
-                agent_request_id,
-                broker_request_id,
+        finalize_context.credential_mode = Some(policy.credential_mode.clone());
+        finalize_context.matched_grant = Some(policy.matched_grant.clone());
+        for required in required_actions {
+            let mut evidence = RequiredActionAudit {
+                action: required.action().to_owned(),
+                decision: Decision::Allow,
+                reason_code: None,
+                matched_grant: None,
+                credential_mode: None,
                 policy_generation,
-                identity,
-                service,
-                action,
-                upstream_resource_ownership: None,
-                resource_scopes,
-                credential_mode: Some(policy.credential_mode),
-                matched_grant: Some(policy.matched_grant),
-                source,
-                execution_context: Some(execution_context),
-                redact_error_resource_scopes: false,
-                personal_lookup_connection: None,
-                audit_inputs: Vec::new(),
-                started,
-            },
+            };
+            let decision = (|| {
+                self.enforce_agent_invoke_token_caveats_with(
+                    token_caveats.as_ref(),
+                    &service,
+                    required.action(),
+                    &execution_context,
+                )?;
+                self.enforce_agent_invoke_token_resource_caveats_with(
+                    &policy_snapshot,
+                    &execution_context,
+                    token_caveats.as_ref(),
+                    &service,
+                    required.action(),
+                    &resource_scopes,
+                )?;
+                let supplemental = self.select_policy_winner(
+                    &policy_snapshot,
+                    &identity,
+                    &execution_context,
+                    &service,
+                    required.action(),
+                    &resource_scopes,
+                )?;
+                evidence.matched_grant = Some(supplemental.matched_grant);
+                evidence.credential_mode = Some(supplemental.credential_mode.clone());
+                if supplemental.credential_mode != policy.credential_mode {
+                    return Err(ProviderError::deny(
+                        ReasonCode::ServiceActionDenied,
+                        "Required gateway actions select incompatible credential modes.",
+                    ));
+                }
+                // Only action eligibility remains after same-service, same-mode
+                // provisioning was established by the primary. No second credential.
+                self.check_action_credential_eligibility(
+                    &service,
+                    required.action(),
+                    &supplemental.credential_mode,
+                    &identity,
+                )
+            })();
+            if let Err(error) = decision {
+                evidence.decision = error.decision();
+                evidence.reason_code = Some(error.reason_code().into());
+                finalize_context.required_actions.push(evidence);
+                return Err(Box::new(
+                    self.finalize_pre_dispatch(finalize_context, Err(error))
+                        .await,
+                ));
+            }
+            finalize_context.required_actions.push(evidence);
+        }
+        Ok(PlannedGatewayOperation {
+            identity,
+            service,
+            action,
+            correlation,
+            resource_scopes,
+            credential_mode: policy.credential_mode,
+            matched_grant: policy.matched_grant,
+            finalize_context,
         })
+    }
+
+    /// A module may request at most one declared supplement on the classified
+    /// primary's one scalar target. It cannot supply replacement scopes or policy.
+    pub fn validate_gateway_required_actions(
+        &self,
+        service: &str,
+        primary: &str,
+        scopes: &ResourceScopes,
+        required_actions: &[GatewayRequiredAction],
+    ) -> Result<(), ProviderError> {
+        let invalid = || {
+            ProviderError::error(
+                ReasonCode::BrokerProviderContractFailed,
+                "gateway module violated its host contract",
+            )
+        };
+        let descriptor = self.services.get(service).ok_or_else(invalid)?;
+        let action = descriptor.action(primary).ok_or_else(invalid)?;
+        if action.supplemental_to.is_some() || required_actions.len() > 1 {
+            return Err(invalid());
+        }
+        for required in required_actions {
+            let supplemental = descriptor.action(required.action()).ok_or_else(invalid)?;
+            if supplemental.supplemental_to.as_deref() != Some(primary)
+                || !matches!(descriptor.surface, ServiceSurface::Gateway { .. })
+                || action.resource_scope != supplemental.resource_scope
+                || action.resource_scope.as_ref().is_none_or(|scope| {
+                    scopes.len() != 1 || scopes.get(scope).is_none_or(|values| values.len() != 1)
+                })
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
     }
 
     pub async fn fail_prepared_gateway_operation(
@@ -4709,6 +4595,7 @@ impl BrokerRuntime {
         let context = &prepared.finalize_context;
         let identity = &context.identity;
         let audit_record = AuditRecord {
+            required_actions: context.required_actions.clone(),
             search_authorization: None,
             timestamp: Utc::now().to_rfc3339(),
             agent_request_id: context.agent_request_id.clone(),
@@ -5094,6 +4981,7 @@ impl BrokerRuntime {
         let Some(provider) = self.providers.get(&service).cloned() else {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
+                    required_actions: Vec::new(),
                     admission: admission_audit,
                     search_authorization: None,
                     location_authorization: None,
@@ -5124,6 +5012,7 @@ impl BrokerRuntime {
         if let Err(error) = self.enforce_invocation_identity_admission(&identity).await {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
+                    required_actions: Vec::new(),
                     admission: admission_audit,
                     search_authorization: None,
                     location_authorization: None,
@@ -5161,6 +5050,7 @@ impl BrokerRuntime {
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: None,
                         location_authorization: None,
@@ -5193,6 +5083,7 @@ impl BrokerRuntime {
         else {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
+                    required_actions: Vec::new(),
                     admission: admission_audit,
                     search_authorization: None,
                     location_authorization: None,
@@ -5234,6 +5125,7 @@ impl BrokerRuntime {
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: None,
                         location_authorization: None,
@@ -5281,6 +5173,7 @@ impl BrokerRuntime {
             &containment_roots,
         );
         let initial_context = FinalizeContext {
+            required_actions: Vec::new(),
             admission: admission_audit,
             search_authorization: None,
             location_authorization: None,
@@ -5404,6 +5297,7 @@ impl BrokerRuntime {
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: None,
                         location_authorization: None,
@@ -5466,6 +5360,7 @@ impl BrokerRuntime {
                 Err(error) => {
                     return Err(Box::new(owned::PreparationFailure::new(
                         FinalizeContext {
+                            required_actions: Vec::new(),
                             admission: admission_audit,
                             search_authorization: None,
                             location_authorization: None,
@@ -5528,6 +5423,7 @@ impl BrokerRuntime {
                 Err(error) => {
                     return Err(Box::new(owned::PreparationFailure::new(
                         FinalizeContext {
+                            required_actions: Vec::new(),
                             admission: admission_audit,
                             search_authorization: None,
                             location_authorization: None,
@@ -5563,6 +5459,7 @@ impl BrokerRuntime {
             ) {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: None,
                         location_authorization: None,
@@ -5664,6 +5561,7 @@ impl BrokerRuntime {
                     }
                     return Err(Box::new(owned::PreparationFailure::new(
                         FinalizeContext {
+                            required_actions: Vec::new(),
                             admission: admission_audit,
                             search_authorization: None,
                             location_authorization: None,
@@ -5779,6 +5677,7 @@ impl BrokerRuntime {
                         };
                         return Err(Box::new(owned::PreparationFailure::new(
                             FinalizeContext {
+                                required_actions: Vec::new(),
                                 admission: admission_audit,
                                 search_authorization: None,
                                 location_authorization: None,
@@ -5816,6 +5715,7 @@ impl BrokerRuntime {
                         Err(error) => {
                             return Err(Box::new(owned::PreparationFailure::new(
                                 FinalizeContext {
+                                    required_actions: Vec::new(),
                                     admission: admission_audit,
                                     search_authorization: None,
                                     location_authorization: None,
@@ -5908,6 +5808,7 @@ impl BrokerRuntime {
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: audit_search_authorization,
                         location_authorization: audit_location_authorization,
@@ -5963,6 +5864,7 @@ impl BrokerRuntime {
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
                     FinalizeContext {
+                        required_actions: Vec::new(),
                         admission: admission_audit,
                         search_authorization: audit_search_authorization,
                         location_authorization: audit_location_authorization,
@@ -6079,6 +5981,7 @@ impl BrokerRuntime {
             presentation_body_limit,
             body_part_specs: Vec::new(),
             finalize_context: FinalizeContext {
+                required_actions: Vec::new(),
                 admission: admission_audit,
                 search_authorization: audit_search_authorization,
                 location_authorization: audit_location_authorization,
@@ -6390,6 +6293,41 @@ impl BrokerRuntime {
         action: &str,
         scopes: &ResourceScopes,
     ) -> Result<PolicyDecision, ProviderError> {
+        let selected = self.select_policy_winner(
+            policy_snapshot,
+            identity,
+            execution_context,
+            service,
+            action,
+            scopes,
+        )?;
+        let credential_mode = &selected.credential_mode;
+        self.check_action_credential_eligibility(service, action, credential_mode, identity)?;
+        if !credential_mode_available(
+            &self.effective_credentials,
+            service,
+            credential_mode,
+            self.services
+                .get(service)
+                .map(|descriptor| &descriptor.credentials),
+        ) {
+            return Err(ProviderError::deny(
+                ReasonCode::CredentialNotProvisioned,
+                "selected credential mode is not provisioned",
+            ));
+        }
+        Ok(selected)
+    }
+
+    fn select_policy_winner(
+        &self,
+        policy_snapshot: &PolicySnapshot,
+        identity: &IdentityContext,
+        execution_context: &ExecutionContext,
+        service: &str,
+        action: &str,
+        scopes: &ResourceScopes,
+    ) -> Result<PolicyDecision, ProviderError> {
         let candidates = self
             .policy_candidates_for_action(
                 policy_snapshot,
@@ -6414,20 +6352,6 @@ impl BrokerRuntime {
             return Err(ProviderError::deny(
                 ReasonCode::CredentialNotProvisioned,
                 "selected credential mode is not supported by this action",
-            ));
-        }
-        self.check_action_credential_eligibility(service, action, &credential_mode, identity)?;
-        if !credential_mode_available(
-            &self.effective_credentials,
-            service,
-            &credential_mode,
-            self.services
-                .get(service)
-                .map(|descriptor| &descriptor.credentials),
-        ) {
-            return Err(ProviderError::deny(
-                ReasonCode::CredentialNotProvisioned,
-                "selected credential mode is not provisioned",
             ));
         }
         let selected = &top_band[0];
@@ -7234,6 +7158,7 @@ impl BrokerRuntime {
         append_mode: AuditAppendMode,
     ) -> BrokerResponse<Value> {
         let FinalizeContext {
+            required_actions,
             admission: admission_audit,
             search_authorization,
             location_authorization,
@@ -7396,6 +7321,7 @@ impl BrokerRuntime {
             personal_lookup_connection,
         );
         let mut audit_record = AuditRecord {
+            required_actions,
             search_authorization,
             timestamp: Utc::now().to_rfc3339(),
             agent_request_id: agent_request_id.clone(),
@@ -9373,6 +9299,9 @@ pub struct BrokerResponse<T> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditRecord {
+    /// Supplemental gateway decisions, never module-provided audit facts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_actions: Vec<RequiredActionAudit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_authorization: Option<SearchAuthorizationAudit>,
     pub timestamp: String,

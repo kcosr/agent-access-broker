@@ -1969,13 +1969,17 @@ the token's selected IDs remain immutable. Resource context and enabled-state
 changes take effect on subsequent requests. The token boundary intersects
 current policy and does not participate in grant ranking or credential selection.
 
-The principal-scoped agent-token options projection describes effective
+The principal-scoped agent-token options projection describes constituent
 services, actions, resource availability, and execution contexts without
 creating a grant. It also names each configured service (display name and
 gateway broker hosts) and classifies each action as reviewed read-only or not;
 those properties of the configured service never depend on the caller's
-execution context or grants. The portal keeps the raw options for **My access >
-Access**, existing-token details and previews. Fresh personal issuance waits for
+execution context or grants. The portal keeps raw options for token choices and
+uses a separate effective-access preview for **My access > Access**. Supplemental
+gateway permissions carry `supplementalTo`; their effective coverage intersects
+primary and supplemental single-target reach within the same winning credential
+mode. Projection budget exhaustion preserves the entry as unknown (`too_complex`)
+without changing token selections or runtime authority. Fresh personal issuance waits for
 both current session and token-options refreshes, then selects all eligible
 contexts from their conservative per-context policy intersection with grant
 options. Later refreshes preserve the draft and require explicit correction of
@@ -1985,6 +1989,18 @@ issuance omits service,
 action, and resource caveats and therefore follows later policy changes inside
 the selected context ceiling. Advanced issuance deliberately adds those
 immutable caveats and requires an explicit review before the token is revealed.
+
+Git receive-pack requests retain top-level `repo.push` and add `repo.tag.create`
+when a complete bounded command inventory contains a new tag. After preflight,
+one fresh policy snapshot supplies the ordinary primary decision and the
+supplemental winning-grant decision. Both modes must agree; no lower grant can
+bypass an incompatible winner. Host denial precedes any retained local refusal,
+and only an authorized forward candidate resolves the one execution credential.
+A structural failure supplies no partial supplemental inventory. Edits published
+before the snapshot apply; later edits do not invalidate admitted policy decisions.
+One POST retains one admission and lifecycle regardless of tag count. See
+[Git gateway](git-http-gateway.md#push-validation) for create-only semantics,
+requested-path identity, HTTP denials and bounded disposal.
 
 ## Policy model (deny-by-default)
 

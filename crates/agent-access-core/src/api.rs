@@ -1178,6 +1178,24 @@ fn resource_access_response_schema(resource_type_ids: &[String]) -> Value {
             }
         },
         {"type":"object","additionalProperties":false,
+            "required":["action","scope","resourceType","enforcement","supplementalTo","projectionStatus","coverage"],
+            "properties":{
+                "action":{"type":"string"},"scope":{"const":"resource"},
+                "resourceType":{"enum":resource_type_ids},"enforcement":{"const":"request"},
+                "supplementalTo":{"type":"string"},"projectionStatus":{"const":"complete"},
+                "coverage":coverage
+            }
+        },
+        {"type":"object","additionalProperties":false,
+            "required":["action","scope","resourceType","enforcement","supplementalTo","projectionStatus","reasonCode"],
+            "properties":{
+                "action":{"type":"string"},"scope":{"const":"resource"},
+                "resourceType":{"enum":resource_type_ids},"enforcement":{"const":"request"},
+                "supplementalTo":{"type":"string"},"projectionStatus":{"const":"too_complex"},
+                "reasonCode":{"const":"resource_access_too_complex"}
+            }
+        },
+        {"type":"object","additionalProperties":false,
             "required":["action","scope","resourceTypes","domain","enforcement","containmentVerification","coverage"],
             "properties":{
                 "action":{"type":"string"},"scope":{"const":"location"},
@@ -1452,6 +1470,21 @@ fn audit_record_schema() -> Value {
             "upstreamDurationMs": { "type": "integer" },
             "identitySource": { "type": "object" },
             "source": { "type": "object" },
+            "requiredActions": {
+                "type": "array", "maxItems": 1,
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["action", "decision", "policyGeneration"],
+                    "properties": {
+                        "action": { "type": "string" },
+                        "decision": { "enum": ["allow", "deny", "error"] },
+                        "reasonCode": { "type": "string" },
+                        "matchedGrant": { "type": "object" },
+                        "credentialMode": { "type": "string" },
+                        "policyGeneration": { "type": "integer", "minimum": 0 }
+                    }
+                }
+            },
             "providerAudit": { "type": "object" }
         }
     })
@@ -2065,8 +2098,41 @@ fn resource_policy_route_specs(
             agent_invoke_scopes_schema()
         };
         set_request_body_schema(&mut routes, "POST", path, schema);
+        routes.last_mut().expect("preview route").result_schema =
+            Some(effective_access_preview_schema());
     }
     routes
+}
+
+fn effective_access_preview_schema() -> Value {
+    let selector = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","value"],
+            "properties":{"kind":{"enum":["exact","namespace"]},"value":{"type":"string"}}},
+        {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"all"}}}
+    ]});
+    let boundary = json!({"type":"object","additionalProperties":false,"required":["included","excluded"],
+        "properties":{"included":{"type":"array","items":selector},"excluded":{"type":"array","items":selector}}});
+    let clauses = json!({"type":"array","items":{"type":"object","additionalProperties":false,
+    "required":["included","excluded"],"properties":{
+        "included":{"type":"array","items":selector},"excluded":{"type":"array","items":selector},
+        "excludedRequests":{"type":"array","items":boundary}
+    }}});
+    json!({"type":"object","additionalProperties":false,"required":["policyGeneration","access"],"properties":{
+        "policyGeneration":{"type":"integer","minimum":0},
+        "access":{"type":"array","items":{"type":"object","required":["service","action","executionContext","scope"],
+            "properties":{"service":{"type":"string"},"action":{"type":"string"},"executionContext":{"type":"string"},
+                "scope":{"enum":["resource","location","unscoped"]},"resourceType":{"type":"string"},
+                "supplementalTo":{"type":"string"},"projectionStatus":{"enum":["complete","too_complex"]},
+                "reasonCode":{"const":"resource_access_too_complex"}},
+            "allOf":[{"if":{"properties":{"scope":{"const":"resource"}},"required":["scope"]},"then":{
+                "required":["resourceType"],"properties":{"clauses":clauses},"oneOf":[
+                    {"required":["clauses"],"not":{"anyOf":[{"required":["projectionStatus"]},{"required":["reasonCode"]}]}},
+                    {"required":["supplementalTo","projectionStatus","clauses"],"properties":{"projectionStatus":{"const":"complete"}},"not":{"required":["reasonCode"]}},
+                    {"required":["supplementalTo","projectionStatus","reasonCode"],"properties":{"projectionStatus":{"const":"too_complex"}},"not":{"required":["clauses"]}}
+                ]
+            }}]
+        }}
+    }})
 }
 
 fn policy_grant_schema(patch: bool) -> Value {

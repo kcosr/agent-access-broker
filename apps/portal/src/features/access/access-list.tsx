@@ -2,7 +2,7 @@
 // administered principal (the user page's Access tab): services, their
 // actions per execution context, resource scope, and a detail drawer.
 import { useId, useMemo } from "react";
-import type { AgentTokenOptions, CredentialConnection, EffectiveAccessScope } from "../../types";
+import type { AgentTokenOptions, CredentialConnection, EffectiveAccessResult, EffectiveAccessScope } from "../../types";
 import { buildAccessSummary, serviceDisplayNames } from "../../lib/access";
 import { credentialStatus } from "../../lib/helpers";
 import { connectionForService, credentialTone, oauthRowKey } from "../../lib/credentials";
@@ -40,7 +40,7 @@ import { groupRows, sortRows } from "../../lib/table-sort";
 import type { AccountSubject } from "../../app/active-route";
 import { useTableUrlState } from "../../app/list-state";
 import { paths } from "../../app/paths";
-import { useAgentTokenOptions, useConsoleData } from "../../data/queries";
+import { useAccountEffectiveAccess, useAgentTokenOptions, useConsoleData } from "../../data/queries";
 import { useAgentTokenActions } from "../../mutations/tokens";
 import { AccessCoverage } from "../../components/effective-access";
 
@@ -66,6 +66,7 @@ export type AccessRow = {
   resourceLabels: string[];
   /** Explicitly classified read-only (from the token options); anything else may write. */
   readOnly: boolean;
+  supplementalTo?: string;
 };
 
 type ServiceSummary = {
@@ -78,9 +79,9 @@ type ServiceSummary = {
 };
 
 /** Table rows for the effective access in one execution context (or all). */
-export function accessRows(options: AgentTokenOptions | null, context: string | null, types: ReturnType<typeof useResourceTypes>): AccessRow[] {
-  if (!options) return [];
-  return buildAccessSummary(options, context).flatMap((service) =>
+export function accessRows(options: AgentTokenOptions | null, result: EffectiveAccessResult | null, context: string | null, types: ReturnType<typeof useResourceTypes>): AccessRow[] {
+  if (!options || !result) return [];
+  return buildAccessSummary(options, result, context).flatMap((service) =>
     service.actions.map((action) => ({
       key: `${service.service}:${action.action}:${action.contexts.join(",")}`,
       service: service.service,
@@ -89,7 +90,8 @@ export function accessRows(options: AgentTokenOptions | null, context: string | 
       contexts: action.contexts,
       coverage: action.coverage,
       resourceLabels: coverageLabels(types, action.coverage),
-      readOnly: action.readOnly
+      readOnly: action.readOnly,
+      ...(action.supplementalTo ? { supplementalTo: action.supplementalTo } : {})
     }))
   );
 }
@@ -99,6 +101,7 @@ export function useAccessList(subject: AccountSubject) {
   const types = useResourceTypes();
   const data = useConsoleData(subject);
   const options = useAgentTokenOptions(subject);
+  const effective = useAccountEffectiveAccess(subject, options.options);
   const tokenActions = useAgentTokenActions(subject, options.options, options.query.isError);
   const contexts = options.options?.executionContexts ?? [];
   // Services with granted actions, named from the token options (not agent discovery).
@@ -116,7 +119,7 @@ export function useAccessList(subject: AccountSubject) {
 
   const list = useTableUrlState(ACCESS_STATE, "action");
   const context = contexts.includes(list.state.context) ? list.state.context : null;
-  const allRows = useMemo(() => accessRows(options.options, context, types), [options.options, context, types]);
+  const allRows = useMemo(() => accessRows(options.options, effective.result, context, types), [options.options, effective.result, context, types]);
   const grouped = list.state.group === "service";
   const shown = useMemo(() => {
     const serviceName = (service: string) => services.find((item) => item.service === service)?.displayName ?? service;
@@ -135,14 +138,14 @@ export function useAccessList(subject: AccountSubject) {
     return { read: rows.filter((row) => row.readOnly).length, write: rows.filter((row) => !row.readOnly).length };
   }, [allRows, list.state, services]);
   const serviceRows = useMemo(() => filterAccessRows(allRows, { ...list.state, service: "" }, services), [allRows, list.state, services]);
-  const everyRow = useMemo(() => accessRows(options.options, null, types), [options.options, types]);
+  const everyRow = useMemo(() => accessRows(options.options, effective.result, null, types), [options.options, effective.result, types]);
   const open = list.openId ? everyRow.find((row) => row.key === list.openId) ?? allRows.find((row) => row.key === list.openId) ?? null : null;
   /** Switches the context, dropping a service filter the new context has no actions for. */
   const setContext = (next: string) => {
-    const keepService = !list.state.service || !options.options || buildAccessSummary(options.options, next || null).some((item) => item.service === list.state.service);
+    const keepService = !list.state.service || !options.options || !effective.result || buildAccessSummary(options.options, effective.result, next || null).some((item) => item.service === list.state.service);
     list.setState({ context: next, action: "", ...(keepService ? {} : { service: "" }) });
   };
-  return { subject, data, options, tokenActions, contexts, context, services, allRows, shown, open, list, setContext, grouped, effectCounts, serviceRows };
+  return { subject, data, options, effective, tokenActions, contexts, context, services, allRows, shown, open, list, setContext, grouped, effectCounts, serviceRows };
 }
 
 export function filterAccessRows(rows: AccessRow[], state: { service: string; q: string; effect: readonly ActionEffect[] }, services: Pick<ServiceSummary, "service" | "displayName">[]) {
@@ -194,7 +197,7 @@ export function AccessSidebar({ model }: { model: AccessListModel }) {
 }
 
 export function AccessToolbar({ model, embedded = false }: { model: AccessListModel; embedded?: boolean }) {
-  const { list, contexts, shown, options, tokenActions } = model;
+  const { list, contexts, shown, options, effective, tokenActions } = model;
   const effectCountsId = useId();
   const blocker = options.loading ? "Loading token options…" : tokenActions.issueBlocker();
   const serviceCount = new Set(shown.map((row) => row.service)).size;
@@ -230,7 +233,7 @@ export function AccessToolbar({ model, embedded = false }: { model: AccessListMo
         <GroupMenu value={list.state.group} options={[{ value: "service" as const, label: "Service" }]} onChange={(group) => list.setState({ group })} />
         <ToolbarSummary grow>
           <b>{shown.length}</b> {plural(shown.length, "action")} · {serviceCount} {plural(serviceCount, "service")}
-          {options.options ? <> · policy generation {options.options.policyGeneration}</> : null}
+          {effective.result ? <> · policy generation {effective.result.policyGeneration}</> : null}
         </ToolbarSummary>
       </ToolbarRow>
     </Toolbar>
@@ -269,8 +272,8 @@ function CredentialSummary({ connection, administered }: { connection: Credentia
 }
 
 export function AccessRows({ model }: { model: AccessListModel }) {
-  const { data, options, shown, list, services, grouped } = model;
-  const query = options.query;
+  const { data, options, effective, shown, list, services, grouped } = model;
+  const query = options.query.isError ? options.query : effective.query;
   const byService = useMemo(() => new Map(services.map((service) => [service.service, service])), [services]);
   const columns = useMemo<DataColumn<AccessRow>[]>(
     () => [
@@ -367,7 +370,7 @@ export function AccessRows({ model }: { model: AccessListModel }) {
         rowHref={(row) => list.itemHref(row.key)}
         onRowFollow={(row) => list.open(row.key, "replace")}
         cursorResetKey={JSON.stringify({ service: list.state.service, context: list.state.context, effect: list.state.effect, q: list.state.q, sort: list.state.sort, group: list.state.group })}
-        loading={options.loading || data.loading || (query.isError && query.isFetching)}
+        loading={options.loading || effective.loading || data.loading || (query.isError && query.isFetching)}
         error={query.isError ? <ErrorState compact title="Couldn’t load access" error={query.error} onRetry={() => void query.refetch()} retrying={query.isFetching} /> : undefined}
         empty={
           filtered && model.allRows.length > 0 ? (
@@ -436,6 +439,7 @@ export function AccessDrawer({ model }: { model: AccessListModel }) {
     >
       <DrawerSection title="Action">
         <p className="pt-prose">{open.description || "No description."}</p>
+        {open.supplementalTo ? <p className="pt-prose">Requires <span className="wb-mono">{open.supplementalTo}</span> on the same resource. Both independently winning grants must select the same credential mode.</p> : null}
       </DrawerSection>
       <DrawerSection title="Resources">
         <div className="wb-small wb-fg-2">

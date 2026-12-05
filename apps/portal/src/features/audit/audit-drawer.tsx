@@ -184,6 +184,24 @@ function RecordSummary({ record, principalNames, groupNames, tokenNames, tokenHr
           <KeyValue labelWidth={132} items={outcome} />
         </DrawerSection>
       ) : null}
+      {record.requiredActions?.length ? (
+        <DrawerSection title="Required actions">
+          {record.requiredActions.map((required) => {
+            const requiredGrantRef = auditGrantRef(required.matchedGrant);
+            return <KeyValue key={required.action} labelWidth={132} items={[
+              { label: "Action", value: <Mono>{required.action}</Mono> },
+              { label: "Decision", value: required.decision },
+              required.reasonCode ? { label: "Reason", value: <Mono>{required.reasonCode}</Mono> } : null,
+              required.matchedGrant ? { label: "Matched grant", value: requiredGrantRef && canOpenGrant
+                ? <AppLink className="wb-link wb-mono" href={paths.grant(requiredGrantRef)}>{auditGrantName(required.matchedGrant)}</AppLink>
+                : <Mono>{auditGrantName(required.matchedGrant)}</Mono> } : null,
+              required.matchedGrant?.grantVersion != null ? { label: "Grant version", value: required.matchedGrant.grantVersion } : null,
+              required.credentialMode ? { label: "Selected mode", value: required.credentialMode } : null,
+              { label: "Policy generation", value: required.policyGeneration }
+            ]} />;
+          })}
+        </DrawerSection>
+      ) : null}
       <DrawerSection title="Identity">
         <KeyValue
           labelWidth={132}

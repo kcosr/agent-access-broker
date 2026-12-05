@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Gateway supplemental-action and compound scalar projection contracts.**
+  SDK preflight returns typed forward/refusal outcomes with required actions;
+  gateway authors must update to `GatewayPreflightOutcome`. Action metadata
+  adds `supplementalTo`; compound effective entries add `projectionStatus` and
+  omit `clauses`/`coverage` when `too_complex` means unknown. Upgrade Broker,
+  CLI and portal together; token options retain constituent permissions and
+  stored selections are unchanged. Audit adds host-owned `requiredActions`.
+  See [gateway SDK](docs/provider-sdk.md#gateway-protocols) and
+  [effective access](docs/resources.md#management-and-effective-access).
+
+
 - **Application keys add migration `041_application_access_keys` and remove
   the `origin_unsupported` inactive reason.** Back up before upgrading Broker
   and portal; rollback requires the matching pre-migration database and binary.
@@ -285,6 +296,15 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53), [#55](https://github.com/kcosr/agent-access-broker/pull/55))
 
 ### Added
+
+- **Repository-scoped Git tag creation.** `repo.tag.create` supplements
+  `repo.push` on the same repository with matching independently winning
+  credential modes. Existing grants and explicit tokens gain no tag authority
+  automatically; tag replacement and deletion remain forbidden. Complete
+  structural command inventories precede supplemental authorization and local
+  refusals, while each POST keeps one credential and counted lifecycle. See
+  [Git permissions](docs/git-http-gateway.md#actions-and-authentication).
+
 
 - **SonarQube Server project access.** Use a shared or portal-managed personal
   SonarQube User token and grant individual actions on `sonarqube_project`

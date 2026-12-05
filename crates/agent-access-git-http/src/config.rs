@@ -126,6 +126,13 @@ impl GatewayConfig for GitModuleConfig {
                 "repo.push",
                 "Push to a Git repository through the broker gateway",
             ));
+            actions.push(
+                git_action(
+                    "repo.tag.create",
+                    "Create tags (requires Push on the same repository); both actions must select the same credential mode",
+                )
+                .supplemental_to("repo.push"),
+            );
         }
         let per_user = context
             .credential_modes

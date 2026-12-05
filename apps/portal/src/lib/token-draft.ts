@@ -102,6 +102,7 @@ export function tokenActionChoices(options: AgentTokenOptions, service: string, 
     return [{
       action: action.action,
       description: action.description,
+      ...(action.supplementalTo ? { supplementalTo: action.supplementalTo } : {}),
       readOnly: action.readOnly,
       available,
       ...(available ? {} : { unavailableReason: !inContext ? "Not available in the selected execution contexts" : "Not allowed by the token’s read-only restriction" }),

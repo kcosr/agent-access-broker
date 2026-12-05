@@ -99,6 +99,9 @@ pub struct ActionCapabilities {
     pub action: String,
     /// True only when the backend explicitly classifies this action as read-only.
     pub read_only: bool,
+    /// Required primary gateway action on the same target and winning mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_to: Option<String>,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation: Option<Value>,

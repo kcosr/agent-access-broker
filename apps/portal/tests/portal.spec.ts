@@ -493,7 +493,10 @@ test("token boundaries use live resource references and allow empty effective ac
   await mockResourceTypes(page);
   await page.route("**/v1/auth/session", (route) => route.fulfill({ contentType: "application/json", body: envelope({ role: "user", selfServiceEnabled: true, authenticated: true, principal: "boundary-user",  csrfHeader: "x-csrf-token", csrfToken: "csrf-token", tokenIssuancePolicy: { selfAgentInvoke: { access: { source: "user", contexts: [{ executionContext: "default", mode: "write_capable", groupIds: [] }, { executionContext: "internal", mode: "write_capable", groupIds: [] }, { executionContext: "external", mode: "write_capable", groupIds: [] }] }, defaultTtl: "1h", maxTtl: "8h", options: ["1h"] } } }) }));
   await page.route("**/v1/tokens/options", (route) => route.fulfill({ contentType: "application/json", body: envelope(options) }));
-  await page.route("**/v1/tokens/effective-access", (route) => route.fulfill({ contentType: "application/json", body: envelope({ policyGeneration: 5, access: [] }) }));
+  await page.route("**/v1/tokens/effective-access", (route) => route.fulfill({ contentType: "application/json", body: envelope({ policyGeneration: 5, access: route.request().postDataJSON().readOnly === false ? [
+    { service: "confluence", action: "page.view", executionContext: "internal", scope: "resource", resourceType: "confluence_space", clauses: options.services[0].actions[0].effectiveAccessByExecutionContext.internal },
+    { service: "confluence", action: "page.view", executionContext: "external", scope: "resource", resourceType: "confluence_space", clauses: options.services[0].actions[0].effectiveAccessByExecutionContext.external }
+  ] : [] }) }));
   await page.route(/\/v1\/tokens(?:\?.*)?$/, async (route) => {
     const request = route.request();
     const result = request.method() === "POST" ? { token: "aab_mock_boundary_secret_value", record: { tokenId: "tok_new", principalId: "boundary-user", name: request.postDataJSON().name, tokenClass: "agent_invoke", scopes: request.postDataJSON(), createdAt: "2026-08-15T00:00:00Z", createdBy: "boundary-user" } } : [];

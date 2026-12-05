@@ -9,9 +9,10 @@ mod tests;
 
 use agent_access_provider::{
     GatewayBody, GatewayBodyError, GatewayBodyFrame, GatewayClassification, GatewayForwardPlan,
-    GatewayProtocol, GatewayRegistration, GatewayReplayProfile, GatewayRequest, GatewayRequestHead,
-    GatewayRequestKind, GatewayResponseProfile, GatewayResponseValidator, GatewayVerificationProbe,
-    ProviderError, ReasonCode,
+    GatewayPreflightOutcome, GatewayProtocol, GatewayRegistration, GatewayReplayProfile,
+    GatewayRequest, GatewayRequestHead, GatewayRequestKind, GatewayRequiredAction,
+    GatewayResponseProfile, GatewayResponseValidator, GatewayVerificationProbe, ProviderError,
+    ReasonCode,
 };
 use async_trait::async_trait;
 use classify::GitRequestKind;
@@ -103,7 +104,7 @@ impl GatewayRequest for GitRequest {
     async fn preflight(
         self: Box<Self>,
         mut body: GatewayBody,
-    ) -> Result<GatewayForwardPlan, ProviderError> {
+    ) -> Result<GatewayPreflightOutcome, ProviderError> {
         let encoding = classify::validate_representation_headers(&self.headers, self.kind)?;
         let length = self
             .headers
@@ -119,6 +120,7 @@ impl GatewayRequest for GitRequest {
                 error
             });
         }
+        let mut requires_tag_creation = false;
         let audit = if self.kind.is_receive_pack_post() {
             let mut parser = receive_pack::ReceivePackParser::new(&self.git, body.max_bytes());
             while !parser.complete() {
@@ -132,6 +134,17 @@ impl GatewayRequest for GitRequest {
                     None => parser.end()?,
                     _ => return Err(parser.attach_audit(body_error(GatewayBodyError::Read, true))),
                 }
+            }
+            requires_tag_creation = parser.requires_tag_creation();
+            if let Some(error) = parser.take_local_refusal() {
+                // Drop the inspected body before the host awaits policy and
+                // refusal finalization. Its bounded disposal stays host-owned.
+                drop(body);
+                let mut outcome = GatewayPreflightOutcome::refused(error);
+                if requires_tag_creation {
+                    outcome = outcome.require_action(GatewayRequiredAction::new("repo.tag.create"));
+                }
+                return Ok(outcome);
             }
             Some(parser.audit())
         } else if !self.kind.is_pack_post() {
@@ -167,7 +180,22 @@ impl GatewayRequest for GitRequest {
         } else {
             None
         };
-        let headers = classify::request_headers(&self.headers, self.kind, encoding)?;
+        let headers = match classify::request_headers(&self.headers, self.kind, encoding) {
+            Ok(headers) => headers,
+            Err(error) => {
+                let Some(audit) = audit else {
+                    return Err(error);
+                };
+                drop(body);
+                let mut outcome = GatewayPreflightOutcome::refused(
+                    error.with_audit(serde_json::json!({"git": audit})),
+                );
+                if requires_tag_creation {
+                    outcome = outcome.require_action(GatewayRequiredAction::new("repo.tag.create"));
+                }
+                return Ok(outcome);
+            }
+        };
         let mut plan = GatewayForwardPlan::new(self.kind.method(), self.target, body)
             .with_headers(headers)
             .with_response(
@@ -186,7 +214,11 @@ impl GatewayRequest for GitRequest {
         if let Some(audit) = audit {
             plan = plan.with_audit(audit);
         }
-        Ok(plan)
+        let mut outcome = GatewayPreflightOutcome::forward(plan);
+        if requires_tag_creation {
+            outcome = outcome.require_action(GatewayRequiredAction::new("repo.tag.create"));
+        }
+        Ok(outcome)
     }
 }
 

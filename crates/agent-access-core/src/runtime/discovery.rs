@@ -51,14 +51,21 @@ pub struct ResourceCoverage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "scope",
+    rename_all = "snake_case",
+    try_from = "ActionResourceAccessWire"
+)]
 pub enum ActionResourceAccess {
     Resource {
         action: String,
         #[serde(rename = "resourceType")]
         resource_type: ResourceType,
         enforcement: ResourceAccessEnforcement,
-        coverage: Vec<ResourceCoverage>,
+        #[serde(rename = "supplementalTo", skip_serializing_if = "Option::is_none")]
+        supplemental_to: Option<String>,
+        #[serde(flatten)]
+        projection: ScalarCoverageProjection,
     },
     Unscoped {
         action: String,
@@ -72,6 +79,132 @@ pub enum ActionResourceAccess {
         #[serde(rename = "containmentVerification")]
         containment_verification: ContainmentVerification,
         coverage: Vec<LocationCoverage>,
+    },
+}
+
+// Flattened untagged payloads cannot consume fields for Serde's outer
+// deny_unknown_fields check. Read the three scalar shapes through one strict wire
+// representation, then validate the status/payload pairing without fallback.
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+enum ActionResourceAccessWire {
+    Resource {
+        action: String,
+        #[serde(rename = "resourceType")]
+        resource_type: ResourceType,
+        enforcement: ResourceAccessEnforcement,
+        #[serde(rename = "supplementalTo")]
+        supplemental_to: Option<String>,
+        #[serde(rename = "projectionStatus")]
+        projection_status: Option<ScalarProjectionStatus>,
+        #[serde(rename = "reasonCode")]
+        reason_code: Option<LocationProjectionFailure>,
+        coverage: Option<Vec<ResourceCoverage>>,
+    },
+    Unscoped {
+        action: String,
+    },
+    Location {
+        action: String,
+        #[serde(rename = "resourceTypes")]
+        resource_types: Vec<ResourceType>,
+        domain: String,
+        enforcement: ResourceAccessEnforcement,
+        #[serde(rename = "containmentVerification")]
+        containment_verification: ContainmentVerification,
+        coverage: Vec<LocationCoverage>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScalarProjectionStatus {
+    Complete,
+    TooComplex,
+}
+
+impl TryFrom<ActionResourceAccessWire> for ActionResourceAccess {
+    type Error = &'static str;
+    fn try_from(wire: ActionResourceAccessWire) -> Result<Self, Self::Error> {
+        Ok(match wire {
+            ActionResourceAccessWire::Unscoped { action } => Self::Unscoped { action },
+            ActionResourceAccessWire::Location {
+                action,
+                resource_types,
+                domain,
+                enforcement,
+                containment_verification,
+                coverage,
+            } => Self::Location {
+                action,
+                resource_types,
+                domain,
+                enforcement,
+                containment_verification,
+                coverage,
+            },
+            ActionResourceAccessWire::Resource {
+                action,
+                resource_type,
+                enforcement,
+                supplemental_to,
+                projection_status,
+                reason_code,
+                coverage,
+            } => {
+                let projection = match (
+                    projection_status,
+                    reason_code,
+                    coverage,
+                    supplemental_to.is_some(),
+                ) {
+                    (None, None, Some(coverage), false) => {
+                        ScalarCoverageProjection::Independent { coverage }
+                    }
+                    (Some(ScalarProjectionStatus::Complete), None, Some(coverage), true) => {
+                        ScalarCoverageProjection::Compound(CompoundCoverageProjection::Complete {
+                            coverage,
+                        })
+                    }
+                    (Some(ScalarProjectionStatus::TooComplex), Some(reason_code), None, true) => {
+                        ScalarCoverageProjection::Compound(CompoundCoverageProjection::TooComplex {
+                            reason_code,
+                        })
+                    }
+                    _ => return Err("invalid scalar access projection status or payload"),
+                };
+                Self::Resource {
+                    action,
+                    resource_type,
+                    enforcement,
+                    supplemental_to,
+                    projection,
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ScalarCoverageProjection {
+    Compound(CompoundCoverageProjection),
+    Independent { coverage: Vec<ResourceCoverage> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "projectionStatus",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum CompoundCoverageProjection {
+    Complete {
+        coverage: Vec<ResourceCoverage>,
+    },
+    TooComplex {
+        #[serde(rename = "reasonCode")]
+        reason_code: LocationProjectionFailure,
     },
 }
 
@@ -109,7 +242,15 @@ impl ActionResourceAccess {
 
     pub fn coverage(&self) -> Option<&[ResourceCoverage]> {
         match self {
-            Self::Resource { coverage, .. } => Some(coverage),
+            Self::Resource { projection, .. } => match projection {
+                ScalarCoverageProjection::Independent { coverage }
+                | ScalarCoverageProjection::Compound(CompoundCoverageProjection::Complete {
+                    coverage,
+                }) => Some(coverage),
+                ScalarCoverageProjection::Compound(CompoundCoverageProjection::TooComplex {
+                    ..
+                }) => None,
+            },
             Self::Unscoped { .. } | Self::Location { .. } => None,
         }
     }
@@ -189,6 +330,8 @@ pub struct ServiceDiscovery<'a> {
     capabilities: ServiceDescriptor,
     availability: ServiceAvailability,
     clauses: BTreeMap<String, Vec<EffectiveAccessClause>>,
+    complex_actions: BTreeSet<String>,
+    compound_budgets: BTreeMap<String, resource_access::CompoundProjectionBudget>,
     location_modes: BTreeMap<String, Vec<String>>,
 }
 
@@ -226,6 +369,8 @@ impl BrokerRuntime {
             capabilities: service.descriptor,
             availability: service.availability,
             clauses: service.clauses,
+            complex_actions: service.complex_actions,
+            compound_budgets: service.compound_budgets,
             location_modes: service.location_modes,
         })
     }
@@ -483,6 +628,31 @@ impl ServiceDiscovery<'_> {
                 .get(resource_type)
                 .ok_or("resource type is not registered")?;
             let clauses = self.clauses(&action.action);
+            let projection = if action.supplemental_to.is_some() {
+                let coverage = if self.complex_actions.contains(&action.action) {
+                    Err(())
+                } else {
+                    self.compound_budgets
+                        .get(&action.action)
+                        .cloned()
+                        .ok_or(())
+                        .and_then(|mut budget| budget.coverage(&clauses, descriptor))
+                };
+                ScalarCoverageProjection::Compound(match coverage {
+                    Ok(coverage) => CompoundCoverageProjection::Complete { coverage },
+                    Err(()) => CompoundCoverageProjection::TooComplex {
+                        reason_code: LocationProjectionFailure::ResourceAccessTooComplex,
+                    },
+                })
+            } else {
+                ScalarCoverageProjection::Independent {
+                    coverage: self.coverage(descriptor, &clauses),
+                }
+            };
+            let complete = !matches!(
+                projection,
+                ScalarCoverageProjection::Compound(CompoundCoverageProjection::TooComplex { .. })
+            );
             access.push(ActionResourceAccess::Resource {
                 action: action.action.clone(),
                 resource_type: resource_type.clone(),
@@ -496,9 +666,12 @@ impl ServiceDiscovery<'_> {
                 } else {
                     ResourceAccessEnforcement::Request
                 },
-                coverage: self.coverage(descriptor, &clauses),
+                supplemental_to: action.supplemental_to.clone(),
+                projection,
             });
-            action_clauses.insert(action.action.as_str(), clauses);
+            if complete {
+                action_clauses.insert(action.action.as_str(), clauses);
+            }
         }
         let types = access
             .iter()

@@ -174,7 +174,11 @@ export type LocationAccessDetail = {
 } & ({ projectionStatus: "complete"; boundaries: LocationBoundary[]; clauses: LocationClause[] }
   | { projectionStatus: "too_complex"; reasonCode: "resource_access_too_complex" });
 export type LocationAccess = { scope: "location" } & LocationAccessDetail;
-export type EffectiveResourceAccess = { scope: "resource"; resourceType: ResourceType; clauses: EffectiveAccessClause[] };
+export type EffectiveResourceAccess = { scope: "resource"; resourceType: ResourceType } & (
+  | { supplementalTo?: string; projectionStatus?: never; clauses: EffectiveAccessClause[] }
+  | { supplementalTo: string; projectionStatus: "complete"; clauses: EffectiveAccessClause[] }
+  | { supplementalTo: string; projectionStatus: "too_complex"; reasonCode: "resource_access_too_complex" }
+);
 export type EffectiveAccessScope = { scope: "unscoped" } | EffectiveResourceAccess | LocationAccess;
 export type EffectiveAccessItem = { service: string; action: string; executionContext: string } & EffectiveAccessScope;
 export type ResourceLocationService = {
@@ -195,6 +199,8 @@ export type ResourceUsedBy = ResourceUsage[];
 export type AgentTokenActionOption = {
   action: string;
   description: string;
+  /** The primary permission required alongside this supplemental action on the same resource. */
+  supplementalTo?: string;
   /** True only when the action is explicitly classified read-only. */
   readOnly: boolean;
   requiredScopeTypes: string[];
@@ -733,6 +739,7 @@ export type PolicyActionCatalog = {
   action: string;
   readOnly: boolean;
   description: string;
+  supplementalTo?: string;
   requiredScopeTypes: string[];
   /** Explicit live enumeration under this action's own permissions. */
   listingOf?: ResourceType;
@@ -1000,6 +1007,15 @@ export type AuditRecord = {
     [key: string]: unknown;
   } | null;
   credentialMode?: string | null;
+  /** Host-owned supplemental decisions; never a second invocation or credential. */
+  requiredActions?: {
+    action: string;
+    decision: "allow" | "deny" | "error";
+    reasonCode?: string | null;
+    matchedGrant?: AuditRecord["matchedGrant"];
+    credentialMode?: string | null;
+    policyGeneration: number;
+  }[];
   decision: "allow" | "deny" | "error";
   reasonCode?: string | null;
   upstreamStatus?: number | null;

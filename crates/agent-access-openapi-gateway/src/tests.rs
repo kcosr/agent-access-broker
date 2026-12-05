@@ -241,11 +241,13 @@ async fn opaque_upload_replays_inspected_prefix_and_drops_identity_headers() {
         Ok(GatewayBodyFrame::Data(Bytes::from_static(b"\x00prefix"))),
         Ok(GatewayBodyFrame::Data(Bytes::from_static(b"\xffsuffix"))),
     ];
-    let forwarded = classified
-        .into_request()
-        .preflight(test_support::synthetic_gateway_body(frames, 1024))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classified
+            .into_request()
+            .preflight(test_support::synthetic_gateway_body(frames, 1024))
+            .await
+            .unwrap(),
+    );
     assert_eq!(forwarded.relative_target, "/items/SECRET");
     assert_eq!(forwarded.headers.len(), 2);
     assert_eq!(forwarded.headers["accept-encoding"], "identity");
@@ -331,11 +333,13 @@ async fn query_arrays_are_encoded_and_audit_contains_names_only() {
         &HeaderMap::new(),
     )
     .unwrap();
-    let plan = classified
-        .into_request()
-        .preflight(body(b""))
-        .await
-        .unwrap();
+    let plan = expect_forward(
+        classified
+            .into_request()
+            .preflight(body(b""))
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         plan.relative_target,
         "/items?tag=SECRET%26next%3Devil&tag=second"
@@ -356,12 +360,14 @@ async fn response_validator_uses_exact_class_default_and_never_returns_reserved_
         "default":{"headers":[{"name":"X-Default","schema":{"type":"string"}}],"contentTypes":[]},
     });
     let protocol = build(&input(operation)).unwrap();
-    let forwarded = classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
-        .unwrap()
-        .into_request()
-        .preflight(body(b""))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
+            .unwrap()
+            .into_request()
+            .preflight(body(b""))
+            .await
+            .unwrap(),
+    );
     assert!(forwarded.response.translate_unauthorized);
     assert!(forwarded.response.reject_redirects);
     assert!(forwarded.response.preserve_content_length);
@@ -420,12 +426,14 @@ async fn restored_response_media_ranges_do_not_filter_upstream_content_type() {
         let serialized = serde_json::to_vec(&operation).unwrap();
         let restored = serde_json::from_slice(&serialized).unwrap();
         let protocol = build(&input(restored)).unwrap();
-        let forwarded = classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
-            .unwrap()
-            .into_request()
-            .preflight(body(b""))
-            .await
-            .unwrap();
+        let forwarded = expect_forward(
+            classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
+                .unwrap()
+                .into_request()
+                .preflight(body(b""))
+                .await
+                .unwrap(),
+        );
         let mut upstream = HeaderMap::new();
         upstream.insert(
             "content-type",
@@ -449,12 +457,14 @@ async fn response_validator_preserves_encoding_and_leaves_retry_after_to_host() 
         "429":{"headers":[{"name":"Retry-After","schema":{"type":"string"}}],"contentTypes":[]}
     });
     let protocol = build(&input(operation)).unwrap();
-    let forwarded = classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
-        .unwrap()
-        .into_request()
-        .preflight(body(b""))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
+            .unwrap()
+            .into_request()
+            .preflight(body(b""))
+            .await
+            .unwrap(),
+    );
     let validator = forwarded.response.validator.as_ref().unwrap();
     assert!(forwarded.response.bounded_retry_after);
     assert!(
@@ -504,12 +514,14 @@ async fn optional_nontext_metadata_does_not_discard_success_or_error_response() 
         "default":{"headers":[{"name":"X-Api-Version","schema":{"type":"string"}}],"contentTypes":[]}
     });
     let protocol = build(&input(operation)).unwrap();
-    let forwarded = classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
-        .unwrap()
-        .into_request()
-        .preflight(body(b""))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classify(protocol.as_ref(), &Method::GET, "/items", &HeaderMap::new())
+            .unwrap()
+            .into_request()
+            .preflight(body(b""))
+            .await
+            .unwrap(),
+    );
     let mut upstream = HeaderMap::new();
     upstream.insert(
         "content-type",
@@ -532,12 +544,14 @@ async fn optional_nontext_metadata_does_not_discard_success_or_error_response() 
 async fn compiled_routes_preserve_literal_custom_verbs_and_encode_parameter_values() {
     let protocol = build(&input(plan("POST", "/jobs/{id}/action:run", "run"))).unwrap();
     let target = "/jobs/a@b+c=d/action:run";
-    let forwarded = classify(protocol.as_ref(), &Method::POST, target, &HeaderMap::new())
-        .unwrap()
-        .into_request()
-        .preflight(body(b""))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classify(protocol.as_ref(), &Method::POST, target, &HeaderMap::new())
+            .unwrap()
+            .into_request()
+            .preflight(body(b""))
+            .await
+            .unwrap(),
+    );
     assert_eq!(forwarded.relative_target, "/jobs/a%40b%2Bc%3Dd/action:run");
 }
 
@@ -573,12 +587,14 @@ async fn raw_json_is_forwarded_without_claiming_body_schema_validation() {
         "content-type",
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    let forwarded = classify(protocol.as_ref(), &Method::POST, "/items", &headers)
-        .unwrap()
-        .into_request()
-        .preflight(body(b"opaque non-JSON bytes"))
-        .await
-        .unwrap();
+    let forwarded = expect_forward(
+        classify(protocol.as_ref(), &Method::POST, "/items", &headers)
+            .unwrap()
+            .into_request()
+            .preflight(body(b"opaque non-JSON bytes"))
+            .await
+            .unwrap(),
+    );
     let frames: Vec<_> = test_support::replay_gateway_body(forwarded.body)
         .collect()
         .await;
@@ -615,4 +631,19 @@ fn corrupt_retained_plan_does_not_publish_a_partial_service() {
         GatewayVersionedData::new(1, json!({})),
     ));
     assert!(build(&candidate).is_err());
+}
+
+fn expect_forward(
+    outcome: agent_access_provider::GatewayPreflightOutcome,
+) -> agent_access_provider::GatewayForwardPlan {
+    match outcome {
+        agent_access_provider::GatewayPreflightOutcome::Forward {
+            plan,
+            required_actions,
+        } => {
+            assert!(required_actions.is_empty());
+            *plan
+        }
+        other => panic!("expected an ordinary forward candidate: {other:?}"),
+    }
 }

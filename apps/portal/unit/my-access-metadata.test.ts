@@ -1,3 +1,4 @@
+import { independentEffectiveAccess } from "./access.fixture";
 // My access reads service names, action classifications, and verification
 // inputs from the token options and credential connections, never from agent
 // discovery (`/v1/services`, filtered by the request's execution context).
@@ -61,28 +62,28 @@ describe("My access metadata", () => {
   });
 
   it("classifies actions from the token options in any context", () => {
-    const summary = buildAccessSummary(options);
+    const summary = buildAccessSummary(options, independentEffectiveAccess(options));
     expect(summary.flatMap((service) => service.actions.map((item) => [item.action, item.readOnly]))).toEqual([
       ["build.list", true],
       ["build.trigger", false],
       ["repo.fetch", true]
     ]);
-    const rows = accessRows(options, "internal", types);
+    const rows = accessRows(options, independentEffectiveAccess(options), "internal", types);
     expect(rows.map((row) => [row.service, row.action, row.readOnly])).toEqual([
       ["cloudbees_ci", "build.list", true],
       ["cloudbees_ci", "build.trigger", false],
       ["gitlab_git", "repo.fetch", true]
     ]);
-    expect(accessRows(options, "default", types)).toEqual([]);
+    expect(accessRows(options, independentEffectiveAccess(options), "default", types)).toEqual([]);
   });
 
   it("treats a missing classification as write-capable", () => {
     const unclassified = { ...options, services: [{ ...options.services[0]!, actions: [{ ...action("build.list", true), readOnly: undefined as unknown as boolean }] }] };
-    expect(accessRows(unclassified, null, types)[0]!.readOnly).toBe(false);
+    expect(accessRows(unclassified, independentEffectiveAccess(unclassified), null, types)[0]!.readOnly).toBe(false);
   });
 
   it("filters individual action effects together with service and resource search", () => {
-    const rows = accessRows(options, null, types);
+    const rows = accessRows(options, independentEffectiveAccess(options), null, types);
     const state = { service: "", q: "", effect: ["write"] as const };
     expect(filterAccessRows(rows, state, options.services).map((row) => row.action)).toEqual(["build.trigger"]);
     expect(filterAccessRows(rows, { ...state, effect: ["read"] }, options.services).map((row) => row.action)).toEqual(["build.list", "repo.fetch"]);
@@ -91,7 +92,7 @@ describe("My access metadata", () => {
     expect(filterAccessRows(rows, { ...state, service: "gitlab_git" }, options.services)).toEqual([]);
     expect(filterAccessRows(rows, { ...state, q: "trigger" }, options.services).map((row) => row.action)).toEqual(["build.trigger"]);
     expect(filterAccessRows(rows, { ...state, q: "GitLab Git" }, options.services)).toEqual([]);
-    expect(filterAccessRows(accessRows(options, "default", types), { ...state, effect: [] }, options.services)).toEqual([]);
+    expect(filterAccessRows(accessRows(options, independentEffectiveAccess(options), "default", types), { ...state, effect: [] }, options.services)).toEqual([]);
   });
 
   it("keeps different resource boundaries separate when filtering all contexts", () => {
@@ -104,7 +105,7 @@ describe("My access metadata", () => {
         internal: [{ included: [{ kind: "exact", value: "private/job" }], excluded: [] }]
       }
     };
-    const rows = filterAccessRows(accessRows(contextual, null, types), { service: "cloudbees_ci", q: "build.list", effect: ["read"] }, contextual.services);
+    const rows = filterAccessRows(accessRows(contextual, independentEffectiveAccess(contextual), null, types), { service: "cloudbees_ci", q: "build.list", effect: ["read"] }, contextual.services);
     expect(rows.map((row) => [row.contexts, row.resourceLabels])).toEqual([
       [["default"], ["public/job"]], [["internal"], ["private/job"]]
     ]);

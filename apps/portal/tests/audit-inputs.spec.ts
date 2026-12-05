@@ -55,6 +55,7 @@ test.afterAll(async () => { await assets.close(); });
 
 /** Opens one record's drawer in Audit; every record has its own broker request. */
 async function openRecord(page: Page, record: AuditRecord) {
+  const records = AUDIT_INPUT_RECORDS.some((item) => item.auditId === record.auditId) ? AUDIT_INPUT_RECORDS : [...AUDIT_INPUT_RECORDS, record];
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/v1/**", async (route) => {
@@ -63,10 +64,10 @@ async function openRecord(page: Page, record: AuditRecord) {
     let body: unknown;
     if (pathname === "/v1/auth/session") body = envelope({ role: "admin", selfServiceEnabled: true, authenticated: true, principal: "alice", policyManagementServices: [], auditQueryable: true });
     else if (/\/audit\/options$/.test(pathname)) body = envelope({ services: [] });
-    else if (/\/audit\/events$/.test(pathname)) body = envelope({ items: AUDIT_INPUT_RECORDS, nextCursor: null });
+    else if (/\/audit\/events$/.test(pathname)) body = envelope({ items: records, nextCursor: null });
     else if (/\/audit\/requests\//.test(pathname)) {
       const id = decodeURIComponent(pathname.split("/").pop()!);
-      body = envelope({ brokerRequestId: id, items: AUDIT_INPUT_RECORDS.filter((item) => item.brokerRequestId === id) });
+      body = envelope({ brokerRequestId: id, items: records.filter((item) => item.brokerRequestId === id) });
     }
     else if (pathname === "/v1/resource-types") body = { resourceTypes: RESOURCE_TYPES };
     else if (pathname === "/v1/admin/policy/catalog") body = envelope(CATALOG);
@@ -269,3 +270,17 @@ for (const [name, record] of [["allowed-read", CONFLUENCE_PAGE_VIEW], ["jql-sear
     expect(errors).toEqual([]);
   });
 }
+
+
+test("supplemental gateway decisions keep the primary grant and expose their own winning evidence", async ({ page }) => {
+  const record: AuditRecord = {
+    ...GITLAB_ISSUE_VIEW, auditId: "git-tag-mode-denial", brokerRequestId: "git-tag-request", service: "git", action: "repo.push",
+    decision: "deny", reasonCode: "service_action_denied", credentialMode: null,
+    matchedGrant: { grantId: "push-service", grantVersion: 4, policyGeneration: 8 },
+    requiredActions: [{ action: "repo.tag.create", decision: "deny", reasonCode: "service_action_denied", credentialMode: "per_user", policyGeneration: 8, matchedGrant: { grantId: "tags-personal", grantVersion: 2, policyGeneration: 8 } }]
+  };
+  const { section, errors } = await openRecord(page, record);
+  await expect(section("Outcome").getByRole("link", { name: "push-service", exact: true })).toBeVisible();
+  expect(await rows(section("Required actions"))).toEqual({ Action: "repo.tag.create", Decision: "deny", Reason: "service_action_denied", "Matched grant": "tags-personal", "Grant version": "2", "Selected mode": "per_user", "Policy generation": "8" });
+  expect(errors).toEqual([]);
+});

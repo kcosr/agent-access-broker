@@ -80,6 +80,9 @@ pub struct ActionDescriptor {
     pub documentation: Option<Value>,
     /// Explicitly reviewed read operation; defaults to false for new actions.
     pub read_only: bool,
+    /// Additional write authority required by a gateway primary action.
+    /// The host checks both actions on the same target and winning mode.
+    pub supplemental_to: Option<String>,
     pub input_schema: Value,
     /// Scope the action is authorized against; unscoped actions need an
     /// explicit grant without a resource selection.
@@ -371,6 +374,7 @@ impl ActionDescriptor {
             description: description.into(),
             documentation: None,
             read_only: false,
+            supplemental_to: None,
             input_schema,
             resource_scope: None,
             listing_of: None,
@@ -409,6 +413,14 @@ impl ActionDescriptor {
     /// Mark this action as reviewed read-only without changing authorization.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// Declare this gateway write as supplemental to one ordinary gateway
+    /// write in the same scalar resource scope and credential modes. This
+    /// action cannot be classified as a primary request or used as a probe.
+    pub fn supplemental_to(mut self, primary: impl Into<String>) -> Self {
+        self.supplemental_to = Some(primary.into());
         self
     }
 
@@ -584,6 +596,7 @@ impl ActionDescriptor {
         ActionCapabilities {
             action: self.action.clone(),
             read_only: self.read_only,
+            supplemental_to: self.supplemental_to.clone(),
             description: self.description.clone(),
             documentation: self.documentation.clone(),
             required_scope_types: self.required_scope_types(),
@@ -911,6 +924,33 @@ impl ServiceDescriptor {
         let mut actions = BTreeSet::new();
         for action in &self.actions {
             let name = &action.action;
+            if let Some(primary) = &action.supplemental_to {
+                let same_modes = |target: &ActionDescriptor| {
+                    action.credential_modes.iter().collect::<BTreeSet<_>>()
+                        == target.credential_modes.iter().collect::<BTreeSet<_>>()
+                };
+                let scalar_scope = action
+                    .resource_scope
+                    .as_ref()
+                    .and_then(|scope| self.resource_scopes.get(scope))
+                    .and_then(ResourceScopeCapabilities::as_scalar)
+                    .is_some();
+                if !matches!(self.surface, ServiceSurface::Gateway { .. })
+                    || action.read_only
+                    || !scalar_scope
+                    || primary == name
+                    || self.action(primary).is_none_or(|target| {
+                        target.read_only
+                            || target.supplemental_to.is_some()
+                            || target.resource_scope != action.resource_scope
+                            || !same_modes(target)
+                    })
+                {
+                    errors.push(format!(
+                        "{service}.{name} supplementalTo must name a distinct ordinary gateway write with the same scalar resource scope and credential modes"
+                    ));
+                }
+            }
             if action
                 .documentation
                 .as_ref()
@@ -1397,6 +1437,144 @@ mod tests {
 
     fn errors(actions: Vec<ActionDescriptor>) -> Vec<String> {
         service(actions).validate().err().unwrap_or_default()
+    }
+
+    fn gateway(actions: Vec<ActionDescriptor>) -> ServiceDescriptor {
+        let mut descriptor = service(actions);
+        descriptor.surface = ServiceSurface::Gateway {
+            kind: "example".into(),
+            broker_hosts: vec!["git.example".into()],
+        };
+        descriptor
+    }
+
+    #[test]
+    fn supplemental_gateway_writes_publish_the_primary_relation() {
+        let descriptor = gateway(vec![
+            action("repo.push"),
+            action("repo.tag.create").supplemental_to("repo.push"),
+        ]);
+        descriptor.validate().unwrap();
+        let capabilities = serde_json::to_value(descriptor.capabilities()).unwrap();
+        assert!(capabilities["actions"][0].get("supplementalTo").is_none());
+        assert_eq!(capabilities["actions"][1]["supplementalTo"], "repo.push");
+    }
+
+    #[test]
+    fn supplemental_modes_match_as_supported_sets_in_both_directions() {
+        for modes in [
+            vec!["service"],
+            vec!["per_user"],
+            vec!["service", "per_user"],
+        ] {
+            let descriptor = gateway(vec![
+                action("repo.push").credential_modes(modes.clone()),
+                action("repo.tag.create")
+                    .credential_modes(modes.into_iter().rev())
+                    .supplemental_to("repo.push"),
+            ]);
+            descriptor.validate().unwrap();
+        }
+        for (primary_mode, tag_mode) in [("service", "per_user"), ("per_user", "service")] {
+            let descriptor = gateway(vec![
+                action("repo.push").credential_modes([primary_mode]),
+                action("repo.tag.create")
+                    .credential_modes([tag_mode])
+                    .supplemental_to("repo.push"),
+            ]);
+            assert!(
+                descriptor
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|error| error.contains("supplementalTo"))
+            );
+        }
+    }
+
+    #[test]
+    fn supplemental_relations_require_one_level_same_scope_gateway_writes() {
+        for (primary, supplemental) in [
+            (
+                action("repo.push"),
+                action("repo.tag.create").supplemental_to("missing"),
+            ),
+            (
+                action("repo.push"),
+                action("repo.tag.create").supplemental_to("repo.tag.create"),
+            ),
+            (
+                action("repo.push").read_only(),
+                action("repo.tag.create").supplemental_to("repo.push"),
+            ),
+            (
+                action("repo.push"),
+                action("repo.tag.create")
+                    .read_only()
+                    .supplemental_to("repo.push"),
+            ),
+            (
+                action("repo.push"),
+                action("repo.tag.create")
+                    .scope("other")
+                    .supplemental_to("repo.push"),
+            ),
+            (
+                action("repo.push"),
+                action("repo.tag.create")
+                    .credential_modes(["per_user"])
+                    .supplemental_to("repo.push"),
+            ),
+            (
+                action("repo.push").supplemental_to("repo.tag.create"),
+                action("repo.tag.create").supplemental_to("repo.push"),
+            ),
+            (
+                action("repo.push").supplemental_to("repo.base"),
+                action("repo.tag.create").supplemental_to("repo.push"),
+            ),
+        ] {
+            let mut descriptor = gateway(vec![action("repo.base"), primary, supplemental]);
+            descriptor.resource_scopes.insert(
+                "other".into(),
+                ResourceScopeCapabilities::new(
+                    ResourceType::new("other_project").unwrap(),
+                    vec!["exact".into()],
+                ),
+            );
+            assert!(
+                descriptor
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|error| error.contains("supplementalTo"))
+            );
+        }
+        let descriptor = service(vec![
+            action("repo.push"),
+            action("repo.tag.create").supplemental_to("repo.push"),
+        ]);
+        assert!(
+            descriptor
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|error| error.contains("supplementalTo"))
+        );
+        let mut descriptor = gateway(vec![
+            action("repo.push"),
+            action("repo.tag.create").supplemental_to("repo.push"),
+        ]);
+        for action in &mut descriptor.actions {
+            action.resource_scope = None;
+        }
+        assert!(
+            descriptor
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|error| error.contains("supplementalTo"))
+        );
     }
 
     #[test]

@@ -136,6 +136,8 @@ administrator acceptance against a deployment.
 ### Required check scope
 
 The commands below explain the qualification gates and help diagnose failures.
+The real Git fixture requires Git with `git http-backend` and `ssh-keygen` for
+its isolated signed tags; it contacts only its disposable local origin.
 The qualification driver supplies the validated toolchain and explicit native
 artifact paths. Running individual checks does not create the passing
 `qualification.json` required by the publisher.

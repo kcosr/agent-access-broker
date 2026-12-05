@@ -1148,6 +1148,16 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   depend on the implementation. Keep the durable shared `git_repository` type
   registered by core. Preserve Git configuration and transport parity when
   changing the generic gateway path.
+- Git tag creates require `repo.push` plus `repo.tag.create` on the same
+  client-requested canonical `git_repository`, with independently winning modes
+  equal. Preserve one post-preflight snapshot, one credential and one lifecycle;
+  do not add pre-prefix retained plans or generation-based upload refusal.
+  Complete structural inventory supplies typed requirements on both forward and
+  local-refusal outcomes; structural errors supply none. Host denials precede
+  local errors, and tag replacements/deletions remain forbidden. Keep token
+  options constituent; effective views intersect exact singleton reach per mode,
+  preserving blockers and per-entry unknown coverage on bounded projection failure.
+  Keep supplemental audit host-owned and preserve original body/disposal owners.
 - Gateway SDK hooks classify sanitized heads into final action/scopes, inspect
   bounded body prefixes and return relative forwarding plans. Host/core own
   identity, policy, credential material, clients, admission, byte/deadline limits,

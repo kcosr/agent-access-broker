@@ -652,6 +652,7 @@ async fn gateway_dispatch_admitted(
                 .reject_gateway_operation_without_credential(
                     operation_context,
                     classified.resource_scopes,
+                    &[],
                     error,
                 )
                 .await,
@@ -679,25 +680,84 @@ async fn gateway_dispatch_admitted(
                 .reject_gateway_operation_without_credential(
                     operation_context,
                     classified.resource_scopes,
+                    &[],
                     error,
                 )
                 .await,
         );
     }
     let body = protocol_body(request.into_body(), &limits);
-    let plan = match classified.request.preflight(body).await {
-        Ok(plan) => plan,
+    let outcome = match classified.request.preflight(body).await {
+        Ok(outcome) => outcome,
         Err(error) => {
             return gateway_runtime_response(
                 runtime
                     .reject_gateway_operation_without_credential(
                         operation_context,
                         classified.resource_scopes,
+                        &[],
                         checked_failure(
                             classified.registration,
                             agent_access_provider::GatewayHookPhase::Preflight,
                             error,
                         ),
+                    )
+                    .await,
+            );
+        }
+    };
+    if let Err(error) = runtime.validate_gateway_required_actions(
+        &operation_context.operation.service,
+        &operation_context.operation.action,
+        &classified.resource_scopes,
+        outcome.required_actions(),
+    ) {
+        // Drop any retained body before awaited denial audit/disposal.
+        drop(outcome);
+        return gateway_runtime_response(
+            runtime
+                .reject_gateway_operation_without_credential(
+                    operation_context,
+                    classified.resource_scopes,
+                    &[],
+                    error,
+                )
+                .await,
+        );
+    }
+    let (plan, required_actions) = match outcome {
+        agent_access_provider::GatewayPreflightOutcome::Forward {
+            plan,
+            required_actions,
+        } => (*plan, required_actions),
+        agent_access_provider::GatewayPreflightOutcome::Refused {
+            error,
+            required_actions,
+        } => {
+            return gateway_runtime_response(
+                runtime
+                    .reject_gateway_operation_without_credential(
+                        operation_context,
+                        classified.resource_scopes,
+                        &required_actions,
+                        checked_failure(
+                            classified.registration,
+                            agent_access_provider::GatewayHookPhase::Preflight,
+                            error,
+                        ),
+                    )
+                    .await,
+            );
+        }
+        other => {
+            drop(other);
+            return gateway_runtime_response(
+                runtime
+                    .reject_gateway_operation_without_credential(
+                        operation_context,
+                        classified.resource_scopes,
+                        &[],
+                        contract_failure(),
                     )
                     .await,
             );
@@ -720,11 +780,13 @@ async fn gateway_dispatch_admitted(
     }) {
         Ok(url) => url,
         Err(error) => {
+            drop(plan);
             return gateway_runtime_response(
                 runtime
                     .reject_gateway_operation_without_credential(
                         operation_context,
                         classified.resource_scopes,
+                        &required_actions,
                         error,
                     )
                     .await,
@@ -737,7 +799,11 @@ async fn gateway_dispatch_admitted(
         .wait_gateway_dispatch_barrier(crate::state::GatewayDispatchPhase::BeforePrepare)
         .await;
     let prepared = match runtime
-        .prepare_gateway_operation(operation_context, classified.resource_scopes)
+        .prepare_gateway_operation(
+            operation_context,
+            classified.resource_scopes,
+            &required_actions,
+        )
         .await
     {
         Ok(prepared) => prepared,

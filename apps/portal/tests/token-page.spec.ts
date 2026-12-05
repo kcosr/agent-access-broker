@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import type { AgentTokenIssueBody, AgentTokenOptions, PrincipalRole, Session } from "../src/types";
+import type { AgentTokenIssueBody, AgentTokenOptions, EffectiveAccessItem, PrincipalRole, Session } from "../src/types";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
+import { independentEffectiveAccess } from "../unit/access.fixture";
 import { COMMAND_RESOURCE_TYPES } from "../unit/command-import.fixture";
 import { servePortalAssets, type PortalAssets } from "./support/portal-assets";
 
@@ -41,6 +42,7 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
     principalStatus: "active",
     requests: [] as string[],
     previews: [] as AgentTokenIssueBody[],
+    effectiveAccess: [] as EffectiveAccessItem[],
     invalidPreviews: [] as AgentTokenIssueBody[],
     issued: [] as { pathname: string; body: AgentTokenIssueBody }[],
     records: [] as unknown[],
@@ -76,7 +78,7 @@ async function fixture(page: Page, role: PrincipalRole = "user", selfServiceEnab
         await route.fulfill({ status: 400, json: { ok: false, reasonCode: "input_invalid", error: { message: "allowedServices, actions, and contexts must not be empty" } } });
         return;
       }
-      result = { policyGeneration: model.options.policyGeneration, access: [] };
+      result = { policyGeneration: model.options.policyGeneration, access: model.effectiveAccess };
     } else if (pathname === "/v1/tokens" || /\/v1\/admin\/principals\/[^/]+\/agent-tokens$/.test(pathname)) {
       if (request.method() === "POST") {
         const body = request.postDataJSON() as AgentTokenIssueBody;
@@ -451,6 +453,7 @@ for (const change of ["signed-out", "different-viewer", "same-viewer-capabilitie
 
 test("Access toolbar and action drawer prefill the service’s read actions", async ({ page }) => {
   const model = await fixture(page);
+  model.effectiveAccess = independentEffectiveAccess(model.options).access;
   await page.goto(`${baseUrl}/ui/access?service=jira`);
   await page.getByRole("button", { name: "Issue token", exact: true }).first().click();
   await expect(page).toHaveURL(/\/ui\/tokens\/new\?/);
@@ -895,6 +898,7 @@ test("a policy denial refetches metadata and preserves the original Boolean", as
 
 test("disabled issuance keeps inventory, existing-token previews and lifecycle available", async ({ page }) => {
   const model = await fixture(page);
+  model.effectiveAccess = independentEffectiveAccess(model.options).access;
   setIssuanceMode(model, "disabled");
   model.records = [false, true].map((readOnly) => ({ tokenId: readOnly ? "read" : "write", name: readOnly ? "Reader" : "Writer", tokenClass: "agent_invoke", principalId: "viewer", scopes: { readOnly, allowedExecutionContexts: ["internal"] }, ...stamp }));
   await page.goto(`${baseUrl}/ui/access`);
@@ -988,6 +992,7 @@ test("mixed context modes require read-only only while a read-only context is se
   await expect(readOnlyCheckbox(page)).toBeChecked();
   await readOnlyCheckbox(page).uncheck();
   await issueButton(page).click();
+  await expect.poll(() => model.issued.length).toBe(1);
   expect(model.issued[0].body).toMatchObject({ readOnly: false, allowedExecutionContexts: ["internal"] });
 });
 
@@ -1117,5 +1122,66 @@ test("unavailable location preview preserves explicit token resources and disabl
   await editor(page).getByRole("button", { name: "Issue token", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
   expect(model.issued[0].body.serviceRestrictions?.confluence).toEqual({ actions: ["page.view"], resources: { resourceIds: ["folder"], resourceGroupIds: [] } });
+  expect(model.errors).toEqual([]);
+});
+
+
+function gitTagOptions(): AgentTokenOptions {
+  const options = tokenOptions();
+  options.resources = [{ id: "repo-a", displayName: "Repository A", resourceType: "git_repository", selector: { kind: "exact", value: "team/a" }, allowedExecutionContexts: ["internal", "external"], enabled: true }];
+  options.services = [{ service: "git", displayName: "Git", brokerHosts: ["git.example.test"], executionContexts: ["internal", "external"], actions: ["repo.push", "repo.tag.create"].map((name) => ({
+    ...action(name, false), requiredScopeTypes: ["repository"], resourceType: "git_repository",
+    ...(name === "repo.tag.create" ? { supplementalTo: "repo.push" } : {})
+  })) }];
+  return options;
+}
+
+const unknownTagCoverage: EffectiveAccessItem = {
+  service: "git", action: "repo.tag.create", executionContext: "internal", scope: "resource", resourceType: "git_repository",
+  supplementalTo: "repo.push", projectionStatus: "too_complex", reasonCode: "resource_access_too_complex"
+};
+
+test("compound display failure leaves tag-only token choices and resource restrictions editable", async ({ page }) => {
+  const model = await fixture(page);
+  model.options = gitTagOptions();
+  model.effectiveAccess = [unknownTagCoverage];
+  await page.goto(`${baseUrl}/ui/tokens/new`);
+  await restrict(page);
+  await editor(page).getByRole("checkbox", { name: "Read-only", exact: true }).uncheck();
+  await editor(page).getByRole("checkbox", { name: "git", exact: true }).check();
+  const git = editor(page).getByRole("group", { name: "git token access", exact: true });
+  await expect(git).toContainText("Create tags (requires Push on the same repository)");
+  await git.getByRole("checkbox", { name: "repo.tag.create", exact: true }).check();
+  await expect(git.getByRole("checkbox", { name: "repo.push", exact: true })).not.toBeChecked();
+  await expect(editor(page).getByText(/Access coverage too complex to display/)).toBeVisible();
+  await git.getByRole("group", { name: "git resources", exact: true }).getByRole("button", { name: "Selected resources and groups", exact: true }).click();
+  await git.getByRole("checkbox", { name: "Repository A · team/a", exact: true }).check();
+  await expect.poll(() => model.previews.at(-1)?.serviceRestrictions).toEqual({ git: { actions: ["repo.tag.create"], resources: { resourceIds: ["repo-a"], resourceGroupIds: [] } } });
+  await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("staged-tags");
+  await editor(page).getByRole("button", { name: "Issue token", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
+  expect(model.issued[0].body.serviceRestrictions).toEqual({ git: { actions: ["repo.tag.create"], resources: { resourceIds: ["repo-a"], resourceGroupIds: [] } } });
+  expect(model.errors).toEqual([]);
+});
+
+test("My Access uses compound effective coverage and keeps an unknown entry beside usable actions", async ({ page }) => {
+  const model = await fixture(page);
+  model.options = gitTagOptions();
+  const push: EffectiveAccessItem = { service: "git", action: "repo.push", executionContext: "internal", scope: "resource", resourceType: "git_repository", clauses: [{ included: [{ kind: "exact", value: "team/a" }], excluded: [] }] };
+  model.effectiveAccess = [push, { ...push, action: "repo.tag.create", supplementalTo: "repo.push", projectionStatus: "complete", clauses: [] }];
+  await page.goto(`${baseUrl}/ui/access`);
+  const access = page.getByRole("table", { name: "Access", exact: true });
+  await expect(access.getByRole("link", { name: "repo.push", exact: true })).toBeVisible();
+  await expect(access.getByRole("link", { name: "repo.tag.create", exact: true })).toHaveCount(0);
+  expect(model.previews[0]).toEqual({ readOnly: false, allowedExecutionContexts: ["internal", "external"] });
+  model.effectiveAccess = [push, unknownTagCoverage];
+  await page.reload();
+  await expect(access.getByRole("link", { name: "repo.tag.create", exact: true })).toBeVisible();
+  await expect(access).toContainText("Access coverage too complex to display");
+  await expect(access).not.toContainText("All Git repositories");
+  await expect(access.getByRole("link", { name: "repo.push", exact: true })).toBeVisible();
+  await access.getByRole("link", { name: "repo.tag.create", exact: true }).click();
+  const drawer = page.getByRole("complementary", { name: "repo.tag.create on Git", exact: true });
+  await expect(drawer).toContainText("Both independently winning grants must select the same credential mode");
   expect(model.errors).toEqual([]);
 });

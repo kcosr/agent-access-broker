@@ -1066,6 +1066,7 @@ fn audit_record(
         })
     };
     AuditRecord {
+        required_actions: Vec::new(),
         caller_id: None,
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),

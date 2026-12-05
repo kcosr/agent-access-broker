@@ -1970,6 +1970,7 @@ async fn append_management_audit_with_details(
         provider_audit.insert("verification".to_string(), verification.audit.clone());
     }
     let record = AuditRecord {
+        required_actions: Vec::new(),
         caller_id: identity.caller_id.clone(),
         search_authorization: None,
         timestamp: Utc::now().to_rfc3339(),
@@ -2590,6 +2591,7 @@ mod tests {
                 broker_hosts: vec![],
                 execution_contexts: vec![internal.clone(), external.clone()],
                 actions: vec![AgentTokenActionOption {
+                    supplemental_to: None,
                     action: "issue.view".to_string(),
                     description: "View issue".to_string(),
                     read_only: true,

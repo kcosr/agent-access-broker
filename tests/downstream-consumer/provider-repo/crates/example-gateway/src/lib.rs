@@ -1,9 +1,9 @@
 //! SDK-only linked protocol example; it owns no transport or credential access.
 use agent_access_provider::{
     ActionDescriptor, CredentialDescriptor, GatewayBody, GatewayClassification, GatewayConfig,
-    GatewayForwardPlan, GatewayProtocol, GatewayRegistration, GatewayRequest, GatewayRequestHead,
-    GatewayServiceContext, ProviderBuildError, ProviderError, ReasonCode, ResourceScopes,
-    ServiceDescriptor, ServiceSurface,
+    GatewayForwardPlan, GatewayPreflightOutcome, GatewayProtocol, GatewayRegistration,
+    GatewayRequest, GatewayRequestHead, GatewayServiceContext, ProviderBuildError, ProviderError,
+    ReasonCode, ResourceScopes, ServiceDescriptor, ServiceSurface,
     deps::{async_trait, http::Method, serde_json::Value, toml},
 };
 use std::sync::Arc;
@@ -78,8 +78,12 @@ impl GatewayRequest for Example {
     async fn preflight(
         self: Box<Self>,
         body: GatewayBody,
-    ) -> Result<GatewayForwardPlan, ProviderError> {
-        Ok(GatewayForwardPlan::new(Method::GET, "/items", body))
+    ) -> Result<GatewayPreflightOutcome, ProviderError> {
+        Ok(GatewayPreflightOutcome::forward(GatewayForwardPlan::new(
+            Method::GET,
+            "/items",
+            body,
+        )))
     }
 }
 
