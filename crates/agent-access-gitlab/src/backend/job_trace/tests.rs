@@ -84,9 +84,11 @@ async fn bounded_trace_requests_plain_identity_and_returns_the_tail_at_the_exact
     assert!(matches!(
         trace(backend, request(size - 1)).await,
         Err(GitlabJobTraceReadError {
-            error: GitlabBackendError::JobTraceScanExceeded { scanned_bytes: 0, max_scan_bytes },
+            error,
             upstream: Some((200, _)),
-        }) if max_scan_bytes == size - 1
+        }) if matches!(*error, GitlabBackendError::JobTraceScanExceeded {
+            scanned_bytes: 0, max_scan_bytes
+        } if max_scan_bytes == size - 1)
     ));
 }
 
@@ -122,7 +124,7 @@ async fn ambiguous_or_partial_responses_cannot_return_trace_text() {
         let result = raw_trace(bytes.as_bytes(), 1024).await;
         let failure = result.err().expect("invalid trace response was accepted");
         assert_eq!(failure.upstream.map(|(status, _)| status), Some(status));
-        let error = failure.error;
+        let error = *failure.error;
         match status {
             302 => assert_eq!(error, GitlabBackendError::HttpStatus(302)),
             404 => assert_eq!(error, GitlabBackendError::NotFound),
@@ -148,9 +150,11 @@ async fn unknown_length_needs_eof_below_the_scan_cap() {
         assert!(matches!(
             raw_trace(response, cap).await,
             Err(GitlabJobTraceReadError {
-                error: GitlabBackendError::JobTraceScanExceeded { scanned_bytes, max_scan_bytes },
+                error,
                 upstream: Some((200, _)),
-            }) if scanned_bytes == cap && max_scan_bytes == cap
+            }) if matches!(*error, GitlabBackendError::JobTraceScanExceeded {
+                scanned_bytes, max_scan_bytes
+            } if scanned_bytes == cap && max_scan_bytes == cap)
         ));
     }
 }
@@ -166,7 +170,7 @@ async fn close_delimited_trace_cannot_prove_its_end() {
             .err()
             .expect("a close-delimited trace returned a tail");
         assert_eq!(failure.upstream.map(|(status, _)| status), Some(200));
-        assert!(matches!(failure.error, GitlabBackendError::Protocol(_)));
+        assert!(matches!(*failure.error, GitlabBackendError::Protocol(_)));
         assert!(!failure.error.to_string().contains("trace prefix"));
     }
 }
@@ -192,9 +196,9 @@ async fn empty_trace_is_complete_but_incomplete_framing_returns_no_tail() {
     assert!(matches!(
         raw_trace(short, 10).await,
         Err(GitlabJobTraceReadError {
-            error: GitlabBackendError::Transport(_),
+            error,
             upstream: Some((200, _)),
-        })
+        }) if matches!(*error, GitlabBackendError::Transport(_))
     ));
 }
 
@@ -222,7 +226,7 @@ async fn elapsed_header_and_body_deadlines_and_idle_timeout_read_no_tail() {
             .err()
             .expect("stalled upstream returned a trace");
         assert_eq!(
-            failure.error,
+            *failure.error,
             GitlabBackendError::Timeout,
             "headers={send_headers}, idle={idle}, deadline={total}",
         );

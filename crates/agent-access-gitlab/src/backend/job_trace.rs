@@ -29,14 +29,14 @@ pub struct GitlabJobTraceTail {
 /// A trace read failure with optional facts from an observed response.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GitlabJobTraceReadError {
-    pub(crate) error: GitlabBackendError,
+    pub(crate) error: Box<GitlabBackendError>,
     pub(crate) upstream: Option<(u16, u64)>,
 }
 
 impl From<GitlabBackendError> for GitlabJobTraceReadError {
     fn from(error: GitlabBackendError) -> Self {
         Self {
-            error,
+            error: Box::new(error),
             upstream: None,
         }
     }
@@ -78,7 +78,7 @@ impl HttpGitlabBackend {
         }
         .await
         .map_err(|error| GitlabJobTraceReadError {
-            error,
+            error: Box::new(error),
             upstream: Some((status, elapsed_ms(started))),
         })?;
         Ok(GitlabBackendResponse {
@@ -119,7 +119,7 @@ fn validate_headers(response: &reqwest::Response) -> Result<(), GitlabBackendErr
     ) {
         // A clean socket close cannot prove a complete HTTP/1.x trace. A
         // transfer coding takes precedence over any declared length.
-        let has_framing = match headers.get_all(TRANSFER_ENCODING).iter().last() {
+        let has_framing = match headers.get_all(TRANSFER_ENCODING).iter().next_back() {
             Some(value) => value
                 .to_str()
                 .ok()

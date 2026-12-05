@@ -153,11 +153,11 @@ impl GitlabProvider {
             Ok(response) => response,
             Err(failure) => {
                 if let GitlabBackendError::JobTraceScanExceeded { scanned_bytes, .. } =
-                    &failure.error
+                    failure.error.as_ref()
                 {
                     audit["gitlab"]["scannedBytes"] = json!(scanned_bytes);
                 }
-                let mut error = gitlab_backend_error(failure.error);
+                let mut error = gitlab_backend_error(*failure.error);
                 if let Some((status, duration_ms)) = failure.upstream {
                     error = error.with_upstream(Some(status), Some(duration_ms));
                 }
