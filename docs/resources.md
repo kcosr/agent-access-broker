@@ -443,9 +443,11 @@ winning modes give no tag access, even when both actions individually cover a
 repository. A compound scalar entry with `projectionStatus: "too_complex"` omits
 `clauses` and displays **Access coverage too complex to display**. This means
 unknown coverage, never empty or unrestricted access; unrelated actions and
-explicit selections remain usable. Each compound entry permits at most 4,096
-boundary operations, 1,048,576 selector/comparison work units and 4,096 retained
-boundaries, including registered-resource disclosure work. When a mode's clauses
+explicit selections remain usable. Usable modes share one compound-entry budget
+of at most 4,096 boundary operations, 1,048,576 selector/comparison work units and
+4,096 retained boundaries, including registered-resource disclosure work. At most
+two modes are evaluated within the remaining limits; work discarded for an
+unavailable mode does not reduce the usable coverage budget. When a mode's clauses
 contain only exact selectors and have no exclusions or precedence blockers,
 bounded set union and sorted intersection let independent grants cover hundreds
 of repositories without a boundary cross product. Effective previews skip the

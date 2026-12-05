@@ -29,6 +29,27 @@ impl Default for CompoundProjectionBudget {
 }
 
 impl CompoundProjectionBudget {
+    /// Start tentative mode work without copying already accepted disclosure.
+    /// At most two modes are evaluated, each within the remaining entry budget.
+    pub(in crate::runtime) fn for_mode(&self) -> Self {
+        Self {
+            pairs: self.pairs,
+            work: self.work,
+            disclosure_selectors: BTreeSet::new(),
+        }
+    }
+
+    /// Retain spending and labels only after this mode's credentials are usable.
+    pub(in crate::runtime) fn accept_mode(
+        &mut self,
+        candidate: Self,
+        selectors: Vec<ScalarResourceSelector>,
+    ) -> Result<(), ()> {
+        self.pairs = candidate.pairs;
+        self.work = candidate.work;
+        self.include_disclosure(selectors)
+    }
+
     fn work(&mut self, count: usize) -> Result<(), ()> {
         self.work = self.work.checked_sub(count).ok_or(())?;
         Ok(())
@@ -149,10 +170,7 @@ impl CompoundProjectionBudget {
         Ok(reached)
     }
 
-    pub(in crate::runtime) fn include_disclosure(
-        &mut self,
-        selectors: Vec<ScalarResourceSelector>,
-    ) -> Result<(), ()> {
+    fn include_disclosure(&mut self, selectors: Vec<ScalarResourceSelector>) -> Result<(), ()> {
         let mut included = std::mem::take(&mut self.disclosure_selectors);
         for selector in selectors {
             self.insert_selector(&mut included, selector)?;

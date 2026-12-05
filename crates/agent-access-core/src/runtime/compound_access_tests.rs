@@ -963,3 +963,195 @@ fn compound_disclosure_uses_only_ready_modes_and_proves_restriction_over_their_u
         );
     }
 }
+
+fn tag_resource_access(runtime: &BrokerRuntime) -> ResourceAccessDescription {
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    runtime
+        .service_discovery(&identity, &context, SERVICE)
+        .unwrap()
+        .resource_access(&ResourceAccessQuery {
+            action: Some(TAG.into()),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn assert_unready_compound_mode_preserves_ready_budget(unready_mode: &str) {
+    let mut config = config();
+    let ready_mode = if unready_mode == "service" {
+        configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-ready-token");
+        "per_user"
+    } else {
+        "service"
+    };
+    let shared_secret = write_temp_secret("synthetic-shared-token");
+    config.credentials.service.insert(
+        SERVICE.into(),
+        fake_service_credential(format!("file:{}", shared_secret.display())),
+    );
+    let ready_resource = if ready_mode == "service" {
+        "repository-namespace-sip"
+    } else {
+        "repository-sip-service"
+    };
+    config.policy.grants = [PUSH, TAG]
+        .iter()
+        .map(|action| grant(action, ready_mode, &[ready_resource], 0))
+        .collect();
+    for index in 0..96 {
+        let id = format!("unready-{index:03}");
+        config.policy.resources.push(ResourceDefinition {
+            id: id.clone(),
+            display_name: None,
+            browser_url: None,
+            resource_type: agent_access_provider::GIT_REPOSITORY_RESOURCE.id().clone(),
+            selector: ResourceSelector::Namespace {
+                value: format!("unready/team-{index:03}"),
+            },
+            allowed_execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
+            enabled: true,
+        });
+        config.policy.grants.extend([
+            grant(PUSH, unready_mode, &[&id], 0),
+            grant(TAG, unready_mode, &[&id], 0),
+        ]);
+    }
+    let runtime = BrokerRuntime::new(config).unwrap();
+    if unready_mode == "service" {
+        // Keep the configured mode eligible while making its material unavailable.
+        std::fs::remove_file(shared_secret).unwrap();
+    }
+    let identity = agent_one_identity();
+    let context = default_execution_context();
+    assert!(
+        runtime
+            .compound_resource_clauses(
+                &runtime.policy_snapshot(),
+                &identity,
+                &context,
+                SERVICE,
+                TAG,
+                None,
+                |mode| mode == unready_mode,
+            )
+            .is_err(),
+        "the unavailable mode must actually exhaust its projection budget"
+    );
+    let page = tag_resource_access(&runtime);
+    assert_eq!(page.availability.state, AvailabilityState::Partial);
+    assert!(
+        page.availability
+            .requirements
+            .iter()
+            .any(|r| r.credential_mode == unready_mode)
+    );
+    let coverage = page.access[0]
+        .coverage()
+        .expect("an unavailable mode must not consume the ready mode's budget");
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(
+        coverage[0].selector,
+        if ready_mode == "service" {
+            ResourceSelector::Namespace {
+                value: "sip".into(),
+            }
+        } else {
+            ResourceSelector::Exact {
+                value: "sip/service".into(),
+            }
+        }
+    );
+    assert!(!coverage[0].restricted);
+    assert!(!page.registered_resources.items.is_empty());
+    assert!(
+        page.registered_resources
+            .items
+            .iter()
+            .all(|resource| resource.value.starts_with("sip/"))
+    );
+    assert!(
+        !serde_json::to_string(&page.access)
+            .unwrap()
+            .contains("unready/")
+    );
+}
+
+#[test]
+fn compound_unready_personal_mode_preserves_ready_service_budget() {
+    assert_unready_compound_mode_preserves_ready_budget("per_user");
+}
+
+#[test]
+fn compound_unready_service_mode_preserves_ready_personal_budget() {
+    assert_unready_compound_mode_preserves_ready_budget("service");
+}
+
+#[test]
+fn compound_unready_mode_does_not_add_its_finite_spend_to_the_ready_mode() {
+    let mut config = config();
+    let repository_count = 512;
+    for mode in ["service", "per_user"] {
+        let mut ids = Vec::new();
+        for index in 0..repository_count {
+            let id = format!("{mode}-exact-{index:03}");
+            config.policy.resources.push(ResourceDefinition {
+                id: id.clone(),
+                display_name: None,
+                browser_url: None,
+                resource_type: agent_access_provider::GIT_REPOSITORY_RESOURCE.id().clone(),
+                selector: ResourceSelector::Exact {
+                    value: format!("{mode}/project-{index:03}"),
+                },
+                allowed_execution_contexts: vec![DEFAULT_EXECUTION_CONTEXT.into()],
+                enabled: true,
+            });
+            ids.push(id);
+        }
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        config
+            .policy
+            .grants
+            .extend([grant(PUSH, mode, &ids, 0), grant(TAG, mode, &ids, 0)]);
+    }
+    // Each mode alone has complete disclosure, not just a successful reach proof.
+    for mode in ["service", "per_user"] {
+        let mut isolated = config.clone();
+        isolated
+            .policy
+            .grants
+            .retain(|grant| grant.credential_mode == mode);
+        configure_lookup_trace_per_user_for_service(
+            &mut isolated,
+            SERVICE,
+            "synthetic-ready-token",
+        );
+        let page = tag_resource_access(&BrokerRuntime::new(isolated).unwrap());
+        assert_eq!(page.access[0].coverage().unwrap().len(), repository_count);
+    }
+    let page = tag_resource_access(&BrokerRuntime::new(config.clone()).unwrap());
+    assert_eq!(page.availability.state, AvailabilityState::Partial);
+    let coverage = page.access[0]
+        .coverage()
+        .expect("discard the unready mode's finite spend");
+    assert_eq!(coverage.len(), repository_count);
+    assert!(coverage.iter().all(|entry| matches!(&entry.selector,
+        ResourceSelector::Exact { value } if value.starts_with("service/"))));
+    assert!(
+        page.registered_resources
+            .items
+            .iter()
+            .all(|entry| entry.value.starts_with("service/"))
+    );
+
+    // Both usable modes still share one entry budget: accepting one mode must
+    // preserve its spend when the next mode is evaluated.
+    configure_lookup_trace_per_user_for_service(&mut config, SERVICE, "synthetic-ready-token");
+    let page = tag_resource_access(&BrokerRuntime::new(config).unwrap());
+    assert!(page.access[0].coverage().is_none());
+    assert!(page.registered_resources.items.is_empty());
+    assert_eq!(
+        serde_json::to_value(page).unwrap()["access"][0]["projectionStatus"],
+        "too_complex"
+    );
+}
