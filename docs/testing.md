@@ -540,8 +540,9 @@ account's token of a chosen type.
 To exercise the SonarQube personal credential journey, run
 `npm --prefix apps/portal run test:e2e -- sonarqube-credentials-live.spec.ts`.
 The scenario runs a real Broker and portal with a synthetic SonarQube endpoint.
-It signs in as the owner, saves a **SonarQube User token**, and invokes
-`project.view` with the owner's agent token on a granted project.
+It signs in as the owner, saves a **SonarQube User token**, uses
+**Verify project access** on a granted private project, and invokes
+`project.view` with the owner's agent token.
 
 `apps/portal/tests/resource-audit.spec.ts` uses a real temporary Broker and
 SQLite audit store, with no mocked API responses or seeded audit rows. Its
@@ -974,10 +975,11 @@ The offline smoke harnesses live in `crates/agent-access/tests/`:
   lacks its service credential. Write cases cover grant separation, issue
   ownership before POST, availability checks, form encoding, response
   verification, and mutation receipts. Use the `credentials` case to check
-  the advertised personal token profile, owner-only credential storage, disabled
-  verification, missing-token denial, selection of personal or shared
-  credentials by the winning grant, and audit attribution. These fixtures
-  model Enterprise `2026.4.0.125744` in MQR mode. See the
+  the advertised personal token profile and project verification input,
+  owner-only credential storage, private-project verification with the saved
+  token, missing-token denial, selection of personal or shared credentials
+  by the winning grant, and audit attribution. These fixtures model
+  Enterprise `2026.4.0.125744` in MQR mode. See the
   [deployment fixture checks](providers-sonarqube.md#verification).
   Run it with
   `cargo test --locked -p agent-access --test sonarqube_smoke`.

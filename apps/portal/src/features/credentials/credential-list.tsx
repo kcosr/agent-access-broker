@@ -7,7 +7,7 @@
 import { canWriteSubject } from "../../lib/capabilities";
 import { useSession } from "../../app/session";
 import { useEffect, useMemo, useState } from "react";
-import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialMetadata, CredentialTarget, CredentialTokenProfile, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
+import type { ConnectionCredential, CredentialConnection, CredentialList, CredentialMetadata, CredentialTarget, CredentialTokenProfile, CredentialVerificationInput, AdminOAuthConnectionTarget, OAuthConnectionTarget, RetainedCredential } from "../../types";
 import { credentialStatus, errorMessage } from "../../lib/helpers";
 import {
   chosenTokenType,
@@ -17,6 +17,7 @@ import {
   credentialTone,
   initialTokenType,
   oauthRowKey,
+  projectKeyConsumers,
   repositoryConsumers,
   directVerificationConsumers,
   retainedRowKey,
@@ -515,7 +516,7 @@ function DrawerActions({ model, row }: { model: CredentialListModel; row: Creden
   }
   if (row.kind !== "token" || !row.connection.credential || !writable) return null;
   const connection = row.connection;
-  // The broker picks the first consumer with an identity probe; Git gateways need a repository below.
+  // Scoped verification uses its own form.
   const direct = directVerificationConsumers(connection.consumers).length > 0;
   const services = consumerSummary(connection.consumers, connection.otherConsumers);
   return (
@@ -640,7 +641,12 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
         </DrawerSection>
       ) : null}
       <UsedBy consumers={connection.consumers} otherConsumers={connection.otherConsumers} administered={subject.administered} />
-      {writable && credential ? <RepositoryVerification connection={connection} onVerify={(service, repository) => actions.verify(connection.connection, { service, repository })} /> : null}
+      {writable && credential ? (
+        <>
+          <ScopedVerification connection={connection} field="repository" onVerify={(input) => actions.verify(connection.connection, input)} />
+          <ScopedVerification connection={connection} field="projectKey" onVerify={(input) => actions.verify(connection.connection, input)} />
+        </>
+      ) : null}
       {writable && row.target ? (
         <DrawerSection title={credential ? "Replace secret" : "Save a credential"}>
           {/* A stored token of another type restarts the form on that type. */}
@@ -651,44 +657,54 @@ function DrawerBody({ model, row }: { model: CredentialListModel; row: Credentia
   );
 }
 
-/** Verification through a Git gateway consumer, against a repository the credential should reach. */
-function RepositoryVerification({ connection, onVerify }: { connection: CredentialConnection; onVerify: (service: string, repository: string) => Promise<void> }) {
-  const gateways = repositoryConsumers(connection.consumers);
+function ScopedVerification({ connection, field, onVerify }: {
+  connection: CredentialConnection;
+  field: "repository" | "projectKey";
+  onVerify: (input: CredentialVerificationInput) => Promise<void>;
+}) {
+  const git = field === "repository";
+  const consumers = git ? repositoryConsumers(connection.consumers) : projectKeyConsumers(connection.consumers);
   const runner = useActionRunner();
-  const [service, setService] = useState(gateways[0]?.service ?? "");
-  const [repository, setRepository] = useState("");
-  const first = gateways[0]?.service ?? "";
+  const first = consumers[0]?.service ?? "";
+  const [service, setService] = useState(first);
+  const [locator, setLocator] = useState("");
   // Another connection opening resets the form.
   useEffect(() => {
     setService(first);
-    setRepository("");
+    setLocator("");
   }, [connection.connection, first]);
-  if (!gateways.length) return null;
+  const consumer = consumers.find((item) => item.service === service) ?? consumers[0];
+  if (!consumer) return null;
+  const target = locator.trim();
   return (
-    <DrawerSection title="Verify through Git">
+    <DrawerSection title={git ? "Verify through Git" : "Verify project access"}>
       <form
         className="wb-form-row"
         onSubmit={(event) => {
           event.preventDefault();
-          if (service && repository.trim()) void runner.run("verify-repository", () => onVerify(service, repository.trim()));
+          if (target) void runner.run("verify", () => onVerify({ service: consumer.service, [field]: target }));
         }}
       >
-        {gateways.length > 1 ? (
-          <Field label="Git service">
-            <Select value={service} onChange={(event) => setService(event.target.value)}>
-              {gateways.map((gateway) => (
-                <option key={gateway.service} value={gateway.service}>
-                  {gateway.displayName}
+        {consumers.length > 1 ? (
+          <Field label={git ? "Git service" : "Service"}>
+            <Select value={consumer.service} onChange={(event) => setService(event.target.value)}>
+              {consumers.map((item) => (
+                <option key={item.service} value={item.service}>
+                  {item.displayName}
                 </option>
               ))}
             </Select>
           </Field>
         ) : null}
-        <Field label="Repository" hint={`A repository the credential should reach through ${gateways.find((gateway) => gateway.service === service)?.displayName ?? "the Git gateway"}, as namespace/repository.`}>
-          <Input mono value={repository} onChange={(event) => setRepository(event.target.value)} placeholder="namespace/repository" autoCapitalize="none" spellCheck={false} />
+        <Field label={git ? "Repository" : "Project key"} hint={
+          git
+            ? `A repository the credential should reach through ${consumer.displayName}, as namespace/repository.`
+            : "Use the exact key of a private project covered by a per-user SonarQube grant."
+        }>
+          <Input mono value={locator} onChange={(event) => setLocator(event.target.value)} placeholder={git ? "namespace/repository" : undefined} autoCapitalize="none" spellCheck={false} />
         </Field>
-        <Button type="submit" icon="shield-check" disabled={!repository.trim()} pending={runner.isPending("verify-repository")}>
-          Verify
+        <Button type="submit" icon="shield-check" disabled={!target} pending={runner.isPending("verify")}>
+          {git ? "Verify" : "Verify project access"}
         </Button>
       </form>
     </DrawerSection>

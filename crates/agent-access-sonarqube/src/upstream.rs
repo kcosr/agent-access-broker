@@ -6,9 +6,10 @@ use agent_access_provider::deps::http::Method;
 use agent_access_provider::deps::reqwest::{RequestBuilder, Response};
 use agent_access_provider::deps::url::Url;
 use agent_access_provider::{
-    BodyReadError, EgressRoute, MutationReceipt, ProviderError, ProviderResult, ReasonCode,
-    UpstreamAuthorization, UpstreamCall, UpstreamClient, UpstreamError, UpstreamRequestBudget,
-    UpstreamRetryAfter, read_bounded_body, take_upstream_trace, upstream_rate_limited,
+    BodyReadError, EgressRoute, MutationReceipt, ProviderCredentialVerification, ProviderError,
+    ProviderResult, ReasonCode, UpstreamAuthorization, UpstreamCall, UpstreamClient, UpstreamError,
+    UpstreamRequestBudget, UpstreamRetryAfter, read_bounded_body, take_upstream_trace,
+    upstream_rate_limited,
 };
 use serde_json::Value;
 use std::time::Instant;
@@ -193,6 +194,15 @@ impl<T> SonarResponse<T> {
 
     pub(crate) fn into_result(self, project: impl FnOnce(T) -> ProviderResult) -> ProviderResult {
         project(self.value).with_upstream(Some(self.status), Some(self.duration_ms))
+    }
+}
+
+impl SonarResponse<()> {
+    pub(crate) fn into_credential_verification(
+        self,
+        audit: Value,
+    ) -> ProviderCredentialVerification {
+        ProviderCredentialVerification::new(self.status, self.duration_ms, audit)
     }
 }
 

@@ -59,12 +59,26 @@ instance. A winning `per_user` grant requires that principal's saved token.
 A missing token returns `credential_not_found` on invocation.
 [User credential setup](end-user-guide.md#store-a-credential-or-connect-oauth)
 
-The portal shows the saved credential as **Not verified** without a
-verification warning. Invoke a granted
-`project.view` on a private project to qualify the saved token's Browse
-access. SonarQube's generic authentication probe can succeed for anonymous
-requests or analysis tokens. [Project view](#project-view)
-[SonarQube authentication probe source](https://github.com/SonarSource/sonarqube/blob/94766f42c013a6b115ca9b17669da178e7d24cb9/server/sonar-webserver-webapi/src/main/java/org/sonar/server/authentication/ws/ValidateAction.java#L95-L104)
+Saving is offline and leaves the token **Not verified**. On the saved
+credential, enter the exact **Project key** of a private SonarQube project
+and select **Verify project access**. The CLI can run the same check.
+
+```bash
+agent-access credentials verify sonarqube --project-key payments-api
+```
+
+The Broker checks for an applicable `per_user` action grant for the
+credential owner on that project before reading the token. It uses the token
+for one fresh `GET /api/components/show` request. A successful probe confirms
+the exact main project root (`TRK`) with `visibility: "private"` and marks
+the credential **Upstream verified**. The check establishes Browse access to
+the specific private SonarQube project at verification time. SonarQube write
+permissions and GitLab permissions require their own checks.
+[SonarQube project permissions](https://docs.sonarsource.com/sonarqube-server/2026.4/project-administration/setting-project-permissions#project-level-permissions)
+
+Verification audit records the authorized project key and probe service,
+plus upstream status and timing when available. The token and upstream
+payload stay out of audit. [HTTP API reference](http-api.md)
 
 ### Upstream permissions and attribution
 
@@ -342,6 +356,9 @@ cargo test --locked -p agent-access --test sonarqube_smoke
 
 Qualify the deployed Server build and each enabled credential mode with two
 private fixture projects, an analyzed branch, and an analyzed pull request.
+For personal tokens, verify access to a granted private project through the
+saved credential. Check that public projects and projects the owner cannot
+Browse fail verification.
 Verify the exact project and issue lookups, per-ref reads, the MQR fields and
 pagination.
 Exercise comments and each available transition on disposable issues, including

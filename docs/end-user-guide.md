@@ -234,10 +234,14 @@ agent-access --config ~/.config/agent-access/setup.toml credentials verify gitla
   --service gitlab_git --repository group/project
 ```
 
-Without `--service`, verification probes through a service that can identify
-your upstream account, or checks the token locally. Verifying through a Git
-gateway service requires a repository. Metadata reads never return the stored
-secret. `lastVerificationAttemptAt` records attempts, `lastVerifiedAt` records
+Without `--service`, the Broker tries eligible consumers that accept the
+inputs you supply. A Git gateway requires `--repository`. SonarQube requires
+`--project-key` to check Browse access on a granted private project. In the
+portal, enter the **Project key** on the saved SonarQube credential and select
+**Verify project access**. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+
+Credential metadata keeps the stored secret private.
+`lastVerificationAttemptAt` records attempts, `lastVerifiedAt` records
 success, and `verificationStatus` distinguishes local verification, upstream
 verification, and failure. Check the sanitized error code after a failed attempt.
 

@@ -457,7 +457,7 @@ fn assert_show_call(request: &Request, project_key: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_view_authorizes_locally_and_uses_the_configured_service_token() {
-    let fixture = SonarFixture::start(&["project.view"]).await;
+    let fixture = SonarFixture::start(&["project.view", "issue.search"]).await;
     project_request(FIRST_PROJECT)
         .respond_with(ResponseTemplate::new(200).set_body_json(project_show(FIRST_PROJECT)))
         .mount(&fixture.server)
@@ -580,18 +580,28 @@ async fn project_view_authorizes_locally_and_uses_the_configured_service_token()
     .await;
     mcp.notify("notifications/initialized", json!({}));
     let listing = mcp.request("tools/list", json!({})).await;
-    let tool = listing["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| {
-            tool["_meta"]["agent-access/service"] == "sonarqube"
-                && tool["_meta"]["agent-access/action"] == "project.view"
-        })
-        .unwrap();
+    let tools = listing["result"]["tools"].as_array().unwrap();
+    let find_tool = |action| {
+        tools
+            .iter()
+            .find(|tool| {
+                tool["_meta"]["agent-access/service"] == "sonarqube"
+                    && tool["_meta"]["agent-access/action"] == action
+            })
+            .unwrap()
+    };
+    let tool = find_tool("project.view");
     assert_eq!(
         tool["inputSchema"]["properties"]["inputs"]["required"],
         json!(["projectKey"])
+    );
+    let issue_search = &find_tool("issue.search")["inputSchema"]["properties"]["inputs"];
+    let pull_request = &issue_search["properties"]["pullRequest"];
+    assert_eq!(issue_search["required"], json!(["projectKey"]));
+    assert_eq!(pull_request["type"], "string");
+    assert_eq!(
+        pull_request["description"],
+        "Exact pull request key. Provide branch or pullRequest. Omit both for main."
     );
     let described = mcp
         .request(

@@ -46,7 +46,8 @@ export function useCredentialActions(subject: AccountSubject) {
             ? brokerApi.adminPrincipalVerifyCredential(current, principalId, connection, input)
             : brokerApi.verifyCredential(current, connection, input)
         );
-        toast(credentialVerifiedMessage(verified.verificationStatus), { tone: "success" });
+        const message = input.projectKey ? "Project access verified" : credentialVerifiedMessage(verified.verificationStatus);
+        toast(message, { tone: "success" });
       } finally {
         // A failed verification is recorded on the credential too.
         refresh();

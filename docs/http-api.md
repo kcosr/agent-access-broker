@@ -826,11 +826,12 @@ method returns HTTP 400 `input_invalid`.
 
 A connection lists its *consumers*: the consuming services the caller holds an
 active `per_user` grant on, each with `service`, `displayName`,
-`credentialVerificationSupported` (whether the consumer supports verification,
-false for SonarQube and push-only Git gateways), and
-`credentialVerificationInputs` (additional inputs needed to verify through
-that service, such as `["repository"]` for a Git gateway, or `[]` when none are
-needed). `otherConsumers` counts consuming services outside the caller's grants.
+`credentialVerificationSupported`, and `credentialVerificationInputs`.
+SonarQube advertises `true` and `["projectKey"]`. Git gateways with a
+read-only probe advertise `true` and `["repository"]`. An empty input list
+means the consumer requires no additional inputs. Push-only Git gateways
+advertise `false` for verification support. `otherConsumers` counts
+consuming services outside the caller's grants.
 
 `GET /v1/credentials` returns the caller's connections and retained rows:
 
@@ -1018,22 +1019,33 @@ returned. A failed upstream verify is one reporting `upstream_unauthorized`,
 with HTTP status 424, 502, 503, or 504.
 
 `POST /v1/credentials/connections/{connection}/verify` accepts an optional JSON
-body `{"service": "…", "repository": "…"}`. Verification is authorized like
-storing the token, and its probe always runs as the credential owner, through a
-consumer the owner holds a `per_user` grant on; an administrator's own grants
-never authorize a probe. `service` names the consumer to probe. Without it, the
-broker probes the owner's entitled consumers in service ID order, other than
-those needing a `repository`, until one whose backend has an identity probe
-answers (GitLab REST `/user`, Jira `myself`, Confluence `user/current`); when
-the eligible consumers support local verification only, the token reports
-`local_verified`. A connection with no eligible verification consumer, such as
-SonarQube, returns HTTP 403 `service_action_denied`. A `repository` selects a
-Git gateway consumer: the broker authorizes that
-repository against the owner's `repo.fetch` policy before issuing a minimal
-read-only Git smart-HTTP discovery request upstream, for example
-`{"service": "gitlab_git", "repository": "team/project"}`. The verified
-credential's response adds `probeService`, the consumer whose probe answered
-(`null` for a local check), which the audit target records too.
+body. Its fields are `service`, `repository`, and `projectKey`. Send at most
+one of `repository` and `projectKey`.
+Verification uses the same management authorization as storing the token.
+The probe uses the saved token and the credential owner's `per_user` grants,
+including on the corresponding administrator route. `service` names the
+consumer to probe. If omitted, the Broker tries the owner's eligible
+consumers that accept the supplied inputs in service ID order until a probe
+answers. With neither scope input, eligible consumers include identity
+probes such as GitLab REST `/user`, Jira `myself`, and Confluence
+`user/current`. If the eligible consumers support only local checks, the
+token reports `local_verified`. When no consumer supports verification
+for the owner, the route returns HTTP 403 `service_action_denied`.
+
+- `repository` selects a Git gateway consumer. The Broker authorizes the
+  repository against the owner's `repo.fetch` policy before issuing a
+  minimal read-only Git smart-HTTP discovery request. For example, use
+  `{"service": "gitlab_git", "repository": "team/project"}`.
+- `projectKey` selects a native project verification consumer. For SonarQube,
+  use `{"service": "sonarqube", "projectKey": "payments-api"}`. The Broker
+  validates the canonical project key and authorizes it against the owner's
+  applicable `per_user` project policy. The probe makes one authenticated
+  read and requires the exact main project root with private visibility.
+  Success reports `upstream_verified` and establishes Browse access to
+  that private SonarQube project. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
+
+The verified credential's response adds `probeService`, the consumer whose
+probe answered, or `null` for a local check.
 
 An imported service's connection has the import as its only consumer. Verifying
 it through a command import whose accepted manifest declares `verify` runs the
@@ -1048,9 +1060,9 @@ verification queued for the command's concurrency slot is rejected with
 retired the import or its command entry in the meantime.
 
 Credential management audit targets name `{"principal": …, "connection": …}`
-(verification adds `probeService`); retained-row deletes name
-`{"principal": …, "credentialId": …}`. Records of connection operations also
-list the connection's consuming services in
+(verification adds `probeService` and any authorized `projectKey`).
+Retained-row deletes name `{"principal": …, "credentialId": …}`.
+Records of connection operations also list the connection's consuming services in
 `providerAudit.management.targetServices`, in service ID order. An administrator
 operation on a connection with exactly one consumer names it as `targetService`,
 its scope service; one on a connection several services share has no scope

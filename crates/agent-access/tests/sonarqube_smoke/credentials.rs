@@ -7,6 +7,7 @@ use reqwest::Method;
 
 const CONNECTION: &str = "sonar-account";
 const CREDENTIAL_PATH: &str = "/v1/credentials/connections/sonar-account";
+const VERIFY_PATH: &str = "/v1/credentials/connections/sonar-account/verify";
 const PROFILE: &str = "sonarqube-user-token";
 const PROFILE_LABEL: &str = "SonarQube User token";
 const OWNER: &str = "exact-agent";
@@ -120,6 +121,19 @@ async fn manage_credentials(
     (response.status(), response.json().await.unwrap())
 }
 
+async fn save_owner_token(fixture: &SonarFixture, owner_manage: &str) -> Value {
+    let (status, saved) = manage_credentials(
+        fixture,
+        owner_manage,
+        Method::PUT,
+        CREDENTIAL_PATH,
+        Some(json!({"profile": PROFILE, "secret": {"token": OWNER_TOKEN}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    saved
+}
+
 #[tokio::test]
 async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_winning_grant() {
     let (fixture, [owner_invoke, owner_manage, peer_invoke, peer_manage]) =
@@ -143,8 +157,8 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
         json!([{
             "service": "sonarqube",
             "displayName": "SonarQube",
-            "credentialVerificationInputs": [],
-            "credentialVerificationSupported": false
+            "credentialVerificationInputs": ["projectKey"],
+            "credentialVerificationSupported": true
         }])
     );
     let profiles = target["tokenProfiles"].as_array().unwrap();
@@ -167,15 +181,7 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
     assert_eq!(missing["reasonCode"], "credential_not_found", "{missing}");
     assert!(fixture.requests().await.is_empty());
 
-    let (status, saved) = manage_credentials(
-        &fixture,
-        &owner_manage,
-        Method::PUT,
-        CREDENTIAL_PATH,
-        Some(json!({"profile": PROFILE, "secret": {"token": OWNER_TOKEN}})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
+    let saved = save_owner_token(&fixture, &owner_manage).await;
     assert_eq!(saved["result"]["ownerPrincipal"], OWNER);
     assert_eq!(saved["result"]["connection"], CONNECTION);
     assert_eq!(saved["result"]["profile"], PROFILE);
@@ -189,19 +195,6 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
     assert!(!saved.to_string().contains(OWNER_TOKEN));
     assert!(fixture.requests().await.is_empty());
 
-    let (status, verification) = manage_credentials(
-        &fixture,
-        &owner_manage,
-        Method::POST,
-        &format!("{CREDENTIAL_PATH}/verify"),
-        Some(json!({"service": "sonarqube"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{verification}");
-    assert_eq!(
-        verification["reasonCode"], "service_action_denied",
-        "{verification}"
-    );
     let (status, peer_list) =
         manage_credentials(&fixture, &peer_manage, Method::GET, "/v1/credentials", None).await;
     assert_eq!(status, StatusCode::OK, "{peer_list}");
@@ -329,6 +322,171 @@ async fn managed_sonar_token_is_provisioned_by_its_owner_and_selected_by_the_win
     ] {
         assert!(!audit_text.contains(private));
         assert!(!comment.to_string().contains(private));
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn verifies_private_project_access_only_for_the_stored_owner_and_personal_grant() {
+    let (fixture, [_, owner_manage, _, peer_manage]) =
+        SonarFixture::start_configured(&[COMMENT], |directory, config| {
+            let tokens = configure_credentials(directory, config);
+            config["policy"]["resource_groups"]
+                .as_array_mut()
+                .unwrap()
+                .push(
+                    toml::Value::try_from(json!({
+                        "id": "personal-projects",
+                        "name": "Projects for personal SonarQube calls",
+                        "included_resource_ids": ["payments", "operations"],
+                        "excluded_resource_ids": ["operations"]
+                    }))
+                    .unwrap(),
+                );
+            let personal_grant = config["policy"]["grants"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|grant| grant["credential_mode"].as_str() == Some("per_user"))
+                .unwrap();
+            personal_grant["actions"] = toml::Value::try_from([COMMENT]).unwrap();
+            personal_grant["resources"] =
+                toml::Value::try_from(json!({"resource_group_ids": ["personal-projects"]}))
+                    .unwrap();
+            tokens
+        })
+        .await;
+
+    let saved = save_owner_token(&fixture, &owner_manage).await;
+    assert_eq!(saved["result"]["verificationStatus"], "not_verified");
+    assert!(fixture.requests().await.is_empty());
+    for (token, inputs, expected_status, expected_reason) in [
+        (
+            &owner_manage,
+            json!({"service": "sonarqube"}),
+            StatusCode::BAD_REQUEST,
+            "input_invalid",
+        ),
+        (
+            &owner_manage,
+            json!({"service": "sonarqube", "repository": "team/app", "projectKey": FIRST_PROJECT}),
+            StatusCode::BAD_REQUEST,
+            "input_invalid",
+        ),
+        (
+            &peer_manage,
+            json!({"service": "sonarqube", "projectKey": SECOND_PROJECT}),
+            StatusCode::FORBIDDEN,
+            "service_action_denied",
+        ),
+        (
+            &owner_manage,
+            json!({"service": "sonarqube", "projectKey": "example:Payments-v2._"}),
+            StatusCode::FORBIDDEN,
+            "service_action_denied",
+        ),
+        (
+            &peer_manage,
+            json!({"service": "sonarqube", "projectKey": FIRST_PROJECT}),
+            StatusCode::NOT_FOUND,
+            "credential_not_found",
+        ),
+    ] {
+        let (status, denied) =
+            manage_credentials(&fixture, token, Method::POST, VERIFY_PATH, Some(inputs)).await;
+        assert_eq!(status, expected_status, "{denied}");
+        assert_eq!(denied["reasonCode"], expected_reason, "{denied}");
+        assert_eq!(denied["decision"], "deny", "{denied}");
+        assert!(denied.get("result").is_none(), "{denied}");
+        assert!(!denied.to_string().contains(OWNER_TOKEN), "{denied}");
+        assert!(fixture.requests().await.is_empty());
+    }
+
+    let query = [("component", FIRST_PROJECT)];
+    let mut public_project = project_show(FIRST_PROJECT);
+    public_project["component"]["visibility"] = json!("public");
+    let public_mock = sonar_read_with_token(SHOW_PATH, &query, OWNER_TOKEN)
+        .respond_with(ResponseTemplate::new(200).set_body_json(public_project))
+        .mount_as_scoped(&fixture.server)
+        .await;
+    let inputs = json!({"service": "sonarqube", "projectKey": FIRST_PROJECT});
+    let (status, refused) = manage_credentials(
+        &fixture,
+        &owner_manage,
+        Method::POST,
+        VERIFY_PATH,
+        Some(inputs.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["reasonCode"], "input_invalid", "{refused}");
+    assert!(refused.get("result").is_none(), "{refused}");
+    let refused = refused.to_string();
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_read_with_token(&requests[0], SHOW_PATH, &query, OWNER_TOKEN);
+    drop(public_mock);
+
+    sonar_read_with_token(SHOW_PATH, &query, OWNER_TOKEN)
+        .respond_with(ResponseTemplate::new(200).set_body_json(project_show(FIRST_PROJECT)))
+        .mount(&fixture.server)
+        .await;
+    for inputs in [inputs, json!({"projectKey": FIRST_PROJECT})] {
+        let before = fixture.requests().await.len();
+        let (status, verified) = manage_credentials(
+            &fixture,
+            &owner_manage,
+            Method::POST,
+            VERIFY_PATH,
+            Some(inputs),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{verified}");
+        assert_eq!(verified["result"]["ownerPrincipal"], OWNER);
+        assert_eq!(
+            verified["result"]["credentialId"],
+            saved["result"]["credentialId"]
+        );
+        assert_eq!(verified["result"]["probeService"], "sonarqube");
+        assert_eq!(
+            verified["result"]["verificationStatus"],
+            "upstream_verified"
+        );
+        assert!(
+            verified["result"]["lastVerifiedAt"].as_str().is_some(),
+            "{verified}"
+        );
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), before + 1);
+        assert_read_with_token(&requests[before], SHOW_PATH, &query, OWNER_TOKEN);
+
+        let audit = fixture.broker.audit().unwrap();
+        let request_id = verified["requestId"].as_str().unwrap();
+        let records = audit.require_request(request_id, "broker", "credentials.verify");
+        let record = records
+            .iter()
+            .find(|record| {
+                record["providerAudit"]["management"]["phase"] == "upstream_verification"
+            })
+            .unwrap_or_else(|| panic!("no upstream verification audit in {records:?}"));
+        assert_eq!(record["principal"], OWNER);
+        assert_eq!(record["decision"], "allow");
+        assert_eq!(record["upstreamStatus"], 200);
+        let target = &record["providerAudit"]["management"]["target"];
+        assert_eq!(target["connection"], CONNECTION);
+        assert_eq!(target["probeService"], "sonarqube");
+        assert_eq!(target["projectKey"], FIRST_PROJECT);
+        assert_eq!(
+            record["providerAudit"]["verification"]["projectKey"],
+            FIRST_PROJECT
+        );
+        let audit_text = audit.text();
+        let verified = verified.to_string();
+        for private in [OWNER_TOKEN, SONAR_TOKEN, PRIVATE_UPSTREAM_VALUE] {
+            assert!(!verified.contains(private));
+            assert!(!refused.contains(private));
+            assert!(!audit_text.contains(private));
+        }
     }
     fixture.stop().await;
 }

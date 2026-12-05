@@ -3656,7 +3656,7 @@ fn connection_consumers_schema() -> Value {
                 "credentialVerificationSupported": {"type":"boolean", "description":"Whether this service supports active credential verification, independently of required verification inputs."},
                 "credentialVerificationInputs": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Inputs verifying through this service needs besides the credential, such as repository for a Git gateway."
+                    "description": "Inputs verifying through this service needs besides the credential, such as repository for a Git gateway or projectKey for a private project check."
                 }
             }
         }
@@ -3677,9 +3677,11 @@ fn credential_put_body_schema() -> Value {
 fn credential_verify_body_schema() -> Value {
     json!({
         "type": "object", "additionalProperties": false,
+        "not": {"required": ["repository", "projectKey"]},
         "properties": {
-            "service": {"type": "string", "description": "The consuming service whose probe verifies the token, run as the credential owner; by default the first one the owner holds a per_user grant on that has a probe."},
-            "repository": {"type": "string", "description": "The repository a Git gateway probe fetches under the owner's repo.fetch policy."}
+            "service": {"type": "string", "description": "The consuming service whose probe verifies the token as the credential owner. The default selects an eligible consumer for the supplied inputs."},
+            "repository": {"type": "string", "description": "The repository a Git gateway probe fetches under the owner's repo.fetch policy."},
+            "projectKey": {"type": "string", "description": "The exact key of a private project covered by the owner's per_user grant."}
         }
     })
 }
@@ -4915,6 +4917,10 @@ mod managed_identity_contract_tests {
             );
             request["body"] = json!({"service":"fake"});
             assert!(validator.is_valid(&request));
+            request["body"] = json!({"service":"sonarqube","projectKey":"Payments:API"});
+            assert!(validator.is_valid(&request));
+            request["body"]["repository"] = json!("team/project");
+            assert!(!validator.is_valid(&request));
         }
     }
 

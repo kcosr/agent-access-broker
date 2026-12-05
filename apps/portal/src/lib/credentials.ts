@@ -32,6 +32,13 @@ export function repositoryConsumers(consumers: ConnectionConsumer[]): Connection
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.includes("repository"));
 }
 
+/** Eligible consumers whose probe requires an exact project key. */
+export function projectKeyConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
+  return consumers.filter(({ credentialVerificationSupported, credentialVerificationInputs }) =>
+    credentialVerificationSupported && credentialVerificationInputs.length === 1 && credentialVerificationInputs[0] === "projectKey"
+  );
+}
+
 /** Eligible consumers whose probe requires no additional form fields. */
 export function directVerificationConsumers(consumers: ConnectionConsumer[]): ConnectionConsumer[] {
   return consumers.filter((consumer) => consumer.credentialVerificationSupported && consumer.credentialVerificationInputs.length === 0);
@@ -41,7 +48,11 @@ export function directVerificationConsumers(consumers: ConnectionConsumer[]): Co
 export function credentialNeedsAttention({ credential, consumers }: Pick<CredentialConnection, "credential" | "consumers">): boolean {
   const status = credentialStatus(credential);
   return status === "Verification failed" ||
-    (status === "Not verified" && (directVerificationConsumers(consumers).length > 0 || repositoryConsumers(consumers).length > 0));
+    (status === "Not verified" && (
+      directVerificationConsumers(consumers).length > 0 ||
+      repositoryConsumers(consumers).length > 0 ||
+      projectKeyConsumers(consumers).length > 0
+    ));
 }
 
 /** Unchecked tokens without a portal check use the neutral status tone. */

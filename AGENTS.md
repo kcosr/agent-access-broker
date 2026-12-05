@@ -1127,10 +1127,11 @@ OpenAPI projection, upstream failure mapping, and configuration reload refusal
 when a grant lacks its service credential. Write cases cover separate action
 grants, preflight ownership and transition checks, and response receipts.
 Keep the managed SonarQube credential fixture covering owner isolation, the
-`sonarqube-user-token` profile, disabled verification, and winning-grant
-selection between personal and shared tokens. The portal's
-`sonarqube-credentials-live.spec.ts` exercises saving a personal token and
-invoking a granted project read against a synthetic SonarQube endpoint.
+`sonarqube-user-token` profile, scoped private-project verification, and
+winning-grant selection between personal and shared tokens. The portal's
+`sonarqube-credentials-live.spec.ts` exercises saving a personal token,
+verifying Browse access, and invoking a granted project read against a
+synthetic SonarQube endpoint.
 
 The command import smoke (`command_import_smoke.rs`) is included in `cargo
 test`; it imports the reference command through the real `agent-access`

@@ -15,13 +15,14 @@ mod provider_tests;
 use agent_access_provider::deps::{async_trait, url::Url};
 use agent_access_provider::{
     BackendConfig, BackendRegistration, BuildContext, ClientProfile, ContinuationSigner,
-    CredentialDescriptor, CredentialProfile, CredentialSource, EgressDeclaration,
-    EgressProxyConfig, Provider, ProviderBuildError, ProviderError, ProviderInvocation,
-    ProviderResult, ReasonCode, ResourceScopeCapabilities, ResourceScopes, ResourceSelector,
-    ResourceType, ResourceTypeDescriptor, ScopeRequest, ScopeResolution, ServiceDescriptor,
-    StaticCredentialKind, UpstreamAuthority, UpstreamClient, UpstreamClientSpec, ValidationContext,
-    module_metadata, parse_backend_config, url_allowed_by_patterns, validate_upstream_allowlist,
-    validate_upstream_base_url,
+    CorrelationContext, CredentialDescriptor, CredentialProfile, CredentialSource,
+    EgressDeclaration, EgressProxyConfig, ExecutionCredential, Provider, ProviderBuildError,
+    ProviderCredentialVerification, ProviderError, ProviderInvocation, ProviderResult, ReasonCode,
+    ResourceScopeCapabilities, ResourceScopes, ResourceSelector, ResourceType,
+    ResourceTypeDescriptor, ScopeRequest, ScopeResolution, ServiceDescriptor, StaticCredentialKind,
+    UpstreamAuthority, UpstreamAuthorization, UpstreamClient, UpstreamClientSpec,
+    ValidationContext, module_metadata, parse_backend_config, url_allowed_by_patterns,
+    validate_upstream_allowlist, validate_upstream_base_url,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -170,7 +171,7 @@ impl BackendConfig for SonarConfig {
                             .with_label("SonarQube User token")
                             .route_bound(),
                     )
-                    .without_verification(),
+                    .with_project_verification(PROJECT_SCOPE),
             )
             .with_actions(actions::descriptors());
         match UpstreamAuthority::from_base_url(&self.base_url) {
@@ -211,6 +212,20 @@ struct SonarProvider {
     signer: ContinuationSigner,
 }
 
+fn bearer_authorization(
+    credential: Option<&ExecutionCredential>,
+) -> Result<UpstreamAuthorization, ProviderError> {
+    match credential {
+        Some(credential) if credential.kind() == StaticCredentialKind::BearerToken => {
+            Ok(credential.authorization())
+        }
+        _ => Err(ProviderError::deny(
+            ReasonCode::CredentialNotProvisioned,
+            "SonarQube requires a User bearer token",
+        )),
+    }
+}
+
 #[async_trait]
 impl Provider for SonarProvider {
     async fn resolve_scopes(
@@ -225,6 +240,23 @@ impl Provider for SonarProvider {
         )])))
     }
 
+    async fn verify_project_credential(
+        &self,
+        credential: &ExecutionCredential,
+        project_key: &str,
+        _correlation: &CorrelationContext,
+    ) -> Result<ProviderCredentialVerification, ProviderError> {
+        if !actions::is_project_key(project_key) {
+            return Err(ProviderError::deny(
+                ReasonCode::InputInvalid,
+                "SonarQube requires a valid project key to verify access",
+            ));
+        }
+        let authorization = bearer_authorization(Some(credential))?;
+        let operation = self.upstream.operation(&authorization, 1);
+        project::verify_credential_access(&operation, project_key).await
+    }
+
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
         let action = Action::parse(request.action())?;
         let inputs = action.parse_inputs(request.inputs())?;
@@ -235,17 +267,7 @@ impl Provider for SonarProvider {
         if admitted != inputs.project_key() {
             return Err(scope_unresolved());
         }
-        let authorization = match request.execution().static_credential() {
-            Some(credential) if credential.kind() == StaticCredentialKind::BearerToken => {
-                credential.authorization()
-            }
-            _ => {
-                return Err(ProviderError::deny(
-                    ReasonCode::CredentialNotProvisioned,
-                    "SonarQube requires a User bearer token",
-                ));
-            }
-        };
+        let authorization = bearer_authorization(request.execution().static_credential())?;
         let budget = match &inputs {
             Inputs::ProjectView { .. } => 1,
             Inputs::IssueCommentAdd { .. } | Inputs::IssueTransitionApply { .. } => 3,
@@ -438,12 +460,12 @@ mod tests {
         .descriptor();
         descriptor.validate().unwrap();
 
-        let credentials = descriptor.credentials;
+        let credentials = &descriptor.credentials;
         assert!(credentials.execution_required);
         assert_eq!(credentials.service_kinds, [BEARER_TOKEN]);
         assert!(credentials.delegated.is_none());
-        assert!(!credentials.verification_supported);
-        assert!(credentials.verification_inputs.is_empty());
+        assert!(credentials.verification_supported);
+        assert_eq!(descriptor.credential_verification_inputs(), ["projectKey"]);
         let [profile] = credentials.profiles.as_slice() else {
             panic!("expected one SonarQube token profile");
         };

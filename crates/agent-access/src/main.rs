@@ -895,6 +895,13 @@ struct CredentialPutArgs {
         help = "Repository a Git gateway consumer verifies against"
     )]
     verify_repository: Option<String>,
+    #[arg(
+        long = "verify-project-key",
+        requires = "verify",
+        conflicts_with = "verify_repository",
+        help = "Private project to check with the stored token"
+    )]
+    verify_project_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -903,6 +910,12 @@ struct CredentialVerifyArgs {
     service: Option<String>,
     #[arg(long, help = "Repository a Git gateway consumer verifies against")]
     repository: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "repository",
+        help = "Private project to check with the stored token"
+    )]
+    project_key: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -11983,6 +11996,9 @@ fn credential_verify_body(verify: &CredentialVerifyArgs) -> serde_json::Value {
     if let Some(repository) = &verify.repository {
         body.insert("repository".to_string(), serde_json::json!(repository));
     }
+    if let Some(project_key) = &verify.project_key {
+        body.insert("projectKey".to_string(), serde_json::json!(project_key));
+    }
     serde_json::Value::Object(body)
 }
 
@@ -12033,6 +12049,7 @@ async fn put_connection_credential(
     let verify = CredentialVerifyArgs {
         service: input.verify_service.clone(),
         repository: input.verify_repository.clone(),
+        project_key: input.verify_project_key.clone(),
     };
     let (verify_status, verify_value) = send_broker_json_method(
         ctx,
@@ -23676,6 +23693,32 @@ upload_spool_dir = "upload-spool"
             panic!("expected admin policy grant subject remove command");
         };
         assert_eq!(last_subject_behavior, "disable_grant");
+    }
+
+    #[test]
+    fn credential_verify_projects_the_exact_project_key() {
+        let args = [
+            "agent-access",
+            "credentials",
+            "verify",
+            "sonarqube",
+            "--project-key",
+            "Payments:API",
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Command::Credentials {
+            command: CredentialsCommand::Verify { verify, .. },
+        } = cli.command
+        else {
+            panic!("expected credential verification");
+        };
+        assert_eq!(
+            credential_verify_body(&verify),
+            serde_json::json!({"projectKey": "Payments:API"})
+        );
+        assert!(
+            Cli::try_parse_from(args.into_iter().chain(["--repository", "team/project"])).is_err()
+        );
     }
 
     #[test]

@@ -91,5 +91,20 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// Verifies a stored credential against an exact project key that the
+    /// host authorized for the credential's owner. A service opts into this
+    /// hook through [`crate::CredentialDescriptor::with_project_verification`].
+    async fn verify_project_credential(
+        &self,
+        _credential: &ExecutionCredential,
+        _project_key: &str,
+        _correlation: &CorrelationContext,
+    ) -> Result<ProviderCredentialVerification, ProviderError> {
+        Err(ProviderError::deny(
+            ReasonCode::ServiceActionDenied,
+            "service does not support project credential verification",
+        ))
+    }
+
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError>;
 }

@@ -362,6 +362,7 @@ export type CredentialVerificationInput = {
   /** The consuming service to verify through. */
   service?: string;
   repository?: string;
+  projectKey?: string;
 };
 
 export type BrokerTokenRecord = {

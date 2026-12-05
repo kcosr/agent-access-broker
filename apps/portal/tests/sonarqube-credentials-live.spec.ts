@@ -31,7 +31,7 @@ const sonar = createServer((request, response) => {
     return;
   }
   response.writeHead(200, { "Content-Type": "application/json" }).end(
-    JSON.stringify({ component: { key: PROJECT, qualifier: "TRK", name: "Payments API" } })
+    JSON.stringify({ component: { key: PROJECT, qualifier: "TRK", name: "Payments API", visibility: "private" } })
   );
 });
 
@@ -154,7 +154,7 @@ async function manage<T>(page: Page, session: Session, apiPath: string, method =
   return envelope.result;
 }
 
-test("a user saves a SonarQube token and uses it for a granted project read", async ({ browser, page }) => {
+test("a user saves a SonarQube token, verifies private project access, and reads the granted project", async ({ browser, page }) => {
   const admin = await (await browser.newContext()).newPage();
   const initialSession = await signIn(admin, "admin", ADMIN_PASSWORD);
   expect(initialSession.passwordChangeRequired).toBe(true);
@@ -192,15 +192,42 @@ test("a user saves a SonarQube token and uses it for a granted project read", as
   await row.getByRole("link", { name: "SonarQube", exact: true }).click();
   const drawer = page.getByRole("complementary", { name: "SonarQube credential", exact: true });
   await expect(drawer.getByRole("combobox", { name: "Token type", exact: true })).toHaveCount(0);
+  const projectCheck = drawer.getByRole("region", { name: "Verify project access", exact: true });
+  await expect(projectCheck).toHaveCount(0);
   const tokenField = drawer.getByLabel("SonarQube bearer token", { exact: true });
   await expect(tokenField).toHaveCSS("-webkit-text-security", "disc");
   await tokenField.fill(USER_TOKEN);
+  const storageResponse = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/v1/credentials/connections/sonarqube" && response.request().method() === "PUT"
+  );
   await drawer.getByRole("button", { name: "Save credential", exact: true }).click();
+  expect(await (await storageResponse).text()).not.toContain(USER_TOKEN);
   await expect(row).toContainText("Not verified");
   await expect(row).toContainText("SonarQube User token");
   await expect(drawer.getByRole("button", { name: "Verify", exact: true })).toHaveCount(0);
+  await expect(drawer.getByText("Not verified", { exact: true })).toHaveClass(/\bwb-tone-warning\b/);
   const statusFilter = page.getByRole("group", { name: "Credential status", exact: true });
-  await expect(statusFilter.getByRole("button", { name: /^Needs attention/ })).toContainText("0");
+  const attention = statusFilter.getByRole("button", { name: /^Needs attention/ });
+  await expect(attention).toContainText("1");
+  expect(requests).toEqual([]);
+
+  const verify = projectCheck.getByRole("button", { name: "Verify project access", exact: true });
+  await expect(verify).toBeDisabled();
+  await projectCheck.getByRole("textbox", { name: "Project key", exact: true }).fill(PROJECT);
+  const verificationResponse = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/v1/credentials/connections/sonarqube/verify" && response.request().method() === "POST"
+  );
+  await verify.click();
+  const verification = await verificationResponse;
+  expect(verification.request().postDataJSON()).toEqual({ service: "sonarqube", projectKey: PROJECT });
+  expect(verification.ok()).toBe(true);
+  expect(await verification.text()).not.toContain(USER_TOKEN);
+  await expect(page.getByText("Project access verified", { exact: true })).toBeVisible();
+  await expect(row).toContainText("Upstream verified");
+  await expect(attention).toContainText("0");
+  const projectRequest = { method: "GET", url: `/sonar/api/components/show?component=${PROJECT}`, authorization: `Bearer ${USER_TOKEN}` };
+  expect(requests).toEqual([projectRequest]);
+
   const tabs = page.getByRole("navigation", { name: "My access", exact: true });
   await expect(tabs.getByRole("link", { name: "Credentials", exact: true })).toBeVisible();
   await tabs.getByRole("link", { name: "Access", exact: true }).click();
@@ -210,12 +237,13 @@ test("a user saves a SonarQube token and uses it for a granted project read", as
   await expect(access.getByText(/credentials? (is|are) not verified/)).toHaveCount(0);
   await accessTable.getByRole("link", { name: "project.view", exact: true }).click();
   const accessDrawer = page.getByRole("complementary", { name: "project.view on SonarQube", exact: true });
-  await expect(accessDrawer.getByText("Not verified", { exact: true })).toHaveClass(/\bwb-tone-neutral\b/);
-  expect(requests).toEqual([]);
+  await expect(accessDrawer.getByText("Upstream verified", { exact: true })).toHaveClass(/\bwb-tone-success\b/);
 
   const stored = await manage<CredentialList>(page, session, "/v1/credentials");
   expect(stored.connections.find((connection) => connection.connection === "sonarqube")?.credential)
-    .toMatchObject({ ownerPrincipal: "casey", profile: "sonarqube-user-token", credentialKind: "bearer_token" });
+    .toMatchObject({
+      ownerPrincipal: "casey", profile: "sonarqube-user-token", credentialKind: "bearer_token", verificationStatus: "upstream_verified"
+    });
   expect(JSON.stringify(stored)).not.toContain(USER_TOKEN);
   const { token } = await manage<{ token: string }>(page, session, "/v1/tokens", "POST", {
     name: "sonar-reader", ttl: "8h", readOnly: true, allowedServices: ["sonarqube"], allowedExecutionContexts: ["default"]
@@ -228,7 +256,5 @@ test("a user saves a SonarQube token and uses it for a granted project read", as
   const envelope = await response.json();
   expect(response.ok, JSON.stringify(envelope)).toBe(true);
   expect(envelope.result).toMatchObject({ projectKey: PROJECT, name: "Payments API" });
-  expect(requests).toEqual([
-    { method: "GET", url: `/sonar/api/components/show?component=${PROJECT}`, authorization: `Bearer ${USER_TOKEN}` }
-  ]);
+  expect(requests).toEqual([projectRequest, projectRequest]);
 });

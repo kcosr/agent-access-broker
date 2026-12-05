@@ -101,6 +101,9 @@ pub(super) struct ConnectionVerifyBody {
     /// The repository a Git gateway probe fetches.
     #[serde(default)]
     repository: Option<String>,
+    /// The private project to check through a native project verifier.
+    #[serde(default)]
+    project_key: Option<String>,
 }
 
 pub(super) fn connection_verify_body(body: Bytes) -> Result<ConnectionVerifyBody, String> {
@@ -534,14 +537,24 @@ fn verification_error_records_failure(error: &ProviderError) -> bool {
 
 /// The consumers a verification probes, in order, as the owner: the
 /// requested consumer, or by default the owner's entitled consumers that
-/// take the supplied inputs (a `repository` selects Git gateways, its
-/// absence the other consumers).
+/// take the supplied inputs.
 fn probe_candidates(
     runtime: &BrokerRuntime,
     connection: &str,
     owner: &IdentityContext,
     body: &ConnectionVerifyBody,
 ) -> Result<Vec<String>, ProviderError> {
+    let requested_inputs: &[&str] = match (&body.repository, &body.project_key) {
+        (None, None) => &[],
+        (Some(_), None) => &["repository"],
+        (None, Some(_)) => &["projectKey"],
+        (Some(_), Some(_)) => {
+            return Err(ProviderError::deny(
+                ReasonCode::InputInvalid,
+                "choose either a repository or a project key for verification",
+            ));
+        }
+    };
     let entitled = connections::entitled_consumers(runtime, owner, connection);
     if let Some(service) = body.service.as_deref() {
         if !connections::consumers(runtime, connection)
@@ -581,30 +594,21 @@ fn probe_candidates(
             "connection has no eligible credential verification consumer",
         ));
     }
-    let takes_repository = |service: &str| {
-        runtime
-            .service_descriptor(service)
-            .is_some_and(|descriptor| {
-                descriptor
-                    .credential_verification_inputs()
-                    .iter()
-                    .any(|input| input == "repository")
-            })
-    };
-    let wanted = body.repository.is_some();
     let candidates = eligible
         .into_iter()
-        .filter(|service| takes_repository(service) == wanted)
+        .filter(|service| {
+            runtime
+                .service_descriptor(service)
+                .is_some_and(|descriptor| {
+                    descriptor.credentials.verification_inputs == requested_inputs
+                })
+        })
         .cloned()
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         return Err(ProviderError::deny(
             ReasonCode::InputInvalid,
-            if wanted {
-                "no consuming service the owner can verify through takes a repository"
-            } else {
-                "verification through this connection requires service and repository"
-            },
+            "the owner's eligible services require different verification inputs",
         ));
     }
     Ok(candidates)
@@ -637,11 +641,15 @@ pub(super) async fn verify_connection_credential(
     let input = CredentialVerificationInput {
         repository: body.repository.clone(),
     };
-    // Gateways check their inputs, including the owner's repo.fetch policy
-    // on the repository, before any secret is read.
+    // Scoped probes check the owner's grant before reading the secret.
+    let project_key = body.project_key.as_deref();
     let mut inputs = Vec::with_capacity(candidates.len());
     for service in &candidates {
-        let checked = if runtime.command_provider(service).is_some() {
+        let checked = if let Some(project_key) = project_key {
+            runtime
+                .preflight_project_credential_verification(service, &admitted.owner, project_key)
+                .map(|()| input.clone())
+        } else if runtime.command_provider(service).is_some() {
             Ok(input.clone())
         } else {
             runtime.preflight_execution_credential_verification(
@@ -657,6 +665,9 @@ pub(super) async fn verify_connection_credential(
                     .await;
             }
         }
+    }
+    if let (Some(Value::Object(object)), Some(project_key)) = (target.as_mut(), project_key) {
+        object.insert("projectKey".to_string(), json!(project_key));
     }
     let Some(key_ring) = runtime.credential_key_ring().cloned() else {
         return management_context_error_response(
@@ -716,7 +727,18 @@ pub(super) async fn verify_connection_credential(
         // A command import receives the credential's plaintext on its
         // stdin, so core rereads exactly the material resolved here rather
         // than taking it from the opaque credential.
-        outcome = if command {
+        outcome = if let Some(project_key) = project_key {
+            runtime
+                .verify_project_credential(
+                    service,
+                    &candidate.credential,
+                    &admitted.owner,
+                    project_key,
+                    correlation.clone(),
+                )
+                .await
+                .map(Some)
+        } else if command {
             runtime
                 .verify_command_credential(
                     service,
@@ -928,13 +950,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn verify_body_accepts_service_and_repository_only() {
+    fn verify_body_accepts_project_keys_and_repositories() {
         let body = connection_verify_body(Bytes::from_static(
             br#"{"service":"gitlab_git","repository":"team/project"}"#,
         ))
         .unwrap();
         assert_eq!(body.service.as_deref(), Some("gitlab_git"));
         assert_eq!(body.repository.as_deref(), Some("team/project"));
+        let body = connection_verify_body(Bytes::from_static(
+            br#"{"service":"sonarqube","projectKey":"Payments:API"}"#,
+        ))
+        .unwrap();
+        assert_eq!(body.service.as_deref(), Some("sonarqube"));
+        assert_eq!(body.project_key.as_deref(), Some("Payments:API"));
         assert!(connection_verify_body(Bytes::from_static(b"  ")).is_ok());
         assert!(connection_verify_body(Bytes::from_static(br#"{"name":"default"}"#)).is_err());
     }

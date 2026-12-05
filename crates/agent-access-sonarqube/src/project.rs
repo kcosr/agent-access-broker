@@ -1,7 +1,9 @@
 use crate::SERVICE;
 use crate::actions::{ProjectRef, is_branch_name, is_pull_request_key};
 use crate::upstream::{ReadStage, SonarOperation, protocol_failure, scope_unresolved};
-use agent_access_provider::{ProviderError, ProviderResult};
+use agent_access_provider::{
+    ProviderCredentialVerification, ProviderError, ProviderResult, ReasonCode,
+};
 use chrono::DateTime;
 use serde_json::{Map, Value, json};
 
@@ -76,6 +78,23 @@ pub(crate) async fn verify_project<'a>(
         .map(|response| response.into_value())
 }
 
+pub(crate) async fn verify_credential_access(
+    operation: &SonarOperation<'_>,
+    project_key: &str,
+) -> Result<ProviderCredentialVerification, ProviderError> {
+    let response = operation
+        .get(
+            ReadStage::ProjectProof,
+            &[("component", project_key)],
+            |body| require_private_project(body, project_key),
+        )
+        .await?;
+    Ok(response.into_credential_verification(json!({
+        "projectKey": project_key,
+        "egressProxy": operation.egress_route().audit_value(),
+    })))
+}
+
 pub(crate) async fn view_project(
     operation: &SonarOperation<'_>,
     project_key: &str,
@@ -145,6 +164,20 @@ fn classify_project<'input, 'body>(
     ))
 }
 
+fn require_private_project(body: &Value, project_key: &str) -> Result<(), ProviderError> {
+    let (_, component) = classify_project(body, project_key, ProjectRef::Main)?;
+    match component.get("visibility").and_then(Value::as_str) {
+        Some("private") => Ok(()),
+        Some("public") => Err(ProviderError::deny(
+            ReasonCode::InputInvalid,
+            "Choose a private SonarQube project to verify access",
+        )),
+        _ => Err(protocol_failure(
+            "SonarQube returned invalid project visibility",
+        )),
+    }
+}
+
 fn project_result(body: &Value, project_key: &str) -> Result<ProviderResult, ProviderError> {
     let (_, component) = classify_project(body, project_key, ProjectRef::Main)?;
     let protocol = || protocol_failure("SonarQube returned an invalid project response");
@@ -173,7 +206,7 @@ pub(crate) fn is_sonar_datetime(date: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_access_provider::ReasonCode;
+    use agent_access_provider::Decision;
 
     #[test]
     fn projects_only_the_authorized_main_project_fields() {
@@ -182,6 +215,7 @@ mod tests {
             "qualifier": "TRK",
             "name": "Payments",
             "analysisDate": "2026-12-04T14:52:00+0000",
+            "visibility": "public",
             "description": "private text",
         }, "ancestors": []});
         assert_eq!(
@@ -198,6 +232,37 @@ mod tests {
             project_result(&body, "Payments:API").unwrap().result,
             json!({"projectKey": "Payments:API", "name": "Payments"}),
         );
+    }
+
+    #[test]
+    fn credential_verification_requires_a_private_main_project() {
+        let mut body = json!({"component": {"key": "p", "qualifier": "TRK"}});
+        let error = require_private_project(&body, "p").unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+        assert_eq!(error.decision(), Decision::Error);
+
+        for visibility in [json!("unknown"), Value::Null, json!(true)] {
+            body["component"]["visibility"] = visibility;
+            let error = require_private_project(&body, "p").unwrap_err();
+            assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+            assert_eq!(error.decision(), Decision::Error);
+        }
+
+        body["component"]["visibility"] = json!("public");
+        let error = require_private_project(&body, "p").unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+        assert_eq!(error.decision(), Decision::Deny);
+        assert_eq!(
+            require_private_project(&body, "other"),
+            Err(scope_unresolved())
+        );
+
+        body["component"]["visibility"] = json!("private");
+        assert_eq!(require_private_project(&body, "p"), Ok(()));
+        body["ancestors"] = json!([]);
+        assert_eq!(require_private_project(&body, "p"), Ok(()));
+        body["component"]["pullRequest"] = json!("1");
+        assert_eq!(require_private_project(&body, "p"), Err(scope_unresolved()));
     }
 
     #[test]

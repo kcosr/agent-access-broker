@@ -252,6 +252,7 @@ function verifyInit(input: CredentialVerificationInput = {}): RequestInit {
   const body: CredentialVerificationInput = {};
   if (input.service) body.service = input.service;
   if (input.repository) body.repository = input.repository;
+  if (input.projectKey) body.projectKey = input.projectKey;
   return { method: "POST", body: JSON.stringify(body) };
 }
 
