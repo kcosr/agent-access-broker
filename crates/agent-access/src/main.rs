@@ -2215,6 +2215,27 @@ enum JiraIssueCommand {
         issue_type_id: String,
         #[arg(long)]
         summary: String,
+        /// Priority ID from create-field metadata.
+        #[arg(long)]
+        priority_id: Option<String>,
+        /// Label for the new issue. Repeat for multiple labels.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Atlassian account ID of the assignee.
+        #[arg(long)]
+        assignee_account_id: Option<String>,
+        /// Due date in YYYY-MM-DD format.
+        #[arg(long)]
+        due_date: Option<String>,
+        /// Component ID from create-field metadata. Repeat for multiple components.
+        #[arg(long = "component-id")]
+        component_ids: Vec<String>,
+        /// Affected version ID from create-field metadata. Repeat for multiple versions.
+        #[arg(long = "affected-version-id")]
+        affected_version_ids: Vec<String>,
+        /// Fix version ID from create-field metadata. Repeat for multiple versions.
+        #[arg(long = "fix-version-id")]
+        fix_version_ids: Vec<String>,
         #[arg(long, group = "content_source", requires = "content_format")]
         content: Option<String>,
         #[arg(
@@ -15201,6 +15222,13 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 project,
                 issue_type_id,
                 summary,
+                priority_id,
+                labels,
+                assignee_account_id,
+                due_date,
+                component_ids,
+                affected_version_ids,
+                fix_version_ids,
                 content,
                 content_file,
                 content_format,
@@ -15211,6 +15239,13 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 inputs.insert("project".to_string(), serde_json::json!(project));
                 inputs.insert("issueTypeId".to_string(), serde_json::json!(issue_type_id));
                 inputs.insert("summary".to_string(), serde_json::json!(summary));
+                insert_optional_json_string(&mut inputs, "priorityId", priority_id);
+                insert_optional_json_array(&mut inputs, "labels", labels);
+                insert_optional_json_string(&mut inputs, "assigneeAccountId", assignee_account_id);
+                insert_optional_json_string(&mut inputs, "dueDate", due_date);
+                insert_optional_json_array(&mut inputs, "componentIds", component_ids);
+                insert_optional_json_array(&mut inputs, "affectedVersionIds", affected_version_ids);
+                insert_optional_json_array(&mut inputs, "fixVersionIds", fix_version_ids);
                 require_cli_input(insert_jira_content_inputs(
                     &mut inputs,
                     content.as_deref(),

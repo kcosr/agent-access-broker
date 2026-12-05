@@ -14,6 +14,18 @@ const CREATE_ROUTE: &str = "/rest/api/3/issue";
 const ISSUE_ROUTE: &str = "/rest/api/3/issue/12001";
 const FIELD_ID: &str = "customfield_10421";
 const OPTION_ID: &str = "10114";
+const ASSIGNEE: &str = "712020:12345678-1234-1234-1234-123456789abc";
+const LABEL: &str = "fixture-triage";
+const DUE_DATE: &str = "2028-02-29";
+const STANDARD_FIELD_IDS: [&str; 7] = [
+    "priority",
+    "labels",
+    "assignee",
+    "duedate",
+    "components",
+    "versions",
+    "fixVersions",
+];
 const SENTINEL: &str = "sensitive Jira fixture detail";
 const SERVICE_AUTH: &str = "Basic c2VydmljZUBleGFtcGxlLmNvbTp0b2tlbg==";
 
@@ -85,6 +97,22 @@ impl Fixture {
             .await;
     }
 
+    async fn created_issue(&self, fields: Value) {
+        self.create(
+            ResponseTemplate::new(201).set_body_json(json!({"id": "12001", "key": "PROJ-1"})),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE_ROUTE))
+            .and(header("Authorization", SERVICE_AUTH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12001", "key": "PROJ-1", "fields": fields
+            })))
+            .expect(1)
+            .mount(&self.api)
+            .await;
+    }
+
     async fn invoke(&self, action: &str, inputs: Value) -> Result<ProviderResult, ProviderError> {
         self.provider
             .invoke_checked(invocation(action, inputs, "PROJ"))
@@ -92,8 +120,13 @@ impl Fixture {
     }
 
     async fn create_preflight(&self) {
+        self.create_preflight_with_fields(vec![select_field()])
+            .await;
+    }
+
+    async fn create_preflight_with_fields(&self, fields: Vec<Value>) {
         self.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
-        self.fields(0, 50, fields_response(0, 50, 1, vec![select_field()]))
+        self.fields(0, 50, fields_response(0, 50, fields.len() as u32, fields))
             .await;
         self.project(PROJECT_ID_ROUTE, "10001", "PROJ").await;
     }
@@ -143,6 +176,44 @@ fn summary_field() -> Value {
         "fieldId": "summary", "key": "summary", "name": "Summary",
         "required": true, "operations": ["set"], "schema": {"type": "string", "system": "summary"}
     })
+}
+
+fn system_field(id: &str, field_type: &str, items: Option<&str>) -> Value {
+    let mut field = json!({
+        "fieldId": id, "key": id, "name": id, "required": false, "operations": ["set"],
+        "schema": {"type": field_type, "system": id}
+    });
+    if let Some(items) = items {
+        field["schema"]["items"] = json!(items);
+    }
+    field
+}
+
+fn standard_fields() -> Vec<Value> {
+    let mut priority = system_field("priority", "priority", None);
+    priority["allowedValues"] = json!([{"id": "301", "name": "High", "self": SENTINEL}]);
+    let mut components = system_field("components", "array", Some("component"));
+    components["allowedValues"] = json!(
+        (61001..=61021)
+            .map(|id| json!({"id": id.to_string(), "name": format!("Component {id}")}))
+            .collect::<Vec<_>>()
+    );
+    let mut affected = system_field("versions", "array", Some("version"));
+    affected["allowedValues"] = json!([
+        {"id": "72001", "name": "Archived", "archived": true},
+        {"id": "72002", "name": "Released", "archived": false, "released": true}
+    ]);
+    let mut fixes = system_field("fixVersions", "array", Some("version"));
+    fixes["allowedValues"] = json!([{"id": "73001", "name": "Next"}]);
+    vec![
+        priority,
+        system_field("labels", "array", Some("string")),
+        system_field("assignee", "user", None),
+        system_field("duedate", "date", None),
+        components,
+        affected,
+        fixes,
+    ]
 }
 
 fn fields_response(start: u32, size: u32, total: u32, fields: Vec<Value>) -> ResponseTemplate {
@@ -268,12 +339,62 @@ async fn create_field_metadata_rejects_missing_invalid_and_oversized_pages() {
 }
 
 #[tokio::test]
-async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids() {
+async fn standard_create_metadata_projects_native_types_and_enabled_choices() {
     let fixture = Fixture::new(4096).await;
     fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
     fixture.project(PROJECT_ID_ROUTE, "10001", "PROJ").await;
+    let fields = standard_fields();
     fixture
-        .fields(0, 50, fields_response(0, 1, 2, vec![summary_field()]))
+        .fields(0, 20, fields_response(0, 20, 7, fields))
+        .await;
+    let response = fixture.invoke(READ, read_inputs()).await.unwrap();
+    let fields = response.result["fields"].as_array().unwrap();
+    let expected = [
+        ("priority", "priorityId"),
+        ("labels", "labels"),
+        ("user", "assigneeAccountId"),
+        ("date", "dueDate"),
+        ("component", "componentIds"),
+        ("version", "affectedVersionIds"),
+        ("version", "fixVersionIds"),
+    ];
+    assert_eq!(fields.len(), expected.len());
+    for ((field, id), (kind, input)) in fields.iter().zip(STANDARD_FIELD_IDS).zip(expected) {
+        assert_eq!(field["id"], id);
+        assert_eq!(field["type"], kind);
+        assert_eq!(field["brokerInput"], input);
+    }
+    assert_eq!(fields[0]["optionsStatus"], "complete");
+    assert_eq!(
+        fields[0]["options"],
+        json!([{"id": "301", "label": "High"}])
+    );
+    assert!(fields[2].get("options").is_none());
+    assert_eq!(fields[4]["optionsStatus"], "truncated");
+    let components = fields[4]["options"].as_array().unwrap();
+    assert_eq!(components.len(), 20);
+    assert_eq!(components[19]["id"], "61020");
+    assert_eq!(fields[5]["optionsStatus"], "complete");
+    assert_eq!(
+        fields[5]["options"],
+        json!([{"id": "72002", "label": "Released"}])
+    );
+    assert_eq!(
+        fields[6]["options"],
+        json!([{"id": "73001", "label": "Next"}])
+    );
+    assert!(!response.result.to_string().contains(SENTINEL));
+}
+
+#[tokio::test]
+async fn mixed_create_uses_full_choice_lists_and_one_post_to_the_confirmed_project() {
+    let fixture = Fixture::new(4096).await;
+    fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+    fixture.project(PROJECT_ID_ROUTE, "10001", "PROJ").await;
+    let mut first_page = standard_fields();
+    first_page.push(summary_field());
+    fixture
+        .fields(0, 50, fields_response(0, 8, 9, first_page))
         .await;
     let mut select = select_field();
     select["allowedValues"] = json!(
@@ -282,39 +403,43 @@ async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids(
             .collect::<Vec<_>>()
     );
     fixture
-        .fields(1, 50, fields_response(1, 1, 2, vec![select]))
+        .fields(8, 50, fields_response(8, 1, 9, vec![select]))
         .await;
     fixture
-        .create(ResponseTemplate::new(201).set_body_json(json!({"id": "12001", "key": "PROJ-1"})))
+        .created_issue(json!({
+            "project": {"id": "10001", "key": "PROJ"}, "summary": "Check rollout",
+            FIELD_ID: {"id": "10134", "value": SENTINEL}
+        }))
         .await;
-    Mock::given(method("GET"))
-        .and(path(ISSUE_ROUTE))
-        .and(header("Authorization", SERVICE_AUTH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "12001", "key": "PROJ-1",
-            "fields": {
-                "project": {"id": "10001", "key": "PROJ"}, "summary": "Check rollout",
-                FIELD_ID: {"id": "10134", "value": SENTINEL}
-            }
-        })))
-        .expect(1)
-        .mount(&fixture.api)
-        .await;
-
-    let response = fixture
-        .invoke(CREATE, create_inputs("10134"))
-        .await
-        .unwrap();
+    let mut inputs = create_inputs("10134");
+    inputs["priorityId"] = json!("301");
+    inputs["labels"] = json!([LABEL, "release"]);
+    inputs["assigneeAccountId"] = json!(ASSIGNEE);
+    inputs["dueDate"] = json!(DUE_DATE);
+    inputs["componentIds"] = json!(["61021", "61001"]);
+    inputs["affectedVersionIds"] = json!(["72002"]);
+    inputs["fixVersionIds"] = json!(["73001"]);
+    let response = fixture.invoke(CREATE, inputs).await.unwrap();
     assert_eq!(response.result["operation"], CREATE);
     assert_eq!(response.result["issue"]["id"], "12001");
     assert_eq!(response.result["issue"]["key"], "PROJ-1");
     assert_eq!(response.result["customFieldIds"], json!([FIELD_ID]));
     assert_eq!(
+        response.result["standardFieldIds"],
+        json!(STANDARD_FIELD_IDS)
+    );
+    assert_eq!(
         response.presentation_recovery_receipt,
         Some(MutationReceipt::applied())
     );
     assert!(!response.result.to_string().contains(SENTINEL));
-    assert!(!format!("{:?}", response.audit).contains("10134"));
+    let audit = response.audit.as_ref().unwrap();
+    assert_eq!(audit["standardFieldIds"], json!(STANDARD_FIELD_IDS));
+    assert_eq!(audit["standardFieldCount"], 7);
+    let audit_text = audit.to_string();
+    for private in [ASSIGNEE, LABEL, DUE_DATE, "61021", "10134", SENTINEL] {
+        assert!(!audit_text.contains(private), "{audit_text}");
+    }
     let requests = fixture.requests().await;
     assert_eq!(
         requests
@@ -331,13 +456,186 @@ async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids(
         ],
     );
     assert_eq!(requests[4].method.as_str(), "POST");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method.as_str() == "POST")
+            .count(),
+        1
+    );
     assert!(requests[4].url.query().is_none());
     assert_eq!(
         serde_json::from_slice::<Value>(&requests[4].body).unwrap(),
         json!({"fields": {
             "project": {"id": "10001"}, "issuetype": {"id": "10003"},
-            "summary": "Check rollout", FIELD_ID: {"id": "10134"}
+            "summary": "Check rollout",
+            "priority": {"id": "301"}, "labels": [LABEL, "release"],
+            "assignee": {"id": ASSIGNEE}, "duedate": DUE_DATE,
+            "components": [{"id": "61021"}, {"id": "61001"}],
+            "versions": [{"id": "72002"}], "fixVersions": [{"id": "73001"}],
+            FIELD_ID: {"id": "10134"}
         }})
+    );
+}
+
+#[tokio::test]
+async fn standard_only_create_uses_preflight_with_an_empty_custom_allowlist() {
+    let fixture = Fixture::with_custom_fields(4096, json!({})).await;
+    fixture
+        .create_preflight_with_fields(vec![system_field("assignee", "user", None)])
+        .await;
+    fixture
+        .created_issue(json!({
+            "project": {"id": "10001", "key": "PROJ"}, "summary": "Check rollout"
+        }))
+        .await;
+    let mut inputs = ordinary_create_inputs();
+    inputs["assigneeAccountId"] = json!(ASSIGNEE);
+    let response = fixture.invoke(CREATE, inputs).await.unwrap();
+    assert_eq!(response.result["standardFieldIds"], json!(["assignee"]));
+    assert!(response.result.get("customFieldIds").is_none());
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 5);
+    let post = &requests[3];
+    assert_eq!(post.method.as_str(), "POST");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&post.body).unwrap(),
+        json!({"fields": {
+            "project": {"id": "10001"}, "issuetype": {"id": "10003"},
+            "summary": "Check rollout", "assignee": {"id": ASSIGNEE}
+        }})
+    );
+}
+
+#[tokio::test]
+async fn malformed_standard_create_inputs_fail_before_contacting_jira() {
+    let fixture = Fixture::new(4096).await;
+    for (key, value) in [
+        ("priorityId", json!(SENTINEL)),
+        ("priorityId", json!("01")),
+        ("priorityId", json!(301)),
+        ("labels", Value::Null),
+        ("labels", json!([])),
+        ("labels", json!([SENTINEL])),
+        ("labels", json!(["duplicate", "duplicate"])),
+        ("labels", json!(["é".repeat(128)])),
+        ("assigneeAccountId", json!("-1")),
+        ("assigneeAccountId", json!("person@example.com")),
+        ("dueDate", json!("2027-02-29")),
+        ("dueDate", json!("0000-01-01")),
+        ("dueDate", json!(SENTINEL)),
+        ("componentIds", json!([])),
+        ("componentIds", json!(["61001", "61001"])),
+        ("affectedVersionIds", json!(["0"])),
+        (
+            "fixVersionIds",
+            json!((73001..=73021).map(|id| id.to_string()).collect::<Vec<_>>()),
+        ),
+    ] {
+        let mut inputs = ordinary_create_inputs();
+        inputs[key] = value;
+        let error = fixture.invoke(CREATE, inputs).await.unwrap_err();
+        assert_eq!(
+            error.reason_code(),
+            ReasonCode::InputInvalid,
+            "{key}: {error:?}"
+        );
+        assert!(error.result.is_none());
+        assert!(!format!("{error:?}").contains(SENTINEL));
+    }
+    assert!(fixture.requests().await.is_empty());
+}
+
+#[tokio::test]
+async fn standard_create_preflight_requires_matching_schema_set_and_observed_options() {
+    let mut priority = system_field("priority", "priority", None);
+    priority["allowedValues"] = json!([{"id": "301", "name": "High"}]);
+    let mut wrong_key = priority.clone();
+    wrong_key["key"] = json!("other");
+    let mut wrong_system = priority.clone();
+    wrong_system["schema"]["system"] = json!("other");
+    let mut wrong_type = priority.clone();
+    wrong_type["schema"]["type"] = json!("string");
+    let mut no_set = priority.clone();
+    no_set["operations"] = json!(["add"]);
+    let mut duplicate_choices = priority.clone();
+    duplicate_choices["allowedValues"] = json!([
+        {"id": "301", "name": SENTINEL}, {"id": "301", "name": "High"}
+    ]);
+    let mut unreadable_choice = priority.clone();
+    unreadable_choice["allowedValues"] = json!([{"id": "301", "value": SENTINEL}]);
+    let mut archived = system_field("versions", "array", Some("version"));
+    archived["allowedValues"] = json!([{"id": "72001", "name": "Archived", "archived": true}]);
+    let mut invalid_archive_flag = archived.clone();
+    invalid_archive_flag["allowedValues"][0]["archived"] = json!("false");
+
+    for (field, key, value) in [
+        (wrong_key, "priorityId", json!("301")),
+        (wrong_system, "priorityId", json!("301")),
+        (wrong_type, "priorityId", json!("301")),
+        (no_set, "priorityId", json!("301")),
+        (
+            system_field("priority", "priority", None),
+            "priorityId",
+            json!("301"),
+        ),
+        (duplicate_choices, "priorityId", json!("301")),
+        (unreadable_choice, "priorityId", json!("301")),
+        (priority, "priorityId", json!("302")),
+        (archived, "affectedVersionIds", json!(["72001"])),
+        (invalid_archive_flag, "affectedVersionIds", json!(["72001"])),
+    ] {
+        let fixture = Fixture::new(4096).await;
+        fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+        fixture
+            .fields(0, 50, fields_response(0, 50, 1, vec![field]))
+            .await;
+        let mut inputs = ordinary_create_inputs();
+        inputs[key] = value;
+        let error = fixture.invoke(CREATE, inputs).await.unwrap_err();
+        assert_eq!(
+            error.reason_code(),
+            ReasonCode::InputInvalid,
+            "{key}: {error:?}"
+        );
+        assert!(error.result.is_none());
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method.as_str() == "GET")
+        );
+    }
+}
+
+#[tokio::test]
+async fn standard_create_does_not_post_when_metadata_exceeds_the_response_cap() {
+    let fixture = Fixture::new(1024).await;
+    fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+    let mut priority = system_field("priority", "priority", None);
+    priority["allowedValues"] = json!([{"id": "301", "name": SENTINEL.repeat(100)}]);
+    fixture
+        .fields(0, 50, fields_response(0, 50, 1, vec![priority]))
+        .await;
+    let mut inputs = ordinary_create_inputs();
+    inputs["priorityId"] = json!("301");
+    let error = fixture.invoke(CREATE, inputs).await.unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+    assert!(
+        error
+            .message
+            .contains("response exceeded the configured byte cap")
+    );
+    assert!(error.result.is_none());
+    assert!(!format!("{error:?}").contains(SENTINEL));
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "GET")
     );
 }
 
@@ -366,6 +664,7 @@ async fn ordinary_issue_create_omits_custom_fields_and_metadata_preflight() {
     assert_eq!(response.result["operation"], CREATE);
     assert_eq!(response.result["issue"]["id"], "12001");
     assert!(response.result.get("customFieldIds").is_none());
+    assert!(response.result.get("standardFieldIds").is_none());
     let requests = fixture.requests().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].method.as_str(), "POST");
@@ -516,13 +815,14 @@ async fn create_field_preflight_refuses_invalid_or_incomplete_metadata() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_field_post_rejections_report_safe_keys_without_reflecting_values() {
-    let reflected = format!("{SENTINEL} {OPTION_ID}");
+    let reflected = format!("{SENTINEL} {OPTION_ID} {ASSIGNEE}");
     for (status, response, expect_names) in [
         (
             400,
             ResponseTemplate::new(400).set_body_json(json!({"errors": {
                 "summary": reflected, "description": reflected, FIELD_ID: reflected,
-                "customfield_10422": reflected, SENTINEL: reflected
+                "customfield_10422": reflected, "priority": reflected, "assignee": reflected,
+                SENTINEL: reflected
             }})),
             true,
         ),
@@ -530,7 +830,7 @@ async fn create_field_post_rejections_report_safe_keys_without_reflecting_values
             422,
             ResponseTemplate::new(422).set_body_json(json!({"errors": {
                 "summary": reflected, "description": reflected, FIELD_ID: reflected,
-                "customfield_10422": reflected
+                "customfield_10422": reflected, "priority": reflected, "assignee": reflected
             }})),
             true,
         ),
@@ -551,31 +851,41 @@ async fn create_field_post_rejections_report_safe_keys_without_reflecting_values
         ),
     ] {
         let fixture = Fixture::new(1024).await;
-        fixture.create_preflight().await;
+        let mut priority = system_field("priority", "priority", None);
+        priority["allowedValues"] = json!([{"id": "301", "name": "High"}]);
+        fixture
+            .create_preflight_with_fields(vec![select_field(), priority])
+            .await;
         fixture.create(response).await;
+        let mut inputs = create_inputs(OPTION_ID);
+        inputs["priorityId"] = json!("301");
         let capture = install_trace_capture().start();
         let error = capture
             .run(agent_access_provider::host::with_provider_context(
                 CorrelationContext::for_tests(),
                 "jira".to_string(),
                 CREATE.to_string(),
-                in_invocation_hook(
-                    "jira",
-                    CREATE,
-                    fixture.invoke(CREATE, create_inputs(OPTION_ID)),
-                ),
+                in_invocation_hook("jira", CREATE, fixture.invoke(CREATE, inputs)),
             ))
             .await
             .unwrap_err();
         assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
         assert_eq!(error.upstream_status, Some(status));
         assert!(error.result.is_none());
-        for field in ["summary", "description", FIELD_ID, "customfield_10422"] {
+        for field in [
+            "summary",
+            "description",
+            FIELD_ID,
+            "customfield_10422",
+            "priority",
+            "assignee",
+        ] {
             assert_eq!(error.message.contains(field), expect_names, "{error:?}");
         }
         let diagnostic = format!("{error:?}");
         assert!(!diagnostic.contains(OPTION_ID));
         assert!(!diagnostic.contains(SENTINEL));
+        assert!(!diagnostic.contains(ASSIGNEE));
         let events = capture.take_upstream_requests();
         let writes = events
             .iter()
@@ -588,6 +898,7 @@ async fn create_field_post_rejections_report_safe_keys_without_reflecting_values
         let traces = serde_json::to_string(&events).unwrap();
         assert!(!traces.contains(OPTION_ID));
         assert!(!traces.contains(SENTINEL));
+        assert!(!traces.contains(ASSIGNEE));
         let requests = fixture.requests().await;
         assert_eq!(requests.len(), 4);
         assert_eq!(requests[3].method.as_str(), "POST");

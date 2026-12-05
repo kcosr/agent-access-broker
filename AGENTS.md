@@ -1275,7 +1275,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `backend.rs` wire seam and HTTP client, `custom_fields.rs` issue-view custom-field projection and validation,
   `custom_field.rs` acknowledgement-only writes to one operator-allowlisted custom field,
   `create_fields.rs` project-and-type metadata discovery and typed create with
-  approved custom fields,
+  standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
   `issue_view_context.rs` standard context and guarded hierarchy projection,
   `jql.rs` search and JQL parser, `config.rs`, `present.rs`). Detailed context,
