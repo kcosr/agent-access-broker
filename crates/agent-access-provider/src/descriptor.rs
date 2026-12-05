@@ -262,7 +262,12 @@ impl CredentialDescriptor {
     }
 
     /// Verifies a stored credential against an exact `controller` and `job`.
-    /// At least one `per_user` action must use `scope`.
+    /// At least one `per_user` action must use `scope`, whose resource type
+    /// must accept `controller/job` as an exact target. The host dispatches a
+    /// probe only for a configured controller alias matching
+    /// `^[a-z][a-z0-9_-]{0,62}$` that
+    /// [`Provider::resource_roots`](crate::Provider::resource_roots) returns
+    /// for that resource type.
     pub fn with_job_verification(mut self, scope: &'static str) -> Self {
         self.verification_supported = true;
         self.verification_inputs = JOB_VERIFICATION_INPUTS.to_vec();

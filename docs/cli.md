@@ -666,7 +666,8 @@ literal or alternate token sources").
   `POST /v1/credentials/connections/{connection}/verify`. Use
   `--verify-service` to select a consumer and supply its required scope
   with `--verify-repository`, `--verify-project-key`, or the pair
-  `--verify-controller` and `--verify-job`.
+  `--verify-controller` and `--verify-job`. A failed verification reports
+  an error after the new token has been saved.
 - `credentials delete <connection>` — `DELETE /v1/credentials/connections/{connection}`.
 - `credentials verify <connection> [--service <SERVICE>] [--repository <REPO> | --project-key <KEY> | --controller <ALIAS> --job <FULL-NAME>]` —
   `POST /v1/credentials/connections/{connection}/verify`, probing as you through
@@ -678,7 +679,7 @@ literal or alternate token sources").
   Use `--project-key <KEY>` for SonarQube, as in
   `credentials verify sonarqube --project-key payments-api`, to check Browse
   access on that granted private project. [SonarQube personal tokens](providers-sonarqube.md#personal-user-tokens)
-  Use `--controller <ALIAS> --job <FULL-NAME>` for CloudBees CI, as in
+  CloudBees CI requires `--controller <ALIAS> --job <FULL-NAME>`, as in
   `credentials verify cloudbees_ci --controller team-ci --job payments/build-api`,
   to check authentication and read access to the granted job.
   [CloudBees CI job verification](providers-cloudbees-ci.md#verify-job-access)

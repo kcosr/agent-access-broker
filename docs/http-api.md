@@ -1055,11 +1055,15 @@ for the owner, the route returns HTTP 403 `service_action_denied`.
 - `controller` and `job` select a native job verification consumer. For
   CloudBees CI, use
   `{"service": "cloudbees_ci", "controller": "team-ci", "job": "payments/build-api"}`.
+  CloudBees CI requires both fields on the owner and administrator routes.
+  An inputless check for this consumer returns HTTP 400 `input_invalid`.
+  An existing `local_verified` value reflects an earlier local check
+  until a new verification result is recorded or the token is replaced.
   The Broker validates the controller alias and exact Jenkins full name and
   authorizes the target against the credential owner's scoped `per_user`
-  policy. It then checks authenticated identity and exact job readability
-  on that controller with the saved Basic credential. Success reports
-  `upstream_verified` and returns verification metadata.
+  policy. It checks authenticated identity and then exact job readability on
+  that controller using the same saved Basic credential for both requests.
+  Success reports `upstream_verified` and returns verification metadata.
   [CloudBees CI job verification](providers-cloudbees-ci.md#verify-job-access)
 
 A SonarQube verification probe maps upstream HTTP 401 to
@@ -1073,9 +1077,10 @@ verification record.
 
 The CloudBees CI probe maps upstream HTTP 401 and valid unauthenticated or
 anonymous identity replies to `upstream_unauthorized`, and upstream HTTP
-403 to `upstream_forbidden`. These failures update the credential status,
-attempt timestamp, and error code. HTTP 404, a mismatched job, and invalid
-proof fail the check and preserve the previous credential verification record.
+403 to `upstream_forbidden`. The Broker returns HTTP 424 for these failures
+and records `verification_failed`, the attempt timestamp, and the error
+code. HTTP 404, a mismatched job, and invalid proof fail the check and preserve
+the previous credential verification record.
 
 The verified credential's response adds `probeService`, the consumer whose
 probe answered, or `null` for a local check.

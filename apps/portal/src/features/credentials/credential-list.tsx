@@ -730,14 +730,15 @@ function JobVerification({ service, controllers, onVerify }: {
   const runner = useActionRunner();
   const [controller, setController] = useState(controllers.length === 1 ? controllers[0] : "");
   const [job, setJob] = useState("");
-  const ready = controllers.includes(controller) && job.trim().length > 0;
+  const target = job.trim();
+  const ready = controllers.includes(controller) && target.length > 0;
   return (
     <DrawerSection title="Verify job access">
       <form
         className="wb-form-row"
         onSubmit={(event) => {
           event.preventDefault();
-          if (ready) void runner.run("verify", () => onVerify({ service, controller, job }));
+          if (ready) void runner.run("verify", () => onVerify({ service, controller, job: target }));
         }}
       >
         <Field label="Controller">

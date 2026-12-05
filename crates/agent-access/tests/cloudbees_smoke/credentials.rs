@@ -204,6 +204,28 @@ connection = "{CONNECTION}"
         response["result"].clone()
     }
 
+    async fn assert_recorded_failure(
+        &self,
+        saved: &Value,
+        (status, refused): (StatusCode, Value),
+        reason: &str,
+    ) {
+        assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{refused}");
+        assert_eq!(refused["reasonCode"], reason, "{refused}");
+        assert_eq!(refused["decision"], "error", "{refused}");
+        assert!(refused.get("result").is_none(), "{refused}");
+        assert!(!refused.to_string().contains(PRIVATE_UPSTREAM));
+        let stored = self.stored().await;
+        assert_eq!(stored["credentialId"], saved["credentialId"]);
+        assert_eq!(stored["verificationStatus"], "verification_failed");
+        assert!(
+            stored["lastVerificationAttemptAt"].as_str().is_some(),
+            "{stored}"
+        );
+        assert_eq!(stored["lastVerificationErrorCode"], reason);
+        assert!(stored["lastVerifiedAt"].is_null(), "{stored}");
+    }
+
     async fn verify(
         &self,
         caller: &str,
@@ -418,6 +440,20 @@ async fn verifies_job_with_the_owners_token_and_grants_on_both_management_routes
         (
             &fixture.owner,
             VERIFY_PATH,
+            verify_inputs("Team-CI", OWNER_JOB),
+            StatusCode::BAD_REQUEST,
+            "input_invalid",
+        ),
+        (
+            &fixture.owner,
+            VERIFY_PATH,
+            verify_inputs(CONTROLLER, "payments//build-api"),
+            StatusCode::BAD_REQUEST,
+            "input_invalid",
+        ),
+        (
+            &fixture.owner,
+            VERIFY_PATH,
             verify_inputs(CONTROLLER, EXCLUDED_JOB),
             StatusCode::FORBIDDEN,
             "service_action_denied",
@@ -557,26 +593,43 @@ async fn records_authentication_and_access_failures_but_preserves_an_inconclusiv
 
     for (upstream, reason) in [(401, "upstream_unauthorized"), (403, "upstream_forbidden")] {
         let saved = fixture.save().await;
-        let (status, refused) = fixture
+        let refused = fixture
             .verify(
                 &fixture.owner,
                 VERIFY_PATH,
                 ResponseTemplate::new(upstream).set_body_string(PRIVATE_UPSTREAM),
             )
             .await;
-        assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{refused}");
-        assert_eq!(refused["reasonCode"], reason, "{refused}");
-        assert_eq!(refused["decision"], "error", "{refused}");
-        assert!(!refused.to_string().contains(PRIVATE_UPSTREAM));
-        let stored = fixture.stored().await;
-        assert_eq!(stored["credentialId"], saved["credentialId"]);
-        assert_eq!(stored["verificationStatus"], "verification_failed");
-        assert!(
-            stored["lastVerificationAttemptAt"].as_str().is_some(),
-            "{stored}"
-        );
-        assert_eq!(stored["lastVerificationErrorCode"], reason);
-        assert!(stored["lastVerifiedAt"].is_null(), "{stored}");
+        fixture
+            .assert_recorded_failure(&saved, refused, reason)
+            .await;
     }
+
+    let saved = fixture.save().await;
+    let before = fixture.requests().await.len();
+    let anonymous = upstream_get(WHO_PATH, "authenticated,anonymous")
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "authenticated": false,
+            "anonymous": true,
+            "name": PRIVATE_UPSTREAM
+        })))
+        .with_priority(1)
+        .mount_as_scoped(&fixture.server)
+        .await;
+    let refused = fixture
+        .request(
+            &fixture.owner,
+            Method::POST,
+            VERIFY_PATH,
+            Some(verify_inputs(CONTROLLER, OWNER_JOB)),
+        )
+        .await;
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), before + 1, "{refused:?}");
+    assert_upstream_get(&requests[before], WHO_PATH, "authenticated,anonymous");
+    fixture
+        .assert_recorded_failure(&saved, refused, "upstream_unauthorized")
+        .await;
+    drop(anonymous);
     fixture.stop().await;
 }

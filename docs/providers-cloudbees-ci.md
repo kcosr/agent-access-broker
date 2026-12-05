@@ -68,6 +68,15 @@ credential owner's applicable `per_user` grants. The CLI can run the same check.
 agent-access credentials verify cloudbees_ci --controller team-ci --job payments/build-api
 ```
 
+Both the owner and administrator verification routes require a configured
+controller alias and exact Jenkins job full name for CloudBees CI. An
+inputless check for this consumer returns HTTP 400 `input_invalid`. If
+you store and verify in one CLI command, pass `--verify-controller` and
+`--verify-job` with `credentials put --verify`. A failed follow-up check
+leaves the token saved. An existing **Local verified** status reflects an
+earlier local check until a new verification result is recorded or the
+token is replaced.
+
 The Broker authorizes the exact controller and job against an applicable
 scoped `per_user` grant before it reads the saved credential. It evaluates
 the owner's grants in their allowed execution contexts and applies each

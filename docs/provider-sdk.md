@@ -415,12 +415,12 @@ Declare a job probe with `.with_job_verification(scope)` and implement
 `Provider::verify_job_credential`. The declared scope must be scalar and
 referenced by at least one invocation action that accepts `per_user` credentials.
 Descriptor validation reserves the paired `["controller","job"]` inputs
-for this probe. The resource type must accept `controller/job` as an exact
-target. For controller choices in token credential management, expose each
-configured controller alias through `Provider::resource_roots` for that
-resource type and make the alias a valid namespace selector. The host
-projects the aliases reachable by the owner's grants in
-`credentialVerificationControllers`.
+for this probe. The scope's resource type must accept `controller/job` as
+an exact target. Return each configured controller alias from
+`Provider::resource_roots` for that resource type. The host requires an alias
+from this list that matches `^[a-z][a-z0-9_-]{0,62}$` before it dispatches
+a probe. To appear in `credentialVerificationControllers`, the alias must
+also be a valid namespace selector, and the owner's grants must reach it.
 
 Declare a token profile with `.profile(name, kind)`, or with
 `.with_profile(CredentialProfile::new(name, kind))` to add the options below.
@@ -1436,11 +1436,12 @@ record.
 `verify_job_credential(&ExecutionCredential, &str, &str, &CorrelationContext)`
 returns `Result<ProviderCredentialVerification, ProviderError>` for the
 native job probe. The string arguments are the controller alias and exact
-job name. The host validates the paired inputs and authorizes the combined
-target against an applicable `per_user` job grant for the credential's owner.
-Controller options are a discovery aid. The host checks the exact job
-before reading the stored credential and rechecks before dispatching the
-hook. Use read-only proof of authentication and access to the named job
+job name. The host validates the controller against the service-name grammar
+and the provider's `resource_roots` for the declared resource type, and
+authorizes the exact `controller/job` against an applicable `per_user`
+job grant for the credential's owner. It performs both checks before reading
+the stored credential and again before dispatching the hook. Use the selected
+credential for read-only proof of authentication and access to the named job,
 and keep the raw responses out of verification metadata and audit.
 [CloudBees CI example](providers-cloudbees-ci.md#verify-job-access)
 

@@ -295,7 +295,9 @@ All notable changes to this project are documented in this file.
 
 - **SDK:** Native providers can declare paired `controller` and `job`
   verification inputs with `CredentialDescriptor::with_job_verification` and
-  implement `Provider::verify_job_credential` for the probe.
+  implement `Provider::verify_job_credential` for the probe. Descriptor
+  validation reserves both inputs for providers that declare a job verification
+  scope.
   [Credential verification](docs/provider-sdk.md#credential-verification)
   ([#137](https://github.com/kcosr/agent-access-broker/pull/137))
 
@@ -766,6 +768,16 @@ All notable changes to this project are documented in this file.
   ([#85](https://github.com/kcosr/agent-access-broker/pull/85))
 
 ### Changed
+
+- **CloudBees CI verification requires a job target.** The `cloudbees_ci`
+  consumer now returns HTTP 400 `input_invalid` for an inputless check that
+  previously reported `local_verified`. Supply `--controller` and `--job`
+  to `credentials verify`, or `--verify-controller` and `--verify-job` to
+  `credentials put --verify`. A failed follow-up check leaves the new token
+  saved. Existing **Local verified** marks reflect prior local checks until
+  a new verification result is recorded or the token is replaced.
+  [Verify job access](docs/providers-cloudbees-ci.md#verify-job-access)
+  ([#137](https://github.com/kcosr/agent-access-broker/pull/137))
 
 - **Identity-token controls and usernames.** The identity-token Enabled switch
   is now labelled **Broker tools**: its invocation meaning and Read-only behavior

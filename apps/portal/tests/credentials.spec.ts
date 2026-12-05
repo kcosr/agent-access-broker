@@ -312,7 +312,7 @@ test("CloudBees saves offline and verifies an exact job on a selected controller
   await expect(controller.locator("option")).toHaveText(["Select a controller", "release-ci", "team-ci"]);
   const verify = check.getByRole("button", { name: "Verify job access", exact: true });
   const job = "payments/feature%2FBranch";
-  await check.getByRole("textbox", { name: "Job path", exact: true }).fill(job);
+  await check.getByRole("textbox", { name: "Job path", exact: true }).fill(`  ${job}  `);
   await expect(verify).toBeDisabled();
   await controller.selectOption("team-ci");
   await verify.click();
