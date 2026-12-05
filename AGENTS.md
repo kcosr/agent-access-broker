@@ -1099,6 +1099,9 @@ project issue-type discovery and its create workflow, and issue
 comment commands. Its custom-field module also checks the dedicated action
 grant, typed/generic writes and clears, omission and size denial on transport
 surfaces, projections, and audit omission of custom-field values.
+The `create_fields` smoke uses synthetic HTTP on the production Jira backend
+to exercise project identity, the CLI, send, both MCP transports, and read-only
+token admission for these separate actions.
 The ignored `real_jira_smoke` test is only for a live broker that has already
 been configured with real Jira credentials.
 
@@ -1111,6 +1114,8 @@ the individually named exact commands in `docs/testing.md`.
 The GitLab REST smoke is included in `cargo test`; it serves a stubbed GitLab
 backend as a provider fixture and drives typed `agent-access gitlab` read,
 mutation, repository, and CI commands.
+Its `trace_read` module covers separate trace-read and raw-download grants,
+CI job ownership, CLI and both MCP transports, and trace-free audit.
 
 The CloudBees CI smoke is included in `cargo test`; it runs an isolated
 broker against a stubbed controller and drives typed and JSON-send downloads,
@@ -1269,6 +1274,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `project_view.rs` authorized project details and searchable-field discovery,
   `backend.rs` wire seam and HTTP client, `custom_fields.rs` issue-view custom-field projection and validation,
   `custom_field.rs` acknowledgement-only writes to one operator-allowlisted custom field,
+  `create_fields.rs` project-and-type metadata discovery and typed create with
+  approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
   `issue_view_context.rs` standard context and guarded hierarchy projection,
   `jql.rs` search and JQL parser, `config.rs`, `present.rs`). Detailed context,
@@ -1282,6 +1289,12 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   and send exactly one fields entry. Jira owns type/context/editability rules.
   Return a value-free acknowledgement without reading the field. Preserve write
   uncertainty receipts; never audit field values or raw Jira validation errors.
+  Create with fields has its own empty-by-default allowlist, checked after
+  Broker authorization and before upstream requests. Use the selected
+  execution credential and confirmed numeric project ID for bounded preflight
+  and creation, with a project-key recheck by ID. Keep preflight denials free
+  of POSTs, known Jira rejects value-free, and unverified response IDs out of
+  safe reconciliation locators.
   Transition discovery and apply use the selected execution credential and the
   confirmed immutable issue ID. Apply rechecks its own credential's transition
   availability and destination; only resolution is a supported submitted field.
@@ -1319,10 +1332,14 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   pagination headers, and HTTP client, `access.rs` the credential each request
   presents: a static token, or delegated access pinned to the instance before
   every request with one 401 recovery per operation, `config.rs`,
-  `provisioning.rs`, `present.rs`) and the `gitlab` OAuth dialect (`oauth.rs`:
+  `provisioning.rs`, `present.rs`, `job_trace.rs` separately granted bounded
+  text tails, `backend/job_trace.rs` full-response framing and UTF-8 scan) and
+  the `gitlab` OAuth dialect (`oauth.rs`:
   one instance's target and `gitlab` audience, token-info scope evidence at
   code exchange, the account's linked sign-ins for `login_binding`, and token
-  revocation through `/oauth/revoke`).
+  revocation through `/oauth/revoke`). Trace reads recheck project and job
+  ownership and keep output and upstream scan budgets independent. Report a
+  tail after observing the response end. Keep trace text out of audit.
 - `crates/agent-access-atlassian`: a `native` module crate holding the
   `atlassian` OAuth dialect (`oauth.rs`: `auth.atlassian.com` consent with
   `audience=api.atlassian.com` and `prompt=consent`, JSON token requests,

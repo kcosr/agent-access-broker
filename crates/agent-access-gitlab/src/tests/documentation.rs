@@ -97,6 +97,7 @@ fn parse_documented_input(
         "branch.list" => parse_branch_list_inputs(inputs).map(|_| ()),
         "pipeline.list" => parse_pipeline_list_inputs(inputs).map(|_| ()),
         "job.trace.download" => parse_job_object_inputs(inputs).map(|_| ()),
+        "job.trace.read" => crate::job_trace::parse_inputs(inputs).map(|_| ()),
         "webhook.list" => parse_webhook_list_inputs(inputs, page_limit).map(|_| ()),
         "webhook.view" | "webhook.delete" => parse_webhook_object_inputs(inputs).map(|_| ()),
         "webhook.create" | "webhook.update" => {
@@ -177,7 +178,7 @@ fn documentation_examples_pass_real_parsers_with_configured_limits() {
             }
         }
         assert_eq!(
-            parsed, 62,
+            parsed, 63,
             "every non-search example must exercise its parser"
         );
     }
@@ -284,7 +285,7 @@ fn documentation_keys_exactly_cover_all_enabled_actions() {
         .into_iter()
         .map(|action| action.action)
         .collect();
-    assert_eq!(actions.len(), 110);
+    assert_eq!(actions.len(), 111);
     for (action, details) in &documentation {
         let command = details["typedCommand"].as_str().unwrap();
         assert!(

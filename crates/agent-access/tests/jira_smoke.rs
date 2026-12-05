@@ -1,5 +1,7 @@
 #[path = "jira_smoke/comment_bodies.rs"]
 mod comment_bodies;
+#[path = "jira_smoke/create_fields.rs"]
+mod create_fields;
 #[path = "jira_smoke/custom_field.rs"]
 mod custom_field;
 #[path = "common/jira_catalog.rs"]
@@ -10,6 +12,8 @@ mod list_mcp;
 mod project_listing;
 #[path = "jira_smoke/project_view.rs"]
 mod project_view;
+#[path = "common/provider_actions.rs"]
+mod provider_actions;
 #[path = "common/search_exclusions.rs"]
 mod search_access;
 #[path = "jira_smoke/search_exclusions.rs"]

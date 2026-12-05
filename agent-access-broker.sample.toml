@@ -866,6 +866,8 @@ dependency_inward = "is blocked by"
 # Empty by default; ordinary project/action grants remain required.
 # Each listed field permits any JSON value/clear Jira accepts and its field-specific effects.
 allowed_field_ids = [] # for example ["customfield_12345"]
+# Independently approved for issue.create.with_fields, with its own action grant.
+create_allowed_field_ids = [] # for example ["customfield_10421"]
 
 # Visibility restrictions are denied unless explicitly allowlisted.
 # [[providers.jira.comments.allowed_visibility]]
@@ -977,6 +979,7 @@ max_commit_actions = 25
 max_file_bytes = 10485760
 max_inline_text_bytes = 1048576 # file.view ceiling; caller default is 64 KiB
 max_raw_download_bytes = 104857600
+# max_log_scan_bytes = 16777216 # job.trace.read default, capped by the upstream response limit
 
 [providers.gitlab.search]
 max_results = 50

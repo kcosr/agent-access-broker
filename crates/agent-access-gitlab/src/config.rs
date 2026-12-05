@@ -66,6 +66,7 @@ pub struct GitlabContentConfig {
     pub max_inline_text_bytes: u64,
     #[serde(default = "default_gitlab_raw_download_max_bytes")]
     pub max_raw_download_bytes: u64,
+    pub max_log_scan_bytes: Option<u64>,
 }
 
 impl Default for GitlabContentConfig {
@@ -77,6 +78,7 @@ impl Default for GitlabContentConfig {
             max_file_bytes: default_gitlab_file_max_bytes(),
             max_inline_text_bytes: default_gitlab_inline_text_max_bytes(),
             max_raw_download_bytes: default_gitlab_raw_download_max_bytes(),
+            max_log_scan_bytes: None,
         }
     }
 }
@@ -120,7 +122,8 @@ pub static GITLAB_BACKEND: BackendRegistration = BackendRegistration::new(
     agent_access_provider::module_metadata!(),
     "gitlab",
     parse_backend_config::<GitlabProviderConfig>,
-);
+)
+.with_domain_reasons(&[&job_trace::SCAN_EXCEEDED]);
 
 impl BackendConfig for GitlabProviderConfig {
     fn kind(&self) -> &'static str {
@@ -241,6 +244,16 @@ impl BackendConfig for GitlabProviderConfig {
                     "providers.gitlab.content.max_raw_download_bytes must be less than or equal to limits.max_download_bytes"
                         .to_string(),
                 );
+        }
+        if self
+            .content
+            .max_log_scan_bytes
+            .is_some_and(|cap| cap == 0 || cap > context.limits.max_upstream_response_bytes)
+        {
+            errors.push(
+                "providers.gitlab.content.max_log_scan_bytes must be positive and no larger than limits.max_upstream_response_bytes"
+                    .to_string(),
+            );
         }
         validate_provider_upload_limit_relation(
             "gitlab",

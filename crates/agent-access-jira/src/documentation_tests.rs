@@ -116,6 +116,7 @@ fn parse_example(
         "issue.parent.set" => parse_issue_parent_set_inputs(inputs, config).map(|_| ()),
         "issue.dependency.add" => parse_issue_dependency_add_inputs(inputs, config).map(|_| ()),
         "issue_type.list" => parse_issue_type_list_inputs(inputs).map(|_| ()),
+        create_fields::LIST => create_fields::parse_list(inputs).map(|_| ()),
         "comment.list" => parse_comment_list_inputs(inputs, config).map(|_| ()),
         "comment.view" => parse_comment_view_inputs(action, inputs, config).map(|_| ()),
         "comment.add" => parse_comment_add_inputs(inputs, config).map(|_| ()),
@@ -218,11 +219,35 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 27);
+    assert_eq!(published.len(), 29);
     assert!(published.contains("issue.transition.list"));
     assert!(published.contains("issue.transition.apply"));
     assert_eq!(
         RESULT_SCHEMAS.actions(),
         published.iter().map(String::as_str).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn create_fields_template_matches_parser_and_separate_allowlist() {
+    let mut config = jira_config();
+    config.custom_fields.allowed_field_ids = vec!["customfield_10002".into()];
+    let initial = jira_descriptor(&config);
+    let action = initial.action(create_fields::CREATE).unwrap();
+    assert_eq!(
+        action.documentation.as_ref().unwrap()["allowedFieldIds"],
+        json!([])
+    );
+
+    config.custom_fields.create_allowed_field_ids = vec!["customfield_10001".into()];
+    let configured = jira_descriptor(&config);
+    let action = configured.action(create_fields::CREATE).unwrap();
+    let guidance = action.documentation.as_ref().unwrap();
+    assert_eq!(guidance["allowedFieldIds"], json!(["customfield_10001"]));
+    let mut inputs = guidance["inputTemplates"][0]["inputs"].clone();
+    inputs["project"] = json!("PROJ");
+    inputs["issueTypeId"] = json!("10003");
+    inputs["customFields"][0]["fieldId"] = json!("customfield_10001");
+    inputs["customFields"][0]["value"]["optionId"] = json!("10114");
+    create_fields::parse_create(&inputs, &config.content).unwrap();
 }

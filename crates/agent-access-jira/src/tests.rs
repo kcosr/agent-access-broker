@@ -9463,6 +9463,14 @@ fn jira_descriptor_declares_adf_attribution_for_content_writes() {
                 ),
             ),
             (
+                "issue.create.with_fields",
+                AttributionCapability::optional(
+                    AttributionVerb::Add,
+                    "description",
+                    AttributionRepresentation::Adf,
+                ),
+            ),
+            (
                 "issue.update",
                 AttributionCapability::optional(
                     AttributionVerb::Update,

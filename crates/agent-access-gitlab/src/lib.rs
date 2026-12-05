@@ -7,6 +7,7 @@ mod backend;
 mod config;
 mod documentation;
 mod file_reads;
+mod job_trace;
 mod oauth;
 mod present;
 mod provisioning;
@@ -748,6 +749,7 @@ impl Provider for GitlabProvider {
             "pipeline.cancel" => self.invoke_pipeline_cancel(request).await,
             "job.list" => self.invoke_job_list(request).await,
             "job.view" => self.invoke_job_view(request).await,
+            "job.trace.read" => self.invoke_job_trace_read(request).await,
             "job.trace.download" => self.invoke_job_trace_download(request).await,
             "job.retry" => self.invoke_job_retry(request).await,
             "job.cancel" => self.invoke_job_cancel(request).await,
@@ -7163,6 +7165,7 @@ pub fn gitlab_descriptor(config: &GitlabProviderConfig) -> ServiceDescriptor {
         )
         .audit_input("project", "Project")
         .audit_input("jobId", "Job ID"),
+        job_trace::read_action(),
         gitlab_read_action(
             "job.trace.download",
             "Download a bounded GitLab CI job trace as a raw stream",
@@ -9071,6 +9074,7 @@ fn project_locator_for_action(
         "merge_request.view" => {
             parse_merge_request_locator(inputs, config).map(|(project, _)| project)
         }
+        "job.trace.read" => job_trace::parse_inputs(inputs).map(|(project, _, _)| project),
         "issue.search"
         | "issue.create"
         | "issue.update"
@@ -14222,6 +14226,7 @@ impl PlainWrite {
             | GitlabBackendError::NotFound
             | GitlabBackendError::HttpStatus(_)
             | GitlabBackendError::RateLimited(_)
+            | GitlabBackendError::JobTraceScanExceeded { .. }
             | GitlabBackendError::Validation { .. } => gitlab_backend_error(error),
         }
     }
@@ -14296,6 +14301,10 @@ fn gitlab_backend_error(error: GitlabBackendError) -> ProviderError {
             ReasonCode::UpstreamProtocolFailed,
             "GitLab response exceeded the configured byte cap",
         ),
+        GitlabBackendError::JobTraceScanExceeded {
+            scanned_bytes,
+            max_scan_bytes,
+        } => job_trace::scan_exceeded(scanned_bytes, max_scan_bytes),
         GitlabBackendError::DraftPositionShapeInvalid => ProviderError::error(
             ReasonCode::UpstreamProtocolFailed,
             "GitLab response protocol error",

@@ -298,6 +298,18 @@
     ],
     "typedCommand": "Typed CLI wrapper: agent-access gitlab job trace [OPTIONS] <PROJECT> <JOB_ID>; run agent-access gitlab job trace --help for flags and input alternatives."
   },
+  "job.trace.read": {
+    "scope": "Use the canonical namespace/project path and numeric job ID. The job must belong to that repository. Job discovery, bounded trace text, and raw trace download each require their own grants.",
+    "output": "Returns the end of the current trace response as text. sourceStart and exclusive sourceEnd address source bytes before UTF-8 decoding. leadingTextOmitted identifies a clipped prefix and pendingUtf8Bytes counts a withheld incomplete ending. reachedEnd describes the observed response rather than job completion.",
+    "limits": "maxBytes defaults to 16384 and accepts 1024 through 65536 returned UTF-8 bytes. The provider has a separate scan cap. A scan limit denial carries counts and no text. An operator can raise the scan cap or grant raw download as appropriate.",
+    "inputExamples": [
+      {
+        "label": "Read the last part of one job trace",
+        "inputs": { "project": "team/project", "jobId": 67890, "maxBytes": 4096 }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access gitlab job trace-read [OPTIONS] <PROJECT> <JOB_ID>; run agent-access gitlab job trace-read --help for flags and input alternatives."
+  },
   "job.view": {
     "scope": "Use the canonical namespace/project path. Authorization is repository scoped; a Broker resource ID is not a provider locator.",
     "typedCommand": "Typed CLI wrapper: agent-access gitlab job view [OPTIONS] <PROJECT> <JOB_ID>; run agent-access gitlab job view --help for flags and input alternatives."

@@ -1,5 +1,4 @@
-//! View-only custom-field projection. Jira implementation IDs, rather than
-//! generic JSON types, determine which values are safe to disclose.
+//! Jira-native custom-field type recognition and issue-view projection.
 use super::JiraBackendError;
 use agent_access_content::{ContentRenderError, validate_adf_bounded_with_budget};
 use agent_access_provider::presentation::RenderBudget;
@@ -10,7 +9,7 @@ const FIELD_PREFIX: &str = "customfield_";
 const IMPLEMENTATION_PREFIX: &str = "com.atlassian.jira.plugin.system.customfieldtypes:";
 
 #[derive(Clone, Copy)]
-enum FieldType {
+pub(super) enum FieldType {
     Text,
     Url,
     Number,
@@ -26,7 +25,7 @@ enum FieldType {
 }
 
 impl FieldType {
-    fn from_schema(schema: &Value) -> Option<Self> {
+    pub(super) fn from_schema(schema: &Value) -> Option<Self> {
         let schema = schema.as_object()?;
         let implementation = schema
             .get("custom")?
@@ -60,7 +59,7 @@ impl FieldType {
         Some(kind)
     }
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Url => "url",

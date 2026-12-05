@@ -61,7 +61,7 @@ const COMMENT_LIST_BODIES: &[EmbeddedBody] = &[EmbeddedBody::new(
 pub(super) fn presentation(action: &str) -> Option<ActionPresentation> {
     let bodies = match action {
         "issue.view" => ISSUE_BODIES,
-        "issue.create" | "issue.update" => NESTED_ISSUE_DESCRIPTION,
+        "issue.create" | "issue.update" | super::create_fields::CREATE => NESTED_ISSUE_DESCRIPTION,
         "comment.view" | "comment.add" | "comment.reply" | "comment.update" => COMMENT_BODY,
         "comment.list" => COMMENT_LIST_BODIES,
         _ => return None,

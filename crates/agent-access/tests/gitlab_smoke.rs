@@ -4,6 +4,10 @@ mod file_reads;
 mod list_mcp;
 #[path = "gitlab_smoke/plain_inputs.rs"]
 mod plain_inputs;
+#[path = "common/provider_actions.rs"]
+mod provider_actions;
+#[path = "gitlab_smoke/trace_read.rs"]
+mod trace_read;
 /// The GitLab provider around `backend`, paired with its configuration's
 /// descriptor.
 fn gitlab_service(
@@ -8975,6 +8979,10 @@ impl GitlabBackend for StubGitlabBackend {
             9003 => job_fixture(9003, 323, "main", "manual"),
             9004 => job_fixture(9004, 324, "feature/rest", "manual"),
             9005 => job_fixture(9005, 325, "release/next", "manual"),
+            9006 => GitlabJob {
+                trace_size: Some(1 << 30),
+                ..job_fixture(9006, 321, "feature/rest", "failed")
+            },
             _ => return Err(GitlabBackendError::NotFound),
         };
         Ok(GitlabBackendResponse {
@@ -9003,6 +9011,34 @@ impl GitlabBackend for StubGitlabBackend {
                     "text/plain",
                     b"job trace contents".to_vec(),
                 ),
+            },
+            status: 200,
+            duration_ms: 28,
+        })
+    }
+
+    async fn job_trace_read(
+        &self,
+        project_id: u64,
+        request: agent_access_gitlab::GitlabJobTraceReadRequest,
+        credential: &agent_access_gitlab::GitlabCredential,
+    ) -> Result<
+        GitlabBackendResponse<agent_access_gitlab::GitlabJobTraceTail>,
+        agent_access_gitlab::GitlabJobTraceReadError,
+    > {
+        self.record_credential("job_trace_read", credential);
+        if project_id != 42 || request.job_id != 9001 {
+            return Err(GitlabBackendError::NotFound.into());
+        }
+        assert_eq!(request.max_bytes, 1024);
+        let size = trace_read::TAIL.len() as u64;
+        Ok(GitlabBackendResponse {
+            value: agent_access_gitlab::GitlabJobTraceTail {
+                text: trace_read::TAIL.to_owned(),
+                source_start: 0,
+                source_end: size,
+                scanned_bytes: size,
+                pending_utf8_bytes: 0,
             },
             status: 200,
             duration_ms: 28,

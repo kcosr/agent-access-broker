@@ -5,6 +5,7 @@ use agent_access_provider::presentation::{
 
 const MUTATIONS: &[&str] = &[
     "issue.create",
+    "issue.create.with_fields",
     "issue.update",
     "comment.add",
     "comment.reply",
@@ -62,13 +63,27 @@ async fn every_body_mutation_success_has_a_completed_presentation_recovery_recei
         .collect::<BTreeSet<_>>();
     assert_eq!(declared, MUTATIONS.iter().copied().collect());
     for action in MUTATIONS {
-        let upstream = backend();
-        let provider =
-            JiraProvider::with_backend(jira_config(), ProviderLimits::default(), upstream.clone());
-        let response = provider
-            .invoke_checked(per_user_invocation(action, inputs(action), vec![]))
-            .await
-            .unwrap_or_else(|error| panic!("{action}: {error:?}"));
+        let response = if *action == create_fields::CREATE {
+            crate::create_fields_backend_tests::create_with_description(adf_text("receipt body"))
+                .await
+        } else {
+            let upstream = backend();
+            let provider = JiraProvider::with_backend(
+                jira_config(),
+                ProviderLimits::default(),
+                upstream.clone(),
+            );
+            let response = provider
+                .invoke_checked(per_user_invocation(action, inputs(action), vec![]))
+                .await
+                .unwrap_or_else(|error| panic!("{action}: {error:?}"));
+            let writes = upstream.created_issues.lock().unwrap().len()
+                + upstream.updated_issues.lock().unwrap().len()
+                + upstream.added_comments.lock().unwrap().len()
+                + upstream.updated_comments.lock().unwrap().len();
+            assert_eq!(writes, 1, "{action}");
+            response
+        };
         assert_eq!(
             response.presentation_recovery_receipt,
             Some(MutationReceipt::applied()),
@@ -76,11 +91,7 @@ async fn every_body_mutation_success_has_a_completed_presentation_recovery_recei
         );
         assert!(response.audit.is_some(), "{action}");
         assert!(response.upstream_status.is_some(), "{action}");
-        let writes = upstream.created_issues.lock().unwrap().len()
-            + upstream.updated_issues.lock().unwrap().len()
-            + upstream.added_comments.lock().unwrap().len()
-            + upstream.updated_comments.lock().unwrap().len();
-        assert_eq!(writes, 1, "{action}");
+
         for format in [
             OutputContentFormat::Markdown,
             OutputContentFormat::Text,

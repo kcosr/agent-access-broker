@@ -297,6 +297,17 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
+  failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.
+  [GitLab job trace reads](docs/providers-gitlab-rest.md#bounded-job-trace-reads).
+  ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
+- **Jira create-field discovery and approved writes.** Inspect the fields
+  Jira reports for a project and issue type with `issue_type.fields.list`.
+  Separately grant `issue.create.with_fields` to submit operator-approved
+  custom fields in the original create request.
+  [Jira create-field metadata](docs/providers-jira.md#create-field-metadata).
+  ([#139](https://github.com/kcosr/agent-access-broker/pull/139))
+
 - **Repository-scoped Git tag creation.** `repo.tag.create` supplements
   `repo.push` on the same repository with matching independently winning
   credential modes. Existing grants and explicit tokens gain no tag authority

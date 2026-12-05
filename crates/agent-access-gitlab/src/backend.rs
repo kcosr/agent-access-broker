@@ -2,7 +2,9 @@
 use super::*;
 
 mod files;
+mod job_trace;
 pub(crate) use files::GITLAB_FILE_METADATA_MAX_BYTES;
+pub use job_trace::{GitlabJobTraceReadError, GitlabJobTraceReadRequest, GitlabJobTraceTail};
 
 #[async_trait]
 pub trait GitlabBackend: Send + Sync {
@@ -759,6 +761,13 @@ pub trait GitlabBackend: Send + Sync {
         byte_cap: u64,
         credential: &GitlabCredential,
     ) -> Result<GitlabBackendResponse<GitlabRawFile>, GitlabBackendError>;
+
+    async fn job_trace_read(
+        &self,
+        project_id: u64,
+        request: GitlabJobTraceReadRequest,
+        credential: &GitlabCredential,
+    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError>;
 
     async fn retry_job(
         &self,
@@ -2156,6 +2165,11 @@ pub enum GitlabBackendError {
     Timeout,
     #[error("GitLab response exceeded the configured byte cap")]
     ResponseTooLarge,
+    #[error("GitLab job trace exceeded the configured scan cap")]
+    JobTraceScanExceeded {
+        scanned_bytes: u64,
+        max_scan_bytes: u64,
+    },
     #[error("GitLab draft position shape invalid")]
     DraftPositionShapeInvalid,
     #[error("GitLab response protocol error: {0}")]
@@ -4187,6 +4201,15 @@ impl GitlabBackend for HttpGitlabBackend {
         .await
     }
 
+    async fn job_trace_read(
+        &self,
+        project_id: u64,
+        request: GitlabJobTraceReadRequest,
+        credential: &GitlabCredential,
+    ) -> Result<GitlabBackendResponse<GitlabJobTraceTail>, GitlabJobTraceReadError> {
+        self.read_job_trace(project_id, request, credential).await
+    }
+
     async fn retry_job(
         &self,
         project_id: u64,
@@ -4866,8 +4889,8 @@ pub(crate) async fn send_gitlab_request(
     map_gitlab_status(response, validation_fields, response_byte_cap).await
 }
 
-/// [`send_gitlab_request`] without mapping the final status, for the one
-/// caller that interprets a redirect status itself ([`project_lookup`]).
+/// [`send_gitlab_request`] without mapping the final status so callers can
+/// interpret or record it themselves.
 async fn send_gitlab_unmapped(
     client: &UpstreamClient,
     credential: &GitlabCredential,

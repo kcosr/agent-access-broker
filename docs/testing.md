@@ -1837,6 +1837,16 @@ It also checks that body-free searches/lists remain body-free and that content
 sentinels stay out of audit. The command above is a live-provider test; ordinary
 unit and isolated-Broker fixtures do not establish live-tenant validation.
 
+### Create-field metadata qualification
+
+Before releasing `issue_type.fields.list`, check one representative Jira
+Cloud project and issue type with a known required select field. Use an
+authorized read-only smoke or a sanitized Cloud response supplied by the
+operator. Confirm the `fields` page shape, required and default flags, and
+choice IDs. Keep the qualification record outside the public repository.
+Use synthetic data in committed fixtures. A live create check uses an
+explicitly authorized disposable project and a known approved field.
+
 ### Write, Download, And Verify Smoke
 
 This mutates the configured issue.
@@ -2322,6 +2332,19 @@ for the one exact test being run; the test does not infer alternate
 
 `AGENT_ACCESS_REAL_BROKER_URL` is also required by all ten tests, but is the
 common live-broker variable rather than a GitLab-specific one.
+
+### Job trace read qualification
+
+Before releasing `job.trace.read`, run the typed `gitlab job trace-read`
+command against an authorized CI job with synthetic output on a representative
+deployment, or verify a sanitized capture of its upstream trace response.
+Check that the job's trace uses HTTP 200, `text/plain`, identity or absent
+content encoding, and complete response framing without a content range.
+For HTTP/1.x, confirm a declared length or chunked framing.
+Include a known-length trace and, where available, a running job with unknown
+length. Keep the version, ingress, and framing record outside the public
+repository. Use synthetic hosts, headers, projects, and log text in
+committed fixtures.
 
 ### Review-Context Read Smoke
 

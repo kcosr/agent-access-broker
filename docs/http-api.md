@@ -3598,6 +3598,7 @@ whose kind leaves no room for a name within 64 bytes, or whose prefix starts
 | `cloudbees_ci_log_chunk_exceeded` | CloudBees CI | deny | 413 |
 | `cloudbees_ci_log_scan_exceeded` | CloudBees CI | deny | 413 |
 | `confluence_update_conflict` | Confluence | error | 409 |
+| `gitlab_job_trace_scan_exceeded` | GitLab | deny | 413 |
 | `jira_custom_field_not_allowed` | Jira | deny | 403 |
 | `jira_custom_field_rejected` | Jira | deny | 400 |
 | `jira_transition_unavailable` | Jira | deny | 409 |
@@ -3605,6 +3606,7 @@ whose kind leaves no room for a name within 64 bytes, or whose prefix starts
 
 See [Confluence page updates](providers-confluence.md#pagecreate-pageupdate-and-pagemove),
 [CloudBees CI errors](providers-cloudbees-ci.md#errors),
+[GitLab bounded job trace reads](providers-gitlab-rest.md#bounded-job-trace-reads),
 [Jira custom-field updates](providers-jira.md#issuecustom_fieldset), and
 [Jira workflow transitions](providers-jira.md#issue-workflow-transitions) for when
 they occur.
