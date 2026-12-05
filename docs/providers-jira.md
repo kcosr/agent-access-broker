@@ -206,7 +206,7 @@ Each action needs these Atlassian OAuth scopes:
 | Actions | Scopes |
 | --- | --- |
 | `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
-| `issue.create`, `issue.create.with_fields`, `issue.child.create`, `issue.update`, `issue.custom_field.set`, `issue.transition.apply`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
+| `issue.create`, `issue.child.create`, `issue.update`, `issue.custom_field.set`, `issue.transition.apply`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 `read:jira-user` serves only token verification and is not needed. The
 registration also requests `read:me` and `offline_access`; see
@@ -330,9 +330,10 @@ an ID from a type name or hard-code IDs across Jira sites or projects.
 When `isLast` is false, request the same project with `startAt` set to
 `nextStartAt`. Each page is independently authorized; project configuration may
 change between pages. Use the same credential context for discovery and create.
-Discovery does not grant write access or guarantee creation succeeds: the
-broker's create actions do not expose arbitrary required custom fields, and
-Jira still validates parent/subtask compatibility and current permissions.
+Creation requires the matching project write grant. Use
+[`issue_type.fields.list`](#create-field-metadata) to check which required
+fields the Broker can supply. Jira still validates parent and subtask
+compatibility and current permissions.
 
 ### Create-field metadata
 
@@ -509,7 +510,6 @@ The provider exposes these actions.
 | `issue_type.fields.list` | `project` | no |
 | `issue.view` | `project` | yes |
 | `issue.create` | `project` | no |
-| `issue.create.with_fields` | `project` | no |
 | `issue.child.create` | `project` | yes |
 | `issue.update` | `project` | yes |
 | `issue.custom_field.set` | `project` | yes |
@@ -534,7 +534,7 @@ The provider exposes these actions.
 | `verify` | `project` | yes |
 
 `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`,
-`issue.create`, `issue.create.with_fields`, and `search` authorize the project
+`issue.create` and `search` authorize the project
 scope without a pre-authorization metadata lookup.
 `project.view` authorizes the supplied project key before requesting details or
 search metadata with the selected execution credential.
@@ -568,15 +568,15 @@ allowlisted fields in Jira's structured error map. Body/description validation
 is classified as `body_malformed`; other recognized safe field validation is
 `input_invalid`. The broker ignores Jira's free-form error-message list and
 never returns the raw response body. `issue.custom_field.set` uses the fixed
-`jira_custom_field_rejected` message for 400/422 responses. The
-`issue.create.with_fields` rejection reports `input_invalid` with safe field
-IDs where available. Transition writes use `jira_transition_rejected`. Lookup, readback,
+`jira_custom_field_rejected` message for 400/422 responses. A create request
+with custom fields reports Jira validation rejections as `input_invalid` with
+safe field IDs when available. Transition writes use `jira_transition_rejected`. Lookup, readback,
 authentication, permission, existence, scope, conflict, throttling, and server-error bodies
 remain hidden. A Jira HTTP 429 returns `upstream_rate_limited` with the bounded
 `Retry-After` wait when Jira sends one; see
 [http-api.md](http-api.md#reason-code-table). A 429 on a mutation request itself
 means Jira did not apply it. When the mutation was applied but the readback that
-verifies it is throttled (`issue.create`, `issue.create.with_fields`, `issue.child.create`, `issue.update`,
+verifies it is throttled (`issue.create`, `issue.child.create`, `issue.update`,
 `issue.transition.apply`, `issue.parent.set`, and `issue.dependency.add`), the error is instead
 `mutation_verification_failed` with `mutationStatus: "applied_unverified"`,
 `retrySafe: false`, `verificationStage` (the audit `failurePhase`, such as
@@ -606,7 +606,7 @@ ordinary reason and message and reports what Jira may have done:
 | --- | --- |
 | The mutation request may have been sent but got no response (a timeout, a stalled upload, a connection failure after sending, or an unclassified failure), or Jira or a proxy answered with a redirect, which the Broker never follows, or a 5xx | `mutationStatus: "unknown"`, `retrySafe: false` |
 | Jira answered the mutation with a success status, but its response then failed, stalled, exceeded the byte cap, did not parse or did not match the request (such as a created issue in another project), or Broker could not construct a bounded acknowledgement result | `mutationStatus: "applied_unverified"`, `retrySafe: false`, `verificationStage: "mutation_response"` |
-| The readback after `issue.create`, `issue.create.with_fields`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.parent.set`, or `issue.dependency.add` failed or did not match | `mutationStatus: "applied_unverified"`, `retrySafe: false`, the read-back `verificationStage` (such as `post_update_readback`) |
+| The readback after `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.parent.set`, or `issue.dependency.add` failed or did not match | `mutationStatus: "applied_unverified"`, `retrySafe: false`, the read-back `verificationStage` (such as `post_update_readback`) |
 
 `safeLocators` name the target from the validated request and the reads before
 the write, never from the failed response: the `project` (and parent issue) of
@@ -625,7 +625,7 @@ the body in the same result structure. These actions declare rich bodies.
 
 - `issue.view`: root `description`, each supported ADF custom-field `value`,
   and each included `commentPage.comments[].body`;
-- `issue.create`, `issue.create.with_fields`, and `issue.update`: `issue.description`;
+- `issue.create` and `issue.update`: `issue.description`;
 - `comment.list`: each `comments[].body` when `includeBodies` is true;
 - `comment.view`, `comment.add`, `comment.reply`, and `comment.update`:
   `comment.body`.
@@ -668,7 +668,7 @@ No failed selection or conversion triggers fallback. The separate
 native comments with an explicit continuation; it never shortens a body.
 The final serialized JSON must fit `limits.max_upstream_response_bytes`.
 
-For an already completed `issue.create`, `issue.create.with_fields`, `issue.update`, `comment.add`,
+For an already completed `issue.create`, `issue.update`, `comment.add`,
 `comment.reply`, or `comment.update`, a later presentation failure preserves
 `mutationStatus: "applied"` and `retrySafe: false` with a payload-free receipt.
 Its message says the mutation completed but its response could not be produced.
@@ -745,12 +745,11 @@ key and project. The Broker handles these references as follows:
   project key as written. With finite grants for `NEW`, `OLD` is denied before
   any Jira request, except that `issue.child.create` first looks up the parent
   issue, so that metadata request reaches Jira before the denial; the create
-  request itself is never sent. If a grant still names `OLD` and Jira creates the issue as
-  `NEW-5`, the create fails with `scope_unresolved` and an
-  `applied_unverified` receipt (see [`issue.create`](#issuecreate)).
-  `issue_type.fields.list` and `issue.create.with_fields` authorize the
-  supplied key before checking that it is still the current key. The
-  metadata request and approved create use the confirmed numeric project ID.
+  request itself is never sent. If a grant still names `OLD` and a create
+  without custom fields succeeds in Jira as `NEW-5`, the Broker returns
+  `scope_unresolved` and an `applied_unverified` receipt. Field discovery
+  and creation with custom fields require a current project key after
+  authorization and use the confirmed numeric ID in Jira requests.
 - **Operator action.** Project resource entries name project keys. After a key
   change, update every entry, group exclusion, and token restriction that names
   the previous key. An entry still naming `OLD` stops authorizing the
@@ -770,8 +769,8 @@ confirmation.
 
 ## Normalized rich-content writes
 
-Seven Jira actions accept rich content: `issue.create`, `issue.create.with_fields`,
-`issue.child.create`, `issue.update`, `comment.add`, `comment.reply`, and
+Six Jira actions accept rich content: `issue.create`, `issue.child.create`,
+`issue.update`, `comment.add`, `comment.reply`, and
 `comment.update`. Their canonical fields are `content` and the explicit
 `contentFormat`; accepted formats are `adf`, `markdown`, and `plain_text`.
 Issue actions map content to Jira `description`, and comment actions map it to
@@ -896,11 +895,11 @@ in Jira's returned `fields`; metadata alone creates no entry. The array is
 ordered by the numeric field-ID suffix, without an integer-size limit. An empty
 array means no custom fields were returned, not that the project defines none.
 Custom fields are automatic: no label mapping, input flag, configuration, or
-additional credential is needed. Search and mutation readbacks do not include
-this array, and create/update do not accept custom-field writes. The separate
-[`issue.custom_field.set`](#issuecustom_fieldset) action writes an operator-allowed
-custom field and returns its ID and an acceptance acknowledgement alongside the
-issue identity.
+additional credential is needed. The full field array appears in `issue.view`.
+Use [`issue.create`](#create-with-approved-custom-fields) to supply approved
+custom fields on a new issue. For an existing issue,
+[`issue.custom_field.set`](#issuecustom_fieldset) writes one operator-allowed
+field and returns its ID, an acceptance acknowledgement, and the issue identity.
 
 Each entry has `id`, nullable `name`, nullable `type`, and `status`. `name` is
 Jira's display text, so duplicate names are valid; use `id` for identity. A
@@ -1113,11 +1112,11 @@ Search and mutation readbacks retain their existing contracts.
 
 ## `issue.create`
 
-`issue.create` creates a normal Jira issue in an authorized Jira project. It is
-project-scoped and deliberately narrow: inputs are `project`, `issueTypeId`,
-`summary`, and optional `content`/`contentFormat`. It does not expose raw Jira `fields`,
-`update`, transitions, parent/subtask creation, reporter/assignee, labels,
-priority, custom fields, properties, or notification flags.
+`issue.create` creates an issue in an authorized Jira project. Required inputs
+are `project`, `issueTypeId`, and `summary`. Use `content` and `contentFormat`
+for an optional description and `customFields` for
+[approved custom values](#create-with-approved-custom-fields).
+Use [`issue.child.create`](#issuechildcreate) to create an issue with a parent.
 
 The broker validates the project key, requires `issueTypeId` to be a non-empty
 ASCII decimal id string, and rejects summaries that are empty after trimming,
@@ -1126,8 +1125,8 @@ summary product limit; those upstream validation failures remain sanitized and
 do not log or return the submitted summary. When present, the content pair is
 processed through the normalized rich-content pipeline above.
 
-The provider sends `POST /rest/api/3/issue` with only
-`fields.project.key`, `fields.issuetype.id`, `fields.summary`, and optional
+When `customFields` is omitted, the provider sends `POST /rest/api/3/issue`
+with `fields.project.key`, `fields.issuetype.id`, `fields.summary`, and optional
 `fields.description`. Jira must return `201 Created` with a created issue id and
 key. Before full readback, the broker validates that the created key is a valid
 Jira issue key whose project prefix matches the authorized requested project.
@@ -1149,13 +1148,11 @@ when configured, and the submitted project and summary in `auditInputs`. It
 excludes source content, converted ADF, returned description ADF, and raw
 upstream error bodies.
 
-## Create with approved custom fields
+### Create with approved custom fields
 
-`issue.create.with_fields` creates one issue with approved custom values in
-the initial Jira request. Grant this action separately for each intended
-project. It accepts `project`, `issueTypeId`, `summary`, optional
-`content` and `contentFormat`, and a `customFields` array of 1–16 entries.
-Each entry contains a unique canonical `fieldId` and a `value`. Supported
+The `issue.create` grant covers approved custom values in the initial Jira
+request. Supply `customFields` as an array of 1–16 entries or omit it. Each
+entry contains a unique canonical `fieldId` and a `value`. Supported
 values are nonblank text up to 1,024 UTF-8 bytes, a finite JSON number, or a
 single-select value of the form `{"optionId":"10114"}` for an enabled option.
 The array and the serialized custom fields in the Jira body have a separate
@@ -1165,10 +1162,11 @@ Enable the intended field IDs with
 `[providers.jira.custom_fields].create_allowed_field_ids`. The action detail
 reports those IDs in `documentation.allowedFieldIds`. The Broker checks the
 submitted fields against live Jira metadata for the confirmed project and
-issue type using the selected credential. Preflight inspects up to eight
+issue type using the selected credential. The metadata checks and the create
+request use the confirmed numeric project ID. Preflight inspects up to eight
 pages of 50 fields. An oversized metadata response or exhausted preflight
 budget prevents creation. Use a smaller `maxResults` when inspecting metadata
-with the separate read action.
+with `issue_type.fields.list`.
 
 ```json
 [
@@ -1179,7 +1177,7 @@ with the separate read action.
 Save the array as `fields.json` for the typed CLI.
 
 ```bash
-agent-access jira issue create-with-fields --project PROJ --issue-type-id 10001 --summary 'Update rollout checklist' --custom-fields-file fields.json
+agent-access jira issue create --project PROJ --issue-type-id 10001 --summary 'Update rollout checklist' --custom-fields-file fields.json
 ```
 
 The result includes the regular bounded issue object and `customFieldIds` in

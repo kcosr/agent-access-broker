@@ -219,7 +219,9 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 29);
+    assert_eq!(published.len(), 28);
+    assert!(published.contains("issue.create"));
+    assert!(!published.contains("issue.create.with_fields"));
     assert!(published.contains("issue.transition.list"));
     assert!(published.contains("issue.transition.apply"));
     assert_eq!(
@@ -229,11 +231,11 @@ fn every_published_action_declares_bundled_result_schemas() {
 }
 
 #[test]
-fn create_fields_template_matches_parser_and_separate_allowlist() {
+fn issue_create_template_matches_parser_and_create_allowlist() {
     let mut config = jira_config();
     config.custom_fields.allowed_field_ids = vec!["customfield_10002".into()];
     let initial = jira_descriptor(&config);
-    let action = initial.action(create_fields::CREATE).unwrap();
+    let action = initial.action("issue.create").unwrap();
     assert_eq!(
         action.documentation.as_ref().unwrap()["allowedFieldIds"],
         json!([])
@@ -241,7 +243,7 @@ fn create_fields_template_matches_parser_and_separate_allowlist() {
 
     config.custom_fields.create_allowed_field_ids = vec!["customfield_10001".into()];
     let configured = jira_descriptor(&config);
-    let action = configured.action(create_fields::CREATE).unwrap();
+    let action = configured.action("issue.create").unwrap();
     let guidance = action.documentation.as_ref().unwrap();
     assert_eq!(guidance["allowedFieldIds"], json!(["customfield_10001"]));
     let mut inputs = guidance["inputTemplates"][0]["inputs"].clone();
@@ -249,5 +251,13 @@ fn create_fields_template_matches_parser_and_separate_allowlist() {
     inputs["issueTypeId"] = json!("10003");
     inputs["customFields"][0]["fieldId"] = json!("customfield_10001");
     inputs["customFields"][0]["value"]["optionId"] = json!("10114");
-    create_fields::parse_create(&inputs, &config.content).unwrap();
+    parse_example("issue.create", &inputs, &config).unwrap();
+    let validator = jsonschema::validator_for(&action.input_schema).unwrap();
+    assert!(validator.is_valid(&inputs));
+    for fields in [Value::Null, json!([])] {
+        inputs["customFields"] = fields;
+        assert!(!validator.is_valid(&inputs));
+    }
+    inputs.as_object_mut().unwrap().remove("customFields");
+    assert!(validator.is_valid(&inputs));
 }

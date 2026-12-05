@@ -1652,11 +1652,11 @@ create_allowed_field_ids = [] # supply approved fields when creating an issue
   The Broker adds no comment/description attribution to custom ADF values.
   Serialized values must fit `content.max_body_bytes`. See
   [custom-field updates](providers-jira.md#issuecustom_fieldset).
-- `[providers.jira.custom_fields].create_allowed_field_ids` separately limits
-  `issue.create.with_fields`. It defaults to an empty list, accepts up to
-  100 unique canonical IDs of up to 128 bytes each, and requires an explicit
-  action and project grant. The action also checks Jira's live field metadata
-  and accepts only the supported typed values.
+- `[providers.jira.custom_fields].create_allowed_field_ids` limits the optional
+  custom fields available to every caller with an `issue.create` grant in
+  their authorized projects. It defaults to an empty list and accepts up to
+  100 unique canonical IDs of up to 128 bytes each. The action checks the
+  submitted values against Jira's live create metadata and supported types.
   See [creating with custom fields](providers-jira.md#create-with-approved-custom-fields).
 
 ### `[providers.confluence]`

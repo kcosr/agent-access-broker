@@ -2194,29 +2194,6 @@ enum JiraIssueTypeFieldsCommand {
     },
 }
 
-#[derive(Debug, Args)]
-struct JiraIssueCreateArgs {
-    #[arg(long)]
-    project: String,
-    #[arg(long)]
-    issue_type_id: String,
-    #[arg(long)]
-    summary: String,
-    #[arg(long, group = "content_source", requires = "content_format")]
-    content: Option<String>,
-    #[arg(
-        long,
-        group = "content_source",
-        requires = "content_format",
-        help = NORMALIZED_CONTENT_FILE_HELP
-    )]
-    content_file: Option<PathBuf>,
-    #[arg(long, value_enum, requires = "content_source")]
-    content_format: Option<JiraContentFormatArg>,
-    #[arg(long, value_enum)]
-    output_content_format: Option<OutputContentFormatArg>,
-}
-
 #[derive(Debug, Subcommand)]
 enum JiraIssueCommand {
     View {
@@ -2232,18 +2209,30 @@ enum JiraIssueCommand {
         output_content_format: Option<OutputContentFormatArg>,
     },
     Create {
-        #[command(flatten)]
-        create: JiraIssueCreateArgs,
-    },
-    /// Create an issue with approved custom fields.
-    CreateWithFields {
-        #[command(flatten)]
-        create: JiraIssueCreateArgs,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        issue_type_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, group = "content_source", requires = "content_format")]
+        content: Option<String>,
+        #[arg(
+            long,
+            group = "content_source",
+            requires = "content_format",
+            help = NORMALIZED_CONTENT_FILE_HELP
+        )]
+        content_file: Option<PathBuf>,
+        #[arg(long, value_enum, requires = "content_source")]
+        content_format: Option<JiraContentFormatArg>,
+        #[arg(long, value_enum)]
+        output_content_format: Option<OutputContentFormatArg>,
         #[arg(
             long,
             help = "Read a JSON array of custom fields from a file (maximum 64 KiB; provider limits may be lower; '-' is a literal path, not stdin)"
         )]
-        custom_fields_file: PathBuf,
+        custom_fields_file: Option<PathBuf>,
     },
     Child {
         #[command(subcommand)]
@@ -15091,27 +15080,6 @@ fn insert_jira_content_inputs(
     Ok(true)
 }
 
-impl JiraIssueCreateArgs {
-    fn inputs(&self, command: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
-        let mut inputs = serde_json::Map::new();
-        inputs.insert("project".to_string(), serde_json::json!(self.project));
-        inputs.insert(
-            "issueTypeId".to_string(),
-            serde_json::json!(self.issue_type_id),
-        );
-        inputs.insert("summary".to_string(), serde_json::json!(self.summary));
-        insert_jira_content_inputs(
-            &mut inputs,
-            self.content.as_deref(),
-            self.content_file.as_deref(),
-            self.content_format,
-            false,
-            command,
-        )?;
-        Ok(inputs)
-    }
-}
-
 fn read_jira_create_fields_file(path: &Path) -> Result<serde_json::Value> {
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -15229,30 +15197,39 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 }
                 run_typed_invoke_value(ctx, "jira.issue.view", inputs, *output_content_format).await
             }
-            JiraIssueCommand::Create { create } => {
-                let inputs = require_cli_input(create.inputs("jira issue create"));
+            JiraIssueCommand::Create {
+                project,
+                issue_type_id,
+                summary,
+                content,
+                content_file,
+                content_format,
+                output_content_format,
+                custom_fields_file,
+            } => {
+                let mut inputs = serde_json::Map::new();
+                inputs.insert("project".to_string(), serde_json::json!(project));
+                inputs.insert("issueTypeId".to_string(), serde_json::json!(issue_type_id));
+                inputs.insert("summary".to_string(), serde_json::json!(summary));
+                require_cli_input(insert_jira_content_inputs(
+                    &mut inputs,
+                    content.as_deref(),
+                    content_file.as_deref(),
+                    *content_format,
+                    false,
+                    "jira issue create",
+                ));
+                if let Some(path) = custom_fields_file {
+                    inputs.insert(
+                        "customFields".to_string(),
+                        require_cli_input(read_jira_create_fields_file(path)),
+                    );
+                }
                 run_typed_invoke_value(
                     ctx,
                     "jira.issue.create",
                     inputs.into(),
-                    create.output_content_format,
-                )
-                .await
-            }
-            JiraIssueCommand::CreateWithFields {
-                create,
-                custom_fields_file,
-            } => {
-                let mut inputs = require_cli_input(create.inputs("jira issue create-with-fields"));
-                inputs.insert(
-                    "customFields".to_string(),
-                    require_cli_input(read_jira_create_fields_file(custom_fields_file)),
-                );
-                run_typed_invoke_value(
-                    ctx,
-                    "jira.issue.create.with_fields",
-                    inputs.into(),
-                    create.output_content_format,
+                    *output_content_format,
                 )
                 .await
             }
@@ -19369,7 +19346,7 @@ mod tests {
     }
 
     #[test]
-    fn jira_create_fields_cli_parses_the_list_and_separate_create() {
+    fn jira_create_fields_cli_parses_the_list_and_optional_file_on_create() {
         let list = [
             "agent-access",
             "jira",
@@ -19418,7 +19395,7 @@ mod tests {
             "agent-access",
             "jira",
             "issue",
-            "create-with-fields",
+            "create",
             "--project",
             "SUPPORT",
             "--issue-type-id",
@@ -19426,11 +19403,18 @@ mod tests {
             "--summary",
             "Payment receipt is missing",
         ];
-        let missing_file = Cli::try_parse_from(create).unwrap_err();
-        assert_eq!(
-            missing_file.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
+        let cli = Cli::try_parse_from(create).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Jira {
+                command: JiraCommand::Issue {
+                    command: JiraIssueCommand::Create {
+                        custom_fields_file: None,
+                        ..
+                    },
+                },
+            }
+        ));
         let cli = Cli::try_parse_from(create.into_iter().chain([
             "--custom-fields-file",
             "fields.json",
@@ -19446,29 +19430,30 @@ mod tests {
             command:
                 JiraCommand::Issue {
                     command:
-                        JiraIssueCommand::CreateWithFields {
-                            create,
+                        JiraIssueCommand::Create {
                             custom_fields_file,
+                            content,
+                            content_format,
+                            output_content_format,
+                            ..
                         },
                 },
         } = cli.command
         else {
-            panic!("expected Jira create-with-fields");
+            panic!("expected Jira issue create");
         };
-        assert_eq!(custom_fields_file, Path::new("fields.json"));
+        assert_eq!(
+            custom_fields_file.as_deref(),
+            Some(Path::new("fields.json"))
+        );
+        assert_eq!(content.as_deref(), Some("Reproduced at checkout"));
+        assert_eq!(content_format, Some(JiraContentFormatArg::PlainText));
         assert!(matches!(
-            create.output_content_format,
+            output_content_format,
             Some(OutputContentFormatArg::Markdown)
         ));
-        assert_eq!(
-            serde_json::Value::Object(create.inputs("test").unwrap()),
-            serde_json::json!({
-                "project": "SUPPORT",
-                "issueTypeId": "10003",
-                "summary": "Payment receipt is missing",
-                "content": "Reproduced at checkout",
-                "contentFormat": "plain_text"
-            })
+        assert!(
+            Cli::try_parse_from(["agent-access", "jira", "issue", "create-with-fields"]).is_err()
         );
     }
 

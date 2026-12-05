@@ -5,7 +5,6 @@ use agent_access_provider::presentation::{
 
 const MUTATIONS: &[&str] = &[
     "issue.create",
-    "issue.create.with_fields",
     "issue.update",
     "comment.add",
     "comment.reply",
@@ -62,10 +61,20 @@ async fn every_body_mutation_success_has_a_completed_presentation_recovery_recei
         .map(|action| action.action.as_str())
         .collect::<BTreeSet<_>>();
     assert_eq!(declared, MUTATIONS.iter().copied().collect());
-    for action in MUTATIONS {
-        let response = if *action == create_fields::CREATE {
-            crate::create_fields_backend_tests::create_with_description(adf_text("receipt body"))
-                .await
+    let cases = MUTATIONS
+        .iter()
+        .copied()
+        .map(|action| (action, false))
+        .chain([("issue.create", true)]);
+    for (action, with_custom_fields) in cases {
+        let response = if with_custom_fields {
+            let response = crate::create_fields_backend_tests::create_with_description(adf_text(
+                "receipt body",
+            ))
+            .await;
+            assert_eq!(response.result["operation"], action);
+            assert!(response.result["customFieldIds"].is_array());
+            response
         } else {
             let upstream = backend();
             let provider = JiraProvider::with_backend(

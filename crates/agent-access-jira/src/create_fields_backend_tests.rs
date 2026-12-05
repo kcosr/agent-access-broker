@@ -6,7 +6,7 @@ use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const READ: &str = "issue_type.fields.list";
-const CREATE: &str = "issue.create.with_fields";
+const CREATE: &str = "issue.create";
 const PROJECT_KEY_ROUTE: &str = "/rest/api/3/project/PROJ";
 const PROJECT_ID_ROUTE: &str = "/rest/api/3/project/10001";
 const FIELDS_ROUTE: &str = "/rest/api/3/issue/createmeta/10001/issuetypes/10003";
@@ -115,11 +115,14 @@ fn read_inputs() -> Value {
     json!({"project": "PROJ", "issueTypeId": "10003"})
 }
 
+fn ordinary_create_inputs() -> Value {
+    json!({"project": "PROJ", "issueTypeId": "10003", "summary": "Check rollout"})
+}
+
 fn create_inputs(option_id: &str) -> Value {
-    json!({
-        "project": "PROJ", "issueTypeId": "10003", "summary": "Check rollout",
-        "customFields": [{"fieldId": FIELD_ID, "value": {"optionId": option_id}}]
-    })
+    let mut inputs = ordinary_create_inputs();
+    inputs["customFields"] = json!([{"fieldId": FIELD_ID, "value": {"optionId": option_id}}]);
+    inputs
 }
 
 fn select_field() -> Value {
@@ -336,6 +339,63 @@ async fn create_field_preflight_checks_full_option_array_and_pins_immutable_ids(
             "summary": "Check rollout", FIELD_ID: {"id": "10134"}
         }})
     );
+}
+
+#[tokio::test]
+async fn ordinary_issue_create_omits_custom_fields_and_metadata_preflight() {
+    let fixture = Fixture::with_custom_fields(4096, json!({})).await;
+    fixture
+        .create(ResponseTemplate::new(201).set_body_json(json!({"id": "12001", "key": "PROJ-1"})))
+        .await;
+    let issue_by_key = "/rest/api/3/issue/PROJ-1";
+    Mock::given(method("GET"))
+        .and(path(issue_by_key))
+        .and(header("Authorization", SERVICE_AUTH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "12001", "key": "PROJ-1",
+            "fields": {"project": {"key": "PROJ"}, "summary": "Check rollout"}
+        })))
+        .expect(1)
+        .mount(&fixture.api)
+        .await;
+
+    let response = fixture
+        .invoke(CREATE, ordinary_create_inputs())
+        .await
+        .unwrap();
+    assert_eq!(response.result["operation"], CREATE);
+    assert_eq!(response.result["issue"]["id"], "12001");
+    assert!(response.result.get("customFieldIds").is_none());
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method.as_str(), "POST");
+    assert_eq!(requests[0].url.path(), CREATE_ROUTE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&requests[0].body).unwrap(),
+        json!({"fields": {
+            "project": {"key": "PROJ"}, "issuetype": {"id": "10003"}, "summary": "Check rollout"
+        }})
+    );
+    assert_eq!(requests[1].url.path(), issue_by_key);
+}
+
+#[tokio::test]
+async fn issue_create_rejects_present_null_and_empty_fields_and_retired_action() {
+    let fixture = Fixture::new(4096).await;
+    for fields in [Value::Null, json!([])] {
+        let mut inputs = ordinary_create_inputs();
+        inputs["customFields"] = fields;
+        let error = fixture.invoke(CREATE, inputs).await.unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
+        assert!(error.result.is_none());
+    }
+    let error = fixture
+        .invoke("issue.create.with_fields", create_inputs(OPTION_ID))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
+    assert!(error.result.is_none());
+    assert!(fixture.requests().await.is_empty());
 }
 
 #[tokio::test]

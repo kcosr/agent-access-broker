@@ -7572,7 +7572,6 @@ fn provider_read_only_metadata_is_conservative_across_action_families() {
             ],
             vec![
                 "issue.create",
-                "issue.create.with_fields",
                 "comment.add",
                 "comment.property.set",
                 "attachment.add",
