@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file.
   stored selections are unchanged. Audit adds host-owned `requiredActions`.
   See [gateway SDK](docs/provider-sdk.md#gateway-protocols) and
   [effective access](docs/resources.md#management-and-effective-access).
-
+  ([#138](https://github.com/kcosr/agent-access-broker/pull/138))
 
 - **Application keys add migration `041_application_access_keys` and remove
   the `origin_unsupported` inactive reason.** Back up before upgrading Broker
@@ -304,7 +304,7 @@ All notable changes to this project are documented in this file.
   structural command inventories precede supplemental authorization and local
   refusals, while each POST keeps one credential and counted lifecycle. See
   [Git permissions](docs/git-http-gateway.md#actions-and-authentication).
-
+  ([#138](https://github.com/kcosr/agent-access-broker/pull/138))
 
 - **SonarQube Server project access.** Use a shared or portal-managed personal
   SonarQube User token and grant individual actions on `sonarqube_project`
