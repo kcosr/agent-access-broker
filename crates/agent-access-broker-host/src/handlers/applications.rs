@@ -1154,6 +1154,7 @@ where
                                 body["scope"] = json!("broker");
                                 details["endedOldestBrokerToken"] =
                                     json!(minted.ended_oldest_broker_token);
+                                details["refreshRetry"] = json!(minted.refresh_retry);
                             }
                             (
                                 minted.record.principal_id,
@@ -1244,12 +1245,12 @@ where
                         "accessId": refused.access_id,
                         "reason": refused.refusal,
                     });
-                    if let Some(ended) = refused.ended_grant {
+                    if let Some(ended) = &refused.ended_grant {
                         details["grantId"] = json!(ended.grant_id);
                         details["revokedTokens"] = json!(ended.revoked_tokens);
                         include_client_address(&mut details, ended.client_id_url.as_deref());
                     }
-                    let _ = append_audit(
+                    if append_audit(
                         &request.snapshot,
                         AuditEvent {
                             request_id: &request.request_id,
@@ -1262,7 +1263,20 @@ where
                             details,
                         },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                        && let Some(ended) = refused.ended_grant
+                    {
+                        tracing::error!(
+                            event = "application_refresh_reuse_audit_append_failed",
+                            agentRequestId = request.request_id.as_str(),
+                            brokerRequestId = request.broker_request_id.as_str(),
+                            applicationId = application_id.as_str(),
+                            grantId = ended.grant_id.as_str(),
+                            reasonCode = ReasonCode::AuditUnavailable.as_str(),
+                            "refresh token reuse ended an application grant but its audit record is unavailable"
+                        );
+                    }
                     let (status, error) = match refused.refusal {
                         ApplicationGrantRefusal::TokenLimit => {
                             (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
@@ -1521,6 +1535,7 @@ async fn run_application_revocation(
                 ),
                 Ok(ApplicationRevocation::Access {
                     access,
+                    grant_id,
                     revoked_tokens,
                     row_removed,
                 }) => (
@@ -1529,6 +1544,7 @@ async fn run_application_revocation(
                         "applicationId": application_id,
                         "revoked": "refresh_token",
                         "accessId": access.access_id,
+                        "grantId": grant_id,
                         "revokedTokens": revoked_tokens,
                         "accessRemoved": row_removed,
                     })),

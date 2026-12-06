@@ -501,6 +501,14 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "{action}"
         );
     }
+    let issued = application_audit(&apps, "applications.token.issued");
+    let grant_id = issued[0]["grantId"].as_str().unwrap();
+    let revoked = application_audit(&apps, "applications.token.revoked")
+        .into_iter()
+        .find(|event| event["revoked"] == "refresh_token")
+        .unwrap();
+    assert_eq!(revoked["grantId"], grant_id);
+
     let audit = serde_json::to_string(&read_audit_records(&apps.fixture.audit_path)).unwrap();
     assert!(audit.contains(APP));
     for secret in [

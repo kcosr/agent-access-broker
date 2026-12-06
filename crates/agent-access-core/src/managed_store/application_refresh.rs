@@ -40,14 +40,12 @@ impl InstalledRefreshToken {
         Self(bytes)
     }
 
-    fn retry_cipher(&self) -> Result<Aes256Gcm, ManagedStoreError> {
-        // The retired secret is the keying material, so the stored hashes and
-        // Broker hash key alone cannot recover the current token.
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(self.secret())
+    fn retry_cipher(&self, hasher: &BrokerTokenHasher) -> Result<Aes256Gcm, ManagedStoreError> {
+        // The key requires the raw retired token and the Broker hash key.
+        let key = URL_SAFE_NO_PAD
+            .decode(hasher.hmac_base64url(REFRESH_RETRY_KEY_CONTEXT, &self.0)?)
             .map_err(|_| invalid_refresh_state())?;
-        mac.update(REFRESH_RETRY_KEY_CONTEXT);
-        mac.update(self.handle());
-        Aes256Gcm::new_from_slice(&mac.finalize().into_bytes()).map_err(|_| invalid_refresh_state())
+        Aes256Gcm::new_from_slice(&key).map_err(|_| invalid_refresh_state())
     }
 }
 
@@ -81,6 +79,7 @@ pub(super) struct SealedSecret {
 
 impl SealedSecret {
     fn seal(
+        hasher: &BrokerTokenHasher,
         presented: &InstalledRefreshToken,
         current: &InstalledRefreshToken,
         current_hash: &str,
@@ -88,7 +87,7 @@ impl SealedSecret {
         let mut nonce = [0; 12];
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = presented
-            .retry_cipher()?
+            .retry_cipher(hasher)?
             .encrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
@@ -107,7 +106,7 @@ impl SealedSecret {
         hasher: &BrokerTokenHasher,
     ) -> Result<String, ManagedStoreError> {
         let secret = presented
-            .retry_cipher()?
+            .retry_cipher(hasher)?
             .decrypt(
                 Nonce::from_slice(&self.nonce),
                 Payload {
@@ -140,43 +139,33 @@ pub(super) enum RefreshClassification {
     Reuse(InstalledGrant),
 }
 
-fn live_owned_grant(
+fn owned_grant(
     conn: &Connection,
     registration: &ApplicationRegistration,
     handle_hash: &str,
-    idle_ttl: Option<u64>,
-    now: DateTime<Utc>,
 ) -> Result<Option<InstalledGrant>, ManagedStoreError> {
-    let grant = conn
-        .query_row(
-            "SELECT g.grant_id, g.access_id, a.principal_id, g.last_used_at, g.refresh_token_hash
+    conn.query_row(
+        "SELECT g.grant_id, g.access_id, a.principal_id, g.last_used_at, g.refresh_token_hash
              FROM application_grants g JOIN application_access a ON a.access_id = g.access_id
              WHERE g.refresh_handle_hash = ?1 AND g.rotates = 1 AND a.application_id = ?2
                AND g.client_id_url IS ?3",
-            params![
-                handle_hash,
-                registration.application_id,
-                registration.client_id_url
-            ],
-            |row| {
-                Ok(InstalledGrant {
-                    grant_id: row.get(0)?,
-                    access_id: row.get(1)?,
-                    principal_id: row.get(2)?,
-                    last_used_at: row.get(3)?,
-                    current_hash: row.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(sql_unavailable)?;
-    if let (Some(grant), Some(idle_ttl)) = (&grant, idle_ttl)
-        && rotating_grant_lapsed(&grant.last_used_at, now, idle_ttl)?
-        && !grant_has_live_broker_token(conn, &grant.grant_id, &normalized_timestamp(now))?
-    {
-        return Ok(None);
-    }
-    Ok(grant)
+        params![
+            handle_hash,
+            registration.application_id,
+            registration.client_id_url
+        ],
+        |row| {
+            Ok(InstalledGrant {
+                grant_id: row.get(0)?,
+                access_id: row.get(1)?,
+                principal_id: row.get(2)?,
+                last_used_at: row.get(3)?,
+                current_hash: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql_unavailable)
 }
 
 pub(super) fn classify_refresh(
@@ -190,16 +179,15 @@ pub(super) fn classify_refresh(
     let Some(presented) = InstalledRefreshToken::parse(token) else {
         return Ok(RefreshClassification::Unknown);
     };
-    let Some(grant) = live_owned_grant(
-        conn,
-        registration,
-        &presented.handle_hash(hasher)?,
-        idle_ttl,
-        now,
-    )?
-    else {
+    let Some(grant) = owned_grant(conn, registration, &presented.handle_hash(hasher)?)? else {
         return Ok(RefreshClassification::Unknown);
     };
+    if let Some(idle_ttl) = idle_ttl
+        && rotating_grant_lapsed(&grant.last_used_at, now, idle_ttl)?
+        && !grant_has_live_broker_token(conn, &grant.grant_id, &normalized_timestamp(now))?
+    {
+        return Ok(RefreshClassification::Unknown);
+    }
     let presented_hash = hasher.hash(token)?;
     if constant_time_eq(presented_hash.as_bytes(), grant.current_hash.as_bytes()) {
         return Ok(RefreshClassification::Current(InstalledRefresh {
@@ -289,7 +277,7 @@ pub(super) fn refresh_for_mint(
         let next = presented.with_secret(&secret);
         let raw_next = next.encode();
         let next_hash = hasher.hash(&raw_next)?;
-        let sealed = SealedSecret::seal(&presented, &next, &next_hash)?;
+        let sealed = SealedSecret::seal(hasher, &presented, &next, &next_hash)?;
         conn.execute(
             "UPDATE application_grant_retired_tokens
              SET retry_secret_nonce = NULL, retry_secret_ciphertext = NULL
@@ -387,13 +375,7 @@ impl ManagedStore {
         let current = normalized_timestamp(now);
         let actor = format!("application:{}", registration.application_id);
         let outcome = if let Some(token) = InstalledRefreshToken::parse(token) {
-            if let Some(grant) = live_owned_grant(
-                &tx,
-                registration,
-                &token.handle_hash(hasher)?,
-                self.installed_idle_ttl(registration),
-                now,
-            )? {
+            if let Some(grant) = owned_grant(&tx, registration, &token.handle_hash(hasher)?)? {
                 let revoked_tokens = end_grant(&tx, &grant.grant_id, &actor, &current)?;
                 ApplicationRevocation::InstalledGrant {
                     principal_id: grant.principal_id,

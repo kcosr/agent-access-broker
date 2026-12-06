@@ -259,6 +259,8 @@ pub struct ApplicationTokenMint {
     pub evicted_grant: Option<ApplicationGrantEviction>,
     /// This mint made room by ending its grant's oldest live Broker token.
     pub ended_oldest_broker_token: bool,
+    /// This installed-client retry returned the current refresh token again.
+    pub refresh_retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +314,7 @@ pub enum ApplicationRevocation {
     /// last grant's removal disconnects the access under its retention rules.
     Access {
         access: ApplicationAccessRecord,
+        grant_id: String,
         revoked_tokens: u64,
         row_removed: bool,
     },
@@ -1198,6 +1201,7 @@ impl ManagedStore {
             };
             ApplicationRevocation::Access {
                 access,
+                grant_id: grant.grant_id,
                 revoked_tokens,
                 row_removed,
             }
@@ -1908,6 +1912,7 @@ fn mint_tx(
     if principal.kind != "user" || principal.status != "active" {
         return refused(ApplicationGrantRefusal::PrincipalUnavailable, Some(&access));
     }
+    let refresh_retry = matches!(&source, MintSource::InstalledRefresh(_, Some(_)));
     let minted = match source {
         MintSource::Code(resource) => {
             exchange_for_grant(tx, hasher, &access, registration, resource.as_deref(), now)?
@@ -2035,6 +2040,7 @@ fn mint_tx(
         replaced_tokens: minted.replaced_tokens,
         evicted_grant: minted.evicted_grant,
         ended_oldest_broker_token: minted.ended_oldest_broker_token,
+        refresh_retry,
     })))
 }
 

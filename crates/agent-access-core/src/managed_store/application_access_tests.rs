@@ -360,6 +360,51 @@ fn refresh(
     )
 }
 
+fn assert_retry_seal_uses_broker_key(
+    store: &ManagedStore,
+    grant_id: &str,
+    previous: &[u8],
+    current: &str,
+) {
+    const RETRY_CONTEXT: &[u8] = b"agent-access/application-refresh/retry/v1";
+    let (nonce, ciphertext, current_hash): (Vec<u8>, Vec<u8>, String) = store
+        .connection
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT r.retry_secret_nonce, r.retry_secret_ciphertext, g.refresh_token_hash
+             FROM application_grant_retired_tokens r JOIN application_grants g USING (grant_id)
+             WHERE r.grant_id = ?1",
+            [grant_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let open = |key: &[u8]| {
+        Aes256Gcm::new_from_slice(key).unwrap().decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: current_hash.as_bytes(),
+            },
+        )
+    };
+
+    let derive = |hasher: &BrokerTokenHasher| {
+        URL_SAFE_NO_PAD
+            .decode(hasher.hmac_base64url(RETRY_CONTEXT, previous).unwrap())
+            .unwrap()
+    };
+    let wrong_hasher = BrokerTokenHasher {
+        key: Arc::new([7; 32]),
+    };
+    assert!(open(&derive(&wrong_hasher)).is_err());
+    let secret = open(&derive(&hasher())).unwrap();
+    let current = URL_SAFE_NO_PAD
+        .decode(current.strip_prefix(REFRESH_TOKEN_PREFIX).unwrap())
+        .unwrap();
+    assert!(secret.as_slice() == &current[REFRESH_HANDLE_BYTES..]);
+}
+
 #[test]
 fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
     let (_temp, store) = fixture();
@@ -406,6 +451,16 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
     let ApplicationMint::Broker(current) = renew_at(rotation_time, previous).unwrap() else {
         panic!("expected a Broker token");
     };
+    let previous_bytes = URL_SAFE_NO_PAD
+        .decode(previous.strip_prefix(REFRESH_TOKEN_PREFIX).unwrap())
+        .unwrap();
+    assert_retry_seal_uses_broker_key(
+        &store,
+        &first.grant_id,
+        &previous_bytes,
+        current.refresh_token.as_deref().unwrap(),
+    );
+
     let deadline = rotation_time + Duration::seconds(60);
     let ApplicationMint::Broker(retry) = renew_at(deadline, previous).unwrap() else {
         panic!("expected a Broker token");
@@ -414,9 +469,6 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
     assert!(current.refresh_token == retry.refresh_token);
 
     let debug = format!("{retry:?}");
-    let previous_bytes = URL_SAFE_NO_PAD
-        .decode(previous.strip_prefix(REFRESH_TOKEN_PREFIX).unwrap())
-        .unwrap();
     let handle = URL_SAFE_NO_PAD.encode(&previous_bytes[..REFRESH_HANDLE_BYTES]);
     assert!(!debug.contains(&handle));
     assert!(!debug.contains(previous));

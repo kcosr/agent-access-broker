@@ -149,6 +149,63 @@ async fn installed_exchange_purges_a_lapsed_grant_before_counting_capacity() {
 }
 
 #[tokio::test]
+async fn revoking_a_lapsed_grant_stays_effective_after_the_idle_limit_increases() {
+    let apps = installed_apps_with(|config| {
+        config
+            .applications
+            .get_mut(EDITOR)
+            .unwrap()
+            .refresh_idle_ttl = "1h".into();
+    })
+    .await;
+    let ended = sign_in(&apps, EDITOR, None).await;
+    let survivor = sign_in(&apps, EDITOR, None).await;
+    let ended_grant = issued_grant(&apps, &ended);
+    let surviving_grant = issued_grant(&apps, &survivor);
+    for (minted, grant) in [(&ended, &ended_grant), (&survivor, &surviving_grant)] {
+        age_grant(&apps, &grant.id);
+        expire_broker_token(&apps, minted, 1);
+    }
+
+    let token = ended["refresh_token"].as_str().unwrap();
+    let refresh = encoded(&[
+        ("client_id", EDITOR),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", token),
+    ]);
+    let (status, _, body) = apps.form(TOKEN_PATH, None, &refresh).await;
+    assert_eq!((status, body), invalid_grant());
+    assert!(application_grant_ids(&apps, EDITOR).contains(&ended_grant.id));
+
+    let (status, _, body) = apps
+        .form(
+            "/v1/applications/revoke",
+            None,
+            &encoded(&[("client_id", EDITOR), ("token", token)]),
+        )
+        .await;
+    assert_eq!((status, body), (StatusCode::OK, json!({})));
+
+    let mut new_config = apps.config.clone();
+    new_config
+        .applications
+        .get_mut(EDITOR)
+        .unwrap()
+        .refresh_idle_ttl = "7d".into();
+    apps.fixture._broker.reload_config(&new_config).await;
+    let (status, _, body) = apps.form(TOKEN_PATH, None, &refresh).await;
+    assert_eq!((status, body), invalid_grant());
+    assert_eq!(
+        application_grant_ids(&apps, EDITOR),
+        BTreeSet::from([surviving_grant.id.clone()])
+    );
+    let renewed =
+        installed_lifecycle::renew(&apps, EDITOR, survivor["refresh_token"].as_str().unwrap())
+            .await;
+    assert_eq!(issued_grant(&apps, &renewed).id, surviving_grant.id);
+}
+
+#[tokio::test]
 async fn successful_renewal_purges_other_lapsed_grants_and_ended_credentials() {
     let apps = installed_apps_with(|config| {
         config

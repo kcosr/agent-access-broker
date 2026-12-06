@@ -461,9 +461,10 @@ request returns 200 with `{}` for known and unknown tokens alike.
   application, the token's own grant must belong to that application and
   client ID. A confidential client can also revoke its application keys.
 - An installed application's refresh token carrying the handle of one of
-  its live grants ends that grant and its Broker tokens. A previous refresh
-  token for that grant works for this purpose too. The access settings,
-  other grants and outstanding codes stay in place.
+  its grants ends that grant and its Broker tokens, including for a lapsed
+  grant that is still stored. A previous refresh token for that grant works
+  for this purpose too. The access settings, other grants and outstanding
+  codes stay in place.
 - A confidential client's refresh token ends its grant and that grant's
   Broker tokens and access keys. If it was the last grant, the access
   disconnects under the same retention rules as a person's disconnect.
@@ -684,10 +685,10 @@ request receives the same 404 before any return to the client.
 | --- | --- |
 | `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. The record includes the matched registration's client address when it has one. |
 | `applications.token.attempted` | Before the store work for an installed application's code exchange or renewal. |
-| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. For installed applications, `endedOldestBrokerToken` records whether the mint ended its grant's oldest live token. Keys carry the application origin, access ID and key ID. |
+| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. For installed applications, `endedOldestBrokerToken` records whether the mint ended its grant's oldest live token. `refreshRetry` is true only when a retry returns the same current refresh token. Keys carry the application origin, access ID and key ID. |
 | `applications.authorize.refused` | A refused authorization request, with the application ID when the request named a registration. |
 | `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. A reuse refusal records `reason: "refresh_token_reuse"`, `grantId` and `revokedTokens`. |
-| `applications.token.revoked` | A revocation that ended a credential or grant. Installed refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
+| `applications.token.revoked` | A revocation that ended a credential or grant. Refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
@@ -713,12 +714,19 @@ retrying a committed rotation within its original 60-second window.
   the exchange and receive a Broker token using its PKCE verifier.
 - Codes and refresh tokens use prefixes outside the `aab_` token namespace.
   The authorization server accepts them only for their protocol operations.
+- For an installed application, retrying with the immediately previous
+  refresh token within 60 seconds of rotation returns the same current
+  token, so a lost response or two concurrent renewals need not end the
+  sign-in. Only the current token starts a rotation, and presenting a
+  retired token after its window ends a live sign-in at the token endpoint.
+  Any refresh token issued for the sign-in can end it by revocation.
 - The Broker stores keyed hashes of codes, current refresh tokens and
-  installed applications' refresh handles. It keeps each retired token's
-  keyed hash and retirement time for 60 seconds. Only the latest retired
-  token can recover the current token's secret from the encrypted retry
-  state. A pending request's parameters are encrypted with a key derived
-  from its ID, which the store does not hold.
+  installed applications' refresh handles. It honors retired-token records
+  for 60 seconds after retirement and removes expired records at the next
+  purge during token activity. The current token's secret is encrypted under
+  a key derived from the latest retired token and the Broker's token hash key.
+  A pending request's parameters are encrypted with a key derived from its ID,
+  which the store does not hold.
 - The approval is the person's own decision in their own browser session, with
   CSRF protection, for the account the page displayed. An administrator cannot
   connect an application for someone.

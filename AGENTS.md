@@ -509,12 +509,13 @@ a separate key label for the handle hash. The immediate refresh transaction
 classifies the token before checking access, principal, registration and
 capacity. An unknown handle or malformed token changes no credential. A
 successful mint with the current token retires it and generates a new
-secret. Keep the keyed hashes and timestamps of retirements for 60 seconds.
-Only the most recent retirement keeps the encrypted current secret, with
-an encryption key derived from the retired token. A repeat of that token
-inside the window mints under the usual checks and returns the same current
-refresh token without extending the window. An earlier retirement still
-inside the window returns `invalid_grant` and leaves the grant. Any other
+secret. Honor retired records for 60 seconds and remove expired records
+in the next purge during token activity. Seal the current secret on the
+most recent retirement row under a key derived from the retired token with
+the Broker's token hash key and a dedicated context label. A repeat of that
+token inside the window mints under the usual checks and returns the same
+current refresh token without extending the window. An earlier retirement
+still inside the window returns `invalid_grant` and leaves the grant. Any other
 token with a handle for that client's live grant returns `invalid_grant`
 and ends the grant with its Broker tokens in the same transaction, even
 if the access or person is disabled or the registration cannot mint.
@@ -530,10 +531,11 @@ failed completion audit keeps the committed result and withholds the secret.
 The client can recover a committed rotation within its original retry window.
 Never retry a mint automatically. Audit client identification failures and
 request refusals with a fixed reason and no supplied value. Record grant IDs
-on issuance, grant eviction and installed refresh-token revocation. Installed
-issuance includes `endedOldestBrokerToken`. Reuse refusals include
-`refresh_token_reuse`, `grantId` and `revokedTokens`. Use the validated client
-address on decision and issuance records when present.
+on issuance, grant eviction and refresh-token revocation. Installed issuance
+includes `endedOldestBrokerToken` and `refreshRetry`. Set `refreshRetry` to
+true only when a retry returned the same current refresh token. Reuse
+refusals include `refresh_token_reuse`, `grantId` and `revokedTokens`. Use
+the validated client address on decision and issuance records when present.
 
 A settings change, administrator removal, disconnect or principal disable
 ends the access's live Broker tokens in the same transaction;
@@ -567,10 +569,11 @@ served with `Referrer-Policy: no-referrer`; the portal's writes must keep
 sending `Origin`, which the sign-in routes check. Token, revocation
 and introspection requests are authentication-budget requests at pre-body
 admission whatever other Broker credential they carry. An installed
-application revokes a refresh grant by its handle or one Broker token by
-its own grant link. Require the same application and exact client address
-as the grant. After valid identification and form checks, answer 200 even
-if no token matches. Installed revocation and reuse preserve other grants,
+application revokes a refresh grant by its handle, including a retained
+lapsed grant, or one Broker token by its own grant link. Require the same
+application and exact client address as the grant. After valid identification
+and form checks, answer 200 even if no token matches. Installed revocation
+and reuse preserve other grants,
 outstanding codes and administrator settings, even for the last grant.
 A person's disconnect or a confidential client's revocation of its last
 grant cancels outstanding codes and preserves administrator restrictions.

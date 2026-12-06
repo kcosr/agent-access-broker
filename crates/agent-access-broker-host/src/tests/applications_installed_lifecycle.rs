@@ -226,6 +226,17 @@ async fn installed_refresh_distinguishes_unknown_current_retry_superseded_and_re
             .all(|row| row.hash != original_hash),
         "the expired hash must leave retirement storage"
     );
+    let retry_flags: Vec<_> = application_audit(&apps, "applications.token.issued")
+        .into_iter()
+        .filter(|event| {
+            event["grantId"] == grant_id.as_str() && event["grantType"] == "refresh_token"
+        })
+        .map(|event| event["refreshRetry"].clone())
+        .collect();
+    assert_eq!(
+        retry_flags,
+        [json!(false), json!(true), json!(false), json!(false)]
+    );
     assert_eq!(
         refresh(
             &apps,
@@ -481,6 +492,52 @@ async fn an_installed_refresh_can_retry_an_audit_failure_before_or_after_commit(
                 "the audit contains refresh material"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn reuse_commits_grant_revocation_and_logs_an_error_when_its_audit_append_fails() {
+    let apps = installed_apps().await;
+    let first = sign_in(&apps, EDITOR, None).await;
+    let grant = issued_grant(&apps, &first);
+    let original = refresh_token(&first);
+    let renewed = renew(&apps, EDITOR, original).await;
+    age_retired_token(&apps, &grant.id, original, 61);
+
+    let audit = Connection::open(&apps.fixture.audit_path).unwrap();
+    audit.execute_batch(
+        "CREATE TRIGGER fail_reuse_refusal_audit BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'applications.token.refused'
+           AND json_extract(NEW.record_json, '$.providerAudit.application.reason') = 'refresh_token_reuse'
+         BEGIN SELECT RAISE(ABORT, 'synthetic-reuse-audit-failure'); END;",
+    ).unwrap();
+    let traces = install_trace_capture().start();
+    assert_eq!(
+        traces.run(refresh(&apps, EDITOR, original, &[])).await,
+        invalid_grant()
+    );
+    assert!(application_grant_ids(&apps, EDITOR).is_empty());
+    assert_eq!(live_tokens(&apps, &grant.id), 0);
+    assert!(reuse_records(&apps).is_empty());
+
+    let captured = traces.take_events();
+    assert!(
+        captured.iter().any(|event| {
+            event["event"] == "application_refresh_reuse_audit_append_failed"
+                && event["level"] == "ERROR"
+                && event["reasonCode"] == "audit_unavailable"
+                && event["applicationId"] == EDITOR
+                && event["grantId"] == grant.id
+        }),
+        "the committed reuse must produce an audit failure error event"
+    );
+    let serialized = serde_json::to_string(&captured).unwrap();
+    let handle = URL_SAFE_NO_PAD.encode(&refresh_bytes(original)[..16]);
+    for secret in [original, refresh_token(&renewed), handle.as_str()] {
+        assert!(
+            !serialized.contains(secret),
+            "the trace contains refresh material"
+        );
     }
 }
 
