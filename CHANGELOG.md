@@ -14,7 +14,7 @@ All notable changes to this project are documented in this file.
   return 400. Rollback requires the matching pre-migration database,
   configuration, keys and executable. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143), [#145](https://github.com/kcosr/agent-access-broker/pull/145))
 
 - **Jira issue updates can edit multiple fields in one request.** Existing
   `issue.update` grants authorize supported standard fields and approved custom
@@ -326,7 +326,7 @@ All notable changes to this project are documented in this file.
   CLI. See
   [MCP sign-in](docs/mcp.md#sign-in-from-an-mcp-client) and
   [application access](docs/applications.md#managing-access).
-  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143), [#145](https://github.com/kcosr/agent-access-broker/pull/145))
 
 - **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.
