@@ -860,6 +860,13 @@ Agent Access Broker applies these controls in the request path:
   continue to apply. Every successful raw download carries
   `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
   See [attachment media policy](configuration.md#jira-and-confluence-attachment-media-policy).
+- **Jira custom-field policies** apply after project authorization. Create
+  and update each default to `"deny"` with a list of allowed IDs. An
+  operation set to `"allow"` permits every caller with that action grant to
+  set custom fields their Jira connection can set in authorized projects,
+  including future fields, subject to the configured exceptions and the
+  action's field validation. Review site-specific hierarchy and planning
+  fields when choosing exceptions. See [Jira configuration](configuration.md#providersjira).
 - **Bounded validation feedback**: broker-local malformed-body and unsupported
   body-format failures remain actionable through lookup-backed flows. Only
   after an authorized Jira, Confluence, or GitLab REST mutation may the broker

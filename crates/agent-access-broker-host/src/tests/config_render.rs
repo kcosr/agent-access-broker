@@ -1303,8 +1303,12 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
         dependency_inward,
     } = issue_links;
     let JiraCustomFieldsConfig {
+        update_default_policy,
         update_allowed_field_ids,
+        update_denied_field_ids,
+        create_default_policy,
         create_allowed_field_ids,
+        create_denied_field_ids,
     } = custom_fields;
     Fields::default()
         .put("tenant_host", tenant_host.as_str())
@@ -1375,17 +1379,43 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
         .put(
             "custom_fields",
             Fields::default()
+                .put("update_default_policy", update_default_policy.as_str())
                 .put(
                     "update_allowed_field_ids",
                     strings(update_allowed_field_ids),
                 )
+                .put("update_denied_field_ids", strings(update_denied_field_ids))
+                .put("create_default_policy", create_default_policy.as_str())
                 .put(
                     "create_allowed_field_ids",
                     strings(create_allowed_field_ids),
                 )
+                .put("create_denied_field_ids", strings(create_denied_field_ids))
                 .value(),
         )
         .value()
+}
+
+#[test]
+fn jira_custom_field_policies_render_both_defaults_and_exception_lists() {
+    let document: Value = toml::from_str(
+        r#"
+        tenant_host = "jira.example.test"
+        [custom_fields]
+        update_default_policy = "allow"
+        update_allowed_field_ids = []
+        update_denied_field_ids = ["customfield_12345"]
+        create_default_policy = "deny"
+        create_allowed_field_ids = ["customfield_10421"]
+        create_denied_field_ids = []
+        "#,
+    )
+    .unwrap();
+    let jira = document.clone().try_into::<JiraProviderConfig>().unwrap();
+    assert_eq!(
+        jira_value(&jira)["custom_fields"],
+        document["custom_fields"]
+    );
 }
 
 fn confluence_value(confluence: &ConfluenceProviderConfig) -> Value {

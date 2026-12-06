@@ -55,7 +55,7 @@ pub(super) fn create_descriptor(config: &JiraProviderConfig) -> ActionDescriptor
         "description",
         AttributionRepresentation::Adf,
     ))
-    .documentation(json!({"allowedFieldIds": config.custom_fields.create_allowed_field_ids}))
+    .documentation(config.custom_fields.create_policy().documentation())
     .audit_input("project", "Project")
     .audit_input("summary", "Summary")
 }
@@ -86,7 +86,7 @@ fn custom_fields_input_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": CUSTOM_LIMIT,
-        "description": "Optional operator-approved custom fields. When supplied, Jira create metadata verifies each value.",
+        "description": "Optional custom fields permitted by the Broker's create policy. Each value must match live Jira create metadata.",
         "items": {
             "type": "object",
             "additionalProperties": false,
@@ -287,15 +287,11 @@ impl AdditionalFields {
         &self,
         config: &JiraProviderConfig,
     ) -> Result<(), ProviderError> {
-        if self.custom.iter().any(|field| {
-            !config
-                .custom_fields
-                .create_allowed_field_ids
-                .contains(&field.id)
-        }) {
+        let policy = config.custom_fields.create_policy();
+        if self.custom.iter().any(|field| !policy.allows(&field.id)) {
             return Err(ProviderError::domain(
                 &update_fields::CUSTOM_FIELD_NOT_ALLOWED,
-                "Jira custom field is not allowlisted for issue creation",
+                "The Jira custom-field policy denies a field for issue creation",
             ));
         }
         if self.is_empty() {
@@ -623,10 +619,7 @@ impl Field<'_> {
             broker_input = (choices_usable && self.has_set_operation()).then_some(field.input);
         } else if choices_usable
             && self.writable_kind().is_some()
-            && config
-                .create_allowed_field_ids
-                .iter()
-                .any(|id| id == self.id)
+            && config.create_policy().allows(self.id)
         {
             broker_input = Some("customFields");
         }

@@ -1848,7 +1848,7 @@ impl JiraProvider {
             "credentialMode": request.credential_mode(),
         });
         let outcome = async {
-            // Allowlist and byte-limit denials belong after the host admits
+            // Field policy and byte-limit denials belong after the host admits
             // the action, before reconfirming the target with Jira.
             inputs.additional_fields.check_configuration(&self.config)?;
             let credential = &self.execution_credential(request.admitted())?;

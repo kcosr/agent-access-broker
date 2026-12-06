@@ -1494,18 +1494,20 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   and mutation readbacks keep their own shapes. Hierarchy shares the existing
   universal same-mode issue-link gate and never triggers target fetches.
   Issue updates use the existing project grant and one PUT by confirmed
-  immutable issue ID. Admitted calls check the empty-by-default edit allowlist
+  immutable issue ID. Admitted calls check the update custom-field policy
   and combined Jira wire budget before reconfirmation to preserve precise
   denials. Use explicit standard clears, required custom values, and native
   label deltas. Jira owns field editability. Verify the compact readback by
   ID and preserve mutation receipts. Audit field IDs on admitted outcomes
   while excluding submitted values and raw Jira validation text.
-  Optional custom fields on `issue.create` have an empty-by-default allowlist,
-  checked after Broker authorization and before upstream requests. The
-  existing create grant covers supported standard fields. Match their exact
-  Jira system schema and observed `set` operation. Use the full bounded
-  `id` and `name` choice lists and exclude archived versions. Reject
-  malformed archive flags. Use one bounded preflight with the selected
+  Custom-field policies for update and create independently default to deny
+  with allowed field IDs. A default of allow uses denied field IDs.
+  Publish the default and active exception list in action detail. For
+  `issue.create`, check the policy after Broker authorization and before
+  upstream requests. The existing create grant covers supported standard
+  fields. Match their exact Jira system schema and observed `set` operation.
+  Use the full bounded `id` and `name` choice lists and exclude archived
+  versions. Reject malformed archive flags. Use one bounded preflight with the selected
   execution credential and confirmed numeric project ID for both field
   families. Apply the combined serialized field cap before upstream work,
   recheck the project by ID, and send one create POST after preflight succeeds.

@@ -11,6 +11,17 @@ const PRIVATE: &str = "private-custom-field-value";
 const BODY_LIMIT: usize = 128;
 
 async fn start(backend: Arc<StubJiraBackend>, allowed_field_ids: &[&str]) -> RunningBroker {
+    start_with_custom_fields(
+        backend,
+        json!({"update_allowed_field_ids": allowed_field_ids}),
+    )
+    .await
+}
+
+async fn start_with_custom_fields(
+    backend: Arc<StubJiraBackend>,
+    custom_fields: Value,
+) -> RunningBroker {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
         agent_access_broker::build_identity(),
@@ -35,7 +46,7 @@ async fn start(backend: Arc<StubJiraBackend>, allowed_field_ids: &[&str]) -> Run
         .unwrap()
         .insert(
             "custom_fields".into(),
-            toml::Value::try_from(json!({"update_allowed_field_ids":allowed_field_ids})).unwrap(),
+            toml::Value::try_from(custom_fields).unwrap(),
         );
     document["providers"]["jira"]["content"]
         .as_table_mut()
@@ -340,6 +351,57 @@ async fn jira_update_allowlist_and_project_refusals_preserve_admission_and_priva
     assert!(audit.contains("jira_custom_field_not_allowed"));
     assert!(audit.contains(FIELD));
     assert!(!audit.contains(PRIVATE));
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jira_update_default_allow_refuses_denied_and_noncanonical_fields() {
+    let backend = backend();
+    let broker = start_with_custom_fields(
+        backend.clone(),
+        json!({
+            "update_default_policy": "allow", "update_denied_field_ids": [FIELD],
+        }),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let invoke = |field| {
+        let mut request = inputs(json!(PRIVATE));
+        request["customFields"][0]["fieldId"] = json!(field);
+        client
+            .post(format!("{}/v1/invoke/jira/{ACTION}", broker.public_url()))
+            .bearer_auth("agent-token")
+            .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .json(&json!({"inputs": request}))
+            .send()
+    };
+
+    for invalid in [
+        "customfield_012345",
+        "Customfield_12345",
+        " customfield_12345 ",
+        "summary",
+        "project",
+        "security",
+    ] {
+        let response = invoke(invalid).await.unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+        denial(&response.json().await.unwrap(), "input_invalid");
+    }
+    assert!(backend.credential_observations.lock().unwrap().is_empty());
+
+    let response = invoke(FIELD).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    denial(
+        &response.json().await.unwrap(),
+        "jira_custom_field_not_allowed",
+    );
+    assert!(backend.updated_issues.lock().unwrap().is_empty());
+    assert_credential_observations(&backend, &[("issue_metadata", "jira-lookup-token")]);
     stop(broker).await;
 }
 

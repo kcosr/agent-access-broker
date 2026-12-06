@@ -314,6 +314,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Independent Jira custom-field defaults for create and update.** Both
+  operations default to `"deny"` with allowed field IDs. Operators can set
+  either default to `"allow"` with denied field IDs as exceptions. Action
+  details show the active policy and its list. See
+  [Jira provider configuration](docs/configuration.md#providersjira).
+
 - **MCP sign-in for installed applications.** Register with
   `client_type = "public"` and use `client_id_url` for applications that
   present their own client address. Public registrations can omit return
