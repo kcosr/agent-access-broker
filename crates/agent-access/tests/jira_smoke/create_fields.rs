@@ -411,6 +411,8 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         )
         .await;
     stdio.notify("notifications/initialized", json!({}));
+    let local_listing = stdio.request("tools/list", json!({})).await;
+    let local_tools = local_listing["result"]["tools"].as_array().unwrap();
     let http = HttpMcp::start(&broker, "jira", &token, false).await;
     let listing = http.list().await;
     let tools = listing["result"]["tools"].as_array().unwrap();
@@ -422,6 +424,12 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         .call(describe, json!({"service":"jira","action":WRITE}))
         .await;
     assert_eq!(detail["structuredContent"]["readOnly"], false);
+    assert_eq!(detail["structuredContent"]["mcpTool"]["name"], WRITE);
+    assert!(
+        detail["structuredContent"]["mcpTool"]
+            .get("annotations")
+            .is_none()
+    );
     assert_eq!(
         detail["structuredContent"]["documentation"]["allowedFieldIds"],
         json!([FIELD])
@@ -436,6 +444,16 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
         (WRITE, "jira_issue_create", write_inputs(), assert_write),
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == action).unwrap();
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": action == READ}));
+        let local_tool = local_tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(local_tool["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(
+            local_tool["inputSchema"]["properties"]["outputPath"]["type"],
+            "string"
+        );
         let arguments = json!({"inputs":inputs});
         let local = stdio
             .request("tools/call", json!({"name":name,"arguments":arguments}))

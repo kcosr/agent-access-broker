@@ -36,6 +36,11 @@ the restriction. Reads still require their normal grants. After identity-access
 changes, reconnect through the approved launcher; old sessions do not regain
 authority after pause/resume, and a pause does not cancel already admitted work.
 
+The action tool's `readOnlyHint` is advisory. HTTP uses the Broker's action
+classification. Local stdio sets the hint to false for any action that accepts
+`outputPath` because it can overwrite a file. The Broker applies current
+permissions to each invocation.
+
 ## Find an action and read its arguments
 
 Use a loaded action directly when its description and schema are sufficient.

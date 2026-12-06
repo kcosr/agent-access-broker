@@ -676,6 +676,18 @@ omitted to use effective broker authorization. An empty or ordering-only query
 can browse that boundary. Jira needs finite project narrowing or a caller filter;
 Confluence retains its page/blogpost type restriction even for all-space grants.
 
+Every action tool in `tools/list` publishes a Boolean `annotations.readOnlyHint`.
+HTTP MCP uses the Broker catalog's read-only classification. For imported
+actions, this is the Read-only or Write-capable classification accepted by an
+administrator. Local stdio sets the hint to false whenever the argument contract
+accepts `outputPath`, which can overwrite a local file. All currently offered
+stdio action tools accept it. A tool without that argument uses the catalog
+classification.
+
+The action tool's only annotation is `readOnlyHint`. The `actions_describe`
+helper returns the tool name and schemas in `mcpTool`. The hint is advisory,
+and the Broker continues to authorize each call under its current policy and
+identity restrictions.
 
 The following fixed Broker wire names accept flat JSON arguments, without the provider
 `inputs`/`requestFile` wrapper. They read broker metadata without changing
@@ -1323,7 +1335,7 @@ in-flight cancellation, no retries, and current per-request protocol discovery.
 Use the repository's build-service wrapper when available.
 
 Gmail’s eleven JSON actions are available through both MCP transports when granted.
-Read annotations come from the Gmail descriptor; account linking remains a browser
+Account linking remains a browser
 management operation. Mail is untrusted data. See [Gmail](providers-gmail.md).
 
 

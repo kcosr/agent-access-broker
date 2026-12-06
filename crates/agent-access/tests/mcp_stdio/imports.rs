@@ -43,8 +43,8 @@ async fn upstream(
         "tools/list" => {
             let schema = json!({"type":"object","$defs":{"message":{"type":"string","enum":["read","write","http MCP read","stdio MCP write"]}},"properties":{"message":{"$ref":"#/$defs/message"}},"required":["message"],"additionalProperties":false});
             json!({"tools":[
-                {"name":RAW_MCP_READ,"description":"Reads an item","inputSchema":schema,"annotations":{"readOnlyHint":true}},
-                {"name":"update_item","description":"Updates an item","inputSchema":schema}
+                {"name":RAW_MCP_READ,"description":"Reads an item","inputSchema":schema,"annotations":{"readOnlyHint":false,"openWorldHint":false}},
+                {"name":"update_item","description":"Updates an item","inputSchema":schema,"annotations":{"readOnlyHint":true}}
             ]})
         }
         "tools/call" => {
@@ -509,6 +509,12 @@ async fn exercise_import(openapi: bool) {
             .find(|action| action["definition"]["action"] == name)
             .unwrap()["definition"];
         assert_eq!(definition["readOnly"], read_only);
+        if !openapi {
+            assert_eq!(
+                definition["annotations"]["toolAnnotations"]["readOnlyHint"],
+                !read_only
+            );
+        }
     }
     let grant = run(
         &admin_config,
@@ -704,16 +710,18 @@ async fn exercise_import(openapi: bool) {
     let tools = rpc_response(response).await;
     let read_name = agent_access_core::mcp::tool_name("imported", "item.read");
     let write_name = agent_access_core::mcp::tool_name("imported", "item.update");
-    let read_tool = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == read_name)
-        .unwrap();
-    assert_eq!(
-        read_tool["_meta"]["agent-access/sensitive-output-pointers"],
-        json!([sensitive_pointer])
-    );
+    let http_tools = tools["result"]["tools"].as_array().unwrap();
+    for (name, read_only) in [(&read_name, true), (&write_name, false)] {
+        let tool = http_tools
+            .iter()
+            .find(|tool| tool["name"] == *name)
+            .unwrap();
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": read_only}));
+        assert_eq!(
+            tool["_meta"]["agent-access/sensitive-output-pointers"],
+            json!([sensitive_pointer])
+        );
+    }
     let response=request(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":read_name,"arguments":{"inputs":inputs(json!({"message":"http MCP read"}))}}})).header("mcp-session-id",&session).header("mcp-protocol-version",DOWNSTREAM_MCP).send().await.unwrap();
     assert_eq!(
         rpc_response(response).await["result"]["structuredContent"]
@@ -734,16 +742,18 @@ async fn exercise_import(openapi: bool) {
     let mut stdio = McpProcess::start(&agent_config);
     stdio.initialize().await;
     let tools = stdio.request("tools/list", json!({})).await;
-    let write_tool = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == write_name)
-        .unwrap();
-    assert_eq!(
-        write_tool["_meta"]["agent-access/sensitive-output-pointers"],
-        json!([sensitive_pointer])
-    );
+    let stdio_tools = tools["result"]["tools"].as_array().unwrap();
+    for name in [&read_name, &write_name] {
+        let tool = stdio_tools
+            .iter()
+            .find(|tool| tool["name"] == *name)
+            .unwrap();
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(
+            tool["_meta"]["agent-access/sensitive-output-pointers"],
+            json!([sensitive_pointer])
+        );
+    }
     let write = stdio
         .request(
             "tools/call",

@@ -820,6 +820,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- **MCP action tools publish read-only hints.** HTTP MCP uses the Broker's
+  action classification. Stdio marks tools that accept a local output
+  destination as write-capable. See [MCP discovery](docs/mcp.md#discovery-helpers).
+
 - **CloudBees CI verification requires a job target.** The `cloudbees_ci`
   consumer now returns HTTP 400 `input_invalid` for an inputless check that
   previously reported `local_verified`. Supply `--controller` and `--job`

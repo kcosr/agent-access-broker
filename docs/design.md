@@ -757,6 +757,10 @@ every such change. JSON and multipart-upload action responses support local
 file/metadata destinations, including mutations. Dedicated raw downloads retain
 their streaming contract.
 
+HTTP MCP uses this classification for the advisory `tools/list` read-only hint.
+Stdio MCP sets the hint to false for tools that accept a local output destination.
+See [MCP tool annotations](mcp.md#discovery-helpers).
+
 Scoped native read actions can separately opt into reporting universal reach.
 The host accepts this only for ordinary resource authorization, without native
 search, imported/command enforcement or private resource attributes. After
