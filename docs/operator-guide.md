@@ -2082,21 +2082,22 @@ permissions. [Jira issue edits](providers-jira.md#issueupdate)
    the affected projects and principals before upgrading. Narrow or revoke
    permissions for callers who should lack the expanded edit authority.
    Replace tokens whose immutable restrictions need to change.
-2. If an unreleased installation has `issue.custom_field.set` grants,
+2. Pause clients that use the retired action before changing grants.
+   Let in-flight requests finish or reconcile them before proceeding.
+3. If an unreleased installation has `issue.custom_field.set` grants,
    use the old Broker to remove the retired action from every managed
    grant, including disabled and subjectless drafts. Preserve its other
-   actions and delete grants that contained only the retired action. Make the same
-   edits to static grants in the staged configuration. Stale grants fail
-   startup policy validation with `action_unknown`.
-3. Remove the old `providers.jira.custom_fields.allowed_field_ids` key
+   actions. Delete grants that contained only the retired action. Apply
+   the same edits to static grants in the staged configuration. Stale grants
+   fail startup policy validation with `action_unknown`.
+4. Remove the old `providers.jira.custom_fields.allowed_field_ids` key
    from the staged configuration. Explicitly select approved IDs under
-   `update_allowed_field_ids` for the expanded grant. Pause any clients
-   that use the retired action until their replacement versions and
-   permissions are ready.
-4. Activate the updated Broker with the staged configuration. Verify
-   the effective grants and any paired client calls. For rollback, start
-   the prior Broker with its matching provider configuration and restore
-   the corresponding client version and grants where needed.
+   `update_allowed_field_ids` for the expanded grant.
+5. Activate the updated Broker with the staged configuration. Verify the
+   effective grants and paired client requests before resuming clients.
+   For rollback, start the prior Broker with its matching provider
+   configuration and restore the corresponding client version and grants
+   where needed.
 
 ### Agent token issuance upgrade
 

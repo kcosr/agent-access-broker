@@ -267,12 +267,15 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
     let update = &catalog_action(&catalog_value, "jira", "issue.update")["inputSchema"];
     assert!(!requires(update, "content"));
     assert!(!requires(update, "summary"));
-    for field in ["summary", "content"] {
+    for (field, description) in [
+        ("summary", "Supply at least one field edit per request."),
+        ("content", "Required with contentFormat."),
+    ] {
         assert!(
             update["properties"][field]["description"]
                 .as_str()
                 .unwrap()
-                .contains("Give at least one of summary or content.")
+                .contains(description)
         );
     }
     let update_validator = jsonschema::validator_for(update).unwrap();
@@ -363,7 +366,7 @@ async fn jira_schema_accepts_relations_that_the_provider_still_refuses() {
         (
             "issue.update",
             json!({"issue": "PROJ-1"}),
-            "jira.issue.update requires summary or content with contentFormat",
+            "jira.issue.update requires summary or content with contentFormat or an additional field edit",
         ),
         (
             "issue.update",

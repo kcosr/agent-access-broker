@@ -26,7 +26,7 @@ pub(super) fn descriptor(config: &JiraProviderConfig) -> ActionDescriptor {
         },
         "summary": {
             "type": "string",
-            "description": "1–1024 UTF-8 bytes after broker validation, without NUL, CR, or LF."
+            "description": "1–1024 UTF-8 bytes after broker validation, without NUL, CR, or LF. Supply at least one field edit per request."
         },
         "contentFormat": {
             "type": "string", "enum": ["adf", "markdown", "plain_text"],

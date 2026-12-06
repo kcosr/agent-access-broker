@@ -271,7 +271,7 @@
   },
   "issue.update": {
     "scope": "A Jira project grant for issue.update authorizes all supported standard fields and all configured update custom fields in that project. Supply exactly one issue key or accepted browser URL. Optional expectedIssueId must match the confirmed immutable Jira issue ID before the write.",
-    "content": "Supply content with an explicit contentFormat to update the description. When advertised, adf is a JSON document object. Markdown and plain text are converted to ADF. Configured attribution is applied in native ADF when content is written. Oversize content returns body_size_denied and an unsupported format returns body_format_unsupported.",
+    "content": "Supply content with an explicit contentFormat to update the description. Other edits can omit this pair. Use the advertised contentFormat enum. The Broker requires an explicit format. When advertised, adf is a JSON document object. Markdown and plain_text strings convert to ADF. Let the Broker add the configured attribution footer in native ADF. Oversize content returns body_size_denied/413 and an unsupported format returns body_format_unsupported/415. Audit and diagnostics omit source and converted content.",
     "update": "Submit at least one edit. One synchronous Jira PUT can update summary, description, priorityId, labels, assigneeAccountId, dueDate, componentIds, affectedVersionIds, fixVersionIds, and customFields. Optional notifyUsers chooses Jira notifications. Omitting it uses Jira's default. Suppressing notifications may require additional Jira permission.",
     "standardFields": "Omitted fields retain their values. Replacement lists contain 1 to 20 unique entries. Use clearFields with assigneeAccountId, dueDate, labels, componentIds, affectedVersionIds, or fixVersionIds to request a clear. Use labelChanges.add and labelChanges.remove for native label deltas. Each field accepts one form per request.",
     "customFields": "Each entry requires a unique canonical fieldId from providers.jira.custom_fields.update_allowed_field_ids and a present JSON value. Null requests a custom field clear. Jira validates its field context, permission, values, and editability. The default empty allowlist permits zero custom field edits. The additional Jira-form fields and label operations share the content.max_body_bytes budget.",
@@ -307,7 +307,7 @@
         }
       }
     ],
-    "typedCommand": "Use agent-access jira issue update [OPTIONS] [ISSUE]. Run agent-access jira issue update --help for flags and input alternatives.",
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue update [OPTIONS] [ISSUE]; run agent-access jira issue update --help for flags and input alternatives.",
     "outputContent": "The common outputContentFormat selects each declared rich body as {format,value}. Jira supports markdown, text, and adf, with Markdown as the built-in preference. inputs.contentFormat controls writes independently."
   },
   "issue.view": {
