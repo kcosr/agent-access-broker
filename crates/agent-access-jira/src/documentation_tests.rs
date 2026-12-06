@@ -230,6 +230,38 @@ fn every_published_action_declares_bundled_result_schemas() {
 }
 
 #[test]
+fn create_and_update_documentation_publish_the_default_and_active_exceptions() {
+    let mut config = jira_config();
+    for (policy, list, active_key, inactive_key) in [
+        ("deny", "allowed", "allowedFieldIds", "deniedFieldIds"),
+        ("allow", "denied", "deniedFieldIds", "allowedFieldIds"),
+    ] {
+        config.custom_fields = serde_json::from_value(json!({
+            "create_default_policy": policy,
+            "update_default_policy": policy,
+            (format!("create_{list}_field_ids")): ["customfield_10001"],
+            (format!("update_{list}_field_ids")): ["customfield_10002"],
+        }))
+        .unwrap();
+        let descriptor = jira_descriptor(&config);
+        for (action, id) in [
+            ("issue.create", "customfield_10001"),
+            ("issue.update", "customfield_10002"),
+        ] {
+            let guidance = descriptor
+                .action(action)
+                .unwrap()
+                .documentation
+                .as_ref()
+                .unwrap();
+            assert_eq!(guidance["customFieldDefaultPolicy"], policy);
+            assert_eq!(guidance[active_key], json!([id]));
+            assert!(guidance.get(inactive_key).is_none(), "{action}: {guidance}");
+        }
+    }
+}
+
+#[test]
 fn issue_create_template_matches_parser_and_create_allowlist() {
     let mut config = jira_config();
     config.custom_fields.update_allowed_field_ids = vec!["customfield_10002".into()];

@@ -862,11 +862,17 @@ dependency_outward = "blocks"
 dependency_inward = "is blocked by"
 
 [providers.jira.custom_fields]
-# Every issue.update grantee can edit these custom fields in their authorized projects.
-# Each ID grants the Jira-defined effects of editing that field.
-update_allowed_field_ids = [] # for example ["customfield_12345"]
-# Custom fields approved for callers with an issue.create project grant.
-create_allowed_field_ids = [] # for example ["customfield_10421"]
+# Set each operation independently. "deny" permits listed fields only.
+# "allow" lets every caller with the matching grant set every custom field in
+# their authorized projects except the denied IDs, including fields added to
+# Jira later. Creation is also limited to supported value types. Consider
+# denying hierarchy and planning fields such as Epic Link and Sprint.
+update_default_policy = "deny"
+update_allowed_field_ids = [] # used with "deny", for example ["customfield_12345"]
+update_denied_field_ids = []  # used with "allow"
+create_default_policy = "deny"
+create_allowed_field_ids = [] # used with "deny", for example ["customfield_10421"]
+create_denied_field_ids = []  # used with "allow"
 
 # Visibility restrictions are denied unless explicitly allowlisted.
 # [[providers.jira.comments.allowed_visibility]]

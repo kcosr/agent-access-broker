@@ -1530,8 +1530,12 @@ dependency_outward = "blocks"
 dependency_inward = "is blocked by"
 
 [providers.jira.custom_fields]
-update_allowed_field_ids = [] # update existing issues
-create_allowed_field_ids = [] # supply approved fields when creating an issue
+update_default_policy = "deny"
+update_allowed_field_ids = [] # exceptions under "deny"
+update_denied_field_ids = []  # exceptions under "allow"
+create_default_policy = "deny"
+create_allowed_field_ids = [] # exceptions under "deny"
+create_denied_field_ids = []  # exceptions under "allow"
 ```
 
 - `tenant_host` is required and must be a lowercase, normalized bare host name
@@ -1661,22 +1665,33 @@ create_allowed_field_ids = [] # supply approved fields when creating an issue
   values must be non-empty and contain no control characters. At runtime the
   broker fetches Jira issue link types and validates the configured type and
   direction names before creating `issue.dependency.add` links.
-- `[providers.jira.custom_fields].update_allowed_field_ids` limits the
-  custom fields available to every caller with an `issue.update` grant in
-  their authorized projects. It defaults to an empty list and accepts up to
-  100 unique canonical IDs of up to 128 bytes each. Jira validates the values
-  and the execution credential's permissions. Approve IDs for every issue
-  updater, including any hierarchy or planning effects of fields such as
-  Epic Link, Parent Link, and Sprint. Additional Jira fields and label
+- `[providers.jira.custom_fields].update_default_policy` controls custom
+  fields for `issue.update`. It defaults to `"deny"`, which permits only
+  `update_allowed_field_ids`. Set it to `"allow"` to permit custom fields
+  except `update_denied_field_ids`. Jira validates the values and the
+  execution credential's permissions. Additional Jira fields and label
   operations share the `content.max_body_bytes` budget. See
   [editing approved custom fields](providers-jira.md#edit-approved-custom-fields)
   and [upgrading edit grants](operator-guide.md#upgrade-jira-issue-edit-grants).
-- `[providers.jira.custom_fields].create_allowed_field_ids` limits the optional
-  custom fields available to every caller with an `issue.create` grant in
-  their authorized projects. It defaults to an empty list and accepts up to
-  100 unique canonical IDs of up to 128 bytes each. The action checks the
-  submitted values against Jira's live create metadata and supported types.
+- `[providers.jira.custom_fields].create_default_policy` independently
+  controls custom fields for `issue.create`. It defaults to `"deny"`, which
+  permits only `create_allowed_field_ids`. Set it to `"allow"` to permit
+  custom fields except `create_denied_field_ids`. The action checks submitted
+  values against Jira's live create metadata and supported types.
   See [creating with custom fields](providers-jira.md#create-with-approved-custom-fields).
+
+Each operation accepts exactly `"deny"` or `"allow"`. The exception lists
+default to empty. Each can contain up to 100 unique canonical
+`customfield_<number>` IDs of up to 128 bytes with no leading zero.
+Configuration validation requires the allowed list to be empty under
+`"allow"` and the denied list to be empty under `"deny"`.
+
+With `"allow"`, every caller with the matching grant can set any custom
+field their Jira connection can set in authorized projects, including
+fields added to Jira later, except IDs on the denied list. Creation also
+requires a supported value type and matching live create metadata. Review
+hierarchy and planning fields such as Epic Link, Parent Link, and Sprint for
+the denied list. Field IDs differ by Jira site.
 
 ### `[providers.confluence]`
 

@@ -25,13 +25,115 @@ pub struct JiraProviderConfig {
     pub custom_fields: JiraCustomFieldsConfig,
 }
 
-/// Independently allowlisted custom fields for editing and creating issues.
+/// Independent custom-field policies for editing and creating issues.
 /// Ordinary project and action grants still authorize each request.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JiraCustomFieldsConfig {
+    pub update_default_policy: JiraCustomFieldDefaultPolicy,
     pub update_allowed_field_ids: Vec<String>,
+    pub update_denied_field_ids: Vec<String>,
+    pub create_default_policy: JiraCustomFieldDefaultPolicy,
     pub create_allowed_field_ids: Vec<String>,
+    pub create_denied_field_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum JiraCustomFieldDefaultPolicy {
+    #[default]
+    Deny,
+    Allow,
+}
+
+impl JiraCustomFieldDefaultPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+impl TryFrom<String> for JiraCustomFieldDefaultPolicy {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "deny" => Ok(Self::Deny),
+            "allow" => Ok(Self::Allow),
+            _ => Err("custom-field default policy must be \"deny\" or \"allow\""),
+        }
+    }
+}
+
+impl JiraCustomFieldsConfig {
+    pub(super) fn update_policy(&self) -> CustomFieldPolicy<'_> {
+        CustomFieldPolicy {
+            default_policy: self.update_default_policy,
+            allowed: &self.update_allowed_field_ids,
+            denied: &self.update_denied_field_ids,
+        }
+    }
+
+    pub(super) fn create_policy(&self) -> CustomFieldPolicy<'_> {
+        CustomFieldPolicy {
+            default_policy: self.create_default_policy,
+            allowed: &self.create_allowed_field_ids,
+            denied: &self.create_denied_field_ids,
+        }
+    }
+}
+
+pub(super) struct CustomFieldPolicy<'a> {
+    default_policy: JiraCustomFieldDefaultPolicy,
+    allowed: &'a [String],
+    denied: &'a [String],
+}
+
+impl CustomFieldPolicy<'_> {
+    /// Tests a field ID already checked for canonical spelling.
+    pub(super) fn allows(&self, field_id: &str) -> bool {
+        match self.default_policy {
+            JiraCustomFieldDefaultPolicy::Deny => self.allowed.iter().any(|id| id == field_id),
+            JiraCustomFieldDefaultPolicy::Allow => !self.denied.iter().any(|id| id == field_id),
+        }
+    }
+
+    pub(super) fn documentation(&self) -> Value {
+        let policy = self.default_policy.as_str();
+        match self.default_policy {
+            JiraCustomFieldDefaultPolicy::Deny => {
+                json!({"customFieldDefaultPolicy": policy, "allowedFieldIds": self.allowed})
+            }
+            JiraCustomFieldDefaultPolicy::Allow => {
+                json!({"customFieldDefaultPolicy": policy, "deniedFieldIds": self.denied})
+            }
+        }
+    }
+
+    fn validate(&self, operation: &str, errors: &mut Vec<String>) {
+        for (list, ids, required_policy) in [
+            ("allowed", self.allowed, JiraCustomFieldDefaultPolicy::Deny),
+            ("denied", self.denied, JiraCustomFieldDefaultPolicy::Allow),
+        ] {
+            let label = format!("providers.jira.custom_fields.{operation}_{list}_field_ids");
+            if !ids.is_empty() && self.default_policy != required_policy {
+                errors.push(format!(
+                    "{label} must be empty when {operation}_default_policy is \"{}\"",
+                    self.default_policy.as_str()
+                ));
+            }
+            let mut field_ids = BTreeSet::new();
+            if ids.len() > 100
+                || ids
+                    .iter()
+                    .any(|id| !create_fields::valid_field_id(id) || !field_ids.insert(id))
+            {
+                errors.push(format!("{label} must contain at most 100 unique canonical custom-field IDs of at most 128 bytes"));
+            }
+        }
+    }
 }
 
 /// Work limits for live project enumeration.
@@ -380,25 +482,12 @@ impl BackendConfig for JiraProviderConfig {
             );
         }
         validate_jira_issue_links_config("providers.jira.issue_links", &self.issue_links, errors);
-        for (key, ids) in [
-            (
-                "update_allowed_field_ids",
-                &self.custom_fields.update_allowed_field_ids,
-            ),
-            (
-                "create_allowed_field_ids",
-                &self.custom_fields.create_allowed_field_ids,
-            ),
-        ] {
-            let mut field_ids = BTreeSet::new();
-            if ids.len() > 100
-                || ids
-                    .iter()
-                    .any(|id| !create_fields::valid_field_id(id) || !field_ids.insert(id))
-            {
-                errors.push(format!("providers.jira.custom_fields.{key} must contain at most 100 unique canonical custom-field IDs of at most 128 bytes"));
-            }
-        }
+        self.custom_fields
+            .update_policy()
+            .validate("update", errors);
+        self.custom_fields
+            .create_policy()
+            .validate("create", errors);
         validate_provider_limit_relation("jira", &self.attachments, context.limits, errors);
     }
 
@@ -415,5 +504,123 @@ impl BackendConfig for JiraProviderConfig {
 
     fn build(&self, host: &BuildContext<'_>) -> Result<Arc<dyn Provider>, ProviderBuildError> {
         Ok(Arc::new(JiraProvider::new(self.clone(), host)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use JiraCustomFieldDefaultPolicy::{Allow, Deny};
+
+    fn validation_errors(custom_fields: JiraCustomFieldsConfig) -> Vec<String> {
+        let mut config = crate::tests::jira_config();
+        config.custom_fields = custom_fields;
+        let limits = ProviderLimits::default();
+        let context = ValidationContext::new(
+            "development",
+            "managed",
+            &limits,
+            ServiceCredentialKinds::default()
+                .with_service(Some(CredentialSource::static_kind("basic_api_token"))),
+        );
+        let mut errors = Vec::new();
+        config.validate(&context, &mut errors);
+        errors
+    }
+
+    #[test]
+    fn custom_field_defaults_are_deny_and_operations_are_independent() {
+        for (settings, update, create) in [
+            (json!({}), Deny, Deny),
+            (
+                json!({"update_allowed_field_ids":["customfield_12345"],
+                       "create_allowed_field_ids":["customfield_10421"]}),
+                Deny,
+                Deny,
+            ),
+            (
+                json!({"update_default_policy":"allow","update_denied_field_ids":["customfield_12345"],
+                       "create_default_policy":"deny","create_allowed_field_ids":["customfield_10421"]}),
+                Allow,
+                Deny,
+            ),
+            (
+                json!({"update_default_policy":"deny","update_allowed_field_ids":["customfield_12345"],
+                       "create_default_policy":"allow","create_denied_field_ids":["customfield_10421"]}),
+                Deny,
+                Allow,
+            ),
+            (
+                json!({"update_default_policy":"allow","create_default_policy":"allow"}),
+                Allow,
+                Allow,
+            ),
+        ] {
+            let fields: JiraCustomFieldsConfig = serde_json::from_value(settings).unwrap();
+            assert_eq!(fields.update_default_policy, update);
+            assert_eq!(fields.create_default_policy, create);
+            assert_eq!(
+                fields.update_policy().allows("customfield_10001"),
+                update == Allow
+            );
+            assert_eq!(
+                fields.create_policy().allows("customfield_10001"),
+                create == Allow
+            );
+            let errors = validation_errors(fields);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn custom_field_settings_reject_invalid_policies_and_exception_lists() {
+        for operation in ["update", "create"] {
+            let policy_key = format!("{operation}_default_policy");
+            for invalid in [
+                json!("review"),
+                json!("Allow"),
+                json!(true),
+                json!({"allow": null}),
+            ] {
+                assert!(
+                    serde_json::from_value::<JiraCustomFieldsConfig>(
+                        json!({(&policy_key): invalid})
+                    )
+                    .is_err(),
+                    "{operation}: {invalid}"
+                );
+            }
+            for (policy, list) in [("allow", "allowed"), ("deny", "denied")] {
+                let key = format!("{operation}_{list}_field_ids");
+                let fields = serde_json::from_value(json!({
+                    (&policy_key): policy, (&key): ["customfield_12345"],
+                }))
+                .unwrap();
+                assert_eq!(
+                    validation_errors(fields),
+                    [format!(
+                        "providers.jira.custom_fields.{key} must be empty when {policy_key} is \"{policy}\""
+                    )]
+                );
+            }
+            let key = format!("{operation}_denied_field_ids");
+            for invalid in [
+                vec!["customfield_01".into()],
+                vec!["customfield_12345".into(), "customfield_12345".into()],
+                (1..=101).map(|id| format!("customfield_{id}")).collect(),
+                vec![format!("customfield_{}", "1".repeat(117))],
+            ] {
+                let fields = serde_json::from_value(json!({
+                    (&policy_key): "allow", (&key): invalid,
+                }))
+                .unwrap();
+                assert_eq!(
+                    validation_errors(fields),
+                    [format!(
+                        "providers.jira.custom_fields.{key} must contain at most 100 unique canonical custom-field IDs of at most 128 bytes"
+                    )]
+                );
+            }
+        }
     }
 }

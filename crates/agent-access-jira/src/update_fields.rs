@@ -1,4 +1,4 @@
-//! Validated standard and allowlisted custom fields for Jira issue edits.
+//! Validated standard and policy-controlled custom fields for Jira issue edits.
 use super::*;
 use create_fields::{standard, valid_field_id};
 use serde_json::Map;
@@ -44,7 +44,7 @@ pub(super) fn descriptor(config: &JiraProviderConfig) -> ActionDescriptor {
         },
         "customFields": {
             "type": "array", "minItems": 1, "maxItems": CUSTOM_LIMIT,
-            "description": "Edit unique custom fields on the operator's update allowlist.",
+            "description": "Edit unique custom fields permitted by the Broker's update policy. See this action's customFieldDefaultPolicy and exception list.",
             "items": {
                 "type": "object", "required": ["fieldId", "value"], "additionalProperties": false,
                 "properties": {
@@ -77,7 +77,7 @@ pub(super) fn descriptor(config: &JiraProviderConfig) -> ActionDescriptor {
         "description",
         AttributionRepresentation::Adf,
     ))
-    .documentation(json!({"allowedFieldIds": config.custom_fields.update_allowed_field_ids}))
+    .documentation(config.custom_fields.update_policy().documentation())
     .audit_input("issue", "Issue")
     .audit_input("url", "URL")
 }
@@ -162,16 +162,11 @@ impl AdditionalFields {
         if self.is_empty() {
             return Ok(());
         }
-        if self.custom_field_ids().iter().any(|id| {
-            !config
-                .custom_fields
-                .update_allowed_field_ids
-                .iter()
-                .any(|allowed| allowed == id)
-        }) {
+        let policy = config.custom_fields.update_policy();
+        if self.custom_field_ids().iter().any(|id| !policy.allows(id)) {
             return Err(ProviderError::domain(
                 &CUSTOM_FIELD_NOT_ALLOWED,
-                "Jira custom field is not allowlisted for issue updates",
+                "The Jira custom-field policy denies a field for issue updates",
             ));
         }
         let additional_body =

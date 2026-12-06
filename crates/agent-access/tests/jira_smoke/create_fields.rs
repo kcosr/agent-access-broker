@@ -133,6 +133,19 @@ async fn mount(server: &MockServer) {
 }
 
 async fn start(server: &MockServer, read_only: bool) -> (RunningBroker, String) {
+    start_with_custom_fields(
+        server,
+        read_only,
+        json!({"create_allowed_field_ids": [FIELD]}),
+    )
+    .await
+}
+
+async fn start_with_custom_fields(
+    server: &MockServer,
+    read_only: bool,
+    custom_fields: Value,
+) -> (RunningBroker, String) {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
         agent_access_broker::build_identity(),
@@ -170,7 +183,7 @@ async fn start(server: &MockServer, read_only: bool) -> (RunningBroker, String) 
     );
     jira.insert(
         "custom_fields".into(),
-        toml::Value::try_from(json!({"create_allowed_field_ids":[FIELD]})).unwrap(),
+        toml::Value::try_from(custom_fields).unwrap(),
     );
 
     let mut config: JiraProviderConfig = document["providers"]["jira"].clone().try_into().unwrap();
@@ -526,6 +539,34 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
     }
     stdio.finish().await;
     http.close().await;
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jira_create_default_allow_refuses_a_denied_field_before_contacting_jira() {
+    let server = MockServer::start().await;
+    let (broker, token) = start_with_custom_fields(
+        &server,
+        false,
+        json!({"create_default_policy": "allow", "create_denied_field_ids": [FIELD]}),
+    )
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/invoke/jira/{WRITE}", broker.public_url()))
+        .bearer_auth(&token)
+        .header(REQUEST_ID_HEADER, uuid::Uuid::new_v4().to_string())
+        .json(&json!({"inputs": write_inputs()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let envelope: Value = response.json().await.unwrap();
+    assert_eq!(envelope["decision"], "deny", "{envelope}");
+    assert_eq!(
+        envelope["reasonCode"], "jira_custom_field_not_allowed",
+        "{envelope}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
     stop(broker).await;
 }
 

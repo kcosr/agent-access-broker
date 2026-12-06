@@ -276,6 +276,65 @@ async fn create_field_metadata_projects_ordered_rows_with_bounded_enabled_option
 }
 
 #[tokio::test]
+async fn create_field_listing_uses_the_create_policy_and_supported_metadata() {
+    let other = "customfield_10422";
+    let unsupported = "customfield_10423";
+    let mut other_field = select_field();
+    other_field["fieldId"] = json!(other);
+    other_field["key"] = json!(other);
+    other_field["schema"]["customId"] = json!(10422);
+    let mut unsupported_field = select_field();
+    unsupported_field["fieldId"] = json!(unsupported);
+    unsupported_field["key"] = json!(unsupported);
+    unsupported_field["schema"] = json!({"type":"array","items":"option","customId":10423});
+    unsupported_field
+        .as_object_mut()
+        .unwrap()
+        .remove("allowedValues");
+    for (config, expected) in [
+        (
+            json!({"create_allowed_field_ids":[FIELD_ID, unsupported]}),
+            [json!("customFields"), Value::Null, Value::Null],
+        ),
+        (
+            json!({"create_default_policy":"allow", "create_denied_field_ids":[FIELD_ID]}),
+            [Value::Null, json!("customFields"), Value::Null],
+        ),
+    ] {
+        let fixture = Fixture::with_custom_fields(4096, config).await;
+        fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+        fixture
+            .fields(
+                0,
+                20,
+                fields_response(
+                    0,
+                    20,
+                    3,
+                    vec![
+                        select_field(),
+                        other_field.clone(),
+                        unsupported_field.clone(),
+                    ],
+                ),
+            )
+            .await;
+        fixture.project(PROJECT_ID_ROUTE, "10001", "PROJ").await;
+        let response = fixture.invoke(READ, read_inputs()).await.unwrap();
+        let fields = response.result["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 3);
+        for ((row, id), broker_input) in fields
+            .iter()
+            .zip([FIELD_ID, other, unsupported])
+            .zip(expected)
+        {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["brokerInput"], broker_input, "{row}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn create_field_actions_refuse_wrong_scope_and_project_aliases() {
     for (action, inputs, size) in [
         (READ, read_inputs(), 20),
@@ -764,6 +823,67 @@ async fn create_field_allowlist_denies_without_contacting_jira() {
         );
         assert!(error.result.is_none());
         assert!(fixture.requests().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn create_default_allow_applies_policy_and_live_metadata() {
+    let denied_field = "customfield_10422";
+    let config = json!({"create_default_policy":"allow", "create_denied_field_ids":[denied_field]});
+    let fixture = Fixture::with_custom_fields(4096, config.clone()).await;
+    let mut denied_inputs = create_inputs(OPTION_ID);
+    denied_inputs["customFields"][0]["fieldId"] = json!(denied_field);
+    let denied = fixture.invoke(CREATE, denied_inputs).await.unwrap_err();
+    assert_eq!(
+        denied.reason_code().as_str(),
+        "jira_custom_field_not_allowed"
+    );
+    assert!(fixture.requests().await.is_empty());
+
+    fixture.create_preflight().await;
+    fixture
+        .created_issue(json!({"project":{"id":"10001","key":"PROJ"}, "summary":"Check rollout"}))
+        .await;
+    let result = fixture
+        .invoke(CREATE, create_inputs(OPTION_ID))
+        .await
+        .unwrap();
+    assert_eq!(result.result["customFieldIds"], json!([FIELD_ID]));
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].method.as_str(), "POST");
+    assert_eq!(
+        requests[3].body_json::<Value>().unwrap()["fields"][FIELD_ID],
+        json!({"id": OPTION_ID})
+    );
+
+    let mut unsupported = select_field();
+    unsupported["schema"] = json!({"type":"array","items":"option","customId":10421});
+    let mut disabled = select_field();
+    disabled["allowedValues"][0]["disabled"] = json!(true);
+    for (field, message) in [
+        (summary_field(), "is absent from the Jira create metadata"),
+        (unsupported, "does not have supported Jira create metadata"),
+        (disabled, "is not enabled"),
+    ] {
+        let fixture = Fixture::with_custom_fields(4096, config.clone()).await;
+        fixture.project(PROJECT_KEY_ROUTE, "10001", "PROJ").await;
+        fixture
+            .fields(0, 50, fields_response(0, 50, 1, vec![field]))
+            .await;
+        let error = fixture
+            .invoke(CREATE, create_inputs(OPTION_ID))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid, "{error:?}");
+        assert!(error.message.contains(message), "{error:?}");
+        let requests = fixture.requests().await;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method.as_str() == "GET")
+        );
     }
 }
 

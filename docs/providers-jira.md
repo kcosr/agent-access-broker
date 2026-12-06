@@ -354,7 +354,8 @@ Follow `nextStartAt` until `isLast` is true. Each page rechecks authorization
 and project identity. Pages reflect current Jira configuration and can change
 between calls. Each field includes `id`, `name`, nullable `type`, `required`,
 and nullable `hasDefaultValue`. `brokerInput` identifies a supported Broker
-input mapping when one exists. The caller needs a separate write grant.
+input mapping when one exists. `"customFields"` identifies custom fields
+permitted by the create policy. The caller needs a separate write grant.
 Priority, components, versions, and native single-select and radio fields can
 include up to 20 eligible choices with stable IDs and labels.
 `optionsStatus` describes the upstream array
@@ -1191,18 +1192,29 @@ components, and versions.
 
 ### Create with approved custom fields
 
-The `issue.create` grant covers approved custom values in the initial Jira
-request. Supply `customFields` as an array of 1–16 entries or omit it. Each
-entry contains a unique canonical `fieldId` and a `value`. Supported
-values are nonblank text up to 1,024 UTF-8 bytes, a finite JSON number, or a
-single-select value of the form `{"optionId":"10114"}` for an enabled option.
+The `issue.create` grant covers custom fields permitted by the create policy
+in the initial Jira request. Supply `customFields` as an array of 1–16 entries
+or omit it. Each entry contains a unique canonical `fieldId` and a `value`.
+Supported values are nonblank text up to 1,024 UTF-8 bytes, a finite JSON
+number, or a single-select value of the form `{"optionId":"10114"}` for an
+enabled option.
 The input array has its own 16 KiB cap, lowered by `content.max_body_bytes`
 when configured smaller.
 
-Enable the intended field IDs with
-`[providers.jira.custom_fields].create_allowed_field_ids`. The action detail
-reports those IDs in `documentation.allowedFieldIds`. Use a smaller
-`maxResults` on `issue_type.fields.list` to inspect large metadata pages.
+Under `[providers.jira.custom_fields]`, `create_default_policy` defaults to
+`"deny"` and permits only `create_allowed_field_ids`. With `"allow"`, every
+caller with the create grant can set any supported field that their Jira
+connection can set in authorized projects, including fields added later,
+except for IDs in `create_denied_field_ids`. Jira's live create metadata
+determines field availability and choices. Use site-specific IDs for the
+exceptions and review hierarchy and planning fields such as Epic Link,
+Parent Link, and Sprint.
+
+Action detail includes `documentation.customFieldDefaultPolicy` and the
+applicable `allowedFieldIds` or `deniedFieldIds`. The field list marks
+supported fields permitted by the create policy with
+`brokerInput: "customFields"`. Use a smaller `maxResults` on
+`issue_type.fields.list` to inspect large metadata pages.
 
 ```json
 [
@@ -1303,8 +1315,8 @@ returns a failure with side-effect audit details.
 ## `issue.update`
 
 A project-scoped `issue.update` grant authorizes supported edits to summary,
-description, the seven standard fields below, and every configured edit
-custom field in the authorized project. Jira enforces the execution
+description, the seven standard fields below, and any custom field the update
+policy permits in the authorized project. Jira enforces the execution
 credential's own field permissions and editability rules. Jira's edit endpoint
 skips issue screen visibility checks. See [upgrading Jira edit grants](operator-guide.md#upgrade-jira-issue-edit-grants)
 when updating an existing installation.
@@ -1337,18 +1349,22 @@ dispatch.
 
 ### Edit approved custom fields
 
-Configure the edit allowlist independently from the create allowlist.
+Configure the update policy independently from the create policy.
 
 ```toml
 [providers.jira.custom_fields]
+update_default_policy = "deny"
 update_allowed_field_ids = ["customfield_12345"]
 ```
 
-The empty default permits zero custom field edits. Every `issue.update`
-grantee can edit each listed field in their authorized projects. Publish only
-IDs whose Jira effects are appropriate for all of those callers. In particular,
-a custom field such as Epic Link, Parent Link, or Sprint can change issue
-hierarchy or planning. Action documentation reports the allowed IDs.
+The default `"deny"` policy permits only the IDs in `update_allowed_field_ids`.
+An empty list permits zero custom-field edits. With `"allow"`, every
+`issue.update` grantee can edit every custom field their Jira connection can
+edit in authorized projects, including fields Jira adds later, except for
+IDs in `update_denied_field_ids`. Review hierarchy and planning fields such as
+Epic Link, Parent Link, and Sprint for that list. Field IDs differ by Jira site.
+Action detail includes `documentation.customFieldDefaultPolicy` and the
+applicable `allowedFieldIds` or `deniedFieldIds`.
 
 Submit `customFields` with 1–20 entries. Each `fieldId` must be unique and
 canonical, and each `value` must be present. Pass any JSON value accepted by
@@ -1368,7 +1384,8 @@ attribution applies to descriptions. Custom ADF values pass through unchanged.
 }
 ```
 
-After project authorization, the Broker checks the edit allowlist and bounds
+The Broker first looks up the issue's current project for authorization.
+After authorization, it checks the update policy and bounds
 the combined additional Jira fields and label operations by
 `content.max_body_bytes`. A disallowed field returns
 `jira_custom_field_not_allowed`. The Broker reconfirms the current issue and

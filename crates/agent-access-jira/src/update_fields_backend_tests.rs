@@ -324,6 +324,39 @@ async fn issue_update_lowers_explicit_clears_and_label_only_edits_without_empty_
 }
 
 #[tokio::test]
+async fn issue_update_default_allow_sends_unlisted_fields_and_denies_exceptions() {
+    let mut fixture = Fixture::new(ResponseTemplate::new(204)).await;
+    fixture.provider.config.custom_fields = serde_json::from_value(json!({
+        "update_default_policy": "allow",
+        "update_denied_field_ids": [FIELD_ID],
+    }))
+    .unwrap();
+
+    let mut inputs = custom_inputs(json!(SENTINEL));
+    let denied = fixture.invoke(inputs.clone()).await.unwrap_err();
+    assert_eq!(
+        denied.reason_code().as_str(),
+        "jira_custom_field_not_allowed"
+    );
+    let audit = denied.audit.unwrap().to_string();
+    assert!(audit.contains(FIELD_ID));
+    assert!(!audit.contains(SENTINEL));
+    assert!(fixture.requests().await.is_empty());
+
+    inputs["customFields"][0]["fieldId"] = json!(OTHER_FIELD_ID);
+    let result = fixture.invoke(inputs).await.unwrap();
+    assert_eq!(result.result["changedFields"], json!([OTHER_FIELD_ID]));
+    let requests = fixture.requests().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].method.as_str(), "PUT");
+    assert_eq!(requests[1].url.path(), ISSUE_ROUTE);
+    assert_eq!(
+        requests[1].body_json::<Value>().unwrap(),
+        json!({"fields": {OTHER_FIELD_ID: SENTINEL}})
+    );
+}
+
+#[tokio::test]
 async fn issue_update_checks_allowlist_and_combined_budget_before_reconfirmation() {
     let mut fixture = Fixture::new(ResponseTemplate::new(204)).await;
     let disallowed = json!({"issue": "PROJ-1", "customFields": [

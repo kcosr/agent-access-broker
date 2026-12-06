@@ -57,13 +57,14 @@ grants, project denial and service/personal credentials. These tests do not
 contact a live Jira tenant or validate a particular production workflow.
 
 Jira `issue.update` tests use a local HTTP fixture for the production provider
-to check the edit allowlist, explicit clears, JSON value preservation, content
-limits, immutable issue guards, one PUT for a multi-field edit, credential
+to check the custom-field policy, explicit clears, JSON value preservation,
+content limits, immutable issue guards, one PUT for a multi-field edit, credential
 selection, and mutation receipts. The `jira_smoke::update_fields` tests drive an
 isolated Broker with the real CLI to check the project-scoped update grant,
 catalog, OpenAPI and send projections, typed and generic invocations, HTTP and
-stdio MCP, omission and size denial, and value-free audit. These tests use
-synthetic Jira responses.
+stdio MCP, omission and size denial, and value-free audit. Jira create and
+update smokes also check the response to a denied field under the default-allow
+policy. These tests use synthetic Jira responses.
 
 Username and access-key tests run against the managed store alone
 (`managed_store::account_usernames::tests`, `managed_store::access_keys::tests`).

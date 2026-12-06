@@ -853,9 +853,10 @@ existence, ownership of a particular object, or an authorization outcome.
   of creation metadata using the execution credential, with IDs, names,
   descriptions, subtask flags, and explicit continuation offsets.
   `issue_type.fields.list` reads field metadata for a confirmed project and
-  issue type. When `issue.create` receives supported standard fields or
-  approved custom values, it checks them against that metadata and submits
-  them together in the native create request.
+  issue type. It marks supported custom fields permitted by the create policy.
+  When `issue.create` receives supported standard fields or permitted custom
+  values, it checks them against that metadata and submits them together in
+  the native create request.
   `attachment.list` is a single fetch, not paginated. Issue
   description and comment writes use canonical `content` plus an explicit
   `contentFormat`. `issue.create`, `issue.child.create`, `issue.update`,
@@ -865,10 +866,13 @@ existence, ownership of a particular object, or an authorization outcome.
   document). Comment property actions require an issue locator and are limited
   to broker-owned key prefixes.
   `issue.update` edits summary, description, supported standard fields, and
-  allowlisted custom fields in one Jira PUT by immutable issue ID. The edit
-  allowlist defaults to empty and is checked after authorization. Jira owns
-  field validation. The Broker reads back the compact issue by ID and records
-  field IDs in audit while excluding submitted values.
+  custom fields permitted by the update policy in one Jira PUT by immutable
+  issue ID. The Broker checks the field policy after project authorization.
+  Create and update have independent custom-field defaults. The default
+  `"deny"` permits configured IDs, and `"allow"` permits fields outside the
+  configured exceptions. Jira owns field validation. The Broker reads back
+  the compact issue by ID and records field IDs in audit while excluding
+  submitted values.
   [Workflow transitions](providers-jira.md#issue-workflow-transitions) use the
   execution credential to discover issue-specific choices and apply one selected
   transition by immutable issue ID, with resolution as the only submitted field.
