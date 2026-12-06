@@ -104,7 +104,9 @@ ledger; rollback requires the matching pre-migration database and binary.
 Migration `042_application_grants` moves each connected access's refresh-token
 hash to a non-rotating grant and links its existing Broker tokens and
 application keys to that grant. It preserves access settings, credential
-state and open authorizations. See the [upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
+state and open authorizations. It also creates
+`application_grant_retired_tokens`, which has no writers. See the
+[upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
@@ -176,6 +178,7 @@ erDiagram
 | `pending_microsoft_enrollments` | Explicit tenant/email reservations for first Microsoft sign-in, separate from profile email and established methods. | `enrollment_id`, unique `principal_id`, unique (`tenant_id`, `match_email`), `revision`, create/update timestamps and actors |
 | `application_access` | One person's approval of one registered application. Cascades on principal deletion. | `access_id`, unique (`principal_id`, `application_id`), `enabled`, `read_only`, `version`, `connected_at`, `last_used_at`, update metadata |
 | `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, unique `refresh_token_hash`, `created_at`, `last_used_at` |
+| `application_grant_retired_tokens` | Unused. Rows cascade with their grant. | `grant_id`, `refresh_token_hash` (composite primary key), `retired_at`, nullable `retry_secret_nonce` and `retry_secret_ciphertext` |
 | `application_authorization_requests` | Pending browser authorization requests: one use, 10 minutes, at most 1,000. | `request_sequence`, unique `request_hash`, `application_id`, `client_id`, `client_type`, `encrypted_payload`, `encryption_nonce`, `expires_at`, `consumed_at` |
 | `application_authorization_codes` | One-use authorization codes bound to client, redirect URI and PKCE challenge. Cascade with their access. | `code_hash`, `access_id`, `application_id`, `client_id`, `client_type`, `redirect_uri`, `code_challenge`, `expires_at`, `consumed_at` |
 | `account_usernames` | The username of a person or service account; one row per allocation, cascading on principal deletion. | primary key `account_username`, unique `principal_id`, `holder_kind`, unique `incarnation`, `origin`, `assigned_at`, `assigned_by`, `confirmed_at`, `confirmed_by` |
@@ -616,9 +619,10 @@ that comes only from Microsoft group evidence is not considered. A key
 whose owner's name was changed or taken away, or whose owner lost access to
 its types, therefore stops being active without its row changing.
 
-An application key also requires its linked access to exist, be enabled and
-connected, and its current registration to allow connecting. Only registered
-types that the person currently may hold are returned.
+An application key also requires its linked access to exist and be enabled,
+its own grant to exist under that access, and its current registration to
+allow connecting. Only registered types that the person currently may hold
+are returned.
 
 Portal and administrator key rows are not pruned; application keys are deleted
 7 days after expiry or revocation. Disabling a principal or pausing a person's
