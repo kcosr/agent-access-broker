@@ -1925,7 +1925,13 @@ impl JiraProvider {
                     .backend
                     .issue(&metadata.id, credential)
                     .await
-                    .map_err(|error| jira_backend_error(error).with_audit(audit.clone()))?;
+                    .map_err(|error| {
+                        let upstream_failure = sanitized_backend_reason(&error);
+                        jira_backend_error(error).with_audit(json!({
+                            "failurePhase": "post_update_readback",
+                            "upstreamFailure": upstream_failure,
+                        }))
+                    })?;
                 let issue = readback_response.value;
                 if !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project {
                     return Err(ProviderError::error(
