@@ -50,8 +50,10 @@ adapter naming hooks derive imported names from accepted metadata. Readiness is
 computed before caller filtering and published with the immutable runtime,
 without a name table, extra discovery or credential lookup. HTTP routes share
 one endpoint and bind sessions to the view. Output-schema advertisement is a
-third, per-connection projection dimension. HTTP resolves the `outputSchemas`
-query over Broker `[mcp].output_schemas` for each admitted request; stdio resolves
+third, per-connection projection dimension. For each admitted HTTP request,
+the Broker takes `outputSchemas` from the query first, then from the issuing
+application's `.mcp` setting for a Broker token issued through an application,
+then from Broker `[mcp].output_schemas`. Stdio resolves
 `--output-schemas` over client `[mcp].output_schemas` once at startup. Both
 built-in defaults are off. Presentation-default reloads preserve HTTP sessions
 and admitted selections; stdio retains its selection until restart. When selected, a tool

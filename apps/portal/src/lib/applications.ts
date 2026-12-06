@@ -30,9 +30,9 @@ export function applicationLevelLabel(readOnly: boolean) {
   return readOnly ? "Read-only" : "Read and write";
 }
 
-/** The level an access gives now, or null while its application is not registered and gives none. */
-export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicationAvailable" | "effectiveReadOnly">) {
-  return access.applicationAvailable ? applicationLevelLabel(access.effectiveReadOnly) : null;
+/** The access level, or null when the application is unavailable or connecting is turned off. */
+export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicationAvailable" | "connect" | "effectiveReadOnly">) {
+  return access.applicationAvailable && access.connect !== "none" ? applicationLevelLabel(access.effectiveReadOnly) : null;
 }
 
 /** What that level lets the application do, for the consent page. */

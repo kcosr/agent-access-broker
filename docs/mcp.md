@@ -1006,11 +1006,12 @@ token, then the fallback. An explicit `outputContentFormat` tool argument
 still takes precedence over the connection's content preference. Application
 defaults are skipped when the issuing application cannot be determined,
 its registration is gone or unlisted applications are switched off.
-Separately issued invocation tokens, forwarded usernames, identity tokens,
-application keys and local stdio use their normal defaults. A reload
-applies new defaults to the next request. The application lookup selects
-presentation only. It cannot admit or refuse a request or widen the token,
-and it does not change the identity source recorded in audit.
+Separately issued invocation tokens, forwarded usernames and identity tokens,
+and local stdio use their normal defaults. HTTP MCP refuses forwarded
+application keys. A reload applies new defaults to the next request. The
+application lookup selects presentation only. It cannot admit or refuse a
+request or widen the token, and it does not change the identity source
+recorded in audit.
 
 ## Tool-result text copies
 

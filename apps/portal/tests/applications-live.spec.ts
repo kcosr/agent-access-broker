@@ -959,6 +959,7 @@ test("an installed application's approval shows its local return host and return
   await page.goto(attempt.url);
   const review = consent(page);
   await expect(review.getByRole("heading", { name: "Connect Example Editor?", exact: true })).toBeVisible();
+  await expect(review).not.toContainText("not listed");
   await expect(review.getByText("To a program on this computer (127.0.0.1)", { exact: true })).toBeVisible();
   await expect(review.getByText(APPROVAL_WARNING, { exact: true })).toBeVisible();
   await expect(review.getByText("Client address", { exact: true })).toHaveCount(0);
@@ -984,6 +985,7 @@ test("a listed installed application shows its HTTPS return host and Account rem
   await page.goto(attempt.url);
   const review = consent(page);
   await expect(review.getByRole("heading", { name: "Connect Example Assistant?", exact: true })).toBeVisible();
+  await expect(review).not.toContainText("not listed");
   await expect(review.getByText("assistant.example.test", { exact: true })).toBeVisible();
   await expect(review.getByText(ASSISTANT.clientAddress!, { exact: true })).toBeVisible();
   await expect(review.getByText(APPROVAL_WARNING, { exact: true })).toBeVisible();
@@ -1203,6 +1205,7 @@ test("unlisted programs sign in over MCP and each sign-in can be removed from Ac
     await admin.reload();
     await page.goto(account);
     const ownRow = applicationsSection(page).getByRole("row", { name: /^Unlisted applications/ });
+    await expect(ownRow.getByRole("cell", { name: "Not available", exact: true })).toBeVisible();
     for (const row of [ownRow, adminRow]) {
       await expect(row).toContainText("Connecting turned off");
       await expect(row).not.toContainText(UNLISTED.id);

@@ -168,6 +168,7 @@ describe("the approval page", () => {
     expect(markup).not.toContain("disabled");
     expect(markup).not.toContain("Browser returns");
     expect(markup).not.toContain("Approve only if");
+    expect(markup).not.toMatch(/not listed|not verified|cannot check/);
   });
 
   test.each([
@@ -193,6 +194,7 @@ describe("the approval page", () => {
     }
     expect(markup).toContain("Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.");
     expect(markup).not.toMatch(/Access key types|private\/callback|fixture-code|fixture-state/);
+    expect(markup).not.toMatch(/not listed|not verified|cannot check/);
   });
 
   test("keeps the installed application's addresses on the cannot-connect page without the approval caution", () => {
@@ -213,6 +215,7 @@ describe("the approval page", () => {
     expect(denied).toMatch(/<dt>Client address<\/dt><dd>.*https:\/\/editor\.example\.test\/oauth\/client\.json/);
     expect(denied).toContain("Return to Example Editor</");
     expect(denied).not.toContain("Approve only if");
+    expect(denied).not.toMatch(/not listed|not verified|cannot check/);
   });
 
   test.each([TYPED_CLIENT, CLIENT_ADDRESS])("shows the unverified ID %s as plain text for an unlisted program", (clientId) => {
@@ -325,11 +328,12 @@ describe("application access", () => {
     expect(applicationLevelLabel(true)).toBe("Read-only");
     expect(applicationLevelLabel(false)).toBe("Read and write");
     expect([applicationLevelSummary("read_write"), applicationLevelSummary("read_only"), applicationLevelSummary("none"), applicationLevelSummary(null)]).toEqual(["Level: read and write", "Level: read-only", "Level: none", "Level: not available"]);
-    // An application that is not registered gives no level, whatever the row's own setting.
     expect(applicationAccessLevel(access)).toBe("Read and write");
-    expect(applicationAccessLevel({ applicationAvailable: true, effectiveReadOnly: true })).toBe("Read-only");
-    expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: false })).toBeNull();
-    expect(applicationAccessLevel({ applicationAvailable: false, effectiveReadOnly: true })).toBeNull();
+    expect(applicationAccessLevel({ ...access, effectiveReadOnly: true })).toBe("Read-only");
+    for (const effectiveReadOnly of [false, true]) {
+      expect(applicationAccessLevel({ ...access, connect: "none", effectiveReadOnly })).toBeNull();
+      expect(applicationAccessLevel({ applicationAvailable: false, connect: null, effectiveReadOnly })).toBeNull();
+    }
     expect([applicationAccessRestricted(access), applicationAccessRestricted({ enabled: false, readOnly: false }), applicationAccessRestricted({ enabled: true, readOnly: true })]).toEqual([false, true, true]);
     expect([liveTokenSummary(0), liveTokenSummary(1), liveTokenSummary(2)]).toEqual(["0 live tokens", "1 live token", "2 live tokens"]);
     expect(applicationAccessName(access)).toBe("Example Runner");
@@ -371,6 +375,7 @@ describe("application access", () => {
     expect(markup.match(/>Lapsed</g)).toHaveLength(1);
     expect(markup).toContain("1 live token");
     expect(markup).not.toContain(installed.grants[1]!.grantId);
+    expect(markup).not.toMatch(/not listed|not verified|cannot check/);
   });
 
   test("a typed ID sign-in with no MCP address still shows its dates and removal action", () => {
