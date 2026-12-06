@@ -207,14 +207,12 @@ fn plain_schemas_keep_fields_requirements_and_content_formats() {
         }
         let update = &descriptor.action("issue.update").unwrap().input_schema;
         assert!(update.get("required").is_none());
-        for field in ["summary", "content"] {
-            assert!(
-                update["properties"][field]["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Give at least one of summary or content.")
-            );
-        }
+        assert_eq!(update["properties"]["summary"]["type"], "string");
+        assert_eq!(
+            update["properties"]["content"]["type"],
+            json!(["string", "object"])
+        );
+        assert_eq!(update["properties"]["clearFields"]["minItems"], 1);
     }
 }
 

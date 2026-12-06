@@ -1925,7 +1925,7 @@ impl JiraProvider {
                     .backend
                     .issue(&metadata.id, credential)
                     .await
-                    .map_err(jira_backend_error)?;
+                    .map_err(|error| jira_backend_error(error).with_audit(audit.clone()))?;
                 let issue = readback_response.value;
                 if !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project {
                     return Err(ProviderError::error(
