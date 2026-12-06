@@ -9,7 +9,8 @@ Broker and approves, and the application exchanges the approval for a token.
   to obtain Broker tokens or access keys.
 - An **installed application** is a public client, such as a program on the
   person's computer. It identifies itself by the registered client ID and
-  uses the authorization code and PKCE verifier to obtain a Broker token.
+  uses the authorization code and PKCE verifier to obtain a Broker token
+  and a rotating refresh token.
 
 In this document an *application* is the inbound client and an *application
 access* is one person's approval of it. A *grant* is a sign-in under that
@@ -107,8 +108,8 @@ longer mint:
 - every token whose execution contexts or services are not the
   registration's current `allowed_execution_contexts` and `allowed_services`;
 - the tokens of a grant created under a different `client_type` or
-  `client_id_url`. The grant remains stored and the person signs in again
-  under the current registration.
+  `client_id_url`. Reconciliation keeps the grant. A renewal under the
+  changed registration cannot use it, so the person signs in again.
 
 The same reconciliation ends application keys when the registration is
 removed, its level becomes `none` or the key's grant no longer belongs to
@@ -118,7 +119,7 @@ result and credential-ending audit records count both kinds of ended
 credential in `revokedTokens`. `liveTokenCount` counts unrevoked,
 unexpired Broker tokens and application keys.
 
-The same confidential client can continue to refresh under changed limits
+The same client can continue to refresh a usable grant under changed limits
 as long as the registration permits connecting. Reconciliation preserves
 tokens whose caveats still meet the new terms, including read-only tokens
 when the registration allows writes. It runs after a configuration takes
@@ -152,9 +153,10 @@ address is removed.
 5. The application exchanges the code and PKCE verifier for a Broker token
    and a refresh token. A confidential client authenticates with its secret.
    An installed application supplies its client ID.
-6. A confidential client can obtain another credential with its refresh
-   token. It can select an access key resource or omit the resource for a
-   Broker token.
+6. Either client can obtain another Broker token with its refresh token.
+   An installed application saves the refresh token returned with each
+   answer. A confidential client may instead select an access key resource
+   and continues using its original refresh token.
 
 An existing sign-in keeps working while a new code awaits exchange.
 Exchanging a confidential client's code replaces every prior grant on the
@@ -234,14 +236,15 @@ or malformed parameter, and `server_error` for a server failure.
 
 #### MCP resource
 
-At authorization or code exchange an installed application can supply
+At authorization, code exchange or renewal an installed application can supply
 `resource` equal to `[mcp].public_url`, optionally followed by
 `/{service}` for a syntactically valid service name. The Broker ignores
 scheme and host case, one trailing slash and the query. Fragments and other
-addresses return `invalid_target`. The grant records the resource from
-the authorization request without its query. This value describes the
-sign-in. The token works within the registration's and person's limits
-on every supported Broker path.
+addresses return `invalid_target`. On renewal the Broker classifies the
+refresh token before enforcing the resource check. The grant records the
+resource from the authorization request without its query. This value
+describes the sign-in. The token works within the registration's and
+person's limits on every supported Broker path.
 
 ### Token endpoint
 
@@ -292,10 +295,39 @@ limit and ignores unrecognized parameters. An optional `resource` uses the
 [MCP address rules](#mcp-resource). An access-key resource returns
 `invalid_target`.
 
-The successful exchange returns status 200 and `Cache-Control: no-store`.
-It includes the Broker-token fields shown above and `"scope": "broker"`.
-A `grant_type=refresh_token` request from an identified installed
-application returns 400 `invalid_grant`.
+To renew, send `grant_type=refresh_token` with `client_id` and
+`refresh_token`. Renewal accepts the same optional `scope` and `resource`
+as code exchange. The token endpoint validates any supplied `resource`.
+The grant retains the resource from its authorization request.
+
+A successful exchange or renewal returns status 200 and
+`Cache-Control: no-store`. It includes the Broker-token fields shown
+above, `"scope": "broker"` and a new `refresh_token`. A successful retry
+returns the same current refresh token again.
+
+#### Rotation and retries
+
+An installed application's refresh token is `aar_` followed by the
+unpadded base64url encoding of 48 bytes. The first 16 bytes identify the
+grant and stay fixed. The other 32 bytes are the secret that changes on
+rotation. Treat the whole token as a secret.
+
+After identifying the client and validating the form, the Broker classifies
+the token in the same transaction as renewal, before enforcing the resource
+and grant eligibility checks.
+
+| Presented token | Outcome |
+| --- | --- |
+| Unknown | A malformed token or a handle that matches no live grant for this application and client ID returns `invalid_grant` without affecting credentials. |
+| Current | A successful mint generates a fresh secret and retires the presented token. A refused mint leaves the current token usable subject to the usual checks. |
+| Retry | The immediately previous token, retired at most 60 seconds ago, can mint another Broker token under the usual checks. The answer carries the same current refresh token. The original 60-second window is unchanged. |
+| Superseded | An older token retired at most 60 seconds ago returns `invalid_grant` and leaves the grant in place. |
+| Reuse | Any other token carrying the handle of one of this client's live grants returns `invalid_grant`, ends the grant and all its Broker tokens, and is audited. This also applies if the access or person is disabled or the registration can no longer mint tokens. The person signs in again in that application. |
+
+Two concurrent requests with the same current refresh token can both
+succeed and receive the same new refresh token. If a renewal response
+is lost, retry with the token used in that request within 60 seconds of its
+retirement to recover the current one, provided the grant can still mint.
 
 Both kinds of Broker-token response include `principal_id`,
 `principal_name` and `read_only`. The `principal_name` is the person's
@@ -309,22 +341,22 @@ Errors use RFC 6749 section 5.2 JSON, `{"error": "..."}`.
 | --- | --- | --- |
 | 401 | `invalid_client` | Invalid confidential credentials, or no `client_id` in the accepted unauthenticated form. Carries the Basic challenge. |
 | 400 | `invalid_client` | The `client_id` in the unauthenticated form does not name an installed application. |
-| 400 | `invalid_grant` | A code or confidential refresh token is unknown, consumed, expired, or bound to a different client, return address or verifier. The access or owner may be disabled, the application may have level `none`, or the confidential refresh token may have exceeded `refresh_idle_ttl`. Installed refresh requests also return this error. |
+| 400 | `invalid_grant` | A code or refresh token is unknown, consumed, expired, or bound to a different client, return address or verifier. Renewal also fails for a lapsed grant, superseded or reused refresh token, disabled access or owner, or a registration with level `none`. |
 | 400 | `invalid_request` | A missing, repeated or malformed parameter, non-form body or credentials supplied in the wrong place. |
 | 400 | `invalid_target` | An unknown resource, or an access-key resource unavailable to the client. |
 | 400 | `access_denied` | The person does not meet access-key standing or is eligible for none of the registration's key types. The refresh grant remains usable. |
 | 429 | `token_limit` | The access already has 256 live application keys. Nothing is evicted; the client treats this as not retryable. |
 | 400 | `unsupported_grant_type` | Any other `grant_type`. |
-| 503 | `temporarily_unavailable` | Rate limited, a reload in progress, the store unavailable, or the access already holds 256 live Broker tokens. Retry later; a `Retry-After` header is passed through when the Broker has one. |
+| 503 | `temporarily_unavailable` | Rate limited, a reload in progress, the store unavailable, or a confidential client's access already holds 256 live Broker tokens. Retry later. The Broker passes through a `Retry-After` header when it has one. |
 | 500, 503 | `server_error` | An internal failure, including an unavailable audit log. Retry later. |
 
 After request validation, the store consumes a code on its first presentation
 by the client to which it was issued. A wrong return address or PKCE verifier
 from that client still spends the code. Presentation by another client
 returns `invalid_grant` and leaves the code available to its owner.
-An installed application's exchange requires a successful
+An installed application's exchange or renewal requires a successful
 attempt audit before the store work. If it fails, the endpoint returns
-503 `server_error` and the same code remains available.
+503 `server_error` and leaves the code and refresh state untouched.
 
 ### Access key minting
 
@@ -399,17 +431,26 @@ details. See [trusted callers](trusted-callers.md#ordinary-tokens-and-forwarded-
 
 ### Revocation
 
-A confidential client sends `POST` to the revocation endpoint with HTTP Basic
-authentication and the form field `token`. The answer is 200 for known and
-unknown tokens.
+A confidential client sends `POST /v1/applications/revoke` with HTTP Basic
+authentication and the form field `token`. An installed application sends
+`client_id` and `token` without an `Authorization` header, using the same
+form and client identification rules as the token endpoint. A successful
+request returns 200 with `{}` for known and unknown tokens alike.
 
-- A Broker token or access key minted through this application: that credential ends.
-- A refresh token: its grant ends with the Broker tokens and access keys
-  minted by that grant. When it was the last grant, the access disconnects
-  under the same retention rules as a person's disconnect. See [managing access](#managing-access).
+- A Broker token ends when it belongs to the client. For an installed
+  application, the token's own grant must belong to that application and
+  client ID. A confidential client can also revoke its application keys.
+- An installed application's refresh token carrying the handle of one of
+  its live grants ends that grant and its Broker tokens. A previous refresh
+  token for that grant works for this purpose too. The access settings,
+  other grants and outstanding codes stay in place.
+- A confidential client's refresh token ends its grant and that grant's
+  Broker tokens and access keys. If it was the last grant, the access
+  disconnects under the same retention rules as a person's disconnect.
+  See [managing access](#managing-access).
 
-An unknown token or one minted through another client has no effect. Repeating
-a revocation is safe; revocation is final. `token_type_hint` is ignored.
+An unknown token or one minted through another client has no effect.
+Revocation is final and safe to repeat. The Broker ignores `token_type_hint`.
 
 ### Token status
 
@@ -459,14 +500,27 @@ indicates a client configuration problem.
   limit of 100 portal/administrator keys.
 - An installed application's access holds at most 64 grants. A further
   exchange ends the least recently used grant and its Broker tokens.
+  Each grant holds at most 16 live Broker tokens. The next successful mint
+  ends that grant's oldest live Broker token in the same transaction.
+  Other grants keep their tokens.
+- An installed application's grant lapses once it has been idle longer than
+  the registration's current `refresh_idle_ttl`, measured from its creation or
+  last successful renewal. It can no longer renew.
+  While any of its Broker tokens are live, the grant still counts toward
+  the 64 and keeps the access connected. Lapsing lets those tokens run to
+  their own deadlines. When none remain, the grant ceases to count and the
+  retention purge removes it, preserving any outstanding codes and access
+  settings. A code issued before the last grant lapsed remains exchangeable
+  under the usual checks.
 - Application Broker tokens and keys are absent from individual personal and
   administrative lists. Key-id reads and revocation treat application keys
   as not found, and they do not affect the Keys page's visibility or problem
   state. `liveTokenCount` shows the sum of unrevoked, unexpired Broker tokens
   and application keys; this display count does not combine the two caps.
   Username live/ended key counts include application keys. The rows
-  are deleted once they have been expired or revoked for 7 days, by the next
-  authorization or token request; audit records retain token or key IDs.
+  are deleted once they have been expired or revoked for 7 days. Retention
+  runs on authorization and token exchanges, and after successful installed
+  refreshes. Audit records retain token or key IDs.
 - An access that is neither connected nor restricted by an administrator,
   such as a first approval whose code was never exchanged, is deleted by the
   same retention once its code has expired and it has no live Broker tokens
@@ -478,8 +532,10 @@ indicates a client configuration problem.
 | --- | --- | --- |
 | Disconnect or removal of the access | All live tokens for the access end in the same transaction | All live keys for the access end in the same transaction |
 | Confidential client's code exchange | Tokens from every prior grant on the access end | Keys from every prior grant on the access end |
-| Refresh-token revocation | Tokens of the revoked grant end | Keys of the revoked grant end |
+| Confidential client's refresh-token revocation | Tokens of the revoked grant end | Keys of the revoked grant end |
+| Installed application's refresh-token revocation or reuse | Tokens of the affected grant end | — |
 | Installed application's exchange at the grant limit | Least recently used grant's tokens end | — |
+| Installed application's mint at the per-grant token limit | That grant's oldest live Broker token ends | — |
 | Access disabled by an administrator | Ended | Ended |
 | Registration removed or set to `none` | Ended by reconciliation | Ended by reconciliation; current lookup also refuses them |
 | Registration's client type or client address changed | Tokens of grants bound to the previous client end by reconciliation | Keys of grants bound to the previous client end by reconciliation |
@@ -523,8 +579,10 @@ disables the access. A change that alters nothing writes nothing.
 
 A person's disconnect ends every grant on the access. A confidential
 client's refresh-token revocation ends that grant and disconnects the
-access only if it was the last grant. Disconnect preserves an
-administrator's restrictions:
+access only if it was the last grant. An installed application's revocation
+or refresh-token reuse ends only the affected grant and preserves the
+access settings and outstanding codes, including when it ends the last
+grant. Disconnect preserves an administrator's restrictions:
 
 - the access leaves the person's list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
@@ -533,8 +591,9 @@ administrator's restrictions:
   `connected: false`. A later approval reuses it: a disabled access still
   cannot be connected, and a read-only one stays read-only.
 
-`connected` is true while the access has a grant, from its first successful
-code exchange until a disconnect. It stays true through a new approval.
+`connected` is true while the access has a grant that still counts,
+including a lapsed grant with a live Broker token. A pending approval
+by itself leaves this field unchanged.
 `connectedAt` is the time of the latest successful code exchange
 (for an access that was never connected, the time of its first approval).
 
@@ -604,11 +663,11 @@ request receives the same 404 before any return to the client.
 | Action | Recorded when |
 | --- | --- |
 | `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. The record includes the matched registration's client address when it has one. |
-| `applications.token.attempted` | Before the store work for an installed application's code exchange. |
-| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. Keys carry the application origin, access ID and key ID. |
+| `applications.token.attempted` | Before the store work for an installed application's code exchange or renewal. |
+| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. For installed applications, `endedOldestBrokerToken` records whether the mint ended its grant's oldest live token. Keys carry the application origin, access ID and key ID. |
 | `applications.authorize.refused` | A refused authorization request, with the application ID when the request named a registration. |
-| `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. |
-| `applications.token.revoked` | A revocation that ended a credential or grant. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
+| `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. A reuse refusal records `reason: "refresh_token_reuse"`, `grantId` and `revokedTokens`. |
+| `applications.token.revoked` | A revocation that ended a credential or grant. Installed refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
@@ -619,7 +678,8 @@ IDs, refresh tokens and their handles, raw keys and their fingerprints, and
 access tokens stay out of audit records, logs, errors and diagnostics. The
 Broker releases issued credentials only after the completion audit succeeds.
 A failed completion audit returns `server_error` and keeps the committed
-result.
+result. An installed application can recover the current refresh token by
+retrying a committed rotation within its original 60-second window.
 
 ## Security notes
 
@@ -633,9 +693,12 @@ result.
   the exchange and receive a Broker token using its PKCE verifier.
 - Codes and refresh tokens use prefixes outside the `aab_` token namespace.
   The authorization server accepts them only for their protocol operations.
-- Refresh tokens and codes are stored only as keyed hashes; a pending
-  request's parameters are encrypted with a key derived from its ID, which the
-  store does not hold.
+- The Broker stores keyed hashes of codes, current refresh tokens and
+  installed applications' refresh handles. It keeps each retired token's
+  keyed hash and retirement time for 60 seconds. Only the latest retired
+  token can recover the current token's secret from the encrypted retry
+  state. A pending request's parameters are encrypted with a key derived
+  from its ID, which the store does not hold.
 - The approval is the person's own decision in their own browser session, with
   CSRF protection, for the account the page displayed. An administrator cannot
   connect an application for someone.

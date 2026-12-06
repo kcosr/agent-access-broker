@@ -4228,22 +4228,22 @@ See [application access](applications.md).
 | --- | --- | --- |
 | GET | `/.well-known/oauth-authorization-server` | RFC 8414 metadata; 404 while no application is registered |
 | GET | `/v1/applications/authorize` | Browser authorization request. Returns 303 to `/ui/authorize/{requestId}`, 303 to a matching registered return URI with `error` and `iss`, or an HTML error page. |
-| POST | `/v1/applications/token` | `authorization_code` exchange for both client types, and `refresh_token` for confidential clients |
-| POST | `/v1/applications/revoke` | RFC 7009 revocation for confidential clients |
+| POST | `/v1/applications/token` | `authorization_code` exchange and `refresh_token` renewal for both client types |
+| POST | `/v1/applications/revoke` | RFC 7009 revocation for both client types |
 | POST | `/v1/applications/introspect` | RFC 7662 status for the confidential client's own tokens |
 
 The OAuth routes, like the sign-in routes, are outside the catalog and
 OpenAPI projection. The token, revocation and introspection routes take
 a form body and answer RFC 6749 JSON errors for every refusal, including
 transport admission and rate limits. Confidential clients authenticate
-with HTTP Basic. To exchange a code, an installed application sends its
-registered `client_id` in the form and omits the `Authorization` header.
-Any `Authorization` header on the token endpoint selects confidential
-authentication. All three routes count as authentication requests at
-admission, with the 16 KiB body cap and the source budget of the sign-in
-routes, whatever Broker token or browser session the request also carries.
-A refusal that
-would otherwise be a Broker envelope is replaced by `invalid_request`,
+with HTTP Basic. To exchange a code, renew or revoke, an installed
+application sends its registered `client_id` in the form and omits the
+`Authorization` header. Any `Authorization` header on the token or
+revocation endpoint selects confidential authentication. All three routes
+count as authentication requests at admission, with the 16 KiB body cap
+and the source budget of the sign-in routes, whatever Broker token or
+browser session the request also carries. A refusal that would otherwise
+be a Broker envelope is replaced by `invalid_request`,
 `temporarily_unavailable` (for 429 and 503, keeping `Retry-After`) or
 `server_error`. A handled key mint at its per-access cap retains its explicit
 429 `token_limit` response. Parameters, statuses and error codes are in
@@ -4252,13 +4252,33 @@ would otherwise be a Broker envelope is replaced by `invalid_request`,
 Metadata advertises `access_key_resource` and
 `access_key_broker_tools_resource`. A confidential refresh with either URI
 returns only `{access_token, token_type, expires_in}`. Omitting `resource`
-returns a Broker token. An installed application's code exchange accepts an
-optional MCP `resource` and returns `scope: "broker"` with the Broker token
-and refresh token. Confidential code exchanges refuse `resource`. See
+returns a Broker token. An installed application's code exchange and
+renewal accept an optional MCP `resource` and any `scope` within the
+parameter limit. Both return `scope: "broker"` with the Broker token and
+refresh token. Confidential code exchanges refuse `resource`. See
 [MCP resource rules](applications.md#mcp-resource).
 
-Revocation accepts both credential kinds. Introspection accepts `token`,
-ignores `token_type_hint`, and returns
+An installed application's successful renewal with its current refresh
+token retires that token and returns a new one. For 60 seconds the immediately
+previous token can recover the same current refresh token in another mint.
+An older token retired inside that window returns `invalid_grant` without
+ending its grant. Any other token with the handle of a live grant of that
+client returns `invalid_grant` and ends the grant with its Broker tokens.
+Exchange and renewal require a successful attempt audit before store work.
+If the completion audit fails after a rotation commits, the client can
+use the same retry window to recover. See
+[rotation and retries](applications.md#rotation-and-retries).
+
+Revocation accepts a form `token`. A confidential client may revoke its
+Broker tokens, keys and refresh tokens. An installed application may end
+a Broker token minted by its own grant, or end a grant and its Broker
+tokens with any refresh token carrying its handle. The installed client
+keeps its other grants and outstanding codes, and the person's access
+settings stay in place. Successful requests return 200 with `{}` for
+known and unknown tokens.
+See [revocation](applications.md#revocation).
+
+Introspection accepts `token`, ignores `token_type_hint`, and returns
 `{active:false}` or `{active:true, exp, token_use}` with `token_use` equal to
 `access_key` or `broker`, never usage writes or principal details. Responses
 are at most 1 KiB and `Cache-Control: no-store`; unknown, refresh and
@@ -4325,14 +4345,22 @@ connected, createdAt, connectedAt, updatedAt, updatedBy, lastUsedAt,
 liveTokenCount}`. `applicationName` and `connect` are null and
 `applicationAvailable` is false while the application is not registered.
 `effectiveReadOnly` is true when the application's level is `read_only` or the
-access is read-only. `connected` is true while the access holds a grant, from
-its first successful code exchange until a disconnect,
-including while a newer approval awaits its exchange. `connectedAt` is the
-time of the latest successful exchange. `liveTokenCount` counts the unexpired,
-unrevoked Broker tokens and application keys minted through the access, which
-the individual token and key lists do not show. The reconciliation result and
-credential-ending audit records include both kinds in `revokedTokens`; the
-revocation endpoint returns an empty JSON object.
+access is read-only. `connected` is true while a grant counts for the access.
+An installed application's grant lapses after the current `refresh_idle_ttl`
+and still counts while any of its Broker tokens are live.
+Once all those tokens end, the lapsed grant ceases to count and retention
+removes it. Retention preserves an access while a code awaits exchange, a
+live credential remains or an administrator's restriction applies. An
+installed application's access holds up to 64 grants and its next exchange
+at the limit ends the least recently used grant with its tokens. Each grant
+holds up to 16 live Broker tokens and a further mint ends its oldest live
+token. See [limits and retention](applications.md#limits-and-retention).
+
+`connectedAt` is the time of the latest successful exchange.
+`liveTokenCount` counts the unexpired, unrevoked Broker tokens and application
+keys minted through the access. The individual token and key lists omit these
+credentials. The reconciliation result and credential-ending audit records
+include both kinds in `revokedTokens`.
 
 The PATCH takes optional `enabled` and `readOnly` with the required
 `expectedVersion`; at least one setting is required and unknown fields are

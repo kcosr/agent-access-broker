@@ -637,6 +637,13 @@ impl RegisteredApplications {
         self.applications.get(id)
     }
 
+    pub(crate) fn refresh_idle_ttls(&self) -> BTreeMap<String, u64> {
+        self.applications
+            .iter()
+            .map(|(id, application)| (id.clone(), application.refresh_idle_ttl_seconds))
+            .collect()
+    }
+
     /// Resolves the exact OAuth client ID of a listed application. A
     /// registration with a client address is identified only by that address.
     pub fn resolve_client_id(&self, client_id: &str) -> Option<&RegisteredApplication> {

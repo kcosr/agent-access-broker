@@ -1601,8 +1601,14 @@ binary and administers the access with
 
 Host `tests/applications_public_clients.rs` covers installed client
 identification, local return matching, issuer and state, MCP resources,
-one-use code exchange, and separate grants for MCP addresses. The tests
-use synthetic OAuth clients and Broker routes.
+one-use code exchange, and separate grants for MCP addresses.
+`tests/applications_installed_lifecycle.rs` covers refresh classification,
+concurrent renewal, the retry window, reuse, the per-grant token bound,
+refusals before and after a commit when audit is unavailable, and revocation
+by the client that owns the grant. `tests/application_lapse_tests.rs` covers
+the effect of idle expiry on connection status and the grant limit, and
+exchange of outstanding codes after existing grants lapse. These use
+synthetic OAuth clients and Broker routes.
 
 Core `managed_store/application_access_tests.rs` covers migration 041.
 `managed_store/application_grants_tests.rs` upgrades a migration-041 store

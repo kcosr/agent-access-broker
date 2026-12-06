@@ -800,18 +800,24 @@ fn purge_retains_live_keys_and_deletes_ended_application_keys_after_seven_days()
         UPDATE broker_tokens SET revoked_at = created_at, revoked_by = 'alice';",
     );
     let conn = store.connection.lock().unwrap();
-    purge(&conn, revoked_at).unwrap();
+    let idle_ttls = BTreeMap::new();
+    purge(&conn, revoked_at, &idle_ttls).unwrap();
     assert_eq!(
         count_table(&conn, "application_access").unwrap(),
         1,
         "a live key keeps its disconnected access row"
     );
-    purge(&conn, revoked_at + Duration::days(7) - Duration::seconds(1)).unwrap();
+    purge(
+        &conn,
+        revoked_at + Duration::days(7) - Duration::seconds(1),
+        &idle_ttls,
+    )
+    .unwrap();
     assert_eq!(count_table(&conn, "access_keys").unwrap(), 2);
-    purge(&conn, revoked_at + Duration::days(7)).unwrap();
+    purge(&conn, revoked_at + Duration::days(7), &idle_ttls).unwrap();
     assert_eq!(count_table(&conn, "access_keys").unwrap(), 1);
     assert_eq!(count_table(&conn, "application_access").unwrap(), 0);
-    purge(&conn, expires_at + Duration::days(7)).unwrap();
+    purge(&conn, expires_at + Duration::days(7), &idle_ttls).unwrap();
     assert_eq!(count_table(&conn, "access_keys").unwrap(), 0);
 }
 
@@ -845,6 +851,7 @@ fn key_at(
             registration: Some(&current),
             access_key_types: &configured,
             usernames: &policy,
+            installed_idle_ttl: None,
         },
         ApplicationGrant::RefreshToken {
             refresh_token: connection.refresh_token.as_deref().unwrap(),

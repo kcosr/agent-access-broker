@@ -1533,7 +1533,7 @@ fn application_access_schema() -> Value {
             "readOnly":{"type":"boolean","description":"This person's access is limited to actions classified as reads."},
             "effectiveReadOnly":{"type":"boolean","description":"Tokens are read-only: the application's level is read_only or this access is read-only."},
             "version":{"type":"integer","minimum":1},
-            "connected":{"type":"boolean","description":"Whether this access has a grant."},
+            "connected":{"type":"boolean","description":"Whether this access has a grant that counts toward connection. A lapsed installed grant counts while it has a live Broker token."},
             "createdAt":{"type":"string","format":"date-time"},
             "connectedAt":{"type":"string","format":"date-time"},
             "updatedAt":{"type":"string","format":"date-time"},

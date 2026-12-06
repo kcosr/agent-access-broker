@@ -2493,6 +2493,8 @@ impl BrokerRuntime {
         };
         let trusted_callers = load_trusted_callers(&config)?;
         let applications = trusted_callers::load_applications(&config, &trusted_callers)?;
+        let managed_store = managed_store
+            .map(|store| store.with_application_idle_ttls(applications.refresh_idle_ttls()));
         let local_password_hasher = config
             .browser_auth
             .local_password

@@ -3113,7 +3113,7 @@ access_token_ttl = "8h"
 | `allowed_services` | no | When set, the service caveat of minted Broker tokens and current forwarded Broker access: one or more distinct service names. A name no service has grants nothing. |
 | `access_key_types` | no | Zero to 16 distinct configured access key type IDs for a confidential registration. Absent or empty means no key minting. Omit for public clients. |
 | `access_token_ttl` | no | Lifetime of each minted Broker token and upper bound for application key expiry; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. Eligible key types' finite maxima may shorten a key's expiry. |
-| `refresh_idle_ttl` | no | How long a confidential refresh token can go unused before it stops working. Default `90d`, at most `3650d`. |
+| `refresh_idle_ttl` | no | Idle lifetime of a grant's refresh token, measured from grant creation or last successful renewal. Default `90d`, at most `3650d`. A lapsed installed grant counts toward the access's grant limit while any of its Broker tokens remain live. |
 
 Applications require managed identity authority, `[managed_store]`,
 `[broker_tokens]` with a `broker_tokens` identity source,

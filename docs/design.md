@@ -1642,7 +1642,8 @@ A registered application obtains Broker tokens for a person who approved
 it. Both confidential clients and listed installed applications use OAuth
 authorization code with PKCE. Confidential clients also use HTTP Basic
 authentication, non-rotating refresh tokens, revocation and token status.
-A Broker token is an ordinary `agent_invoke` row in
+Installed applications use rotating refresh tokens and can revoke their
+own grants and Broker tokens. A Broker token is an ordinary `agent_invoke` row in
 `broker_tokens`. An access key lives in `access_keys` and identifies its owner
 to a resolving service. A Broker-tools key also supports the trusted
 fingerprint identity path, within the application's current Broker limits;
@@ -1676,21 +1677,32 @@ secrets into each runtime generation beside the trusted callers
   and the client address when present. Browser returns to a client carry `iss`.
 - **Minting.** The token route authenticates Basic for a request with any
   `Authorization` header. Otherwise it validates the form and resolves the
-  installed client before inspecting the grant. Code exchange and confidential
-  refresh run in an immediate transaction. A confidential exchange replaces
+  installed client before inspecting the grant. Code exchange and refresh
+  run in immediate transactions. A confidential exchange replaces
   every prior grant on the access, ends their credentials and cancels its other
   outstanding codes. An installed application adds one grant per exchange, evicts
   the least recently used grant at 64, and keeps the other grants and codes.
   Each installed grant records the authorization resource without its query
-  when supplied. A Broker token's caveats are the application's contexts and services
+  when supplied. Another mint at 16 live Broker tokens for that grant ends
+  its oldest live token in the same transaction. A Broker token's caveats
+  are the application's contexts and services
   and `readOnly` when the application's level is `read_only` or the access is
   read-only. The host runs it through the reload fence used for token issuance
   (`token_store_call_from_snapshot`), so the registration it was admitted with
   is the current one, in an owner task that also writes the completion audit
   and keeps the request's admission permit until it has finished, whether or
   not the response waiter is still there. An installed application's exchange
-  requires a successful attempt audit before the store transaction. A failed
-  completion audit withholds the committed token.
+  and refresh require a successful attempt audit before the store transaction.
+  A failed completion audit withholds the committed token.
+- **Rotation.** An installed application's refresh token has a fixed
+  handle and rotating secret. The transaction classifies the token before
+  checking whether the grant can mint. A successful refresh using the
+  current token retires it and changes the secret. For 60 seconds the latest
+  retired token can decrypt the stored current secret and recover the same
+  refresh token in another mint. Earlier tokens retired within 60 seconds
+  fail with `invalid_grant` and leave the grant in place. Other tokens with
+  the handle of that client's live grant are reuse. The transaction ends the
+  grant with its Broker tokens and the refusal records the affected grant.
 - **Access keys.** A confidential refresh request selects one of two fixed `resource` URIs
   for a resolving-service key or a Broker-tools key; absent `resource` selects
   a Broker token. The mint transaction checks the current registration's
@@ -1725,10 +1737,19 @@ secrets into each runtime generation beside the trusted callers
   nothing, so it stops instead of serving when the step fails.
 - **Restrictions outlive consent.** A person's disconnect ends every grant
   on the access. A confidential client's refresh-token revocation disconnects
-  the access only when the revoked grant is its last.
+  the access only when the revoked grant is its last. An installed
+  application revokes its own grant by refresh-token handle, or a single
+  Broker token by its grant link. Revoking or ending the installed grant
+  through reuse preserves the access settings and outstanding codes.
   A disabled or read-only access stays available
   for the next approval, and only an administrator can delete it. The
   settings version does not move for connecting or disconnecting.
+- **Idle grants.** A rotating grant past the current registration's idle
+  TTL cannot refresh. It still keeps the access connected and counts toward
+  the cap while its Broker tokens are live. When they have all ended, it
+  ceases to count and retention purges it. The access survives retention
+  while a code awaits exchange, a live credential remains or an
+  administrator's restriction applies.
 - **Current registration.** Consent reads, decisions and code exchange
   resolve the stored client ID against the fenced generation and require
   the same application, type and a matching return URI. Tokens carry

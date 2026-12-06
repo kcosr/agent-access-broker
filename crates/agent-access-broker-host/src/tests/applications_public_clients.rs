@@ -6,6 +6,11 @@ use agent_access_core::{ApplicationClientType, BackendRegistry, ConfigError, Pro
 use chrono::SecondsFormat;
 use rusqlite::{Connection, params};
 
+#[path = "applications_installed_lifecycle.rs"]
+mod installed_lifecycle;
+#[path = "application_lapse_tests.rs"]
+mod lapse;
+
 const EDITOR: &str = "example-editor";
 const ASSISTANT: &str = "example-assistant";
 const CLIENT_ADDRESS: &str = "https://assistant.example/oauth/client.json";
@@ -180,7 +185,7 @@ fn store_connection(apps: &Apps) -> Connection {
     Connection::open(&apps.fixture.store_path).unwrap()
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct StoredGrant {
     id: String,
     access_id: String,
@@ -694,22 +699,14 @@ async fn token_identification_refuses_before_touching_the_code() {
     // No rejected identification attempt consumed this valid code.
     let (status, minted) = exchange(&apps, CLIENT_ADDRESS, &code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{minted}");
-    let refresh = minted["refresh_token"].as_str().unwrap();
-    for parameters in [
-        vec![
-            ("client_id", CLIENT_ADDRESS),
-            ("grant_type", "refresh_token"),
-        ],
-        vec![
-            ("client_id", CLIENT_ADDRESS),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-        ],
-    ] {
-        let (status, _, body) = apps.form(TOKEN_PATH, None, &encoded(&parameters)).await;
-        assert_eq!((status, body), invalid_grant());
-    }
+    let renewed = installed_lifecycle::renew(
+        &apps,
+        CLIENT_ADDRESS,
+        minted["refresh_token"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(apps.invoke(credential(&minted)).await, StatusCode::OK);
+    assert_eq!(apps.invoke(credential(&renewed)).await, StatusCode::OK);
 }
 
 fn reposition_code_clock(apps: &Apps, code: &str, age_seconds: i64, expected_ttl: i64) {

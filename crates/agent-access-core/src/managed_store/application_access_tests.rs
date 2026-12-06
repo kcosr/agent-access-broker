@@ -360,6 +360,76 @@ fn refresh(
     )
 }
 
+#[test]
+fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
+    let (_temp, store) = fixture();
+    let public = ApplicationRegistration {
+        client_type: ApplicationClientType::Public,
+        ..registration(false)
+    };
+    let approval = approve_as(&store, "alice", &public, &parameters());
+    let first = mint(
+        &store,
+        Some(&public),
+        code_grant(approval.code.as_deref().unwrap()),
+    )
+    .unwrap();
+    let previous = first.refresh_token.as_deref().unwrap();
+    let usernames = store.account_username_policy();
+    let renew_at = |now, refresh_token| {
+        let mut conn = store.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = mint_tx(
+            &tx,
+            &hasher(),
+            APP,
+            MintConfig {
+                registration: Some(&public),
+                access_key_types: &AccessKeyTypes::default(),
+                usernames: &usernames,
+                installed_idle_ttl: store.installed_idle_ttl(&public),
+            },
+            ApplicationGrant::RotatingRefreshToken {
+                refresh_token,
+                resource_valid: true,
+            },
+            now,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        outcome
+    };
+
+    let rotation_time = Utc::now();
+    let ApplicationMint::Broker(current) = renew_at(rotation_time, previous).unwrap() else {
+        panic!("expected a Broker token");
+    };
+    let deadline = rotation_time + Duration::seconds(60);
+    let ApplicationMint::Broker(retry) = renew_at(deadline, previous).unwrap() else {
+        panic!("expected a Broker token");
+    };
+    assert_ne!(current.record.token_id, retry.record.token_id);
+    assert!(current.refresh_token == retry.refresh_token);
+
+    let debug = format!("{retry:?}");
+    let previous_bytes = URL_SAFE_NO_PAD
+        .decode(previous.strip_prefix(REFRESH_TOKEN_PREFIX).unwrap())
+        .unwrap();
+    let handle = URL_SAFE_NO_PAD.encode(&previous_bytes[..REFRESH_HANDLE_BYTES]);
+    assert!(!debug.contains(&handle));
+    assert!(!debug.contains(previous));
+    assert!(!debug.contains(retry.refresh_token.as_deref().unwrap()));
+    assert!(!debug.contains(&retry.token));
+
+    let refused = renew_at(deadline + Duration::nanoseconds(1), previous).unwrap_err();
+    assert_eq!(refused.refusal, ApplicationGrantRefusal::RefreshTokenReuse);
+    let ended = refused.ended_grant.unwrap();
+    assert_eq!(ended.grant_id, first.grant_id);
+    assert_eq!(ended.revoked_tokens, 3);
+}
+
 fn refusal<T: std::fmt::Debug>(
     result: Result<T, ApplicationGrantRefused>,
 ) -> ApplicationGrantRefusal {
@@ -626,6 +696,7 @@ fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
                 refusal: ApplicationGrantRefusal::GrantInvalid,
                 principal_id: None,
                 access_id: None,
+                ended_grant: None,
             }
         );
         assert!(mint(&store, Some(owner), code).is_ok());

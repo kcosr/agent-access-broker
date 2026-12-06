@@ -415,11 +415,12 @@ the secret while retaining the committed row; never retry issuance automatically
 The confidential client's wire contract is fixed, including metadata,
 authorization code with PKCE S256, `client_secret_basic`, non-rotating refresh
 tokens, revocation and introspection. Installed applications are listed public
-clients. They use PKCE S256 and identify themselves in the token form.
+clients. They use PKCE S256 and identify themselves in token and revocation
+forms.
 With any `Authorization` header, authenticate as
 a confidential client before looking at the form. Without a header, validate
 the form and resolve the installed client before looking at any code or token.
-Installed refresh requests answer `invalid_grant` after identification.
+Keep token status confidential-only.
 Preserve RFC 6749 errors, including transport admission refusals. Use "grant"
 here for a sign-in under an application access, and "service grant" for
 policy authority. "Connection" means an outbound provider account.
@@ -455,8 +456,9 @@ query cap, the 4 KiB parameter cap, required confidential `state` up to
 512 bytes and optional installed `state` up to 1,024 bytes. Installed
 requests may name an MCP resource. Record the authorization resource
 without its query for display and leave token authority to current policy
-and the registration. Installed authorization and exchange accept any
-scope within the parameter cap and the token answer gives `scope: "broker"`.
+and the registration. Installed authorization, exchange and refresh accept
+any scope within the parameter cap. Installed token answers include
+`scope: "broker"` and a refresh token.
 
 Approval and mint recheck the application's level, the access and the
 person's standing in their transaction. Approval issues a code and creates a
@@ -467,20 +469,45 @@ checks the grant's idle deadline in the mint transaction. An installed
 application's code lasts five minutes and redemption adds a grant. The
 65th grant ends the least recently used grant and its Broker tokens in the
 same transaction, ordered by last use, creation, then grant ID. Initialize
-last use at creation. Store only keyed hashes of the refresh token and, for
-installed grants, its handle under a separate key label. Grant presence
-makes the access connected.
+last use at creation and advance it after successful renewal. A grant that
+rotates is lapsed once past the registration's current `refresh_idle_ttl`.
+It cannot refresh and still counts toward the cap and keeps the access
+connected while it has a live Broker token. Delete lapsed grants with no
+live Broker tokens during retention and before counting grants for an
+exchange. Use the current generation's idle TTL for destructive retention.
+List reads evaluate `connected` without purging grants. Lapsing leaves
+outstanding codes and access settings intact.
+
+Installed refresh tokens encode a stable handle and rotating secret. Use
+a separate key label for the handle hash. The immediate refresh transaction
+classifies the token before checking access, principal, registration and
+capacity. An unknown handle or malformed token changes no credential. A
+successful mint with the current token retires it and generates a new
+secret. Keep the keyed hashes and timestamps of retirements for 60 seconds.
+Only the most recent retirement keeps the encrypted current secret, with
+an encryption key derived from the retired token. A repeat of that token
+inside the window mints under the usual checks and returns the same current
+refresh token without extending the window. An earlier retirement still
+inside the window returns `invalid_grant` and leaves the grant. Any other
+token with a handle for that client's live grant returns `invalid_grant`
+and ends the grant with its Broker tokens in the same transaction, even
+if the access or person is disabled or the registration cannot mint.
+Keep installed grants at 16 live Broker tokens each. A further mint ends
+that grant's oldest live Broker token and succeeds in the same transaction.
 
 Mint and revocation run in owners that keep the
 request's admission permit through store completion and audit; mint also
 holds the token-issuance reload fence. Require an attempt audit record
-before the store work for an installed application's code exchange.
-A failed attempt audit leaves the code unspent and grants intact. A failed
-completion audit keeps the committed row and withholds the secret. Never
-retry a mint automatically. Audit every client identification failure and
-request refusal with a fixed reason and no supplied value. Record grant IDs
-on issuance and eviction, and use the validated client address on decision
-and issuance records when present.
+before the store work for an installed application's exchange or renewal.
+A failed attempt audit leaves the code unspent and rotation untouched. A
+failed completion audit keeps the committed result and withholds the secret.
+The client can recover a committed rotation within its original retry window.
+Never retry a mint automatically. Audit client identification failures and
+request refusals with a fixed reason and no supplied value. Record grant IDs
+on issuance, grant eviction and installed refresh-token revocation. Installed
+issuance includes `endedOldestBrokerToken`. Reuse refusals include
+`refresh_token_reuse`, `grantId` and `revokedTokens`. Use the validated client
+address on decision and issuance records when present.
 
 A settings change, administrator removal, disconnect or principal disable
 ends the access's live Broker tokens in the same transaction;
@@ -513,9 +540,15 @@ with `version_conflict` under another account's session. Portal documents are
 served with `Referrer-Policy: no-referrer`; the portal's writes must keep
 sending `Origin`, which the sign-in routes check. Token, revocation
 and introspection requests are authentication-budget requests at pre-body
-admission whatever other Broker credential they carry. A disconnect by the
-person or through revocation of the last refresh grant preserves administrator
-restrictions. It deletes an enabled, read/write row and keeps a restricted row,
+admission whatever other Broker credential they carry. An installed
+application revokes a refresh grant by its handle or one Broker token by
+its own grant link. Require the same application and exact client address
+as the grant. After valid identification and form checks, answer 200 even
+if no token matches. Installed revocation and reuse preserve other grants,
+outstanding codes and administrator settings, even for the last grant.
+A person's disconnect or a confidential client's revocation of its last
+grant cancels outstanding codes and preserves administrator restrictions.
+It deletes an enabled, read/write row and keeps a restricted row,
 disconnected, for the next approval to reuse. Only an administrator's
 delete removes a restricted row, the person's own list shows connected rows
 only, and connecting or disconnecting never moves `version`.
@@ -575,8 +608,10 @@ Client-authentication and form refusals retain the revocation endpoint's audit
 behavior.
 
 Codes, refresh tokens and client secrets stay outside the `aab_` namespace and
-are never accepted as caller credentials. Store only keyed hashes of codes and
-refresh tokens and the hash of a request ID. Keep them, refresh-token
+are never accepted as caller credentials. Store keyed hashes of codes and
+refresh tokens and the hash of a request ID. Only the current rotating token's
+secret half may be stored in the encrypted retry state described above. Keep codes, tokens,
+request IDs, refresh-token
 handles, verifiers, `state` and client secrets out of logs, audit, errors
 and `Debug`. An unknown client or unmatched return address gets an error
 page, never a redirect. Show the supplied client address as escaped plain text

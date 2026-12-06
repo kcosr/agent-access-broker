@@ -8,6 +8,8 @@ use crate::{
 };
 use sha2::Digest;
 
+#[path = "application_refresh.rs"]
+mod application_refresh;
 #[path = "application_token_status.rs"]
 mod token_status;
 pub use token_status::*;
@@ -42,7 +44,7 @@ pub struct ApplicationAccessRecord {
     pub enabled: bool,
     pub read_only: bool,
     pub version: i64,
-    /// Whether the access has a grant.
+    /// Whether the access has a grant that still counts as connected.
     pub connected: bool,
     pub created_at: String,
     pub connected_at: String,
@@ -164,6 +166,10 @@ pub enum ApplicationGrant<'a> {
         refresh_token: &'a str,
         target: ApplicationTokenTarget,
     },
+    RotatingRefreshToken {
+        refresh_token: &'a str,
+        resource_valid: bool,
+    },
 }
 
 /// The token selected by an application's refresh request.
@@ -177,7 +183,7 @@ impl ApplicationGrant<'_> {
     pub const fn grant_type(&self) -> &'static str {
         match self {
             Self::AuthorizationCode { .. } => "authorization_code",
-            Self::RefreshToken { .. } => "refresh_token",
+            Self::RefreshToken { .. } | Self::RotatingRefreshToken { .. } => "refresh_token",
         }
     }
 }
@@ -190,6 +196,9 @@ pub enum ApplicationGrantRefusal {
     /// The code or refresh token is unknown, used, expired, or was issued to
     /// another client, redirect URI or verifier.
     GrantInvalid,
+    ResourceInvalid,
+    /// A previously used installed refresh token ended its grant.
+    RefreshTokenReuse,
     /// The application is no longer registered or its level is `none`.
     ApplicationUnavailable,
     AccessDisabled,
@@ -208,6 +217,8 @@ impl ApplicationGrantRefusal {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GrantInvalid => "grant_invalid",
+            Self::ResourceInvalid => "resource_invalid",
+            Self::RefreshTokenReuse => "refresh_token_reuse",
             Self::ApplicationUnavailable => "application_unavailable",
             Self::AccessDisabled => "access_disabled",
             Self::PrincipalUnavailable => "principal_unavailable",
@@ -227,9 +238,10 @@ pub struct ApplicationGrantRefused {
     pub refusal: ApplicationGrantRefusal,
     pub principal_id: Option<String>,
     pub access_id: Option<String>,
+    pub ended_grant: Option<ApplicationGrantEviction>,
 }
 
-/// A newly minted agent token and, after a code exchange, the refresh token.
+/// A newly minted agent token and any refresh token returned with it.
 #[derive(Clone)]
 pub struct ApplicationTokenMint {
     pub token: String,
@@ -245,9 +257,11 @@ pub struct ApplicationTokenMint {
     pub replaced_tokens: u64,
     /// An earlier grant removed to make room for this sign-in.
     pub evicted_grant: Option<ApplicationGrantEviction>,
+    /// This mint made room by ending its grant's oldest live Broker token.
+    pub ended_oldest_broker_token: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationGrantEviction {
     pub grant_id: String,
     pub client_id_url: Option<String>,
@@ -294,12 +308,19 @@ pub enum ApplicationRevocation {
         access_id: String,
         key_id: String,
     },
-    /// The refresh token: the consent ends with its live tokens. The row is
-    /// kept, disconnected, when it carries an administrator's restriction.
+    /// A confidential refresh token ends its grant and credentials. The
+    /// last grant's removal disconnects the access under its retention rules.
     Access {
         access: ApplicationAccessRecord,
         revoked_tokens: u64,
         row_removed: bool,
+    },
+    /// A refresh handle ended one installed application's grant.
+    InstalledGrant {
+        principal_id: String,
+        access_id: String,
+        grant_id: String,
+        revoked_tokens: u64,
     },
 }
 
@@ -549,17 +570,19 @@ fn confidential_grant_by_hash(
 
 fn record_refresh_use(
     conn: &Connection,
-    grant: &ConfidentialGrant,
-    now: &str,
+    grant_id: &str,
+    access_id: &str,
+    grant_time: &str,
+    access_time: &str,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
         "UPDATE application_grants SET last_used_at = ?2 WHERE grant_id = ?1",
-        params![grant.grant_id, now],
+        params![grant_id, grant_time],
     )
     .map_err(sql_unavailable)?;
     conn.execute(
         "UPDATE application_access SET last_used_at = ?2 WHERE access_id = ?1",
-        params![grant.access_id, now],
+        params![access_id, access_time],
     )
     .map_err(sql_unavailable)?;
     Ok(())
@@ -597,9 +620,134 @@ fn revoke_linked(
     .map_err(sql_unavailable)
 }
 
+fn refresh_idle_cutoff(now: DateTime<Utc>, idle_ttl_seconds: u64) -> Option<DateTime<Utc>> {
+    let idle = Duration::try_seconds(i64::try_from(idle_ttl_seconds).ok()?)?;
+    now.checked_sub_signed(idle)
+}
+
+fn rotating_grant_lapsed(
+    last_used_at: &str,
+    now: DateTime<Utc>,
+    idle_ttl_seconds: u64,
+) -> Result<bool, ManagedStoreError> {
+    let last_used_at = DateTime::parse_from_rfc3339(last_used_at)
+        .map_err(|_| ManagedStoreError::SchemaInvalid("application grant is invalid".into()))?;
+    Ok(refresh_idle_cutoff(now, idle_ttl_seconds).is_some_and(|cutoff| last_used_at < cutoff))
+}
+
+const GRANT_HAS_LIVE_BROKER_TOKEN: &str =
+    "EXISTS(SELECT 1 FROM broker_tokens t WHERE t.application_grant_id = g.grant_id
+      AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1))";
+
+fn grant_has_live_broker_token(
+    conn: &Connection,
+    grant_id: &str,
+    current: &str,
+) -> Result<bool, ManagedStoreError> {
+    conn.query_row(
+        &format!(
+            "SELECT {GRANT_HAS_LIVE_BROKER_TOKEN} FROM application_grants g
+             WHERE g.grant_id = ?2"
+        ),
+        params![current, grant_id],
+        |row| row.get(0),
+    )
+    .map_err(sql_unavailable)
+}
+
+fn check_counting_grants(
+    conn: &Connection,
+    access: &mut ApplicationAccessRecord,
+    now: DateTime<Utc>,
+    idle_ttls: &BTreeMap<String, u64>,
+) -> Result<(), ManagedStoreError> {
+    let Some(ttl) = idle_ttls
+        .get(&access.application_id)
+        .copied()
+        .filter(|_| access.connected)
+    else {
+        return Ok(());
+    };
+    let current = normalized_timestamp(now);
+    let mut grants = conn
+        .prepare_cached(&format!(
+            "SELECT g.rotates, g.last_used_at, {GRANT_HAS_LIVE_BROKER_TOKEN}
+             FROM application_grants g WHERE g.access_id = ?2"
+        ))
+        .map_err(sql_unavailable)?;
+    let mut rows = grants
+        .query(params![current, access.access_id])
+        .map_err(sql_unavailable)?;
+    while let Some(row) = rows.next().map_err(sql_unavailable)? {
+        let rotates: bool = row.get(0).map_err(sql_unavailable)?;
+        let last_used_at: String = row.get(1).map_err(sql_unavailable)?;
+        let has_live_token: bool = row.get(2).map_err(sql_unavailable)?;
+        if !rotates || has_live_token || !rotating_grant_lapsed(&last_used_at, now, ttl)? {
+            return Ok(());
+        }
+    }
+    access.connected = false;
+    Ok(())
+}
+
+fn purge_lapsed_grants(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    idle_ttls: &BTreeMap<String, u64>,
+) -> Result<(), ManagedStoreError> {
+    let Some(latest_cutoff) = idle_ttls
+        .values()
+        .copied()
+        .min()
+        .and_then(|ttl| refresh_idle_cutoff(now, ttl))
+    else {
+        return Ok(());
+    };
+    let current = normalized_timestamp(now);
+    let candidates = {
+        let mut statement = conn
+            .prepare_cached(&format!(
+                "SELECT g.grant_id, a.application_id, g.last_used_at
+                 FROM application_grants g
+                 JOIN application_access a ON a.access_id = g.access_id
+                 WHERE g.rotates = 1 AND substr(g.last_used_at, 1, 19) <= ?2
+                   AND NOT {GRANT_HAS_LIVE_BROKER_TOKEN}"
+            ))
+            .map_err(sql_unavailable)?;
+        // Include the cutoff second, then compare full timestamp precision.
+        let cutoff_second = latest_cutoff.format("%Y-%m-%dT%H:%M:%S").to_string();
+        collect_rows(
+            statement
+                .query_map(params![current, cutoff_second], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(sql_unavailable)?,
+        )?
+    };
+    let mut delete = conn
+        .prepare("DELETE FROM application_grants WHERE grant_id = ?1")
+        .map_err(sql_unavailable)?;
+    for (grant_id, application_id, last_used_at) in candidates {
+        if let Some(&idle_ttl) = idle_ttls.get(&application_id)
+            && rotating_grant_lapsed(&last_used_at, now, idle_ttl)?
+        {
+            delete.execute([grant_id]).map_err(sql_unavailable)?;
+        }
+    }
+    Ok(())
+}
+
 /// Retention: used or expired requests and codes go at once, and
 /// application-minted tokens once expired or revoked for the retention time.
-fn purge(conn: &Connection, now: DateTime<Utc>) -> Result<(), ManagedStoreError> {
+fn purge(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    idle_ttls: &BTreeMap<String, u64>,
+) -> Result<(), ManagedStoreError> {
     let current = normalized_timestamp(now);
     let cutoff = normalized_timestamp(now - Duration::seconds(APPLICATION_TOKEN_RETENTION_SECONDS));
     conn.execute(
@@ -612,6 +760,8 @@ fn purge(conn: &Connection, now: DateTime<Utc>) -> Result<(), ManagedStoreError>
         params![current],
     )
     .map_err(sql_unavailable)?;
+    application_refresh::purge_retired_tokens(conn, now)?;
+    purge_lapsed_grants(conn, now, idle_ttls)?;
     // An access that is neither connected, awaiting its code exchange nor
     // restricted by an administrator records nothing.
     conn.execute(
@@ -691,6 +841,11 @@ fn existing_access(
 }
 
 impl ManagedStore {
+    pub(crate) fn with_application_idle_ttls(mut self, idle_ttls: BTreeMap<String, u64>) -> Self {
+        self.application_idle_ttls = Arc::new(idle_ttls);
+        self
+    }
+
     /// Stores a pending authorization request and returns its raw ID, which
     /// only the browser holds.
     pub fn create_application_authorization_request(
@@ -730,7 +885,9 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        purge(&tx, now)?;
+        // A browser authorization can finish under an old configuration
+        // snapshot. Only a fenced token exchange purges by configured TTLs.
+        purge(&tx, now, &BTreeMap::new())?;
         let pending: i64 = tx
             .query_row(
                 "SELECT COUNT(1) FROM application_authorization_requests",
@@ -924,7 +1081,15 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        purge(&tx, now)?;
+        let rotating_refresh = matches!(grant, ApplicationGrant::RotatingRefreshToken { .. });
+        let now = if rotating_refresh {
+            // Resolve the state after acquiring the transaction. Unknown and
+            // superseded tokens must leave even unrelated retained data alone.
+            Utc::now()
+        } else {
+            purge(&tx, now, &self.application_idle_ttls)?;
+            now
+        };
         let registration =
             registration.filter(|registration| registration.application_id == application_id);
         let outcome = mint_tx(
@@ -935,17 +1100,21 @@ impl ManagedStore {
                 registration,
                 access_key_types,
                 usernames: &usernames,
+                installed_idle_ttl: registration.and_then(|r| self.installed_idle_ttl(r)),
             },
             grant,
             now,
         )?;
-        // A refusal still commits retention and any code consumption.
+        if rotating_refresh && outcome.is_ok() {
+            purge(&tx, now, &self.application_idle_ttls)?;
+        }
+        // A refusal can still commit retention, code consumption or reuse handling.
         tx.commit().map_err(sql_unavailable)?;
         Ok(outcome)
     }
 
-    /// RFC 7009 revocation by `application_id`: one of its access tokens, or
-    /// its refresh token, which ends the consent and its live tokens.
+    /// RFC 7009 revocation by a confidential client: one of its credentials,
+    /// or its refresh token, which ends that grant and its live credentials.
     pub fn revoke_application_token(
         &self,
         hasher: &BrokerTokenHasher,
@@ -1047,7 +1216,8 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
-        let records = {
+        let now = Utc::now();
+        let mut records = {
             let mut statement = tx
                 .prepare(&format!(
                     "SELECT {ACCESS_COLUMNS} FROM application_access a
@@ -1056,10 +1226,16 @@ impl ManagedStore {
                 .map_err(sql_unavailable)?;
             collect_rows(
                 statement
-                    .query_map(params![normalized_now_string(), principal], access_from_row)
+                    .query_map(
+                        params![normalized_timestamp(now), principal],
+                        access_from_row,
+                    )
                     .map_err(sql_unavailable)?,
             )?
         };
+        for access in &mut records {
+            check_counting_grants(&tx, access, now, &self.application_idle_ttls)?;
+        }
         tx.commit().map_err(sql_unavailable)?;
         Ok(records)
     }
@@ -1087,13 +1263,15 @@ impl ManagedStore {
                 "application access update requires enabled or readOnly",
             ));
         }
-        let now = normalized_now_string();
+        let observed_at = Utc::now();
+        let now = normalized_timestamp(observed_at);
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
-        let before = access_for_principal(&tx, principal, access_id, &now)?;
+        let mut before = access_for_principal(&tx, principal, access_id, &now)?;
+        check_counting_grants(&tx, &mut before, observed_at, &self.application_idle_ttls)?;
         if before.version != expected_version {
             return Err(ManagedStoreError::VersionConflict);
         }
@@ -1125,7 +1303,8 @@ impl ManagedStore {
                 )?;
             }
         }
-        let after = access_for_principal(&tx, principal, access_id, &now)?;
+        let mut after = access_for_principal(&tx, principal, access_id, &now)?;
+        check_counting_grants(&tx, &mut after, observed_at, &self.application_idle_ttls)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok((before, after))
     }
@@ -1144,13 +1323,15 @@ impl ManagedStore {
         validate_principal_id(principal)?;
         validate_canonical_uuid(access_id, "application access ID")?;
         validate_actor(actor)?;
-        let now = normalized_now_string();
+        let observed_at = Utc::now();
+        let now = normalized_timestamp(observed_at);
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
-        let previous = access_for_principal(&tx, principal, access_id, &now)?;
+        let mut previous = access_for_principal(&tx, principal, access_id, &now)?;
+        check_counting_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
         if !previous.connected {
             return Err(ManagedStoreError::ApplicationAccessNotFound);
         }
@@ -1174,13 +1355,15 @@ impl ManagedStore {
         if expected_version < 1 {
             return Err(input_invalid("expectedVersion must be positive"));
         }
-        let now = normalized_now_string();
+        let observed_at = Utc::now();
+        let now = normalized_timestamp(observed_at);
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
-        let previous = access_for_principal(&tx, principal, access_id, &now)?;
+        let mut previous = access_for_principal(&tx, principal, access_id, &now)?;
+        check_counting_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
         if expected_version != previous.version {
             return Err(ManagedStoreError::VersionConflict);
         }
@@ -1433,6 +1616,7 @@ struct MintConfig<'a> {
     registration: Option<&'a ApplicationRegistration>,
     access_key_types: &'a AccessKeyTypes,
     usernames: &'a AccountUsernamePolicy,
+    installed_idle_ttl: Option<u64>,
 }
 
 struct ConsumedCode {
@@ -1478,6 +1662,7 @@ struct MintedGrant {
     refresh_token: Option<String>,
     replaced_tokens: u64,
     evicted_grant: Option<ApplicationGrantEviction>,
+    ended_oldest_broker_token: bool,
 }
 
 /// Creates a grant in the same transaction as its first Broker token.
@@ -1510,11 +1695,7 @@ fn exchange_for_grant(
         }
         ApplicationClientType::Public => {
             let evicted = evict_application_grant(conn, &access.access_id, &current)?;
-            let mut bytes = [0_u8; REFRESH_HANDLE_BYTES + 32];
-            OsRng.fill_bytes(&mut bytes);
-            let handle_hash = hasher
-                .hmac_base64url(REFRESH_HANDLE_KEY_CONTEXT, &bytes[..REFRESH_HANDLE_BYTES])?;
-            let refresh_token = format!("{REFRESH_TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+            let (refresh_token, handle_hash) = application_refresh::issue_refresh_token(hasher)?;
             (refresh_token, Some(handle_hash), 0, evicted)
         }
     };
@@ -1553,6 +1734,7 @@ fn exchange_for_grant(
         refresh_token: Some(refresh_token),
         replaced_tokens,
         evicted_grant,
+        ended_oldest_broker_token: false,
     })
 }
 
@@ -1583,6 +1765,15 @@ fn evict_application_grant(
     }))
 }
 
+enum MintSource {
+    Code(Option<String>),
+    ConfidentialRefresh(ConfidentialGrant, ApplicationTokenTarget),
+    InstalledRefresh(
+        application_refresh::InstalledRefresh,
+        Option<application_refresh::SealedSecret>,
+    ),
+}
+
 fn mint_tx(
     tx: &rusqlite::Transaction<'_>,
     hasher: &BrokerTokenHasher,
@@ -1598,9 +1789,10 @@ fn mint_tx(
             refusal,
             principal_id: access.map(|access| access.principal_id.clone()),
             access_id: access.map(|access| access.access_id.clone()),
+            ended_grant: None,
         }))
     };
-    let (access, refresh_grant, resource) = match grant {
+    let (access, source) = match grant {
         ApplicationGrant::AuthorizationCode {
             code,
             redirect_uri,
@@ -1628,9 +1820,12 @@ fn mint_tx(
             {
                 return refused(ApplicationGrantRefusal::GrantInvalid, access.as_ref());
             }
-            (access, None, code.resource)
+            (access, MintSource::Code(code.resource))
         }
-        ApplicationGrant::RefreshToken { refresh_token, .. } => {
+        ApplicationGrant::RefreshToken {
+            refresh_token,
+            target,
+        } => {
             if registration.is_some_and(|r| r.client_type == ApplicationClientType::Public)
                 || !valid_application_secret(REFRESH_TOKEN_PREFIX, refresh_token)
             {
@@ -1640,7 +1835,56 @@ fn mint_tx(
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             };
             let access = access_by(tx, "a.access_id", &grant.access_id, &current)?;
-            (access, Some(grant), None)
+            (access, MintSource::ConfidentialRefresh(grant, target))
+        }
+        ApplicationGrant::RotatingRefreshToken {
+            refresh_token,
+            resource_valid,
+        } => {
+            use application_refresh::RefreshClassification;
+
+            let Some(registration) =
+                registration.filter(|r| r.client_type == ApplicationClientType::Public)
+            else {
+                return refused(ApplicationGrantRefusal::GrantInvalid, None);
+            };
+            let (refresh, retry) = match application_refresh::classify_refresh(
+                tx,
+                hasher,
+                registration,
+                refresh_token,
+                config.installed_idle_ttl,
+                now,
+            )? {
+                RefreshClassification::Unknown | RefreshClassification::Superseded => {
+                    return refused(ApplicationGrantRefusal::GrantInvalid, None);
+                }
+                RefreshClassification::Current(refresh) => (refresh, None),
+                RefreshClassification::Retry(refresh, sealed) => (refresh, Some(sealed)),
+                RefreshClassification::Reuse(grant) => {
+                    let revoked_tokens = end_grant(
+                        tx,
+                        &grant.grant_id,
+                        "system:application_refresh_reuse",
+                        &current,
+                    )?;
+                    return Ok(Err(ApplicationGrantRefused {
+                        refusal: ApplicationGrantRefusal::RefreshTokenReuse,
+                        principal_id: Some(grant.principal_id),
+                        access_id: Some(grant.access_id),
+                        ended_grant: Some(ApplicationGrantEviction {
+                            grant_id: grant.grant_id,
+                            client_id_url: registration.client_id_url.clone(),
+                            revoked_tokens,
+                        }),
+                    }));
+                }
+            };
+            let access = access_by(tx, "a.access_id", &refresh.grant.access_id, &current)?;
+            if !resource_valid {
+                return refused(ApplicationGrantRefusal::ResourceInvalid, access.as_ref());
+            }
+            (access, MintSource::InstalledRefresh(refresh, retry))
         }
     };
     let Some(access) = access.filter(|access| access.application_id == application_id) else {
@@ -1664,62 +1908,85 @@ fn mint_tx(
     if principal.kind != "user" || principal.status != "active" {
         return refused(ApplicationGrantRefusal::PrincipalUnavailable, Some(&access));
     }
-    let minted = if let Some(refresh_grant) = refresh_grant {
-        let idle_from = DateTime::parse_from_rfc3339(&refresh_grant.last_used_at)
-            .map_err(|_| ManagedStoreError::SchemaInvalid("application grant is invalid".into()))?
-            .with_timezone(&Utc);
-        let idle = i64::try_from(terms.refresh_idle_ttl_seconds).unwrap_or(i64::MAX);
-        if idle_from
-            .checked_add_signed(Duration::seconds(idle))
-            .is_some_and(|deadline| deadline <= now)
-        {
-            return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
+    let minted = match source {
+        MintSource::Code(resource) => {
+            exchange_for_grant(tx, hasher, &access, registration, resource.as_deref(), now)?
         }
-        if let ApplicationGrant::RefreshToken {
-            target: ApplicationTokenTarget::AccessKey { broker_tools },
-            ..
-        } = grant
-        {
-            let minted = access_keys::mint_application_key(
-                tx,
-                hasher,
-                config.usernames,
-                config.access_key_types,
-                access_keys::ApplicationKeyRequest {
-                    access: &access,
-                    grant_id: &refresh_grant.grant_id,
-                    terms,
-                    broker_tools,
-                },
-                now,
-            )?;
-            let minted = match minted {
-                Ok(minted) => minted,
-                Err(refusal) => return refused(refusal, Some(&access)),
-            };
-            record_refresh_use(tx, &refresh_grant, &current)?;
-            return Ok(Ok(ApplicationMint::AccessKey(minted)));
+        MintSource::InstalledRefresh(refresh, retry) => {
+            let idle_ttl = config
+                .installed_idle_ttl
+                .unwrap_or(terms.refresh_idle_ttl_seconds);
+            if rotating_grant_lapsed(&refresh.grant.last_used_at, now, idle_ttl)? {
+                return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
+            }
+            application_refresh::refresh_for_mint(tx, hasher, refresh, retry, now)?
         }
-        let live_broker_tokens: i64 = tx
-            .query_row(
-                "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
+        MintSource::ConfidentialRefresh(refresh_grant, target) => {
+            let idle_from = DateTime::parse_from_rfc3339(&refresh_grant.last_used_at)
+                .map_err(|_| {
+                    ManagedStoreError::SchemaInvalid("application grant is invalid".into())
+                })?
+                .with_timezone(&Utc);
+            let idle = i64::try_from(terms.refresh_idle_ttl_seconds).unwrap_or(i64::MAX);
+            if idle_from
+                .checked_add_signed(Duration::seconds(idle))
+                .is_some_and(|deadline| deadline <= now)
+            {
+                return refused(ApplicationGrantRefusal::RefreshTokenIdle, Some(&access));
+            }
+            if let ApplicationTokenTarget::AccessKey { broker_tools } = target {
+                let minted = access_keys::mint_application_key(
+                    tx,
+                    hasher,
+                    config.usernames,
+                    config.access_key_types,
+                    access_keys::ApplicationKeyRequest {
+                        access: &access,
+                        grant_id: &refresh_grant.grant_id,
+                        terms,
+                        broker_tools,
+                    },
+                    now,
+                )?;
+                let minted = match minted {
+                    Ok(minted) => minted,
+                    Err(refusal) => return refused(refusal, Some(&access)),
+                };
+                record_refresh_use(
+                    tx,
+                    &refresh_grant.grant_id,
+                    &refresh_grant.access_id,
+                    &current,
+                    &current,
+                )?;
+                return Ok(Ok(ApplicationMint::AccessKey(minted)));
+            }
+            let live_broker_tokens: i64 = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM broker_tokens WHERE application_access_id = ?1
                  AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)",
-                params![access.access_id, current],
-                |row| row.get(0),
-            )
-            .map_err(sql_unavailable)?;
-        if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
-            return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
+                    params![access.access_id, current],
+                    |row| row.get(0),
+                )
+                .map_err(sql_unavailable)?;
+            if live_broker_tokens.max(0) as u64 >= APPLICATION_ACCESS_MAX_LIVE_TOKENS {
+                return refused(ApplicationGrantRefusal::TokenLimit, Some(&access));
+            }
+            record_refresh_use(
+                tx,
+                &refresh_grant.grant_id,
+                &refresh_grant.access_id,
+                &current,
+                &current,
+            )?;
+            MintedGrant {
+                grant_id: refresh_grant.grant_id,
+                refresh_token: None,
+                replaced_tokens: 0,
+                evicted_grant: None,
+                ended_oldest_broker_token: false,
+            }
         }
-        record_refresh_use(tx, &refresh_grant, &current)?;
-        MintedGrant {
-            grant_id: refresh_grant.grant_id,
-            refresh_token: None,
-            replaced_tokens: 0,
-            evicted_grant: None,
-        }
-    } else {
-        exchange_for_grant(tx, hasher, &access, registration, resource.as_deref(), now)?
     };
     let read_only = terms.read_only || access.read_only;
     let scopes = token_scopes(terms, access.read_only);
@@ -1767,6 +2034,7 @@ fn mint_tx(
         expires_in_seconds: terms.access_token_ttl_seconds,
         replaced_tokens: minted.replaced_tokens,
         evicted_grant: minted.evicted_grant,
+        ended_oldest_broker_token: minted.ended_oldest_broker_token,
     })))
 }
 

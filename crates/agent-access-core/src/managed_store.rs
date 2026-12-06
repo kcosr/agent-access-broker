@@ -826,6 +826,8 @@ pub struct ManagedStore {
     oauth_revocation: Arc<Mutex<Option<oauth_revocation::RevocationCapture>>>,
     /// The username settings of the configuration this store serves.
     account_username_policy: Arc<Mutex<Arc<crate::AccountUsernamePolicy>>>,
+    /// Refresh idle limits of the runtime generation this store handle serves.
+    application_idle_ttls: Arc<BTreeMap<String, u64>>,
     local_password_work: Arc<LocalPasswordWork>,
     credential_material_proofs: Arc<Mutex<CredentialMaterialProofs>>,
     schema_version: String,
@@ -931,6 +933,7 @@ impl ManagedStore {
             identity_key_ring: Arc::new(Mutex::new(None)),
             oauth_revocation: Arc::new(Mutex::new(None)),
             account_username_policy: Arc::default(),
+            application_idle_ttls: Arc::default(),
             schema_version,
             schema_checksum,
             latest_migration_checksum,
