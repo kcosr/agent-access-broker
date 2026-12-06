@@ -673,25 +673,19 @@
         "required": ["operation", "issue", "status", "transitionId", "fromStatusId", "toStatusId", "verification"]
       }
     },
-    "issue.custom_field.set": {
-      "success": {
-        "type": "object",
-        "properties": {
-          "operation": {"const": "issue.custom_field.set"},
-          "issue": {"$ref": "#/definitions/issueRef"},
-          "fieldId": {"type": "string"},
-          "status": {"const": "set"}
-        },
-        "required": ["operation", "issue", "fieldId", "status"]
-      }
-    },
     "issue.update": {
       "success": {
         "type": "object",
         "properties": {
           "operation": {"const": "issue.update"},
           "issue": {"$ref": "#/definitions/issueReadback"},
-          "changedFields": {"type": "array", "items": {"enum": ["summary", "description"]}},
+          "changedFields": {
+            "type": "array",
+            "description": "Distinct submitted Jira system or canonical custom field IDs in deterministic order.",
+            "minItems": 1,
+            "maxItems": 29,
+            "items": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
           "notifyUsers": {
             "type": ["boolean", "null"],
             "description": "null when omitted (Jira default)"

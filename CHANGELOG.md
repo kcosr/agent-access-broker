@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Jira issue updates can edit multiple fields in one request.** Existing
+  `issue.update` grants authorize supported standard fields and approved custom
+  fields. Review grants and action-restricted tokens before upgrading and
+  approve custom edit IDs under `update_allowed_field_ids`.
+  [Jira edit grant upgrade](docs/operator-guide.md#upgrade-jira-issue-edit-grants)
+  ([#118](https://github.com/kcosr/agent-access-broker/pull/118), [#142](https://github.com/kcosr/agent-access-broker/pull/142))
+
 - **Gateway supplemental-action and compound scalar projection contracts.**
   SDK preflight returns typed forward/refusal outcomes with required actions;
   gateway authors must update to `GatewayPreflightOutcome`. Action metadata
@@ -550,13 +557,6 @@ All notable changes to this project are documented in this file.
   after grant loss or with self-service disabled. Connect/reconnect remains with
   the user. See [OAuth administration](docs/oauth.md#administrator-management-api).
   ([#120](https://github.com/kcosr/agent-access-broker/pull/120))
-
-- Jira custom fields can be set or cleared with arbitrary JSON through
-  `issue.custom_field.set` and the typed CLI, with an optional immutable issue-ID
-  guard. Administrators allowlist writable field IDs; Jira validates their values
-  and editability. Successful writes return a value-free acknowledgement. See
-  [custom-field updates](docs/providers-jira.md#issuecustom_fieldset).
-  ([#118](https://github.com/kcosr/agent-access-broker/pull/118))
 
 - **OpenAPI Actions/tools imports support anonymous upstream access.** Choose
   Anonymous upstream in the portal or supply an empty `executionBindings` array

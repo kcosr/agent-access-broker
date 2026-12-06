@@ -18,7 +18,7 @@ fn result_schemas_cover_every_action_in_every_configuration() {
                 let mut config = jira_config();
                 config.content.comment_formats = if comments { vec!["adf".into()] } else { vec![] };
                 config.content.preferred_output_format = format;
-                config.custom_fields.allowed_field_ids = if custom_fields {
+                config.custom_fields.update_allowed_field_ids = if custom_fields {
                     vec!["customfield_12345".into()]
                 } else {
                     vec![]

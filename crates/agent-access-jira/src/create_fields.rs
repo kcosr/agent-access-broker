@@ -1,5 +1,5 @@
 //! Project-scoped Jira create-field metadata and typed writes.
-mod standard;
+pub(super) mod standard;
 
 use super::*;
 use custom_fields::FieldType;
@@ -180,7 +180,7 @@ pub(super) fn valid_field_id(id: &str) -> bool {
     id.len() <= FIELD_ID_CAP && custom_fields::is_custom_field_id(id)
 }
 
-fn valid_option_id(id: &str) -> bool {
+pub(super) fn valid_option_id(id: &str) -> bool {
     id.len() <= OPTION_ID_CAP && positive_decimal(id)
 }
 
@@ -294,7 +294,7 @@ impl AdditionalFields {
                 .contains(&field.id)
         }) {
             return Err(ProviderError::domain(
-                &custom_field::NOT_ALLOWED,
+                &update_fields::CUSTOM_FIELD_NOT_ALLOWED,
                 "Jira custom field is not allowlisted for issue creation",
             ));
         }
@@ -687,22 +687,14 @@ impl Field<'_> {
     }
 }
 
-pub(super) fn create_validation_message(response: &Value, submitted_fields: &Value) -> String {
+pub(super) fn create_validation_message(response: &Value) -> String {
     const GENERIC: &str = "issue create inputs were invalid";
     let Some(errors) = response.get("errors").and_then(Value::as_object) else {
         return GENERIC.to_string();
     };
-    let includes_standard_fields = standard::FIELDS
-        .iter()
-        .any(|field| submitted_fields.get(field.id).is_some());
     let mut fields: Vec<&str> = ["summary", "description"]
         .into_iter()
-        .chain(
-            standard::FIELDS
-                .into_iter()
-                .filter(|_| includes_standard_fields)
-                .map(|field| field.id),
-        )
+        .chain(standard::FIELDS.into_iter().map(|field| field.id))
         .filter(|key| errors.contains_key(*key))
         .collect();
     let mut custom_ids: Vec<_> = errors
@@ -963,12 +955,16 @@ impl JiraProvider {
         }
         audit["issueId"] = json!(created.id);
         audit["issueKey"] = json!(created.key);
-        let readback = after_accepted_write("post_create_readback", locators.clone(), async {
+        let phase = "post_create_readback";
+        let result = after_accepted_write(phase, locators.clone(), async {
             let readback = self
                 .backend
                 .issue_create_readback(&created.id, credential)
                 .await
-                .map_err(jira_backend_error)?;
+                .map_err(|error| {
+                    audit["upstreamFailure"] = json!(sanitized_backend_reason(&error));
+                    jira_backend_error(error)
+                })?;
             let (issue, confirmed_project_id) = readback.value;
             if !valid_created_id(&issue.id)
                 || !is_issue_key(&issue.key)
@@ -987,28 +983,23 @@ impl JiraProvider {
                 ));
             }
             validate_returned_issue_description(&issue, &self.config)?;
-            Ok(issue)
+            let mut result = json!({
+                "operation": "issue.create",
+                "issue": issue_view_result(&issue, &self.config),
+            });
+            if !custom_field_ids.is_empty() {
+                result["customFieldIds"] = json!(custom_field_ids);
+            }
+            if !standard_field_ids.is_empty() {
+                result["standardFieldIds"] = json!(standard_field_ids);
+            }
+            enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
+            Ok(result)
         })
         .await
         .map_err(|error| {
+            audit["failurePhase"] = json!(phase);
             error
-                .with_audit(audit.clone())
-                .with_object_ids(locators.clone())
-                .with_upstream(Some(status), Some(elapsed_ms(started)))
-        })?;
-        let mut result = json!({
-            "operation": "issue.create",
-            "issue": issue_view_result(&readback, &self.config),
-        });
-        if !custom_field_ids.is_empty() {
-            result["customFieldIds"] = json!(custom_field_ids);
-        }
-        if !standard_field_ids.is_empty() {
-            result["standardFieldIds"] = json!(standard_field_ids);
-        }
-        enforce_result_size(&result, self.limits.max_upstream_response_bytes).map_err(|error| {
-            error
-                .with_mutation_receipt(MutationReceipt::applied())
                 .with_audit(audit.clone())
                 .with_object_ids(locators.clone())
                 .with_upstream(Some(status), Some(elapsed_ms(started)))

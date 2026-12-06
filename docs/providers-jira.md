@@ -206,7 +206,7 @@ Each action needs these Atlassian OAuth scopes:
 | Actions | Scopes |
 | --- | --- |
 | `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
-| `issue.create`, `issue.child.create`, `issue.update`, `issue.custom_field.set`, `issue.transition.apply`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
+| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 `read:jira-user` serves only token verification and is not needed. The
 registration also requests `read:me` and `offline_access`; see
@@ -235,7 +235,7 @@ agent-access --url http://127.0.0.1:8787 jira issue comment list --issue PROJ-12
 agent-access --url http://127.0.0.1:8787 jira issue view --issue-url https://example.atlassian.net/browse/PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue child create --project PROJ --issue-type-id 10001 --summary 'Add rollout checklist' --parent PROJ-100
 agent-access --url http://127.0.0.1:8787 jira issue update PROJ-123 --content-file description.md --content-format markdown
-agent-access --url http://127.0.0.1:8787 jira issue custom-field set PROJ-123 --field-id customfield_12345 --value-json '"https://reports.example.com/issues/PROJ-123"'
+agent-access --url http://127.0.0.1:8787 jira issue update PROJ-123 --priority-id 2 --add-label reviewed --clear-due-date
 agent-access --url http://127.0.0.1:8787 jira issue search --project PROJ --text 'deployment checklist' --max-results 10
 agent-access --url http://127.0.0.1:8787 jira issue comment add --issue PROJ-123 --content-file comment.md --content-format markdown
 agent-access --url http://127.0.0.1:8787 jira issue attach PROJ-123 ./report.txt --content-type text/plain
@@ -513,7 +513,6 @@ The provider exposes these actions.
 | `issue.create` | `project` | no |
 | `issue.child.create` | `project` | yes |
 | `issue.update` | `project` | yes |
-| `issue.custom_field.set` | `project` | yes |
 | `issue.transition.list` | `project` | yes |
 | `issue.transition.apply` | `project` | yes |
 | `issue.parent.set` | `project` | yes |
@@ -568,9 +567,8 @@ returns `body_format_unsupported`, rather than either being hidden as
 allowlisted fields in Jira's structured error map. Body/description validation
 is classified as `body_malformed`; other recognized safe field validation is
 `input_invalid`. The broker ignores Jira's free-form error-message list and
-never returns the raw response body. `issue.custom_field.set` uses the fixed
-`jira_custom_field_rejected` message for 400/422 responses. A create request
-with additional standard or custom fields reports Jira validation rejections
+never returns the raw response body. Create and update requests carrying
+additional standard or custom fields report Jira 400/422 validation rejections
 as `input_invalid` with safe field IDs when available. Transition writes use
 `jira_transition_rejected`. Lookup, readback,
 authentication, permission, existence, scope, conflict, throttling, and server-error bodies
@@ -900,9 +898,8 @@ array means no custom fields were returned, not that the project defines none.
 Custom fields are automatic: no label mapping, input flag, configuration, or
 additional credential is needed. The full field array appears in `issue.view`.
 Use [`issue.create`](#create-with-approved-custom-fields) to supply approved
-custom fields on a new issue. For an existing issue,
-[`issue.custom_field.set`](#issuecustom_fieldset) writes one operator-allowed
-field and returns its ID, an acceptance acknowledgement, and the issue identity.
+custom fields on a new issue. Use [`issue.update`](#issueupdate) to edit
+approved custom fields on an existing issue in the same request as other fields.
 
 Each entry has `id`, nullable `name`, nullable `type`, and `status`. `name` is
 Jira's display text, so duplicate names are valid; use `id` for identity. A
@@ -1305,48 +1302,91 @@ returns a failure with side-effect audit details.
 
 ## `issue.update`
 
-`issue.update` is a narrow issue edit action for `summary` and `description`
-only. It is project-scoped, lookup-backed, and deliberately does not expose
-Jira's generic `fields`, `update`, transition, history metadata, override flags,
-or arbitrary query parameters. Future broader field editing must use separate
-action names.
+A project-scoped `issue.update` grant authorizes supported edits to summary,
+description, the seven standard fields below, and every configured edit
+custom field in the authorized project. Jira enforces the execution
+credential's own field permissions and editability rules. Jira's edit endpoint
+skips issue screen visibility checks. See [upgrading Jira edit grants](operator-guide.md#upgrade-jira-issue-edit-grants)
+when updating an existing installation.
 
-Inputs accept exactly one issue locator (`issue` or `url`) and at least one
-mutable field:
+Supply exactly one `issue` key or `url` and at least one field change. Use
+`expectedIssueId` to require a specific immutable issue ID. It is a positive
+decimal string of up to 32 bytes. A mismatch returns `scope_unresolved` before
+dispatch.
 
-- `summary` is a string preserved byte-for-byte when sent upstream. Broker
-  validation rejects empty-after-trim summaries, NUL/CR/LF characters, and
-  values over 1024 UTF-8 bytes.
-- `content` and `contentFormat` update the description through the normalized
-  rich-content pipeline. Both must be supplied together.
-- `notifyUsers` is optional. When omitted, the broker omits Jira's query
-  parameter and leaves Jira's default notification behavior in place. `true`
-  and `false` are sent explicitly; Jira Cloud may require project/global admin
-  permission to suppress notifications with `notifyUsers=false`.
+- `summary` is preserved byte-for-byte. An empty-after-trim summary,
+  NUL, CR, LF, or more than 1024 UTF-8 bytes is invalid.
+- `content` and `contentFormat` update the description together through
+  the rich-content pipeline. Configured attribution applies to this description.
+- `priorityId`, `labels`, `assigneeAccountId`, `dueDate`, `componentIds`,
+  `affectedVersionIds`, and `fixVersionIds` use the
+  [same set inputs as issue creation](#create-with-standard-fields).
+  Jira validates the submitted choices for the existing issue.
+- `clearFields` takes a nonempty list of unique input names from
+  `assigneeAccountId`, `dueDate`, `labels`, `componentIds`,
+  `affectedVersionIds`, and `fixVersionIds`. The Broker sends null for the
+  assignee and date or an empty array for a list. Jira determines which
+  clears it accepts. Requests that both set and clear the same field are
+  invalid. Use omission to retain a field and `clearFields` to clear it.
+  Null set inputs and empty replacement lists are invalid.
+- `labelChanges` uses Jira's own add and remove operations. Supply a nonempty
+  `add` or `remove` list, or both, with up to 20 distinct labels in total.
+  Choose one label operation per request from replacement, deltas, and clear.
+- `notifyUsers` is optional. Omission uses Jira's default, and suppressing
+  notifications may require additional Jira permissions.
 
-The provider resolves the issue's authoritative current project with a lookup
-credential before authorization, re-confirms the issue at invocation time, sends
-`PUT /rest/api/3/issue/{currentKey}` with only `fields.summary` and/or
-`fields.description`, and then performs its own bounded readback using
-`fields=project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels,description`.
-The readback uses the execution credential and must still match the confirmed
-issue id, key, and project. Invalid readback key/project shapes fail with
-`upstream_protocol_failed`; mismatched issue or project readback fails with
-`scope_unresolved`.
+### Edit approved custom fields
 
-Successful results include `operation: "issue.update"`, bounded standard issue
-metadata and description, stable
-`changedFields` order (`summary`, then `description`), and `notifyUsers` as
-`true`, `false`, or `null` when omitted.
-The readback omits `customFields`, the detailed-view
-[standard context](#standard-context), `issueLinks`, `parent`, and `subtasks`.
-Readback description content is returned in `result.issue.description` when Jira
-returns it. Audit includes issue id/key, project, changed field names, booleans
-for which fields changed, notification mode, credential mode, and egress proxy
-metadata; it excludes submitted summary text, source content, converted ADF,
-returned description ADF, and raw upstream error bodies. Content attribution for
-`issue.update` applies only when the request supplies `content`; it never
-mutates summaries.
+Configure the edit allowlist independently from the create allowlist.
+
+```toml
+[providers.jira.custom_fields]
+update_allowed_field_ids = ["customfield_12345"]
+```
+
+The empty default permits zero custom field edits. Every `issue.update`
+grantee can edit each listed field in their authorized projects. Publish only
+IDs whose Jira effects are appropriate for all of those callers. In particular,
+a custom field such as Epic Link, Parent Link, or Sprint can change issue
+hierarchy or planning. Action documentation reports the allowed IDs.
+
+Submit `customFields` with 1–20 entries. Each `fieldId` must be unique and
+canonical, and each `value` must be present. Pass any JSON value accepted by
+Jira, including null as a request to clear the field. Configured description
+attribution applies to descriptions. Custom ADF values pass through unchanged.
+
+```json
+{
+  "issue": "PROJ-123",
+  "expectedIssueId": "10001",
+  "priorityId": "2",
+  "labelChanges": {"add": ["reviewed"]},
+  "clearFields": ["dueDate"],
+  "customFields": [
+    {"fieldId": "customfield_12345", "value": "https://reports.example.com/issues/PROJ-123"}
+  ]
+}
+```
+
+After project authorization, the Broker checks the edit allowlist and bounds
+the combined additional Jira fields and label operations by
+`content.max_body_bytes`. A disallowed field returns
+`jira_custom_field_not_allowed`. The Broker reconfirms the current issue and
+sends one `PUT /rest/api/3/issue/{id}` to the immutable issue ID. The selected
+execution credential performs the write and a compact readback by ID.
+
+Success returns `operation: "issue.update"`, the compact issue, the submitted
+Jira field IDs in `changedFields`, and the requested `notifyUsers` value
+or null. Use `issue.view` to inspect detailed standard and custom values.
+The compact readback must match the confirmed issue ID, key, and project.
+
+When Jira refuses an extended edit with 400 or 422, the Broker reports
+`input_invalid` with safe submitted field IDs when available. Check each
+field's value, scope, permissions, and editability. Audit records the
+attempted field IDs, counts, and notification mode while excluding field
+values and raw Jira errors. If Jira accepts the write and readback fails,
+the result carries an `applied_unverified` receipt with confirmed issue locators.
+Use a fresh authorized read to reconcile an uncertain write.
 
 ## Issue workflow transitions
 
@@ -1441,115 +1481,6 @@ and transition names, field metadata and raw Jira validation responses. OAuth
 listing needs `read:jira-work`; applying also needs `write:jira-work`. If the
 configured OAuth profile was read-only, enable the write scope and reconnect
 existing connections before applying transitions.
-
-## `issue.custom_field.set`
-
-`issue.custom_field.set` writes one operator-allowed custom field on an authorized
-issue. Configure the canonical field IDs in TOML:
-
-```toml
-[providers.jira.custom_fields]
-allowed_field_ids = ["customfield_12345"]
-```
-
-The default empty list permits no custom-field writes. Configuration does not
-grant the action: callers need `issue.custom_field.set` authority for the issue's
-project. A grant for `issue.update` alone does not grant this action. The
-provider-wide allowlist applies to every caller with matching action and project
-authority: each such caller may write every listed field. The action stays in
-discovery even with an empty allowlist; action documentation reports the
-configured IDs.
-
-An allowlisted field delegates every value and clear that Jira accepts for that
-field, together with its field-specific effects. Operators must verify the
-field's behavior before listing it. Those effects may include workflow,
-hierarchy, notification or app-defined behavior, depending on the field and Jira
-configuration. Configured comment/description attribution does not add attribution
-to custom ADF fields.
-
-Inputs are:
-
-- Exactly one `issue` key or `url` browser URL; null locators count as omitted.
-- Optional `expectedIssueId`, a positive decimal string that must match the
-  resolved immutable issue ID before writing.
-- `fieldId`, a canonical `customfield_<positive decimal ID>` identifier.
-- Required `value`, any JSON type, including null to request clearing. Omitting
-  `value` is invalid. Strings are passed unchanged, never parsed as nested JSON.
-
-Jira determines field type, context, editability and requiredness, and can reject
-any value or clear it does not accept. Broker bounds the serialized JSON value by
-`content.max_body_bytes`; excess returns `body_size_denied`. Ordinary transport
-and request-body limits also apply.
-
-The typed CLI requires an explicit JSON value:
-
-```bash
-agent-access jira issue custom-field set PROJ-123 \
-  --field-id customfield_12345 \
-  --value-json '"https://reports.example.com/issues/PROJ-123"'
-
-agent-access jira issue custom-field set PROJ-123 \
-  --field-id customfield_12345 --value-json null
-
-agent-access jira issue custom-field set PROJ-123 \
-  --expected-issue-id 10001 --field-id customfield_12345 \
-  --value-json '{"id":"10002"}'
-```
-
-Use `--issue-url` instead of the issue argument for a browser URL. The generic
-invoke input for clearing is:
-
-```json
-{
-  "issue": "PROJ-123",
-  "fieldId": "customfield_12345",
-  "value": null
-}
-```
-
-Broker resolves the issue for project authorization, checks the field allowlist,
-and reconfirms the authorized issue. A disallowed field performs no field write.
-The selected execution credential sends one
-`PUT /rest/api/3/issue/{confirmedIssueId}` containing only the selected custom
-field. Immutable ID addressing prevents later key reuse from redirecting the
-write. The action preserves Jira's default notification behavior and exposes no
-notification, transition or override controls.
-
-A successful response acknowledges acceptance by Jira:
-
-```json
-{
-  "operation": "issue.custom_field.set",
-  "issue": {
-    "id": "10001",
-    "key": "PROJ-123",
-    "project": "PROJ",
-    "webUrl": "https://example.atlassian.net/browse/PROJ-123"
-  },
-  "fieldId": "customfield_12345",
-  "status": "set"
-}
-```
-
-There is no prior field read, current-value guard, duplicate-write suppression or
-mandatory readback. The acknowledgement does not assert equality with a later
-Jira read. It omits the value, field name and other custom data. Audit records the
-issue identity, project and field ID, and excludes field values and names.
-Callers requiring ownership checks or verification must perform and authorize
-those reads separately; external writers can race such checks.
-
-`jira_custom_field_not_allowed` means the field ID is absent from the operator
-allowlist. `jira_custom_field_rejected` means Jira rejected the edit with HTTP
-400 or 422. These fixed errors contain no raw Jira error content and require
-correcting the cause before invoking again. Standard authentication, permission
-and not-found errors retain their normal behavior. An `expectedIssueId` mismatch
-or an issue that has left the admitted projects returns `scope_unresolved`
-before any write and carries no mutation receipt.
-
-A failed response does not prove the field was unchanged. An uncertain request
-retains the standard mutation receipt; accepted writes whose result construction
-or local output fails retain the corresponding applied or succeeded status.
-Do not replay a write just to recover a missing acknowledgement or save output.
 
 ## `issue.parent.set`
 

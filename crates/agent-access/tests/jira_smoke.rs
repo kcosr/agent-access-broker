@@ -2,8 +2,6 @@
 mod comment_bodies;
 #[path = "jira_smoke/create_fields.rs"]
 mod create_fields;
-#[path = "jira_smoke/custom_field.rs"]
-mod custom_field;
 #[path = "common/jira_catalog.rs"]
 mod jira_catalog;
 #[path = "common/list_mcp.rs"]
@@ -20,6 +18,8 @@ mod search_access;
 mod search_exclusions;
 #[path = "jira_smoke/transitions.rs"]
 mod transitions;
+#[path = "jira_smoke/update_fields.rs"]
+mod update_fields;
 use agent_access_broker_host::test_support::{
     FixtureDir, IsolatedBroker, ProviderFixture, RunningBroker,
 };
@@ -595,7 +595,7 @@ async fn cli_invokes_jira_read_actions_against_stubbed_backend() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jira_issue_links_require_universal_token_authority_and_preserve_absence() {
+async fn jira_broker_tokens_bound_issue_links_and_updates() {
     use agent_access_core::{
         BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
         ManagedResourceCatalog, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
@@ -704,7 +704,7 @@ async fn jira_issue_links_require_universal_token_authority_and_preserve_absence
         "resourceGroups": []
     }))
     .unwrap();
-    let issue_token = |name: &str, restriction: serde_json::Value| {
+    let issue_token = |name: &str, restriction: serde_json::Value, read_only: bool| {
         store
             .issue_broker_token_with_catalog(
                 &hasher,
@@ -713,7 +713,7 @@ async fn jira_issue_links_require_universal_token_authority_and_preserve_absence
                     name: name.to_string(),
                     token_class: BrokerTokenClass::AgentInvoke,
                     scopes: json!({
-                        "readOnly": false,
+                        "readOnly": read_only,
                         "allowedExecutionContexts": ["default"],
                         "allowedServices": ["jira"],
                         "serviceRestrictions": {"jira": restriction}
@@ -726,13 +726,21 @@ async fn jira_issue_links_require_universal_token_authority_and_preserve_absence
             .unwrap()
             .token
     };
-    let unrestricted_token = issue_token("all-projects", json!({"actions": ["issue.view"]}));
+    let unrestricted_token = issue_token("all-projects", json!({"actions": ["issue.view"]}), false);
     let scoped_token = issue_token(
         "one-project",
         json!({
             "actions": ["issue.view"],
             "resources": {"resourceIds": ["project-proj"]}
         }),
+        false,
+    );
+    let update_token = issue_token("issue update", json!({"actions": ["issue.update"]}), false);
+    let readonly_token = issue_token("read-only", json!({"actions": ["issue.update"]}), true);
+    let retired_token = issue_token(
+        "retired setter",
+        json!({"actions": ["issue.custom_field.set"]}),
+        false,
     );
     drop(store);
     // Keep the existing positive PROJ grant as well as the all-projects grant.
@@ -936,6 +944,42 @@ execution_contexts = ["default"]
             "issue",
         ],
     );
+    let client = reqwest::Client::new();
+    let invoke_update = |token: &str| {
+        client.post(format!("{base_url}/v1/invoke/jira/issue.update"))
+            .bearer_auth(token)
+            .header(REQUEST_ID_HEADER, "issue-update-token-test")
+            .json(&json!({"inputs": {"issue": "PROJ-1", "priorityId": "2", "clearFields": ["labels"]}}))
+            .send()
+    };
+    for (token, message) in [
+        (&readonly_token, "broker token is read-only"),
+        (
+            &retired_token,
+            "broker token is not allowed to invoke this service action",
+        ),
+    ] {
+        let response = invoke_update(token).await.unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["reasonCode"], "service_action_denied", "{body}");
+        assert_eq!(body["reason"], message, "{body}");
+        assert_new_backend_operations(&backend, &mut cursor, &[]);
+    }
+    let response = invoke_update(&update_token).await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        body["result"]["changedFields"],
+        json!(["priority", "labels"])
+    );
+    assert_new_backend_operations(
+        &backend,
+        &mut cursor,
+        &["issue_metadata", "issue_metadata", "update_issue", "issue"],
+    );
+
     let audit = broker.audit().unwrap().text();
     for hidden in [
         "Linked release title",
@@ -1692,7 +1736,7 @@ async fn cli_invokes_jira_write_stream_and_verify_actions_against_stubbed_backen
     {
         let issue_updates = backend.updated_issues.lock().unwrap();
         assert_eq!(issue_updates.len(), 2);
-        assert_eq!(issue_updates[0].0, "PROJ-1");
+        assert_eq!(issue_updates[0].0, "10001");
         assert_eq!(
             issue_updates[0].1.summary.as_deref(),
             Some("secret issue summary")
@@ -2981,7 +3025,8 @@ fn cli_jira_issue_update_rejects_local_input_conflicts() {
         .unwrap();
     assert_eq!(missing_field.status.code(), Some(3));
     assert!(
-        String::from_utf8_lossy(&missing_field.stderr).contains("requires --summary or content")
+        String::from_utf8_lossy(&missing_field.stderr)
+            .contains("requires at least one field change")
     );
 
     let locator_conflict = Command::new(env!("CARGO_BIN_EXE_agent-access"))
@@ -3212,7 +3257,6 @@ struct StubJiraBackend {
     created_issue: Mutex<Option<JiraCreatedIssue>>,
     created_issues: Mutex<Vec<JiraIssueCreateRequest>>,
     updated_issues: Mutex<Vec<(String, JiraIssueUpdateRequest)>>,
-    custom_field_updates: Mutex<Vec<(String, String, serde_json::Value)>>,
     transition_writes: Mutex<Vec<(String, String, Option<String>)>>,
     parent_updates: Mutex<Vec<(String, JiraIssueParentSetRequest)>>,
     issue_parent_readbacks: Mutex<BTreeMap<String, JiraIssueParentReadback>>,
@@ -3409,6 +3453,7 @@ impl JiraBackend for StubJiraBackend {
             value: self
                 .issues
                 .get(issue_key)
+                .or_else(|| self.issues.values().find(|issue| issue.id == issue_key))
                 .cloned()
                 .ok_or(JiraBackendError::NotFound)?,
             status: 200,
@@ -3478,26 +3523,6 @@ impl JiraBackend for StubJiraBackend {
             .lock()
             .unwrap()
             .push((issue_key.to_string(), request));
-        Ok(JiraBackendResponse {
-            value: (),
-            status: 204,
-            duration_ms: 4,
-        })
-    }
-
-    async fn set_issue_custom_field(
-        &self,
-        issue_id: &str,
-        field_id: &str,
-        value: &serde_json::Value,
-        credential: &agent_access_jira::AtlassianCredential,
-    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
-        self.record_credential("set_issue_custom_field", credential);
-        self.custom_field_updates.lock().unwrap().push((
-            issue_id.to_string(),
-            field_id.to_string(),
-            value.clone(),
-        ));
         Ok(JiraBackendResponse {
             value: (),
             status: 204,

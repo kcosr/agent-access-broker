@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-const LIST_LIMIT: usize = 20;
+pub(crate) const LIST_LIMIT: usize = 20;
 const LABEL_BYTES: usize = 255;
 const ACCOUNT_ID_BYTES: usize = 128;
 const OPTION_ID_PATTERN: &str = "^[1-9][0-9]*$";
@@ -12,7 +12,7 @@ const ACCOUNT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9:-]*$";
 const DATE_PATTERN: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
 
 // This order is also the order of the acknowledged standard field IDs.
-pub(super) const FIELDS: [StandardField; 7] = [
+pub(crate) const FIELDS: [StandardField; 7] = [
     StandardField::new("priority", "priorityId", Kind::Priority),
     StandardField::new("labels", "labels", Kind::Labels),
     StandardField::new("assignee", "assigneeAccountId", Kind::Assignee),
@@ -33,9 +33,9 @@ enum Kind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct StandardField {
-    pub(super) id: &'static str,
-    pub(super) input: &'static str,
+pub(crate) struct StandardField {
+    pub(crate) id: &'static str,
+    pub(crate) input: &'static str,
     kind: Kind,
 }
 
@@ -139,13 +139,33 @@ impl StandardField {
         }
     }
 
+    pub(crate) fn update_schema(self) -> Value {
+        let mut schema = self.input_schema();
+        let description = match self.kind {
+            Kind::Priority => "Positive decimal Jira priority ID.",
+            Kind::Component => "Unique Jira component IDs for the issue.",
+            Kind::Version => "Unique Jira version IDs for the issue.",
+            _ => return schema,
+        };
+        schema["description"] = json!(description);
+        schema
+    }
+
+    pub(crate) fn clear_value(self) -> Option<Value> {
+        match self.kind {
+            Kind::Priority => None,
+            Kind::Assignee | Kind::Date => Some(Value::Null),
+            Kind::Labels | Kind::Component | Kind::Version => Some(Value::Array(vec![])),
+        }
+    }
+
     fn parse(self, value: &Value) -> Result<Selection, ProviderError> {
         let string = value.as_str();
         let parsed = match self.kind {
             Kind::Priority => string
                 .filter(|id| valid_option_id(id))
                 .map(|id| SelectedValue::OptionId(id.to_string())),
-            Kind::Labels => string_list(value, valid_label).map(SelectedValue::Labels),
+            Kind::Labels => parse_labels(value).map(SelectedValue::Labels),
             Kind::Assignee => string
                 .filter(|id| valid_account_id(id))
                 .map(|id| SelectedValue::AccountId(id.to_string())),
@@ -183,6 +203,10 @@ fn string_list(value: &Value, valid: impl Fn(&str) -> bool) -> Option<Vec<String
         .collect()
 }
 
+pub(crate) fn parse_labels(value: &Value) -> Option<Vec<String>> {
+    string_list(value, valid_label)
+}
+
 fn valid_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= LABEL_BYTES
@@ -215,7 +239,7 @@ fn calendar_date(date: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
-pub(super) struct Selection {
+pub(crate) struct Selection {
     field: StandardField,
     value: SelectedValue,
 }
@@ -238,11 +262,11 @@ enum SelectedValue {
 }
 
 impl Selection {
-    pub(super) fn id(&self) -> &'static str {
+    pub(crate) fn id(&self) -> &'static str {
         self.field.id
     }
 
-    pub(super) fn jira_value(&self) -> Value {
+    pub(crate) fn jira_value(&self) -> Value {
         match &self.value {
             SelectedValue::OptionId(id) | SelectedValue::AccountId(id) => json!({"id": id}),
             SelectedValue::Labels(labels) => json!(labels),
@@ -278,7 +302,7 @@ impl Selection {
     }
 }
 
-pub(super) fn parse(inputs: &Map<String, Value>) -> Result<Vec<Selection>, ProviderError> {
+pub(crate) fn parse(inputs: &Map<String, Value>) -> Result<Vec<Selection>, ProviderError> {
     FIELDS
         .iter()
         .filter_map(|field| inputs.get(field.input).map(|value| field.parse(value)))

@@ -1096,9 +1096,9 @@ The Jira read smoke is also included in `cargo test`; it serves a stubbed Jira
 backend as a provider fixture and drives typed `agent-access jira issue
 view/search`, live project listing, project details and searchable-field discovery,
 project issue-type discovery and its create workflow, and issue
-comment commands. Its custom-field module also checks the dedicated action
-grant, typed/generic writes and clears, omission and size denial on transport
-surfaces, projections, and audit omission of custom-field values.
+comment commands. Its issue-update coverage includes the canonical action
+grant, typed and generic writes and clears, budget denials, projections, and
+value-free audit.
 The `create_fields` smoke uses synthetic HTTP on the production Jira backend
 to exercise project identity, the CLI, send, both MCP transports, and read-only
 token admission for create-field discovery and `issue.create`.
@@ -1273,7 +1273,7 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
 - `crates/agent-access-jira`: the Jira backend (`project_list.rs` live project collection,
   `project_view.rs` authorized project details and searchable-field discovery,
   `backend.rs` wire seam and HTTP client, `custom_fields.rs` issue-view custom-field projection and validation,
-  `custom_field.rs` acknowledgement-only writes to one operator-allowlisted custom field,
+  `update_fields.rs` standard and approved custom edits on one issue,
   `create_fields.rs` project-and-type metadata discovery and typed create with
   standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
@@ -1282,13 +1282,13 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   embedded hierarchy and general custom-field projection belong only to `JiraIssueView`; search
   and mutation readbacks keep their own shapes. Hierarchy shares the existing
   universal same-mode issue-link gate and never triggers target fetches.
-  Custom-field writes require an allowlist that defaults to empty; enforce it
-  after policy so the denial survives lookup concealment. Keep the serialized
-  value size check in invocation for a visible body_size_denied reason. Require
-  present JSON values including null, preserve the confirmed immutable issue ID,
-  and send exactly one fields entry. Jira owns type/context/editability rules.
-  Return a value-free acknowledgement without reading the field. Preserve write
-  uncertainty receipts; never audit field values or raw Jira validation errors.
+  Issue updates use the existing project grant and one PUT by confirmed
+  immutable issue ID. Admitted calls check the empty-by-default edit allowlist
+  and combined Jira wire budget before reconfirmation to preserve precise
+  denials. Use explicit standard clears, required custom values, and native
+  label deltas. Jira owns field editability. Verify the compact readback by
+  ID and preserve mutation receipts. Audit field IDs on admitted outcomes
+  while excluding submitted values and raw Jira validation text.
   Optional custom fields on `issue.create` have an empty-by-default allowlist,
   checked after Broker authorization and before upstream requests. The
   existing create grant covers supported standard fields. Match their exact
