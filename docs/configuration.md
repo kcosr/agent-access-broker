@@ -1527,7 +1527,7 @@ dependency_outward = "blocks"
 dependency_inward = "is blocked by"
 
 [providers.jira.custom_fields]
-allowed_field_ids = [] # update existing issues
+update_allowed_field_ids = [] # update existing issues
 create_allowed_field_ids = [] # supply approved fields when creating an issue
 ```
 
@@ -1658,16 +1658,16 @@ create_allowed_field_ids = [] # supply approved fields when creating an issue
   values must be non-empty and contain no control characters. At runtime the
   broker fetches Jira issue link types and validates the configured type and
   direction names before creating `issue.dependency.add` links.
-- `[providers.jira.custom_fields].allowed_field_ids` limits `issue.custom_field.set`
-  to explicit canonical IDs such as `customfield_12345`. The default empty
-  list disables writes; duplicate or malformed IDs are rejected. Ordinary
-  action/project grants and Jira permissions are required separately. Every
-  grantee of this action can set or clear every listed field using any JSON Jira
-  accepts. Verify the field's supported edit behavior and effects before listing
-  it; Jira or apps may attach workflow, hierarchy, notification or other effects.
-  The Broker adds no comment/description attribution to custom ADF values.
-  Serialized values must fit `content.max_body_bytes`. See
-  [custom-field updates](providers-jira.md#issuecustom_fieldset).
+- `[providers.jira.custom_fields].update_allowed_field_ids` limits the
+  custom fields available to every caller with an `issue.update` grant in
+  their authorized projects. It defaults to an empty list and accepts up to
+  100 unique canonical IDs of up to 128 bytes each. Jira validates the values
+  and the execution credential's permissions. Approve IDs for every issue
+  updater, including any hierarchy or planning effects of fields such as
+  Epic Link, Parent Link, and Sprint. Additional Jira fields and label
+  operations share the `content.max_body_bytes` budget. See
+  [editing approved custom fields](providers-jira.md#edit-approved-custom-fields)
+  and [upgrading edit grants](operator-guide.md#upgrade-jira-issue-edit-grants).
 - `[providers.jira.custom_fields].create_allowed_field_ids` limits the optional
   custom fields available to every caller with an `issue.create` grant in
   their authorized projects. It defaults to an empty list and accepts up to

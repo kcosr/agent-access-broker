@@ -59,7 +59,8 @@ const INVOCATION_TIMEOUT_MESSAGE: &str = "broker request timed out; the Broker r
 const CLI_STREAMING_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const NORMALIZED_CONTENT_FILE_MAX_BYTES: u64 = 536_870_912;
 const NORMALIZED_CONTENT_FILE_HELP: &str = "Read normalized rich content from PATH (maximum 512 MiB / 536870912 bytes; provider and server limits may be lower; '-' is a literal path, not stdin)";
-const JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES: u64 = 64 * 1024;
+const JIRA_CREATE_CUSTOM_FIELDS_FILE_MAX_BYTES: u64 = 64 * 1024;
+const JIRA_UPDATE_CUSTOM_FIELDS_FILE_MAX_BYTES: u64 = 1024 * 1024;
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -2210,11 +2211,11 @@ enum JiraIssueTypeFieldsCommand {
 }
 
 #[derive(Debug, Args)]
-struct JiraStandardCreateFields {
-    /// Priority ID from create-field metadata.
+struct JiraStandardFields {
+    /// Jira priority ID.
     #[arg(long)]
     priority_id: Option<String>,
-    /// Label for the new issue. Repeat for multiple labels.
+    /// Set labels. Repeat to supply the complete list.
     #[arg(long = "label")]
     labels: Vec<String>,
     /// Atlassian account ID of the assignee.
@@ -2223,15 +2224,53 @@ struct JiraStandardCreateFields {
     /// Due date in YYYY-MM-DD format.
     #[arg(long)]
     due_date: Option<String>,
-    /// Component ID from create-field metadata. Repeat for multiple components.
+    /// Set component IDs. Repeat to supply the complete list.
     #[arg(long = "component-id")]
     component_ids: Vec<String>,
-    /// Affected version ID from create-field metadata. Repeat for multiple versions.
+    /// Set affected version IDs. Repeat to supply the complete list.
     #[arg(long = "affected-version-id")]
     affected_version_ids: Vec<String>,
-    /// Fix version ID from create-field metadata. Repeat for multiple versions.
+    /// Set fix version IDs. Repeat to supply the complete list.
     #[arg(long = "fix-version-id")]
     fix_version_ids: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct JiraIssueUpdateFields {
+    #[command(flatten)]
+    standard: JiraStandardFields,
+    /// Require this immutable Jira issue ID before writing.
+    #[arg(long)]
+    expected_issue_id: Option<String>,
+    /// Add a label to the current set. Repeat for multiple labels.
+    #[arg(long = "add-label", conflicts_with = "labels")]
+    add_labels: Vec<String>,
+    /// Remove a label from the current set. Repeat for multiple labels.
+    #[arg(long = "remove-label", conflicts_with = "labels")]
+    remove_labels: Vec<String>,
+    /// Unassign the issue.
+    #[arg(long, conflicts_with = "assignee_account_id")]
+    clear_assignee: bool,
+    /// Clear the issue due date.
+    #[arg(long, conflicts_with = "due_date")]
+    clear_due_date: bool,
+    /// Remove all labels.
+    #[arg(long, conflicts_with_all = ["labels", "add_labels", "remove_labels"])]
+    clear_labels: bool,
+    /// Remove all components.
+    #[arg(long, conflicts_with = "component_ids")]
+    clear_components: bool,
+    /// Remove all affected versions.
+    #[arg(long, conflicts_with = "affected_version_ids")]
+    clear_affected_versions: bool,
+    /// Remove all fix versions.
+    #[arg(long, conflicts_with = "fix_version_ids")]
+    clear_fix_versions: bool,
+    #[arg(
+        long,
+        help = "Read a JSON array of custom fields from a file (maximum 1 MiB; provider limits may be lower; '-' is a literal path, not stdin)"
+    )]
+    custom_fields_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2256,7 +2295,7 @@ enum JiraIssueCommand {
         #[arg(long)]
         summary: String,
         #[command(flatten)]
-        standard: Box<JiraStandardCreateFields>,
+        standard: Box<JiraStandardFields>,
         #[arg(long, group = "content_source", requires = "content_format")]
         content: Option<String>,
         #[arg(
@@ -2286,6 +2325,8 @@ enum JiraIssueCommand {
         issue_url: Option<String>,
         #[arg(long)]
         summary: Option<String>,
+        #[command(flatten)]
+        fields: Box<JiraIssueUpdateFields>,
         #[arg(long, group = "content_source", requires = "content_format")]
         content: Option<String>,
         #[arg(
@@ -2310,10 +2351,6 @@ enum JiraIssueCommand {
     Parent {
         #[command(subcommand)]
         command: JiraIssueParentCommand,
-    },
-    CustomField {
-        #[command(subcommand)]
-        command: JiraIssueCustomFieldCommand,
     },
     Transition {
         #[command(subcommand)]
@@ -2432,26 +2469,6 @@ enum JiraIssueParentCommand {
         parent: Option<String>,
         #[arg(long)]
         parent_url: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum JiraIssueCustomFieldCommand {
-    /// Set one operator-allowed custom field to an explicit JSON value.
-    Set {
-        issue: Option<String>,
-        #[arg(long)]
-        issue_url: Option<String>,
-        #[arg(long, help = "Require this immutable Jira issue ID before writing")]
-        expected_issue_id: Option<String>,
-        #[arg(long, help = "Canonical custom-field ID, such as customfield_12345")]
-        field_id: String,
-        #[arg(
-            long,
-            allow_hyphen_values = true,
-            help = "JSON value accepted by Jira for this field; null requests clearing"
-        )]
-        value_json: String,
     },
 }
 
@@ -15138,21 +15155,67 @@ fn insert_jira_content_inputs(
     Ok(true)
 }
 
-fn read_jira_create_fields_file(path: &Path) -> Result<serde_json::Value> {
+fn read_jira_custom_fields_file(path: &Path, max_bytes: u64) -> Result<serde_json::Value> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .context("failed to open --custom-fields-file")?
-        .take(JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .context("failed to read --custom-fields-file")?;
-    if bytes.len() as u64 > JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES {
-        anyhow::bail!(
-            "--custom-fields-file exceeds the CLI safety limit of {JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES} bytes"
-        );
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!("--custom-fields-file exceeds the CLI safety limit of {max_bytes} bytes");
     }
     let fields = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
         .map_err(|_| anyhow::anyhow!("--custom-fields-file must contain a valid JSON array"))?;
     Ok(serde_json::Value::Array(fields))
+}
+
+impl JiraStandardFields {
+    fn insert_inputs(&self, inputs: &mut serde_json::Map<String, serde_json::Value>) {
+        insert_optional_json_string(inputs, "priorityId", &self.priority_id);
+        insert_optional_json_array(inputs, "labels", &self.labels);
+        insert_optional_json_string(inputs, "assigneeAccountId", &self.assignee_account_id);
+        insert_optional_json_string(inputs, "dueDate", &self.due_date);
+        insert_optional_json_array(inputs, "componentIds", &self.component_ids);
+        insert_optional_json_array(inputs, "affectedVersionIds", &self.affected_version_ids);
+        insert_optional_json_array(inputs, "fixVersionIds", &self.fix_version_ids);
+    }
+}
+
+impl JiraIssueUpdateFields {
+    fn insert_edits(&self, edits: &mut serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        self.standard.insert_inputs(edits);
+
+        let mut label_changes = serde_json::Map::new();
+        insert_optional_json_array(&mut label_changes, "add", &self.add_labels);
+        insert_optional_json_array(&mut label_changes, "remove", &self.remove_labels);
+        if !label_changes.is_empty() {
+            edits.insert("labelChanges".to_string(), label_changes.into());
+        }
+
+        let clear_fields: Vec<_> = [
+            (self.clear_assignee, "assigneeAccountId"),
+            (self.clear_due_date, "dueDate"),
+            (self.clear_labels, "labels"),
+            (self.clear_components, "componentIds"),
+            (self.clear_affected_versions, "affectedVersionIds"),
+            (self.clear_fix_versions, "fixVersionIds"),
+        ]
+        .into_iter()
+        .filter_map(|(clear, field)| clear.then_some(field))
+        .collect();
+        if !clear_fields.is_empty() {
+            edits.insert("clearFields".to_string(), serde_json::json!(clear_fields));
+        }
+
+        if let Some(path) = &self.custom_fields_file {
+            edits.insert(
+                "customFields".to_string(),
+                read_jira_custom_fields_file(path, JIRA_UPDATE_CUSTOM_FIELDS_FILE_MAX_BYTES)?,
+            );
+        }
+        Ok(())
+    }
 }
 
 async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result<()> {
@@ -15270,21 +15333,7 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 inputs.insert("project".to_string(), serde_json::json!(project));
                 inputs.insert("issueTypeId".to_string(), serde_json::json!(issue_type_id));
                 inputs.insert("summary".to_string(), serde_json::json!(summary));
-                insert_optional_json_string(&mut inputs, "priorityId", &standard.priority_id);
-                insert_optional_json_array(&mut inputs, "labels", &standard.labels);
-                insert_optional_json_string(
-                    &mut inputs,
-                    "assigneeAccountId",
-                    &standard.assignee_account_id,
-                );
-                insert_optional_json_string(&mut inputs, "dueDate", &standard.due_date);
-                insert_optional_json_array(&mut inputs, "componentIds", &standard.component_ids);
-                insert_optional_json_array(
-                    &mut inputs,
-                    "affectedVersionIds",
-                    &standard.affected_version_ids,
-                );
-                insert_optional_json_array(&mut inputs, "fixVersionIds", &standard.fix_version_ids);
+                standard.insert_inputs(&mut inputs);
                 require_cli_input(insert_jira_content_inputs(
                     &mut inputs,
                     content.as_deref(),
@@ -15296,7 +15345,10 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 if let Some(path) = custom_fields_file {
                     inputs.insert(
                         "customFields".to_string(),
-                        require_cli_input(read_jira_create_fields_file(path)),
+                        require_cli_input(read_jira_custom_fields_file(
+                            path,
+                            JIRA_CREATE_CUSTOM_FIELDS_FILE_MAX_BYTES,
+                        )),
                     );
                 }
                 run_typed_invoke_value(
@@ -15348,6 +15400,7 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 issue,
                 issue_url,
                 summary,
+                fields,
                 content,
                 content_file,
                 content_format,
@@ -15355,29 +15408,25 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 notify_users,
                 suppress_notifications,
             } => {
-                let mut inputs = serde_json::Map::new();
-                match (issue.as_deref(), issue_url.as_deref()) {
-                    (Some(issue), None) => {
-                        inputs.insert("issue".to_string(), serde_json::json!(issue));
-                    }
-                    (None, Some(url)) => {
-                        inputs.insert("url".to_string(), serde_json::json!(url));
-                    }
-                    _ => require_cli_input(Err(anyhow::anyhow!(
-                        "jira issue update requires exactly one issue argument or --issue-url"
-                    ))),
-                };
-                let has_content = require_cli_input(insert_jira_content_inputs(
-                    &mut inputs,
+                let mut inputs = jira_issue_argument_locator_inputs(
+                    issue.as_deref(),
+                    issue_url.as_deref(),
+                    "jira issue update",
+                );
+                let mut edits = serde_json::Map::new();
+                insert_optional_json_string(&mut edits, "summary", summary);
+                require_cli_input(insert_jira_content_inputs(
+                    &mut edits,
                     content.as_deref(),
                     content_file.as_deref(),
                     *content_format,
                     false,
                     "jira issue update",
                 ));
-                if summary.is_none() && !has_content {
+                require_cli_input(fields.insert_edits(&mut edits));
+                if edits.is_empty() {
                     require_cli_input::<()>(Err(anyhow::anyhow!(
-                        "jira issue update requires --summary or content"
+                        "jira issue update requires at least one field change"
                     )));
                 }
                 if *notify_users && *suppress_notifications {
@@ -15385,9 +15434,12 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                         "jira issue update rejects --notify-users with --suppress-notifications"
                     )));
                 }
-                if let Some(summary) = summary {
-                    inputs.insert("summary".to_string(), serde_json::json!(summary));
-                }
+                inputs.extend(edits);
+                insert_optional_json_string(
+                    &mut inputs,
+                    "expectedIssueId",
+                    &fields.expected_issue_id,
+                );
                 if *notify_users {
                     inputs.insert("notifyUsers".to_string(), serde_json::json!(true));
                 } else if *suppress_notifications {
@@ -15422,39 +15474,6 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                     run_invoke_value(
                         ctx,
                         "jira.issue.parent.set",
-                        serde_json::Value::Object(inputs),
-                    )
-                    .await
-                }
-            },
-            JiraIssueCommand::CustomField { command } => match command {
-                JiraIssueCustomFieldCommand::Set {
-                    issue,
-                    issue_url,
-                    expected_issue_id,
-                    field_id,
-                    value_json,
-                } => {
-                    let mut inputs = jira_issue_argument_locator_inputs(
-                        issue.as_deref(),
-                        issue_url.as_deref(),
-                        "jira issue custom-field set",
-                    );
-                    inputs.insert("fieldId".to_string(), serde_json::json!(field_id));
-                    let value = require_cli_input(
-                        serde_json::from_str::<serde_json::Value>(value_json)
-                            .map_err(|_| anyhow::anyhow!("--value-json must be a JSON value")),
-                    );
-                    inputs.insert("value".to_string(), value);
-                    if let Some(expected_issue_id) = expected_issue_id {
-                        inputs.insert(
-                            "expectedIssueId".to_string(),
-                            serde_json::json!(expected_issue_id),
-                        );
-                    }
-                    run_invoke_value(
-                        ctx,
-                        "jira.issue.custom_field.set",
                         serde_json::Value::Object(inputs),
                     )
                     .await
@@ -19551,37 +19570,111 @@ mod tests {
     }
 
     #[test]
-    fn jira_create_fields_file_is_bounded_and_reports_only_safe_errors() {
+    fn jira_custom_fields_files_are_bounded_and_report_only_safe_errors() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("fields.json");
         let text = br#"[{"fieldId":"customfield_10421","value":{"optionId":"10114"}}]"#;
         fs::write(&file, text).unwrap();
         assert_eq!(
-            read_jira_create_fields_file(&file).unwrap(),
+            read_jira_custom_fields_file(&file, JIRA_CREATE_CUSTOM_FIELDS_FILE_MAX_BYTES).unwrap(),
             serde_json::json!([{
                 "fieldId": "customfield_10421",
                 "value": {"optionId": "10114"}
             }])
         );
-        let mut padded = text.to_vec();
-        padded.resize(JIRA_CUSTOM_FIELDS_FILE_MAX_BYTES as usize, b' ');
-        fs::write(&file, &padded).unwrap();
-        assert!(read_jira_create_fields_file(&file).is_ok());
-        padded.push(b' ');
-        fs::write(&file, padded).unwrap();
-        let error = read_jira_create_fields_file(&file).unwrap_err();
-        assert!(error.to_string().contains("65536 bytes"));
+        for max_bytes in [
+            JIRA_CREATE_CUSTOM_FIELDS_FILE_MAX_BYTES,
+            JIRA_UPDATE_CUSTOM_FIELDS_FILE_MAX_BYTES,
+        ] {
+            let mut padded = text.to_vec();
+            padded.resize(max_bytes as usize, b' ');
+            fs::write(&file, &padded).unwrap();
+            assert!(read_jira_custom_fields_file(&file, max_bytes).is_ok());
+            padded.push(b' ');
+            fs::write(&file, padded).unwrap();
+            let error = read_jira_custom_fields_file(&file, max_bytes).unwrap_err();
+            assert!(error.to_string().contains(&format!("{max_bytes} bytes")));
+        }
         for bytes in [
             b"\"private text\"".as_slice(),
             b"[\"private text\"" as &[u8],
         ] {
             fs::write(&file, bytes).unwrap();
-            let error = read_jira_create_fields_file(&file).unwrap_err();
+            let error =
+                read_jira_custom_fields_file(&file, JIRA_UPDATE_CUSTOM_FIELDS_FILE_MAX_BYTES)
+                    .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "--custom-fields-file must contain a valid JSON array"
             );
         }
+    }
+
+    #[test]
+    fn jira_issue_update_uses_explicit_clears_and_rejects_conflicting_flags() {
+        let command = ["agent-access", "jira", "issue", "update", "PROJ-1"];
+        let cli = Cli::try_parse_from(command.into_iter().chain([
+            "--priority-id",
+            "2",
+            "--expected-issue-id",
+            "1013",
+            "--clear-assignee",
+            "--clear-due-date",
+            "--clear-labels",
+            "--clear-components",
+            "--clear-affected-versions",
+            "--clear-fix-versions",
+        ]))
+        .unwrap();
+        let Command::Jira {
+            command:
+                JiraCommand::Issue {
+                    command: JiraIssueCommand::Update { fields, .. },
+                },
+        } = cli.command
+        else {
+            panic!("expected Jira issue update");
+        };
+        assert_eq!(fields.expected_issue_id.as_deref(), Some("1013"));
+        let mut edits = serde_json::Map::new();
+        fields.insert_edits(&mut edits).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(edits),
+            serde_json::json!({
+                "priorityId": "2",
+                "clearFields": [
+                    "assigneeAccountId",
+                    "dueDate",
+                    "labels",
+                    "componentIds",
+                    "affectedVersionIds",
+                    "fixVersionIds"
+                ]
+            })
+        );
+
+        for (flag, value, clear_flag) in [
+            ("--assignee-account-id", "account-1", "--clear-assignee"),
+            ("--due-date", "2026-11-01", "--clear-due-date"),
+            ("--label", "triaged", "--clear-labels"),
+            ("--add-label", "triaged", "--clear-labels"),
+            ("--remove-label", "open", "--clear-labels"),
+            ("--component-id", "9", "--clear-components"),
+            ("--affected-version-id", "1", "--clear-affected-versions"),
+            ("--fix-version-id", "2", "--clear-fix-versions"),
+        ] {
+            let error = Cli::try_parse_from(command.into_iter().chain([flag, value, clear_flag]))
+                .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        let error = Cli::try_parse_from(command.into_iter().chain([
+            "--label",
+            "triaged",
+            "--add-label",
+            "next",
+        ]))
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

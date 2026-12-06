@@ -3,7 +3,8 @@
 use super::*;
 use serde_json::{Value, json};
 
-const ACTION: &str = "issue.custom_field.set";
+const ACTION: &str = "issue.update";
+const TOOL: &str = "jira.issue.update";
 const FIELD: &str = "customfield_12345";
 const ISSUE_ID: &str = "10001";
 const PRIVATE: &str = "private-custom-field-value";
@@ -34,7 +35,7 @@ async fn start(backend: Arc<StubJiraBackend>, allowed_field_ids: &[&str]) -> Run
         .unwrap()
         .insert(
             "custom_fields".into(),
-            toml::Value::try_from(json!({"allowed_field_ids":allowed_field_ids})).unwrap(),
+            toml::Value::try_from(json!({"update_allowed_field_ids":allowed_field_ids})).unwrap(),
         );
     document["providers"]["jira"]["content"]
         .as_table_mut()
@@ -72,45 +73,54 @@ fn command(base: &str) -> Command {
 
 fn run(base: &str, arguments: &[&str]) -> Value {
     let output = command(base).args(arguments).output().unwrap();
-    assert_success("custom-field CLI", &output);
+    assert_success("issue-update CLI", &output);
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn backend() -> Arc<StubJiraBackend> {
+    let issue = JiraIssue {
+        id: ISSUE_ID.into(),
+        key: "PROJ-1".into(),
+        project: "PROJ".into(),
+        summary: None,
+        status: None,
+        issue_type: None,
+        description: None,
+        created: None,
+        updated: None,
+        creator: None,
+        reporter: None,
+        assignee: None,
+        priority: None,
+        labels: None,
+    };
     Arc::new(StubJiraBackend {
-        issues: BTreeMap::from([(
-            "PROJ-1".to_string(),
-            JiraIssue {
-                id: ISSUE_ID.to_string(),
-                key: "PROJ-1".to_string(),
-                project: "PROJ".to_string(),
-                summary: None,
-                status: None,
-                issue_type: None,
-                description: None,
-                created: None,
-                updated: None,
-                creator: None,
-                reporter: None,
-                assignee: None,
-                priority: None,
-                labels: None,
-            },
-        )]),
+        issues: BTreeMap::from([
+            (issue.key.clone(), issue.clone()),
+            (
+                "OTHER-1".into(),
+                JiraIssue {
+                    id: "20002".into(),
+                    key: "OTHER-1".into(),
+                    project: "OTHER".into(),
+                    ..issue
+                },
+            ),
+        ]),
         ..Default::default()
     })
 }
 
-fn acknowledgement(response: &Value) {
+fn acknowledgement(response: &Value, changed_fields: &[&str]) {
     assert_eq!(response["decision"], "allow", "{response}");
-    assert_eq!(
-        response["result"],
-        json!({
-            "operation":ACTION,
-            "issue":{"id":ISSUE_ID,"key":"PROJ-1","project":"PROJ","webUrl":"https://example.atlassian.net/browse/PROJ-1"},
-            "fieldId":FIELD, "status":"set"
-        })
-    );
+    let result = &response["result"];
+    assert_eq!(result["operation"], ACTION);
+    assert_eq!(result["issue"]["id"], ISSUE_ID);
+    assert_eq!(result["issue"]["key"], "PROJ-1");
+    assert_eq!(result["issue"]["project"], "PROJ");
+    assert_eq!(result["changedFields"], json!(changed_fields));
+    assert!(result["notifyUsers"].is_null());
+    assert!(!result.to_string().contains(PRIVATE));
 }
 
 fn denial(response: &Value, reason: &str) {
@@ -135,7 +145,7 @@ fn refused(base: &str, arguments: &[&str], reason: &str) -> Value {
 }
 
 fn inputs(value: Value) -> Value {
-    json!({"issue":"PROJ-1","expectedIssueId":ISSUE_ID,"fieldId":FIELD,"value":value})
+    json!({"issue":"PROJ-1","expectedIssueId":ISSUE_ID,"customFields":[{"fieldId":FIELD,"value":value}]})
 }
 
 fn send(inputs: &Value) -> Value {
@@ -143,7 +153,7 @@ fn send(inputs: &Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jira_custom_field_set_projects_write_authority_and_preserves_values_and_private_audit() {
+async fn jira_update_grant_projects_broader_write_authority_and_value_free_audit() {
     let backend = backend();
     let broker = start(backend.clone(), &[FIELD]).await;
     let base = broker.public_url();
@@ -159,7 +169,7 @@ async fn jira_custom_field_set_projects_write_authority_and_preserves_values_and
     assert_eq!(
         actions.len(),
         1,
-        "the grant authorizes only custom-field writes"
+        "the grant authorizes the combined update only"
     );
     let action = &actions[0];
     assert_eq!(action["action"], ACTION);
@@ -167,17 +177,17 @@ async fn jira_custom_field_set_projects_write_authority_and_preserves_values_and
     assert_eq!(action["lookupRequired"], true);
     assert_eq!(action["requiredScopeTypes"], json!(["project"]));
     assert_eq!(action["documentation"]["allowedFieldIds"], json!([FIELD]));
-    assert_eq!(
-        action["inputSchema"]["required"],
-        json!(["fieldId", "value"])
-    );
+    let input_properties = &action["inputSchema"]["properties"];
+    assert_eq!(input_properties["clearFields"]["type"], "array");
+    assert_eq!(input_properties["customFields"]["type"], "array");
+
+    let openapi = run(&base, &["spec", "openapi"]);
+    let operation = &openapi["paths"]["/v1/invoke/jira/issue.update"]["post"];
     assert!(
-        action["inputSchema"]["properties"]["value"]
-            .get("type")
+        openapi["paths"]
+            .get("/v1/invoke/jira/issue.custom_field.set")
             .is_none()
     );
-    let openapi = run(&base, &["spec", "openapi"]);
-    let operation = &openapi["paths"]["/v1/invoke/jira/issue.custom_field.set"]["post"];
     assert_eq!(operation["x-agent-access-read-only"], false);
     assert_eq!(
         operation["x-agent-access-documentation"],
@@ -200,132 +210,137 @@ async fn jira_custom_field_set_projects_write_authority_and_preserves_values_and
     );
     assert!(backend.credential_observations.lock().unwrap().is_empty());
 
-    let values = [
-        Value::Null,
-        json!(PRIVATE),
-        json!({"id":PRIVATE}),
-        json!([PRIVATE, null]),
-        json!(false),
-        json!(12.5),
-        json!("{\"id\":\"private-custom-field-value\"}"),
-    ];
-    for (index, value) in values.iter().enumerate() {
-        let request = inputs(value.clone());
-        let written = match index % 3 {
-            0 => run(
-                &base,
-                &[
-                    "jira",
-                    "issue",
-                    "custom-field",
-                    "set",
-                    "PROJ-1",
-                    "--expected-issue-id",
-                    ISSUE_ID,
-                    "--field-id",
-                    FIELD,
-                    "--value-json",
-                    &value.to_string(),
-                ],
-            ),
-            1 => run(
-                &base,
-                &[
-                    "invoke",
-                    "jira.issue.custom_field.set",
-                    "--input-json",
-                    &request.to_string(),
-                ],
-            ),
-            _ => run(
-                &base,
-                &["send", "--request-json", &send(&request).to_string()],
-            ),
-        };
-        acknowledgement(&written);
-    }
-    // Every accepted request is one write, including an identical repeated value.
-    acknowledgement(&run(
+    let directory = tempfile::tempdir().unwrap();
+    let fields_file = directory.path().join("update-fields.json");
+    std::fs::write(
+        &fields_file,
+        json!([{"fieldId": FIELD, "value": {"id": PRIVATE}}]).to_string(),
+    )
+    .unwrap();
+    let typed = run(
+        &base,
+        &[
+            "jira",
+            "issue",
+            "update",
+            "PROJ-1",
+            "--expected-issue-id",
+            ISSUE_ID,
+            "--priority-id",
+            "2",
+            "--clear-assignee",
+            "--custom-fields-file",
+            fields_file.to_str().unwrap(),
+        ],
+    );
+    acknowledgement(&typed, &["priority", "assignee", FIELD]);
+    let invoked = run(
         &base,
         &[
             "invoke",
-            "jira.issue.custom_field.set",
+            TOOL,
             "--input-json",
-            &inputs(json!(PRIVATE)).to_string(),
+            &inputs(json!(false)).to_string(),
         ],
-    ));
-    let mut expected = values
-        .iter()
-        .cloned()
-        .map(|value| (ISSUE_ID.to_string(), FIELD.to_string(), value))
-        .collect::<Vec<_>>();
-    expected.push((ISSUE_ID.to_string(), FIELD.to_string(), json!(PRIVATE)));
-    assert_eq!(*backend.custom_field_updates.lock().unwrap(), expected);
-    let observations = backend.credential_observations.lock().unwrap().clone();
-    assert_eq!(
-        observations.len(),
-        expected.len() * 3,
-        "scope lookup, identity reconfirmation and PUT only"
     );
-    for group in observations.as_chunks::<3>().0 {
-        assert_eq!(group[0].operation, "issue_metadata");
-        assert_eq!(group[1].operation, "issue_metadata");
-        assert_eq!(group[2].operation, "set_issue_custom_field");
-        assert_eq!(group[0].credential, jira_credential("jira-lookup-token"));
-        assert_eq!(group[1].credential, jira_credential("jira-lookup-token"));
-        assert_eq!(group[2].credential, jira_credential("jira-token"));
+    acknowledgement(&invoked, &[FIELD]);
+
+    let mut request = inputs(Value::Null);
+    request["clearFields"] = json!(["labels"]);
+    let sent = run(
+        &base,
+        &["send", "--request-json", &send(&request).to_string()],
+    );
+    acknowledgement(&sent, &["labels", FIELD]);
+
+    let edits = backend.updated_issues.lock().unwrap().clone();
+    let expected = [
+        json!({"priority": {"id": "2"}, "assignee": null, FIELD: {"id": PRIVATE}}),
+        json!({FIELD: false}),
+        json!({"labels": [], FIELD: null}),
+    ];
+    assert_eq!(edits.len(), expected.len());
+    for ((id, request), expected) in edits.iter().zip(expected) {
+        assert_eq!(id, ISSUE_ID);
+        assert_eq!(request.additional_fields, *expected.as_object().unwrap());
+        assert!(request.label_changes.is_none());
     }
+    let steps = [
+        ("issue_metadata", "jira-lookup-token"),
+        ("issue_metadata", "jira-lookup-token"),
+        ("update_issue", "jira-token"),
+        ("issue", "jira-token"),
+    ];
+    assert_credential_observations(&backend, &steps.repeat(3));
     let audit = broker.audit().unwrap().text();
-    assert!(audit.contains("\"action\":\"issue.custom_field.set\""));
+    assert!(audit.contains("\"action\":\"issue.update\""));
     assert!(audit.contains(FIELD));
     assert!(!audit.contains(PRIVATE));
+
+    let response: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/invoke/jira/issue.custom_field.set"))
+        .bearer_auth("agent-token")
+        .header(REQUEST_ID_HEADER, "jira-retired-action-smoke")
+        .json(&json!({"inputs":{"issue":"PROJ-1","fieldId":FIELD,"value":PRIVATE}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    denial(&response, "service_action_denied");
+    assert_eq!(backend.updated_issues.lock().unwrap().len(), 3);
     stop(broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jira_custom_field_allowlist_refusal_survives_admission_without_write() {
-    for (allowed, requested) in [
-        (&[] as &[&str], FIELD),
-        (&[FIELD] as &[&str], "customfield_99999"),
-    ] {
-        let backend = backend();
-        let broker = start(backend.clone(), allowed).await;
-        let base = broker.public_url();
-        let catalog = run(&base, &["spec", "catalog"]);
-        assert!(
-            catalog["services"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|service| {
-                    service["service"] == "jira"
-                        && service["actions"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|action| action["action"] == ACTION)
-                }),
-            "an empty allowlist does not remove discovery"
-        );
-        let request = json!({"issue":"PROJ-1", "fieldId":requested, "value":PRIVATE});
+async fn jira_update_allowlist_and_project_refusals_preserve_admission_and_private_audit() {
+    let backend = backend();
+    let broker = start(backend.clone(), &[]).await;
+    let base = broker.public_url();
+    let catalog = run(&base, &["spec", "catalog"]);
+    let actions = catalog["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|service| service["service"] == "jira")
+        .unwrap()["actions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        actions.len(),
+        1,
+        "an empty allowlist must still allow standard field updates"
+    );
+    assert_eq!(actions[0]["action"], ACTION);
+    assert_eq!(actions[0]["documentation"]["allowedFieldIds"], json!([]));
+
+    refused(
+        &base,
+        &[
+            "invoke",
+            TOOL,
+            "--input-json",
+            &inputs(json!(PRIVATE)).to_string(),
+        ],
+        "jira_custom_field_not_allowed",
+    );
+    for value in [json!(PRIVATE), json!(PRIVATE.repeat(BODY_LIMIT))] {
+        let request =
+            json!({"issue": "OTHER-1", "customFields": [{"fieldId": FIELD, "value": value}]});
         refused(
             &base,
-            &[
-                "invoke",
-                "jira.issue.custom_field.set",
-                "--input-json",
-                &request.to_string(),
-            ],
-            "jira_custom_field_not_allowed",
+            &["invoke", TOOL, "--input-json", &request.to_string()],
+            "scope_unresolved",
         );
-        assert!(backend.custom_field_updates.lock().unwrap().is_empty());
-        assert_credential_observations(&backend, &[("issue_metadata", "jira-lookup-token")]);
-        let audit = broker.audit().unwrap().text();
-        assert!(audit.contains("jira_custom_field_not_allowed"));
-        assert!(audit.contains(requested));
-        assert!(!audit.contains(PRIVATE));
-        stop(broker).await;
     }
+    assert!(backend.updated_issues.lock().unwrap().is_empty());
+    assert_credential_observations(&backend, &[("issue_metadata", "jira-lookup-token"); 3]);
+    let audit = broker.audit().unwrap().text();
+    assert!(audit.contains("jira_custom_field_not_allowed"));
+    assert!(audit.contains(FIELD));
+    assert!(!audit.contains(PRIVATE));
+    stop(broker).await;
 }
 
 async fn rpc_body(response: reqwest::Response) -> Value {
@@ -345,11 +360,11 @@ async fn rpc_body(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jira_custom_field_missing_value_and_size_are_visible_across_invoke_send_and_mcp() {
+async fn jira_update_clear_intent_and_size_are_visible_across_invoke_send_and_mcp() {
     let backend = backend();
     let broker = start(backend.clone(), &[FIELD]).await;
     let base = broker.public_url();
-    let initialize = json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"custom-field-smoke","version":"1"}});
+    let initialize = json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"update-fields-smoke","version":"1"}});
     let mut stdio = list_mcp::StdioMcp::start(command(&base));
     assert!(
         stdio
@@ -375,8 +390,8 @@ async fn jira_custom_field_missing_value_and_size_are_visible_across_invoke_send
         .await;
     assert_eq!(described["result"]["structuredContent"]["readOnly"], false);
     assert_eq!(
-        tool["inputSchema"]["properties"]["inputs"]["required"],
-        json!(["fieldId", "value"])
+        tool["inputSchema"]["properties"]["inputs"]["properties"]["clearFields"]["type"],
+        "array"
     );
     let client = reqwest::Client::new();
     let endpoint = format!("{base}/mcp");
@@ -438,13 +453,20 @@ async fn jira_custom_field_missing_value_and_size_are_visible_across_invoke_send
     let described = rpc_body(rpc(json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"actions_describe","arguments":{"service":"jira","action":ACTION}}}), Some(&session)).send().await.unwrap()).await;
     assert_eq!(described["result"]["structuredContent"]["readOnly"], false);
     assert_eq!(
-        http_tool["inputSchema"]["properties"]["inputs"]["required"],
-        json!(["fieldId", "value"])
+        http_tool["inputSchema"]["properties"]["inputs"]["properties"]["clearFields"]["type"],
+        "array"
     );
     assert!(backend.credential_observations.lock().unwrap().is_empty());
 
     for (index, (request, reason)) in [
-        (json!({"issue":"PROJ-1","fieldId":FIELD}), "input_invalid"),
+        (
+            json!({"issue":"PROJ-1","summary":"Update", "assigneeAccountId":null}),
+            "input_invalid",
+        ),
+        (
+            json!({"issue":"PROJ-1","customFields":[{"fieldId": FIELD}]}),
+            "input_invalid",
+        ),
         (
             inputs(json!(PRIVATE.repeat(BODY_LIMIT))),
             "body_size_denied",
@@ -455,12 +477,7 @@ async fn jira_custom_field_missing_value_and_size_are_visible_across_invoke_send
     {
         refused(
             &base,
-            &[
-                "invoke",
-                "jira.issue.custom_field.set",
-                "--input-json",
-                &request.to_string(),
-            ],
+            &["invoke", TOOL, "--input-json", &request.to_string()],
             reason,
         );
         refused(
@@ -479,33 +496,62 @@ async fn jira_custom_field_missing_value_and_size_are_visible_across_invoke_send
         let called = rpc_body(rpc(json!({"jsonrpc":"2.0","id":3+index,"method":"tools/call","params":{"name":name,"arguments":{"inputs":request}}}), Some(&session)).send().await.unwrap()).await;
         assert_eq!(called["result"]["isError"], true, "{called}");
         denial(&called["result"]["structuredContent"], reason);
-        if index == 0 {
+        if reason == "input_invalid" {
             assert!(
                 backend.credential_observations.lock().unwrap().is_empty(),
-                "missing value must not perform even a scope lookup"
+                "ambiguous null or a missing custom value must not perform a scope lookup"
             );
         } else {
             assert_credential_observations(&backend, &[("issue_metadata", "jira-lookup-token"); 4]);
         }
-        assert!(backend.custom_field_updates.lock().unwrap().is_empty());
+        assert!(backend.updated_issues.lock().unwrap().is_empty());
     }
-    // Explicit null is accepted by both MCP surfaces, unlike omitted value.
-    let request = inputs(Value::Null);
-    let called = stdio
-        .request(
-            "tools/call",
-            json!({"name":name,"arguments":{"inputs":request}}),
+    // Clearing the standard assignee requires an explicit operation. The
+    // custom value may still be explicitly null because the member is required.
+    for (index, clear) in [false, true].into_iter().enumerate() {
+        let mut request = inputs(Value::Null);
+        let changed_fields: &[&str] = if clear {
+            request["clearFields"] = json!(["assigneeAccountId"]);
+            &["assignee", FIELD]
+        } else {
+            &[FIELD]
+        };
+        let called = stdio
+            .request(
+                "tools/call",
+                json!({"name":name,"arguments":{"inputs":request}}),
+            )
+            .await;
+        assert_eq!(called["result"]["isError"], false, "{called}");
+        acknowledgement(&called["result"]["structuredContent"], changed_fields);
+        let called = rpc_body(
+            rpc(
+                json!({
+                    "jsonrpc":"2.0","id":6+index,"method":"tools/call",
+                    "params":{"name":name,"arguments":{"inputs":request}},
+                }),
+                Some(&session),
+            )
+            .send()
+            .await
+            .unwrap(),
         )
         .await;
-    assert_eq!(called["result"]["isError"], false, "{called}");
-    acknowledgement(&called["result"]["structuredContent"]);
-    let called = rpc_body(rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":name,"arguments":{"inputs":request}}}), Some(&session)).send().await.unwrap()).await;
-    assert_eq!(called["result"]["isError"], false, "{called}");
-    acknowledgement(&called["result"]["structuredContent"]);
-    assert_eq!(
-        *backend.custom_field_updates.lock().unwrap(),
-        vec![(ISSUE_ID.to_string(), FIELD.to_string(), Value::Null); 2]
-    );
+        assert_eq!(called["result"]["isError"], false, "{called}");
+        acknowledgement(&called["result"]["structuredContent"], changed_fields);
+    }
+    {
+        let writes = backend.updated_issues.lock().unwrap();
+        assert_eq!(writes.len(), 4);
+        for (index, (id, request)) in writes.iter().enumerate() {
+            assert_eq!(id, ISSUE_ID);
+            assert_eq!(request.additional_fields[FIELD], Value::Null);
+            assert_eq!(
+                request.additional_fields.get("assignee"),
+                (index >= 2).then_some(&Value::Null)
+            );
+        }
+    }
     let audit = broker.audit().unwrap().text();
     assert!(audit.contains("body_size_denied"));
     assert!(audit.contains("input_invalid"));

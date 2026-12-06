@@ -13,7 +13,7 @@ allowed_upstream_hosts = ["https://example.atlassian.net/**"]
 [content]
 comment_formats = ["adf"]
 [custom_fields]
-allowed_field_ids = ["customfield_12345"]
+update_allowed_field_ids = ["customfield_12345"]
 "#,
     )
     .unwrap();
@@ -122,7 +122,7 @@ fn published_typed_commands_match_clap_paths_and_usage() {
     }
     assert_eq!(
         actions.len(),
-        235,
+        234,
         "cover every native and OAuth fixture action"
     );
 }

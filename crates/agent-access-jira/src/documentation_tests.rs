@@ -110,7 +110,6 @@ fn parse_example(
         "issue.update" => parse_issue_update_inputs(inputs, config).map(|_| ()),
         "issue.transition.list" => transitions::parse_list(inputs, config).map(|_| ()),
         "issue.transition.apply" => transitions::parse_apply(inputs, config).map(|_| ()),
-        "issue.custom_field.set" => custom_field::parse_inputs(inputs, config).map(|_| ()),
         "issue.create" => parse_issue_create_inputs(inputs, config).map(|_| ()),
         "issue.child.create" => parse_issue_child_create_inputs(inputs, config).map(|_| ()),
         "issue.parent.set" => parse_issue_parent_set_inputs(inputs, config).map(|_| ()),
@@ -219,7 +218,7 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 28);
+    assert_eq!(published.len(), 27);
     assert!(published.contains("issue.create"));
     assert!(!published.contains("issue.create.with_fields"));
     assert!(published.contains("issue.transition.list"));
@@ -233,7 +232,7 @@ fn every_published_action_declares_bundled_result_schemas() {
 #[test]
 fn issue_create_template_matches_parser_and_create_allowlist() {
     let mut config = jira_config();
-    config.custom_fields.allowed_field_ids = vec!["customfield_10002".into()];
+    config.custom_fields.update_allowed_field_ids = vec!["customfield_10002".into()];
     let initial = jira_descriptor(&config);
     let action = initial.action("issue.create").unwrap();
     assert_eq!(

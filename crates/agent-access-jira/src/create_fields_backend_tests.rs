@@ -750,8 +750,8 @@ async fn additional_create_fields_share_a_byte_cap_before_jira_requests() {
 #[tokio::test]
 async fn create_field_allowlist_denies_without_contacting_jira() {
     for config in [
-        json!({"allowed_field_ids": [FIELD_ID]}),
-        json!({"allowed_field_ids": [FIELD_ID], "create_allowed_field_ids": ["customfield_10422"]}),
+        json!({"update_allowed_field_ids": [FIELD_ID]}),
+        json!({"update_allowed_field_ids": [FIELD_ID], "create_allowed_field_ids": ["customfield_10422"]}),
     ] {
         let fixture = Fixture::with_custom_fields(4096, config).await;
         let error = fixture
@@ -908,7 +908,10 @@ async fn create_field_post_rejections_report_safe_keys_without_reflecting_values
             .await;
         fixture.create(response).await;
         let mut inputs = create_inputs(OPTION_ID);
-        inputs["priorityId"] = json!("301");
+        // Exercise custom-only 400s and mixed-field 422s.
+        if status == 422 {
+            inputs["priorityId"] = json!("301");
+        }
         let capture = install_trace_capture().start();
         let error = capture
             .run(agent_access_provider::host::with_provider_context(
@@ -1011,30 +1014,92 @@ async fn create_field_invalid_create_response_keeps_only_the_project_in_safe_loc
 }
 
 #[tokio::test]
-async fn create_field_write_on_wrong_readback_project_keeps_accepted_receipt() {
-    let fixture = Fixture::new(4096).await;
+async fn create_field_write_with_failed_readback_keeps_accepted_receipt_and_audit() {
+    for (readback, reason, upstream_failure) in [
+        (
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "12001", "key": "PROJ-1", "fields": {
+                    "project": {"id": "20001", "key": "PROJ"},
+                    "summary": SENTINEL
+                }
+            })),
+            ReasonCode::ScopeUnresolved,
+            None,
+        ),
+        (
+            ResponseTemplate::new(403).set_body_string(SENTINEL),
+            ReasonCode::UpstreamForbidden,
+            Some("forbidden"),
+        ),
+    ] {
+        let fixture = Fixture::new(4096).await;
+        fixture.create_preflight().await;
+        fixture
+            .create(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "12001", "key": "PROJ-1"
+            })))
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE_ROUTE))
+            .and(header("Authorization", SERVICE_AUTH))
+            .respond_with(readback)
+            .expect(1)
+            .mount(&fixture.api)
+            .await;
+
+        let error = fixture
+            .invoke(CREATE, create_inputs(OPTION_ID))
+            .await
+            .unwrap_err();
+        let locators = json!({"project": "PROJ", "issueId": "12001", "issueKey": "PROJ-1"});
+        assert_eq!(error.reason_code(), reason);
+        assert_eq!(
+            *error.result.as_deref().unwrap(),
+            json!({
+                "mutationStatus": "applied_unverified",
+                "retrySafe": false,
+                "verificationStage": "post_create_readback",
+                "safeLocators": locators
+            })
+        );
+        assert_eq!(error.object_ids.as_deref(), Some(&locators));
+        assert_eq!(error.upstream_status, Some(201));
+        let audit = error.audit.as_deref().unwrap();
+        assert_eq!(audit["failurePhase"], "post_create_readback");
+        assert_eq!(audit["upstreamFailure"].as_str(), upstream_failure);
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        assert_eq!(fixture.requests().await.len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn create_field_write_with_oversized_result_keeps_accepted_receipt() {
+    let cap = 1024;
+    let fixture = Fixture::new(cap).await;
     fixture.create_preflight().await;
-    fixture
-        .create(ResponseTemplate::new(201).set_body_json(json!({"id": "12001", "key": "PROJ-1"})))
-        .await;
-    Mock::given(method("GET"))
-        .and(path(ISSUE_ROUTE))
-        .and(header("Authorization", SERVICE_AUTH))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "12001", "key": "PROJ-1", "fields": {
-                "project": {"id": "20001", "key": "PROJ"},
-                "summary": SENTINEL
-            }
-        })))
-        .expect(1)
-        .mount(&fixture.api)
-        .await;
+    let fields = json!({
+        "project": {"id": "10001", "key": "PROJ"},
+        "summary": SENTINEL.repeat(28),
+    });
+    assert!(
+        serde_json::to_vec(&json!({
+            "id": "12001", "key": "PROJ-1", "fields": fields
+        }))
+        .unwrap()
+        .len() as u64
+            <= cap
+    );
+    fixture.created_issue(fields).await;
 
     let error = fixture
         .invoke(CREATE, create_inputs(OPTION_ID))
         .await
         .unwrap_err();
-    assert_eq!(error.reason_code(), ReasonCode::ScopeUnresolved);
+    assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+    assert_eq!(
+        error.message,
+        "provider response exceeded the configured byte cap"
+    );
     assert_eq!(
         *error.result.as_deref().unwrap(),
         json!({
@@ -1044,6 +1109,11 @@ async fn create_field_write_on_wrong_readback_project_keeps_accepted_receipt() {
             "safeLocators": {"project": "PROJ", "issueId": "12001", "issueKey": "PROJ-1"}
         })
     );
+    assert_eq!(
+        error.audit.as_deref().unwrap()["failurePhase"],
+        "post_create_readback"
+    );
+    assert_eq!(error.upstream_status, Some(201));
     assert!(!format!("{error:?}").contains(SENTINEL));
     assert_eq!(fixture.requests().await.len(), 5);
 }

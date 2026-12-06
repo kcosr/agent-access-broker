@@ -3550,9 +3550,14 @@ fn rejects_redundant_service_prefixed_actions() {
 #[test]
 fn rejects_unknown_jira_action_grant() {
     let mut config = sample_broker();
-    config.policy.grants[0].actions = vec!["transition.run".to_string()];
-    let errors = validation_errors(validate_broker_config(&config));
-    assert_contains(&errors, "action transition.run is unknown for service jira");
+    for action in ["transition.run", "issue.custom_field.set"] {
+        config.policy.grants[0].actions = vec![action.to_string()];
+        let errors = validation_errors(validate_broker_config(&config));
+        assert_contains(
+            &errors,
+            &format!("action {action} is unknown for service jira"),
+        );
+    }
 }
 
 /// A cloud ID gives Jira its gateway route and with it the scoped API token

@@ -1256,7 +1256,7 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
         dependency_inward,
     } = issue_links;
     let JiraCustomFieldsConfig {
-        allowed_field_ids,
+        update_allowed_field_ids,
         create_allowed_field_ids,
     } = custom_fields;
     Fields::default()
@@ -1328,7 +1328,10 @@ fn jira_value(jira: &JiraProviderConfig) -> Value {
         .put(
             "custom_fields",
             Fields::default()
-                .put("allowed_field_ids", strings(allowed_field_ids))
+                .put(
+                    "update_allowed_field_ids",
+                    strings(update_allowed_field_ids),
+                )
                 .put(
                     "create_allowed_field_ids",
                     strings(create_allowed_field_ids),
