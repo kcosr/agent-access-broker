@@ -444,8 +444,8 @@ async fn rpc_response(response: reqwest::Response) -> Value {
         .unwrap()
 }
 
-/// The `ticketing` tool names an agent's HTTP MCP session lists.
-async fn mcp_tool_names(base: &str, token: &str) -> Vec<String> {
+/// The definitions an agent's HTTP MCP session lists.
+async fn mcp_tools(base: &str, token: &str) -> Vec<Value> {
     let client = reqwest::Client::new();
     let request = |body: Value| {
         client
@@ -481,10 +481,13 @@ async fn mcp_tool_names(base: &str, token: &str) -> Vec<String> {
         .send()
         .await
         .unwrap();
-    let tools = rpc_response(listed).await;
-    let mut names = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let mut listed = rpc_response(listed).await;
+    std::mem::take(listed["result"]["tools"].as_array_mut().unwrap())
+}
+
+async fn mcp_tool_names(base: &str, token: &str) -> Vec<String> {
+    let mut names = mcp_tools(base, token)
+        .await
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .filter(|name| name.starts_with("ticketing_"))

@@ -76,6 +76,12 @@ actions and exposes typed wrappers for supported services.
   Put extended grammar, limits, and examples in action `documentation`; preserve
   its detail/catalog/OpenAPI/send projections and keep it out of `tools/list`.
   MCP describe hints use stable service/action IDs, never client-renamed names.
+- Publish only `annotations.readOnlyHint` on action tools in `tools/list`.
+  Use the catalog's classification on both transports and publish the same
+  helper annotations on both. Hints describe effects on the Broker and the
+  backing service. Stdio tools can write a local file through `outputPath`.
+  Keep the hint advisory and use the existing catalog and policy for
+  authorization. Keep `mcpTool` details limited to the name and schemas.
 - Keep the five access skills focused on their interfaces. Put service recipes,
   typed-command mappings, paging rules and companion permissions in action
   documentation. Native providers bundle `src/action-documentation.json` and

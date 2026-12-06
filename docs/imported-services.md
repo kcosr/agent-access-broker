@@ -268,6 +268,9 @@ existing import fences: at grant selection (for command imports, "policy denied
 command action") or before dispatch ("imported service changed or is
 unavailable; repeat discovery").
 
+After reclassifying an action as Write-capable, have MCP clients refresh their
+tool lists or reconnect to pick up the updated [read-only hint](mcp.md#discovery-helpers).
+
 Acceptance confirms and reports these changes:
 
 - **Confirmation.** An accept request needs `confirmAffectedGrants: true` when an
