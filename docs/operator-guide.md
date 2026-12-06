@@ -2090,8 +2090,8 @@ states and service log events.
 ### Upgrade Jira issue edit grants
 
 Existing project grants for `issue.update` authorize summary, description,
-all supported standard edit fields, and every custom ID explicitly
-approved for editing. Jira's Edit issue REST endpoint skips screen
+all supported standard edit fields, and every custom field the update
+policy permits. Jira's Edit issue REST endpoint skips screen
 visibility checks. Jira continues to enforce the selected account's
 permissions. [Jira issue edits](providers-jira.md#issueupdate)
 

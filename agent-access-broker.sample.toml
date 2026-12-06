@@ -863,7 +863,10 @@ dependency_inward = "is blocked by"
 
 [providers.jira.custom_fields]
 # Set each operation independently. "deny" permits listed fields only.
-# "allow" permits every supported field except the denied IDs, including future fields.
+# "allow" lets every caller with the matching grant set every custom field in
+# their authorized projects except the denied IDs, including fields added to
+# Jira later. Creation is also limited to supported value types. Consider
+# denying hierarchy and planning fields such as Epic Link and Sprint.
 update_default_policy = "deny"
 update_allowed_field_ids = [] # used with "deny", for example ["customfield_12345"]
 update_denied_field_ids = []  # used with "allow"

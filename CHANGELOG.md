@@ -314,10 +314,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- **Independent Jira custom-field defaults for create and update.** Both
-  operations default to `"deny"` with allowed field IDs. Operators can set
-  either default to `"allow"` with denied field IDs as exceptions. Action
-  details show the active policy and its list. See
+- **Independent Jira custom-field defaults for create and update.**
+  `update_default_policy` and `create_default_policy` default to `"deny"`
+  with allowed field IDs. Operators can set either to `"allow"` with
+  `update_denied_field_ids` or `create_denied_field_ids` as exceptions.
+  Action details show the active policy and its list. See
   [Jira provider configuration](docs/configuration.md#providersjira).
 
 - **MCP sign-in for installed applications.** Register with
