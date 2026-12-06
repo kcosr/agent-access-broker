@@ -1533,7 +1533,7 @@ fn application_access_schema() -> Value {
             "readOnly":{"type":"boolean","description":"This person's access is limited to actions classified as reads."},
             "effectiveReadOnly":{"type":"boolean","description":"Tokens are read-only: the application's level is read_only or this access is read-only."},
             "version":{"type":"integer","minimum":1},
-            "connected":{"type":"boolean","description":"Whether the application holds a refresh token for this access."},
+            "connected":{"type":"boolean","description":"Whether this access has a grant."},
             "createdAt":{"type":"string","format":"date-time"},
             "connectedAt":{"type":"string","format":"date-time"},
             "updatedAt":{"type":"string","format":"date-time"},
@@ -1599,16 +1599,24 @@ fn application_access_route_specs() -> Vec<HttpRouteSpec> {
         route.result_schema = match route.operation.as_str() {
             "applications.authorizations.inspect" => Some(json!({
                 "title":"ApplicationAuthorizationRequest", "type":"object", "additionalProperties":false,
-                "required":["applicationId","applicationName","connect","readOnly","canConnect","denialReason","expiresAt"],
+                "required":["applicationId","applicationName","connect","readOnly","accessKeyTypes","canConnect","denialReason","expiresAt"],
+                "dependentRequired":{"clientType":["returnTo"],"clientId":["clientType","returnTo"],"returnTo":["clientType"]},
                 "properties":{
                     "applicationId":{"type":"string"},
                     "applicationName":{"type":"string"},
                     "connect":{"enum":["none","read_only","read_write"],"description":"The application's level for everyone."},
                     "readOnly":{"type":"boolean","description":"Whether the application's tokens for this person will be read-only."},
+                    "accessKeyTypes":{"type":"array","items":{"type":"object","additionalProperties":false,
+                        "required":["id","displayName"],"properties":{"id":{"type":"string"},"displayName":{"type":"string"}}}},
                     "canConnect":{"type":"boolean"},
                     "denialReason":{"enum":["connecting_disabled","access_disabled","not_human","account_disabled",null],
                         "description":"Why the person may not connect; null when canConnect is true."},
-                    "expiresAt":{"type":"string","format":"date-time"}
+                    "expiresAt":{"type":"string","format":"date-time"},
+                    "clientType":{"const":"public","description":"The client type for an installed application."},
+                    "clientId":{"type":"string","format":"uri","description":"The client address of an installed application that uses one."},
+                    "returnTo":{"type":"object","additionalProperties":false,"required":["kind","host"],
+                        "description":"Where the browser returns when deciding an installed application's request.",
+                        "properties":{"kind":{"enum":["local","address"]},"host":{"type":"string"}}}
                 }
             })),
             "applications.authorizations.decide" => Some(json!({

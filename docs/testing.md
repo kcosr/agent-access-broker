@@ -1599,6 +1599,11 @@ assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
 `admin principals application-access`.
 
+Host `tests/applications_public_clients.rs` covers installed client
+identification, local return matching, issuer and state, MCP resources,
+one-use code exchange, and separate grants for MCP addresses. The tests
+use synthetic OAuth clients and Broker routes.
+
 Core `managed_store/application_access_tests.rs` covers migration 041.
 `managed_store/application_grants_tests.rs` upgrades a migration-041 store
 with live credentials, a restricted access and an outstanding first exchange.

@@ -101,6 +101,8 @@ fn terms(read_only: bool) -> ApplicationAccessTerms {
 fn registration(read_only: bool) -> ApplicationRegistration {
     ApplicationRegistration {
         application_id: APP.into(),
+        client_type: ApplicationClientType::Confidential,
+        client_id_url: None,
         redirect_uris: vec![REDIRECT.into()],
         terms: Some(terms(read_only)),
     }
@@ -120,14 +122,15 @@ fn registered(
 fn parameters() -> ApplicationAuthorizationParameters {
     ApplicationAuthorizationParameters {
         redirect_uri: REDIRECT.into(),
-        state: "client-state".into(),
+        state: Some("client-state".into()),
         code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes())),
+        resource: None,
     }
 }
 
 fn request(store: &ManagedStore) -> String {
     store
-        .create_application_authorization_request(&hasher(), APP, &parameters())
+        .create_application_authorization_request(&hasher(), &registration(false), &parameters())
         .unwrap()
 }
 
@@ -146,8 +149,92 @@ fn approve(store: &ManagedStore, who: &str) -> ApplicationAuthorizationDecision 
 fn code_grant(code: &str) -> ApplicationGrant<'_> {
     ApplicationGrant::AuthorizationCode {
         code,
-        redirect_uri: REDIRECT,
+        redirect_uri: Some(REDIRECT),
         code_verifier: VERIFIER,
+    }
+}
+
+#[test]
+fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
+    const CLIENT_ADDRESS: &str = "https://assistant.example/oauth/client.json";
+    const RESOURCE: &str = "https://broker.example.test/mcp";
+    let (_temp, store) = fixture();
+    let public = ApplicationRegistration {
+        client_type: ApplicationClientType::Public,
+        client_id_url: Some(CLIENT_ADDRESS.into()),
+        ..registration(false)
+    };
+    let approve_public = || {
+        let request = store
+            .create_application_authorization_request(
+                &hasher(),
+                &public,
+                &ApplicationAuthorizationParameters {
+                    state: None,
+                    resource: Some(RESOURCE.into()),
+                    ..parameters()
+                },
+            )
+            .unwrap();
+        store
+            .decide_application_authorization(
+                &hasher(),
+                &request,
+                "alice",
+                &|client_id| (client_id == CLIENT_ADDRESS).then(|| public.clone()),
+                true,
+            )
+            .unwrap()
+            .code
+            .unwrap()
+    };
+    let codes = [approve_public(), approve_public()];
+    let tokens = codes.map(|code| {
+        mint(
+            &store,
+            Some(&public),
+            ApplicationGrant::AuthorizationCode {
+                code: &code,
+                redirect_uri: None,
+                code_verifier: VERIFIER,
+            },
+        )
+        .unwrap()
+    });
+    assert_ne!(tokens[0].grant_id, tokens[1].grant_id);
+    assert_eq!(tokens[0].access.access_id, tokens[1].access.access_id);
+    assert_eq!(tokens[1].access.live_token_count, 2);
+    for token in &tokens {
+        assert!(resolves(&store, &token.token).is_ok());
+        assert_eq!(token.replaced_tokens, 0);
+        assert!(token.evicted_grant.is_none());
+        let refresh = token.refresh_token.as_deref().unwrap();
+        let encoded = refresh.strip_prefix(REFRESH_TOKEN_PREFIX).unwrap();
+        assert_eq!(encoded.len(), 64);
+        let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        assert_eq!(bytes.len(), 48);
+        let conn = store.connection.lock().unwrap();
+        let matches: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM application_grants
+                   WHERE grant_id = ?1 AND access_id = ?2 AND rotates = 1
+                     AND client_id_url = ?3 AND resource = ?4 AND last_used_at = created_at
+                     AND refresh_token_hash = ?5 AND refresh_handle_hash = ?6)",
+                params![
+                    token.grant_id,
+                    token.access.access_id,
+                    CLIENT_ADDRESS,
+                    RESOURCE,
+                    hasher().hash(refresh).unwrap(),
+                    hasher()
+                        .hmac_base64url(REFRESH_HANDLE_KEY_CONTEXT, &bytes[..REFRESH_HANDLE_BYTES])
+                        .unwrap(),
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(matches);
+        assert!(!format!("{token:?}").contains(refresh));
     }
 }
 
@@ -403,7 +490,7 @@ fn a_code_is_consumed_by_its_first_presentation_whatever_the_outcome() {
                 &AccessKeyTypes::default(),
                 ApplicationGrant::AuthorizationCode {
                     code: &code,
-                    redirect_uri,
+                    redirect_uri: Some(redirect_uri),
                     code_verifier,
                 },
             )
@@ -689,7 +776,7 @@ fn removal_reconnect_and_revocation_end_the_access_tokens() {
             Some(&registration(false)),
             ApplicationGrant::AuthorizationCode {
                 code: failed.code.as_deref().unwrap(),
-                redirect_uri: REDIRECT,
+                redirect_uri: Some(REDIRECT),
                 code_verifier: "wrong-verifier-wrong-verifier-wrong-verifier-01",
             }
         )),
@@ -1281,7 +1368,11 @@ fn pending_requests_are_bounded() {
         }
     }
     assert!(matches!(
-        store.create_application_authorization_request(&hasher(), APP, &parameters()),
+        store.create_application_authorization_request(
+            &hasher(),
+            &registration(false),
+            &parameters()
+        ),
         Err(ManagedStoreError::ApplicationAuthorizationCapacity)
     ));
     // Expired requests make room.

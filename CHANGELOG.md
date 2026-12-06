@@ -7,9 +7,13 @@ All notable changes to this project are documented in this file.
 ### Breaking Changes
 
 - **Application sign-ins require managed-store migration `042_application_grants`.**
-  Back up before startup with `auto_migrate = true`. Existing refresh tokens
-  and their credentials keep working. Rollback requires the matching
-  pre-migration database and executable. See
+  Listed installed applications exchange a browser approval for a Broker
+  token without a client secret, with a separate grant per sign-in.
+  Authorization redirects carry the issuer in `iss` and authorization
+  requests accept up to 16 KiB of query parameters. Back up before startup
+  with `auto_migrate = true`. Existing confidential refresh tokens and
+  credentials remain usable after migration. Rollback requires the matching
+  pre-migration database and executable. See [application access](docs/applications.md) and
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
 
 - **Gateway supplemental-action and compound scalar projection contracts.**

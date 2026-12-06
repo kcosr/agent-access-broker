@@ -177,10 +177,10 @@ erDiagram
 | `principal_login_methods` | Browser-login methods for managed principals. | `login_method_id`, `principal_id`, `method`, external subject fields, `status`, password hash metadata |
 | `pending_microsoft_enrollments` | Explicit tenant/email reservations for first Microsoft sign-in, separate from profile email and established methods. | `enrollment_id`, unique `principal_id`, unique (`tenant_id`, `match_email`), `revision`, create/update timestamps and actors |
 | `application_access` | One person's approval of one registered application. Cascades on principal deletion. | `access_id`, unique (`principal_id`, `application_id`), `enabled`, `read_only`, `version`, `connected_at`, `last_used_at`, update metadata |
-| `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, unique `refresh_token_hash`, `created_at`, `last_used_at` |
+| `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, nullable `client_id_url` and `resource`, unique `refresh_token_hash`, unique nullable `refresh_handle_hash`, `created_at`, `last_used_at` |
 | `application_grant_retired_tokens` | Unused. Rows cascade with their grant. | `grant_id`, `refresh_token_hash` (composite primary key), `retired_at`, nullable `retry_secret_nonce` and `retry_secret_ciphertext` |
 | `application_authorization_requests` | Pending browser authorization requests: one use, 10 minutes, at most 1,000. | `request_sequence`, unique `request_hash`, `application_id`, `client_id`, `client_type`, `encrypted_payload`, `encryption_nonce`, `expires_at`, `consumed_at` |
-| `application_authorization_codes` | One-use authorization codes bound to client, redirect URI and PKCE challenge. Cascade with their access. | `code_hash`, `access_id`, `application_id`, `client_id`, `client_type`, `redirect_uri`, `code_challenge`, `expires_at`, `consumed_at` |
+| `application_authorization_codes` | One-use authorization codes bound to client, redirect URI and PKCE challenge. Cascade with their access. | `code_hash`, `access_id`, `application_id`, `client_id`, `client_type`, nullable `resource`, `redirect_uri`, `code_challenge`, `expires_at`, `consumed_at` |
 | `account_usernames` | The username of a person or service account; one row per allocation, cascading on principal deletion. | primary key `account_username`, unique `principal_id`, `holder_kind`, unique `incarnation`, `origin`, `assigned_at`, `assigned_by`, `confirmed_at`, `confirmed_by` |
 | `access_keys` | HMAC-hashed access keys, apart from `broker_tokens`; cascade on principal deletion. | `key_id`, unique `key_hash`, `principal_id`, `name`, `origin`, `username_incarnation`, `created_at`, `created_by`, `expires_at`, `revoked_at`, `revoked_by`, `last_used_at` |
 | `access_key_type_links` | The access key type names an access key carries, in order; cascade with their token. | `key_id`, `access_key_type`, `access_key_type_order` (composite primary key on the first two) |
@@ -373,29 +373,38 @@ path as finite tokens.
 
 ### Application access
 
-[Registered applications](applications.md) mint `agent_invoke` Broker tokens and
-access keys for a person who approved them. `application_access` holds one row
+Registered applications mint `agent_invoke` Broker tokens for a person
+who approved them. Confidential clients can also mint access keys.
+`application_access` holds one row
 per person and application with immutable identity columns and the
 administrator's `enabled`, `read_only` and `version` settings. A trigger limits
-application access to human principals.
+application access to human principals. See [registered applications](applications.md).
 
 The access is connected while it has a row in `application_grants`. Each grant
 has a UUIDv4, a refresh-token hash keyed the same way as Broker tokens, and
-creation and last-use timestamps. The grant's last use determines refresh
-idle expiry. Confidential applications hold one grant per access. Approval
-issues a code, and exchanging it replaces the grant, sets the access's
-`connected_at` and revokes earlier credentials and other outstanding codes
-in one transaction. A disconnect deletes the grant and removes the access if
-it is enabled and read/write. An administrator's restriction keeps the
+creation and last-use timestamps. Confidential refresh checks the grant's
+last use against its idle lifetime. The confidential code exchange replaces
+the prior confidential grant and ends its credentials and other outstanding codes in one
+transaction. The installed application's code exchange adds a grant. At the
+64-grant limit the transaction deletes the oldest by last use, then creation,
+then grant ID, and revokes its Broker tokens. A new grant's last use is its
+creation time. An installed grant records a separately keyed hash of the
+refresh-token handle, its client address when present, and the MCP resource
+named at authorization without its query. Each exchange updates
+`connected_at`. Disconnect ends every grant and removes the access if it
+is enabled and read/write. An administrator's restriction keeps the
 disconnected access available for a later approval.
 
 `application_authorization_requests` keeps the SHA-256 of a pending request's
-ID. The request's redirect URI, `state` and PKCE challenge are encrypted with
-AES-256-GCM under a key derived from the raw ID with the broker-token hash key,
-so the row cannot be read without the ID, which only the browser holds.
+ID. The request's redirect URI, optional `state` and resource, and PKCE
+challenge are encrypted with AES-256-GCM under a key derived from the raw
+ID and the Broker-token hash key. Reading those parameters requires the
+ID, which only the browser holds.
 `application_authorization_codes` keeps a code's keyed hash with the access,
 client, redirect URI and challenge it is bound to. Both tables record the
-application, client ID and client type. Codes and refresh tokens use
+application, client ID and client type. To approve, cancel or exchange a
+code, the current registration must resolve that client ID to the same
+application and type and still accept the return address. Codes and refresh tokens use
 the prefixes `aac_` and `aar_`, outside the `aab_` token namespace, and no
 identity path resolves them.
 
@@ -419,7 +428,7 @@ The trigger `application_access_tokens_on_principal_disable`
 revokes a person's application-minted Broker tokens whenever their status becomes
 `disabled`, on every path that changes it.
 
-Disconnect, replacement code exchange, refresh-token revocation, access
+Disconnect, confidential code exchange, confidential refresh-token revocation, access
 disable and removal end both kinds transactionally, before an access row is
 deleted. A read-only change ends Broker tokens only. Principal disable and
 identity-access pause make keys inactive without revoking them. Forwarded key
@@ -432,11 +441,12 @@ application-minted Broker token and key rows once expired or revoked for 7 days,
 rows that are neither connected, awaiting a code exchange nor restricted, each
 by the next authorization or token request. An access with live Broker tokens
 or keys is retained. Startup and reload revoke Broker tokens the current
-registrations no longer mint, and keys only for removed or non-connecting
-registrations, with `revoked_by` set to `system:application_registration`.
-Reconciliation's `revokedTokens` count includes both kinds. The current key
-evaluator refuses an absent or non-connecting registration even if
-reconciliation fails. Older binaries refuse the advanced ledger; rollback
+registrations no longer mint. Keys end in the same reconciliation when their
+registration is removed or set to `none`, or their grant no longer belongs to
+the client after a change to its type or client address. Reconciliation sets
+`revoked_by` to `system:application_registration` and counts both credential
+kinds in `revokedTokens`. The key evaluator checks the current registration
+even if reconciliation fails. Older binaries refuse the advanced ledger; rollback
 requires the matching pre-migration database and binary.
 
 ### Agent token issuance storage and upgrade

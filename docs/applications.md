@@ -1,23 +1,24 @@
 # Applications
 
-A registered **application** is a client that people use and that needs Broker
-access on their behalf, such as a job runner that starts agents for the person
-who is signed in to it. Instead of asking each person to paste a Broker token,
-the application sends them to the Broker once. The person approves, and the
-application then obtains fresh, short-lived Broker tokens or access keys for
-its workloads. The person never holds those credentials.
+A registered **application** can obtain a short-lived Broker token on a
+person's behalf. The application opens a browser, the person signs in to the
+Broker and approves, and the application exchanges the approval for a token.
+
+- A **confidential client** can hold a client secret, such as a server-side
+  job runner. It authenticates with HTTP Basic and can use its refresh token
+  to obtain Broker tokens or access keys.
+- An **installed application** is a public client, such as a program on the
+  person's computer. It identifies itself by the registered client ID and
+  uses the authorization code and PKCE verifier to obtain a Broker token.
 
 In this document an *application* is the inbound client and an *application
 access* is one person's approval of it. A *grant* is a sign-in under that
 access and holds its refresh token. The Broker's outbound accounts at provider
 services are called [credential connections](providers.md).
 
-The Broker acts as an OAuth 2.0 authorization server for these applications:
-authorization code with PKCE (S256), confidential preregistered clients,
-`client_secret_basic`, refresh tokens that do not rotate, RFC 8414 metadata and
-RFC 7009 revocation, fixed RFC 8707 resources and RFC 7662 token status.
-Public clients, dynamic registration, scopes and MCP
-client discovery are not implemented.
+The Broker is the OAuth 2.0 authorization server. Both kinds of client use
+authorization code with PKCE (S256). Operators register clients in the
+Broker configuration.
 
 ## What a connected application can do
 
@@ -36,16 +37,15 @@ is limited exactly as an issued agent token is:
   setting widens the other.
 - It expires `access_token_ttl` after it is minted.
 
-Connecting is its own permission. It does not depend on the person's
-[agent-token issuance policy](roles.md) or on self-service: a person who may
-not issue themselves a token can still connect an application, because they
-never receive the token.
+Connecting is its own permission. A person can approve an application
+independently of their agent-token issuance and self-service settings.
+See [account roles and settings](roles.md).
 
-A registration can also name access key types. A refresh targeting one of the
-two [access key resources](#access-key-minting) returns an `aab_ak_` key for a
-resolving service. A key requires a usable username and at least one type the
-person is eligible for; approval itself does not. The raw key is never a
-Broker credential. A Broker-tools key also supports
+A confidential registration can also name access key types. It can then
+refresh for an `aab_ak_` key for a resolving service. Minting a usable key
+requires a usable username and at least one type the person is eligible for.
+A Broker-tools key also supports forwarded Broker access.
+See [access key minting](#access-key-minting) and
 [forwarded Broker access](#broker-tools-through-a-trusted-caller).
 
 ## Registering an application
@@ -60,22 +60,39 @@ client_secret_ref = "file:/etc/agent-access-broker/secrets/example-runner-client
 redirect_uris = ["https://runner.example.test/auth/broker/callback"]
 connect = "read_write"                    # none | read_only | read_write
 allowed_execution_contexts = ["default"]
-# allowed_services = ["jira"]
 # access_key_types = ["inference"]        # IDs configured under access_key_types
 access_token_ttl = "8h"
 refresh_idle_ttl = "90d"
 ```
 
-See [configuration](configuration.md#applications) for every key, the
-requirements on the rest of the configuration, and the client-secret rules.
-The table name is the OAuth `client_id` and cannot begin with `aab_`.
+`client_type` defaults to `"confidential"`. Set `client_type = "public"`
+for an installed application, and omit `client_secret_ref` and
+`access_key_types`.
 
-`connect` is the level for everyone; a person does not choose it, and there is
-no group setting:
+```toml
+[applications.example-editor]
+display_name = "Example Editor"
+client_type = "public"
+redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
+connect = "read_only"
+allowed_execution_contexts = ["default"]
+access_token_ttl = "8h"
+# client_id_url = "https://editor.example.test/oauth/client.json"
+```
+
+The registration ID (`example-editor` here) is the client's OAuth
+`client_id` when `client_id_url` is omitted. With `client_id_url` set,
+the client sends that exact address and the Broker uses the registration
+ID for access entries and audit. The operator supplies the return
+addresses in `redirect_uris`.
+See [configuration](configuration.md#applications) for prerequisites,
+client address rules and limits.
+
+`connect` sets the level for everyone using the registration.
 
 | Level | Effect |
 | --- | --- |
-| `none` | Nobody can connect, and existing refresh tokens mint nothing. |
+| `none` | Approval and minting are disabled. |
 | `read_only` | Broker tokens and forwarded Broker access are read-only. |
 | `read_write` | Broker tokens and forwarded Broker access follow the person's service grants, unless an administrator made that person's access read-only. |
 
@@ -88,31 +105,35 @@ longer mint:
   `none`;
 - its write-capable tokens when its level becomes `read_only`;
 - every token whose execution contexts or services are not the
-  registration's current `allowed_execution_contexts` and `allowed_services`.
+  registration's current `allowed_execution_contexts` and `allowed_services`;
+- the tokens of a grant created under a different `client_type` or
+  `client_id_url`. The grant remains stored and the person signs in again
+  under the current registration.
 
-The same reconciliation ends application keys only when the registration is
-removed or its level becomes `none`. Changes to read-only, contexts, services
-or key types do not revoke keys: resolution and forwarded-key admission read the
-current settings. The reconciliation result and credential-ending audit
-records count ended Broker tokens **and** application keys in `revokedTokens`;
-`liveTokenCount` counts unrevoked, unexpired Broker tokens and application keys.
+The same reconciliation ends application keys when the registration is
+removed, its level becomes `none` or the key's grant no longer belongs to
+the configured client. Resolution and forwarded-key admission use the
+current read-only setting, contexts, services and key types. The reconciliation
+result and credential-ending audit records count both kinds of ended
+credential in `revokedTokens`. `liveTokenCount` counts unrevoked,
+unexpired Broker tokens and application keys.
 
-Refresh tokens are unaffected, so the application obtains a token under the
-new registration at its next request and nobody reconnects; a later widening
-needs no reconnect either. A token that is merely narrower than the
-registration, or that has a different remaining lifetime, is left alone. A
-configuration that is rejected ends nothing. If ending the tokens fails after
-the configuration became active, the reload still succeeds and reports
-`applicationTokens.status: "failed"`; new tokens already follow the new
-registration, and the next reload or restart ends the remaining ones. Key
+The same confidential client can continue to refresh under changed limits
+as long as the registration permits connecting. Reconciliation preserves
+tokens whose caveats still meet the new terms, including read-only tokens
+when the registration allows writes. It runs after a configuration takes
+effect. If reconciliation fails, the reload succeeds and reports
+`applicationTokens.status: "failed"`. New tokens follow the new
+registration, and the next reload or restart retries reconciliation. Key
 lookup checks the current registration even if reconciliation failed. Startup
 stops if this step fails, so it never serves with a token the configuration
 no longer grants.
 Removing a registration keeps each person's access row, shown to
-administrators as unavailable; it mints nothing, and registering the same ID
-again makes the same refresh tokens work. A redirect URI removed from the
-registration is no longer used: pending approval requests and unexchanged
-codes for it become invalid.
+administrators as unavailable. An existing confidential refresh token can
+work again if the same confidential client is registered again. Pending
+requests and unexchanged codes become invalid when the stored client ID
+resolves to a different application or type, or when its registered return
+address is removed.
 
 ## The flow
 
@@ -124,27 +145,33 @@ codes for it become invalid.
    states that an administrator can change the types, and offers **Approve** and
    **Cancel**. A person who may not connect is told why and can only return to
    the application.
-4. The Broker returns the browser to the application's redirect URI with a
-   one-use code (valid 60 seconds) or `error=access_denied`.
-5. The application exchanges the code, with its client secret and the PKCE
-   verifier, for an access token and a refresh token.
-6. Whenever it needs another credential, the application uses the refresh
-   token, selecting a resource for an access key or omitting it for a Broker token.
+4. The Broker returns the browser to the application's redirect URI with
+   `iss` and either a one-use code or `error=access_denied`. The code is
+   valid for 60 seconds for a confidential client and five minutes for an
+   installed application.
+5. The application exchanges the code and PKCE verifier for a Broker token
+   and a refresh token. A confidential client authenticates with its secret.
+   An installed application supplies its client ID.
+6. A confidential client can obtain another credential with its refresh
+   token. It can select an access key resource or omit the resource for a
+   Broker token.
 
-An approval issues the code. Exchanging the code connects the application by
-creating a grant with the new refresh token. The same transaction ends any
-prior grant, its refresh token, Broker tokens and keys, and every other
-outstanding code for that person and application. An existing sign-in keeps
-working while a new code awaits exchange. An unredeemed code expires after
-60 seconds. Reconnecting keeps the access, its ID and its administrator
-settings. Ending the consent, by the person or by the application, never lifts
-an administrator's restriction; see [managing access](#managing-access).
+An existing sign-in keeps working while a new code awaits exchange.
+Exchanging a confidential client's code replaces its prior confidential grant
+and ends that grant's credentials and every other outstanding code for that
+access. Exchanging an installed application's code adds a grant alongside
+the others. At 64 grants on that access, the exchange ends the least
+recently used grant and its Broker tokens in the same transaction. This
+is ordered by earliest last use, earliest creation, then lowest grant ID.
+A new grant's last use is its creation time. Both kinds of exchange
+preserve the access ID and settings.
+See [managing access](#managing-access).
 
 ## Wire contract
 
 All endpoints are on the Broker's public origin
-(`browser_auth.public_origin`). A client reads them from the metadata document
-and does not hard-code the other paths.
+(`browser_auth.public_origin`). The metadata document publishes the
+endpoint URLs and the confidential client authentication methods.
 
 ### Metadata
 
@@ -173,36 +200,70 @@ The document answers 404 while no application is registered.
 
 ### Authorization request
 
-A full-page browser `GET` of the authorization endpoint with `response_type=code`,
-`client_id`, `redirect_uri`, `state`, `code_challenge` and
-`code_challenge_method=S256`.
+A full-page browser `GET` of the authorization endpoint requires
+`response_type=code`, `client_id`, `redirect_uri`, `code_challenge` and
+`code_challenge_method=S256`. The challenge is the unpadded base64url
+SHA-256 of the verifier (43 characters). The query is limited to 16 KiB,
+with a 4 KiB limit per parameter. Unrecognized parameters are ignored.
 
-- An unknown `client_id`, a `redirect_uri` that is not exactly one of the
-  registered URIs, or a repeated or oversized parameter is answered with an
-  HTML error page (400) and never a redirect.
-- Every other outcome returns to `redirect_uri` with the request's `state`:
-  `code`, or `error`. `error` is `access_denied` (the person cancelled or may
-  not connect), `invalid_scope` (a `scope` parameter was supplied; none is
-  defined), `invalid_request` (a missing or malformed parameter, including a
-  `response_type` other than `code` and a challenge method other than `S256`)
-  or `server_error`.
-- `state` is required: 1 to 512 printable ASCII characters. Without a valid
-  one the error redirect carries no `state`.
-- `code_challenge` is the unpadded base64url SHA-256 of the verifier (43
-  characters).
+Return addresses match exactly for confidential clients. For an installed
+application, `http` return addresses on `127.0.0.1`, `[::1]` or
+`localhost` match the registered scheme, host, path and query on any port,
+including when the request omits the port. Each host form must be registered
+separately. An `https` return address matches character for character.
+
+Confidential clients supply `state` with 1 to 512 printable ASCII
+characters. Installed applications can omit `state` and can send up to
+1,024 printable ASCII characters when they include it. An empty value is
+invalid. Confidential authorization requests with `scope` receive
+`invalid_scope`. An installed application can send any `scope` value
+within the parameter limits. Its token response supplies the one granted
+scope, `broker`, which adds no access restriction.
+
+An installed application can include `resource` to record its MCP address
+with the sign-in. An invalid value returns `invalid_target`. See [MCP resource](#mcp-resource).
+
+An unknown client ID, an unmatched `redirect_uri`, or a repeated or
+oversized parameter produces an HTML error page (400). For an unregistered
+client address that meets the address rules, the page displays that address
+as plain text. Other outcomes sent to the validated return address carry
+`iss` with the value of the metadata document's `issuer`, either `code` or
+`error`, and the request's `state` when valid and present. Error codes
+include `access_denied` for cancellation, `invalid_request` for a missing
+or malformed parameter, and `server_error` for a server failure.
+
+#### MCP resource
+
+At authorization or code exchange an installed application can supply
+`resource` equal to `[mcp].public_url`, optionally followed by
+`/{service}` for a syntactically valid service name. The Broker ignores
+scheme and host case, one trailing slash and the query. Fragments and other
+addresses return `invalid_target`. The grant records the resource from
+the authorization request without its query. This value describes the
+sign-in. The token works within the registration's and person's limits
+on every supported Broker path.
 
 ### Token endpoint
 
-`POST` with `Content-Type: application/x-www-form-urlencoded` and
-`Authorization: Basic`, whose user and password are the form-urlencoded client
-ID and client secret (RFC 6749 section 2.3.1).
+`POST` with `Content-Type: application/x-www-form-urlencoded`. The
+Broker identifies the client before inspecting a code or token.
+
+| Request | Client identification |
+| --- | --- |
+| An `Authorization` header | The header must be HTTP Basic with the form-encoded confidential client ID and secret (RFC 6749 section 2.3.1). A missing or invalid Basic credential returns 401 `invalid_client` with the Basic challenge. After valid authentication, a form `client_id` or `client_secret` returns 400 `invalid_request`. |
+| No `Authorization` header | A non-form, malformed or oversized body, or a `client_secret` field of any value, returns 400 `invalid_request`. A form without `client_id` returns 401 `invalid_client` with the Basic challenge. A `client_id` that does not name an installed application returns 400 `invalid_client`. |
+
+#### Confidential clients
 
 - `grant_type=authorization_code&code=...&redirect_uri=...&code_verifier=...`
 - `grant_type=refresh_token&refresh_token=...`
 - `grant_type=refresh_token&refresh_token=...&resource=...` for an access key.
 
-A code exchange or refresh without `resource` returns a Broker token, with
-status 200 and `Cache-Control: no-store`:
+A code exchange requires `redirect_uri` and refuses `resource` with
+`invalid_request` before consuming the code. A refresh with no `resource`
+mints a Broker token. A refresh with an access-key resource mints that type
+of key. The successful Broker-token response has status 200 and
+`Cache-Control: no-store`.
 
 ```json
 {
@@ -216,40 +277,57 @@ status 200 and `Cache-Control: no-store`:
 }
 ```
 
-- `refresh_token` is present only in the answer to `authorization_code`. It
-  does not rotate.
-- Every successful call mints a new, independent access token. Earlier ones
-  stay valid until they expire or are revoked.
-- `principal_id`, `principal_name` and `read_only` are in every Broker-token
-  answer, including a refresh. `principal_name` is the person's display name, at most
-  256 characters, or their principal ID when they have none; it is never
-  empty.
+The code exchange supplies a non-rotating `refresh_token`. Each successful
+refresh mints a new independent credential. A confidential refresh token
+can work again after some `invalid_grant` responses, for example when an
+administrator re-enables the access.
 
-Failure is RFC 6749 section 5.2 JSON, `{"error": "..."}`, and never a Broker
-envelope:
+#### Installed applications
+
+Use `grant_type=authorization_code` with the form fields `client_id`,
+`code` and `code_verifier`. The Broker accepts an optional
+`redirect_uri`, which must equal the authorization request's full return
+address, including the port. It accepts any `scope` value within the size
+limit and ignores unrecognized parameters. An optional `resource` uses the
+[MCP address rules](#mcp-resource). An access-key resource returns
+`invalid_target`.
+
+The successful exchange returns status 200 and `Cache-Control: no-store`.
+It includes the Broker-token fields shown above and `"scope": "broker"`.
+A `grant_type=refresh_token` request from an identified installed
+application returns 400 `invalid_grant`.
+
+Both kinds of Broker-token response include `principal_id`,
+`principal_name` and `read_only`. The `principal_name` is the person's
+display name (at most 256 characters) or their principal ID.
+
+#### Errors
+
+Errors use RFC 6749 section 5.2 JSON, `{"error": "..."}`.
 
 | Status | `error` | Meaning |
 | --- | --- | --- |
-| 401 | `invalid_client` | Missing or wrong client credentials; carries `WWW-Authenticate: Basic`. |
-| 400 | `invalid_grant` | The code or refresh token is unknown, used, expired, or was issued to another client, redirect URI or verifier; the access was removed or disabled; the person is disabled; the application's level is `none`; the refresh token was idle longer than `refresh_idle_ttl`. |
-| 400 | `invalid_request` | A missing, repeated or malformed parameter, a body that is not a form, or client credentials in the body. |
-| 400 | `invalid_target` | An unknown resource, or an access-key resource for a registration with no key types. |
+| 401 | `invalid_client` | Invalid confidential credentials, or no `client_id` in the accepted unauthenticated form. Carries the Basic challenge. |
+| 400 | `invalid_client` | The `client_id` in the unauthenticated form does not name an installed application. |
+| 400 | `invalid_grant` | A code or confidential refresh token is unknown, consumed, expired, or bound to a different client, return address or verifier. The access or owner may be disabled, the application may have level `none`, or the confidential refresh token may have exceeded `refresh_idle_ttl`. Installed refresh requests also return this error. |
+| 400 | `invalid_request` | A missing, repeated or malformed parameter, non-form body or credentials supplied in the wrong place. |
+| 400 | `invalid_target` | An unknown resource, or an access-key resource unavailable to the client. |
 | 400 | `access_denied` | The person does not meet access-key standing or is eligible for none of the registration's key types. The refresh grant remains usable. |
 | 429 | `token_limit` | The access already has 256 live application keys. Nothing is evicted; the client treats this as not retryable. |
 | 400 | `unsupported_grant_type` | Any other `grant_type`. |
 | 503 | `temporarily_unavailable` | Rate limited, a reload in progress, the store unavailable, or the access already holds 256 live Broker tokens. Retry later; a `Retry-After` header is passed through when the Broker has one. |
 | 500, 503 | `server_error` | An internal failure, including an unavailable audit log. Retry later. |
 
-A code presented in a valid code-exchange form is consumed by its first
-presentation, whatever the store outcome. A `resource` on a code exchange is
-`invalid_request` and does not consume the code. After
-`invalid_grant` on refresh the same refresh token can work again, for example
-when an administrator enables the access again, so a client keeps it and asks
-the person to reconnect only when they want to continue.
+The store consumes a code on its first presentation after request
+validation, including when a client binding or PKCE check refuses
+the exchange. An installed application's exchange requires a successful
+attempt audit before the store work. If it fails, the endpoint returns
+503 `server_error` and the same code remains available.
 
 ### Access key minting
 
-A refresh accepts exactly one fixed resource URI, read from metadata:
+A confidential client can mint a key by supplying one of the fixed resource
+URIs advertised in metadata:
 
 | Resource | Use |
 | --- | --- |
@@ -319,8 +397,9 @@ details. See [trusted callers](trusted-callers.md#ordinary-tokens-and-forwarded-
 
 ### Revocation
 
-`POST` to the revocation endpoint with the same client authentication and the
-form field `token`. The answer is 200 whether or not the token was known.
+A confidential client sends `POST` to the revocation endpoint with HTTP Basic
+authentication and the form field `token`. The answer is 200 for known and
+unknown tokens.
 
 - A Broker token or access key minted through this application: that credential ends.
 - The refresh token: the person's consent for this application ends, with the
@@ -371,11 +450,13 @@ indicates a client configuration problem.
   sign-in routes do. Every request counts, whatever Broker token or browser
   session it also carries.
 - At most 1,000 authorization requests are pending at once.
-- One access holds at most 256 live Broker tokens and, independently, 256 live
-  application keys. A Broker-token mint at its cap returns 503
+- A confidential client's access holds at most 256 live Broker tokens and,
+  independently, 256 live application keys. A Broker-token mint at its cap returns 503
   `temporarily_unavailable`; a key mint at its cap returns 429 `token_limit`
   and evicts nothing. Application keys do not count toward the per-account
   limit of 100 portal/administrator keys.
+- An installed application's access holds at most 64 grants. A further
+  exchange ends the least recently used grant and its Broker tokens.
 - Application Broker tokens and keys are absent from individual personal and
   administrative lists. Key-id reads and revocation treat application keys
   as not found, and they do not affect the Keys page's visibility or problem
@@ -393,9 +474,12 @@ indicates a client configuration problem.
 
 | Event | Broker tokens | Access keys |
 | --- | --- | --- |
-| Disconnect, replacement code exchange, refresh-token revocation | Ended in the same transaction | Ended in the same transaction |
-| Access disabled or removed by an administrator | Ended | Ended, before removal of the access row |
+| Disconnect or removal of the access | All live tokens for the access end in the same transaction | All live keys for the access end in the same transaction |
+| Confidential client's code exchange or refresh-token revocation | Earlier grant's tokens end | Earlier grant's keys end |
+| Installed application's exchange at the grant limit | Least recently used grant's tokens end | — |
+| Access disabled by an administrator | Ended | Ended |
 | Registration removed or set to `none` | Ended by reconciliation | Ended by reconciliation; current lookup also refuses them |
+| Registration's client type or client address changed | Tokens of grants bound to the previous client end by reconciliation | Keys of grants bound to the previous client end by reconciliation |
 | Person disabled | Ended permanently | Inactive while disabled |
 | Identity access paused | Unaffected | Inactive, including forwarded Broker access; usable again on resume if otherwise active |
 | Registration made read-only, or contexts/services changed | Reconciled against current terms | Not revoked; forwarded-key requests use current limits |
@@ -434,12 +518,12 @@ administrator enables it. Every actual settings change advances `version` once
 and ends the access's live Broker tokens. Its keys end only when the update
 disables the access. A change that alters nothing writes nothing.
 
-A person, and the application by revoking its refresh token, can end the
-consent but cannot remove an administrator's restriction. When they
-disconnect:
+A person can disconnect an application. A confidential client can also
+disconnect by revoking its refresh token. Disconnect preserves an
+administrator's restrictions:
 
-- the grant, its refresh token and every live Broker token and key end, and
-  the access leaves the person's own list, which holds only connected applications;
+- every grant on the access and its live credentials end. The access leaves
+  the person's list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
 - an access that is disabled or read-only is kept, disconnected, with its
   settings and its ID. The administrator's list still shows it, with
@@ -487,6 +571,13 @@ can change the types. When `canConnect` is false,
 `denialReason` is `connecting_disabled` (the level is `none`),
 `access_disabled`, `not_human` or `account_disabled`.
 
+For an installed application, the response also includes
+`"clientType": "public"` and `returnTo` with the return address's kind and
+host. For a local return address this is
+`{"kind":"local","host":"127.0.0.1"}`. An HTTPS return address can produce
+`{"kind":"address","host":"editor.example.test"}`. When the client uses an
+HTTPS client address as its client ID, that address appears in `clientId`.
+
 `POST /v1/applications/authorizations/{requestId}/decision` with
 `{"decision": "approve", "principalId": "..."}` or
 `{"decision": "cancel", "principalId": "..."}` and the CSRF header returns
@@ -495,44 +586,50 @@ page showed the request to, which is the `principal` of the read above. When
 the session that sends the decision belongs to another account, for example
 after signing in again in another tab, the decision answers 409
 `version_conflict` and changes nothing; the page reads the request again. The
-page navigates to `redirectTo`. Cancel always returns the application
-`error=access_denied`. A refused approval
+page navigates to `redirectTo`. Cancellation returns
+`error=access_denied` and the issuer in `iss`. A refused approval
 answers 403 `application_access_denied` with `details.denialReason` and leaves
 the request pending, so the person can still cancel back to the application.
 An unknown, used or expired request answers 404
-`application_authorization_invalid` on both routes. So does a request whose
-application is no longer registered with the request's exact redirect URI:
-neither an approval nor a cancellation returns the browser to an address the
-operator removed.
+`application_authorization_invalid` on both routes. Both routes check that
+the stored client still resolves to the same application and type, and that
+the request's return address still matches the registration. An invalidated
+request receives the same 404 before any return to the client.
 
 ## Audit
 
 | Action | Recorded when |
 | --- | --- |
-| `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. |
-| `applications.token.issued` | Every mint: Broker tokens carry the grant type, access ID, token ID and caveats; keys carry the application origin, access ID and key ID. |
+| `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. The record includes the matched registration's client address when it has one. |
+| `applications.token.attempted` | Before the store work for an installed application's code exchange. |
+| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. Keys carry the application origin, access ID and key ID. |
 | `applications.authorize.refused` | A refused authorization request, with the application ID when the request named a registration. |
 | `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. |
-| `applications.token.revoked` | A revocation that ended a token or a consent. |
-| `applications.tokens.reconciled` | A startup or reload ended credentials the registration no longer permits: one record per application with the reason and `revokedTokens`, counting both Broker tokens and keys. |
+| `applications.token.revoked` | A revocation that ended a token or a consent. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
+| `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
 
-Records name the application ID. Client secrets, codes, PKCE verifiers,
-request IDs, refresh tokens, raw keys and their fingerprints, and access tokens never appear in audit records,
-logs, errors or diagnostics. A token is committed before its audit record is
-written; when that record cannot be written the request fails with
-`server_error`, the credential is not returned, and the Broker does not retry.
+Records name the application ID when known and use `clientId` for a validated
+client address. Client secrets, codes, PKCE verifiers, authorization request
+IDs, refresh tokens and their handles, raw keys and their fingerprints, and
+access tokens stay out of audit records, logs, errors and diagnostics. The
+Broker releases issued credentials only after the completion audit succeeds.
+A failed completion audit returns `server_error` and keeps the committed
+result.
 
 ## Security notes
 
-- The client secret authenticates the application, not a person. Keep it out
-  of workloads and user-editable settings, as for
-  [trusted caller](trusted-callers.md) credentials.
-- Redirect URIs are matched exactly, so a registered application cannot be
-  used to deliver a code elsewhere.
-- Codes, refresh tokens and client secrets use prefixes outside the `aab_`
-  token namespace and are never accepted as caller credentials.
+- The client secret authenticates a confidential client. Keep it out of
+  workloads and user-editable settings. See [trusted caller credentials](trusted-callers.md).
+- Any program can present a public client ID. The person's approval and the
+  PKCE verifier control issuance within that registration's configured limits.
+- The Broker returns the authorization result to a matching registered
+  address. The client should check `iss` against the metadata document's issuer.
+- Register an HTTPS return address when you intend its recipient to complete
+  the exchange and receive a Broker token using its PKCE verifier.
+- Codes and refresh tokens use prefixes outside the `aab_` token namespace.
+  The authorization server accepts them only for their protocol operations.
 - Refresh tokens and codes are stored only as keyed hashes; a pending
   request's parameters are encrypted with a key derived from its ID, which the
   store does not hold.

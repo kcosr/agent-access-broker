@@ -3,13 +3,16 @@
 //! administration. None of the personal routes is gated by self-service.
 use super::admin::deserialize_present;
 use super::common::*;
-use super::identity_access::{committed_identity_mutation, invalid_input, parse_body};
+use super::identity_access::{
+    IdentityMutationOutcome, committed_identity_mutation, invalid_input, parse_body,
+};
 use super::policy::expected_version_query;
-use crate::handlers::applications::application_redirect;
+use crate::handlers::applications::{application_redirect, issuer};
 use crate::state::AppState;
 use agent_access_core::{
-    ApplicationAccessRecord, ApplicationAccessUpdate, ApplicationConnectLevel, ManagedStoreError,
-    RegisteredApplications,
+    ApplicationAccessRecord, ApplicationAccessUpdate, ApplicationClientType,
+    ApplicationConnectLevel, ManagedStoreError, RegisteredApplications,
+    is_application_local_redirect_uri,
 };
 use agent_access_provider::ReasonCode;
 use axum::{
@@ -20,7 +23,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{cell::OnceCell, net::SocketAddr};
 
 /// An access with its application's current registration.
 #[derive(Serialize)]
@@ -138,13 +141,10 @@ pub(crate) async fn authorization_inspect(
     let principal = context.identity.principal.clone();
     let read = management_store_call(&context, move |store| {
         let pending = store.application_authorization_request(&hasher, &request)?;
-        // A request is valid only while its application is registered with
-        // the request's exact redirect URI.
+        // Resolve the original client ID against this generation.
         let application = applications
-            .get(&pending.application_id)
-            .filter(|application| {
-                application.accepts_redirect_uri(&pending.parameters.redirect_uri)
-            })
+            .resolve_client_id(&pending.client_id)
+            .filter(|application| pending.matches_registration(&application.registration()))
             .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
         let connect = application.connect();
         let denial = store.application_connect_denial(
@@ -166,7 +166,7 @@ pub(crate) async fn authorization_inspect(
                 json!({"id": kind.id, "displayName": kind.display_name})
             })
             .collect();
-        Ok(json!({
+        let mut result = json!({
             "applicationId": application.id(),
             "applicationName": application.display_name(),
             "connect": connect,
@@ -175,7 +175,26 @@ pub(crate) async fn authorization_inspect(
             "canConnect": denial.is_none(),
             "denialReason": denial,
             "expiresAt": pending.expires_at,
-        }))
+        });
+        if application.client_type() == ApplicationClientType::Public {
+            let redirect = &pending.parameters.redirect_uri;
+            let uri = url::Url::parse(redirect)
+                .map_err(|_| ManagedStoreError::ApplicationAuthorizationInvalid)?;
+            let kind = if is_application_local_redirect_uri(redirect) {
+                "local"
+            } else {
+                "address"
+            };
+            result["clientType"] = json!(ApplicationClientType::Public);
+            if let Some(client_id_url) = application.client_id_url() {
+                result["clientId"] = json!(client_id_url);
+            }
+            result["returnTo"] = json!({
+                "kind": kind,
+                "host": uri.host_str().ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?,
+            });
+        }
+        Ok(result)
     })
     .await;
     match read {
@@ -238,35 +257,64 @@ pub(crate) async fn authorization_decide(
     // which the store checks the request's application and redirect URI
     // against before it approves or returns anything.
     let applications = context.snapshot.runtime.applications().clone();
+    let issuer = issuer(&context.snapshot);
     let principal = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
+        let issuer = issuer
+            .as_deref()
+            .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+        let addressed_client = OnceCell::new();
         let decided = store.decide_application_authorization(
             &hasher,
             &request,
             &principal,
-            &|application_id| applications.registration(application_id),
+            &|client_id| {
+                let application = applications.resolve_client_id(client_id)?;
+                if let Some(address) = application.client_id_url() {
+                    addressed_client.get_or_init(|| (application.id(), address));
+                }
+                Some(application.registration())
+            },
             decision == ConsentDecision::Approve,
-        )?;
+        );
+        let decided = match decided {
+            Err(error @ ManagedStoreError::ApplicationAccessDenied(_)) => {
+                let Some((application_id, address)) = addressed_client.into_inner() else {
+                    return Err(error);
+                };
+                return Ok(IdentityMutationOutcome::Refused {
+                    error,
+                    audit_target: json!({
+                        "applicationId": application_id,
+                        "clientId": address,
+                        "decision": decision,
+                    }),
+                });
+            }
+            result => result?,
+        };
         let parameters = &decided.parameters;
         let outcome = match &decided.code {
-            Some(code) => [
-                ("code", code.as_str()),
-                ("state", parameters.state.as_str()),
-            ],
-            None => [
-                ("error", "access_denied"),
-                ("state", parameters.state.as_str()),
-            ],
+            Some(code) => ("code", code.as_str()),
+            None => ("error", "access_denied"),
         };
-        let redirect_to = application_redirect(&parameters.redirect_uri, &outcome)
-            .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
-        let completion = json!({
+        let redirect_to = application_redirect(
+            &parameters.redirect_uri,
+            issuer,
+            outcome,
+            parameters.state.as_deref(),
+        )
+        .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+        let mut completion = json!({
             "principal": principal,
             "applicationId": decided.application_id,
             "decision": decision,
             "accessId": decided.access.as_ref().map(|access| access.access_id.as_str()),
         });
-        Ok((
+        if let Some(client_id_url) = decided.client_id_url.as_deref() {
+            completion["clientId"] = json!(client_id_url);
+        }
+        Ok(IdentityMutationOutcome::Committed(
             json!({"decision": decision, "redirectTo": redirect_to}),
             completion,
         ))

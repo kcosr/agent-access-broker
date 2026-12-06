@@ -8,7 +8,7 @@ use super::account_usernames::{
 use super::*;
 use crate::{
     ACCESS_KEY_MAX_TYPES, AccessKeyLifetime, AccessKeyTypes, AccountUsernamePolicy,
-    is_valid_execution_context_value, parse_access_key_lifetime,
+    ApplicationClientType, is_valid_execution_context_value, parse_access_key_lifetime,
 };
 
 /// Every access key starts with this; 43 unpadded base64url characters of
@@ -1265,6 +1265,7 @@ pub(super) fn mint_application_key(
     Ok(Ok(ApplicationAccessKeyMint {
         issued: IssuedAccessKey { key: token, record },
         access: access.clone(),
+        grant_id: grant_id.to_string(),
         expires_in_seconds: ttl,
     }))
 }
@@ -1436,7 +1437,10 @@ pub(super) fn evaluate(
             return inactive(AccessKeyInactiveReason::Revoked);
         };
         let Some(terms) = registration(&access.application_id)
-            .filter(|current| current.application_id == access.application_id)
+            .filter(|current| {
+                current.application_id == access.application_id
+                    && current.client_type == ApplicationClientType::Confidential
+            })
             .and_then(|current| current.terms)
         else {
             return inactive(AccessKeyInactiveReason::NoAccessKeyType);

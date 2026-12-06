@@ -714,6 +714,7 @@ fn applications_validate_their_registration_and_prerequisites() {
     validate_broker_config(&config).unwrap();
     let application = &config.applications["example-runner"];
     assert_eq!(application.connect, ApplicationConnectLevel::ReadWrite);
+    assert_eq!(application.client_type, ApplicationClientType::Confidential);
     assert_eq!(application.access_token_ttl, "8h");
     assert_eq!(application.refresh_idle_ttl, "90d");
     assert!(application.allowed_services.is_none());
@@ -772,8 +773,18 @@ fn applications_validate_their_registration_and_prerequisites() {
         "display_name must be 1 to 128 bytes",
     );
     invalid(
-        &|config| app(config).client_secret_ref = String::new(),
+        &|config| app(config).client_secret_ref = Some(String::new()),
         "client_secret_ref is required",
+    );
+    invalid(
+        &|config| app(config).client_secret_ref = None,
+        "client_secret_ref is required",
+    );
+    invalid(
+        &|config| {
+            app(config).client_id_url = Some("https://runner.example.test/oauth/client.json".into())
+        },
+        "client_id_url is only allowed for public clients",
     );
     invalid(
         &|config| app(config).allowed_execution_contexts = vec!["unconfigured".into()],
@@ -807,7 +818,11 @@ fn applications_validate_their_registration_and_prerequisites() {
         "applications.bad:id has an invalid application ID",
     );
     // An unknown field or level is a parse error, never ignored.
-    for extra in ["scope = \"all\"", "connect = \"admin\""] {
+    for extra in [
+        "scope = \"all\"",
+        "connect = \"admin\"",
+        "client_type = \"unknown\"",
+    ] {
         let raw = format!(
             "[applications.example-runner]\ndisplay_name = \"Example Runner\"\n\
              client_secret_ref = \"env:SECRET\"\nredirect_uris = []\n\
@@ -828,7 +843,7 @@ fn applications_validate_access_key_types_and_reserved_ids() {
     assert!(
         config.applications["example-runner"]
             .access_key_types
-            .is_empty()
+            .is_none()
     );
     let key_type = access_key_config().access_key_types["inference"].clone();
     for index in 0..17 {
@@ -840,7 +855,7 @@ fn applications_validate_access_key_types_and_reserved_ids() {
         .applications
         .get_mut("example-runner")
         .unwrap()
-        .access_key_types = (0..16).map(|index| format!("type-{index}")).collect();
+        .access_key_types = Some((0..16).map(|index| format!("type-{index}")).collect());
     validate_broker_config(&config).unwrap();
     for types in [
         (0..17).map(|index| format!("type-{index}")).collect(),
@@ -852,7 +867,7 @@ fn applications_validate_access_key_types_and_reserved_ids() {
             .applications
             .get_mut("example-runner")
             .unwrap()
-            .access_key_types = types;
+            .access_key_types = Some(types);
         assert_contains(
             &validation_errors(validate_broker_config(&invalid)),
             "access_key_types must list at most 16 distinct configured access key types",
@@ -865,6 +880,173 @@ fn applications_validate_access_key_types_and_reserved_ids() {
     let errors = validation_errors(validate_broker_config(&config));
     assert_contains(&errors, "application IDs must not begin with aab_");
     assert!(!errors.iter().any(|error| error.contains("aab_reserved")));
+}
+
+fn installed_application_config() -> BrokerConfig {
+    let raw =
+        fs::read_to_string(workspace_root().join("agent-access-broker.production.sample.toml"))
+            .unwrap();
+    let raw = format!(
+        "{raw}\n[applications.example-editor]\n\
+         display_name = \"Example Editor\"\n\
+         client_type = \"public\"\n\
+         redirect_uris = [\"http://127.0.0.1/callback\", \"http://[::1]/callback\", \"http://localhost/callback\", \"https://editor.example/callback\"]\n\
+         connect = \"read_write\"\n\
+         allowed_execution_contexts = [\"default\"]\n"
+    );
+    parse_test_config(&raw).unwrap()
+}
+
+#[test]
+fn installed_applications_validate_fields_and_client_addresses() {
+    let mut config = installed_application_config();
+    config.browser_auth.public_origin = Some("https://broker.example.test".into());
+    config.mcp.public_url = Some("https://tools.example.test/mcp".into());
+    validate_broker_config(&config).unwrap();
+    let invalid = |change: &dyn Fn(&mut ApplicationConfig), expected: &str| {
+        let mut changed = config.clone();
+        change(changed.applications.get_mut("example-editor").unwrap());
+        assert_contains(
+            &validation_errors(validate_broker_config(&changed)),
+            expected,
+        );
+    };
+    invalid(
+        &|application| application.client_secret_ref = Some(String::new()),
+        "client_secret_ref is not allowed for public clients",
+    );
+    invalid(
+        &|application| application.access_key_types = Some(Vec::new()),
+        "access_key_types is not allowed for public clients",
+    );
+    invalid(
+        &|application| application.redirect_uris.clear(),
+        "redirect_uris must list 1 to 16 URIs",
+    );
+    invalid(
+        &|application| {
+            application.redirect_uris = (0..17)
+                .map(|index| format!("https://editor.example/callback/{index}"))
+                .collect()
+        },
+        "redirect_uris must list 1 to 16 URIs",
+    );
+    invalid(
+        &|application| {
+            application
+                .redirect_uris
+                .push(application.redirect_uris[0].clone())
+        },
+        "redirect_uris must not repeat a URI",
+    );
+    for redirect in [
+        "custom://callback",
+        "http://maker.example/callback",
+        "https://editor.example/callback#",
+        "https://@editor.example/callback",
+        "https://user:secret@editor.example/callback",
+        "https:///editor.example/callback",
+        "//editor.example/callback",
+        "http://127.1/callback",
+    ] {
+        invalid(
+            &|application| application.redirect_uris = vec![redirect.into()],
+            "redirect_uris entries must be local http or absolute https URIs",
+        );
+    }
+
+    let prefix = "https://editor.example/";
+    let boundary = format!("{prefix}{}", "x".repeat(512 - prefix.len()));
+    let too_long = format!("{boundary}x");
+    for address in [
+        "https://editor.example/oauth/client.json",
+        "https://editor.example:8443/oauth/client.json?variant=one",
+        "https://broker.example.test:8443/oauth/client.json",
+        &boundary,
+    ] {
+        let mut listed = config.clone();
+        listed
+            .applications
+            .get_mut("example-editor")
+            .unwrap()
+            .client_id_url = Some(address.into());
+        validate_broker_config(&listed).unwrap();
+    }
+    for address in [
+        "",
+        "http://editor.example/oauth/client.json",
+        "HTTPS://editor.example/oauth/client.json",
+        "https://editor.example/",
+        "https://editor.example/?variant=one",
+        "https://EDITOR.example/oauth/client.json",
+        "https://editor.example:443/oauth/client.json",
+        "https://editor.example/a/../oauth/client.json",
+        "https://editor.example/a/%2e%2e/oauth/client.json",
+        "https://editor.example\\oauth/client.json",
+        "https://editor.example/oauth/client.json#",
+        "https://@editor.example/oauth/client.json",
+        "https://user@editor.example/oauth/client.json",
+        "https://bad_host.example/oauth/client.json",
+        "https://127.0.0.1/oauth/client.json",
+        "https://[::1]/oauth/client.json",
+        "https://broker.example.test/oauth/client.json",
+        "https://tools.example.test/oauth/client.json",
+        &too_long,
+    ] {
+        invalid(
+            &|application| application.client_id_url = Some(address.into()),
+            "client_id_url must be a normalized HTTPS address",
+        );
+    }
+
+    let mut config = config;
+    let application = config.applications.get_mut("example-editor").unwrap();
+    application.client_id_url = Some("https://editor.example/oauth/client.json".into());
+    let mut duplicate = application.clone();
+    duplicate.connect = ApplicationConnectLevel::None;
+    config.applications.insert("other-editor".into(), duplicate);
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "client_id_url must be distinct across applications",
+    );
+}
+
+#[test]
+fn listed_installed_clients_resolve_only_their_configured_client_id() {
+    let mut config = installed_application_config();
+    let mut addressed = config.applications["example-editor"].clone();
+    let address = "https://assistant.example/oauth/client.json";
+    addressed.display_name = "Example Assistant".into();
+    addressed.client_id_url = Some(address.into());
+    addressed.connect = ApplicationConnectLevel::None;
+    config
+        .applications
+        .insert("example-assistant".into(), addressed);
+    validate_broker_config(&config).unwrap();
+    let listed = RegisteredApplications::load(&config, &[]).unwrap();
+    let editor = listed.resolve_client_id("example-editor").unwrap();
+    assert_eq!(editor.client_type(), ApplicationClientType::Public);
+    assert_eq!(editor.registration().client_id(), "example-editor");
+    let assistant = listed.resolve_client_id(address).unwrap();
+    assert_eq!(assistant.id(), "example-assistant");
+    assert_eq!(assistant.registration().client_id(), address);
+    assert!(assistant.terms().is_none());
+    for refused in [
+        "example-assistant",
+        "https://ASSISTANT.example/oauth/client.json",
+        "https://assistant.example:443/oauth/client.json",
+        "https://assistant.example/oauth/client.json?variant=one",
+        "https://other.example/oauth/client.json",
+    ] {
+        assert!(listed.resolve_client_id(refused).is_none(), "{refused}");
+    }
+    assert!(listed.authenticate("example-editor", "").is_none());
+    assert!(
+        listed
+            .authenticate("example-assistant", "example-secret")
+            .is_none()
+    );
+    assert!(listed.authenticate(address, "example-secret").is_none());
 }
 
 /// The production sample with one access key type and username settings.
@@ -1646,7 +1828,7 @@ fn application_client_secrets_follow_the_caller_credential_rules() {
         .applications
         .get_mut("example-runner")
         .unwrap()
-        .client_secret_ref = secret("one", "example-runner-client-secret-0123456789\n");
+        .client_secret_ref = Some(secret("one", "example-runner-client-secret-0123456789\n"));
     let loaded = RegisteredApplications::load(&config, &[]).unwrap();
     let application = loaded.get("example-runner").unwrap();
     assert_eq!(application.display_name(), "Example Runner");
@@ -1698,7 +1880,7 @@ fn application_client_secrets_follow_the_caller_credential_rules() {
     );
     let mut second = config.clone();
     let mut other = second.applications["example-runner"].clone();
-    other.client_secret_ref = secret("two", "example-runner-client-secret-0123456789");
+    other.client_secret_ref = Some(secret("two", "example-runner-client-secret-0123456789"));
     second.applications.insert("second-runner".into(), other);
     refused(&second, &[], "must be distinct");
     for (value, expected) in [
@@ -1717,7 +1899,7 @@ fn application_client_secrets_follow_the_caller_credential_rules() {
             .applications
             .get_mut("example-runner")
             .unwrap()
-            .client_secret_ref = secret("bad", value);
+            .client_secret_ref = Some(secret("bad", value));
         refused(&changed, &[], expected);
     }
     // Level none has no terms.

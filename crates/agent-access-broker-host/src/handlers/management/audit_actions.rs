@@ -27,6 +27,7 @@ pub(crate) const APPLICATIONS_TOKENS_RECONCILED: &str = "applications.tokens.rec
 pub(crate) const ACCOUNT_USERNAMES_ASSIGNED: &str = "account_usernames.assigned";
 /// A complete operation on the local peer-credential socket.
 pub(crate) const LOCAL_IDENTITY_TOKEN: &str = "local.identity_token";
+pub(crate) const APPLICATIONS_TOKEN_ATTEMPTED: &str = "applications.token.attempted";
 pub(crate) const APPLICATIONS_TOKEN_ISSUED: &str = "applications.token.issued";
 pub(crate) const APPLICATIONS_TOKEN_REFUSED: &str = "applications.token.refused";
 pub(crate) const APPLICATIONS_TOKEN_REVOKED: &str = "applications.token.revoked";
@@ -154,6 +155,7 @@ const NON_MANAGEMENT_ACTIONS: &[&str] = &[
     OAUTH_CONNECTIONS_CALLBACK,
     APPLICATIONS_AUTHORIZE_REFUSED,
     APPLICATIONS_TOKENS_RECONCILED,
+    APPLICATIONS_TOKEN_ATTEMPTED,
     APPLICATIONS_TOKEN_ISSUED,
     APPLICATIONS_TOKEN_REFUSED,
     APPLICATIONS_TOKEN_REVOKED,

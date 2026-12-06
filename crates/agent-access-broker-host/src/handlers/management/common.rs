@@ -73,6 +73,8 @@ pub(crate) struct ManagementEnvelope {
     principal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<Value>,
+    #[serde(skip)]
+    audit_target: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1186,6 +1188,7 @@ pub(crate) fn management_error_envelope(
         operation: operation.to_string(),
         principal: principal.to_string(),
         target,
+        audit_target: None,
         result: None,
         details: None,
         error: Some(agent_access_core::ErrorBody {
@@ -1211,6 +1214,7 @@ pub(crate) fn management_failure_envelope(
         operation: operation.to_string(),
         principal: context.identity.principal.clone(),
         target,
+        audit_target: None,
         result: None,
         details: None,
         error: Some(agent_access_core::ErrorBody {
@@ -1234,6 +1238,7 @@ pub(crate) fn management_success_envelope(
         operation: operation.to_string(),
         principal: context.identity.principal.clone(),
         target,
+        audit_target: None,
         result: Some(result),
         details: None,
         error: None,
@@ -1923,7 +1928,8 @@ async fn append_management_audit_with_details(
     } = context;
     let mut management = serde_json::Map::new();
     management.insert("operation".to_string(), json!(envelope.operation));
-    management.insert("target".to_string(), json!(envelope.target));
+    let audit_target = envelope.audit_target.as_ref().or(envelope.target.as_ref());
+    management.insert("target".to_string(), json!(audit_target));
     if let Some(details) = &envelope.details {
         management.insert("details".to_string(), details.clone());
     }
@@ -2280,6 +2286,16 @@ pub(super) async fn management_store_error_response(
     target: Option<Value>,
     error: agent_access_core::ManagedStoreError,
 ) -> axum::response::Response {
+    management_store_error_response_with_audit_target(context, operation, target, error, None).await
+}
+
+pub(super) async fn management_store_error_response_with_audit_target(
+    context: &ManagementContext,
+    operation: &str,
+    target: Option<Value>,
+    error: agent_access_core::ManagedStoreError,
+    audit_target: Option<Value>,
+) -> axum::response::Response {
     let reason_code = error.reason_code();
     let status = StatusCode::from_u16(reason_code.http_status())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -2343,6 +2359,7 @@ pub(super) async fn management_store_error_response(
         target,
     );
     envelope.details = category;
+    envelope.audit_target = audit_target;
     management_audited_response(context, status, envelope).await
 }
 
@@ -2556,6 +2573,7 @@ mod tests {
                     operation: "tokens.issue".into(),
                     principal: "alice".into(),
                     target: None,
+                    audit_target: None,
                     result: Some(json!({"token": "one-time-secret"})),
                     details: None,
                     error: None,

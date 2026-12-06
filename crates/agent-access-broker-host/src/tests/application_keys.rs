@@ -20,7 +20,8 @@ async fn key_apps() -> Apps {
                     self_service: false,
                 },
             );
-            config.applications.get_mut(APP).unwrap().access_key_types = vec!["inference".into()];
+            config.applications.get_mut(APP).unwrap().access_key_types =
+                Some(vec!["inference".into()]);
         },
     )
     .await;
@@ -62,7 +63,7 @@ async fn consent_lists_current_registered_types_without_gating_on_key_standing()
     packages.display_name = "Package downloads".into();
     config.access_key_types.insert("packages".into(), packages);
     config.applications.get_mut(APP).unwrap().access_key_types =
-        vec!["packages".into(), "inference".into()];
+        Some(vec!["packages".into(), "inference".into()]);
     apps.fixture._broker.reload_config(&config).await;
     apps.store()
         .set_account_username_setting(
@@ -438,6 +439,8 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
         .get_mut(APP)
         .unwrap()
         .access_key_types
+        .as_mut()
+        .unwrap()
         .extend((1..16).map(|index| format!("type-{index}")));
     apps.fixture._broker.reload_config(&valid).await;
     let generation = apps.fixture.state.current().generation;
@@ -449,18 +452,21 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
                 .get_mut(APP)
                 .unwrap()
                 .access_key_types
+                .as_mut()
+                .unwrap()
                 .push("type-16".into());
             config
         },
         {
             let mut config = valid.clone();
             config.applications.get_mut(APP).unwrap().access_key_types =
-                vec!["inference".into(), "inference".into()];
+                Some(vec!["inference".into(), "inference".into()]);
             config
         },
         {
             let mut config = valid.clone();
-            config.applications.get_mut(APP).unwrap().access_key_types = vec!["unknown".into()];
+            config.applications.get_mut(APP).unwrap().access_key_types =
+                Some(vec!["unknown".into()]);
             config
         },
         {

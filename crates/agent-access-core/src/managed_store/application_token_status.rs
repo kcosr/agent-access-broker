@@ -59,7 +59,10 @@ impl ManagedStore {
         let now = Utc::now();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
-        let registration = registration.filter(|current| current.application_id == application_id);
+        let registration = registration.filter(|current| {
+            current.application_id == application_id
+                && current.client_type == ApplicationClientType::Confidential
+        });
         let Some(terms) = registration.and_then(|current| current.terms.as_ref()) else {
             return Ok(ApplicationTokenStatus::Inactive);
         };
@@ -94,6 +97,7 @@ impl ManagedStore {
                    AND g.access_id = a.access_id
                  JOIN principals p ON p.principal_id = t.principal_id
                  WHERE t.token_hash = ?1 AND a.application_id = ?2
+                   AND g.rotates = 0 AND g.client_id_url IS NULL
                    AND a.enabled = 1 AND p.status = 'active')",
                     params![hash, application_id],
                     |row| row.get(0),

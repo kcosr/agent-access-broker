@@ -258,7 +258,7 @@ async fn openapi_gateway_application_keys_revalidate_full_state_and_limits_befor
                     }
                     "contexts" => app.allowed_execution_contexts = vec!["internal".into()],
                     "services" => app.allowed_services = Some(vec!["fake".into()]),
-                    "no_types" => app.access_key_types.clear(),
+                    "no_types" => app.access_key_types = None,
                     _ => unreachable!(),
                 }
                 fixture.broker.reload_config(&config).await;

@@ -679,6 +679,35 @@ fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
 }
 
 #[test]
+fn reconciliation_ends_confidential_credentials_when_the_client_type_changes() {
+    let (_temp, store, connection) = key_fixture();
+    let minted = identity::tools_key(&store, &connection);
+    assert!(identity::lookup(&store, &minted).is_ok());
+    let mut public = key_registration();
+    public.client_type = ApplicationClientType::Public;
+    public.terms.as_mut().unwrap().access_key_types.clear();
+    let reconciled = store
+        .reconcile_application_tokens(&registered(Some(public)))
+        .unwrap();
+    assert_eq!(
+        reconciled,
+        vec![ApplicationTokenReconciliation {
+            application_id: APP.into(),
+            reason: ApplicationTokenReconciliationReason::ClientChanged,
+            revoked_tokens: 2,
+        }]
+    );
+    let access = only_access(&store, "alice");
+    assert!(access.connected);
+    assert_eq!(access.live_token_count, 0);
+    assert!(matches!(
+        resolves(&store, &connection.token),
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+    assert!(stored_key(&store, &minted).revoked_at.is_some());
+}
+
+#[test]
 fn resolution_refuses_missing_connections_and_unavailable_registrations_without_reconciliation() {
     let (_temp, store, connection) = key_fixture();
     let minted = key(&store, &connection);

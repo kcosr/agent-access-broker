@@ -310,6 +310,8 @@ fn trusted_caller_value(caller: &TrustedCallerConfig) -> Value {
 fn application_value(application: &ApplicationConfig) -> Value {
     let ApplicationConfig {
         display_name,
+        client_type,
+        client_id_url,
         client_secret_ref,
         redirect_uris,
         connect,
@@ -321,7 +323,9 @@ fn application_value(application: &ApplicationConfig) -> Value {
     } = application;
     Fields::default()
         .put("display_name", display_name.as_str())
-        .put("client_secret_ref", client_secret_ref.as_str())
+        .put("client_type", client_type.as_str())
+        .opt("client_id_url", client_id_url.as_deref())
+        .opt("client_secret_ref", client_secret_ref.as_deref())
         .put("redirect_uris", strings(redirect_uris))
         .put("connect", connect.as_str())
         .put(
@@ -331,7 +335,7 @@ fn application_value(application: &ApplicationConfig) -> Value {
         .opt("allowed_services", allowed_services.as_deref().map(strings))
         .put("access_token_ttl", access_token_ttl.as_str())
         .put("refresh_idle_ttl", refresh_idle_ttl.as_str())
-        .put("access_key_types", strings(access_key_types))
+        .opt("access_key_types", access_key_types.as_deref().map(strings))
         .value()
 }
 
