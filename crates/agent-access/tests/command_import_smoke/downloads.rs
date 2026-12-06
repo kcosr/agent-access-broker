@@ -53,7 +53,7 @@ impl Downloads {
         let actions = ["report.download", "issue.create", "report.denied", "report.info"]
             .map(|action| {
                 let mut definition = json!({"name":action, "description":"Synthetic report.",
-                    "readOnly":action != "issue.create", "inputSchema":{"type":"object",
+                    "readOnly": !matches!(action, "issue.create" | "report.info"), "inputSchema":{"type":"object",
                         "properties":{"reportId":{"type":"string"}},
                         "required":["reportId"], "additionalProperties":false},
                     "outputSchema":{"type":"object", "properties":{"warnings":{"type":"array", "items":{"type":"string"}}}, "additionalProperties":false}});
@@ -359,12 +359,17 @@ async fn imported_downloads_cross_real_cli_http_and_stdio_boundaries() {
         mcp.request("initialize", json!({"protocolVersion":MCP_VERSION,"capabilities":{},"clientInfo":{"name":"command-download-smoke","version":"1"}})).await;
         mcp.notify("notifications/initialized", json!({}));
         let listing = mcp.request("tools/list", json!({})).await;
-        let tool = listing["result"]["tools"]
-            .as_array()
-            .unwrap()
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        let report_info = tools
+            .iter()
+            .find(|tool| tool["_meta"]["agent-access/action"] == "report.info")
+            .unwrap();
+        assert_eq!(report_info["annotations"], json!({"readOnlyHint": true}));
+        let tool = tools
             .iter()
             .find(|tool| tool["_meta"]["agent-access/action"] == "report.download")
             .unwrap();
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": true}));
         // The imported download advertises its receipt with the adapter's
         // metadata wrapper: computed integrity, open command metadata.
         let metadata = &tool["outputSchema"]["anyOf"][0]["properties"]["result"]["anyOf"][0];
@@ -419,12 +424,16 @@ async fn imported_downloads_cross_real_cli_http_and_stdio_boundaries() {
         no_payload(&stderr);
     }
 
-    assert!(
-        !mcp_tool_names(&fixture.base, &fixture.token)
-            .await
-            .iter()
-            .any(|name| name.contains("download") || name.contains("create"))
-    );
+    let tools = mcp_tools(&fixture.base, &fixture.token).await;
+    assert!(!tools.iter().any(|tool| {
+        let name = tool["name"].as_str().unwrap();
+        name.starts_with("ticketing_") && (name.contains("download") || name.contains("create"))
+    }));
+    let report_info = tools
+        .iter()
+        .find(|tool| tool["name"] == "ticketing_report_info")
+        .unwrap();
+    assert_eq!(report_info["annotations"], json!({"readOnlyHint": true}));
     for request in fixture.requests() {
         let parsed: Value = serde_json::from_str(&request).unwrap();
         assert_eq!(parsed["inputs"], json!({"reportId":"monthly"}));

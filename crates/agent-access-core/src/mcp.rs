@@ -540,9 +540,7 @@ fn helper_contracts(mode: ProjectionMode) -> Vec<Value> {
         json!({
             "name":name,"description":helper_description(name, description, mode),
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":required},
-            // Stdio callers may overwrite a local file through outputPath. Tool hints
-            // cover every supported argument combination, including that side effect.
-            "annotations":{"readOnlyHint":mode == ProjectionMode::Http,"destructiveHint":mode == ProjectionMode::Stdio,"idempotentHint":true,"openWorldHint":false}
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
         })
     }).collect()
 }
@@ -1112,10 +1110,7 @@ mod tests {
                 http["annotations"],
                 json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false})
             );
-            assert_eq!(
-                local["annotations"],
-                json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false})
-            );
+            assert_eq!(local["annotations"], http["annotations"]);
             let name = http["name"].as_str().unwrap();
             assert!(is_helper(name));
             if matches!(name, "services_list" | "actions_describe") {

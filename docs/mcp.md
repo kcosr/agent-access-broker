@@ -676,6 +676,19 @@ omitted to use effective broker authorization. An empty or ordering-only query
 can browse that boundary. Jira needs finite project narrowing or a caller filter;
 Confluence retains its page/blogpost type restriction even for all-space grants.
 
+The read-only hint describes a tool's effects on the Broker and the service
+behind it. Every action tool in `tools/list` publishes the Broker catalog's
+read-only classification as a Boolean `annotations.readOnlyHint` on both
+transports. For imported actions, this is the Read-only or Write-capable
+classification accepted by an administrator.
+
+The action tool's only annotation is `readOnlyHint`. The `actions_describe`
+helper returns the tool name and schemas in `mcpTool`. The hint is advisory,
+and the Broker continues to authorize each call under its current policy and
+identity restrictions.
+A client keeps the hints from its current tool list until it lists tools again
+or reconnects, so refresh the tool list after an action is reclassified as
+Write-capable.
 
 The following fixed Broker wire names accept flat JSON arguments, without the provider
 `inputs`/`requestFile` wrapper. They read broker metadata without changing
@@ -683,11 +696,11 @@ upstream state, and their successful object appears in `structuredContent` and,
 by default, as an identical JSON text copy. Local stdio helpers also accept
 optional absolute `outputPath`; when set, that object is saved as compact JSON
 with a trailing newline and the tool returns a file receipt instead.
-Because this can overwrite a local file, stdio helper tools
-advertise `readOnlyHint: false` and `destructiveHint: true` for their complete
-argument contract. HTTP helpers reject `outputPath` and retain
-`readOnlyHint: true` and `destructiveHint: false`. Both transports advertise
-idempotent helpers.
+All five helpers publish `readOnlyHint: true`, `destructiveHint: false`,
+`idempotentHint: true` and `openWorldHint: false` on both transports.
+On stdio, any successful tool call with `outputPath` writes its result to
+that local file, whatever the hint. A client that skips approval for read-only
+tools also skips the prompt for that local write.
 Use the client's exact exposed names when calling these capabilities. A client
 can rename, defer or filter helpers independently of the Broker's wire contract.
 
@@ -1323,7 +1336,7 @@ in-flight cancellation, no retries, and current per-request protocol discovery.
 Use the repository's build-service wrapper when available.
 
 Gmail’s eleven JSON actions are available through both MCP transports when granted.
-Read annotations come from the Gmail descriptor; account linking remains a browser
+Account linking remains a browser
 management operation. Mail is untrusted data. See [Gmail](providers-gmail.md).
 
 

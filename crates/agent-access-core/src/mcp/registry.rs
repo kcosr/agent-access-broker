@@ -265,6 +265,7 @@ impl ToolRegistry {
                     "name": name,
                     "description": description,
                     "inputSchema": input_schema(action, mode),
+                    "annotations": {"readOnlyHint": action.read_only},
                     "_meta": {
                         "agent-access/service": service.service,
                         "agent-access/action": action.action,
@@ -946,42 +947,64 @@ mod tests {
 
     #[test]
     fn projection_budget_counts_the_complete_serialized_array_and_readiness_is_infallible() {
-        let descriptor = descriptor();
+        use crate::imports::IMPORT_MAX_TOOLS;
+        use agent_access_provider::ActionResultSchemas;
+
+        let mut descriptor = descriptor();
+        descriptor.actions = (0..IMPORT_MAX_TOOLS)
+            .map(|index| {
+                let mut action = ActionDescriptor::new(
+                    format!("record.item{index}"),
+                    "Access one record.",
+                    json!({"type":"object","properties":{"id":{"type":"string"}}}),
+                )
+                .result_schemas(ActionResultSchemas::new(json!({
+                    "type":"object","properties":{"value":{"type":"string"}}
+                })));
+                action.read_only = index.is_multiple_of(2);
+                action
+            })
+            .collect();
         let catalog = catalog(&descriptor, true);
-        let view = McpView::Service("example".into());
-        let registry = ToolRegistry::build(
-            &catalog,
-            &view,
-            ProjectionMode::Stdio,
-            OutputSchemas::On,
-            STDIO_MAX_CATALOG_BYTES,
-        )
-        .unwrap();
-        let exact = serde_json::to_vec(&registry.definitions()).unwrap().len();
-        assert!(
-            ToolRegistry::build(
-                &catalog,
-                &view,
-                ProjectionMode::Stdio,
-                OutputSchemas::On,
-                exact
-            )
-            .is_ok()
-        );
-        assert!(
-            ToolRegistry::build(
-                &catalog,
-                &view,
-                ProjectionMode::Stdio,
-                OutputSchemas::On,
-                exact - 1
-            )
-            .is_err()
-        );
+        let mut scoped_bytes = 0;
+        for view in [McpView::Aggregate, McpView::Service("example".into())] {
+            for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
+                let build = |max_bytes| {
+                    ToolRegistry::build(&catalog, &view, mode, OutputSchemas::On, max_bytes)
+                };
+                let mut definitions = build(STDIO_MAX_CATALOG_BYTES).unwrap().definitions();
+                assert_eq!(definitions.len(), IMPORT_MAX_TOOLS + 5);
+                let exact = serde_json::to_vec(&definitions).unwrap().len();
+                for (tool, action) in definitions[5..].iter_mut().zip(&descriptor.actions) {
+                    assert_eq!(
+                        tool["annotations"],
+                        json!({"readOnlyHint": action.read_only}),
+                        "{mode:?} {view:?}: {}",
+                        action.action
+                    );
+                    tool.as_object_mut().unwrap().remove("annotations").unwrap();
+                }
+                let without_hints = serde_json::to_vec(&definitions).unwrap().len();
+                assert_eq!(exact - without_hints, IMPORT_MAX_TOOLS / 2 * (36 + 37));
+                assert!(build(exact).is_ok());
+                assert_eq!(
+                    build(exact - 1).unwrap_err().0,
+                    "catalog exceeds work limit"
+                );
+                if matches!(view, McpView::Service(_)) {
+                    scoped_bytes = scoped_bytes.max(exact);
+                }
+            }
+        }
         assert_eq!(
             evaluate_scoped_mcp_readiness(&descriptor, 1).issues[0].code,
             ScopedMcpIssueCode::ProjectionBudget
         );
+        assert_eq!(
+            evaluate_scoped_mcp_readiness(&descriptor, scoped_bytes - 1).issues[0].code,
+            ScopedMcpIssueCode::ProjectionBudget
+        );
+        assert!(evaluate_scoped_mcp_readiness(&descriptor, scoped_bytes).ready);
         assert!(evaluate_scoped_mcp_readiness(&descriptor, STDIO_MAX_CATALOG_BYTES).ready);
     }
 
