@@ -684,9 +684,11 @@ async fn remove_grant(
     access: String,
     grant: String,
 ) -> Response {
-    // Preflight uses the canonical UUIDs. Completion adds the principal
-    // resolved by the store from the access it changed.
-    let target = Some(json!({"accessId": access, "grantId": grant}));
+    let mut target = json!({"accessId": access, "grantId": grant});
+    if operation == ADMIN_APPLICATION_GRANTS_DELETE {
+        target["principal"] = json!(principal);
+    }
+    let target = Some(target);
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
     {

@@ -6,39 +6,12 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
-- **Listed MCP application sign-in requires managed-store migration `042_application_grants`.**
-  Listed installed applications obtain Broker tokens without a client
-  secret. Each sign-in creates a grant with rotating refresh tokens and a
-  60-second retry window. Each access holds up to 64 grants, and each grant
-  holds up to 16 live Broker tokens. Exchange at the grant limit ends the
-  least recently used grant, and minting at the token limit ends the oldest
-  live token of that grant. Lapsed grants count while their Broker tokens
-  are live. An installed client can revoke its own grants and tokens.
-  Eligible MCP endpoints advertise sign-in with a protected resource URL
-  on 401 responses, including service addresses and accepted MCP queries.
-  Authorization server metadata confirms issuer support, advertises `none`
-  for token and revocation authentication with installed applications, and
-  advertises client address support when an address is registered.
-  Authorization redirects carry the issuer in `iss` and authorization
-  requests accept up to 16 KiB of query parameters. Consent reads add
-  `clientType`, optional `clientId` and `returnTo` for installed applications.
-  The approval page shows where the browser will return. People and
-  administrators can view and remove individual installed-application
-  sign-ins in the portal. Access responses add `clientType` and `grants`,
-  and the admin CLI adds `application-access grants delete`. Removing the
-  last sign-in disconnects the application and preserves administrator restrictions.
-  Token and revocation requests without an `Authorization` header can now
-  return 400. Audit records include `applications.token.attempted`
-  before an installed application's exchange or refresh (503 if unavailable),
-  retries and token eviction on issuance, and grant IDs on removal,
-  revocation, eviction and reuse. Reconciliation records `client_changed`
-  when the registered client changes.
+- **Application sign-in requires managed-store migration `042_application_grants`.**
   Back up before startup with `auto_migrate = true` and upgrade the Broker,
-  CLI and portal together. Existing confidential refresh tokens and credentials
-  remain usable after migration. Rollback requires the matching pre-migration
-  database and executable. See [application access](docs/applications.md),
-  [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application),
-  [HTTP API](docs/http-api.md#application-access) and
+  CLI and portal together.
+  Token and revocation requests without an `Authorization` header can now
+  return 400. Rollback requires the matching pre-migration database,
+  configuration, keys and executable. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
 
 - **Gateway supplemental-action and compound scalar projection contracts.**
@@ -331,6 +304,14 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53), [#55](https://github.com/kcosr/agent-access-broker/pull/55))
 
 ### Added
+
+- **MCP sign-in for listed installed applications.** Register with
+  `client_type = "public"` and use `client_id_url` for applications that
+  present their own client address. Clients can discover sign-in from the
+  MCP endpoint. People and administrators can list and remove individual
+  sign-ins in the portal and API, and administrators can use the CLI. See
+  [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application) and
+  [application access](docs/applications.md#managing-access).
 
 - **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.

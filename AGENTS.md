@@ -423,9 +423,11 @@ With any `Authorization` header, authenticate as
 a confidential client before looking at the form. Without a header, validate
 the form and resolve the installed client before looking at any code or token.
 Keep token status confidential-only.
-Preserve RFC 6749 errors, including transport admission refusals. Use "grant"
-here for a sign-in under an application access, and "service grant" for
-policy authority. "Connection" means an outbound provider account.
+Return RFC 6749 JSON errors for every refusal on the token, revocation and
+introspection endpoints, including transport admission, rate and body limits
+before the handlers. Use "grant" here for a sign-in under an application
+access, and "service grant" for policy authority. "Connection" means an
+outbound provider account.
 
 Use one availability check on the admitted configuration for MCP sign-in.
 Require enabled HTTP MCP, an `Authorization` Bearer `broker_tokens` source,
@@ -598,18 +600,20 @@ It deletes an enabled, read/write row and keeps a restricted row,
 disconnected, for the next approval to reuse. Only an administrator's
 delete removes a restricted row, the person's own list shows connected rows
 only, and connecting or disconnecting never moves `version`.
-Single-sign-in removal changes only the specified grant while another counted
-grant remains. Require ownership of both the access and the grant within it.
+Single-sign-in removal accepts only a listed grant and changes only that
+grant while another counted grant remains. Require ownership of the access
+and the grant within it.
 Keep whole-access removal transactional across all stored grants, including
 lapsed grants. Use `check_ids` before any identifier enters audit or an error.
 Both grant removal routes take no `expectedVersion`. Personal grant removal
 requires the person's own browser session with CSRF. Administrator grant
 removal requires administrator write access. Run both under the management
 mutation owner with audit preflight and completion using `applications.grants.remove`
-and `admin.principals.application_access.grants.delete`. The preflight names
-the validated access and grant IDs. Completion adds the store-resolved
-principal and application ID, the number of ended credentials and the connection
-and removal outcomes. Keep the
+and `admin.principals.application_access.grants.delete`. Personal preflight
+and refusal targets name the validated access and grant IDs. Administrative
+targets also name the checked path principal. On completion use the
+store-resolved principal and application ID, the access and grant IDs, the
+number of ended credentials and the connection and removal outcomes. Keep the
 runtime catalog, OpenAPI, send and `application-access grants delete` in step
 with these routes.
 

@@ -1393,8 +1393,8 @@ impl ManagedStore {
         Ok((previous, row_removed))
     }
 
-    /// Ends an owned grant with its live credentials. Ending the last
-    /// counting grant disconnects the access and cancels its pending codes.
+    /// Ends a listed grant with its live credentials. Ending the last
+    /// listed grant disconnects the access and cancels its pending codes.
     pub fn remove_application_grant(
         &self,
         principal: &str,
@@ -1413,18 +1413,11 @@ impl ManagedStore {
         let observed_at = Utc::now();
         let now = normalized_timestamp(observed_at);
         let mut access = access_for_principal(&tx, principal, access_id, &now)?;
-        let owns_grant: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM application_grants WHERE grant_id = ?1 AND access_id = ?2)",
-                params![grant_id, access_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_unavailable)?;
-        if !owns_grant {
+        project_access_grants(&tx, &mut access, observed_at, &self.application_idle_ttls)?;
+        if !access.grants.iter().any(|grant| grant.grant_id == grant_id) {
             return Err(ManagedStoreError::ApplicationAccessNotFound);
         }
-        project_access_grants(&tx, &mut access, observed_at, &self.application_idle_ttls)?;
-        let disconnected = !access.grants.iter().any(|grant| grant.grant_id != grant_id);
+        let disconnected = access.grants.len() == 1;
         let (revoked_tokens, row_removed) = if disconnected {
             disconnect_access(&tx, &access, actor, &now)?
         } else {

@@ -218,12 +218,13 @@ in this document. The `issuer` matches `iss` on authorization returns and
 the issuer in MCP's protected resource documents. Token and revocation
 metadata include `none` while an installed application is listed.
 `client_id_metadata_document_supported: true` is present while a
-registration has `client_id_url`. A client without a configured ID may then
-send its registered client address. For listed applications the Broker uses
-the registered address and return addresses for validation. These capabilities
-follow the active configuration after reload. Introspection accepts only
-`client_secret_basic`. The MCP `broker` scope is published in the protected
-resource documents. Client registration is configured by the operator.
+registration has `client_id_url`. That registration accepts only the exact
+configured address as its client ID. The Broker validates requests against
+the configured client and return addresses without fetching the client
+address. These capabilities follow the active configuration after reload.
+Introspection accepts only `client_secret_basic`. The MCP `broker` scope is
+published in the protected resource documents. Client registration is
+configured by the operator.
 
 ### Authorization request
 
@@ -616,17 +617,18 @@ administrator enables it. Every actual settings change advances `version` once
 and ends the access's live Broker tokens. Its keys end only when the update
 disables the access. A change that alters nothing writes nothing.
 
-Removing one sign-in ends its refresh token, Broker tokens and any keys in
-the same transaction. The removal needs no `expectedVersion`. Removing the
-last sign-in disconnects the application and cancels outstanding codes. A
-whole-access removal ends every stored grant, including lapsed grants that
-are absent from the list. A confidential client's refresh-token revocation
+Removing a listed sign-in ends its refresh token, Broker tokens and any
+keys in the same transaction. The removal needs no `expectedVersion`.
+Removing the last listed sign-in disconnects the application, cancels
+outstanding codes and deletes any remaining lapsed grants. A whole-access
+removal ends every stored grant, including lapsed grants absent from the
+list. A confidential client's refresh-token revocation
 also disconnects the application if it ends the last grant. An installed
 application's own revocation or refresh-token reuse preserves outstanding
 codes and access settings, including when it ends the last grant.
 
-A disconnect by the person or by single-grant removal preserves an
-administrator's restrictions.
+A disconnect by the person, or by removing the last listed sign-in,
+preserves an administrator's restrictions.
 
 - the access leaves the person's list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
@@ -716,7 +718,7 @@ request receives the same 404 before any return to the client.
 | `applications.access.remove` | A person removes their own access. |
 | `applications.grants.remove` | A person removes one sign-in. Preflight records the validated `accessId` and `grantId`. Completion adds the store-resolved `principal` and `applicationId`, `revokedTokens`, `connected` and `accessRemoved`. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
-| `admin.principals.application_access.grants.delete` | An administrator removes one sign-in. The administrator is the actor. Preflight and completion record the same fields as personal single-sign-in removal. |
+| `admin.principals.application_access.grants.delete` | An administrator removes one sign-in. The administrator is the actor. Preflight and refusal targets carry the validated path `principal`, `accessId` and `grantId`. Completion uses the same store-resolved fields as personal removal. |
 
 Records name the application ID when known and use `clientId` for a validated
 client address. Client secrets, codes, PKCE verifiers, authorization request

@@ -443,10 +443,11 @@ trusted caller. For workspaces with opt-in proxy-attested identity, follow
    load error on the other machine. Use the address in the bar. Share it
    only with the client where you started the sign-in.
 
-The client uses your existing service permissions. A **Read-only** sign-in
-permits only read actions. A service-specific address selects the tools shown
-in that connection. The application's configured service limits and your
-permissions determine where its tokens can be used. See
+The client uses your existing service permissions. When the application's
+access is **Read-only**, its sign-ins can use only read actions. A
+service-specific address selects the tools shown in that connection. The
+application's configured service limits and your permissions determine where
+its tokens can be used. See
 [MCP sign-in setup](mcp.md#sign-in-with-a-listed-application).
 
 ## Connect Git

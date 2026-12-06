@@ -312,7 +312,10 @@ export function ConsentCard({
             ]}
           />
           {installed ? (
-            <p className="pt-prose">An administrator sets this access level. You can remove this sign-in under Applications in your account settings.</p>
+            <>
+              <p className="pt-prose">An administrator sets this access level. You can remove this sign-in under Applications in your account settings.</p>
+              <p className="pt-prose">Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.</p>
+            </>
           ) : (
             <>
               <p className="pt-prose">Its access keys can use these types when your account is eligible. An administrator can change the types.</p>
@@ -326,9 +329,6 @@ export function ConsentCard({
           <KeyValue items={[{ label: "Application", value: name }, ...returnDetails, signedInAs]} />
         </>
       )}
-      {installed ? (
-        <p className="pt-prose">Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.</p>
-      ) : null}
       <FormError error={error} />
       {leaving ? (
         <p className="pt-prose" role="status">

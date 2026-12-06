@@ -176,6 +176,26 @@ describe("the approval page", () => {
     expect(markup).not.toMatch(/Access key types|private\/callback|fixture-code|fixture-state/);
   });
 
+  test("keeps the installed application's addresses on the cannot-connect page without the approval caution", () => {
+    const denied = card({
+      request: {
+        ...request,
+        applicationName: "Example Editor",
+        clientType: "public",
+        clientId: "https://editor.example.test/oauth/client.json",
+        returnTo: { kind: "address", host: "return.example.test" },
+        canConnect: false,
+        denialReason: "access_disabled"
+      },
+      denial: "access_disabled"
+    });
+    expect(denied).toContain(">You can’t connect Example Editor</h1>");
+    expect(denied).toContain("<dt>Browser returns</dt><dd>return.example.test</dd>");
+    expect(denied).toMatch(/<dt>Client address<\/dt><dd>.*https:\/\/editor\.example\.test\/oauth\/client\.json/);
+    expect(denied).toContain("Return to Example Editor</");
+    expect(denied).not.toContain("Approve only if");
+  });
+
   test("the approval names current key types in server order and explains eligibility", () => {
     const markup = card({ request: { ...request, accessKeyTypes: [
       { id: "packages", displayName: "Package downloads" },
@@ -319,8 +339,20 @@ describe("application access", () => {
 
   test("the confirmation identifies which sign-in and its resource when there is one", () => {
     const grant = installed.grants[0]!;
-    expect(applicationGrantRemovalBody(installed, grant)).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
-    expect(applicationGrantRemovalBody(access, access.grants[0]!)).toBe("Remove this sign-in for Example Runner? Its tokens stop working immediately.");
+    const unscoped = { ...grant, resource: undefined };
+    expect(applicationGrantRemovalBody({ ...installed, readOnly: true }, grant)).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
+    const withUnscopedSignIn = { ...installed, grants: [unscoped, installed.grants[1]!] };
+    expect(applicationGrantRemovalBody(withUnscopedSignIn, unscoped)).toBe("Remove this sign-in for Example Editor? Its tokens stop working immediately.");
+  });
+
+  test("removing the last listed sign-in explains disconnection and any restriction that remains", () => {
+    const grant = installed.grants[0]!;
+    const lastSignInAccess = { ...installed, grants: [grant] };
+    const disconnect = "Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately. Removing this last sign-in disconnects the application.";
+    const restriction = "The restriction an administrator set stays in place if you connect it again.";
+    expect(applicationGrantRemovalBody(lastSignInAccess, grant)).toBe(disconnect);
+    expect(applicationGrantRemovalBody({ ...lastSignInAccess, readOnly: true }, grant)).toBe(`${disconnect} ${restriction}`);
+    expect(applicationGrantRemovalBody({ ...lastSignInAccess, enabled: false }, grant)).toBe(`${disconnect} ${restriction}`);
   });
 
   describe("the administrator's access path row", () => {

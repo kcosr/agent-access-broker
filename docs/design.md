@@ -1767,10 +1767,11 @@ The token, revocation and introspection endpoints answer RFC 6749 JSON. A
 response layer outside transport admission rewrites other refusals on those
 paths, so rate limits and body limits keep the same contract. Transport
 admission classes all three paths as authentication requests, so an unrelated
-Broker token or session never exempts them from the source budget. Connecting is independent
-of self-service and of the agent-token issuance policy; the personal routes use
-a management access that requires only a browser session or `user_manage`
-token.
+Broker token or session never exempts them from the source budget. Connecting
+is independent of self-service and agent-token issuance policy. A person can
+list or disconnect an entire application access using a browser session or
+`user_manage` token. Consent and personal removal of one sign-in require a
+signed-in browser session, with CSRF protection on writes.
 
 ## Usernames and access keys
 

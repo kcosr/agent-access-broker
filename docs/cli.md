@@ -878,8 +878,22 @@ a stale version with `version_conflict`. Auditors may list access.
 Changes require the administrator role, and a person connects an application
 by approving it in their browser. See [application access](http-api.md#application-access).
 
-For generic `send`, use `admin.principals.application_access.grants.delete`
-with path parameters `principal`, `access` and `grant`.
+For generic `send`, pass a request like the following to `send --request-file`
+with the principal, access and sign-in IDs you want to address.
+
+```json
+{
+  "version": "agent-access.send.v2",
+  "kind": "http",
+  "method": "DELETE",
+  "route": "/v1/admin/principals/{principal}/application-access/{access}/grants/{grant}",
+  "pathParams": {
+    "principal": "example-user",
+    "access": "11111111-2222-4333-8444-555555555555",
+    "grant": "66666666-7777-4888-8999-000000000000"
+  }
+}
+```
 
 [Usernames and access keys](http-api.md#usernames-and-access-keys)
 have three command groups:

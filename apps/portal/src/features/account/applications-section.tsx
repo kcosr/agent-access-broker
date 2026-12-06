@@ -7,7 +7,7 @@ import { ApiError, brokerApi } from "../../api";
 import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { useApplicationsRegistered, useOwnApplicationAccess } from "../../data/queries";
-import { applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState, applicationGrantRemovalBody } from "../../lib/applications";
+import { APPLICATION_ACCESS_RESTRICTION_NOTICE, applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState, applicationGrantRemovalBody } from "../../lib/applications";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
@@ -28,7 +28,7 @@ export function ApplicationsSection() {
     const name = applicationAccessName(item);
     confirm({
       title: "Remove application?",
-      body: `Remove ${name}? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.${applicationAccessRestricted(item) ? " The restriction an administrator set stays in place if you connect it again." : ""}`,
+      body: `Remove ${name}? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.${applicationAccessRestricted(item) ? ` ${APPLICATION_ACCESS_RESTRICTION_NOTICE}` : ""}`,
       confirmLabel: "Remove application",
       onConfirm: async () => {
         try {

@@ -116,9 +116,14 @@ export function liveTokenSummary(count: number) {
   return `${count} live ${count === 1 ? "token" : "tokens"}`;
 }
 
+export const APPLICATION_ACCESS_RESTRICTION_NOTICE = "The restriction an administrator set stays in place if you connect it again.";
+
 export function applicationGrantRemovalBody(access: ApplicationAccess, grant: ApplicationGrant) {
   const resource = grant.resource ? ` at ${grant.resource}` : "";
-  return `Remove this sign-in for ${applicationAccessName(access)}${resource}? Its tokens stop working immediately.`;
+  const body = `Remove this sign-in for ${applicationAccessName(access)}${resource}? Its tokens stop working immediately.`;
+  if (access.grants.length !== 1) return body;
+  const restriction = applicationAccessRestricted(access) ? ` ${APPLICATION_ACCESS_RESTRICTION_NOTICE}` : "";
+  return `${body} Removing this last sign-in disconnects the application.${restriction}`;
 }
 
 /** An administrator restricted this access; the restriction outlasts a disconnect. */

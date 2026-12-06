@@ -4319,8 +4319,9 @@ for its active checks and unavailable outcomes.
 The routes are available independently of self-service. A browser session or
 `user_manage` token can list or remove an entire application access. Consent
 and single-sign-in removal require a signed-in browser session. The catalog
-lists the routes with `account_management` access. Cookie-authenticated
-writes need the CSRF header. Responses use the management envelope.
+lists the routes with `account_management` access while at least one
+application is registered. Cookie-authenticated writes need the CSRF header.
+Responses use the management envelope.
 
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
@@ -4444,22 +4445,24 @@ refused with 403 `management_denied` on that route. The administrative
 route requires administrator write access. Auditors can list sign-ins.
 Neither removal takes an `expectedVersion`.
 Use canonical lowercase UUIDs for `accessId` and `grantId`. An invalid ID
-returns 400 `input_invalid` without echoing the value. An unknown access or
-grant, or a grant belonging to a different person or access, returns 404
-`application_access_not_found`.
+returns 400 `input_invalid` without echoing the value. An unknown access, a
+grant absent from the list, or a grant belonging to a different person or
+access returns 404 `application_access_not_found`.
 
 Removal ends the grant's refresh token, Broker tokens and application keys
-in one transaction. Removing the last counted grant disconnects the access
-and cancels outstanding codes. A restricted access retains its ID, settings
-and version. An unrestricted access is deleted. Successful calls return
+in one transaction. Removing the last listed grant disconnects the access,
+cancels outstanding codes and deletes any remaining lapsed grants. A
+restricted access retains its ID, settings and version. An unrestricted
+access is deleted. Successful calls return
 `{removed: true}` in the management envelope.
 
 Audit preflight and completion use `applications.grants.remove` or
 `admin.principals.application_access.grants.delete`, with the signed-in
-person or administrator as actor. The preflight names the validated
-`accessId` and `grantId`. Completion also records the store-resolved
-`principal` and `applicationId`, `revokedTokens`, `connected` and
-`accessRemoved`.
+person or administrator as actor. Personal preflight and refusal targets
+carry the validated `accessId` and `grantId`. Administrative targets also
+carry the checked path `principal`. Completion records the store-resolved
+`principal` and `applicationId`, the access and grant IDs, `revokedTokens`,
+`connected` and `accessRemoved`.
 
 ## Access key resolution
 

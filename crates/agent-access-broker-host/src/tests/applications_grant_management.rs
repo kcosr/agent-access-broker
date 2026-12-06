@@ -90,6 +90,7 @@ fn grant_removal_audit(apps: &Apps, operation: &str) -> Vec<Value> {
 fn assert_removal_audit(
     records: &[Value],
     actor: &str,
+    target_principal: Option<&str>,
     application_id: &str,
     removed: &StoredGrant,
     revoked_tokens: u64,
@@ -106,7 +107,14 @@ fn assert_removal_audit(
         assert_eq!(target["accessId"], removed.access_id);
         assert_eq!(target["grantId"], removed.id);
     }
-    assert!(preflight["providerAudit"]["management"]["target"]["principal"].is_null());
+    let mut expected_preflight = json!({"accessId": removed.access_id, "grantId": removed.id});
+    if let Some(principal) = target_principal {
+        expected_preflight["principal"] = json!(principal);
+    }
+    assert_eq!(
+        preflight["providerAudit"]["management"]["target"],
+        expected_preflight
+    );
     let target = &completion["providerAudit"]["management"]["target"];
     assert_eq!(target["principal"], "alice");
     assert_eq!(target["applicationId"], application_id);
@@ -190,8 +198,8 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
         assert!(application_grant_ids(&apps, EDITOR).is_empty());
         let records = grant_removal_audit(&apps, OWN_REMOVE);
         assert_eq!(records.len(), 4);
-        assert_removal_audit(&records[..2], "alice", EDITOR, &first_grant, 2);
-        assert_removal_audit(&records[2..], "alice", EDITOR, &second_grant, 2);
+        assert_removal_audit(&records[..2], "alice", None, EDITOR, &first_grant, 2);
+        assert_removal_audit(&records[2..], "alice", None, EDITOR, &second_grant, 2);
 
         let admin = apps.admin_access().await;
         if restricted {
@@ -455,7 +463,7 @@ async fn auditors_can_list_sign_ins_but_only_administrators_can_remove_them() {
         .into_iter()
         .filter(|record| record["decision"] == "allow")
         .collect();
-    assert_removal_audit(&records, "admin", EDITOR, &removed, 1);
+    assert_removal_audit(&records, "admin", Some("alice"), EDITOR, &removed, 1);
 }
 
 #[tokio::test]
@@ -463,9 +471,10 @@ async fn grant_removal_refuses_broker_secrets_as_ids_before_building_an_audit_ta
     let apps = installed_apps().await;
     let token = sign_in(&apps, EDITOR, None).await;
     let grant = issued_grant(&apps, &token);
-    let supplied = credential(&token);
+    let supplied = "aab_example_pasted_value";
     let traces = install_trace_capture().start();
     let admin_access = admin_access_path("alice");
+    let mut refusals = Vec::new();
     for (access_id, grant_id) in [
         (supplied, grant.id.as_str()),
         (grant.access_id.as_str(), supplied),
@@ -481,16 +490,29 @@ async fn grant_removal_refuses_broker_secrets_as_ids_before_building_an_audit_ta
                 None,
             ))
             .await;
-        for (status, body) in [personal, admin] {
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(body["reasonCode"], "input_invalid");
-            assert!(body["target"].is_null());
-            assert!(!body.to_string().contains(supplied));
-        }
+        refusals.extend([personal, admin]);
     }
-    for operation in [OWN_REMOVE, ADMIN_REMOVE] {
+    let admin_principal_route =
+        grant_path(&admin_access_path(supplied), &grant.access_id, &grant.id);
+    refusals.push(
+        traces
+            .run(apps.bearer(
+                Method::DELETE,
+                &apps.fixture.admin_token,
+                &admin_principal_route,
+                None,
+            ))
+            .await,
+    );
+    for (status, body) in refusals {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["reasonCode"], "input_invalid");
+        assert!(body["target"].is_null());
+        assert!(!body.to_string().contains(supplied));
+    }
+    for (operation, expected) in [(OWN_REMOVE, 2), (ADMIN_REMOVE, 3)] {
         let records = grant_removal_audit(&apps, operation);
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), expected);
         for record in records {
             assert_eq!(record["decision"], "deny");
             let audit = &record["providerAudit"]["management"];
@@ -500,26 +522,82 @@ async fn grant_removal_refuses_broker_secrets_as_ids_before_building_an_audit_ta
     }
     assert!(!read_audit_text(&apps.fixture.audit_path).contains(supplied));
     assert!(!json!(traces.take_events()).to_string().contains(supplied));
-    assert_eq!(apps.invoke(supplied).await, StatusCode::OK);
+    assert_eq!(apps.invoke(credential(&token)).await, StatusCode::OK);
 }
 
 #[tokio::test]
-async fn admin_grant_removal_keeps_unresolved_principal_values_out_of_audit() {
+async fn refused_admin_grant_removal_audits_the_checked_path_principal() {
     let apps = installed_apps().await;
     let token = sign_in(&apps, EDITOR, None).await;
     let grant = issued_grant(&apps, &token);
-    let supplied = refresh_token(&token);
-    let route = grant_path(&admin_access_path(supplied), &grant.access_id, &grant.id);
-    let traces = install_trace_capture().start();
-    let (status, body) = traces
-        .run(apps.bearer(Method::DELETE, &apps.fixture.admin_token, &route, None))
+    let principal = "example-unregistered-person";
+    let route = grant_path(&admin_access_path(principal), &grant.access_id, &grant.id);
+    let (status, body) = apps
+        .bearer(Method::DELETE, &apps.fixture.admin_token, &route, None)
         .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["reasonCode"], "application_access_not_found");
-    assert!(!body.to_string().contains(supplied));
-    assert!(!read_audit_text(&apps.fixture.audit_path).contains(supplied));
-    assert!(!json!(traces.take_events()).to_string().contains(supplied));
+    assert_grant_not_found(status, body);
+
+    let records = grant_removal_audit(&apps, ADMIN_REMOVE);
+    let [preflight, refusal] = records.as_slice() else {
+        panic!("the refused removal must have a preflight and a refusal record");
+    };
+    assert_eq!(
+        preflight["providerAudit"]["management"]["phase"],
+        "preflight"
+    );
+    assert_eq!(refusal["decision"], "deny");
+    assert_eq!(preflight["brokerRequestId"], refusal["brokerRequestId"]);
+    let target = json!({"principal": principal, "accessId": grant.access_id, "grantId": grant.id});
+    for record in [preflight, refusal] {
+        assert_eq!(record["principal"], "admin");
+        assert_eq!(record["providerAudit"]["management"]["target"], target);
+    }
     assert_eq!(apps.invoke(credential(&token)).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn neither_grant_removal_route_disconnects_a_hidden_lapsed_grant() {
+    let apps = installed_apps_with(|config| {
+        config
+            .applications
+            .get_mut(EDITOR)
+            .unwrap()
+            .refresh_idle_ttl = "1h".into();
+    })
+    .await;
+    let old = sign_in(&apps, EDITOR, None).await;
+    let hidden = issued_grant(&apps, &old);
+    let pending_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
+    age_grant(&apps, &hidden.id);
+    expire_broker_token(&apps, &old, 1);
+
+    assert_eq!(personal_access(&apps).await, json!([]));
+    let admin = apps.admin_access().await;
+    let access = access_for(&admin, EDITOR);
+    assert_eq!(access["connected"], false);
+    assert_eq!(access["grants"], json!([]));
+    let hidden_ids = BTreeSet::from([hidden.id.clone()]);
+    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+
+    let (status, body) = remove_own_grant(
+        &apps,
+        &grant_path(OWN_ACCESS, &hidden.access_id, &hidden.id),
+    )
+    .await;
+    assert_grant_not_found(status, body);
+    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+
+    let route = grant_path(&admin_access_path("alice"), &hidden.access_id, &hidden.id);
+    let (status, body) = apps
+        .bearer(Method::DELETE, &apps.fixture.admin_token, &route, None)
+        .await;
+    assert_grant_not_found(status, body);
+    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+
+    let (status, minted) = exchange(&apps, EDITOR, &pending_code, VERIFIER, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(issued_grant(&apps, &minted).access_id, hidden.access_id);
+    assert_eq!(apps.invoke(credential(&minted)).await, StatusCode::OK);
 }
 
 #[tokio::test]

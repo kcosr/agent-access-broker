@@ -2812,12 +2812,13 @@ within the registration limits and the person's service grants. Use
 beside a sign-in to end it.
 See [per-person application controls](administrator-guide.md#review-application-access).
 
-An installed application's access holds up to 64 grants, each with up to 16
-live Broker tokens. A new exchange at the grant limit ends the least
-recently used grant. A mint at the token limit ends the grant's oldest live
-token. A grant past the active `refresh_idle_ttl` cannot renew. It remains
-listed and counts while one of its Broker tokens is live. Retention can
-remove it once all those tokens end. See [limits and retention](applications.md#limits-and-retention).
+An installed application's access holds up to 64 sign-ins, each with up to
+16 live Broker tokens. A new exchange at the sign-in limit ends the least
+recently used sign-in. A mint at the token limit ends that sign-in's oldest
+live token. A sign-in past the active `refresh_idle_ttl` cannot renew. It
+remains listed and counts while one of its Broker tokens is live. Retention
+can remove it once all those tokens end. See
+[limits and retention](applications.md#limits-and-retention).
 
 ### Configure confidential clients
 
@@ -2850,7 +2851,7 @@ remove it once all those tokens end. See [limits and retention](applications.md#
   preserve keys, and forwarded-key requests use the current limits. Changes
   to access key types preserve keys too. Resolution uses the current eligible
   types and deadlines. Changing `client_type` or `client_id_url` ends the
-  affected grants' credentials and records `client_changed`. Those grants
+  affected sign-ins' credentials and records `client_changed`. Those sign-ins
   cannot refresh under the changed registration. The person signs in again.
   Each reload or startup that ended credentials writes one
   `applications.tokens.reconciled` audit record per application and reason.
