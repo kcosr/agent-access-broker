@@ -980,7 +980,14 @@ mod tests {
                 let mut definitions = build(STDIO_MAX_CATALOG_BYTES).unwrap().definitions();
                 assert_eq!(definitions.len(), IMPORT_MAX_TOOLS + 5);
                 let exact = serde_json::to_vec(&definitions).unwrap().len();
-                for tool in &mut definitions[5..] {
+                for (tool, action) in definitions[5..].iter_mut().zip(&descriptor.actions) {
+                    let read_only_hint = mode == ProjectionMode::Http && action.read_only;
+                    assert_eq!(
+                        tool["annotations"],
+                        json!({"readOnlyHint": read_only_hint}),
+                        "{mode:?} {view:?}: {}",
+                        action.action
+                    );
                     tool.as_object_mut().unwrap().remove("annotations").unwrap();
                 }
                 let without_hints = serde_json::to_vec(&definitions).unwrap().len();
@@ -998,6 +1005,10 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            evaluate_scoped_mcp_readiness(&descriptor, 1).issues[0].code,
+            ScopedMcpIssueCode::ProjectionBudget
+        );
         assert_eq!(
             evaluate_scoped_mcp_readiness(&descriptor, scoped_bytes - 1).issues[0].code,
             ScopedMcpIssueCode::ProjectionBudget

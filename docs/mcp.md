@@ -688,6 +688,9 @@ The action tool's only annotation is `readOnlyHint`. The `actions_describe`
 helper returns the tool name and schemas in `mcpTool`. The hint is advisory,
 and the Broker continues to authorize each call under its current policy and
 identity restrictions.
+A client keeps the hints from its current tool list until it lists tools again
+or reconnects, so refresh the tool list after an action is reclassified as
+Write-capable.
 
 The following fixed Broker wire names accept flat JSON arguments, without the provider
 `inputs`/`requestFile` wrapper. They read broker metadata without changing
