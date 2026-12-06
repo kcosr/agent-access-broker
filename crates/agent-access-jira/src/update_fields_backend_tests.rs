@@ -450,6 +450,10 @@ async fn issue_update_extended_refusals_filter_field_ids_and_keep_receipts_unset
             assert_eq!(error.upstream_status, Some(status));
         }
         assert!(error.result.is_none());
+        assert_eq!(
+            error.object_ids.as_deref(),
+            Some(&json!({"issueId": ISSUE_ID, "issueKey": "PROJ-1"}))
+        );
         assert_eq!(error.message.contains(FIELD_ID), has_fields, "{error:?}");
         assert!(!error.message.contains(OTHER_FIELD_ID), "{error:?}");
         assert!(!error.message.contains("assignee"), "{error:?}");
@@ -470,26 +474,47 @@ async fn issue_update_extended_refusals_filter_field_ids_and_keep_receipts_unset
 
 #[tokio::test]
 async fn issue_update_accepted_write_with_failed_readback_keeps_safe_receipt_and_audit() {
-    let fixture = Fixture::new(ResponseTemplate::new(204)).await;
-    Mock::given(method("GET"))
-        .and(path(ISSUE_ROUTE))
-        .respond_with(ResponseTemplate::new(403).set_body_string(SENTINEL))
-        .with_priority(1)
-        .mount(&fixture.api)
-        .await;
-    let error = fixture
-        .invoke(custom_inputs(json!(SENTINEL)))
-        .await
-        .unwrap_err();
-    assert_eq!(error.reason_code(), ReasonCode::UpstreamForbidden);
-    assert!(!format!("{error:?}").contains(SENTINEL));
-    let receipt = error.result.unwrap();
-    assert_eq!(receipt["mutationStatus"], "applied_unverified");
-    assert_eq!(receipt["verificationStage"], "post_update_readback");
-    assert_eq!(
-        receipt["safeLocators"],
-        json!({"issueId": ISSUE_ID, "issueKey": "PROJ-1"})
-    );
-    assert!(error.audit.unwrap().to_string().contains(FIELD_ID));
-    assert_eq!(fixture.requests().await.len(), 3);
+    for (readback, reason, upstream_failure) in [
+        (
+            ResponseTemplate::new(403).set_body_string(SENTINEL),
+            ReasonCode::UpstreamForbidden,
+            Some("forbidden"),
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": ISSUE_ID, "key": "PROJ-2", "fields": {
+                    "project": {"key": "PROJ"}, "summary": SENTINEL,
+                },
+            })),
+            ReasonCode::ScopeUnresolved,
+            None,
+        ),
+    ] {
+        let fixture = Fixture::new(ResponseTemplate::new(204)).await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE_ROUTE))
+            .respond_with(readback)
+            .with_priority(1)
+            .mount(&fixture.api)
+            .await;
+        let error = fixture
+            .invoke(custom_inputs(json!(SENTINEL)))
+            .await
+            .unwrap_err();
+        let locators = json!({"issueId": ISSUE_ID, "issueKey": "PROJ-1"});
+        assert_eq!(error.reason_code(), reason);
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        let receipt = error.result.unwrap();
+        assert_eq!(receipt["mutationStatus"], "applied_unverified");
+        assert_eq!(receipt["verificationStage"], "post_update_readback");
+        assert_eq!(receipt["safeLocators"], locators);
+        assert_eq!(error.object_ids.as_deref(), Some(&locators));
+        assert_eq!(error.upstream_status, Some(204));
+        assert!(error.upstream_duration_ms.is_some());
+        let audit = error.audit.unwrap();
+        assert_eq!(audit["failurePhase"], "post_update_readback");
+        assert_eq!(audit["upstreamFailure"].as_str(), upstream_failure);
+        assert_eq!(audit["customFieldIds"], json!([FIELD_ID]));
+        assert_eq!(fixture.requests().await.len(), 3);
+    }
 }

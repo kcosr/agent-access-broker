@@ -2383,7 +2383,7 @@ impl HttpJiraBackend {
             }
             return Err(JiraBackendError::Validation {
                 status,
-                message: create_fields::create_validation_message(&value, &body["fields"]),
+                message: create_fields::create_validation_message(&value),
                 body_malformed: false,
             });
         }

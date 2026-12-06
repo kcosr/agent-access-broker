@@ -1822,12 +1822,11 @@ the selected credential mode. See [comment reads](providers-jira.md#reading-comm
 
 For an Epic/child/dependency workflow, create the Epic with `jira issue create`,
 create already-parented child issues with `jira issue child create`, then link
-dependencies with `jira issue dependency add`. These are separate calls; the
-broker does not roll back earlier Jira mutations if a later call fails. This
-works only when the Epic and child issue types accept the narrow create fields;
-issue types requiring additional custom fields are unsupported by these create
-commands. Raw field passthrough is not available. To attach an existing issue to the
-Epic instead of creating a new child, use `jira issue parent set <issue> --parent <epic>`.
+dependencies with `jira issue dependency add`. Each successful call applies
+independently. `jira issue create` accepts standard and approved custom fields for
+the Epic. Choose a child issue type that accepts the basic fields supported
+by `jira issue child create`. To attach an existing issue to the Epic, use
+`jira issue parent set <issue> --parent <epic>`.
 
 Use `jira issue update` to submit several fields in one Jira edit. Set
 standard fields with the create flags. Use `--clear-assignee`,

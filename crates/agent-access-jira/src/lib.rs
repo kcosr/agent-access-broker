@@ -1919,19 +1919,23 @@ impl JiraProvider {
                     credential,
                 )
                 .await
-                .map_err(|error| write.failed(error))?;
-            after_accepted_write("post_update_readback", write.locators(), async {
+                .map_err(|error| write.failed(error).with_object_ids(write.locators()))?;
+            let phase = "post_update_readback";
+            let mut upstream_duration_ms =
+                metadata_response.duration_ms + update_response.duration_ms;
+            let readback_started = Instant::now();
+            after_accepted_write(phase, write.locators(), async {
                 let readback_response = self
                     .backend
                     .issue(&metadata.id, credential)
                     .await
                     .map_err(|error| {
+                        upstream_duration_ms += elapsed_ms(readback_started);
                         let upstream_failure = sanitized_backend_reason(&error);
-                        jira_backend_error(error).with_audit(json!({
-                            "failurePhase": "post_update_readback",
-                            "upstreamFailure": upstream_failure,
-                        }))
+                        jira_backend_error(error)
+                            .with_audit(json!({"upstreamFailure": upstream_failure}))
                     })?;
+                upstream_duration_ms += readback_response.duration_ms;
                 let issue = readback_response.value;
                 if !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project {
                     return Err(ProviderError::error(
@@ -1958,17 +1962,16 @@ impl JiraProvider {
                 enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
                 Ok(ProviderResult::new(result)
                     .with_presentation_recovery_receipt(MutationReceipt::applied())
-                    .with_upstream(
-                        Some(update_response.status),
-                        Some(
-                            metadata_response.duration_ms
-                                + update_response.duration_ms
-                                + readback_response.duration_ms,
-                        ),
-                    )
+                    .with_upstream(Some(update_response.status), Some(upstream_duration_ms))
                     .with_object_ids(write.locators()))
             })
             .await
+            .map_err(|error| {
+                audit["failurePhase"] = json!(phase);
+                error
+                    .with_object_ids(write.locators())
+                    .with_upstream(Some(update_response.status), Some(upstream_duration_ms))
+            })
         }
         .await;
         match outcome {
