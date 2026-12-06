@@ -701,7 +701,7 @@ async fn remove_grant(
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;
-        let completion = json!({
+        let mut completion = json!({
             "principal": removed.access.principal_id,
             "applicationId": removed.access.application_id,
             "accessId": removed.access.access_id,
@@ -710,6 +710,15 @@ async fn remove_grant(
             "connected": !removed.disconnected,
             "accessRemoved": removed.row_removed,
         });
+        if let Some(client_id) = removed
+            .access
+            .grants
+            .iter()
+            .find(|record| record.grant_id == grant)
+            .and_then(|record| record.client_id.as_deref())
+        {
+            completion["clientId"] = json!(client_id);
+        }
         Ok((json!({"removed": true}), completion))
     })
     .await

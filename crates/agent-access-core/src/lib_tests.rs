@@ -1357,6 +1357,15 @@ fn application_mcp_presentation_tables_use_the_existing_typed_settings() {
     assert!(registry.mcp_defaults("unknown").is_none());
     assert!(registry.mcp_defaults(UNLISTED_APPLICATION_ID).is_none());
 
+    // A configured listed table makes HTTP MCP check the issuing application.
+    // Shared tokens are reconciled when disabled, so exercise selection directly.
+    config.unlisted_applications.mcp = Some(settings.clone());
+    validate_broker_config(&config).unwrap();
+    let registry = RegisteredApplications::load(&config, &[]).unwrap();
+    assert!(registry.has_mcp_defaults());
+    assert_eq!(registry.mcp_defaults("example-editor"), Some(&settings));
+    assert!(registry.mcp_defaults(UNLISTED_APPLICATION_ID).is_none());
+
     let mut confidential = application_config();
     confidential
         .applications

@@ -206,12 +206,13 @@ authorization server and its endpoints through the 401 challenge. See
 2. The Broker validates the request, stores it for 10 minutes and redirects
    the browser to the portal page `/ui/authorize/<request-id>`. A person who
    is not signed in signs in first and returns to that page.
-3. The page offers **Approve** and **Cancel**. For a confidential client it
-   shows the application, level, signed-in account and configured access key
-   types. For a listed installed application it shows the return host, whether
-   the return is to a program on this computer, and the registered client
-   address when present. A person who may not connect is told why and can
-   only return to the application.
+3. The approval page shows the application, level and signed-in account for
+   every client and offers **Approve** and **Cancel**. For a confidential
+   client it also lists the configured access key types. For a listed
+   installed application it shows the return host, whether the return is to
+   a program on this computer, and the registered client address when
+   present. A person who may not connect is told why and can only return to
+   the application.
 4. The Broker returns the browser to the application's redirect URI with
    `iss` and either a one-use code or `error=access_denied`. The code is
    valid for 60 seconds for a confidential client and five minutes for an
@@ -791,14 +792,15 @@ request receives the same 404 before any return to the client.
 | `applications.token.revoked` | A revocation that ended a credential or grant. Refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
-| `applications.grants.remove` | A person removes one sign-in. Preflight records the validated `accessId` and `grantId`. Completion adds the store-resolved `principal` and `applicationId`, `revokedTokens`, `connected` and `accessRemoved`. |
+| `applications.grants.remove` | A person removes one sign-in. Preflight records the validated `accessId` and `grantId`. Completion adds the store-resolved `principal` and `applicationId`, `revokedTokens`, `connected`, `accessRemoved` and the removed grant's `clientId` when present. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
 | `admin.principals.application_access.grants.delete` | An administrator removes one sign-in. The administrator is the actor. Preflight and refusal targets carry the validated path `principal`, `accessId` and `grantId`. Completion uses the same store-resolved fields as personal removal. |
 
 Records name the application ID when known. Approval, denial, issuance,
-refusal and revocation for the shared application carry its validated
-`clientId`. Unknown typed IDs stay out of audit and the error page. Values
-beginning with `aab_`, `aac_` or `aar_` are ineligible as typed IDs. Client
+refusal, revocation and single-sign-in removal completion for the shared
+application carry its validated `clientId`. Unknown typed IDs stay out of
+audit and the error page. Values beginning with `aab_`, `aac_` or `aar_`
+are ineligible as typed IDs. Client
 secrets, codes, PKCE verifiers, authorization request
 IDs, refresh tokens and their handles, raw keys and their fingerprints, and
 access tokens stay out of audit records, logs, errors and diagnostics. The

@@ -113,11 +113,17 @@ audited `identity_assertion_invalid` admission envelope. `includeTextCopy=false`
 returns tool results
 with `content: []` and complete `structuredContent`, preserving `isError` and
 `_meta`. All three settings apply per request, independently of the session.
-The query overrides the issuing application's setting for application-minted
-Broker tokens, then the Broker defaults apply when a setting is still absent.
+For each setting, use the query value when present, then the issuing
+application's setting when one of its Broker tokens authenticates the
+request, then the normal fallback. This includes a Broker token relayed
+by a trusted caller. The Broker fallbacks are `[mcp].output_schemas`
+(built-in `"off"`) and `[mcp].include_text_copy` (built-in `true`). For
+content format, the fallback is the service preference, then Markdown.
 The application lookup affects presentation only. OpenAPI shows the Broker
 configuration's fallback values from the admitted snapshot. See
-[application MCP defaults](mcp.md#application-presentation-defaults).
+[application MCP defaults](mcp.md#application-presentation-defaults),
+[output schemas](mcp.md#output-schemas) and
+[text copies](mcp.md#tool-result-text-copies).
 Unknown, hidden,
 disabled, unready and gateway targets receive the same unavailable diagnostic
 after authentication. Session bindings include the selected view; cross-view
@@ -4485,7 +4491,8 @@ person or administrator as actor. Personal preflight and refusal targets
 carry the validated `accessId` and `grantId`. Administrative targets also
 carry the checked path `principal`. Completion records the store-resolved
 `principal` and `applicationId`, the access and grant IDs, `revokedTokens`,
-`connected` and `accessRemoved`.
+`connected`, `accessRemoved` and the removed grant's `clientId` when
+present. Unlisted grants always have a `clientId`.
 
 ## Access key resolution
 

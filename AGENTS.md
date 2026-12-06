@@ -545,12 +545,12 @@ outstanding codes and access settings intact.
 
 For successful HTTP MCP admission with an application-minted Broker token,
 resolve each presentation setting per request from query, issuing
-application's `.mcp` table, then normal defaults. Use the application
-lookup exclusively for presentation and only for authenticated Broker
-tokens. Missing application provenance or configuration skips that tier.
-Do not consult the access or application to admit or refuse the token, add
-this attribution to audit identity, or use it through a trusted caller or
-on stdio.
+application's `.mcp` table, then normal defaults. Use the application lookup
+exclusively for presentation, including when a trusted caller relays the
+Broker token. Missing application provenance or configuration skips that
+tier. Skip the lookup for forwarded usernames, identity tokens and
+application keys, and for local stdio. Keep it out of admission decisions
+and audit identity.
 
 Installed refresh tokens encode a stable handle and rotating secret. Use
 a separate key label for the handle hash. The immediate refresh transaction
@@ -654,9 +654,10 @@ and `admin.principals.application_access.grants.delete`. Personal preflight
 and refusal targets name the validated access and grant IDs. Administrative
 targets also name the checked path principal. On completion use the
 store-resolved principal and application ID, the access and grant IDs, the
-number of ended credentials and the connection and removal outcomes. Keep the
-runtime catalog, OpenAPI, send and `application-access grants delete` in step
-with these routes.
+number of ended credentials and the connection and removal outcomes. Both
+completions include the removed grant's `clientId` when present, including
+every unlisted grant. Keep the runtime catalog, OpenAPI, send and
+`application-access grants delete` in step with these routes.
 
 Keep application-minted tokens and keys out of individual key/token lists and
 key-ID routes, including key revocation. A confidential client has a live cap

@@ -161,8 +161,8 @@ async fn unlisted_sign_in_rotation_reuse_and_revocation_open_no_outbound_connect
         _ = ipv4.accept() => panic!("the Broker opened an outbound IPv4 connection"),
         _ = accept_ipv6 => panic!("the Broker opened an outbound IPv6 connection"),
         () = async {
-            // A direct request to the client address and a request using
-            // Broker's configured proxy both reach this trap.
+            // Direct localhost requests and requests through the Broker's
+            // configured proxy reach this trap.
             let apps = unlisted_apps_with(|config| {
                 config.applications.clear();
                 config.network.egress_proxy = Some(agent_access_provider::EgressProxyConfig {
@@ -172,7 +172,8 @@ async fn unlisted_sign_in_rotation_reuse_and_revocation_open_no_outbound_connect
                 });
             }).await;
             assert_discovery(&apps, true).await;
-            for client_id in [client_address.as_str(), TYPED] {
+            // A client lookup could discard localhost before trying to dial.
+            for client_id in [client_address.as_str(), UNREGISTERED_ADDRESS, TYPED] {
                 exercise_unlisted_lifecycle(&apps, client_id).await;
             }
             assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).is_empty());

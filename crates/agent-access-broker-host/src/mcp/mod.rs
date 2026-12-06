@@ -1035,8 +1035,7 @@ pub(crate) async fn handle(
     // The authenticated token ID is enough to look up presentation defaults.
     // Keep this read outside identity checks and leave query options intact if
     // the store cannot identify an application.
-    let application_defaults = if ingress.caller_id().is_none()
-        && applications.has_mcp_defaults()
+    let application_defaults = if applications.has_mcp_defaults()
         && (options.output_schemas.is_none()
             || options.preferred_output_content_format.is_none()
             || options.include_text_copy.is_none())

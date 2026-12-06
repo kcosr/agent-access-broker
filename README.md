@@ -195,7 +195,7 @@ and [changelog](CHANGELOG.md) when changing a deployment.
 | [Configuration](docs/configuration.md) | Broker and client settings, defaults, and validation |
 | [CLI](docs/cli.md) | Commands, discovery, input/output, and exit codes |
 | [HTTP API](docs/http-api.md) | Routes, responses, and management API |
-| [MCP](docs/mcp.md) | Local and HTTP connections, [sign-in](docs/mcp.md#sign-in-with-a-listed-application), discovery, transfers, and sessions |
+| [MCP](docs/mcp.md) | Local and HTTP connections, [sign-in](docs/mcp.md#sign-in-from-an-mcp-client), discovery, transfers, and sessions |
 | [Architecture](docs/design.md) | Components, crate layout, and request lifecycle |
 | [Provider SDK](docs/provider-sdk.md) | Writing native integrations |
 | [Downstream assembly](docs/downstream-assembly.md) | Building a custom Broker distribution |

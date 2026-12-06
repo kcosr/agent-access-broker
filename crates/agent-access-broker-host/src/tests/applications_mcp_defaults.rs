@@ -140,6 +140,11 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     let apps = installed_apps_with(|config| {
         config.mcp.output_schemas = OutputSchemas::On;
         config.mcp.include_text_copy = true;
+        config.applications.get_mut(APP).unwrap().mcp = Some(app_defaults(
+            OutputSchemas::Off,
+            false,
+            OutputContentFormat::Markdown,
+        ));
         config.applications.get_mut(EDITOR).unwrap().mcp = Some(app_defaults(
             OutputSchemas::Off,
             false,
@@ -161,6 +166,7 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     let listed = sign_in(&apps, EDITOR, None).await;
     let other = sign_in(&apps, CLIENT_ADDRESS, None).await;
     let shared = sign_in(&apps, SHARED_CLIENT, None).await;
+    let confidential = apps.connect().await;
     let listed_grant = issued_grant(&apps, &listed).id;
     let Apps { config, fixture } = apps;
     let BrowserRateFixture {
@@ -173,7 +179,7 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
         ..
     } = fixture;
     // Start the same managed store with the fixture that renders rich content
-    // in two formats. All four tokens have been issued normally.
+    // in two formats, using tokens issued through the normal routes.
     drop(app);
     drop(state);
     _broker.stop().await;
@@ -191,6 +197,16 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     ] {
         assert_presentation(&broker, listed, &listed_session, query, expected).await;
     }
+    let confidential = credential(&confidential);
+    let confidential_session = session(&broker, confidential).await;
+    assert_presentation(
+        &broker,
+        confidential,
+        &confidential_session,
+        "",
+        (false, false, "markdown"),
+    )
+    .await;
 
     for token in [credential(&other), agent_tokens[0].as_str()] {
         let session = session(&broker, token).await;

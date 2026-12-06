@@ -19,7 +19,7 @@ changes, administration or audit access.
 For HTTP MCP connection setup, a person can sign in from a listed installed
 application and approve it in their browser. They can see or remove individual
 sign-ins in **Account > Applications**. A renewal that changes the Broker
-token requires a new MCP session. See the [MCP sign-in guide](../../docs/mcp.md#sign-in-with-a-listed-application).
+token requires a new MCP session. See the [MCP sign-in guide](../../docs/mcp.md#sign-in-from-an-mcp-client).
 
 The server's connection instructions identify a read-only ceiling. When an
 identity summary is available through configured discovery, `brokerToken.readOnly`

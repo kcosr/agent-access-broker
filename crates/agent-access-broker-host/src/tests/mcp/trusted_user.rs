@@ -247,7 +247,10 @@ async fn initialize(fixture: &Fixture, relayed: bool) -> String {
 }
 
 #[tokio::test]
-async fn trusted_user_mcp_does_not_use_application_defaults() {
+async fn trusted_caller_mcp_uses_application_defaults_only_for_a_relayed_application_token() {
+    use crate::tests::application_identity as application;
+
+    const FINGERPRINT: &str = "x-aw-identity-token-sha256";
     let (fixture, store, _) = fixture(4).await;
     store
         .patch_principal_access(
@@ -263,40 +266,105 @@ async fn trusted_user_mcp_does_not_use_application_defaults() {
         .unwrap();
     publish_reload(&fixture, |config| {
         config.management.enabled = true;
-        crate::tests::application_identity::configure(config, &["fake"]);
+        let relay = config.identity.trusted_callers.get_mut("relay").unwrap();
+        relay.context_mode = TrustedCallerContextMode::Asserted;
+        relay.execution_context = None;
+        relay.allowed_execution_contexts = Some(vec!["default".into()]);
+        application::configure(config, &["fake"]);
         config.mcp.output_schemas = OutputSchemas::Off;
         config.mcp.include_text_copy = true;
-        config
-            .applications
-            .get_mut(crate::tests::application_identity::APP)
-            .unwrap()
-            .mcp = Some(agent_access_core::ApplicationMcpConfig {
-            output_schemas: Some(OutputSchemas::On),
-            include_text_copy: Some(false),
-            preferred_output_content_format: None,
-        });
+        config.applications.get_mut(application::APP).unwrap().mcp =
+            Some(agent_access_core::ApplicationMcpConfig {
+                output_schemas: Some(OutputSchemas::On),
+                include_text_copy: Some(false),
+                preferred_output_content_format: None,
+            });
     })
     .await;
 
-    for relayed in [false, true] {
-        let session = initialize(&fixture, relayed).await;
+    let snapshot = fixture.state.current();
+    let connected = application::connect(&snapshot.runtime, "alice");
+    let key = application::mint(&snapshot.runtime, &connected, true);
+    let key_fingerprint = application::fingerprint(&key.issued.key);
+    let ring = CredentialKeyRing::load(
+        snapshot
+            .runtime
+            .config()
+            .credential_encryption
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+    let identity = store.reveal_identity_token("alice", &ring).unwrap();
+    let identity_fingerprint = application::fingerprint(&identity);
+    let relayed = |token: Option<&str>,
+                   assertion: Option<(&str, &str)>,
+                   session: Option<&str>,
+                   message: Value| {
+        let mut request = request(Method::POST, token, session, Some(message));
+        let headers = request.headers_mut();
+        headers.insert(
+            CALLER,
+            HeaderValue::from_str(&format!("Bearer {RELAY}")).unwrap(),
+        );
+        headers.insert(
+            "x-agent-access-context",
+            HeaderValue::from_static("default"),
+        );
+        if let Some((name, value)) = assertion {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        request
+    };
+
+    for (case, token, assertion, use_application) in [
+        (
+            "relayed application token",
+            Some(connected.token.as_str()),
+            None,
+            true,
+        ),
+        ("forwarded username", None, Some((USER, "alice")), false),
+        (
+            "forwarded identity",
+            None,
+            Some((FINGERPRINT, identity_fingerprint.as_str())),
+            false,
+        ),
+    ] {
+        let response = fixture.send(relayed(token, assertion, None, init())).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let session = response.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        rpc_body(response).await;
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(
+            fixture
+                .send(relayed(token, assertion, Some(&session), notification))
+                .await
+                .status(),
+            StatusCode::ACCEPTED,
+            "{case}",
+        );
+        let query = if use_application {
+            "/mcp?outputSchemas=off&includeTextCopy=true"
+        } else {
+            "/mcp?outputSchemas=on&includeTextCopy=false"
+        };
         for (uri, schemas, text) in [
-            ("/mcp", false, true),
-            ("/mcp?outputSchemas=on&includeTextCopy=false", true, false),
+            ("/mcp", use_application, !use_application),
+            (query, !use_application, use_application),
         ] {
+            let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
             let listed = fixture
-                .send(at_uri(
-                    uri,
-                    user_request(
-                        relayed,
-                        Some(&session),
-                        json!({
-                            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
-                        }),
-                    ),
-                ))
+                .send(at_uri(uri, relayed(token, assertion, Some(&session), list)))
                 .await;
-            assert_eq!(listed.status(), StatusCode::OK);
+            assert_eq!(listed.status(), StatusCode::OK, "{case} {uri}");
             let listed = rpc_body(listed).await;
             let tool = listed["result"]["tools"]
                 .as_array()
@@ -304,19 +372,34 @@ async fn trusted_user_mcp_does_not_use_application_defaults() {
                 .iter()
                 .find(|tool| tool["name"] == "fake_echo")
                 .unwrap();
-            assert_eq!(tool.get("outputSchema").is_some(), schemas);
+            assert_eq!(tool.get("outputSchema").is_some(), schemas, "{case} {uri}");
             let result = fixture
-                .send(at_uri(uri, user_request(relayed, Some(&session), call(3))))
+                .send(at_uri(
+                    uri,
+                    relayed(token, assertion, Some(&session), call(3)),
+                ))
                 .await;
-            assert_eq!(result.status(), StatusCode::OK);
+            assert_eq!(result.status(), StatusCode::OK, "{case} {uri}");
             let result = rpc_body(result).await;
             assert_eq!(result["result"]["isError"], false, "{result}");
             assert_eq!(
                 result["result"]["content"].as_array().unwrap().is_empty(),
-                !text
+                !text,
+                "{case} {uri}",
             );
         }
     }
+
+    // A forwarded key linked to the same grant is refused before MCP presentation.
+    let response = fixture
+        .send(relayed(
+            None,
+            Some((FINGERPRINT, &key_fingerprint)),
+            None,
+            init(),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 fn gate_aba(store: &ManagedStore) {

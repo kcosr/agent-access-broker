@@ -985,7 +985,9 @@ the file input mode to keep large payloads out of protocol frames.
 For an HTTP MCP request authenticated by a Broker token issued through an
 application, the application can set default output schemas, text copies
 and content format. This includes confidential and public registrations
-and the shared **Unlisted applications** configuration. See
+and the shared **Unlisted applications** configuration. A trusted caller
+can relay the request with that Broker token and receive the same application
+defaults. See
 [application MCP configuration](configuration.md#application-mcp-defaults).
 
 The Broker resolves each setting separately on every request.
@@ -1000,12 +1002,12 @@ A query value wins, then the value from the application that issued the
 token, then the fallback. An explicit `outputContentFormat` tool argument
 still takes precedence over the connection's content preference. Application
 defaults are skipped when the issuing application cannot be determined,
-its registration is gone or unlisted applications are switched off. A
-separately issued invocation token, a request through a trusted caller, an
-application key or local stdio has no application MCP defaults. A reload applies new
-defaults to the next request. The application lookup selects presentation
-only. It cannot admit or refuse a request or widen the token, and it does
-not change the identity source recorded in audit.
+its registration is gone or unlisted applications are switched off.
+Separately issued invocation tokens, forwarded usernames, identity tokens,
+application keys and local stdio use their normal defaults. A reload
+applies new defaults to the next request. The application lookup selects
+presentation only. It cannot admit or refuse a request or widen the token,
+and it does not change the identity source recorded in audit.
 
 ## Tool-result text copies
 

@@ -3220,9 +3220,10 @@ For each HTTP MCP request and each setting, a literal endpoint query value
 wins, then the issuing application's `.mcp` value, then the normal defaults.
 Those are `[mcp].output_schemas` and `[mcp].include_text_copy` for their
 respective settings. With no connection content preference, the service
-preference and then Markdown apply. Separately issued tokens, requests
-through a trusted caller, application keys and local stdio skip the application
-setting. See
+preference and then Markdown apply. Application-issued Broker tokens use
+their application settings when a trusted caller relays them too. Separately
+issued tokens, forwarded identities such as usernames, identity tokens or
+application keys, and local stdio skip the application setting. See
 [MCP presentation defaults](mcp.md#application-presentation-defaults).
 
 ## Access key types

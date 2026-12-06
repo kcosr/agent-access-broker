@@ -1,8 +1,11 @@
-//! Personal and administrative management of listed applications' sign-ins.
+//! Personal and administrative management of application sign-ins.
 use super::installed_lifecycle::{refresh, renew};
 use super::lapse::{age_grant, expire_broker_token};
 use super::*;
-use agent_access_core::{BrokerTokenClass, BrokerTokenIssueRequest, PrincipalRole};
+use agent_access_core::{
+    BrokerTokenClass, BrokerTokenIssueRequest, PrincipalRole, UNLISTED_APPLICATION_ID,
+    UnlistedApplicationsConfig,
+};
 
 const OWN_ACCESS: &str = "/v1/applications/access";
 const OWN_REMOVE: &str = "applications.grants.remove";
@@ -119,6 +122,56 @@ fn assert_removal_audit(
     assert_eq!(target["principal"], "alice");
     assert_eq!(target["applicationId"], application_id);
     assert_eq!(target["revokedTokens"], revoked_tokens);
+    assert_eq!(
+        target.get("clientId"),
+        removed.client_id.as_ref().map(|id| json!(id)).as_ref()
+    );
+}
+
+#[tokio::test]
+async fn removing_shared_grants_audits_each_removed_client_id() {
+    const TYPED: &str = "example-unlisted-editor";
+    const ADDRESS: &str = "https://reader.example/oauth/client.json";
+    let apps = installed_apps_with(|config| {
+        config.unlisted_applications = UnlistedApplicationsConfig {
+            enabled: true,
+            connect: Some(ApplicationConnectLevel::ReadWrite),
+            allowed_execution_contexts: Some(vec!["default".into()]),
+            ..UnlistedApplicationsConfig::default()
+        };
+    })
+    .await;
+    let typed = issued_grant(&apps, &sign_in(&apps, TYPED, None).await);
+    let addressed = issued_grant(&apps, &sign_in(&apps, ADDRESS, None).await);
+    assert_eq!(typed.access_id, addressed.access_id);
+    assert_eq!(typed.client_id.as_deref(), Some(TYPED));
+    assert_eq!(addressed.client_id.as_deref(), Some(ADDRESS));
+
+    let route = grant_path(OWN_ACCESS, &addressed.access_id, &addressed.id);
+    let (status, body) = remove_own_grant(&apps, &route).await;
+    assert_removed(status, body);
+    assert_removal_audit(
+        &grant_removal_audit(&apps, OWN_REMOVE),
+        "alice",
+        None,
+        UNLISTED_APPLICATION_ID,
+        &addressed,
+        1,
+    );
+
+    let route = grant_path(&admin_access_path("alice"), &typed.access_id, &typed.id);
+    let (status, body) = apps
+        .bearer(Method::DELETE, &apps.fixture.admin_token, &route, None)
+        .await;
+    assert_removed(status, body);
+    assert_removal_audit(
+        &grant_removal_audit(&apps, ADMIN_REMOVE),
+        "admin",
+        Some("alice"),
+        UNLISTED_APPLICATION_ID,
+        &typed,
+        1,
+    );
 }
 
 #[tokio::test]
