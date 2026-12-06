@@ -1156,7 +1156,8 @@ durability = "write" # write | sync_data | sync_all
 # Applications: operator-approved OAuth clients that obtain short-lived agent
 # tokens for a person who approved them in the portal. Requires managed
 # identity with a broker_tokens source, browser_auth with public_origin, and
-# management. The table name is the client ID. See docs/applications.md.
+# management. See docs/applications.md.
+# Confidential client (the default): its table name is the client ID.
 # [applications.example-runner]
 # display_name = "Example Runner"
 # client_secret_ref = "file:/run/secrets/example-runner-client-secret"
@@ -1168,6 +1169,17 @@ durability = "write" # write | sync_data | sync_all
 # refresh_idle_ttl = "90d"                  # default; unused refresh tokens stop working
 # Client secrets are 16-1024 visible ASCII bytes, distinct from each other and
 # from trusted caller credentials, and cannot start with aab_.
+#
+# Installed application: omit client_secret_ref and access_key_types.
+# [applications.example-editor]
+# display_name = "Example Editor"
+# client_type = "public"
+# redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
+# connect = "read_only"
+# allowed_execution_contexts = ["internal"]
+# client_id_url = "https://editor.example.test/oauth/client.json"
+# With client_id_url set, use that exact address as the client ID. With it
+# omitted, use the table's application ID.
 
 # Access key types: what an access key may be used for at the service
 # that resolves it. Access keys are a separate kind of credential: no Broker route

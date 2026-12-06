@@ -1519,7 +1519,7 @@ fn spec_route_specs() -> Vec<HttpRouteSpec> {
 fn application_access_schema() -> Value {
     json!({
         "title":"ApplicationAccess", "type":"object", "additionalProperties":false,
-        "required":["accessId","principalId","applicationId","applicationName","applicationAvailable",
+        "required":["accessId","principalId","applicationId","applicationName","applicationAvailable","clientType","grants",
             "connect","enabled","readOnly","effectiveReadOnly","version","connected","createdAt",
             "connectedAt","updatedAt","updatedBy","lastUsedAt","liveTokenCount"],
         "properties":{
@@ -1528,18 +1528,36 @@ fn application_access_schema() -> Value {
             "applicationId":{"type":"string"},
             "applicationName":{"type":["string","null"],"description":"The registered display name; null while the application is not registered."},
             "applicationAvailable":{"type":"boolean","description":"Whether the application is currently registered. An unavailable application mints nothing."},
+            "clientType":{"enum":["public","confidential",null],"description":"Current registration type or the type shared by the listed grants. Null when neither determines the type."},
+            "grants":{"type":"array","items":application_grant_schema()},
             "connect":{"enum":["none","read_only","read_write",null],"description":"The application's current level; null while it is not registered."},
             "enabled":{"type":"boolean"},
             "readOnly":{"type":"boolean","description":"This person's access is limited to actions classified as reads."},
             "effectiveReadOnly":{"type":"boolean","description":"Tokens are read-only: the application's level is read_only or this access is read-only."},
             "version":{"type":"integer","minimum":1},
-            "connected":{"type":"boolean","description":"Whether the application holds a refresh token for this access."},
+            "connected":{"type":"boolean","description":"Whether this access has a grant that counts toward connection. A lapsed installed grant counts while it has a live Broker token."},
             "createdAt":{"type":"string","format":"date-time"},
             "connectedAt":{"type":"string","format":"date-time"},
             "updatedAt":{"type":"string","format":"date-time"},
             "updatedBy":{"type":"string"},
             "lastUsedAt":{"type":["string","null"],"format":"date-time"},
             "liveTokenCount":{"type":"integer","minimum":0,"description":"Unexpired, unrevoked Broker tokens and application keys minted through this access; neither kind is listed individually."}
+        }
+    })
+}
+
+fn application_grant_schema() -> Value {
+    json!({
+        "title":"ApplicationGrant", "type":"object", "additionalProperties":false,
+        "required":["grantId","createdAt","lastUsedAt","lapsed","liveTokenCount"],
+        "properties":{
+            "grantId":{"type":"string","format":"uuid"},
+            "clientId":{"type":"string","format":"uri","description":"The registered client address when this grant has one."},
+            "resource":{"type":"string","format":"uri","description":"The MCP address named by the grant's sign-in, without its query."},
+            "createdAt":{"type":"string","format":"date-time"},
+            "lastUsedAt":{"type":"string","format":"date-time"},
+            "lapsed":{"type":"boolean","description":"The installed grant has crossed its refresh idle deadline and still has a live Broker token."},
+            "liveTokenCount":{"type":"integer","minimum":0,"description":"Unexpired, unrevoked Broker tokens and application keys minted through this grant."}
         }
     })
 }
@@ -1554,8 +1572,31 @@ fn application_access_removed_schema() -> Value {
         "required":["removed"], "properties":{"removed":{"const":true}}})
 }
 
+fn application_grant_remove_route(
+    path: &str,
+    operation: &str,
+    access: RouteAccess,
+) -> HttpRouteSpec {
+    let mut route = no_body_route(
+        "DELETE",
+        path,
+        operation,
+        access,
+        ResponseKind::ManagementEnvelope,
+        ExitPolicy::ManagementOk,
+    );
+    route.browser_session_only = access == RouteAccess::AccountManagement;
+    for parameter in &mut route.path_params {
+        if matches!(parameter.name.as_str(), "access" | "grant") {
+            parameter.schema = json!({"type":"string","format":"uuid"});
+        }
+    }
+    route.result_schema = Some(application_access_removed_schema());
+    route
+}
+
 /// The signed-in person's own application routes. The two authorization
-/// routes additionally require a browser session.
+/// routes and sign-in removal additionally require a browser session.
 fn application_access_route_specs() -> Vec<HttpRouteSpec> {
     let mut routes = vec![
         get_management_route(
@@ -1585,6 +1626,11 @@ fn application_access_route_specs() -> Vec<HttpRouteSpec> {
             ResponseKind::ManagementEnvelope,
             ExitPolicy::ManagementOk,
         ),
+        application_grant_remove_route(
+            "/v1/applications/access/{access}/grants/{grant}",
+            "applications.grants.remove",
+            RouteAccess::AccountManagement,
+        ),
     ];
     set_request_body_schema(
         &mut routes,
@@ -1599,16 +1645,24 @@ fn application_access_route_specs() -> Vec<HttpRouteSpec> {
         route.result_schema = match route.operation.as_str() {
             "applications.authorizations.inspect" => Some(json!({
                 "title":"ApplicationAuthorizationRequest", "type":"object", "additionalProperties":false,
-                "required":["applicationId","applicationName","connect","readOnly","canConnect","denialReason","expiresAt"],
+                "required":["applicationId","applicationName","connect","readOnly","accessKeyTypes","canConnect","denialReason","expiresAt"],
+                "dependentRequired":{"clientType":["returnTo"],"clientId":["clientType","returnTo"],"returnTo":["clientType"]},
                 "properties":{
                     "applicationId":{"type":"string"},
                     "applicationName":{"type":"string"},
                     "connect":{"enum":["none","read_only","read_write"],"description":"The application's level for everyone."},
                     "readOnly":{"type":"boolean","description":"Whether the application's tokens for this person will be read-only."},
+                    "accessKeyTypes":{"type":"array","items":{"type":"object","additionalProperties":false,
+                        "required":["id","displayName"],"properties":{"id":{"type":"string"},"displayName":{"type":"string"}}}},
                     "canConnect":{"type":"boolean"},
                     "denialReason":{"enum":["connecting_disabled","access_disabled","not_human","account_disabled",null],
                         "description":"Why the person may not connect; null when canConnect is true."},
-                    "expiresAt":{"type":"string","format":"date-time"}
+                    "expiresAt":{"type":"string","format":"date-time"},
+                    "clientType":{"const":"public","description":"The client type for an installed application."},
+                    "clientId":{"type":"string","format":"uri","description":"The client address of an installed application that uses one."},
+                    "returnTo":{"type":"object","additionalProperties":false,"required":["kind","host"],
+                        "description":"Where the browser returns when deciding an installed application's request.",
+                        "properties":{"kind":{"enum":["local","address"]},"host":{"type":"string"}}}
                 }
             })),
             "applications.authorizations.decide" => Some(json!({
@@ -1619,7 +1673,7 @@ fn application_access_route_specs() -> Vec<HttpRouteSpec> {
             })),
             "applications.access.list" => Some(application_access_list_schema()),
             "applications.access.remove" => Some(application_access_removed_schema()),
-            _ => None,
+            _ => route.result_schema.take(),
         };
     }
     routes
@@ -2746,6 +2800,11 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
             RouteAccess::AdminWrite,
             ResponseKind::ManagementEnvelope,
             ExitPolicy::ManagementOk,
+        ),
+        application_grant_remove_route(
+            "/v1/admin/principals/{principal}/application-access/{access}/grants/{grant}",
+            "admin.principals.application_access.grants.delete",
+            RouteAccess::AdminWrite,
         ),
         get_management_route(
             "/v1/admin/principals/{principal}/login-methods",
@@ -5193,5 +5252,70 @@ mod managed_identity_contract_tests {
             assert_eq!(body["properties"]["readOnly"]["type"], "boolean");
             assert_eq!(body["properties"]["enabled"]["type"], "boolean");
         }
+    }
+
+    #[test]
+    fn application_grant_management_projects_into_openapi_and_send_schema() {
+        let mut catalog = empty_catalog(json!({}));
+        catalog.routes = application_access_route_specs();
+        catalog.routes.extend(principal_group_admin_routes());
+        let openapi = openapi_from_catalog(&catalog, RenderAuthMode::Include, &[], "aab_session");
+        let send = send_schema_from_catalog(&catalog);
+
+        for (path, operation, browser_only) in [
+            (
+                "/v1/applications/access/{access}/grants/{grant}",
+                "applications.grants.remove",
+                true,
+            ),
+            (
+                "/v1/admin/principals/{principal}/application-access/{access}/grants/{grant}",
+                "admin.principals.application_access.grants.delete",
+                false,
+            ),
+        ] {
+            let route = catalog
+                .routes
+                .iter()
+                .find(|route| route.operation == operation)
+                .unwrap();
+            assert_eq!(route.browser_session_only, browser_only);
+            assert_eq!(
+                route.result_schema,
+                Some(application_access_removed_schema())
+            );
+
+            let delete = &openapi["paths"][path]["delete"];
+            assert_eq!(delete["operationId"], operation);
+            assert!(delete.get("requestBody").is_none());
+            assert_eq!(
+                delete["security"] == json!([{"browserSession": []}]),
+                browser_only
+            );
+            let parameters = delete["parameters"].as_array().unwrap();
+            assert!(parameters.iter().all(|parameter| parameter["in"] == "path"));
+            let variant = send["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|variant| {
+                    variant["properties"]["route"]["const"] == path
+                        && variant["properties"]["method"]["const"] == "DELETE"
+                })
+                .unwrap();
+            let path_params = &variant["properties"]["pathParams"]["properties"];
+            assert_eq!(path_params["access"]["format"], "uuid");
+            assert_eq!(path_params["grant"]["format"], "uuid");
+            assert_eq!(variant["properties"]["query"]["properties"], json!({}));
+        }
+        let schema = application_access_schema();
+        assert_eq!(
+            schema["properties"]["grants"]["items"],
+            application_grant_schema()
+        );
+        assert_eq!(
+            schema["properties"]["clientType"]["enum"],
+            json!(["public", "confidential", null])
+        );
     }
 }

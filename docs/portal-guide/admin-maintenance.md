@@ -210,13 +210,10 @@ a person approved:
    bindings.
 2. Read the row: the application's level set by the operator (**Level: read and
    write**, **read-only** or **none**), its count of live Broker tokens and
-   application keys, and
-   its status. **Connected** means the application can obtain tokens; the
-   count can still be zero, for example after a reload ended them. **Not
-   connected** means it cannot: either a first approval that the application
-   has not finished connecting, which disappears if it never does, or a row
-   that you disabled or made read-only and that was kept, with those
-   settings, when the person or the application ended the connection.
+   application keys, and its status. **Connected** means the access has a
+   sign-in that still counts, including a lapsed one with a live Broker token.
+   **Not connected** can mean a first approval that the application has yet
+   to complete, or an access held after disconnect for its settings.
    **Application unavailable** means the application is no longer registered:
    the row shows **Level: not available** and the application obtains nothing.
 3. Turn **Read-only** on to limit the application to actions classified as
@@ -225,11 +222,15 @@ a person approved:
    a toggle: a person's setting only narrows the level.
 4. Turn **Enabled** off to stop the application for this person. It cannot
    obtain tokens, and the person cannot connect it again until you turn it on.
-5. Choose **Remove**, then **Remove access**, to delete the row. The person may
-   connect the application again later, starting without restrictions. This is
-   the only way to clear a restriction: a person's own **Remove** under
-   **Account > Applications** leaves a disabled or read-only row here, not
-   connected, and their next approval reuses its settings.
+5. To stop one installed sign-in, locate it using its recorded MCP address
+   or creation and last-use times, choose **Remove** next to it, and confirm
+   **Remove sign-in**. Its credentials end. Removing the last sign-in
+   disconnects the application and preserves any settings you set on a
+   restricted access.
+6. Choose the application row's **Remove**, then **Remove access**, to
+   delete the access and its settings. The person's next approval starts
+   with a new access. A person's own removal under **Account > Applications**
+   preserves the settings on a restricted access.
 
 Expected result: every actual settings change ends the application's Broker
 tokens and advances the row's version; connecting and disconnecting do not.

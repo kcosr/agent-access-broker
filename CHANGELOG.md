@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Application sign-in requires managed-store migration `042_application_grants`.**
+  Back up before startup with `auto_migrate = true` and upgrade the Broker,
+  CLI and portal together.
+  Token and revocation requests without an `Authorization` header can now
+  return 400. Rollback requires the matching pre-migration database,
+  configuration, keys and executable. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
+
 - **Jira issue updates can edit multiple fields in one request.** Existing
   `issue.update` grants authorize supported standard fields and approved custom
   fields. Review grants and action-restricted tokens before upgrading and
@@ -303,6 +312,15 @@ All notable changes to this project are documented in this file.
   ([#53](https://github.com/kcosr/agent-access-broker/pull/53), [#55](https://github.com/kcosr/agent-access-broker/pull/55))
 
 ### Added
+
+- **MCP sign-in for listed installed applications.** Register with
+  `client_type = "public"` and use `client_id_url` for applications that
+  present their own client address. Clients can discover sign-in from the
+  MCP endpoint. People and administrators can list and remove individual
+  sign-ins in the portal and API, and administrators can use the CLI. See
+  [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application) and
+  [application access](docs/applications.md#managing-access).
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
 
 - **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.

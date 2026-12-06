@@ -910,6 +910,8 @@ export type PrincipalIdentityBindingsResponse = {
 /** The level an operator set for a registered application, for everyone. */
 export type ApplicationConnectLevel = "none" | "read_only" | "read_write";
 
+export type ApplicationClientType = "public" | "confidential";
+
 /** Why a person may not connect an application; the broker may add reasons. */
 export type ApplicationDenialReason = "connecting_disabled" | "access_disabled" | "not_human" | "account_disabled";
 
@@ -930,12 +932,27 @@ export type ApplicationAuthorization = {
   canConnect: boolean;
   denialReason: ApplicationDenialReason | null;
   expiresAt: string;
+  /** Installed applications include the return host and, if registered by address, their client ID. */
+  clientType?: "public";
+  clientId?: string;
+  returnTo?: { kind: "local" | "address"; host: string };
 };
 
 /** The person's answer and the application address the browser returns to. */
 export type ApplicationDecision = {
   decision: "approve" | "cancel";
   redirectTo: string;
+};
+
+/** A sign-in under an application access. */
+export type ApplicationGrant = {
+  grantId: string;
+  clientId?: string;
+  resource?: string;
+  createdAt: string;
+  lastUsedAt: string;
+  lapsed: boolean;
+  liveTokenCount: number;
 };
 
 /** One person's approval of a registered application. */
@@ -946,6 +963,9 @@ export type ApplicationAccess = {
   /** Null while the application is not registered. */
   applicationName: string | null;
   applicationAvailable: boolean;
+  /** The registration's client type or the type shared by its listed grants. */
+  clientType: ApplicationClientType | null;
+  grants: ApplicationGrant[];
   /** The application's current level; null while it is not registered. */
   connect: ApplicationConnectLevel | null;
   enabled: boolean;
@@ -955,9 +975,8 @@ export type ApplicationAccess = {
   effectiveReadOnly: boolean;
   version: number;
   /**
-   * Whether the application holds a working refresh token: from its first
-   * code exchange until a disconnect. A person's own list holds only
-   * connected rows; an administrator also sees a row kept for its restriction
+   * Whether a grant still counts for the access. A person's own list holds only
+   * connected rows. An administrator also sees a row kept for its restriction
    * after a disconnect, and a first approval awaiting its exchange.
    */
   connected: boolean;

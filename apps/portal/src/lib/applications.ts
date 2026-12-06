@@ -2,7 +2,7 @@
 // person's application access is described. Pure helpers, no JSX.
 import { ApiError } from "../api";
 import type { BadgeTone } from "../app-types";
-import type { ApplicationAccess, ApplicationTokensOutcome, RouteCatalog } from "../types";
+import type { ApplicationAccess, ApplicationGrant, ApplicationTokensOutcome, RouteCatalog } from "../types";
 
 /** A pending request's ID as the broker issues it: 43 unpadded base64url characters. */
 const AUTHORIZATION_REQUEST_ID = /^[A-Za-z0-9_-]{43}$/;
@@ -114,6 +114,19 @@ export function applicationLevelSummary(connect: ApplicationAccess["connect"]) {
 
 export function liveTokenSummary(count: number) {
   return `${count} live ${count === 1 ? "token" : "tokens"}`;
+}
+
+export const APPLICATION_ACCESS_RESTRICTION_NOTICE = "The restriction an administrator set stays in place if you connect it again.";
+
+export function applicationGrantRemovalBody(access: ApplicationAccess, grant: ApplicationGrant, audience: "personal" | "administrator") {
+  const resource = grant.resource ? ` at ${grant.resource}` : "";
+  const body = `Remove this sign-in for ${applicationAccessName(access)}${resource}? Its tokens stop working immediately.`;
+  if (access.grants.length !== 1) return body;
+  const notice = audience === "administrator"
+    ? "The restriction an administrator set stays in place if they connect it again."
+    : APPLICATION_ACCESS_RESTRICTION_NOTICE;
+  const restriction = applicationAccessRestricted(access) ? ` ${notice}` : "";
+  return `${body} Removing this last sign-in disconnects the application.${restriction}`;
 }
 
 /** An administrator restricted this access; the restriction outlasts a disconnect. */

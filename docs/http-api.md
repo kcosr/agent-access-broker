@@ -34,7 +34,7 @@ flowchart TB
         direction TB
         H["Health/discovery/spec: /v1/healthz, /v1/readyz, /v1/me, /v1/capabilities, /v1/services, /v1/spec/*"]
         I["Invoke: POST /v1/invoke/{service}/{action}"]
-        M["Downstream MCP: POST/DELETE /mcp or /mcp/{service}"]
+        M["Downstream MCP: /mcp, /mcp/{service}, protected resource metadata"]
         B["Browser auth + portal: /v1/auth/*, /ui"]
         O["Applications: /.well-known/oauth-authorization-server, /v1/applications/*"]
         S["Self-service: /v1/credentials/*, /v1/tokens/*, /v1/audit/*"]
@@ -124,6 +124,26 @@ after authentication. Session bindings include the selected view; cross-view
 POST/cancellation/DELETE cannot use or close the original session. Existing
 authenticated sessions retain ping, cancellation and DELETE after a service
 becomes unavailable; list/call/helper requests use current authorization.
+
+While [MCP sign-in](mcp.md#sign-in-with-a-listed-application) is available,
+every 401 on either MCP endpoint carries a Bearer challenge with
+`resource_metadata` set to the corresponding metadata URL. This applies
+before method and protocol checks, including for unauthenticated `GET` and
+`HEAD`. It preserves the ordinary 401 body and other headers.
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/.well-known/oauth-protected-resource/mcp` | Protected resource document for `[mcp].public_url` |
+| GET | `/.well-known/oauth-protected-resource/mcp/{service}` | Document for `[mcp].public_url` with the service path appended, for any syntactically valid service name |
+
+The routes are unauthenticated and outside the catalog and OpenAPI. The
+documents contain `resource`, `authorization_servers` with the one issuer,
+`bearer_methods_supported: ["header"]` and `scopes_supported: ["broker"]`.
+They use `Cache-Control: max-age=300` and return 404 when sign-in is
+unavailable. The 401 challenge and metadata `resource` preserve an accepted
+MCP query verbatim. An invalid query returns 400 on the metadata routes and
+is omitted from an MCP 401's pointer. See the
+[header and document examples](mcp.md#protected-resource-metadata).
 
 The HTTP endpoint uses MCP `2025-11-25` Streamable HTTP. POST handles
 initialization, discovery, tool calls and cancellation notifications. DELETE
@@ -4216,38 +4236,77 @@ invocation admission, not cancellation of already admitted work.
 
 ## Application access
 
-[Registered applications](applications.md) obtain Broker tokens and access keys for a person who
-approved them. Five routes are an OAuth 2.0 authorization server and do not use
-Broker envelopes; the others are management routes.
+Registered applications obtain Broker tokens for a person who approves them.
+Confidential clients can also obtain access keys. Five routes serve the OAuth
+2.0 protocol. The consent and access routes use management envelopes.
+See [application access](applications.md).
 
 ### Authorization server
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/.well-known/oauth-authorization-server` | RFC 8414 metadata; 404 while no application is registered |
-| GET | `/v1/applications/authorize` | Browser authorization request; 303 to `/ui/authorize/{requestId}`, to the registered redirect URI with `error`, or an HTML error page |
-| POST | `/v1/applications/token` | `authorization_code` and `refresh_token` grants |
-| POST | `/v1/applications/revoke` | RFC 7009 revocation |
+| GET | `/.well-known/oauth-authorization-server` | Unauthenticated RFC 8414 metadata with `Cache-Control: no-store`. Returns 404 while no application is registered. |
+| GET | `/v1/applications/authorize` | Browser authorization request. Returns 303 to `/ui/authorize/{requestId}`, 303 to a matching registered return URI with `error` and `iss`, or an HTML error page. |
+| POST | `/v1/applications/token` | `authorization_code` exchange and `refresh_token` renewal for both client types |
+| POST | `/v1/applications/revoke` | RFC 7009 revocation for both client types |
 | POST | `/v1/applications/introspect` | RFC 7662 status for the confidential client's own tokens |
 
-These routes are not in the runtime catalog or the OpenAPI projection, like the
-sign-in routes. The token, revocation and introspection routes take a form body, authenticate
-the client with HTTP Basic, and answer RFC 6749 JSON errors for every refusal,
-including those made by transport admission and rate limiting. All three count as
-authentication requests at admission, with the 16 KiB body cap and the source
-budget of the sign-in routes, whatever Broker token or browser session the
-request also carries. A refusal that
-would otherwise be a Broker envelope is replaced by `invalid_request`,
+The OAuth routes, like the sign-in routes, are outside the catalog and
+OpenAPI projection. The token, revocation and introspection routes take
+a form body and answer RFC 6749 JSON errors for every refusal, including
+transport admission and rate limits. Confidential clients authenticate
+with HTTP Basic. To exchange a code, renew or revoke, an installed
+application sends its registered `client_id` in the form and omits the
+`Authorization` header. Any `Authorization` header on the token or
+revocation endpoint selects confidential authentication. All three routes
+count as authentication requests at admission, with the 16 KiB body cap
+and the source budget of the sign-in routes, whatever Broker token or
+browser session the request also carries. A refusal that would otherwise
+be a Broker envelope is replaced by `invalid_request`,
 `temporarily_unavailable` (for 429 and 503, keeping `Retry-After`) or
 `server_error`. A handled key mint at its per-access cap retains its explicit
 429 `token_limit` response. Parameters, statuses and error codes are in
 [the wire contract](applications.md#wire-contract).
 
+Authorization server metadata always advertises
+`authorization_response_iss_parameter_supported: true` when served. The
+`issuer` matches the authorization return's `iss` and the issuer in the
+protected resource documents. The token and revocation authentication
+method lists include `none` when an installed application is listed.
+`client_id_metadata_document_supported: true` is present when a
+registration has `client_id_url`. Introspection advertises
+`client_secret_basic`. See the [metadata fields](applications.md#metadata).
+
 Metadata advertises `access_key_resource` and
-`access_key_broker_tools_resource`. A refresh with either fixed URI returns
-only `{access_token, token_type, expires_in}`; no resource returns a Broker
-token. Code exchanges refuse `resource`. Revocation accepts both credential
-kinds. Introspection accepts `token`, ignores `token_type_hint`, and returns
+`access_key_broker_tools_resource`. A confidential refresh with either URI
+returns only `{access_token, token_type, expires_in}`. Omitting `resource`
+returns a Broker token. An installed application's code exchange and
+renewal accept an optional MCP `resource` and any `scope` within the
+parameter limit. Both return `scope: "broker"` with the Broker token and
+refresh token. Confidential code exchanges refuse `resource`. See
+[MCP resource rules](applications.md#mcp-resource).
+
+An installed application's successful renewal with its current refresh
+token retires that token and returns a new one. For 60 seconds the immediately
+previous token can recover the same current refresh token in another mint.
+An older token retired inside that window returns `invalid_grant` without
+ending its grant. Any other token with the handle of a live grant of that
+client returns `invalid_grant` and ends the grant with its Broker tokens.
+Exchange and renewal require a successful attempt audit before store work.
+If the completion audit fails after a rotation commits, the client can
+use the same retry window to recover. See
+[rotation and retries](applications.md#rotation-and-retries).
+
+Revocation accepts a form `token`. A confidential client may revoke its
+Broker tokens, keys and refresh tokens. An installed application may end
+a Broker token minted by its own grant, or end a grant and its Broker
+tokens with any refresh token carrying its handle. The installed client
+keeps its other grants and outstanding codes, and the person's access
+settings stay in place. Successful requests return 200 with `{}` for
+known and unknown tokens.
+See [revocation](applications.md#revocation).
+
+Introspection accepts `token`, ignores `token_type_hint`, and returns
 `{active:false}` or `{active:true, exp, token_use}` with `token_use` equal to
 `access_key` or `broker`, never usage writes or principal details. Responses
 are at most 1 KiB and `Cache-Control: no-store`; unknown, refresh and
@@ -4256,36 +4315,46 @@ for its active checks and unavailable outcomes.
 
 ### Personal routes
 
-A browser session or a `user_manage` Broker token; **not** gated by
-self-service, and never an `agent_invoke` or classless credential. The catalog
-lists them with `account_management` access while applications are registered.
-Cookie-authenticated writes need the CSRF header. Responses use the management
-envelope.
+The routes are available independently of self-service. A browser session or
+`user_manage` token can list or remove an entire application access. Consent
+and single-sign-in removal require a signed-in browser session. The catalog
+lists the routes with `account_management` access while at least one
+application is registered. Cookie-authenticated writes need the CSRF header.
+Responses use the management envelope.
 
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
-| GET | `/v1/applications/authorizations/{requestId}` | `applications.authorizations.inspect` | `{applicationId, applicationName, connect, readOnly, accessKeyTypes, canConnect, denialReason, expiresAt}` |
+| GET | `/v1/applications/authorizations/{requestId}` | `applications.authorizations.inspect` | `{applicationId, applicationName, connect, readOnly, accessKeyTypes, canConnect, denialReason, expiresAt}`, plus return fields for installed applications |
 | POST | `/v1/applications/authorizations/{requestId}/decision` | `applications.authorizations.decide` | `{"decision":"approve","principalId":"alice"}` or `{"decision":"cancel","principalId":"alice"}`; `{decision, redirectTo}` |
 | GET | `/v1/applications/access` | `applications.access.list` | `{access: [...]}`, connected applications only |
 | DELETE | `/v1/applications/access/{accessId}` | `applications.access.remove` | `{removed: true}` |
+| DELETE | `/v1/applications/access/{accessId}/grants/{grantId}` | `applications.grants.remove` | `{removed: true}` |
 
 `accessKeyTypes` is the current registered list of `{id, displayName}` in
-configured order, including types for which the person is not eligible; an
-empty list is `[]`. Approval is independent of key standing and eligibility.
+configured order, including types for which the person is ineligible.
+Approval is independent of key standing and eligibility. For an installed
+application the read also returns `clientType: "public"`,
+`returnTo: {kind, host}` and `clientId` when the application uses a client
+address. `kind` is `local` for a local HTTP return or `address` for an HTTPS
+return. The host is the one in the matching return address.
+
 The two authorization routes additionally require a signed-in browser session
 and answer 403 `management_denied` to any bearer token. An unknown, used or
-expired request answers 404 `application_authorization_invalid`, as does one
-whose application is no longer registered with the request's exact redirect
-URI, for an approval and a cancellation alike. A refused
+expired request answers 404 `application_authorization_invalid`. The same
+response applies when the stored client no longer resolves to the same
+application and type, or its return URI no longer matches a registered
+address. Both approval and cancellation enforce those checks. A refused
 approval answers 403 `application_access_denied` with
 `details.denialReason` (`connecting_disabled`, `access_disabled`, `not_human` or
 `account_disabled`) and leaves the request pending. The decision's required
 `principalId` is the account the page showed the request to, the `principal`
 of the read's envelope; a decision sent by another account's session answers
-409 `version_conflict` and changes nothing. The decision's success audit
-target is `{principal, applicationId, decision, accessId}`. An approval only
-issues the code; the existing connection, if any, is replaced when the
-application redeems it.
+409 `version_conflict` and changes nothing. The decision's audit target uses
+`{principal, applicationId, decision, accessId}` and includes `clientId`
+when the client has a registered address. An approval issues the code.
+The exchange replaces every prior grant on the access for a confidential
+client and adds a grant for an installed application. Any return sent to
+the client includes the authorization server's issuer as `iss`.
 
 ### Administration
 
@@ -4299,21 +4368,48 @@ writes, audit preflight and completion, and unaudited successful reads.
 | GET | `/application-access` | `{access: [...]}` |
 | PATCH | `/application-access/{accessId}` | `{"enabled":false,"readOnly":true,"expectedVersion":1}`; current access |
 | DELETE | `/application-access/{accessId}?expectedVersion=2` | Version-checked removal; `{removed: true}` |
+| DELETE | `/application-access/{accessId}/grants/{grantId}` | `{removed: true}` |
 
 An access is `{accessId, principalId, applicationId, applicationName,
-applicationAvailable, connect, enabled, readOnly, effectiveReadOnly, version,
+applicationAvailable, clientType, grants, connect, enabled, readOnly, effectiveReadOnly, version,
 connected, createdAt, connectedAt, updatedAt, updatedBy, lastUsedAt,
 liveTokenCount}`. `applicationName` and `connect` are null and
 `applicationAvailable` is false while the application is not registered.
+`clientType` is the registration's `public` or `confidential` type. For an
+unavailable application it comes from the listed grants when they all agree,
+and is null when the grants cannot determine the type.
+
+Personal and administrative lists use the same `grants` shape.
+
+| Grant field | Meaning |
+| --- | --- |
+| `grantId` | UUID for this sign-in. |
+| `clientId` | Optional registered client address associated with the sign-in. |
+| `resource` | Optional MCP address named at authorization, with its query removed. |
+| `createdAt`, `lastUsedAt` | Creation and last successful exchange or renewal times. |
+| `lapsed` | True when the installed application's sign-in can no longer renew due to the current idle limit and still has a live Broker token. |
+| `liveTokenCount` | Unexpired, unrevoked Broker tokens and application keys minted by this grant. |
+
+An exchanged confidential access lists its grant using the same shape. A
+lapsed grant with no live Broker tokens is omitted.
+
 `effectiveReadOnly` is true when the application's level is `read_only` or the
-access is read-only. `connected` is true while the application holds a working
-refresh token: from its first successful code exchange until a disconnect,
-including while a newer approval awaits its exchange. `connectedAt` is the
-time of the latest successful exchange. `liveTokenCount` counts the unexpired,
-unrevoked Broker tokens and application keys minted through the access, which
-the individual token and key lists do not show. The reconciliation result and
-credential-ending audit records include both kinds in `revokedTokens`; the
-revocation endpoint returns an empty JSON object.
+access is read-only. `connected` is true while a grant counts for the access.
+An installed application's grant lapses after the current `refresh_idle_ttl`
+and still counts while any of its Broker tokens are live.
+Once all those tokens end, the lapsed grant ceases to count and retention
+removes it. Retention preserves an access while a code awaits exchange, a
+live credential remains or an administrator's restriction applies. An
+installed application's access holds up to 64 grants and its next exchange
+at the limit ends the least recently used grant with its tokens. Each grant
+holds up to 16 live Broker tokens and a further mint ends its oldest live
+token. See [limits and retention](applications.md#limits-and-retention).
+
+`connectedAt` is the time of the latest successful exchange.
+`liveTokenCount` counts the unexpired, unrevoked Broker tokens and application
+keys minted through the access. The individual token and key lists omit these
+credentials. The reconciliation result and credential-ending audit records
+include both kinds in `revokedTokens`.
 
 The PATCH takes optional `enabled` and `readOnly` with the required
 `expectedVersion`; at least one setting is required and unknown fields are
@@ -4327,16 +4423,45 @@ targets are `{principal, accessId, applicationId, before, after}` with
 removal). `connected` is false for a first approval whose code has not been
 redeemed and after a disconnect.
 
-The personal removal needs no version and applies only to a connected access;
-any other answers 404 `application_access_not_found`. It ends the consent (the
-refresh token and live tokens) and deletes the access unless an administrator
-disabled it or made it read-only. A restricted access is kept, disconnected,
-with its ID, settings and version, stays in the administrator's list with
-`connected: false`, and is reused by a later approval. The application's
-refresh-token revocation follows the same rule. `version` advances only for
-Enabled and Read-only changes, never for connecting or disconnecting. The
+Personal removal applies to connected access without a version check. Other
+access IDs return 404 `application_access_not_found`. Removal ends all grants
+and live credentials, including grants omitted from the list. A restricted access stays in the administrator's
+list with `connected: false` and keeps its ID, settings and version for the
+next approval. Unrestricted access is deleted. Confidential refresh-token
+revocation ends its grant and that grant's Broker tokens and keys. If it was
+the last grant, the access disconnects under the same retention rules.
+`version` advances only for Enabled and Read-only changes, never for
+connecting or disconnecting. The
 personal removal's audit target carries `after: null` when the access was
 deleted and its kept settings otherwise.
+
+### Remove one sign-in
+
+Both grant-removal routes are in the runtime catalog and OpenAPI. The
+personal route is browser-only with CSRF and may remove only the signed-in
+person's own sign-ins. An authenticated `user_manage` bearer alone is
+refused with 403 `management_denied` on that route. The administrative
+route requires administrator write access. Auditors can list sign-ins.
+Neither removal takes an `expectedVersion`.
+Use canonical lowercase UUIDs for `accessId` and `grantId`. An invalid ID
+returns 400 `input_invalid` without echoing the value. An unknown access, a
+grant absent from the list, or a grant belonging to a different person or
+access returns 404 `application_access_not_found`.
+
+Removal ends the grant's refresh token, Broker tokens and application keys
+in one transaction. Removing the last listed grant disconnects the access,
+cancels outstanding codes and deletes any remaining lapsed grants. A
+restricted access retains its ID, settings and version. An unrestricted
+access is deleted. Successful calls return
+`{removed: true}` in the management envelope.
+
+Audit preflight and completion use `applications.grants.remove` or
+`admin.principals.application_access.grants.delete`, with the signed-in
+person or administrator as actor. Personal preflight and refusal targets
+carry the validated `accessId` and `grantId`. Administrative targets also
+carry the checked path `principal`. Completion records the store-resolved
+`principal` and `applicationId`, the access and grant IDs, `revokedTokens`,
+`connected` and `accessRemoved`.
 
 ## Access key resolution
 

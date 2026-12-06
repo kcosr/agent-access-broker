@@ -2,14 +2,18 @@
 //! request and decision, the person's own list, and per-principal
 //! administration. None of the personal routes is gated by self-service.
 use super::admin::deserialize_present;
+use super::audit_actions::{ADMIN_APPLICATION_GRANTS_DELETE, APPLICATIONS_GRANTS_REMOVE};
 use super::common::*;
-use super::identity_access::{committed_identity_mutation, invalid_input, parse_body};
+use super::identity_access::{
+    IdentityMutationOutcome, committed_identity_mutation, invalid_input, parse_body,
+};
 use super::policy::expected_version_query;
-use crate::handlers::applications::application_redirect;
+use crate::handlers::applications::{application_redirect, issuer};
 use crate::state::AppState;
 use agent_access_core::{
-    ApplicationAccessRecord, ApplicationAccessUpdate, ApplicationConnectLevel, ManagedStoreError,
-    RegisteredApplications,
+    ApplicationAccessRecord, ApplicationAccessUpdate, ApplicationClientType,
+    ApplicationConnectLevel, ManagedStoreError, RegisteredApplications,
+    is_application_local_redirect_uri,
 };
 use agent_access_provider::ReasonCode;
 use axum::{
@@ -20,7 +24,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{cell::OnceCell, net::SocketAddr};
 
 /// An access with its application's current registration.
 #[derive(Serialize)]
@@ -30,6 +34,7 @@ struct AccessResponse {
     access: ApplicationAccessRecord,
     application_name: Option<String>,
     application_available: bool,
+    client_type: Option<ApplicationClientType>,
     connect: Option<ApplicationConnectLevel>,
     effective_read_only: bool,
 }
@@ -40,9 +45,24 @@ fn response(
 ) -> AccessResponse {
     let application = applications.get(&access.application_id);
     let connect = application.map(|application| application.connect());
+    let client_type = application
+        .map(|application| application.client_type())
+        .or_else(|| {
+            let rotates = access.grants.first()?.rotates;
+            access
+                .grants
+                .iter()
+                .all(|grant| grant.rotates == rotates)
+                .then_some(if rotates {
+                    ApplicationClientType::Public
+                } else {
+                    ApplicationClientType::Confidential
+                })
+        });
     AccessResponse {
         application_name: application.map(|application| application.display_name().to_string()),
         application_available: application.is_some(),
+        client_type,
         effective_read_only: access.read_only || connect == Some(ApplicationConnectLevel::ReadOnly),
         connect,
         access,
@@ -81,13 +101,13 @@ struct PatchBody {
     expected_version: i64,
 }
 
-/// The context of a consent route: a signed-in browser session. Bearer
-/// tokens cannot consent.
-async fn consent_context(
+/// Account actions that require a signed-in browser session.
+async fn browser_account_context(
     state: &AppState,
     remote: SocketAddr,
     headers: &HeaderMap,
     operation: &str,
+    message: &str,
 ) -> Result<ManagementContext, Box<Response>> {
     let context =
         management_context(state, remote, headers, operation, ManagementAccess::Account).await?;
@@ -98,13 +118,29 @@ async fn consent_context(
                 StatusCode::FORBIDDEN,
                 operation,
                 ReasonCode::ManagementDenied,
-                "application authorization requires a signed-in browser session",
+                message,
                 None,
             )
             .await,
         ));
     }
     Ok(context)
+}
+
+async fn consent_context(
+    state: &AppState,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    operation: &str,
+) -> Result<ManagementContext, Box<Response>> {
+    browser_account_context(
+        state,
+        remote,
+        headers,
+        operation,
+        "application authorization requires a signed-in browser session",
+    )
+    .await
 }
 
 async fn hasher_unavailable(context: &ManagementContext, operation: &str) -> Response {
@@ -138,13 +174,10 @@ pub(crate) async fn authorization_inspect(
     let principal = context.identity.principal.clone();
     let read = management_store_call(&context, move |store| {
         let pending = store.application_authorization_request(&hasher, &request)?;
-        // A request is valid only while its application is registered with
-        // the request's exact redirect URI.
+        // Resolve the original client ID against this generation.
         let application = applications
-            .get(&pending.application_id)
-            .filter(|application| {
-                application.accepts_redirect_uri(&pending.parameters.redirect_uri)
-            })
+            .resolve_client_id(&pending.client_id)
+            .filter(|application| pending.matches_registration(&application.registration()))
             .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
         let connect = application.connect();
         let denial = store.application_connect_denial(
@@ -166,7 +199,7 @@ pub(crate) async fn authorization_inspect(
                 json!({"id": kind.id, "displayName": kind.display_name})
             })
             .collect();
-        Ok(json!({
+        let mut result = json!({
             "applicationId": application.id(),
             "applicationName": application.display_name(),
             "connect": connect,
@@ -175,7 +208,26 @@ pub(crate) async fn authorization_inspect(
             "canConnect": denial.is_none(),
             "denialReason": denial,
             "expiresAt": pending.expires_at,
-        }))
+        });
+        if application.client_type() == ApplicationClientType::Public {
+            let redirect = &pending.parameters.redirect_uri;
+            let uri = url::Url::parse(redirect)
+                .map_err(|_| ManagedStoreError::ApplicationAuthorizationInvalid)?;
+            let kind = if is_application_local_redirect_uri(redirect) {
+                "local"
+            } else {
+                "address"
+            };
+            result["clientType"] = json!(ApplicationClientType::Public);
+            if let Some(client_id_url) = application.client_id_url() {
+                result["clientId"] = json!(client_id_url);
+            }
+            result["returnTo"] = json!({
+                "kind": kind,
+                "host": uri.host_str().ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?,
+            });
+        }
+        Ok(result)
     })
     .await;
     match read {
@@ -238,35 +290,64 @@ pub(crate) async fn authorization_decide(
     // which the store checks the request's application and redirect URI
     // against before it approves or returns anything.
     let applications = context.snapshot.runtime.applications().clone();
+    let issuer = issuer(&context.snapshot);
     let principal = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
+        let issuer = issuer
+            .as_deref()
+            .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+        let addressed_client = OnceCell::new();
         let decided = store.decide_application_authorization(
             &hasher,
             &request,
             &principal,
-            &|application_id| applications.registration(application_id),
+            &|client_id| {
+                let application = applications.resolve_client_id(client_id)?;
+                if let Some(address) = application.client_id_url() {
+                    addressed_client.get_or_init(|| (application.id(), address));
+                }
+                Some(application.registration())
+            },
             decision == ConsentDecision::Approve,
-        )?;
+        );
+        let decided = match decided {
+            Err(error @ ManagedStoreError::ApplicationAccessDenied(_)) => {
+                let Some((application_id, address)) = addressed_client.into_inner() else {
+                    return Err(error);
+                };
+                return Ok(IdentityMutationOutcome::Refused {
+                    error,
+                    audit_target: json!({
+                        "applicationId": application_id,
+                        "clientId": address,
+                        "decision": decision,
+                    }),
+                });
+            }
+            result => result?,
+        };
         let parameters = &decided.parameters;
         let outcome = match &decided.code {
-            Some(code) => [
-                ("code", code.as_str()),
-                ("state", parameters.state.as_str()),
-            ],
-            None => [
-                ("error", "access_denied"),
-                ("state", parameters.state.as_str()),
-            ],
+            Some(code) => ("code", code.as_str()),
+            None => ("error", "access_denied"),
         };
-        let redirect_to = application_redirect(&parameters.redirect_uri, &outcome)
-            .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
-        let completion = json!({
+        let redirect_to = application_redirect(
+            &parameters.redirect_uri,
+            issuer,
+            outcome,
+            parameters.state.as_deref(),
+        )
+        .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+        let mut completion = json!({
             "principal": principal,
             "applicationId": decided.application_id,
             "decision": decision,
             "accessId": decided.access.as_ref().map(|access| access.access_id.as_str()),
         });
-        Ok((
+        if let Some(client_id_url) = decided.client_id_url.as_deref() {
+            completion["clientId"] = json!(client_id_url);
+        }
+        Ok(IdentityMutationOutcome::Committed(
             json!({"decision": decision, "redirectTo": redirect_to}),
             completion,
         ))
@@ -362,6 +443,41 @@ pub(crate) async fn remove_own(
         Ok((json!({"removed": true}), completion))
     })
     .await
+}
+
+pub(crate) async fn remove_own_grant(
+    State(state): State<AppState>,
+    Path((access, grant)): Path<(String, String)>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let operation = APPLICATIONS_GRANTS_REMOVE;
+    let context = match browser_account_context(
+        &state,
+        remote,
+        &headers,
+        operation,
+        "removing a sign-in requires a signed-in browser session",
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return *response,
+    };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[
+            Id::CanonicalUuid("accessId", &access),
+            Id::CanonicalUuid("grantId", &grant),
+        ],
+    )
+    .await
+    {
+        return *response;
+    }
+    let principal = context.identity.principal.clone();
+    remove_grant(state, context, operation, principal, access, grant).await
 }
 
 pub(crate) async fn admin_list(
@@ -520,6 +636,76 @@ pub(crate) async fn admin_delete(
             store.remove_application_access(&principal, &access, expected_version, &actor)?;
         let completion = json!({"principal": removed.principal_id, "accessId": removed.access_id,
             "applicationId": removed.application_id, "before": settings(&removed), "after": null});
+        Ok((json!({"removed": true}), completion))
+    })
+    .await
+}
+
+pub(crate) async fn admin_delete_grant(
+    State(state): State<AppState>,
+    Path((principal, access, grant)): Path<(String, String, String)>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let operation = ADMIN_APPLICATION_GRANTS_DELETE;
+    let context = match management_context(
+        &state,
+        remote,
+        &headers,
+        operation,
+        ManagementAccess::AdminWrite,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return *response,
+    };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[
+            Id::Principal(&principal),
+            Id::CanonicalUuid("accessId", &access),
+            Id::CanonicalUuid("grantId", &grant),
+        ],
+    )
+    .await
+    {
+        return *response;
+    }
+    remove_grant(state, context, operation, principal, access, grant).await
+}
+
+async fn remove_grant(
+    state: AppState,
+    context: ManagementContext,
+    operation: &'static str,
+    principal: String,
+    access: String,
+    grant: String,
+) -> Response {
+    let mut target = json!({"accessId": access, "grantId": grant});
+    if operation == ADMIN_APPLICATION_GRANTS_DELETE {
+        target["principal"] = json!(principal);
+    }
+    let target = Some(target);
+    if let Err(response) =
+        management_write_audit_preflight(&context, operation, target.clone()).await
+    {
+        return *response;
+    }
+    let actor = context.identity.principal.clone();
+    committed_identity_mutation(state, context, operation, target, move |store| {
+        let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;
+        let completion = json!({
+            "principal": removed.access.principal_id,
+            "applicationId": removed.access.application_id,
+            "accessId": removed.access.access_id,
+            "grantId": grant,
+            "revokedTokens": removed.revoked_tokens,
+            "connected": !removed.disconnected,
+            "accessRemoved": removed.row_removed,
+        });
         Ok((json!({"removed": true}), completion))
     })
     .await

@@ -1813,6 +1813,15 @@ ledger; rollback requires the matching pre-migration database, configuration,
 keys and binary. Do not remove columns or edit the ledger. See
 [application access storage](database.md#application-access).
 
+Migration `042_application_grants` stores each connected access as a grant and
+keeps its existing refresh token, Broker tokens and application keys usable.
+Back up before starting the new Broker with `auto_migrate = true`. Upgrade
+the Broker, CLI and portal together for sign-in listing and removal. Check
+`agent-access admin store status` for `042_application_grants` and verify
+refresh on the isolated restored copy. For rollback, restore the pre-042
+database with its matching executable, configuration and keys. See
+[application access storage](database.md#application-access).
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained
@@ -2792,7 +2801,55 @@ failure reports that failure's class. Invalid grants require owner reconnect. No
 ## Application operations
 
 [Applications](applications.md) are registered in `[applications.<id>]` and
-loaded with their client secrets at startup and reload.
+loaded at startup and reload. The Broker also loads the secrets of
+confidential clients.
+
+### List an installed application
+
+```toml
+[applications.example-editor]
+display_name = "Example Editor"
+client_type = "public"
+redirect_uris = ["http://127.0.0.1/callback"]
+connect = "read_only"
+allowed_execution_contexts = ["default"]
+allowed_services = ["example-service"]
+access_token_ttl = "8h"
+refresh_idle_ttl = "30d"
+```
+
+Provide the person with the MCP address and this registration's client ID
+(`example-editor`). If the application presents its own client address, add a
+`client_id_url` such as `https://editor.example.test/oauth/client.json` and
+use that exact address as the client ID. Use the program's approved return
+addresses. For local HTTP returns the client supplies its listening port.
+An HTTPS return address gives its recipient the authorization code. List it
+when you trust that recipient to exchange the code and hold the Broker token.
+Enable [MCP sign-in discovery](configuration.md#mcp) and permit the protected
+resource metadata at the MCP origin and the authorization server routes at
+the issuer origin. Use one origin for both when possible. Preserve the
+client's `Authorization` header and MCP query through ingress.
+
+Any program can present a public client ID. Set `connect`,
+`allowed_services` and `allowed_execution_contexts` for the access you are
+willing to grant after a person's approval. Include the context used by the
+client and its agents. A service-specific MCP URL selects the tool view.
+Broker tokens can also be presented to the HTTP API, CLI and Git gateway
+within the registration limits and the person's service grants. Use
+`connect = "read_only"` to permit read actions only. Administrators use
+**Enabled** and **Read-only** to narrow one person's access and **Remove**
+beside a sign-in to end it.
+See [per-person application controls](administrator-guide.md#review-application-access).
+
+An installed application's access holds up to 64 sign-ins, each with up to
+16 live Broker tokens. A new exchange at the sign-in limit ends the least
+recently used sign-in. A mint at the token limit ends that sign-in's oldest
+live token. A sign-in past the active `refresh_idle_ttl` cannot renew. It
+remains listed and counts while one of its Broker tokens is live. Retention
+can remove it once all those tokens end. See
+[limits and retention](applications.md#limits-and-retention).
+
+### Configure confidential clients
 
 - Create each client secret as 16 to 1,024 visible ASCII bytes, for example
   `openssl rand -base64 48 | tr -d '\n'`, in a file only the Broker can read,
@@ -2808,20 +2865,26 @@ loaded with their client secrets at startup and reload.
   its maximum lifetime does. Application IDs cannot start with `aab_`.
 - To rotate a secret, replace the file and reload; the old secret stops
   working at once and refresh tokens are unaffected.
+
+### Change or remove a registration
+
 - To stop an application for everyone, set `connect = "none"` or remove its
   table and reload. The reload ends every Broker token and key the application holds.
-  People's access rows remain, mint nothing, and work again with the same
-  refresh tokens when the registration returns.
+  The person's access is retained. A still-usable refresh token can mint
+  again if the same registration returns and permits connecting.
 - Narrowing takes effect at the reload that admits it, and at startup.
   Changing `connect` to `read_only` ends the application's write-capable
   Broker tokens; changing `allowed_execution_contexts` or `allowed_services`
   ends Broker tokens minted with the previous lists. Clients obtain new tokens
   at their next request with their existing refresh tokens. These changes
-  preserve keys, and forwarded-key requests use the current limits. Type changes
-  preserve keys too: resolution uses the current eligible types and deadlines.
+  preserve keys, and forwarded-key requests use the current limits. Changes
+  to access key types preserve keys too. Resolution uses the current eligible
+  types and deadlines. Changing `client_type` or `client_id_url` ends the
+  affected sign-ins' credentials and records `client_changed`. Those sign-ins
+  cannot refresh under the changed registration. The person signs in again.
   Each reload or startup that ended credentials writes one
-  `applications.tokens.reconciled` audit record per application; its
-  `revokedTokens` counts both Broker tokens and keys. The step runs once the new configuration
+  `applications.tokens.reconciled` audit record per application and reason.
+  Its `revokedTokens` counts both Broker tokens and keys. The step runs once the new configuration
   is active and holds off token requests and further reloads until it has
   finished, even when the reload request itself is abandoned; a rejected
   reload ends nothing. If the step fails, the reload still succeeds, reports
@@ -2848,8 +2911,9 @@ loaded with their client secrets at startup and reload.
   that does not finish in time is logged as
   `application_owner_shutdown_unfinalized`: its store change may have
   committed without its audit record.
-- Removing a redirect URI invalidates the pending approval requests and
-  unexchanged codes issued for it.
+- Removing a redirect URI invalidates pending approvals and unexchanged
+  codes issued for it. A client type or client address change invalidates
+  approvals and codes for the earlier client.
 - A reload fences token requests: one admitted under the previous generation
   answers `temporarily_unavailable` and the application retries.
 - The token, revocation, introspection and authorization endpoints share

@@ -2978,14 +2978,16 @@ async fn access_keys_are_not_broker_credentials_on_http_surfaces() {
             "example-runner".into(),
             agent_access_core::ApplicationConfig {
                 display_name: "Example Runner".into(),
-                client_secret_ref: format!("file:{}", secret_path.display()),
+                client_type: agent_access_core::ApplicationClientType::Confidential,
+                client_id_url: None,
+                client_secret_ref: Some(format!("file:{}", secret_path.display())),
                 redirect_uris: vec!["https://runner.example.test/callback".into()],
                 connect: agent_access_core::ApplicationConnectLevel::ReadOnly,
                 allowed_execution_contexts: vec!["default".into()],
                 allowed_services: None,
                 access_token_ttl: "8h".into(),
                 refresh_idle_ttl: "90d".into(),
-                access_key_types: Vec::new(),
+                access_key_types: None,
             },
         );
     })

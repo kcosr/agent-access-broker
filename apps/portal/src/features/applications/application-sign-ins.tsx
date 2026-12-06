@@ -1,0 +1,52 @@
+import { useId } from "react";
+import { applicationAccessName, liveTokenSummary } from "../../lib/applications";
+import type { ApplicationAccess, ApplicationGrant } from "../../types";
+import { Badge, Button, Time } from "../../workbench";
+
+type SignInActions = {
+  busy: boolean;
+  onRemove?: (grant: ApplicationGrant) => void;
+};
+
+export function ApplicationSignInRow({ access, columnCount, busy, onRemove }: SignInActions & { access: ApplicationAccess; columnCount: number }) {
+  if (access.clientType !== "public" || !access.grants.length) return null;
+  return (
+    <tr>
+      <td colSpan={columnCount} className="pt-application-sign-ins-cell">
+        <ul className="pt-application-sign-ins" role="list" aria-label={`Sign-ins for ${applicationAccessName(access)}`}>
+          {access.grants.map((grant) => <ApplicationSignIn key={grant.grantId} grant={grant} busy={busy} onRemove={onRemove} />)}
+        </ul>
+      </td>
+    </tr>
+  );
+}
+
+function ApplicationSignIn({ grant, busy, onRemove }: SignInActions & { grant: ApplicationGrant }) {
+  const dates = useId();
+  return (
+    <li className="pt-application-sign-in">
+      <div className="pt-application-sign-in-details wb-small wb-muted">
+        {grant.resource ? <div>MCP address <span className="wb-num inline-block max-w-full">{grant.resource}</span></div> : null}
+        {grant.clientId ? <div>Client address <span className="wb-num inline-block max-w-full">{grant.clientId}</span></div> : null}
+        <div id={dates} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span>Created <Time value={grant.createdAt} format="datetime" /></span>
+          <span>Last used <Time value={grant.lastUsedAt} format="datetime" /></span>
+          <span>{liveTokenSummary(grant.liveTokenCount)}</span>
+          {grant.lapsed ? <Badge tone="warning" title="This sign-in can no longer renew">Lapsed</Badge> : null}
+        </div>
+      </div>
+      {onRemove ? (
+        <Button
+          size="sm"
+          variant="danger-ghost"
+          disabled={busy}
+          aria-label={grant.resource ? `Remove sign-in for ${grant.resource}` : "Remove sign-in"}
+          aria-describedby={dates}
+          onClick={() => onRemove(grant)}
+        >
+          Remove
+        </Button>
+      ) : null}
+    </li>
+  );
+}

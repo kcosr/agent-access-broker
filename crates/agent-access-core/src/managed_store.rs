@@ -108,7 +108,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_GRANTS_VERSION;
+const MANAGED_STORE_APPLICATION_GRANTS_VERSION: &str = "042_application_grants";
 const MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION: &str = "041_application_access_keys";
 const MANAGED_STORE_ACCESS_KEYS_VERSION: &str = "040_access_keys";
 const MANAGED_STORE_RESOURCE_BROWSER_URLS_VERSION: &str = "039_resource_browser_urls";
@@ -374,6 +375,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/application_access_keys.sql"),
         seed: None,
         structural_validation: access_keys::validate_application_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_APPLICATION_GRANTS_VERSION,
+        checksum: "41201899a00d67d18bb7e372fbe6b779a9a2dfad395d22de2a20264275d2d460",
+        sql: include_str!("managed_store/application_grants.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_application_grants_structure,
     },
 ];
 
@@ -818,6 +826,8 @@ pub struct ManagedStore {
     oauth_revocation: Arc<Mutex<Option<oauth_revocation::RevocationCapture>>>,
     /// The username settings of the configuration this store serves.
     account_username_policy: Arc<Mutex<Arc<crate::AccountUsernamePolicy>>>,
+    /// Refresh idle limits of the runtime generation this store handle serves.
+    application_idle_ttls: Arc<BTreeMap<String, u64>>,
     local_password_work: Arc<LocalPasswordWork>,
     credential_material_proofs: Arc<Mutex<CredentialMaterialProofs>>,
     schema_version: String,
@@ -923,6 +933,7 @@ impl ManagedStore {
             identity_key_ring: Arc::new(Mutex::new(None)),
             oauth_revocation: Arc::new(Mutex::new(None)),
             account_username_policy: Arc::default(),
+            application_idle_ttls: Arc::default(),
             schema_version,
             schema_checksum,
             latest_migration_checksum,

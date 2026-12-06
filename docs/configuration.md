@@ -346,10 +346,26 @@ ordinary anonymous service discovery and browser cookies do not apply here.
 With a Bearer `broker_tokens` source, token options report this URL and the
 portal shows MCP client setup after issuing an agent token.
 
+MCP sign-in discovery is available when `[mcp].enabled = true`, an
+`Authorization` source uses `scheme = "Bearer"` and `type = "broker_tokens"`,
+browser sign-in is enabled with `browser_auth.public_origin`, and an
+application is listed with `client_type = "public"`. The Broker evaluates
+these conditions against the active configuration after reload. Use a shared
+origin for `[mcp].public_url` and `browser_auth.public_origin` when possible,
+for example `https://broker.example.test/mcp` and `https://broker.example.test`.
+Configure and share MCP addresses in the parsed form used by the discovery
+pointer and the metadata document's `resource` value, with a lowercase scheme
+and host and the default port omitted.
+Serve the protected resource routes at the MCP origin and the authorization
+server routes at the issuer origin. Preserve the whole query in routing
+both MCP requests and protected resource metadata requests. See
+[MCP sign-in](mcp.md#sign-in-with-a-listed-application).
+
 `allowed_origins` contains exact canonical HTTP(S) origins, without paths or
 wildcards. An empty list permits clients that omit Origin and rejects all
-requests that supply it. This is Origin validation, not a browser CORS or OAuth
-onboarding implementation. Host and session checks also apply to native clients.
+requests that supply it. It validates the request's Origin. Host and session
+checks also apply to native clients. The browser handles application consent
+at the portal. MCP sends no cross-origin response headers for that flow.
 
 The request cap cannot exceed `limits.max_http_body_bytes`. Response size counts
 the serialized MCP result, including structured content and any emitted escaped
@@ -3075,10 +3091,10 @@ new administrator is rejected without provisioning one.
 ## Applications
 
 `[applications.<id>]` registers a client application that obtains short-lived
-Broker tokens and access keys for a person who approved it in the portal. The contract, flow
-and administration are in [applications.md](applications.md). The table name
-is the OAuth client ID: at most 64 safe identifier characters, without `:`
-and without the `aab_` prefix.
+Broker tokens for a person who approves it in the portal. Confidential clients
+can also obtain access keys. The registration ID is at most 64 safe identifier
+characters and excludes `:` and the `aab_` prefix. The client uses this ID
+unless its registration sets `client_id_url`. See [application access](applications.md).
 
 ```toml
 [applications.example-runner]
@@ -3087,36 +3103,56 @@ client_secret_ref = "file:/run/secrets/example-runner-client-secret"
 redirect_uris = ["https://runner.example.test/auth/broker/callback"]
 connect = "read_write"
 allowed_execution_contexts = ["internal"]
-allowed_services = ["jira"]
 # access_key_types = ["inference"] # IDs configured under access_key_types
 access_token_ttl = "8h"
 refresh_idle_ttl = "90d"
+
+[applications.example-editor]
+display_name = "Example Editor"
+client_type = "public"
+client_id_url = "https://editor.example.test/oauth/client.json"
+redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
+connect = "read_only"
+allowed_execution_contexts = ["internal"]
+access_token_ttl = "8h"
 ```
 
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `display_name` | yes | The name people see on the approval page: 1 to 128 bytes, no control characters or surrounding whitespace. |
-| `client_secret_ref` | yes | An `env:` or `file:` reference to the client secret. |
-| `redirect_uris` | yes | 1 to 16 distinct absolute `https` URIs of at most 2,048 bytes, without fragment or credentials. Plain `http` is accepted only for a loopback host. A request's `redirect_uri` must equal one exactly. |
+| `client_type` | no | `confidential` (default) or `public` for an installed application. |
+| `client_id_url` | no | Optional HTTPS client address for a public registration. If set, the client sends this address as its client ID. Omit for confidential clients. |
+| `client_secret_ref` | confidential only | An `env:` or `file:` reference to the client secret. Omit for public clients. |
+| `redirect_uris` | yes | 1 to 16 distinct return addresses, each at most 2,048 bytes, without fragments or credentials. Confidential clients use exact `https` or loopback `http` addresses. Public clients use exact `https` addresses or `http` on `127.0.0.1`, `[::1]` or `localhost`, for which the port is ignored when matching. |
 | `connect` | yes | `none`, `read_only` or `read_write`: what everyone who connects receives. |
 | `allowed_execution_contexts` | yes | The context caveat of minted Broker tokens and current forwarded Broker access: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents use Broker access. |
 | `allowed_services` | no | When set, the service caveat of minted Broker tokens and current forwarded Broker access: one or more distinct service names. A name no service has grants nothing. |
-| `access_key_types` | no | Zero to 16 distinct configured access key type IDs. Absent or empty means no key minting. Unknown IDs, duplicates and longer lists fail startup and candidate reload; a rejected reload preserves the previous registration. |
+| `access_key_types` | no | Zero to 16 distinct configured access key type IDs for a confidential registration. Absent or empty means no key minting. Omit for public clients. |
 | `access_token_ttl` | no | Lifetime of each minted Broker token and upper bound for application key expiry; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. Eligible key types' finite maxima may shorten a key's expiry. |
-| `refresh_idle_ttl` | no | How long a refresh token may go unused before it stops working; default `90d`, at most `3650d`. |
+| `refresh_idle_ttl` | no | Idle lifetime of a grant's refresh token, measured from grant creation or last successful renewal. Default `90d`, at most `3650d`. A lapsed installed grant counts toward the access's grant limit while any of its Broker tokens remain live. |
 
 Applications require managed identity authority, `[managed_store]`,
 `[broker_tokens]` with a `broker_tokens` identity source,
 `browser_auth.enabled = true` with `browser_auth.public_origin` (the issuer of
 the authorization server), and `management.enabled = true`.
+For discovery from an MCP address, also enable
+[MCP sign-in](#mcp) with a Bearer `broker_tokens` source and a public registration.
 
-A client secret holds 16 to 1,024 visible ASCII bytes, cannot start with
-`aab_`, and must differ from every other application's secret and from every
-trusted caller credential. The secret file holds only the raw secret; the
-application sends it with HTTP Basic authentication. Secrets and registrations
-are loaded at startup and reload. A reload that changes or removes a
-registration applies to the next request; see
-[what a change affects](applications.md#registering-an-application).
+A client address is at most 512 bytes and must be an HTTPS URL with a DNS
+host without a trailing dot, a path besides `/`, and no credentials or
+fragment. It must be written exactly as the URL parser serializes it. Use lowercase host
+characters and omit the default port. The address must differ from every
+other registration's client address and have a different origin from
+`browser_auth.public_origin` and `[mcp].public_url`. The Broker uses the
+configured address as a client identifier.
+
+A confidential client's secret holds 16 to 1,024 visible ASCII bytes.
+It cannot start with `aab_` and must differ from every other client secret
+and trusted caller credential. The secret file holds only the raw secret.
+The client sends it with HTTP Basic authentication. A rejected candidate
+reload preserves the previous registrations. Changes to `client_type` or
+`client_id_url` affect credentials and sign-ins in progress.
+See [registration changes](applications.md#registering-an-application).
 
 Application key issuance ignores each type's `self_service` switch and does
 not select a `lifetime_options` value. Types used only by applications still

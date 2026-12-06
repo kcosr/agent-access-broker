@@ -8,7 +8,7 @@ use super::account_usernames::{
 use super::*;
 use crate::{
     ACCESS_KEY_MAX_TYPES, AccessKeyLifetime, AccessKeyTypes, AccountUsernamePolicy,
-    is_valid_execution_context_value, parse_access_key_lifetime,
+    ApplicationClientType, is_valid_execution_context_value, parse_access_key_lifetime,
 };
 
 /// Every access key starts with this; 43 unpadded base64url characters of
@@ -1175,6 +1175,7 @@ fn mint(
 
 pub(super) struct ApplicationKeyRequest<'a> {
     pub access: &'a ApplicationAccessRecord,
+    pub grant_id: &'a str,
     pub terms: &'a crate::ApplicationAccessTerms,
     pub broker_tools: bool,
 }
@@ -1192,6 +1193,7 @@ pub(super) fn mint_application_key(
 ) -> Result<Result<ApplicationAccessKeyMint, ApplicationGrantRefusal>, ManagedStoreError> {
     let ApplicationKeyRequest {
         access,
+        grant_id,
         terms,
         broker_tools,
     } = request;
@@ -1242,8 +1244,9 @@ pub(super) fn mint_application_key(
     conn.execute(
         "INSERT INTO access_keys
          (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
-          created_by, expires_at, application_access_id, broker_tools_fingerprint)
-         VALUES (?1, ?2, ?3, ?4, 'application', ?5, ?6, ?3, ?7, ?8, ?9)",
+          created_by, expires_at, application_access_id, broker_tools_fingerprint,
+          application_grant_id)
+         VALUES (?1, ?2, ?3, ?4, 'application', ?5, ?6, ?3, ?7, ?8, ?9, ?10)",
         params![
             key_id,
             hasher.hash(&token)?,
@@ -1253,7 +1256,8 @@ pub(super) fn mint_application_key(
             normalized_timestamp(created),
             normalized_timestamp(expires),
             access.access_id,
-            fingerprint
+            fingerprint,
+            grant_id,
         ],
     )
     .map_err(sql_unavailable)?;
@@ -1261,6 +1265,7 @@ pub(super) fn mint_application_key(
     Ok(Ok(ApplicationAccessKeyMint {
         issued: IssuedAccessKey { key: token, record },
         access: access.clone(),
+        grant_id: grant_id.to_string(),
         expires_in_seconds: ttl,
     }))
 }
@@ -1427,12 +1432,15 @@ pub(super) fn evaluate(
     let application_terms = if record.origin == AccessKeyOrigin::Application {
         let Some(access) =
             application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))?
-                .filter(|access| access.enabled && access.connected)
+                .filter(|access| access.enabled)
         else {
             return inactive(AccessKeyInactiveReason::Revoked);
         };
         let Some(terms) = registration(&access.application_id)
-            .filter(|current| current.application_id == access.application_id)
+            .filter(|current| {
+                current.application_id == access.application_id
+                    && current.client_type == ApplicationClientType::Confidential
+            })
             .and_then(|current| current.terms)
         else {
             return inactive(AccessKeyInactiveReason::NoAccessKeyType);
@@ -2009,32 +2017,27 @@ pub(super) fn check_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
 }
 
 pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        validate_structure(&tx)?;
-        tx.commit().map_err(sql_unavailable)?;
-        return Ok(());
-    }
-    imported_store::validate_structure_through(conn, MANAGED_STORE_ACCESS_KEYS_VERSION)?;
-    agent_token_issuance::validate_context_rows(conn)?;
-    imported_gateway_routes::check_rows(conn)?;
-    microsoft_enrollments::check_rows(conn)?;
-    application_access::check_rows(conn)?;
-    account_usernames::check_rows(conn)?;
-    check_rows(conn)
+    validate_structure_at(conn, MANAGED_STORE_ACCESS_KEYS_VERSION)
 }
 
 pub(super) fn validate_application_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION)
+}
+
+pub(super) fn validate_application_grants_structure(
+    conn: &Connection,
+) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_APPLICATION_GRANTS_VERSION)
+}
+
+fn validate_structure_at(conn: &Connection, version: &str) -> Result<(), ManagedStoreError> {
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        validate_application_structure(&tx)?;
+        validate_structure_at(&tx, version)?;
         tx.commit().map_err(sql_unavailable)?;
         return Ok(());
     }
-    imported_store::validate_structure_through(
-        conn,
-        MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION,
-    )?;
+    imported_store::validate_structure_through(conn, version)?;
     agent_token_issuance::validate_context_rows(conn)?;
     imported_gateway_routes::check_rows(conn)?;
     microsoft_enrollments::check_rows(conn)?;

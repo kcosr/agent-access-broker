@@ -3,14 +3,19 @@
 //! personal and administrative management of a person's application access.
 use super::*;
 use agent_access_core::{
-    ApplicationConfig, ApplicationConnectLevel, PrincipalAccessPatchRequest, PrincipalPatchRequest,
+    ApplicationClientType, ApplicationConfig, ApplicationConnectLevel, PrincipalAccessPatchRequest,
+    PrincipalPatchRequest,
 };
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
+#[path = "applications_discovery.rs"]
+mod discovery;
 #[path = "application_keys.rs"]
 mod keys;
+#[path = "applications_public_clients.rs"]
+mod public_clients;
 
 const APP: &str = "example-runner";
 const REDIRECT: &str = "https://runner.example.test/auth/broker/callback";
@@ -25,14 +30,16 @@ struct Apps {
 fn application(connect: ApplicationConnectLevel, secret_path: &Path) -> ApplicationConfig {
     ApplicationConfig {
         display_name: "Example Runner".into(),
-        client_secret_ref: format!("file:{}", secret_path.display()),
+        client_type: ApplicationClientType::Confidential,
+        client_id_url: None,
+        client_secret_ref: Some(format!("file:{}", secret_path.display())),
         redirect_uris: vec![REDIRECT.into()],
         connect,
         allowed_execution_contexts: vec!["default".into()],
         allowed_services: None,
         access_token_ttl: "8h".into(),
         refresh_idle_ttl: "90d".into(),
-        access_key_types: Vec::new(),
+        access_key_types: None,
     }
 }
 
@@ -227,6 +234,7 @@ impl Apps {
         assert_eq!(body["result"]["decision"], "approve");
         let redirect = redirect_parameters(&body);
         assert_eq!(redirect["state"], "client-state-1");
+        assert_eq!(redirect["iss"], "http://localhost");
         redirect["code"].clone()
     }
 
@@ -339,6 +347,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "token_endpoint_auth_methods_supported": ["client_secret_basic"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
             "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "authorization_response_iss_parameter_supported": true,
         })
     );
 
@@ -492,6 +501,14 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "{action}"
         );
     }
+    let issued = application_audit(&apps, "applications.token.issued");
+    let grant_id = issued[0]["grantId"].as_str().unwrap();
+    let revoked = application_audit(&apps, "applications.token.revoked")
+        .into_iter()
+        .find(|event| event["revoked"] == "refresh_token")
+        .unwrap();
+    assert_eq!(revoked["grantId"], grant_id);
+
     let audit = serde_json::to_string(&read_audit_records(&apps.fixture.audit_path)).unwrap();
     assert!(audit.contains(APP));
     for secret in [
@@ -711,6 +728,7 @@ async fn authorization_endpoint_never_redirects_to_an_unregistered_address() {
         let parameters = returned(apps.get(&uri).await);
         assert_eq!(parameters["error"], error, "{uri}");
         assert_eq!(parameters["state"], "client-state-1", "{uri}");
+        assert_eq!(parameters["iss"], "http://localhost", "{uri}");
         assert!(!parameters.contains_key("code"));
     }
     let without_state = returned(
@@ -718,6 +736,7 @@ async fn authorization_endpoint_never_redirects_to_an_unregistered_address() {
             .await,
     );
     assert_eq!(without_state["error"], "invalid_request");
+    assert_eq!(without_state["iss"], "http://localhost");
     assert!(!without_state.contains_key("state"));
 }
 
@@ -841,6 +860,7 @@ async fn consent_requires_a_browser_session_with_csrf_and_cancel_returns_access_
     let parameters = redirect_parameters(&body);
     assert_eq!(parameters["error"], "access_denied");
     assert_eq!(parameters["state"], "client-state-1");
+    assert_eq!(parameters["iss"], "http://localhost");
     assert!(!parameters.contains_key("code"));
     assert_eq!(apps.admin_access().await, json!([]));
     let (status, _) = apps.decide(&request, "approve").await;

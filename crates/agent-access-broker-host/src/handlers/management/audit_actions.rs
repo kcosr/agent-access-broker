@@ -20,6 +20,9 @@ pub(crate) const OIDC_LOGIN_FAILED: &str = "oidc.login.failed";
 pub(crate) const OIDC_MEMBERSHIP_RENEWED: &str = "oidc.membership.renewed";
 pub(crate) const OIDC_MEMBERSHIP_RENEWAL_FAILED: &str = "oidc.membership.renewal_failed";
 pub(crate) const OAUTH_CONNECTIONS_CALLBACK: &str = "oauth.connections.callback";
+pub(crate) const APPLICATIONS_GRANTS_REMOVE: &str = "applications.grants.remove";
+pub(crate) const ADMIN_APPLICATION_GRANTS_DELETE: &str =
+    "admin.principals.application_access.grants.delete";
 pub(crate) const APPLICATIONS_AUTHORIZE_REFUSED: &str = "applications.authorize.refused";
 pub(crate) const APPLICATIONS_TOKENS_RECONCILED: &str = "applications.tokens.reconciled";
 /// The fill of missing usernames after startup or reload named somebody,
@@ -27,6 +30,7 @@ pub(crate) const APPLICATIONS_TOKENS_RECONCILED: &str = "applications.tokens.rec
 pub(crate) const ACCOUNT_USERNAMES_ASSIGNED: &str = "account_usernames.assigned";
 /// A complete operation on the local peer-credential socket.
 pub(crate) const LOCAL_IDENTITY_TOKEN: &str = "local.identity_token";
+pub(crate) const APPLICATIONS_TOKEN_ATTEMPTED: &str = "applications.token.attempted";
 pub(crate) const APPLICATIONS_TOKEN_ISSUED: &str = "applications.token.issued";
 pub(crate) const APPLICATIONS_TOKEN_REFUSED: &str = "applications.token.refused";
 pub(crate) const APPLICATIONS_TOKEN_REVOKED: &str = "applications.token.revoked";
@@ -154,6 +158,7 @@ const NON_MANAGEMENT_ACTIONS: &[&str] = &[
     OAUTH_CONNECTIONS_CALLBACK,
     APPLICATIONS_AUTHORIZE_REFUSED,
     APPLICATIONS_TOKENS_RECONCILED,
+    APPLICATIONS_TOKEN_ATTEMPTED,
     APPLICATIONS_TOKEN_ISSUED,
     APPLICATIONS_TOKEN_REFUSED,
     APPLICATIONS_TOKEN_REVOKED,

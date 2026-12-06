@@ -1637,23 +1637,25 @@ and [account settings](roles.md#agent-token-issuance).
 
 ## Application access
 
-A [registered application](applications.md) obtains Broker tokens and access
-keys for a person who approved it. The Broker is its OAuth 2.0 authorization
-server (authorization code with PKCE, confidential preregistered clients,
-refresh tokens that do not rotate, RFC 8414 metadata, RFC 7009 revocation and
-RFC 7662 status). A Broker token is an ordinary `agent_invoke` row in
+A registered application obtains Broker tokens for a person who approved
+it. Both confidential clients and listed installed applications use OAuth
+authorization code with PKCE. Confidential clients also use HTTP Basic
+authentication, non-rotating refresh tokens, revocation and token status.
+Installed applications use rotating refresh tokens and can revoke their
+own grants and Broker tokens. A Broker token is an ordinary `agent_invoke` row in
 `broker_tokens`. An access key lives in `access_keys` and identifies its owner
 to a resolving service. A Broker-tools key also supports the trusted
 fingerprint identity path, within the application's current Broker limits;
-the raw key is never a Broker credential.
+the raw key is never a Broker credential. See [registered applications](applications.md).
 
-Registrations are TOML (`[applications.<id>]`), loaded with their client
+Registrations are TOML (`[applications.<id>]`), loaded with confidential client
 secrets into each runtime generation beside the trusted callers
 (`applications_config.rs`). The managed store owns everything else
-(`managed_store/application_access.rs`, migration `037_application_access`):
+(`managed_store/application_access.rs`, migrations `037_application_access`,
+`041_application_access_keys` and `042_application_grants`):
 
-- **Pending requests.** The authorization endpoint validates the client and its
-  exact redirect URI, stores the request for 10 minutes and redirects the
+- **Pending requests.** The authorization endpoint resolves the client by
+  registered ID or client address and matches its return URI. It stores the request for 10 minutes and redirects the
   browser to the literal portal path `/ui/authorize/<id>`, which the existing
   sign-in return rule carries through local or Microsoft sign-in. The store
   keeps the ID's hash and encrypts the request under a key derived from the
@@ -1668,36 +1670,56 @@ secrets into each runtime generation beside the trusted callers
   stays as it is until the code is redeemed. A refused approval rolls back,
   leaving the request for the return to the application. The read supplies the
   current registration's access key type IDs and display names in configured
-  order. Consent shows those types and that an administrator can change them;
-  eligibility and username standing do not gate approval.
-- **Minting.** Code exchange and refresh share one transaction that consumes
-  the code or finds the refresh-token hash and re-checks the application, the
-  access, the person, refresh idleness and the live-token bound before
-  inserting the token. A redeemed code is the new grant: the same transaction
-  installs its refresh token and ends the previous one, the Broker tokens and
-  access keys minted through it and the access's other pending codes. A Broker
-  token's caveats are the application's contexts and services
+  order. Confidential consent shows those types and explains that an
+  administrator can change them. Eligibility and username standing do not
+  gate approval. Installed consent shows the return host, whether it is local,
+  and the registered client address when present. Browser returns carry `iss`.
+- **Minting.** The token route authenticates Basic for a request with any
+  `Authorization` header. Otherwise it validates the form and resolves the
+  installed client before inspecting the grant. Code exchange and refresh
+  run in immediate transactions. A confidential exchange replaces
+  every prior grant on the access, ends their credentials and cancels its other
+  outstanding codes. An installed application adds one grant per exchange, evicts
+  the least recently used grant at 64, and keeps the other grants and codes.
+  Each installed grant records the authorization resource without its query
+  when supplied. Another mint at 16 live Broker tokens for that grant ends
+  its oldest live token in the same transaction. A Broker token's caveats
+  are the application's contexts and services
   and `readOnly` when the application's level is `read_only` or the access is
   read-only. The host runs it through the reload fence used for token issuance
   (`token_store_call_from_snapshot`), so the registration it was admitted with
   is the current one, in an owner task that also writes the completion audit
   and keeps the request's admission permit until it has finished, whether or
-  not the response waiter is still there. A failed audit withholds the
-  committed token and is never retried.
-- **Access keys.** A refresh request selects one of two fixed `resource` URIs
+  not the response waiter is still there. An installed application's exchange
+  and refresh require a successful attempt audit before the store transaction.
+  A failed completion audit withholds the committed token.
+- **Rotation.** An installed application's refresh token has a fixed
+  handle and rotating secret. The transaction classifies the token before
+  checking whether the grant can mint. A successful refresh using the
+  current token retires it and changes the secret. For 60 seconds, presenting
+  the latest retired token lets the Broker decrypt the current secret using
+  that token and the Broker's token hash key. The retry returns the same
+  current refresh token in another mint. Earlier tokens retired within 60 seconds
+  fail with `invalid_grant` and leave the grant in place. Other tokens with
+  the handle of that client's live grant are reuse. The transaction ends the
+  grant with its Broker tokens and the refusal records the affected grant.
+- **Access keys.** A confidential refresh request selects one of two fixed `resource` URIs
   for a resolving-service key or a Broker-tools key; absent `resource` selects
   a Broker token. The mint transaction checks the current registration's
   types, the person's key standing and eligibility, then its independent cap
-  of 256 live keys per access. The key records the access link and username
-  incarnation, no type links, and a fixed expiry bounded by the registration
-  TTL and eligible types' current maxima. Only a Broker-tools key stores a
-  fingerprint (migration `041_application_access_keys`). Resolution and status
-  evaluate current standing, linked access, registration and eligible types.
+  of 256 live keys per access. The key records the access link, its grant ID,
+  the username incarnation and a fixed expiry bounded by the registration
+  TTL and eligible types' current maxima. Application keys carry no stored
+  type links. Only a Broker-tools key stores a fingerprint (migration
+  `041_application_access_keys`). Resolution and status
+  evaluate current standing, linked access and grant, registration and eligible
+  types.
 - **Ending tokens.** Every actual access-settings change revokes its live
   Broker tokens; it ends keys only when disabling the access. Removal,
-  disconnect, redeemed re-approval and refresh-token revocation end both kinds
-  transactionally. A database trigger ends Broker tokens when the person is
-  disabled; keys become inactive while disabled or identity access is paused,
+  disconnect and confidential code exchange end both credential kinds across the
+  access. Refresh-token revocation ends that grant's Broker tokens and keys
+  in the same transaction. A database trigger ends Broker tokens when the
+  person is disabled; keys become inactive while disabled or identity access is paused,
   without revocation. Startup and each reload, once its generation is published
   and can no longer be rejected, revoke the live Broker tokens the generation's registrations would no
   longer mint, so an operator's narrowing never waits for token expiry. The
@@ -1706,18 +1728,34 @@ secrets into each runtime generation beside the trusted callers
   cancelled and no mint or reload interleaves; mint re-checks the published
   registration, so nothing is minted under the old one meanwhile. A failure
   is reported in the reload result, logged and audited, and retried by the
-  next reload or startup. Keys end only for a removed registration or one
-  with `connect = "none"`; narrowing Broker limits never revokes them. Current
+  next reload or startup. Keys end for a removed registration, one
+  with `connect = "none"`, or one whose client type or address has changed.
+  A client change ends the earlier grant's Broker tokens too, with the
+  audit reason `client_changed`. Reconciliation keeps the grant. Current
   evaluation stops invalid keys even if reconciliation fails. The
   `revokedTokens` result and audit count includes keys. Startup has published
   nothing, so it stops instead of serving when the step fails.
-- **Restrictions outlive consent.** A disconnect by the person or the
-  application clears the refresh token but keeps a disabled or read-only row
-  for the next approval to reuse; only an administrator deletes it. The
+- **Restrictions outlive consent.** A person's disconnect ends every grant
+  on the access. Single-sign-in removal through the personal browser route or
+  administrator route ends that grant and its live credentials in the same
+  transaction. Ending the last counted grant through those routes disconnects
+  the access and cancels outstanding codes. A confidential client's refresh-token revocation disconnects
+  the access only when the revoked grant is its last. An installed
+  application revokes its own grant by refresh-token handle, or a single
+  Broker token by its grant link. Revoking or ending the installed grant
+  through reuse preserves the access settings and outstanding codes.
+  A disabled or read-only access stays available
+  for the next approval, and only an administrator can delete it. The
   settings version does not move for connecting or disconnecting.
-- **Current registration.** The decision and the code exchange check the
-  stored redirect URI against the fenced generation's registration, so nothing
-  is returned to an address removed at reload. Tokens carry
+- **Idle grants.** A rotating grant past the current registration's idle
+  TTL cannot refresh. It still keeps the access connected and counts toward
+  the cap while its Broker tokens are live. When they have all ended, it
+  ceases to count and retention purges it. The access survives retention
+  while a code awaits exchange, a live credential remains or an
+  administrator's restriction applies.
+- **Current registration.** Consent reads, decisions and code exchange
+  resolve the stored client ID against the fenced generation and require
+  the same application, type and a matching return URI. Tokens carry
   `application_access_id` and keys have the `application` origin, which hide
   them from the individual inventories and select them for deletion 7 days
   after they end. Access lists' `liveTokenCount` counts unrevoked, unexpired
@@ -1728,10 +1766,11 @@ The token, revocation and introspection endpoints answer RFC 6749 JSON. A
 response layer outside transport admission rewrites other refusals on those
 paths, so rate limits and body limits keep the same contract. Transport
 admission classes all three paths as authentication requests, so an unrelated
-Broker token or session never exempts them from the source budget. Connecting is independent
-of self-service and of the agent-token issuance policy; the personal routes use
-a management access that requires only a browser session or `user_manage`
-token.
+Broker token or session never exempts them from the source budget. Connecting
+is independent of self-service and agent-token issuance policy. A person can
+list or disconnect an entire application access using a browser session or
+`user_manage` token. Consent and personal removal of one sign-in require a
+signed-in browser session, with CSRF protection on writes.
 
 ## Usernames and access keys
 

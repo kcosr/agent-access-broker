@@ -206,7 +206,7 @@ Only when no identity token matches does lookup check the stored fingerprint
 of a [Broker-tools application key](applications.md#broker-tools-through-a-trusted-caller).
 Proxy-only, portal and administrator keys store none. The key must pass the
 full current active test, including expiry, username standing, identity-access
-pause, linked access and eligible-type deadlines. Its request carries the
+pause, linked access and grant, and eligible-type deadlines. Its request carries the
 current application's contexts, services and effective read-only limits,
 through the same invocation ceiling used by Broker tokens. Lookup writes no
 usage state. The private proof binds the person and gate, fingerprint, key,

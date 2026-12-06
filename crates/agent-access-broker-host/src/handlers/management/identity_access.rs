@@ -121,12 +121,26 @@ pub(crate) async fn patch(
     .await
 }
 
+pub(crate) enum IdentityMutationOutcome {
+    Committed(Value, Value),
+    Refused {
+        error: ManagedStoreError,
+        audit_target: Value,
+    },
+}
+
+impl From<(Value, Value)> for IdentityMutationOutcome {
+    fn from((result, completion): (Value, Value)) -> Self {
+        Self::Committed(result, completion)
+    }
+}
+
 /// Keep mandatory-preflight writes and their safe completion audit owned after
 /// the HTTP response waiter disappears. Completion failure cannot undo a commit.
 /// The owner holds a shutdown-drain lease from before it is spawned until its
 /// store work and completion audit are done, so shutdown waits for it before
 /// the audit writers close.
-pub(crate) async fn committed_identity_mutation<F>(
+pub(crate) async fn committed_identity_mutation<F, T>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -134,7 +148,8 @@ pub(crate) async fn committed_identity_mutation<F>(
     mutate: F,
 ) -> Response
 where
-    F: FnOnce(ManagedStore) -> Result<(Value, Value), ManagedStoreError> + Send + 'static,
+    F: FnOnce(ManagedStore) -> Result<T, ManagedStoreError> + Send + 'static,
+    T: Into<IdentityMutationOutcome> + Send + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
@@ -143,12 +158,28 @@ where
     let owner = tokio::spawn(async move {
         let _lease = lease;
         let context = owner_context;
-        match management_token_store_call(&state, &context, move |store, _, _| mutate(store)).await
-        {
-            Ok((result, completion)) => {
+        let outcome = management_token_store_call(&state, &context, move |store, _, _| {
+            mutate(store).map(Into::into)
+        })
+        .await;
+        match outcome {
+            Ok(IdentityMutationOutcome::Committed(result, completion)) => {
                 management_committed_write_audit_completion(&context, operation, Some(completion))
                     .await;
                 management_pre_audited_success_response(&context, operation, owner_target, result)
+            }
+            Ok(IdentityMutationOutcome::Refused {
+                error,
+                audit_target,
+            }) => {
+                management_store_error_response_with_audit_target(
+                    &context,
+                    operation,
+                    owner_target,
+                    error,
+                    Some(audit_target),
+                )
+                .await
             }
             Err(error) => {
                 management_store_error_response(&context, operation, owner_target, error).await

@@ -1,10 +1,7 @@
-// Real Broker + SQLite acceptance of application access in the portal: no API
-// routing. Only the application's own redirect address is answered by the
-// test, standing in for the client application. The application's side of
-// the OAuth flow (authorization request, code exchange, refresh) is driven
-// over HTTP with its client secret. The last test rewrites the Broker's
-// configuration file and reloads it from the System page.
-import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+// Real Broker and SQLite acceptance of application access in the portal.
+// Playwright serves the applications' callback pages. The tests drive the
+// client side of OAuth over HTTP and approve and remove access in the portal.
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -24,7 +21,18 @@ const USER = "alex";
 const USER_PASSWORD = "alex-password-value";
 const RUNNER = { id: "example-runner", name: "Example Runner", callback: "https://runner.example.test/auth/broker/callback" };
 const NOTES = { id: "example-notes", name: "Example Notes", callback: "https://notes.example.test/auth/broker/callback" };
-type Application = typeof RUNNER;
+type Application = typeof RUNNER & { clientType?: "public"; clientAddress?: string };
+const EDITOR: Application = {
+  id: "example-editor", name: "Example Editor", clientType: "public", callback: "http://127.0.0.1:43117/editor/oauth-return"
+};
+const ASSISTANT: Application = {
+  id: "example-assistant",
+  name: "Example Assistant",
+  clientType: "public",
+  clientAddress: "https://assistant.example.test/client.json",
+  callback: "https://assistant.example.test/desktop/oauth-return?flow=desktop-fixture"
+};
+const APPROVAL_WARNING = "Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.";
 
 let broker: ChildProcessWithoutNullStreams | undefined;
 let root = "";
@@ -134,6 +142,9 @@ pepper_ref = "file:${root}/pepper"
 enabled = true
 mount_path = "/ui"
 static_dir = ${JSON.stringify(portalDist)}
+[mcp]
+enabled = true
+public_url = "${baseUrl}/mcp"
 [management]
 enabled = true
 [management.initial_admin]
@@ -160,6 +171,21 @@ redirect_uris = ["${NOTES.callback}"]
 connect = "read_only"
 allowed_execution_contexts = ["default"]
 access_token_ttl = "1h"
+[applications.${EDITOR.id}]
+display_name = "${EDITOR.name}"
+client_type = "public"
+redirect_uris = ["http://127.0.0.1/editor/oauth-return"]
+connect = "read_write"
+allowed_execution_contexts = ["default"]
+access_token_ttl = "1h"
+[applications.${ASSISTANT.id}]
+display_name = "${ASSISTANT.name}"
+client_type = "public"
+client_id_url = "${ASSISTANT.clientAddress}"
+redirect_uris = ["${ASSISTANT.callback}"]
+connect = "read_write"
+allowed_execution_contexts = ["default"]
+access_token_ttl = "1h"
 [policy]
 authority = "managed"
 default_decision = "deny"
@@ -175,8 +201,10 @@ upload_spool_dir = ${quoted("spool")}
 /** A browser whose only non-Broker destination is the applications' redirect addresses. */
 async function newContext(browser: Browser) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  await context.route(/^https:\/\/(runner|notes)\.example\.test\//, (route) =>
-    route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Application</title><h1>Back in the application</h1>" }));
+  const callbackPage = (route: Route) =>
+    route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Application</title><h1>Back in the application</h1>" });
+  await context.route(/^https:\/\/(runner|notes|assistant)\.example\.test\//, callbackPage);
+  await context.route(`${EDITOR.callback}**`, callbackPage);
   return context;
 }
 
@@ -220,30 +248,35 @@ async function manage<T>(page: Page, apiPath: string, init: { method?: string; b
 type Attempt = { application: Application; state: string; verifier: string; url: string };
 
 /** The authorization request an application sends the person's browser with. */
-function authorizationRequest(application: Application): Attempt {
+function authorizationRequest(application: Application, resource?: string): Attempt {
   const verifier = randomBytes(32).toString("base64url");
   const state = `state-${randomBytes(8).toString("hex")}`;
   const query = new URLSearchParams({
     response_type: "code",
-    client_id: application.id,
+    client_id: application.clientAddress ?? application.id,
     redirect_uri: application.callback,
     state,
     code_challenge: createHash("sha256").update(verifier).digest("base64url"),
     code_challenge_method: "S256"
   });
+  if (resource) query.set("resource", resource);
   return { application, state, verifier, url: `${baseUrl}/v1/applications/authorize?${query}` };
 }
 
-/** The application's token endpoint call, authenticated with its client secret. */
+/** The application's token endpoint call using its registration's client identification. */
 async function tokenRequest(application: Application, form: Record<string, string>) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "X-Agent-Access-Request-Id": randomUUID()
+  };
+  const body = new URLSearchParams(form);
+  if (application.clientType === "public") {
+    body.set("client_id", application.clientAddress ?? application.id);
+  } else {
+    headers.Authorization = `Basic ${Buffer.from(`${application.id}:${secrets.get(application.id)}`).toString("base64")}`;
+  }
   const response = await fetch(`${baseUrl}/v1/applications/token`, {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${Buffer.from(`${application.id}:${secrets.get(application.id)}`).toString("base64")}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-      "X-Agent-Access-Request-Id": randomUUID()
-    },
-    body: new URLSearchParams(form)
+    method: "POST", headers, body
   });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
@@ -259,7 +292,10 @@ async function returnedTo(page: Page, attempt: Attempt, act: () => Promise<void>
   expect(request.frame()).toBe(page.mainFrame());
   await expect(page.getByRole("heading", { name: "Back in the application", exact: true })).toBeVisible();
   const outcome = new URL(page.url());
-  expect(`${outcome.origin}${outcome.pathname}`).toBe(attempt.application.callback);
+  const configured = new URL(attempt.application.callback);
+  expect(outcome.origin).toBe(configured.origin);
+  expect(outcome.pathname).toBe(configured.pathname);
+  for (const [key, value] of configured.searchParams) expect(outcome.searchParams.get(key)).toBe(value);
   expect(outcome.searchParams.get("state")).toBe(attempt.state);
   return outcome.searchParams;
 }
@@ -277,14 +313,50 @@ function accessPaths(page: Page) {
 }
 
 /** The application's whole connection: request, the person's approval in `page`, and the code exchange. */
-async function connect(page: Page, application: Application) {
-  const attempt = authorizationRequest(application);
+async function connect(page: Page, application: Application, resource?: string) {
+  const attempt = authorizationRequest(application, resource);
   await page.goto(attempt.url);
+  return approveAndExchange(page, attempt);
+}
+
+async function approveAndExchange(page: Page, attempt: Attempt) {
   const approve = consent(page).getByRole("button", { name: "Approve", exact: true });
   const outcome = await returnedTo(page, attempt, () => approve.click());
+  expect(outcome.get("iss")).toBe(baseUrl);
+  expect(outcome.has("code")).toBe(true);
+  const { application } = attempt;
   const exchange = await tokenRequest(application, { grant_type: "authorization_code", code: outcome.get("code")!, redirect_uri: application.callback, code_verifier: attempt.verifier });
   expect(exchange.status).toBe(200);
   return exchange.body;
+}
+
+async function signIns(row: Locator, application: Application) {
+  const cell = row.locator("xpath=following-sibling::tr[1]").getByRole("cell");
+  await expect(cell).toHaveCount(1);
+  await expect(cell).toHaveAttribute("colspan", "6");
+  return cell.getByRole("list", { name: `Sign-ins for ${application.name}`, exact: true });
+}
+
+async function removeSignIn(page: Page, list: Locator, resource: string) {
+  const item = list.getByRole("listitem").filter({ has: page.getByText(resource, { exact: true }) });
+  await item.getByRole("button", { name: `Remove sign-in for ${resource}`, exact: true }).click();
+  const confirm = page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true });
+  await confirm.getByRole("button", { name: "Remove sign-in", exact: true }).click();
+  await expect(item).toHaveCount(0);
+  await expect(page.getByText("Sign-in removed", { exact: true }).last()).toBeVisible();
+}
+
+async function mcpStatus(accessToken: unknown) {
+  // MCP authenticates the token before rejecting a standalone GET.
+  const response = await fetch(`${baseUrl}/mcp`, {
+    headers: { Authorization: `Bearer ${String(accessToken)}`, "X-Agent-Access-Request-Id": randomUUID() }
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
+function refreshApplication(application: Application, token: unknown) {
+  return tokenRequest(application, { grant_type: "refresh_token", refresh_token: String(token) });
 }
 
 /** The person's stored access for one application, as the administrator reads it. */
@@ -335,6 +407,8 @@ test("a person without self-service signs in from the request, approves, and see
   await expect(consent(page)).toContainText("Model inference (inference)");
   await expect(consent(page)).toContainText("An administrator can change the types.");
   await expect(consent(page)).toContainText("Alex Example · alex");
+  await expect(consent(page).getByText(APPROVAL_WARNING, { exact: true })).toHaveCount(0);
+  await expect(consent(page).getByText("Browser returns", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("navigation")).toHaveCount(0);
   await expect(page.getByRole("link")).toHaveCount(0);
   const approve = consent(page).getByRole("button", { name: "Approve", exact: true });
@@ -735,5 +809,124 @@ test("the request ID never travels in a Referer header", async ({ browser }) => 
   expect(requested).toContain(new URL(NOTES.callback).pathname);
   const leaked = referers.filter((entry) => entry.referer.includes(requestId)).map((entry) => new URL(entry.url).pathname.replace(requestId, "<request>"));
   expect([...new Set(leaked)], "requests whose Referer carried the request ID").toEqual([]);
+  await context.close();
+});
+
+test("an installed application's approval shows its local return host and returns the code to the program", async ({ browser }) => {
+  const context = await newContext(browser);
+  const page = await context.newPage();
+  expect(await signIn(page, USER, USER_PASSWORD)).not.toBeNull();
+  const attempt = authorizationRequest(EDITOR);
+  await page.goto(attempt.url);
+  const review = consent(page);
+  await expect(review.getByRole("heading", { name: "Connect Example Editor?", exact: true })).toBeVisible();
+  await expect(review.getByText("To a program on this computer (127.0.0.1)", { exact: true })).toBeVisible();
+  await expect(review.getByText(APPROVAL_WARNING, { exact: true })).toBeVisible();
+  await expect(review.getByText("Client address", { exact: true })).toHaveCount(0);
+  await expect(review).toContainText("Alex Example · alex");
+  await expect(page.getByRole("navigation")).toHaveCount(0);
+  await expect(page.getByRole("link")).toHaveCount(0);
+  await expect(review).not.toContainText("43117");
+  await expect(review).not.toContainText("/editor/oauth-return");
+  await expect(review).not.toContainText(new URL(page.url()).pathname.split("/").pop()!);
+  const exchange = await approveAndExchange(page, attempt);
+  expect(exchange).toMatchObject({ token_type: "Bearer", scope: "broker", principal_id: USER });
+  expect(await mcpStatus(exchange.access_token)).toBe(405);
+  await context.close();
+});
+
+test("a listed installed application shows its HTTPS return host and Account removes its two sign-ins separately", async ({ browser }) => {
+  const context = await newContext(browser);
+  const page = await context.newPage();
+  expect(await signIn(page, USER, USER_PASSWORD)).not.toBeNull();
+  const aggregate = `${baseUrl}/mcp`;
+  const service = `${baseUrl}/mcp/example-service`;
+  const attempt = authorizationRequest(ASSISTANT, `${aggregate}?outputSchemas=on`);
+  await page.goto(attempt.url);
+  const review = consent(page);
+  await expect(review.getByRole("heading", { name: "Connect Example Assistant?", exact: true })).toBeVisible();
+  await expect(review.getByText("assistant.example.test", { exact: true })).toBeVisible();
+  await expect(review.getByText(ASSISTANT.clientAddress!, { exact: true })).toBeVisible();
+  await expect(review.getByText(APPROVAL_WARNING, { exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation")).toHaveCount(0);
+  await expect(page.getByRole("link")).toHaveCount(0);
+  await expect(review).not.toContainText("/desktop/oauth-return");
+  await expect(review).not.toContainText("desktop-fixture");
+  await expect(review).not.toContainText(new URL(page.url()).pathname.split("/").pop()!);
+  const first = await approveAndExchange(page, attempt);
+  const second = await connect(page, ASSISTANT, service);
+  for (const exchange of [first, second]) expect(await mcpStatus(exchange.access_token)).toBe(405);
+
+  await page.goto(`${baseUrl}/ui/account`);
+  const row = applicationsSection(page).getByRole("row", { name: /^Example Assistant/ });
+  await expect(row.getByRole("button", { name: "Remove Example Assistant", exact: true })).toBeVisible();
+  const list = await signIns(row, ASSISTANT);
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  for (const resource of [aggregate, service]) {
+    const item = list.getByRole("listitem").filter({ has: page.getByText(resource, { exact: true }) });
+    await expect(item.getByText(ASSISTANT.clientAddress!, { exact: true })).toBeVisible();
+    await expect(item).toContainText("Created");
+    await expect(item).toContainText("Last used");
+    await expect(item.locator("time[datetime]")).toHaveCount(2);
+  }
+  await expect(list).not.toContainText("outputSchemas=on");
+
+  await removeSignIn(page, list, service);
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await expect(list.getByText(aggregate, { exact: true })).toBeVisible();
+  expect(await refreshApplication(ASSISTANT, second.refresh_token)).toEqual({ status: 400, body: { error: "invalid_grant" } });
+  expect(await mcpStatus(second.access_token)).toBe(401);
+  expect(await mcpStatus(first.access_token)).toBe(405);
+
+  await removeSignIn(page, list, aggregate);
+  await expect(row).toHaveCount(0);
+  expect(await refreshApplication(ASSISTANT, first.refresh_token)).toEqual({ status: 400, body: { error: "invalid_grant" } });
+  expect(await mcpStatus(first.access_token)).toBe(401);
+  await context.close();
+});
+
+test("Access paths lists installed sign-ins for an auditor and lets an administrator remove one", async ({ browser }) => {
+  const context = await newContext(browser);
+  const page = await context.newPage();
+  expect(await signIn(page, USER, USER_PASSWORD)).not.toBeNull();
+  const firstAddress = `${baseUrl}/mcp/example-first`;
+  const secondAddress = `${baseUrl}/mcp/example-second`;
+  const first = await connect(page, ASSISTANT, firstAddress);
+  const second = await connect(page, ASSISTANT, secondAddress);
+
+  const admin = await administrator.newPage();
+  await admin.goto(`${baseUrl}/ui/admin/principals`);
+  await manage(admin, "/v1/admin/principals", { method: "POST", body: { principalId: "taylor", kind: "user", displayName: "Taylor Example" } });
+  await manage(admin, "/v1/admin/principals/taylor/login-methods/local-password/enable", { method: "POST", body: { password: USER_PASSWORD, mustChangePassword: false, acknowledgeSeparateSignIn: true } });
+  await manage(admin, "/v1/admin/principals/taylor/access", { method: "PATCH", body: { role: "auditor" } });
+
+  const auditorContext = await newContext(browser);
+  const auditor = await auditorContext.newPage();
+  expect(await signIn(auditor, "taylor", USER_PASSWORD)).not.toBeNull();
+  const accessPage = `${baseUrl}/ui/admin/principals/${USER}`;
+  await auditor.goto(accessPage);
+  const auditList = await signIns(accessPaths(auditor).getByRole("row", { name: /^Example Assistant/ }), ASSISTANT);
+  await expect(auditList.getByRole("listitem")).toHaveCount(2);
+  await expect(auditList.getByText(firstAddress, { exact: true })).toBeVisible();
+  await expect(auditList.getByText(secondAddress, { exact: true })).toBeVisible();
+  await expect(auditList.getByRole("button")).toHaveCount(0);
+  await auditorContext.close();
+
+  await admin.goto(accessPage);
+  const row = accessPaths(admin).getByRole("row", { name: /^Example Assistant/ });
+  await expect(row.getByRole("switch", { name: "Application Example Assistant enabled", exact: true })).toBeChecked();
+  await expect(row.getByRole("switch", { name: "Application Example Assistant read-only", exact: true })).not.toBeChecked();
+  await expect(row.getByRole("button", { name: "Remove application Example Assistant", exact: true })).toBeVisible();
+  const list = await signIns(row, ASSISTANT);
+  await expect(list.getByRole("listitem")).toHaveCount(2);
+  await expect(list.getByText(ASSISTANT.clientAddress!, { exact: true })).toHaveCount(2);
+  await removeSignIn(admin, list, firstAddress);
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await expect(list.getByText(secondAddress, { exact: true })).toBeVisible();
+  await expect(row).toContainText("Connected");
+  expect(await refreshApplication(ASSISTANT, first.refresh_token)).toEqual({ status: 400, body: { error: "invalid_grant" } });
+  expect(await mcpStatus(first.access_token)).toBe(401);
+  expect(await mcpStatus(second.access_token)).toBe(405);
+  await admin.close();
   await context.close();
 });

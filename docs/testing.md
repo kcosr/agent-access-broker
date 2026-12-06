@@ -1597,9 +1597,41 @@ that remove and restore a registration, and a failed mint audit. CLI
 `tests/application_access.rs` runs the whole flow over HTTP against the real
 assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
-`admin principals application-access`.
+`admin principals application-access`, including listing and deleting a
+grant through the admin CLI.
+Its `tests/application_access/mcp_sign_in.rs` scenario starts a real Broker
+and discovers sign-in from an MCP address. It follows the 401's resource
+pointer, checks the issuer in metadata and on the browser return, then drives
+approval, code exchange and tool calls. It also exercises MCP session
+reinitialization after renewal and the effect of refresh-token reuse after
+the retry window. It reads the sign-in's recorded MCP address from the
+person's application list, removes that sign-in and checks that the Broker
+token stops working. The fixture covers registration IDs and listed client
+addresses, with queries on aggregate and service MCP addresses.
+Host `tests/applications_discovery.rs` checks the exact 401 challenge,
+public metadata and query handling, and the configuration changes that
+enable or withdraw discovery and authorization server capabilities.
+
+Host `tests/applications_public_clients.rs` covers installed client
+identification, local return matching, issuer and state, MCP resources,
+one-use code exchange, and separate grants for MCP addresses.
+`tests/applications_installed_lifecycle.rs` covers refresh classification,
+concurrent renewal, the retry window, reuse, the per-grant token bound,
+refusals before and after a commit when audit is unavailable, and revocation
+by the client that owns the grant. `tests/application_lapse_tests.rs` covers
+the effect of idle expiry on connection status and the grant limit, and
+exchange of outstanding codes after existing grants lapse. These use
+synthetic OAuth clients and Broker routes.
+Host `tests/applications_grant_management.rs` covers personal and admin
+grant listings, lapsed and confidential grants, removal of one grant or the
+last one, retained restrictions, ownership, CSRF, bearer refusal on the
+personal route, auditor reads, invalid IDs and both audit actions.
 
 Core `managed_store/application_access_tests.rs` covers migration 041.
+`managed_store/application_grants_tests.rs` upgrades a migration-041 store
+with live credentials, a restricted access and an outstanding first exchange.
+It also checks re-approval, immutable credential links and grant checks in
+status and key resolution alongside normal Broker-token admission.
 `managed_store/application_access_key_tests.rs` covers both resource choices,
 mint ordering, fixed expiry and dynamic type deadlines,
 independent key caps under concurrent inserts, lifecycle and retention,
@@ -1622,12 +1654,13 @@ The portal's `unit/applications.test.ts` covers the request-ID, redirect
 address and state helpers, the API client and the rendered approval card,
 **Account > Applications** table and **Access paths** row. Consent assertions
 include ordered type IDs/display names, the empty list and the administrator's
-ability to change it. Existing list and CLI tests verify the server-provided
-values without deriving counts on the client.
-`tests/applications-live.spec.ts` starts a real Broker with two registered
-applications and plays the application's side of the OAuth flow over HTTP with
-its client secret; only the applications' redirect addresses are answered by
-the test. It checks consent's configured key types and **None** for an empty
+ability to change it for confidential clients, and the installed application's
+return details and sign-in rows with their removal controls. Listings use
+server-provided counts.
+`tests/applications-live.spec.ts` starts a real Broker with synthetic
+confidential and installed applications. It plays the application side of
+OAuth over HTTP and answers the applications' redirect addresses. It checks
+consent's configured key types and **None** for an empty confidential
 registration without requiring key eligibility, then sign-in returning to the
 request, the approval ending in a top-level navigation that carries the code, cancel, an answered request, the
 **Account** list for a person without self-service changing only at the code
@@ -1639,10 +1672,13 @@ longer shown, and neither the Broker's CSRF refusal nor its `principalId`
 conflict is replayed), and a reload from the
 **System** page that narrows a registration: the notice naming the ended
 tokens, and pending requests answering as invalid for **Approve** and
-**Cancel** once their redirect address is removed. Its last test asserts that
+**Cancel** once their redirect address is removed. It asserts that
 the portal document is served with `Referrer-Policy: no-referrer` and that no
 `Referer`, on assets, API calls or the navigation to the application, carries
-the request ID. `tests/applications.spec.ts`
+the request ID. Installed-app cases exercise the local and HTTPS return text,
+a listed client address, two sign-ins on **Account** with individual and
+last-sign-in removal, and the administrator and auditor views of the sign-ins.
+`tests/applications.spec.ts`
 uses mocked browser contracts for what a real Broker does not reach
 deterministically: each denial reason, a refused approval, expiry between read
 and decision, the double-submit guard, a rotated CSRF token, a request read

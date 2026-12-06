@@ -20,7 +20,8 @@ async fn key_apps() -> Apps {
                     self_service: false,
                 },
             );
-            config.applications.get_mut(APP).unwrap().access_key_types = vec!["inference".into()];
+            config.applications.get_mut(APP).unwrap().access_key_types =
+                Some(vec!["inference".into()]);
         },
     )
     .await;
@@ -62,7 +63,7 @@ async fn consent_lists_current_registered_types_without_gating_on_key_standing()
     packages.display_name = "Package downloads".into();
     config.access_key_types.insert("packages".into(), packages);
     config.applications.get_mut(APP).unwrap().access_key_types =
-        vec!["packages".into(), "inference".into()];
+        Some(vec!["packages".into(), "inference".into()]);
     apps.fixture._broker.reload_config(&config).await;
     apps.store()
         .set_account_username_setting(
@@ -164,6 +165,58 @@ async fn personal_and_admin_access_counts_sum_live_broker_tokens_and_application
             assert_eq!(apps.revoke(token).await, StatusCode::OK);
         }
     }
+}
+
+#[tokio::test]
+async fn removing_a_confidential_sign_in_revokes_its_application_key_as_well() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let (status, minted) = mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    let key = minted["access_token"].as_str().unwrap();
+    assert_eq!(introspect(&apps, key).await["active"], true);
+
+    let admin = apps.admin_access().await;
+    let access = &admin[0];
+    assert_eq!(access["clientType"], "confidential");
+    assert_eq!(access["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(access["grants"][0]["liveTokenCount"], 2);
+    let access_id = access["accessId"].as_str().unwrap();
+    let grant_id = access["grants"][0]["grantId"].as_str().unwrap();
+    let response = apps
+        .fixture
+        .browser_request(
+            Method::DELETE,
+            &format!("/v1/applications/access/{access_id}/grants/{grant_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["result"],
+        json!({"removed": true})
+    );
+
+    assert_eq!(introspect(&apps, key).await, json!({"active": false}));
+    let key_revoked = rusqlite::Connection::open(&apps.fixture.store_path)
+        .unwrap()
+        .query_row(
+            "SELECT revoked_at IS NOT NULL FROM access_keys WHERE application_grant_id = ?1",
+            [grant_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(key_revoked);
+    assert_eq!(
+        apps.invoke(connected["access_token"].as_str().unwrap())
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        apps.refresh(refresh).await,
+        (StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"}))
+    );
 }
 
 #[tokio::test]
@@ -438,6 +491,8 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
         .get_mut(APP)
         .unwrap()
         .access_key_types
+        .as_mut()
+        .unwrap()
         .extend((1..16).map(|index| format!("type-{index}")));
     apps.fixture._broker.reload_config(&valid).await;
     let generation = apps.fixture.state.current().generation;
@@ -449,18 +504,21 @@ async fn registration_type_validation_rejects_reload_without_changing_live_keys(
                 .get_mut(APP)
                 .unwrap()
                 .access_key_types
+                .as_mut()
+                .unwrap()
                 .push("type-16".into());
             config
         },
         {
             let mut config = valid.clone();
             config.applications.get_mut(APP).unwrap().access_key_types =
-                vec!["inference".into(), "inference".into()];
+                Some(vec!["inference".into(), "inference".into()]);
             config
         },
         {
             let mut config = valid.clone();
-            config.applications.get_mut(APP).unwrap().access_key_types = vec!["unknown".into()];
+            config.applications.get_mut(APP).unwrap().access_key_types =
+                Some(vec!["unknown".into()]);
             config
         },
         {

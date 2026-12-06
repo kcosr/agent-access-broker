@@ -410,63 +410,169 @@ the secret while retaining the committed row; never retry issuance automatically
 
 `docs/applications.md` is the contract for registered applications
 (`[applications.<id>]`, `applications_config.rs`,
-`managed_store/application_access.rs`, migration `037`, host
+`managed_store/application_access.rs`, migrations `037`, `041` and `042`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
-The wire contract is fixed for clients: metadata, authorization code with PKCE
-S256, `client_secret_basic`, non-rotating refresh tokens, revocation, client
-introspection, and RFC 6749 JSON errors on the client protocol endpoints for every refusal,
-including those made before their handlers. In this repository "connection"
-means an outbound provider account; the inbound objects are an application and
-a person's application access.
+The confidential client's wire contract is fixed, including authorization
+code with PKCE S256, `client_secret_basic`, non-rotating refresh tokens,
+revocation and introspection. The protocol additions for confidential clients
+are `iss` on authorization returns and the authorization server metadata
+members describing issuer support and listed-client capabilities. Installed
+applications are public clients. They use PKCE S256 and identify themselves
+in token and revocation forms.
+With any `Authorization` header, authenticate as
+a confidential client before looking at the form. Without a header, validate
+the form and resolve the installed client before looking at any code or token.
+Keep token status confidential-only.
+Return RFC 6749 JSON errors for every refusal on the token, revocation and
+introspection endpoints, including transport admission, rate and body limits
+before the handlers. Use "grant" here for a sign-in under an application
+access, and "service grant" for policy authority. "Connection" means an
+outbound provider account.
 
-An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row,
-so every admission path works unchanged; never add an identity path or special
-admission for that token. Its caveats are fixed at mint: the application's contexts
-and services, and `readOnly` when the level is `read_only` or the access is
-read-only. Per-person settings only narrow. Connecting is independent of
-self-service and of the agent-token issuance policy: the personal routes use
+Use one availability check on the admitted configuration for MCP sign-in.
+Require enabled HTTP MCP, an `Authorization` Bearer `broker_tokens` source,
+browser sign-in with a public origin, and a listed installed application.
+All 401s on `/mcp` and `/mcp/{service}` then carry the
+`resource_metadata` Bearer challenge. Preserve the status, body and other
+headers regardless of method and MCP revision. Derive the pointer's origin
+from `[mcp].public_url` and use the matching aggregate or service path.
+`GET /.well-known/oauth-protected-resource/mcp` and its service form use the
+same availability check and derive `resource` from `[mcp].public_url`. Build
+the document from configuration for every syntactically valid service name.
+Keep both routes public, outside the catalog and OpenAPI, with 300-second
+caching on success. They return 404 when sign-in is unavailable. Use the
+endpoint's strict query parser. Copy accepted
+queries verbatim into the challenge pointer and metadata `resource`. An
+invalid query returns 400 on the metadata routes and is omitted from the
+challenge pointer. `authorization_servers`, authorization server `issuer`
+and the `iss` parameter all use one issuer string. See
+[MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application).
+
+Serve authorization server metadata with `Cache-Control: no-store` and
+`authorization_response_iss_parameter_supported: true` when any application
+is registered. Add `none` beside `client_secret_basic` in token and
+revocation authentication methods when an installed application is listed.
+Publish `client_id_metadata_document_supported: true` when a registration
+has a `client_id_url`. Keep introspection Basic-only, and publish
+`scopes_supported: ["broker"]` only in the protected resource documents.
+
+An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row.
+Ordinary admission checks the token's stored state and caveats independently
+of the application, access and grant. Never add an identity path or special
+admission for that token. Minting fixes its caveats using the
+application's contexts and services, and sets `readOnly` when the level is
+`read_only` or the access is read-only. Per-person settings only narrow.
+Connecting is independent of self-service and agent-token issuance policy.
+The personal routes use
 `ManagementAccess::Account`, and consent requires a browser session with CSRF,
-never a bearer token.
+never a bearer token. Require the same browser session and CSRF protection
+for personal single-sign-in removal.
 
-Application access keys are a separate kind with resolution admission of their
+Confidential application access keys are a separate kind with resolution admission of their
 own. A trusted caller may forward an active Broker-tools key's fingerprint
 through the fingerprint identity path; see [Usernames and access keys](#usernames-and-access-keys)
 and [Trusted managed human identity](#trusted-managed-human-identity). Raw keys
 never authenticate a Broker principal or caller directly.
 
-Approval, mint and refresh re-check inside their transaction that the
-application is registered and not `none`, the access is enabled, the person is
-an enabled human and the refresh token is not idle. An approval only issues a
-code (with a not-yet-connected placeholder row for a first approval); the code
-exchange installs the new refresh token and, in the same transaction, ends the
-previous refresh token, its tokens and the access's other codes, so an
-unredeemed approval never ends a working consent. The decision (approve and
-cancel alike) and the code exchange also require the stored redirect URI to be
-registered still; never return a browser or a code to an address the fenced
-registration no longer lists. Mint and revocation run in owners that keep the
-request's admission permit through store completion and audit; mint also
-holds the token-issuance reload fence. A failed mint audit keeps the committed
-row, withholds the secret and is never retried. Audit every refusal after
-client authentication, and failed client authentication itself, with a fixed
-reason and no supplied value.
+Use one client-ID resolver for authorization and for checking pending
+requests and codes under the current registration. Bind both rows to the
+client ID, application and client type. The read, both decisions and code
+exchange recheck the registered return URI before issuing a code or
+returning the browser. Bind code consumption to the requesting
+client before checking its verifier and return address. Confidential clients
+match the return URI exactly.
+Installed clients allow any port only on a matching local HTTP address.
+The optional exchange `redirect_uri` for installed clients matches the
+request's exact URI, including its port. Append the issuer as `iss` to
+every response sent to the registered URI. Keep the 16 KiB authorization
+query cap, the 4 KiB parameter cap, required confidential `state` up to
+512 bytes and optional installed `state` up to 1,024 bytes. Installed
+requests may name an MCP resource. Record the authorization resource
+without its query for display and leave token authority to current policy
+and the registration. Installed authorization, exchange and refresh accept
+any scope within the parameter cap. Installed token answers include
+`scope: "broker"` and a refresh token.
 
-A settings change, administrator removal, redeemed re-approval, disconnect or
-principal disable ends the access's live Broker tokens in the same transaction;
+Approval and mint recheck that the current registration allows connecting,
+the access is enabled and the person is an enabled human in their transaction.
+Approval issues a code and creates a disconnected placeholder on first use.
+An unexchanged approval leaves an existing sign-in in place. A confidential
+client's code lasts
+60 seconds and redemption replaces every prior grant on its access, revoking
+their credentials and cancelling other outstanding codes. A confidential refresh
+checks the grant's idle deadline in the mint transaction. An installed
+application's code lasts five minutes and redemption adds a grant. The
+65th grant ends the least recently used grant and its Broker tokens in the
+same transaction, ordered by last use, creation, then grant ID. Initialize
+last use at creation and advance it after successful renewal. A grant that
+rotates is lapsed once past the registration's current `refresh_idle_ttl`.
+It cannot refresh and still counts toward the cap and keeps the access
+connected while it has a live Broker token. Delete lapsed grants with no
+live Broker tokens during retention and before counting grants for an
+exchange. Use the current generation's idle TTL for destructive retention.
+List reads evaluate `connected` without purging grants. Include `clientType`
+and the counted `grants` in personal and administrator access entries. Take
+the registration's type, or infer it from the visible grants when unanimous.
+Use null when neither determines the type. Include each grant's `grantId`,
+creation and last-use times, `lapsed`, and its unrevoked, unexpired credential
+count as `liveTokenCount`. Include `clientId` and `resource` when present.
+Omit lapsed grants with no live Broker tokens. Lapsing leaves
+outstanding codes and access settings intact.
+
+Installed refresh tokens encode a stable handle and rotating secret. Use
+a separate key label for the handle hash. The immediate refresh transaction
+classifies the token before checking access, principal, registration and
+capacity. An unknown handle or malformed token changes no credential. A
+successful mint with the current token retires it and generates a new
+secret. Honor retired records for 60 seconds and remove expired records
+in the next purge during token activity. Seal the current secret on the
+most recent retirement row under a key derived from the retired token with
+the Broker's token hash key and a dedicated context label. A repeat of that
+token inside the window mints under the usual checks and returns the same
+current refresh token without extending the window. An earlier retirement
+still inside the window returns `invalid_grant` and leaves the grant. Any other
+token with a handle for that client's live grant returns `invalid_grant`
+and ends the grant with its Broker tokens in the same transaction, even
+if the access or person is disabled or the registration cannot mint.
+Keep installed grants at 16 live Broker tokens each. A further mint ends
+that grant's oldest live Broker token and succeeds in the same transaction.
+
+Mint and revocation run in owners that keep the
+request's admission permit through store completion and audit; mint also
+holds the token-issuance reload fence. Require an attempt audit record
+before the store work for an installed application's exchange or renewal.
+A failed attempt audit leaves the code unspent and rotation untouched. A
+failed completion audit keeps the committed result and withholds the secret.
+The client can recover a committed rotation within its original retry window.
+Never retry a mint automatically. Audit client identification failures and
+request refusals with a fixed reason and no supplied value. Record grant IDs
+on issuance, grant eviction and refresh-token revocation. Installed issuance
+includes `endedOldestBrokerToken` and `refreshRetry`. Set `refreshRetry` to
+true only when a retry returned the same current refresh token. Reuse
+refusals include `refresh_token_reuse`, `grantId` and `revokedTokens`. Use
+the validated client address on decision and issuance records when present.
+
+A settings change, administrator removal, disconnect or principal disable
+ends the access's live Broker tokens in the same transaction;
 every actual settings change advances `version` once and a no-op writes nothing.
-Redeemed re-approval, disconnect, refresh-token revocation, administrator disable
-and removal also end the access's live keys in that transaction, before any
-access row is removed. A read-only setting change leaves keys intact. Disabling
+Disconnect, administrator disable and removal also end the access's live
+keys in that transaction, before any access row is removed. Refresh-token
+revocation ends the grant's Broker tokens and keys in the same transaction.
+A read-only setting change leaves keys intact. Disabling
 a person or pausing their identity access makes their keys inactive, reversibly,
 without revoking them; identity-access pause still does not affect Broker tokens.
 Startup and every reload end the live tokens the current registration would no
 longer mint (removed, `none`, `read_only` against a write-capable token, or
-different contexts or services) and audit one record per application; refresh
-tokens stay. Reconciliation also ends application keys when a registration is
-removed or stops allowing connecting, and includes them in `revokedTokens` in
-its results and audit. Narrowing services, contexts or read-only limits never
-revokes keys. Resolution independently checks the current registration, so a
-failed reconciliation cannot leave a removed or non-connecting registration's
-keys active. A reload reconciles only after its generation is published, in an
+different contexts or services). A change to `client_type` or `client_id_url`
+also ends the credentials of the affected grants and records the reason
+`client_changed`. Reconciliation keeps the grants and includes both Broker
+tokens and keys in `revokedTokens` in its results and audit. Write a record
+for each application and reason that ended credentials. Key revocation
+applies to a removed registration, a level of `none`, or a grant bound to a
+previous client. Narrowing services, contexts or read-only limits preserves
+keys. Resolution independently checks the current registration, including
+after a failed reconciliation.
+A reload reconciles only after its generation is published, in an
 owner that keeps the mutation fence and admission permit through the store
 work and audit, with no await between publication and that owner: a rejected
 or abandoned candidate never revokes, and every committed reconciliation is
@@ -480,15 +586,40 @@ with `version_conflict` under another account's session. Portal documents are
 served with `Referrer-Policy: no-referrer`; the portal's writes must keep
 sending `Origin`, which the sign-in routes check. Token, revocation
 and introspection requests are authentication-budget requests at pre-body
-admission whatever other Broker credential they carry. A disconnect by the person or by the
-application's refresh-token revocation never lifts an administrator's
-restriction: it deletes only an enabled, not read-only row and otherwise keeps
-the row, disconnected, for the next approval to reuse. Only an administrator's
+admission whatever other Broker credential they carry. An installed
+application revokes a refresh grant by its handle, including a retained
+lapsed grant, or one Broker token by its own grant link. Require the same
+application and exact client address as the grant. After valid identification
+and form checks, answer 200 even if no token matches. Installed revocation
+and reuse preserve other grants,
+outstanding codes and administrator settings, even for the last grant.
+A person's disconnect, management removal of the last counted grant, or a
+confidential client's revocation of its last grant cancels outstanding codes
+and preserves administrator restrictions.
+It deletes an enabled, read/write row and keeps a restricted row,
+disconnected, for the next approval to reuse. Only an administrator's
 delete removes a restricted row, the person's own list shows connected rows
 only, and connecting or disconnecting never moves `version`.
+Single-sign-in removal accepts only a listed grant and changes only that
+grant while another counted grant remains. Require ownership of the access
+and the grant within it.
+Keep whole-access removal transactional across all stored grants, including
+lapsed grants. Use `check_ids` before any identifier enters audit or an error.
+Both grant removal routes take no `expectedVersion`. Personal grant removal
+requires the person's own browser session with CSRF. Administrator grant
+removal requires administrator write access. Run both under the management
+mutation owner with audit preflight and completion using `applications.grants.remove`
+and `admin.principals.application_access.grants.delete`. Personal preflight
+and refusal targets name the validated access and grant IDs. Administrative
+targets also name the checked path principal. On completion use the
+store-resolved principal and application ID, the access and grant IDs, the
+number of ended credentials and the connection and removal outcomes. Keep the
+runtime catalog, OpenAPI, send and `application-access grants delete` in step
+with these routes.
+
 Keep application-minted tokens and keys out of individual key/token lists and
-key-ID routes, including key revocation. Each kind has its own live cap of 256
-per access; `liveTokenCount` is the display count of unrevoked, unexpired Broker
+key-ID routes, including key revocation. A confidential client has a live cap
+of 256 per access for each credential kind. `liveTokenCount` is the display count of unrevoked, unexpired Broker
 tokens and application keys. Keep the two minting caps independent of that sum.
 Key cap count and insertion share one immediate transaction and never evict;
 a full key cap is
@@ -496,29 +627,36 @@ a full key cap is
 `temporarily_unavailable`. Application keys do not consume the account's
 100-key allowance or make its Keys page visible or troubled; username live and
 ended counts still include them. Purge both kinds seven days after they end,
-and retain a disconnected access row while either kind has live tokens.
-Both tables' `application_access_id` links deliberately have no foreign key;
-the key's link is immutable and retained after its access is removed.
+and retain a disconnected access row while either kind has live tokens,
+while a code awaits exchange or while an administrator's restriction applies.
+Both tables store `application_access_id` without a foreign key. The key's
+access link is immutable. Both tables also carry an indexed,
+immutable `application_grant_id` without a foreign key. Credentials retain
+the links through retention.
 
-A refresh without `resource` mints a Broker token. The fixed resources
+A confidential refresh without `resource` mints a Broker token. The fixed resources
 `urn:agent-access-broker:access-key` and
-`urn:agent-access-broker:access-key:broker-tools` mint keys; code exchanges
+`urn:agent-access-broker:access-key:broker-tools` mint keys. Confidential code exchanges
 refuse `resource` with `invalid_request`, and any other resource is
 `invalid_target`. Advertise both URIs in metadata. Authenticate the client and
 validate the form first, then the target, refresh grant, nonempty registration
 types, account standing, eligibility and key cap, in that order. Disabled
 people fail grant validation; key standing and eligibility use `access_denied`.
-Registration `access_key_types` has zero to sixteen distinct configured IDs;
-reject duplicates, unknown IDs, oversized lists and application IDs starting
-with `aab_` at startup and candidate reload. A rejected reload retains the
+Validate configuration at startup and candidate reload. The confidential
+`access_key_types` has zero to sixteen distinct configured IDs. Omit it
+and `client_secret_ref` for public clients. `client_id_url` is public-only
+and distinct across registrations. Require a canonical HTTPS address with
+a DNS host without a trailing dot and a non-root path, off the portal and
+MCP origins. A public registration with an address accepts that client ID alone. Reject
+application IDs starting with `aab_`. A rejected reload retains the
 previous registration. Key mint ignores `self_service`, stores the application
 ID as its name and no type links, and fixes expiry at the minimum of the
 registration TTL and eligible types' finite maxima. Lifetime options are not
 selected by application issuance. Resolution reads the current eligible types
-and their validity through the shared key evaluator. Missing, disabled or
-disconnected access is `revoked`; a missing or non-connecting registration is
-`no_access_key_type`. Broker-tools mint stores the SHA-256 fingerprint of the
-whole raw key, in canonical `sha256:` form; the other resource stores none.
+and their validity through the shared key evaluator. A missing or disabled
+access or a missing grant for that key yields `revoked`. An absent or
+non-connecting registration yields `no_access_key_type`. Only Broker-tools
+mint stores the SHA-256 fingerprint of the whole raw key in canonical `sha256:` form.
 The nullable unique fingerprint is immutable, permitted only on application
 keys and never serialized, audited, logged or included in `Debug`.
 
@@ -528,25 +666,34 @@ in metadata. Return only `{active:false}` or `{active:true,exp,token_use}`, wher
 `token_use` is `access_key` or `broker`, within 1 KiB and with no-store headers.
 An application can inspect its own tokens across people; unknown, other-client
 and refresh tokens are inactive. Key status shares resolution's complete active
-test; Broker status checks stored revocation, expiry and pause, live access and
-current registration terms. Never update usage or renew membership. Ordinary
-status answers are unaudited; client-authentication and form refusals retain
-the revocation endpoint's audit behavior.
+test. Broker status checks stored revocation, expiry and pause, enabled
+access, the token's own grant and current registration terms. Never update
+usage or renew membership. Ordinary status answers are unaudited.
+Client-authentication and form refusals retain the revocation endpoint's audit
+behavior.
 
 Codes, refresh tokens and client secrets stay outside the `aab_` namespace and
-are never accepted as caller credentials. Store only keyed hashes of codes and
-refresh tokens and the hash of a request ID; keep them, verifiers, `state` and
-client secrets out of logs, audit, errors and `Debug`. Redirect URIs match
-exactly, and an unknown client or redirect URI gets an error page, never a
-redirect. Audit approval, denial, every mint, refusal, revocation and
+are never accepted as caller credentials. Store keyed hashes of codes and
+refresh tokens and the hash of a request ID. Only the current rotating token's
+secret half may be stored in the encrypted retry state described above. Keep codes, tokens,
+request IDs, refresh-token
+handles, verifiers, `state` and client secrets out of logs, audit, errors
+and `Debug`. An unknown client or unmatched return address gets an error
+page, never a redirect. Show the supplied client address as escaped plain text
+only after validating its form. Audit approval, denial, every mint, refusal, revocation and
 administrator change with the application ID. Never name a specific client
 product in code, tests or docs.
 
 The portal's approval page (`/ui/authorize/<request>`) stays a focused page in
 the sign-in frame, without portal navigation or the command palette, and
-works without self-service. It shows the registration's current access key
-type IDs and display names and explains that an administrator can change
-them. Consent does not
+works without self-service. For confidential clients it shows the current
+access key type IDs and display names and explains that an administrator can
+change them. The installed application's consent read includes `clientType`,
+`returnTo` (kind and host) and `clientId` when it has a client address. Show
+the return host, label a local return as to a program on this computer, and
+show the registered client address when present. Keep the fixed approval
+sentence about trusting the program and keeping the return address private.
+Consent does not
 require a usable username or type eligibility; key mint and resolution do.
 The page shows the account the request was read for (the `principal` of the
 read's envelope) and sends that account as the
@@ -557,9 +704,11 @@ signed in now and asks again. It opens the decision's `redirectTo` only as
 a top-level navigation, and keeps the request ID and that address out of
 rendered text, logs and error messages. A person's list lives on **Account**,
 which accounts without self-service can reach, and is shown from the runtime
-catalog's `account_management` routes, never by probing; an administrator's
-rows are in the principal's **Access paths**. `docs/testing.md` lists the
-portal's unit, real-Broker and mocked coverage.
+catalog's `account_management` routes, never by probing. An administrator's
+rows are in the principal's **Access paths**. Show individual sign-ins for
+installed applications, including their timestamps, addresses and lapse state.
+Confirm a sign-in's removal and preserve access-wide controls for confidential
+clients. `docs/testing.md` lists the portal's unit, real-Broker and mocked coverage.
 
 ## Usernames and access keys
 
@@ -1886,9 +2035,9 @@ Broker credential boundary and identity-token import/readiness.
 
 At admission and every proof revalidation, run the shared key evaluator with the
 current registrations and access-key types, including expiry, username standing,
-identity-access pause, linked access and eligible-type deadlines. Read current
-application limits through the same scope builder as Broker-token minting; carry
-contexts, services and effective read-only into the existing agent-invoke
+identity-access pause, linked access and grant, and eligible-type deadlines.
+Read current application limits through the same scope builder as Broker-token
+minting. Carry contexts, services and effective read-only into the existing agent-invoke
 ceiling. Lookup writes no usage or membership state. The private proof binds the
 person, identity-access gate, fingerprint, key ID, application/access ID, access
 version and limits digest. Match the supplied fingerprint first, then recheck

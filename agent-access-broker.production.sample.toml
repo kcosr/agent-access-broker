@@ -61,8 +61,8 @@ scheme = "Bearer"
 # A caller secret is distinct from ordinary Broker tokens. Username assertions
 # are accepted only on /mcp and /mcp/{service}; see docs/trusted-callers.md.
 
-# Optional client application: a person approves it in the portal and it then
-# obtains short-lived agent tokens for them. The table name is the client ID.
+# Optional confidential client: a person approves it in the portal and it
+# then obtains short-lived Broker tokens for them. The table name is its client ID.
 # [applications.example-runner]
 # display_name = "Example Runner"
 # client_secret_ref = "file:/etc/agent-access-broker/secrets/example-runner-client-secret"
@@ -72,6 +72,17 @@ scheme = "Bearer"
 # access_token_ttl = "8h"
 # refresh_idle_ttl = "90d"
 # Keep the client secret outside workloads; see docs/applications.md.
+#
+# Optional installed application: omit client_secret_ref and access_key_types.
+# [applications.example-editor]
+# display_name = "Example Editor"
+# client_type = "public"
+# redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
+# connect = "read_only"
+# allowed_execution_contexts = ["default"]
+# client_id_url = "https://editor.example.test/oauth/client.json"
+# The client sends this exact address as its client ID when client_id_url
+# is set. Otherwise it sends the table's application ID.
 
 # Optional access key types and usernames for access keys, which a trusted
 # caller resolves through the Broker and no Broker route accepts.

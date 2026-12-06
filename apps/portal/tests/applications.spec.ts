@@ -3,7 +3,7 @@
 // Mocked UI contracts: every API call is answered by an explicit fixture and
 // no Broker runs. `applications-live.spec.ts` drives a real Broker.
 import { expect, test, type Page, type Request } from "@playwright/test";
-import type { ApplicationAccess, ApplicationAuthorization, ApplicationTokensOutcome, PrincipalRole } from "../src/types";
+import type { ApplicationAccess, ApplicationAuthorization, ApplicationGrant, ApplicationTokensOutcome, PrincipalRole } from "../src/types";
 import { servePortalAssets, type PortalAssets } from "./support/portal-assets";
 
 let assets: PortalAssets;
@@ -21,11 +21,29 @@ const refusal = (status: number, reasonCode: string, message: string, details?: 
 const invalid = refusal(404, "application_authorization_invalid", "application authorization request is not valid");
 
 function access(changes: Partial<ApplicationAccess> = {}): ApplicationAccess {
-  return {
+  const item: Omit<ApplicationAccess, "grants"> = {
     accessId: "access-runner", principalId: "alex", applicationId: "example-runner", applicationName: "Example Runner", applicationAvailable: true,
+    clientType: changes.applicationAvailable === false ? null : "confidential",
     connect: "read_write", enabled: true, readOnly: false, effectiveReadOnly: false, version: 1, connected: true,
     createdAt: stamp, connectedAt: stamp, updatedAt: stamp, updatedBy: "alex", lastUsedAt: null, liveTokenCount: 2, ...changes
   };
+  const grants = changes.grants ?? (item.connected ? [{
+    grantId: `grant-${item.accessId}`, createdAt: item.connectedAt, lastUsedAt: item.lastUsedAt ?? item.connectedAt,
+    lapsed: false, liveTokenCount: item.liveTokenCount
+  }] : []);
+  return { ...item, grants };
+}
+
+const editorClient = "https://editor.example.test/client.json";
+const aggregateResource = "https://broker.example.test/mcp";
+const serviceResource = "https://broker.example.test/mcp/example-service";
+const editorGrants: ApplicationGrant[] = [
+  { grantId: "grant-aggregate", clientId: editorClient, resource: aggregateResource, createdAt: stamp, lastUsedAt: stamp, lapsed: false, liveTokenCount: 1 },
+  { grantId: "grant-service", clientId: editorClient, resource: serviceResource, createdAt: stamp, lastUsedAt: stamp, lapsed: true, liveTokenCount: 1 }
+];
+
+function editorAccess(changes: Partial<ApplicationAccess> = {}) {
+  return access({ accessId: "access-editor", applicationId: "example-editor", applicationName: "Example Editor", clientType: "public", grants: editorGrants, ...changes });
 }
 
 type Model = ReturnType<typeof newModel>;
@@ -133,6 +151,31 @@ async function fixture(page: Page, configure: (model: Model) => void = () => und
       return route.fulfill(model.decide ? await model.decide(decision) : ok({ decision, redirectTo: callbackUrl(decision) }));
     }
     if (path === "/v1/applications/access") return route.fulfill(ok({ access: model.access }));
+    const grantPath = /^\/v1\/(applications\/access|admin\/principals\/alex\/application-access)\/([^/]+)\/grants\/([^/]+)$/.exec(path);
+    if (grantPath) {
+      const [, scope, accessId, grantId] = grantPath;
+      const admin = scope.startsWith("admin/");
+      model.writes.push({ method, path, query: url.search, body });
+      if (method !== "DELETE") return route.fulfill({ status: 405 });
+      if (request.headers()["x-csrf-token"] !== model.csrf) return route.fulfill(refusal(403, "csrf_invalid", "csrf token is invalid"));
+      if (admin && model.role !== "admin") return route.fulfill(refusal(403, "management_denied", "administrator access is required"));
+      if (url.search) return route.fulfill(refusal(400, "input_invalid", "sign-in removal takes no query"));
+      const items = admin ? model.adminAccess : model.access;
+      const current = items.find((item) => item.accessId === accessId);
+      if (!current?.grants.some((grant) => grant.grantId === grantId)) {
+        return route.fulfill(refusal(404, "application_access_not_found", "application access was not found"));
+      }
+      const grants = current.grants.filter((grant) => grant.grantId !== grantId);
+      const next = {
+        ...current, grants, connected: grants.length > 0,
+        liveTokenCount: grants.reduce((sum, grant) => sum + grant.liveTokenCount, 0)
+      };
+      const keep = next.connected || (admin && (!next.enabled || next.readOnly));
+      const updated = items.flatMap((item) => item === current ? (keep ? [next] : []) : [item]);
+      if (admin) model.adminAccess = updated;
+      else model.access = updated;
+      return route.fulfill(ok({ removed: true }));
+    }
     if (path.startsWith("/v1/applications/access/")) {
       model.writes.push({ method, path, query: url.search, body });
       model.access = model.access.filter((item) => item.accessId !== path.split("/").pop());
@@ -146,7 +189,7 @@ async function fixture(page: Page, configure: (model: Model) => void = () => und
       if (!current) return route.fulfill(refusal(404, "application_access_not_found", "application access was not found"));
       if (model.adminConflict) {
         model.adminConflict = false;
-        model.adminAccess = model.adminAccess.map((item) => item.accessId === id ? { ...item, readOnly: true, effectiveReadOnly: true, version: item.version + 1, liveTokenCount: 0 } : item);
+        model.adminAccess = model.adminAccess.map((item) => item.accessId === id ? { ...item, readOnly: true, effectiveReadOnly: true, version: item.version + 1, liveTokenCount: 0, grants: item.grants.map((grant) => ({ ...grant, liveTokenCount: 0 })) } : item);
         return route.fulfill(refusal(409, "version_conflict", "version conflict"));
       }
       if (method === "DELETE") {
@@ -154,7 +197,7 @@ async function fixture(page: Page, configure: (model: Model) => void = () => und
         return route.fulfill(ok({ removed: true }));
       }
       const { expectedVersion: _expected, ...change } = body ?? {};
-      const next = { ...current, ...change, version: current.version + 1, liveTokenCount: 0 } as ApplicationAccess;
+      const next = { ...current, ...change, version: current.version + 1, liveTokenCount: 0, grants: current.grants.map((grant) => ({ ...grant, liveTokenCount: 0 })) } as ApplicationAccess;
       next.effectiveReadOnly = next.readOnly || next.connect === "read_only";
       model.adminAccess = model.adminAccess.map((item) => item.accessId === id ? next : item);
       return route.fulfill(ok(next));
@@ -523,6 +566,46 @@ test.describe("approval page", () => {
 });
 
 test.describe("personal Applications list", () => {
+  test("a lapsed sign-in is marked and its Remove action targets only that sign-in", async ({ page }) => {
+    const model = await fixture(page, (m) => { m.access = [editorAccess({ readOnly: true, effectiveReadOnly: true })]; });
+    await page.goto(`${assets.baseUrl}/ui/account`);
+    const row = page.getByRole("region", { name: "Applications", exact: true }).getByRole("row", { name: /^Example Editor/ });
+    const signInsCell = row.locator("xpath=following-sibling::tr[1]").getByRole("cell");
+    await expect(signInsCell).toHaveCount(1);
+    await expect(signInsCell).toHaveAttribute("colspan", "6");
+    const list = signInsCell.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
+    await expect(list.getByRole("listitem")).toHaveCount(2);
+    await expect(row.getByRole("button")).toHaveCount(1);
+
+    await page.setViewportSize({ width: 420, height: 844 });
+    await row.getByRole("button", { name: "Remove Example Editor", exact: true }).click();
+    const removeApplication = page.getByRole("alertdialog", { name: "Remove application?", exact: true });
+    await expect(removeApplication).toContainText("every token it holds for you stops working");
+    await removeApplication.getByRole("button", { name: "Cancel", exact: true }).click();
+
+    const lapsed = list.getByRole("listitem").filter({ has: page.getByText(serviceResource, { exact: true }) });
+    await expect(lapsed.getByText("Lapsed", { exact: true })).toBeVisible();
+    await expect(lapsed.getByText(editorClient, { exact: true })).toBeVisible();
+    const remove = lapsed.getByRole("button", { name: `Remove sign-in for ${serviceResource}`, exact: true });
+    const confirmation = page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true });
+    await remove.click();
+    await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(model.writes).toEqual([]);
+    await remove.click();
+    await confirmation.getByRole("button", { name: "Remove sign-in", exact: true }).click();
+    await expect(page.getByText("Sign-in removed", { exact: true })).toBeVisible();
+    await expect(lapsed).toHaveCount(0);
+    await expect(list.getByText(aggregateResource, { exact: true })).toBeVisible();
+    await list.getByRole("button", { name: `Remove sign-in for ${aggregateResource}`, exact: true }).click();
+    await expect(confirmation).toContainText("Removing this last sign-in disconnects the application.");
+    await expect(confirmation).toContainText("The restriction an administrator set stays in place if you connect it again.");
+    await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(model.writes).toEqual([{
+      method: "DELETE", path: "/v1/applications/access/access-editor/grants/grant-service", query: "", body: null
+    }]);
+    expect(model.errors).toEqual([]);
+  });
+
   test("an account without self-service lands on Account and can remove an application", async ({ page }) => {
     const model = await fixture(page, (m) => {
       m.access = [
@@ -617,6 +700,36 @@ test.describe("administrator access paths", () => {
     access({ accessId: "access-kept", applicationId: "example-reports", applicationName: "Example Reports", readOnly: true, effectiveReadOnly: true, connected: false, version: 4, liveTokenCount: 0 }),
     access({ accessId: "access-retired", applicationId: "retired-runner", applicationName: null, applicationAvailable: false, connect: null, liveTokenCount: 0 })
   ];
+
+  test("removing the final sign-in keeps the administrator's restricted access row", async ({ page }) => {
+    const model = await fixture(page, (m) => {
+      m.role = "admin";
+      m.adminAccess = [editorAccess({ readOnly: true, effectiveReadOnly: true, grants: [editorGrants[0]], liveTokenCount: 1 })];
+    });
+    await page.goto(`${assets.baseUrl}/ui/admin/principals/alex`);
+    const paths = page.getByRole("region", { name: "Identity access", exact: true }).getByRole("table", { name: "Access paths", exact: true });
+    const row = paths.getByRole("row", { name: /^Example Editor/ });
+    await expect(row.getByRole("switch", { name: "Application Example Editor enabled", exact: true })).toBeChecked();
+    await expect(row.getByRole("button", { name: "Remove application Example Editor", exact: true })).toBeVisible();
+    await expect(row.getByRole("button", { name: /^Remove sign-in/ })).toHaveCount(0);
+    const signInsRow = row.locator("xpath=following-sibling::tr[1]");
+    const signInsCell = signInsRow.getByRole("cell");
+    await expect(signInsCell).toHaveCount(1);
+    await expect(signInsCell).toHaveAttribute("colspan", "6");
+    const list = signInsCell.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
+    await list.getByRole("button", { name: `Remove sign-in for ${aggregateResource}`, exact: true }).click();
+    const confirmation = page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true });
+    await expect(confirmation).toContainText("Removing this last sign-in disconnects the application.");
+    await expect(confirmation).toContainText("The restriction an administrator set stays in place if they connect it again.");
+    await confirmation.getByRole("button", { name: "Remove sign-in", exact: true }).click();
+    await expect(row).toContainText("Not connected");
+    await expect(row.getByRole("switch", { name: "Application Example Editor read-only", exact: true })).toBeChecked();
+    await expect(signInsRow).toHaveCount(0);
+    expect(model.writes).toEqual([{
+      method: "DELETE", path: "/v1/admin/principals/alex/application-access/access-editor/grants/grant-aggregate", query: "", body: null
+    }]);
+    expect(model.errors).toEqual([]);
+  });
 
   test("each application is a row with Enabled, Read-only and Remove", async ({ page }) => {
     const model = await fixture(page, (m) => { m.role = "admin"; m.adminAccess = rows(); });

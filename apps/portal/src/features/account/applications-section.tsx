@@ -2,16 +2,21 @@
 // removing one. Self-service does not gate it. The section appears when the
 // person has an application, or when the broker's catalog shows that
 // applications are registered.
+import { Fragment } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, brokerApi } from "../../api";
 import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { useApplicationsRegistered, useOwnApplicationAccess } from "../../data/queries";
-import { applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState } from "../../lib/applications";
-import type { ApplicationAccess } from "../../types";
+import { APPLICATION_ACCESS_RESTRICTION_NOTICE, applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState, applicationGrantRemovalBody } from "../../lib/applications";
+import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
+import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
+import { ApplicationSignInRow } from "../applications/application-sign-ins";
 
 export function ApplicationsSection() {
-  const { attempt } = useSession();
+  const { session, attempt } = useSession();
+  const queryClient = useQueryClient();
   const { confirm } = useModal();
   const toast = useToast();
   const registered = useApplicationsRegistered();
@@ -24,7 +29,7 @@ export function ApplicationsSection() {
     const name = applicationAccessName(item);
     confirm({
       title: "Remove application?",
-      body: `Remove ${name}? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.${applicationAccessRestricted(item) ? " The restriction an administrator set stays in place if you connect it again." : ""}`,
+      body: `Remove ${name}? This ends its access at once: every token it holds for you stops working, and it must ask for your approval again before it can act as you.${applicationAccessRestricted(item) ? ` ${APPLICATION_ACCESS_RESTRICTION_NOTICE}` : ""}`,
       confirmLabel: "Remove application",
       onConfirm: async () => {
         try {
@@ -40,6 +45,28 @@ export function ApplicationsSection() {
     });
   }
 
+  function removeGrant(item: ApplicationAccess, grant: ApplicationGrant) {
+    confirm({
+      title: "Remove sign-in?",
+      body: applicationGrantRemovalBody(item, grant, "personal"),
+      confirmLabel: "Remove sign-in",
+      tone: "danger",
+      onConfirm: async () => {
+        try {
+          await attempt((current) => brokerApi.removeApplicationGrant(current, item.accessId, grant.grantId));
+        } catch (failure) {
+          if (!(failure instanceof ApiError && failure.reasonCode === "application_access_not_found")) throw failure;
+        } finally {
+          await Promise.all([
+            query.refetch(),
+            queryClient.invalidateQueries({ queryKey: portalQueryKeys.adminApplicationAccess(viewerKey(session), item.principalId) })
+          ]);
+        }
+        toast("Sign-in removed", { tone: "success" });
+      }
+    });
+  }
+
   return (
     <SettingsSection title="Applications" description="Applications you approved to act as you through the broker. Each obtains its own short-lived tokens, which are not listed with your tokens.">
       {query.isError ? (
@@ -51,14 +78,18 @@ export function ApplicationsSection() {
           An application asks for your approval the first time it needs the broker.
         </EmptyState>
       ) : (
-        <ApplicationAccessTable access={access} busy={query.isFetching} onRemove={remove} />
+        <ApplicationAccessTable access={access} busy={query.isFetching} onRemove={remove} onRemoveGrant={removeGrant} />
       )}
     </SettingsSection>
   );
 }
 
-/** One row per application: when it was connected, level, state, last use, live tokens and Remove. */
-export function ApplicationAccessTable({ access, busy, onRemove }: { access: ApplicationAccess[]; busy: boolean; onRemove: (access: ApplicationAccess) => void }) {
+export function ApplicationAccessTable({ access, busy, onRemove, onRemoveGrant }: {
+  access: ApplicationAccess[];
+  busy: boolean;
+  onRemove: (access: ApplicationAccess) => void;
+  onRemoveGrant: (access: ApplicationAccess, grant: ApplicationGrant) => void;
+}) {
   return (
     <div className="wb-table-card overflow-x-auto">
       <table className="wb-table" aria-label="Applications">
@@ -80,29 +111,32 @@ export function ApplicationAccessTable({ access, busy, onRemove }: { access: App
             const state = applicationAccessState(item);
             const level = applicationAccessLevel(item);
             return (
-              <tr key={item.accessId}>
-                <th scope="row" className="pt-identity-path">
-                  <span className={item.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
-                  <span className="wb-small wb-muted">
-                    Connected <Time value={item.connectedAt} format="date" />
-                  </span>
-                </th>
-                <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
-                <td>
-                  <Badge tone={state.tone}>{state.label}</Badge>
-                </td>
-                <td className="whitespace-nowrap">
-                  <Time value={item.lastUsedAt} fallback="Never" />
-                </td>
-                <td>{item.liveTokenCount}</td>
-                <td className="wb-cell-actions">
-                  <div className="flex justify-end gap-1">
-                    <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove ${name}`} onClick={() => onRemove(item)}>
-                      Remove
-                    </Button>
-                  </div>
-                </td>
-              </tr>
+              <Fragment key={item.accessId}>
+                <tr>
+                  <th scope="row" className="pt-identity-path">
+                    <span className={item.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
+                    <span className="wb-small wb-muted">
+                      Connected <Time value={item.connectedAt} format="date" />
+                    </span>
+                  </th>
+                  <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
+                  <td>
+                    <Badge tone={state.tone}>{state.label}</Badge>
+                  </td>
+                  <td className="whitespace-nowrap">
+                    <Time value={item.lastUsedAt} fallback="Never" />
+                  </td>
+                  <td>{item.liveTokenCount}</td>
+                  <td className="wb-cell-actions">
+                    <div className="flex justify-end gap-1">
+                      <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove ${name}`} onClick={() => onRemove(item)}>
+                        Remove
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+                <ApplicationSignInRow access={item} columnCount={6} busy={busy} onRemove={(grant) => onRemoveGrant(item, grant)} />
+              </Fragment>
             );
           })}
         </tbody>

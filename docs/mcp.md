@@ -7,6 +7,8 @@ connection setup.
 
 HTTP MCP accepts ordinary Broker invocation tokens and
 [managed workspace identity](managed-identity.md) through a named trusted caller.
+An installed application can acquire its Broker token through
+[MCP sign-in](#sign-in-with-a-listed-application).
 Managed clients can use a protected caller bearer plus `X-Agent-Access-User` to
 select an explicitly bound human, directly or through an approved attester.
 Registered identity-token fingerprints also remain available. HTTP MCP refuses
@@ -255,23 +257,25 @@ contains the token.
 
 Every HTTP request authenticates a current static principal, managed
 `agent_invoke` token, or enabled username/fingerprint identity through an
-authenticated trusted caller. Cookies, anonymous discovery, management tokens,
-and OAuth login are not accepted. Sessions bind to the exact credential and execution
-context, so replacing a token requires a fresh initialization. Permission checks
-are repeated for tool calls. Restart and changes to MCP transport settings,
-identity, execution context, token/store, or trusted-proxy configuration
-invalidate sessions; refresh
-the client connection. Graceful shutdown delivers in-flight responses, then
+authenticated trusted caller. Applications that sign in present the resulting
+Broker token in the `Authorization: Bearer` header. Browser cookies confer no
+MCP identity. Tool discovery and invocation require an invocation identity.
+Sessions bind to the exact credential and execution context, so replacing a
+token requires a fresh initialization. Permission checks are repeated for tool
+calls. Restart and changes to MCP transport settings, identity, execution
+context, token/store, or trusted-proxy configuration invalidate sessions.
+Refresh the client connection. Graceful shutdown delivers in-flight responses, then
 closes every open session. MCP presentation-default changes, ordinary policy
 changes and provider reloads preserve sessions and
 recheck current authority on each call. Missing or disallowed `Origin` values are
 handled as described in configuration; the public Host must match `public_url`.
 
 The supported HTTP protocol is `2025-11-25`. POST carries MCP requests and
-cancellation notifications; DELETE closes a session. GET returns 405. There are
-no server notification streams, result replay, background tasks, progress, or
-`listChanged` notifications. Refresh tool discovery explicitly. Configure client
-timeouts to accommodate the broker's operation timeout and response delivery.
+cancellation notifications. DELETE closes a session. Authenticated GET returns
+405. Refresh tool discovery explicitly. Configure client timeouts for the
+Broker's operation timeout and response delivery. Responses carry the current
+request's results without replay, standalone notifications, background tasks,
+progress, or `listChanged` notifications.
 
 Unlike stdio, HTTP allows catalog-declared sensitive inputs inline and retains
 their schema constraints. This exposes those inputs to the calling model and
@@ -290,6 +294,89 @@ execution state, and `retrySafe: false`. It does not rerun or retain the result.
 The exact [delivery failure schema](../schemas/mcp/delivery-failure.v1.schema.json)
 distinguishes execution from delivery. Inspect audit or upstream state before
 retrying an uncertain mutation.
+
+### Sign in with a listed application
+
+Sign-in discovery is available when HTTP MCP is enabled with an `Authorization`
+Bearer identity source of type `broker_tokens`, browser sign-in is enabled with
+`browser_auth.public_origin`, and a registered application has
+`client_type = "public"`. Availability follows the active configuration after
+reload. For a deployment at one origin, set `[mcp].public_url` to
+`https://broker.example.test/mcp` and `browser_auth.public_origin` to
+`https://broker.example.test`. Sharing the origin also supports clients that
+look for the authorization server at the MCP origin. See
+[MCP configuration](configuration.md#mcp).
+
+1. Configure the client with the aggregate MCP address or a service address
+   such as `https://broker.example.test/mcp/example-service`.
+2. The client uses the first 401's `resource_metadata` pointer to fetch the
+   protected resource document. It reads authorization server metadata at
+   the listed issuer and checks that the issuer matches.
+3. The client uses its configured client ID or, when advertised and
+   registered, its client address. It opens the authorization endpoint with
+   PKCE and a matching return address, such as the configured loopback
+   address with the client's listening port. It sends the MCP address as
+   `resource`. The person signs in through the portal and approves.
+4. The client checks the browser return's `iss` against the issuer and
+   exchanges the code and verifier for a Broker token and a refresh token.
+   If your browser is on another machine and the client prompts you for the
+   return address, paste the full address from the browser back into that
+   client within five minutes of approval.
+5. The client sends the Broker token with every MCP request. After renewal,
+   using the new token on the old session returns 404 with an instruction
+   to initialize again. Start a new session with the new token.
+
+Approving a sign-in for a service address creates its own grant. A service
+address selects the tools the connection shows. The application's
+`allowed_services` and the person's service grants limit where its token can
+act. In **Account > Applications**, use the recorded MCP address to find
+the sign-in you want. Its **Remove** button ends that sign-in's credentials.
+See [managing sign-ins](applications.md#managing-access).
+
+#### Protected resource metadata
+
+While sign-in is available, every 401 on `/mcp` and `/mcp/{service}` carries
+the resource's metadata URL in `WWW-Authenticate`. This includes a request
+without a credential or with an unknown, expired or revoked token, and
+applies to any method, including probes with `GET` or `HEAD`. The Broker
+authenticates before looking at the method or MCP protocol revision. The
+status, body and other headers of the 401 stay the same.
+
+```http
+WWW-Authenticate: Bearer realm="agent-access-broker", resource_metadata="https://broker.example.test/.well-known/oauth-protected-resource/mcp"
+```
+
+For a service address, the pointer ends in `/mcp/{service}` before the query.
+The metadata routes are on the MCP address's origin. An unauthenticated
+`GET /.well-known/oauth-protected-resource/mcp` returns a JSON document with
+`Cache-Control: max-age=300`. The service form at
+`/.well-known/oauth-protected-resource/mcp/{service}` returns the same shape
+with `/{service}` appended to `resource`, for any syntactically valid
+service name, including names that have no corresponding service.
+
+```json
+{
+  "resource": "https://broker.example.test/mcp",
+  "authorization_servers": ["https://broker.example.test"],
+  "bearer_methods_supported": ["header"],
+  "scopes_supported": ["broker"]
+}
+```
+
+Give clients MCP addresses in the parsed form of `[mcp].public_url` used by
+`resource` and the pointer, with a lowercase scheme and host and the default
+port omitted. `authorization_servers` contains the one issuer, which also
+appears as `issuer` in authorization server metadata and `iss` on browser
+returns. A query that meets the
+[MCP query rules](#request-header-and-body-restrictions) is copied verbatim
+from the MCP request to the 401 pointer, then from the metadata request
+to its `resource` value. For example, an MCP request ending in
+`?outputSchemas=on&includeTextCopy=false` produces a pointer with that same
+suffix, and requesting it produces a `resource` with the same suffix. A
+metadata request with an invalid query returns 400. An MCP request with
+an invalid query that receives a 401 gets a pointer without the query.
+With discovery unavailable, both documents return 404 and an MCP 401
+uses its original headers.
 
 ## Trusted username connections
 

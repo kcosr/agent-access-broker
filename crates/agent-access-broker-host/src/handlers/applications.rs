@@ -5,8 +5,8 @@
 //! never reach logs, audit records or error text.
 use crate::handlers::auth::auth_request_ids;
 use crate::handlers::management::audit_actions::{
-    APPLICATIONS_AUTHORIZE_REFUSED, APPLICATIONS_TOKEN_ISSUED, APPLICATIONS_TOKEN_REFUSED,
-    APPLICATIONS_TOKEN_REVOKED,
+    APPLICATIONS_AUTHORIZE_REFUSED, APPLICATIONS_TOKEN_ATTEMPTED, APPLICATIONS_TOKEN_ISSUED,
+    APPLICATIONS_TOKEN_REFUSED, APPLICATIONS_TOKEN_REVOKED,
 };
 use crate::ingress::guards::IngressPermit;
 use crate::ingress::source::auth_source_key;
@@ -14,12 +14,14 @@ use crate::observability;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
     APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE, AccessKeyTypes,
-    ApplicationAuthorizationParameters, ApplicationGrant, ApplicationGrantRefusal,
-    ApplicationGrantRefused, ApplicationMint, ApplicationRegistration, ApplicationRevocation,
-    ApplicationTokenTarget, AuditRecord, ManagedStore, ManagedStoreError, RegisteredApplication,
-    SourceContext, is_valid_application_code_challenge,
+    ApplicationAuthorizationParameters, ApplicationClientType, ApplicationGrant,
+    ApplicationGrantRefusal, ApplicationGrantRefused, ApplicationMint, ApplicationRegistration,
+    ApplicationRevocation, ApplicationTokenTarget, AuditRecord, BrokerConfig, ManagedStore,
+    ManagedStoreError, RegisteredApplication, RegisteredApplications, SourceContext,
+    is_valid_application_client_id_url, is_valid_application_code_challenge,
+    is_valid_application_state,
 };
-use agent_access_provider::{Decision, ReasonCode, ResourceScopes};
+use agent_access_provider::{Decision, ReasonCode, ResourceScopes, is_service_name};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::header::{
@@ -32,6 +34,7 @@ use base64::Engine;
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::Instrument;
@@ -46,10 +49,11 @@ pub(crate) const INTROSPECT_PATH: &str = "/v1/applications/introspect";
 /// The portal page a pending request's ID is appended to.
 const CONSENT_PATH: &str = "/ui/authorize";
 
-const QUERY_LIMIT_BYTES: usize = 8 * 1024;
+const QUERY_LIMIT_BYTES: usize = 16 * 1024;
 const FORM_LIMIT_BYTES: usize = 16 * 1024;
 const PARAM_LIMIT_BYTES: usize = 4 * 1024;
-const STATE_LIMIT_BYTES: usize = 512;
+const TOKEN_OPERATION: &str = "applications.token";
+const REVOKE_OPERATION: &str = "applications.revoke";
 
 /// Marks a response a client protocol handler built, which already
 /// follows the protocol's error contract.
@@ -106,21 +110,50 @@ pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Res
     replaced
 }
 
+pub(crate) struct SignInMetadata<'a> {
+    pub(crate) issuer: &'a str,
+    pub(crate) installed: bool,
+    client_addresses: bool,
+}
+
+/// The issuer and OAuth capabilities of the active application configuration.
+pub(crate) fn sign_in_metadata(config: &BrokerConfig) -> Option<SignInMetadata<'_>> {
+    let applications = &config.applications;
+    if applications.is_empty() || !config.browser_auth.enabled {
+        return None;
+    }
+    let origin = config.browser_auth.public_origin.as_deref()?;
+    Some(SignInMetadata {
+        issuer: origin.trim_end_matches('/'),
+        installed: applications
+            .values()
+            .any(|application| application.client_type == ApplicationClientType::Public),
+        client_addresses: applications
+            .values()
+            .any(|application| application.client_id_url.is_some()),
+    })
+}
+
 /// The Broker's public origin while applications are registered.
-fn issuer(snapshot: &RuntimeSnapshot) -> Option<String> {
-    let config = snapshot.runtime.config();
-    (!snapshot.runtime.applications().is_empty())
-        .then_some(config.browser_auth.public_origin.as_deref())
-        .flatten()
-        .map(|origin| origin.trim_end_matches('/').to_string())
+pub(crate) fn issuer(snapshot: &RuntimeSnapshot) -> Option<String> {
+    sign_in_metadata(snapshot.runtime.config()).map(|metadata| metadata.issuer.to_owned())
 }
 
 pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
     let snapshot = state.reloadable.current();
-    let Some(issuer) = issuer(&snapshot) else {
+    let Some(SignInMetadata {
+        issuer,
+        installed,
+        client_addresses,
+    }) = sign_in_metadata(snapshot.runtime.config())
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut response = axum::Json(json!({
+    let mut client_auth_methods = vec!["client_secret_basic"];
+    if installed {
+        client_auth_methods.push("none");
+    }
+    let mut document = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
@@ -131,11 +164,15 @@ pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-        "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "authorization_response_iss_parameter_supported": true,
+        "token_endpoint_auth_methods_supported": client_auth_methods,
+        "revocation_endpoint_auth_methods_supported": client_auth_methods,
         "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
-    }))
-    .into_response();
+    });
+    if client_addresses {
+        document["client_id_metadata_document_supported"] = json!(true);
+    }
+    let mut response = axum::Json(document).into_response();
     no_store(response.headers_mut());
     response
 }
@@ -161,16 +198,29 @@ fn parameters(raw: &[u8], limit: usize) -> Option<BTreeMap<String, String>> {
 
 /// A refusal the browser is shown directly: the client or its redirect URI
 /// is not registered, so nothing is sent to the supplied address.
-fn authorization_error_page(status: StatusCode, request_id: &str) -> Response {
+fn authorization_error_page(
+    status: StatusCode,
+    request_id: &str,
+    client_address: Option<&str>,
+) -> Response {
     observability::record_decision(Decision::Deny.as_str());
     observability::record_status(status.as_u16());
+    let address = client_address
+        .map(|address| {
+            let address = address
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<p>Client address <code>{address}</code></p>")
+        })
+        .unwrap_or_default();
     let body = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <title>Authorization request refused</title></head><body>\
          <h1>Authorization request refused</h1>\
          <p>The application that sent you here is not registered with this service, or its \
          request is not valid. Return to the application and try again, or contact your \
-         administrator.</p><p>Request ID: {request_id}</p></body></html>"
+         administrator.</p>{address}<p>Request ID: {request_id}</p></body></html>"
     );
     let mut response = (status, body).into_response();
     let headers = response.headers_mut();
@@ -204,31 +254,62 @@ fn see_other(location: &str) -> Response {
     response
 }
 
-/// `redirect_uri` with the response parameters appended to its query.
+/// The return address with the outcome, optional state and issuer.
 pub(crate) fn application_redirect(
     redirect_uri: &str,
-    parameters: &[(&str, &str)],
+    issuer: &str,
+    outcome: (&str, &str),
+    state: Option<&str>,
 ) -> Option<String> {
     let mut url = Url::parse(redirect_uri).ok()?;
     {
         let mut query = url.query_pairs_mut();
-        for (name, value) in parameters {
-            query.append_pair(name, value);
+        query.append_pair(outcome.0, outcome.1);
+        if let Some(state) = state {
+            query.append_pair("state", state);
         }
+        query.append_pair("iss", issuer);
     }
     Some(url.into())
 }
 
-fn valid_state(state: &str) -> bool {
-    !state.is_empty()
-        && state.len() <= STATE_LIMIT_BYTES
-        && state.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+/// The address requested for display, without its query. Compare the
+/// literal paths so URL normalization cannot admit a different endpoint.
+fn application_resource<'a>(value: &'a str, public_url: Option<&str>) -> Option<&'a str> {
+    fn parts(address: &str) -> Option<(&str, &str, &str)> {
+        let (scheme, remainder) = address.split_once("://")?;
+        let (authority, path) = remainder.split_once('/')?;
+        if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            || authority.is_empty()
+            || authority.contains(['@', '?', '#', '\\'])
+            || authority.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some((scheme, authority, path.strip_suffix('/').unwrap_or(path)))
+    }
+
+    if value.contains('#') {
+        return None;
+    }
+    let address = value.split_once('?').map_or(value, |(address, _)| address);
+    let public_url = Url::parse(public_url?).ok()?;
+    let (base_scheme, base_authority, base_path) = parts(public_url.as_str())?;
+    let (scheme, authority, path) = parts(address)?;
+    if !scheme.eq_ignore_ascii_case(base_scheme)
+        || !authority.eq_ignore_ascii_case(base_authority)
+        || base_path != "mcp"
+    {
+        return None;
+    }
+    (path == base_path || path.strip_prefix("mcp/").is_some_and(is_service_name)).then_some(address)
 }
 
 /// A refused authorization request: the fixed reason and, when the request
 /// named a registration, its application.
 struct AuthorizationRefusal {
     application_id: Option<String>,
+    client_id_url: Option<String>,
     reason: &'static str,
 }
 
@@ -254,7 +335,7 @@ pub(crate) async fn authorize(
         .shared_ingress
         .try_global_concurrency(limits.max_concurrent_requests)
     else {
-        return authorization_error_page(StatusCode::SERVICE_UNAVAILABLE, &request_id);
+        return authorization_error_page(StatusCode::SERVICE_UNAVAILABLE, &request_id, None);
     };
     if state
         .reloadable
@@ -265,13 +346,19 @@ pub(crate) async fn authorize(
         )
         .is_err()
     {
-        return authorization_error_page(StatusCode::TOO_MANY_REQUESTS, &request_id);
+        return authorization_error_page(StatusCode::TOO_MANY_REQUESTS, &request_id, None);
     }
     let (response, refusal) =
         authorization_response(&snapshot, &request_id, raw_query.as_deref()).await;
     // Like a failed sign-in start, a refused authorization request is audited.
     if let Some(refusal) = refusal {
         observability::record_decision(Decision::Deny.as_str());
+        let mut details = json!({
+            "applicationId": refusal.application_id,
+            "endpoint": operation,
+            "reason": refusal.reason,
+        });
+        include_client_address(&mut details, refusal.client_id_url.as_deref());
         let _ = append_audit(
             &snapshot,
             AuditEvent {
@@ -282,11 +369,7 @@ pub(crate) async fn authorize(
                 principal: None,
                 decision: Decision::Deny,
                 reason_code: None,
-                details: json!({
-                    "applicationId": refusal.application_id,
-                    "endpoint": operation,
-                    "reason": refusal.reason,
-                }),
+                details,
             },
         )
         .await;
@@ -299,77 +382,92 @@ async fn authorization_response(
     request_id: &str,
     raw_query: Option<&str>,
 ) -> (Response, Option<AuthorizationRefusal>) {
-    let page = |application: Option<&RegisteredApplication>, reason: &'static str| {
+    let refused = |application: Option<&RegisteredApplication>, reason: &'static str| {
+        Some(AuthorizationRefusal {
+            application_id: application.map(|application| application.id().to_string()),
+            client_id_url: application
+                .and_then(|application| application.client_id_url())
+                .map(str::to_owned),
+            reason,
+        })
+    };
+    let page = |application, reason, client_address| {
         (
-            authorization_error_page(StatusCode::BAD_REQUEST, request_id),
-            Some(AuthorizationRefusal {
-                application_id: application.map(|application| application.id().to_string()),
-                reason,
-            }),
+            authorization_error_page(StatusCode::BAD_REQUEST, request_id, client_address),
+            refused(application, reason),
         )
     };
     let Some(query) = parameters(raw_query.unwrap_or("").as_bytes(), QUERY_LIMIT_BYTES) else {
-        return page(None, "query_invalid");
+        return page(None, "query_invalid", None);
     };
-    let Some(application) = query
-        .get("client_id")
-        .and_then(|client_id| snapshot.runtime.applications().get(client_id))
+    let config = snapshot.runtime.config();
+    let client_id = query.get("client_id").map(String::as_str);
+    let Some(application) = client_id
+        .and_then(|client_id| snapshot.runtime.applications().resolve_client_id(client_id))
     else {
-        return page(None, "client_unknown");
+        let address = client_id.filter(|value| is_valid_application_client_id_url(config, value));
+        return page(None, "client_unknown", address);
     };
     let Some(redirect_uri) = query
         .get("redirect_uri")
         .filter(|redirect_uri| application.accepts_redirect_uri(redirect_uri))
     else {
-        return page(Some(application), "redirect_uri_unregistered");
+        return page(Some(application), "redirect_uri_unregistered", None);
+    };
+    let Some(issuer) = issuer(snapshot) else {
+        return page(Some(application), "server_unavailable", None);
     };
     // Every later outcome returns to the registered redirect URI.
-    let state_parameter = query.get("state").filter(|value| valid_state(value));
+    let client_type = application.client_type();
+    let public = client_type == ApplicationClientType::Public;
+    let state_parameter = query
+        .get("state")
+        .map(String::as_str)
+        .filter(|value| is_valid_application_state(client_type, value));
     let back = |error: &'static str, reason: &'static str| {
-        let mut response = vec![("error", error)];
-        if let Some(state_parameter) = state_parameter {
-            response.push(("state", state_parameter.as_str()));
-        }
-        let response = match application_redirect(redirect_uri, &response) {
-            Some(location) => see_other(&location),
-            None => authorization_error_page(StatusCode::BAD_REQUEST, request_id),
-        };
-        (
-            response,
-            Some(AuthorizationRefusal {
-                application_id: Some(application.id().to_string()),
-                reason,
-            }),
-        )
+        let response =
+            match application_redirect(redirect_uri, &issuer, ("error", error), state_parameter) {
+                Some(location) => see_other(&location),
+                None => authorization_error_page(StatusCode::BAD_REQUEST, request_id, None),
+            };
+        (response, refused(Some(application), reason))
     };
-    if query.contains_key("scope") {
+    if !public && query.contains_key("scope") {
         return back("invalid_scope", "scope_not_supported");
     }
-    let (Some(state_parameter), Some(code_challenge)) = (
-        state_parameter,
-        query
-            .get("code_challenge")
-            .filter(|challenge| is_valid_application_code_challenge(challenge)),
-    ) else {
+    let Some(code_challenge) = query
+        .get("code_challenge")
+        .filter(|challenge| is_valid_application_code_challenge(challenge))
+    else {
         return back("invalid_request", "parameters_invalid");
     };
-    if query.get("response_type").map(String::as_str) != Some("code")
+    if ((!public || query.contains_key("state")) && state_parameter.is_none())
+        || query.get("response_type").map(String::as_str) != Some("code")
         || query.get("code_challenge_method").map(String::as_str) != Some("S256")
     {
         return back("invalid_request", "parameters_invalid");
     }
+    let resource = if public && let Some(value) = query.get("resource") {
+        let Some(address) = application_resource(value, config.mcp.public_url.as_deref()) else {
+            return back("invalid_target", "resource_invalid");
+        };
+        Some(address.to_owned())
+    } else {
+        None
+    };
     let Some(hasher) = snapshot.runtime.broker_token_hasher().cloned() else {
         return back("server_error", "server_unavailable");
     };
-    let application_id = application.id().to_string();
+    let registration = application.registration();
     let parameters = ApplicationAuthorizationParameters {
         redirect_uri: redirect_uri.clone(),
-        state: state_parameter.clone(),
+        state: state_parameter.map(str::to_owned),
         code_challenge: code_challenge.clone(),
+        resource,
     };
     match snapshot
         .managed_store_call(move |store| {
-            store.create_application_authorization_request(&hasher, &application_id, &parameters)
+            store.create_application_authorization_request(&hasher, &registration, &parameters)
         })
         .await
     {
@@ -472,6 +570,123 @@ impl ProtocolRequest {
     }
 }
 
+struct ProtocolClient<'a> {
+    application: &'a RegisteredApplication,
+    form: Option<BTreeMap<String, String>>,
+}
+
+struct ClientIdentificationRefusal<'a> {
+    status: StatusCode,
+    error: &'static str,
+    reason: &'static str,
+    application_id: Option<&'a str>,
+}
+
+fn protocol_form(headers: &HeaderMap, body: &[u8]) -> Option<BTreeMap<String, String>> {
+    let form_content = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    form_content
+        .then(|| parameters(body, FORM_LIMIT_BYTES))
+        .flatten()
+}
+
+fn valid_form_encoding(body: &[u8]) -> bool {
+    if body.len() > FORM_LIMIT_BYTES {
+        return false;
+    }
+    let mut bytes = body.iter();
+    while let Some(byte) = bytes.next() {
+        if *byte == b'%'
+            && !(bytes.next().is_some_and(u8::is_ascii_hexdigit)
+                && bytes.next().is_some_and(u8::is_ascii_hexdigit))
+        {
+            return false;
+        }
+    }
+    percent_encoding::percent_decode(body).decode_utf8().is_ok()
+}
+
+fn identify_protocol_client<'a>(
+    applications: &'a RegisteredApplications,
+    headers: &HeaderMap,
+    body: &[u8],
+    endpoint: &str,
+) -> Result<ProtocolClient<'a>, ClientIdentificationRefusal<'a>> {
+    if !matches!(endpoint, TOKEN_OPERATION | REVOKE_OPERATION)
+        || headers.contains_key(AUTHORIZATION)
+    {
+        let credentials = basic_credentials(headers);
+        let application = credentials
+            .as_ref()
+            .and_then(|(client_id, secret)| applications.authenticate(client_id, secret));
+        let Some(application) = application else {
+            let application_id = credentials
+                .as_ref()
+                .and_then(|(id, _)| applications.get(id))
+                .map(RegisteredApplication::id);
+            return Err(ClientIdentificationRefusal {
+                status: StatusCode::UNAUTHORIZED,
+                error: "invalid_client",
+                reason: "client_authentication_failed",
+                application_id,
+            });
+        };
+        let form = protocol_form(headers, body)
+            .filter(|form| !form.contains_key("client_secret") && !form.contains_key("client_id"));
+        return Ok(ProtocolClient { application, form });
+    }
+
+    let Some(form) = valid_form_encoding(body)
+        .then(|| protocol_form(headers, body))
+        .flatten()
+    else {
+        return Err(ClientIdentificationRefusal {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_request",
+            reason: "installed_client_form_invalid",
+            application_id: None,
+        });
+    };
+    if form.contains_key("client_secret") {
+        return Err(ClientIdentificationRefusal {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_request",
+            reason: "installed_client_secret_present",
+            application_id: None,
+        });
+    }
+    let Some(client_id) = form.get("client_id") else {
+        return Err(ClientIdentificationRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            error: "invalid_client",
+            reason: "installed_client_id_missing",
+            application_id: None,
+        });
+    };
+    let resolved = applications.resolve_client_id(client_id);
+    let Some(application) =
+        resolved.filter(|app| app.client_type() == ApplicationClientType::Public)
+    else {
+        return Err(ClientIdentificationRefusal {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_client",
+            reason: "installed_client_unknown",
+            application_id: resolved.map(RegisteredApplication::id),
+        });
+    };
+    Ok(ProtocolClient {
+        application,
+        form: Some(form),
+    })
+}
+
 /// Admits the request and authenticates its client, or answers the refusal.
 /// Failed client authentication is audited, like a failed sign-in, with the
 /// claimed ID only when it names a registration. Every refusal after this
@@ -507,56 +722,33 @@ pub(crate) async fn protocol_request(
             "temporarily_unavailable",
         )));
     };
-    let credentials = basic_credentials(headers);
-    let application = credentials.as_ref().and_then(|(client_id, client_secret)| {
-        snapshot
-            .runtime
-            .applications()
-            .authenticate(client_id, client_secret)
-            .cloned()
-    });
-    let Some(application) = application else {
-        let claimed = credentials
-            .as_ref()
-            .map(|(client_id, _)| client_id.as_str())
-            .filter(|client_id| snapshot.runtime.applications().get(client_id).is_some());
-        let _ = append_audit(
-            &snapshot,
-            AuditEvent {
-                request_id: &request_id,
-                broker_request_id: &broker_request_id,
-                source: &source,
-                action: APPLICATIONS_TOKEN_REFUSED,
-                principal: None,
-                decision: Decision::Deny,
-                reason_code: Some(ReasonCode::CallerAuthenticationInvalid),
-                details: json!({
-                    "applicationId": claimed,
-                    "endpoint": endpoint,
-                    "reason": "client_authentication_failed",
-                }),
-            },
-        )
-        .await;
-        return Err(Box::new(protocol_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_client",
-        )));
-    };
-    let form_content = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| {
-            value
-                .trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        });
-    let form = form_content
-        .then(|| parameters(body, FORM_LIMIT_BYTES))
-        .flatten()
-        // Credentials belong in the Authorization header only.
-        .filter(|form| !form.contains_key("client_secret") && !form.contains_key("client_id"));
+    let ProtocolClient { application, form } =
+        match identify_protocol_client(snapshot.runtime.applications(), headers, body, endpoint) {
+            Ok(client) => client,
+            Err(refusal) => {
+                let _ = append_audit(
+                    &snapshot,
+                    AuditEvent {
+                        request_id: &request_id,
+                        broker_request_id: &broker_request_id,
+                        source: &source,
+                        action: APPLICATIONS_TOKEN_REFUSED,
+                        principal: None,
+                        decision: Decision::Deny,
+                        reason_code: (refusal.error == "invalid_client")
+                            .then_some(ReasonCode::CallerAuthenticationInvalid),
+                        details: json!({
+                            "applicationId": refusal.application_id,
+                            "endpoint": endpoint,
+                            "reason": refusal.reason,
+                        }),
+                    },
+                )
+                .await;
+                return Err(Box::new(protocol_error(refusal.status, refusal.error)));
+            }
+        };
+    let application = application.clone();
     Ok(ProtocolRequest {
         snapshot,
         request_id,
@@ -641,14 +833,23 @@ pub(crate) async fn token(
     body: Bytes,
 ) -> Response {
     let request =
-        match protocol_request(&state, remote_addr, &headers, &body, "applications.token").await {
+        match protocol_request(&state, remote_addr, &headers, &body, TOKEN_OPERATION).await {
             Ok(request) => request,
             Err(response) => return *response,
         };
     enum Presented {
-        Code(String, String, String),
+        Code {
+            code: String,
+            redirect_uri: Option<String>,
+            verifier: String,
+        },
         Refresh(String),
+        RotatingRefresh {
+            refresh_token: String,
+            resource_valid: bool,
+        },
     }
+    let public = request.application.client_type() == ApplicationClientType::Public;
     let Some(form) = &request.form else {
         return request
             .refuse(
@@ -661,23 +862,41 @@ pub(crate) async fn token(
     };
     let presented = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
-            if form.contains_key("resource") {
-                return request
-                    .refuse(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "resource_on_code_exchange",
-                        Some("authorization_code"),
-                    )
-                    .await;
+            if let Some(resource) = form.get("resource") {
+                if !public {
+                    return request
+                        .refuse(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "resource_on_code_exchange",
+                            Some("authorization_code"),
+                        )
+                        .await;
+                }
+                let config = request.snapshot.runtime.config();
+                if application_resource(resource, config.mcp.public_url.as_deref()).is_none() {
+                    return request
+                        .refuse(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_target",
+                            "resource_invalid",
+                            Some("authorization_code"),
+                        )
+                        .await;
+                }
             }
-            match (
-                request.field("code"),
-                request.field("redirect_uri"),
-                request.field("code_verifier"),
-            ) {
-                (Some(code), Some(redirect_uri), Some(verifier)) => {
-                    Presented::Code(code, redirect_uri, verifier)
+            let redirect_uri = if public {
+                form.get("redirect_uri").cloned()
+            } else {
+                request.field("redirect_uri")
+            };
+            match (request.field("code"), request.field("code_verifier")) {
+                (Some(code), Some(verifier)) if public || redirect_uri.is_some() => {
+                    Presented::Code {
+                        code,
+                        redirect_uri,
+                        verifier,
+                    }
                 }
                 _ => {
                     return request
@@ -691,9 +910,13 @@ pub(crate) async fn token(
                 }
             }
         }
-        Some("refresh_token") => match request.field("refresh_token") {
-            Some(refresh_token) => Presented::Refresh(refresh_token),
-            None => {
+        Some("refresh_token") => {
+            let refresh_token = if public {
+                form.get("refresh_token").cloned()
+            } else {
+                request.field("refresh_token")
+            };
+            let Some(refresh_token) = refresh_token else {
                 return request
                     .refuse(
                         StatusCode::BAD_REQUEST,
@@ -702,8 +925,21 @@ pub(crate) async fn token(
                         Some("refresh_token"),
                     )
                     .await;
+            };
+            if public {
+                let config = request.snapshot.runtime.config();
+                // The store classifies the presented token before enforcing the target.
+                let resource_valid = form.get("resource").is_none_or(|resource| {
+                    application_resource(resource, config.mcp.public_url.as_deref()).is_some()
+                });
+                Presented::RotatingRefresh {
+                    refresh_token,
+                    resource_valid,
+                }
+            } else {
+                Presented::Refresh(refresh_token)
             }
-        },
+        }
         Some(_) => {
             return request
                 .refuse(
@@ -726,10 +962,10 @@ pub(crate) async fn token(
         }
     };
     let grant_type = match &presented {
-        Presented::Code(..) => "authorization_code",
-        Presented::Refresh(_) => "refresh_token",
+        Presented::Code { .. } => "authorization_code",
+        Presented::Refresh(_) | Presented::RotatingRefresh { .. } => "refresh_token",
     };
-    let target = match form.get("resource").map(String::as_str) {
+    let target = match form.get("resource").map(String::as_str).filter(|_| !public) {
         None => ApplicationTokenTarget::Broker,
         Some(APPLICATION_ACCESS_KEY_RESOURCE) => ApplicationTokenTarget::AccessKey {
             broker_tools: false,
@@ -765,16 +1001,25 @@ pub(crate) async fn token(
         grant_type,
         move |store, registration, access_key_types| {
             let grant = match &presented {
-                Presented::Code(code, redirect_uri, code_verifier) => {
-                    ApplicationGrant::AuthorizationCode {
-                        code,
-                        redirect_uri,
-                        code_verifier,
-                    }
-                }
+                Presented::Code {
+                    code,
+                    redirect_uri,
+                    verifier,
+                } => ApplicationGrant::AuthorizationCode {
+                    code,
+                    redirect_uri: redirect_uri.as_deref(),
+                    code_verifier: verifier,
+                },
                 Presented::Refresh(refresh_token) => ApplicationGrant::RefreshToken {
                     refresh_token,
                     target,
+                },
+                Presented::RotatingRefresh {
+                    refresh_token,
+                    resource_valid,
+                } => ApplicationGrant::RotatingRefreshToken {
+                    refresh_token,
+                    resource_valid: *resource_valid,
                 },
             };
             store.mint_application_token(
@@ -784,6 +1029,39 @@ pub(crate) async fn token(
                 access_key_types,
                 grant,
             )
+        },
+    )
+    .await
+}
+
+fn include_client_address(details: &mut Value, client_id_url: Option<&str>) {
+    if let Some(client_id_url) = client_id_url {
+        details["clientId"] = json!(client_id_url);
+    }
+}
+
+async fn audit_mint_attempt(
+    request: &ProtocolRequest,
+    application_id: &str,
+    grant_type: &'static str,
+) -> Result<(), ()> {
+    let mut details = json!({
+        "applicationId": application_id,
+        "endpoint": request.endpoint,
+        "grantType": grant_type,
+    });
+    include_client_address(&mut details, request.application.client_id_url());
+    append_audit(
+        &request.snapshot,
+        AuditEvent {
+            request_id: &request.request_id,
+            broker_request_id: &request.broker_request_id,
+            source: &request.source,
+            action: APPLICATIONS_TOKEN_ATTEMPTED,
+            principal: None,
+            decision: Decision::Allow,
+            reason_code: None,
+            details,
         },
     )
     .await
@@ -811,24 +1089,48 @@ where
     let owner = tokio::spawn(
         async move {
             let application_id = request.application.id().to_string();
-            let store_application = application_id.clone();
+            let public = request.application.client_type() == ApplicationClientType::Public;
+            if public
+                && audit_mint_attempt(&request, &application_id, grant_type)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    event = "application_token_attempt_audit_failed",
+                    agentRequestId = request.request_id.as_str(),
+                    brokerRequestId = request.broker_request_id.as_str(),
+                    applicationId = application_id.as_str(),
+                    reasonCode = ReasonCode::AuditUnavailable.as_str(),
+                    "application token request could not record the attempt"
+                );
+                return protocol_error(StatusCode::SERVICE_UNAVAILABLE, "server_error");
+            }
+            let client_id = request
+                .application
+                .client_id_url()
+                .unwrap_or(&application_id)
+                .to_owned();
             let outcome = state
                 .reloadable
                 .token_store_call_from_snapshot(request.snapshot.clone(), move |runtime| {
                     let store = runtime.managed_store().ok_or_else(|| {
                         ManagedStoreError::Unavailable("managed store is unavailable".into())
                     })?;
-                    let registration = runtime.applications().registration(&store_application);
+                    let registration = runtime
+                        .applications()
+                        .resolve_client_id(&client_id)
+                        .map(RegisteredApplication::registration);
                     mint(store, registration.as_ref(), runtime.access_key_types())
                 })
                 .await;
             match outcome {
                 Ok(Ok(minted)) => {
-                    let (principal, details, body) = match minted {
+                    let (principal, details, body, eviction) = match minted {
                         ApplicationMint::Broker(minted) => {
-                            let details = json!({
+                            let mut details = json!({
                                 "applicationId": application_id,
                                 "grantType": grant_type,
+                                "grantId": minted.grant_id,
                                 "accessId": minted.access.access_id,
                                 "tokenId": minted.record.token_id,
                                 "tokenClass": "agent_invoke",
@@ -836,6 +1138,7 @@ where
                                 "boundary": minted.record.scopes,
                                 "replacedTokens": minted.replaced_tokens,
                             });
+                            include_client_address(&mut details, minted.client_id_url.as_deref());
                             let mut body = json!({
                                 "access_token": minted.token,
                                 "token_type": "Bearer",
@@ -847,12 +1150,24 @@ where
                             if let Some(refresh_token) = minted.refresh_token {
                                 body["refresh_token"] = json!(refresh_token);
                             }
-                            (minted.record.principal_id, details, body)
+                            if public {
+                                body["scope"] = json!("broker");
+                                details["endedOldestBrokerToken"] =
+                                    json!(minted.ended_oldest_broker_token);
+                                details["refreshRetry"] = json!(minted.refresh_retry);
+                            }
+                            (
+                                minted.record.principal_id,
+                                details,
+                                body,
+                                minted.evicted_grant,
+                            )
                         }
                         ApplicationMint::AccessKey(minted) => {
                             let details = json!({
                                 "applicationId": application_id,
                                 "grantType": grant_type,
+                                "grantId": minted.grant_id,
                                 "accessId": minted.access.access_id,
                                 "keyId": minted.issued.record.key_id,
                                 "origin": "application",
@@ -863,10 +1178,36 @@ where
                                 "token_type": "Bearer",
                                 "expires_in": minted.expires_in_seconds,
                             });
-                            (minted.issued.record.principal_id, details, body)
+                            (minted.issued.record.principal_id, details, body, None)
                         }
                     };
-                    if append_audit(
+                    let eviction_audited = if let Some(evicted) = eviction {
+                        let mut details = json!({
+                            "applicationId": application_id,
+                            "grantId": evicted.grant_id,
+                            "reason": "grant_limit_eviction",
+                            "revokedTokens": evicted.revoked_tokens,
+                        });
+                        include_client_address(&mut details, evicted.client_id_url.as_deref());
+                        append_audit(
+                            &request.snapshot,
+                            AuditEvent {
+                                request_id: &request.request_id,
+                                broker_request_id: &request.broker_request_id,
+                                source: &request.source,
+                                action: APPLICATIONS_TOKEN_REVOKED,
+                                principal: Some(&principal),
+                                decision: Decision::Allow,
+                                reason_code: None,
+                                details,
+                            },
+                        )
+                        .await
+                        .is_ok()
+                    } else {
+                        true
+                    };
+                    let issued_audited = append_audit(
                         &request.snapshot,
                         AuditEvent {
                             request_id: &request.request_id,
@@ -880,8 +1221,8 @@ where
                         },
                     )
                     .await
-                    .is_err()
-                    {
+                    .is_ok();
+                    if !(eviction_audited && issued_audited) {
                         // The committed token stays; its secret is withheld.
                         tracing::error!(
                             event = "application_token_audit_append_failed",
@@ -897,7 +1238,19 @@ where
                     protocol_json(StatusCode::OK, body)
                 }
                 Ok(Err(refused)) => {
-                    let _ = append_audit(
+                    let mut details = json!({
+                        "applicationId": application_id,
+                        "endpoint": request.endpoint,
+                        "grantType": grant_type,
+                        "accessId": refused.access_id,
+                        "reason": refused.refusal,
+                    });
+                    if let Some(ended) = &refused.ended_grant {
+                        details["grantId"] = json!(ended.grant_id);
+                        details["revokedTokens"] = json!(ended.revoked_tokens);
+                        include_client_address(&mut details, ended.client_id_url.as_deref());
+                    }
+                    if append_audit(
                         &request.snapshot,
                         AuditEvent {
                             request_id: &request.request_id,
@@ -907,16 +1260,23 @@ where
                             principal: refused.principal_id.as_deref(),
                             decision: Decision::Deny,
                             reason_code: None,
-                            details: json!({
-                                "applicationId": application_id,
-                                "endpoint": request.endpoint,
-                                "grantType": grant_type,
-                                "accessId": refused.access_id,
-                                "reason": refused.refusal,
-                            }),
+                            details,
                         },
                     )
-                    .await;
+                    .await
+                    .is_err()
+                        && let Some(ended) = refused.ended_grant
+                    {
+                        tracing::error!(
+                            event = "application_refresh_reuse_audit_append_failed",
+                            agentRequestId = request.request_id.as_str(),
+                            brokerRequestId = request.broker_request_id.as_str(),
+                            applicationId = application_id.as_str(),
+                            grantId = ended.grant_id.as_str(),
+                            reasonCode = ReasonCode::AuditUnavailable.as_str(),
+                            "refresh token reuse ended an application grant but its audit record is unavailable"
+                        );
+                    }
                     let (status, error) = match refused.refusal {
                         ApplicationGrantRefusal::TokenLimit => {
                             (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
@@ -924,7 +1284,8 @@ where
                         ApplicationGrantRefusal::AccessKeyLimit => {
                             (StatusCode::TOO_MANY_REQUESTS, "token_limit")
                         }
-                        ApplicationGrantRefusal::AccessKeyTypesMissing => {
+                        ApplicationGrantRefusal::AccessKeyTypesMissing
+                        | ApplicationGrantRefusal::ResourceInvalid => {
                             (StatusCode::BAD_REQUEST, "invalid_target")
                         }
                         ApplicationGrantRefusal::AccessKeyStanding
@@ -966,11 +1327,18 @@ pub(crate) async fn revoke(
     body: Bytes,
 ) -> Response {
     let request =
-        match protocol_request(&state, remote_addr, &headers, &body, "applications.revoke").await {
+        match protocol_request(&state, remote_addr, &headers, &body, REVOKE_OPERATION).await {
             Ok(request) => request,
             Err(response) => return *response,
         };
-    let Some(token) = request.field("token") else {
+    let public = request.application.client_type() == ApplicationClientType::Public;
+    let token = request
+        .form
+        .as_ref()
+        .and_then(|form| form.get("token"))
+        .filter(|token| public || !token.is_empty())
+        .cloned();
+    let Some(token) = token else {
         let reason = if request.form.is_some() {
             "token_missing"
         } else {
@@ -991,6 +1359,40 @@ pub(crate) async fn revoke(
             .await;
     };
     let application_id = request.application.id().to_string();
+    if public {
+        let snapshot = request.snapshot.clone();
+        let client_id = request
+            .application
+            .client_id_url()
+            .unwrap_or(&application_id)
+            .to_owned();
+        return run_application_revocation(request, async move {
+            state
+                .reloadable
+                .token_store_call_from_snapshot(snapshot, move |runtime| {
+                    let Some(application) = runtime
+                        .applications()
+                        .resolve_client_id(&client_id)
+                        .filter(|application| {
+                            application.id() == application_id
+                                && application.client_type() == ApplicationClientType::Public
+                        })
+                    else {
+                        return Ok(ApplicationRevocation::Unknown);
+                    };
+                    let store = runtime.managed_store().ok_or_else(|| {
+                        ManagedStoreError::Unavailable("managed store is unavailable".into())
+                    })?;
+                    store.revoke_installed_application_token(
+                        &hasher,
+                        &application.registration(),
+                        &token,
+                    )
+                })
+                .await
+        })
+        .await;
+    }
     committed_application_revocation(request, move |store| {
         store.revoke_application_token(&hasher, &application_id, &token)
     })
@@ -1087,10 +1489,22 @@ pub(crate) async fn committed_application_revocation<F>(
 where
     F: FnOnce(ManagedStore) -> Result<ApplicationRevocation, ManagedStoreError> + Send + 'static,
 {
+    let snapshot = request.snapshot.clone();
+    run_application_revocation(
+        request,
+        async move { snapshot.managed_store_call(revoke).await },
+    )
+    .await
+}
+
+async fn run_application_revocation(
+    request: ProtocolRequest,
+    revoke: impl Future<Output = Result<ApplicationRevocation, ManagedStoreError>> + Send + 'static,
+) -> Response {
     let owner = tokio::spawn(
         async move {
             let application_id = request.application.id().to_string();
-            let outcome = request.snapshot.managed_store_call(revoke).await;
+            let outcome = revoke.await;
             let (principal, details) = match outcome {
                 Ok(ApplicationRevocation::Unknown) => (None, None),
                 Ok(ApplicationRevocation::AccessToken {
@@ -1121,6 +1535,7 @@ where
                 ),
                 Ok(ApplicationRevocation::Access {
                     access,
+                    grant_id,
                     revoked_tokens,
                     row_removed,
                 }) => (
@@ -1129,8 +1544,24 @@ where
                         "applicationId": application_id,
                         "revoked": "refresh_token",
                         "accessId": access.access_id,
+                        "grantId": grant_id,
                         "revokedTokens": revoked_tokens,
                         "accessRemoved": row_removed,
+                    })),
+                ),
+                Ok(ApplicationRevocation::InstalledGrant {
+                    principal_id,
+                    access_id,
+                    grant_id,
+                    revoked_tokens,
+                }) => (
+                    Some(principal_id),
+                    Some(json!({
+                        "applicationId": application_id,
+                        "revoked": "refresh_token",
+                        "accessId": access_id,
+                        "grantId": grant_id,
+                        "revokedTokens": revoked_tokens,
                     })),
                 ),
                 Err(error) => {
@@ -1141,8 +1572,9 @@ where
                 }
             };
             // The revocation is committed; a missing audit record is logged.
-            if let Some(details) = details
-                && append_audit(
+            if let Some(mut details) = details {
+                include_client_address(&mut details, request.application.client_id_url());
+                if append_audit(
                     &request.snapshot,
                     AuditEvent {
                         request_id: &request.request_id,
@@ -1157,15 +1589,16 @@ where
                 )
                 .await
                 .is_err()
-            {
-                tracing::error!(
-                    event = "application_revocation_audit_append_failed",
-                    agentRequestId = request.request_id.as_str(),
-                    brokerRequestId = request.broker_request_id.as_str(),
-                    applicationId = application_id.as_str(),
-                    reasonCode = ReasonCode::AuditUnavailable.as_str(),
-                    "an application revocation was committed but its audit record is unavailable"
-                );
+                {
+                    tracing::error!(
+                        event = "application_revocation_audit_append_failed",
+                        agentRequestId = request.request_id.as_str(),
+                        brokerRequestId = request.broker_request_id.as_str(),
+                        applicationId = application_id.as_str(),
+                        reasonCode = ReasonCode::AuditUnavailable.as_str(),
+                        "an application revocation was committed but its audit record is unavailable"
+                    );
+                }
             }
             observability::record_decision(Decision::Allow.as_str());
             protocol_json(StatusCode::OK, json!({}))
@@ -1215,13 +1648,66 @@ mod tests {
         assert_eq!(
             application_redirect(
                 "https://runner.example.test/callback?tenant=a",
-                &[("error", "access_denied"), ("state", "a b&c")]
+                "https://broker.example.test",
+                ("error", "access_denied"),
+                Some("a b&c")
             )
             .as_deref(),
-            Some("https://runner.example.test/callback?tenant=a&error=access_denied&state=a+b%26c")
+            Some(
+                "https://runner.example.test/callback?tenant=a&error=access_denied&state=a+b%26c&iss=https%3A%2F%2Fbroker.example.test"
+            )
         );
         assert!(parameters(b"a=1&a=2", 64).is_none());
         assert!(parameters(b"a=1&b=2", 4).is_none());
-        assert!(valid_state("opaque-state") && !valid_state("") && !valid_state("line\nbreak"));
+    }
+
+    #[test]
+    fn installed_forms_reject_invalid_percent_escapes_and_non_utf8() {
+        for body in [
+            b"client_id=example%2".as_slice(),
+            b"client_id=%xz",
+            b"client_id=%FF",
+            b"a=\xff",
+        ] {
+            assert!(!valid_form_encoding(body));
+        }
+        assert!(valid_form_encoding(
+            b"client_id=example-editor&scope=a%2Bb+demo"
+        ));
+    }
+
+    #[test]
+    fn resources_compare_literal_addresses_and_drop_only_the_query() {
+        let base = Some("https://broker.example.test/mcp");
+        for (request, address) in [
+            (
+                "https://broker.example.test/mcp",
+                "https://broker.example.test/mcp",
+            ),
+            (
+                "HTTPS://BROKER.EXAMPLE.TEST/mcp/example/?outputSchemas=on",
+                "HTTPS://BROKER.EXAMPLE.TEST/mcp/example/",
+            ),
+        ] {
+            assert_eq!(application_resource(request, base), Some(address));
+        }
+        for request in [
+            "https://broker.example.test:443/mcp",
+            "https://broker.example.test/mcp//",
+            "https://broker.example.test/mcp/a/b",
+            "https://broker.example.test/mcp/EXAMPLE",
+            "https://broker.example.test/mcp/../mcp",
+            "https://broker.example.test/mcp#",
+            "http://broker.example.test/mcp",
+        ] {
+            assert_eq!(application_resource(request, base), None, "{request}");
+        }
+        assert_eq!(
+            application_resource(
+                "https://broker.example.test/mcp/example",
+                Some("https://broker.example.test/removed/../mcp")
+            ),
+            Some("https://broker.example.test/mcp/example")
+        );
     }
 }

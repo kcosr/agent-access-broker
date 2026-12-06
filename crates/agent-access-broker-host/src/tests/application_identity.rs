@@ -52,7 +52,9 @@ pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
         APP.into(),
         agent_access_core::ApplicationConfig {
             display_name: "Synthetic runner".into(),
-            client_secret_ref: format!("file:{}", secret.display()),
+            client_type: agent_access_core::ApplicationClientType::Confidential,
+            client_id_url: None,
+            client_secret_ref: Some(format!("file:{}", secret.display())),
             redirect_uris: vec![REDIRECT.into()],
             connect: agent_access_core::ApplicationConnectLevel::ReadWrite,
             allowed_execution_contexts: config
@@ -61,7 +63,7 @@ pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
                 .map(|value| value.allowed_values.clone())
                 .unwrap_or_else(|| vec!["default".into()]),
             allowed_services: Some(services.iter().map(|value| (*value).into()).collect()),
-            access_key_types: vec![KEY_TYPE.into()],
+            access_key_types: Some(vec![KEY_TYPE.into()]),
             access_token_ttl: "1h".into(),
             refresh_idle_ttl: "90d".into(),
         },
@@ -76,14 +78,16 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
         .unwrap();
     super::access_key_resolve::allow_access_key_types(store, runtime, principal, &[KEY_TYPE]);
     let hasher = runtime.broker_token_hasher().unwrap();
+    let registration = runtime.applications().registration(APP).unwrap();
     let request = store
         .create_application_authorization_request(
             hasher,
-            APP,
+            &registration,
             &agent_access_core::ApplicationAuthorizationParameters {
                 redirect_uri: REDIRECT.into(),
-                state: "synthetic-state".into(),
+                state: Some("synthetic-state".into()),
                 code_challenge: URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes())),
+                resource: None,
             },
         )
         .unwrap();
@@ -100,11 +104,11 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
         .mint_application_token(
             hasher,
             APP,
-            runtime.applications().registration(APP).as_ref(),
+            Some(&registration),
             runtime.access_key_types(),
             agent_access_core::ApplicationGrant::AuthorizationCode {
                 code: decision.code.as_deref().unwrap(),
-                redirect_uri: REDIRECT,
+                redirect_uri: Some(REDIRECT),
                 code_verifier: VERIFIER,
             },
         )

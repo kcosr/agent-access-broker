@@ -655,6 +655,20 @@
 /* Identity access paths: the path name over its kind; exact names wrap only when wider than the column. */
 .pt-identity-path > span { display: block; }
 .pt-identity-path-name { color: var(--wb-fg); overflow-wrap: anywhere; }
+.pt-application-sign-ins-cell { padding-block: 9px; padding-inline-start: 28px; }
+.pt-application-sign-ins { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.pt-application-sign-in {
+  display: flex;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.pt-application-sign-in + .pt-application-sign-in {
+  padding-top: 8px;
+  border-top: 1px solid var(--wb-border);
+}
+.pt-application-sign-in-details { min-width: 0; flex: 1 1 14rem; overflow-wrap: anywhere; }
+.pt-application-sign-in > .wb-btn { margin-inline-start: auto; }
 /* The add-binding form under the table: its own heading, then settings rows separated like a section's. */
 .pt-binding-add-title { margin: 24px 0 4px; }
 .pt-binding-add > fieldset > .wb-settings-row:first-of-type { border-top: 0; }

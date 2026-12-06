@@ -21,7 +21,7 @@ pub(super) fn resolve(
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
     let access = application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))?
-        .filter(|access| access.enabled && access.connected)
+        .filter(|access| access.enabled)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
     let terms = registration(&access.application_id)
         .filter(|current| current.application_id == access.application_id)

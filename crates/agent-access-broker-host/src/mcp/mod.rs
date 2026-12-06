@@ -1,5 +1,6 @@
 //! Downstream Streamable HTTP MCP. The SDK owns protocol routing; the Broker
 //! owns identity, admission, provider execution and all resource authorization.
+pub(crate) mod discovery;
 mod handler;
 mod output;
 mod sessions;
@@ -19,7 +20,7 @@ use axum::{
     Extension,
     body::Body,
     extract::{ConnectInfo, MatchedPath, OriginalUri, State},
-    http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use hmac::{Hmac, Mac};
@@ -497,32 +498,36 @@ fn invalid_query_options() -> Response {
 }
 
 fn request_query_options(request: &Request<Body>) -> Result<QueryOptions, ()> {
-    let original = request
-        .extensions()
-        .get::<OriginalUri>()
-        .map(|uri| &uri.0)
-        .unwrap_or_else(|| request.uri());
+    let original = original_uri(request);
     if original.query() != request.uri().query() {
         return Err(());
     }
     query_options(original.query())
 }
 
-// Parse the original, undecoded path. Axum's path parameters are intentionally
-// not used: percent encodings must never create aliases for a service connection.
-fn request_view(request: &Request<Body>) -> Option<McpView> {
-    let original = request
+fn original_uri(request: &Request<Body>) -> &Uri {
+    request
         .extensions()
         .get::<OriginalUri>()
         .map(|uri| &uri.0)
-        .unwrap_or_else(|| request.uri());
+        .unwrap_or_else(|| request.uri())
+}
+
+// Parse the original, undecoded path. Axum's path parameters are intentionally
+// not used: percent encodings must never create aliases for a service connection.
+fn request_view(request: &Request<Body>) -> Option<McpView> {
+    let original = original_uri(request);
     if original.path() != request.uri().path() {
         return None;
     }
-    if original.path() == "/mcp" {
+    view_for_path(original.path(), "/mcp")
+}
+
+fn view_for_path(path: &str, base: &str) -> Option<McpView> {
+    if path == base {
         return Some(McpView::Aggregate);
     }
-    let service = original.path().strip_prefix("/mcp/")?;
+    let service = path.strip_prefix(base)?.strip_prefix('/')?;
     agent_access_provider::is_service_name(service).then(|| McpView::Service(service.to_owned()))
 }
 
