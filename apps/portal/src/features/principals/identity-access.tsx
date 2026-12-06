@@ -14,7 +14,7 @@ import { validIdentityUsername } from "../../lib/identity-access";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ApplicationAccess, ApplicationGrant, IdentityPathSettings, IdentityTokenMetadata, PrincipalUsernameBinding } from "../../types";
 import { Badge, Button, Checkbox, ErrorState, Input, Select, SettingsRow, SettingsSection, SkeletonBlock, Switch, Time, useToast } from "../../workbench";
-import { ApplicationSignIns } from "../applications/application-sign-ins";
+import { ApplicationSignInRow } from "../applications/application-sign-ins";
 
 const conflictMessage = "Identity settings changed. Review the refreshed state before trying again.";
 const applicationConflictMessage = "Application access changed. Review the refreshed state before trying again.";
@@ -171,7 +171,7 @@ function AccessPaths({ principalId, paused }: { principalId: string; paused?: bo
   function removeGrant(access: ApplicationAccess, grant: ApplicationGrant) {
     confirm({
       title: "Remove sign-in?",
-      body: applicationGrantRemovalBody(access, grant),
+      body: applicationGrantRemovalBody(access, grant, "administrator"),
       confirmLabel: "Remove sign-in",
       tone: "danger",
       onConfirm: async () => {
@@ -342,35 +342,37 @@ export function ApplicationAccessRow({ access, writable, busy, onChange, onRemov
   const name = applicationAccessName(access);
   const state = applicationAccessState(access);
   return (
-    <tr>
-      <th scope="row" className="pt-identity-path">
-        <span className={access.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
-        <span className="wb-small wb-muted">Application · {applicationLevelSummary(access.connect)} · {liveTokenSummary(access.liveTokenCount)}</span>
-        <ApplicationSignIns access={access} busy={busy} onRemove={writable ? onRemoveGrant : undefined} />
-      </th>
-      <td><Badge tone={state.tone}>{state.label}</Badge></td>
-      <td>
-        <PathSetting writable={writable} label={`Application ${name} enabled`} checked={access.enabled} on="Enabled" off="Disabled" disabled={busy} onChange={(enabled) => onChange({ enabled })} />
-      </td>
-      <td>
-        {access.connect === "read_only" ? (
-          <span className="pt-identity-path">
-            <span>Read-only</span>
-            <span className="wb-small wb-muted">Fixed by the application’s level</span>
-          </span>
-        ) : (
-          <PathSetting writable={writable} label={`Application ${name} read-only`} checked={access.readOnly} on="Read-only" off="Full access" disabled={busy} onChange={(readOnly) => onChange({ readOnly })} />
-        )}
-      </td>
-      <td>{access.version}</td>
-      <td className="wb-cell-actions">
-        {writable ? (
-          <div className="flex justify-end gap-1">
-            <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove application ${name}`} onClick={onRemove}>Remove</Button>
-          </div>
-        ) : null}
-      </td>
-    </tr>
+    <>
+      <tr>
+        <th scope="row" className="pt-identity-path">
+          <span className={access.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
+          <span className="wb-small wb-muted">Application · {applicationLevelSummary(access.connect)} · {liveTokenSummary(access.liveTokenCount)}</span>
+        </th>
+        <td><Badge tone={state.tone}>{state.label}</Badge></td>
+        <td>
+          <PathSetting writable={writable} label={`Application ${name} enabled`} checked={access.enabled} on="Enabled" off="Disabled" disabled={busy} onChange={(enabled) => onChange({ enabled })} />
+        </td>
+        <td>
+          {access.connect === "read_only" ? (
+            <span className="pt-identity-path">
+              <span>Read-only</span>
+              <span className="wb-small wb-muted">Fixed by the application’s level</span>
+            </span>
+          ) : (
+            <PathSetting writable={writable} label={`Application ${name} read-only`} checked={access.readOnly} on="Read-only" off="Full access" disabled={busy} onChange={(readOnly) => onChange({ readOnly })} />
+          )}
+        </td>
+        <td>{access.version}</td>
+        <td className="wb-cell-actions">
+          {writable ? (
+            <div className="flex justify-end gap-1">
+              <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove application ${name}`} onClick={onRemove}>Remove</Button>
+            </div>
+          ) : null}
+        </td>
+      </tr>
+      <ApplicationSignInRow access={access} columnCount={6} busy={busy} onRemove={writable ? onRemoveGrant : undefined} />
+    </>
   );
 }
 

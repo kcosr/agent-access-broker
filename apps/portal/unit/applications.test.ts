@@ -340,19 +340,21 @@ describe("application access", () => {
   test("the confirmation identifies which sign-in and its resource when there is one", () => {
     const grant = installed.grants[0]!;
     const unscoped = { ...grant, resource: undefined };
-    expect(applicationGrantRemovalBody({ ...installed, readOnly: true }, grant)).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
+    expect(applicationGrantRemovalBody({ ...installed, readOnly: true }, grant, "personal")).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
     const withUnscopedSignIn = { ...installed, grants: [unscoped, installed.grants[1]!] };
-    expect(applicationGrantRemovalBody(withUnscopedSignIn, unscoped)).toBe("Remove this sign-in for Example Editor? Its tokens stop working immediately.");
+    expect(applicationGrantRemovalBody(withUnscopedSignIn, unscoped, "personal")).toBe("Remove this sign-in for Example Editor? Its tokens stop working immediately.");
   });
 
-  test("removing the last listed sign-in explains disconnection and any restriction that remains", () => {
+  test.each([
+    { audience: "personal", restriction: "The restriction an administrator set stays in place if you connect it again." },
+    { audience: "administrator", restriction: "The restriction an administrator set stays in place if they connect it again." }
+  ] as const)("removing the last listed sign-in explains disconnection and any restriction that remains for the $audience view", ({ audience, restriction }) => {
     const grant = installed.grants[0]!;
     const lastSignInAccess = { ...installed, grants: [grant] };
     const disconnect = "Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately. Removing this last sign-in disconnects the application.";
-    const restriction = "The restriction an administrator set stays in place if you connect it again.";
-    expect(applicationGrantRemovalBody(lastSignInAccess, grant)).toBe(disconnect);
-    expect(applicationGrantRemovalBody({ ...lastSignInAccess, readOnly: true }, grant)).toBe(`${disconnect} ${restriction}`);
-    expect(applicationGrantRemovalBody({ ...lastSignInAccess, enabled: false }, grant)).toBe(`${disconnect} ${restriction}`);
+    expect(applicationGrantRemovalBody(lastSignInAccess, grant, audience)).toBe(disconnect);
+    expect(applicationGrantRemovalBody({ ...lastSignInAccess, readOnly: true }, grant, audience)).toBe(`${disconnect} ${restriction}`);
+    expect(applicationGrantRemovalBody({ ...lastSignInAccess, enabled: false }, grant, audience)).toBe(`${disconnect} ${restriction}`);
   });
 
   describe("the administrator's access path row", () => {

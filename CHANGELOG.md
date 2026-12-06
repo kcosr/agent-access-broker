@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file.
   return 400. Rollback requires the matching pre-migration database,
   configuration, keys and executable. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
 
 - **Gateway supplemental-action and compound scalar projection contracts.**
   SDK preflight returns typed forward/refusal outcomes with required actions;
@@ -312,6 +313,7 @@ All notable changes to this project are documented in this file.
   sign-ins in the portal and API, and administrators can use the CLI. See
   [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application) and
   [application access](docs/applications.md#managing-access).
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
 
 - **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.

@@ -8,12 +8,16 @@ type SignInActions = {
   onRemove?: (grant: ApplicationGrant) => void;
 };
 
-export function ApplicationSignIns({ access, busy, onRemove }: SignInActions & { access: ApplicationAccess }) {
+export function ApplicationSignInRow({ access, columnCount, busy, onRemove }: SignInActions & { access: ApplicationAccess; columnCount: number }) {
   if (access.clientType !== "public" || !access.grants.length) return null;
   return (
-    <ul className="pt-application-sign-ins" role="list" aria-label={`Sign-ins for ${applicationAccessName(access)}`}>
-      {access.grants.map((grant) => <ApplicationSignIn key={grant.grantId} grant={grant} busy={busy} onRemove={onRemove} />)}
-    </ul>
+    <tr>
+      <td colSpan={columnCount} className="pt-application-sign-ins-cell">
+        <ul className="pt-application-sign-ins" role="list" aria-label={`Sign-ins for ${applicationAccessName(access)}`}>
+          {access.grants.map((grant) => <ApplicationSignIn key={grant.grantId} grant={grant} busy={busy} onRemove={onRemove} />)}
+        </ul>
+      </td>
+    </tr>
   );
 }
 
@@ -22,8 +26,8 @@ function ApplicationSignIn({ grant, busy, onRemove }: SignInActions & { grant: A
   return (
     <li className="pt-application-sign-in">
       <div className="pt-application-sign-in-details wb-small wb-muted">
-        {grant.resource ? <div>MCP address <span className="wb-num">{grant.resource}</span></div> : null}
-        {grant.clientId ? <div>Client address <span className="wb-num">{grant.clientId}</span></div> : null}
+        {grant.resource ? <div>MCP address <span className="wb-num inline-block max-w-full">{grant.resource}</span></div> : null}
+        {grant.clientId ? <div>Client address <span className="wb-num inline-block max-w-full">{grant.clientId}</span></div> : null}
         <div id={dates} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
           <span>Created <Time value={grant.createdAt} format="datetime" /></span>
           <span>Last used <Time value={grant.lastUsedAt} format="datetime" /></span>

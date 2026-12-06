@@ -2,6 +2,7 @@
 // removing one. Self-service does not gate it. The section appears when the
 // person has an application, or when the broker's catalog shows that
 // applications are registered.
+import { Fragment } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, brokerApi } from "../../api";
 import { useModal } from "../../app/modal";
@@ -11,7 +12,7 @@ import { APPLICATION_ACCESS_RESTRICTION_NOTICE, applicationAccessLevel, applicat
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
-import { ApplicationSignIns } from "../applications/application-sign-ins";
+import { ApplicationSignInRow } from "../applications/application-sign-ins";
 
 export function ApplicationsSection() {
   const { session, attempt } = useSession();
@@ -47,7 +48,7 @@ export function ApplicationsSection() {
   function removeGrant(item: ApplicationAccess, grant: ApplicationGrant) {
     confirm({
       title: "Remove sign-in?",
-      body: applicationGrantRemovalBody(item, grant),
+      body: applicationGrantRemovalBody(item, grant, "personal"),
       confirmLabel: "Remove sign-in",
       tone: "danger",
       onConfirm: async () => {
@@ -110,30 +111,32 @@ export function ApplicationAccessTable({ access, busy, onRemove, onRemoveGrant }
             const state = applicationAccessState(item);
             const level = applicationAccessLevel(item);
             return (
-              <tr key={item.accessId}>
-                <th scope="row" className="pt-identity-path">
-                  <span className={item.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
-                  <span className="wb-small wb-muted">
-                    Connected <Time value={item.connectedAt} format="date" />
-                  </span>
-                  <ApplicationSignIns access={item} busy={busy} onRemove={(grant) => onRemoveGrant(item, grant)} />
-                </th>
-                <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
-                <td>
-                  <Badge tone={state.tone}>{state.label}</Badge>
-                </td>
-                <td className="whitespace-nowrap">
-                  <Time value={item.lastUsedAt} fallback="Never" />
-                </td>
-                <td>{item.liveTokenCount}</td>
-                <td className="wb-cell-actions">
-                  <div className="flex justify-end gap-1">
-                    <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove ${name}`} onClick={() => onRemove(item)}>
-                      Remove
-                    </Button>
-                  </div>
-                </td>
-              </tr>
+              <Fragment key={item.accessId}>
+                <tr>
+                  <th scope="row" className="pt-identity-path">
+                    <span className={item.applicationName === null ? "pt-identity-path-name wb-num" : "pt-identity-path-name"}>{name}</span>
+                    <span className="wb-small wb-muted">
+                      Connected <Time value={item.connectedAt} format="date" />
+                    </span>
+                  </th>
+                  <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
+                  <td>
+                    <Badge tone={state.tone}>{state.label}</Badge>
+                  </td>
+                  <td className="whitespace-nowrap">
+                    <Time value={item.lastUsedAt} fallback="Never" />
+                  </td>
+                  <td>{item.liveTokenCount}</td>
+                  <td className="wb-cell-actions">
+                    <div className="flex justify-end gap-1">
+                      <Button size="sm" variant="danger-ghost" disabled={busy} aria-label={`Remove ${name}`} onClick={() => onRemove(item)}>
+                        Remove
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+                <ApplicationSignInRow access={item} columnCount={6} busy={busy} onRemove={(grant) => onRemoveGrant(item, grant)} />
+              </Fragment>
             );
           })}
         </tbody>

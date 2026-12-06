@@ -567,11 +567,22 @@ test.describe("approval page", () => {
 
 test.describe("personal Applications list", () => {
   test("a lapsed sign-in is marked and its Remove action targets only that sign-in", async ({ page }) => {
-    const model = await fixture(page, (m) => { m.access = [editorAccess()]; });
+    const model = await fixture(page, (m) => { m.access = [editorAccess({ readOnly: true, effectiveReadOnly: true })]; });
     await page.goto(`${assets.baseUrl}/ui/account`);
     const row = page.getByRole("region", { name: "Applications", exact: true }).getByRole("row", { name: /^Example Editor/ });
-    const list = row.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
+    const signInsCell = row.locator("xpath=following-sibling::tr[1]").getByRole("cell");
+    await expect(signInsCell).toHaveCount(1);
+    await expect(signInsCell).toHaveAttribute("colspan", "6");
+    const list = signInsCell.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
     await expect(list.getByRole("listitem")).toHaveCount(2);
+    await expect(row.getByRole("button")).toHaveCount(1);
+
+    await page.setViewportSize({ width: 420, height: 844 });
+    await row.getByRole("button", { name: "Remove Example Editor", exact: true }).click();
+    const removeApplication = page.getByRole("alertdialog", { name: "Remove application?", exact: true });
+    await expect(removeApplication).toContainText("every token it holds for you stops working");
+    await removeApplication.getByRole("button", { name: "Cancel", exact: true }).click();
+
     const lapsed = list.getByRole("listitem").filter({ has: page.getByText(serviceResource, { exact: true }) });
     await expect(lapsed.getByText("Lapsed", { exact: true })).toBeVisible();
     await expect(lapsed.getByText(editorClient, { exact: true })).toBeVisible();
@@ -585,6 +596,10 @@ test.describe("personal Applications list", () => {
     await expect(page.getByText("Sign-in removed", { exact: true })).toBeVisible();
     await expect(lapsed).toHaveCount(0);
     await expect(list.getByText(aggregateResource, { exact: true })).toBeVisible();
+    await list.getByRole("button", { name: `Remove sign-in for ${aggregateResource}`, exact: true }).click();
+    await expect(confirmation).toContainText("Removing this last sign-in disconnects the application.");
+    await expect(confirmation).toContainText("The restriction an administrator set stays in place if you connect it again.");
+    await confirmation.getByRole("button", { name: "Cancel", exact: true }).click();
     expect(model.writes).toEqual([{
       method: "DELETE", path: "/v1/applications/access/access-editor/grants/grant-service", query: "", body: null
     }]);
@@ -694,12 +709,22 @@ test.describe("administrator access paths", () => {
     await page.goto(`${assets.baseUrl}/ui/admin/principals/alex`);
     const paths = page.getByRole("region", { name: "Identity access", exact: true }).getByRole("table", { name: "Access paths", exact: true });
     const row = paths.getByRole("row", { name: /^Example Editor/ });
-    const list = row.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
+    await expect(row.getByRole("switch", { name: "Application Example Editor enabled", exact: true })).toBeChecked();
+    await expect(row.getByRole("button", { name: "Remove application Example Editor", exact: true })).toBeVisible();
+    await expect(row.getByRole("button", { name: /^Remove sign-in/ })).toHaveCount(0);
+    const signInsRow = row.locator("xpath=following-sibling::tr[1]");
+    const signInsCell = signInsRow.getByRole("cell");
+    await expect(signInsCell).toHaveCount(1);
+    await expect(signInsCell).toHaveAttribute("colspan", "6");
+    const list = signInsCell.getByRole("list", { name: "Sign-ins for Example Editor", exact: true });
     await list.getByRole("button", { name: `Remove sign-in for ${aggregateResource}`, exact: true }).click();
-    await page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true }).getByRole("button", { name: "Remove sign-in", exact: true }).click();
+    const confirmation = page.getByRole("alertdialog", { name: "Remove sign-in?", exact: true });
+    await expect(confirmation).toContainText("Removing this last sign-in disconnects the application.");
+    await expect(confirmation).toContainText("The restriction an administrator set stays in place if they connect it again.");
+    await confirmation.getByRole("button", { name: "Remove sign-in", exact: true }).click();
     await expect(row).toContainText("Not connected");
     await expect(row.getByRole("switch", { name: "Application Example Editor read-only", exact: true })).toBeChecked();
-    await expect(list).toHaveCount(0);
+    await expect(signInsRow).toHaveCount(0);
     expect(model.writes).toEqual([{
       method: "DELETE", path: "/v1/admin/principals/alex/application-access/access-editor/grants/grant-aggregate", query: "", body: null
     }]);

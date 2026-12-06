@@ -330,8 +330,11 @@ async function approveAndExchange(page: Page, attempt: Attempt) {
   return exchange.body;
 }
 
-function signIns(row: Locator, application: Application) {
-  return row.getByRole("list", { name: `Sign-ins for ${application.name}`, exact: true });
+async function signIns(row: Locator, application: Application) {
+  const cell = row.locator("xpath=following-sibling::tr[1]").getByRole("cell");
+  await expect(cell).toHaveCount(1);
+  await expect(cell).toHaveAttribute("colspan", "6");
+  return cell.getByRole("list", { name: `Sign-ins for ${application.name}`, exact: true });
 }
 
 async function removeSignIn(page: Page, list: Locator, resource: string) {
@@ -856,7 +859,8 @@ test("a listed installed application shows its HTTPS return host and Account rem
 
   await page.goto(`${baseUrl}/ui/account`);
   const row = applicationsSection(page).getByRole("row", { name: /^Example Assistant/ });
-  const list = signIns(row, ASSISTANT);
+  await expect(row.getByRole("button", { name: "Remove Example Assistant", exact: true })).toBeVisible();
+  const list = await signIns(row, ASSISTANT);
   await expect(list.getByRole("listitem")).toHaveCount(2);
   for (const resource of [aggregate, service]) {
     const item = list.getByRole("listitem").filter({ has: page.getByText(resource, { exact: true }) });
@@ -901,7 +905,7 @@ test("Access paths lists installed sign-ins for an auditor and lets an administr
   expect(await signIn(auditor, "taylor", USER_PASSWORD)).not.toBeNull();
   const accessPage = `${baseUrl}/ui/admin/principals/${USER}`;
   await auditor.goto(accessPage);
-  const auditList = signIns(accessPaths(auditor).getByRole("row", { name: /^Example Assistant/ }), ASSISTANT);
+  const auditList = await signIns(accessPaths(auditor).getByRole("row", { name: /^Example Assistant/ }), ASSISTANT);
   await expect(auditList.getByRole("listitem")).toHaveCount(2);
   await expect(auditList.getByText(firstAddress, { exact: true })).toBeVisible();
   await expect(auditList.getByText(secondAddress, { exact: true })).toBeVisible();
@@ -910,7 +914,10 @@ test("Access paths lists installed sign-ins for an auditor and lets an administr
 
   await admin.goto(accessPage);
   const row = accessPaths(admin).getByRole("row", { name: /^Example Assistant/ });
-  const list = signIns(row, ASSISTANT);
+  await expect(row.getByRole("switch", { name: "Application Example Assistant enabled", exact: true })).toBeChecked();
+  await expect(row.getByRole("switch", { name: "Application Example Assistant read-only", exact: true })).not.toBeChecked();
+  await expect(row.getByRole("button", { name: "Remove application Example Assistant", exact: true })).toBeVisible();
+  const list = await signIns(row, ASSISTANT);
   await expect(list.getByRole("listitem")).toHaveCount(2);
   await expect(list.getByText(ASSISTANT.clientAddress!, { exact: true })).toHaveCount(2);
   await removeSignIn(admin, list, firstAddress);
