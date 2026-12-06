@@ -320,8 +320,10 @@ All notable changes to this project are documented in this file.
   addresses to allow local returns. Enable `[unlisted_applications]` for
   clients with otherwise unclaimed IDs and shared limits. Clients discover
   sign-in from the MCP endpoint, and applications can set their own MCP
-  presentation defaults. The portal lists and removes individual listed
-  sign-ins. The API and admin CLI also manage unlisted sign-ins. See
+  presentation defaults. The portal shows an unlisted program's client ID
+  as unverified at approval. People and administrators can list and remove
+  individual sign-ins in the portal or API, and administrators can use the
+  CLI. See
   [MCP sign-in](docs/mcp.md#sign-in-from-an-mcp-client) and
   [application access](docs/applications.md#managing-access).
   ([#143](https://github.com/kcosr/agent-access-broker/pull/143))

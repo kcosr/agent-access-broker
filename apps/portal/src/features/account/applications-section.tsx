@@ -1,7 +1,7 @@
 // Account → Applications: the applications the signed-in person approved, and
 // removing one. Self-service does not gate it. The section appears when the
 // person has an application, or when the broker's catalog shows that
-// applications are registered.
+// applications are configured.
 import { Fragment } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, brokerApi } from "../../api";

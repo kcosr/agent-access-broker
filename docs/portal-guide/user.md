@@ -389,29 +389,31 @@ does not revoke that credential with the upstream provider.
 
 ## 9. Approve or remove an application
 
-An application your operator registered, such as a job runner, asks for your
-approval the first time it needs the Broker. It opens the Broker in your
-browser; you do not start this from the portal, and you need neither
-self-service nor permission to issue tokens.
+An application asks for your approval the first time it needs the Broker.
+It opens the Broker in your browser. You start from the application and
+can approve independently of self-service and token issuance permission.
+An operator can list the application or allow unlisted applications.
 
 1. Sign in if asked. The portal returns to the request.
-2. Read **Connect _application_?**: check the application's name, the **Access
-   level** (**Read-only** or **Read and write**, set by an administrator) and
-   **Signed in as**. Choose **Use a different account** if the account is not
-   yours. For an installed application, check **Browser returns** and the
-   **Client address** if shown. Approve only a sign-in you started in a
-   program you trust. If the page lists **Access key types**, the application
-   can use those types when your account is eligible, and an administrator
-   can change them.
+2. Check **Access level** and **Signed in as**. Choose **Use a different
+   account** if the account is not yours. A listed application shows its
+   name and, for an installed application, **Browser returns** and any
+   **Client address**. If the heading is **Connect a program that is not
+   listed?**, review its local return and **Client ID (not verified)**.
+   The program supplied that ID and the Broker cannot verify it. Approve
+   only a sign-in you started in a program you trust. If the page lists
+   **Access key types**, the application can use those types when your
+   account is eligible, and an administrator can change them.
 3. Choose **Approve**, or **Cancel** to decline. Either returns you to the
    application.
 4. To review or end access later, open **Account settings > Applications**.
    An installed application's sign-ins show their creation and last-use times,
    live token counts, addresses when recorded and a **Lapsed** badge when
-   renewal is no longer possible. Choose **Remove** beside one sign-in and
-   confirm **Remove sign-in** to end just its credentials. Choose **Remove**
-   on the application row and confirm **Remove application** to disconnect
-   the whole application.
+   renewal is no longer possible. **Unlisted applications** groups unlisted
+   sign-ins and shows the exact **Client ID (not verified)** for each one.
+   Choose **Remove** beside one sign-in and confirm **Remove sign-in** to
+   end just its credentials. Choose **Remove** on the application row and
+   confirm **Remove application** to disconnect the whole application.
 
 Expected result: after **Approve**, the application continues without asking
 you for a token. Once it has finished connecting, normally within moments,

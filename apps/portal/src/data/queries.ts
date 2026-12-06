@@ -467,9 +467,9 @@ export function useAdminOAuthConnections(principalId: string, enabled = true) {
 }
 
 /**
- * Whether applications are registered, from the caller's runtime catalog: it
- * lists the personal application routes only then. Registrations change with
- * a broker reload, so each visit asks again.
+ * Whether the runtime catalog offers application routes. They are listed when
+ * a registration exists or unlisted applications are enabled. Each visit
+ * asks again because a broker reload can change the catalog.
  */
 export function useApplicationsRegistered(enabled = true) {
   const { viewer, signedIn, runQuery } = useQueryAccess();

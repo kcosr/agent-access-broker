@@ -202,7 +202,7 @@ and [changelog](CHANGELOG.md) when changing a deployment.
 | [Database](docs/database.md) | Storage, encryption, migrations, and keys |
 | [Providers](docs/providers.md) | Provider capabilities and individual contracts |
 | [OAuth](docs/oauth.md) | Delegated connections to upstream services |
-| [Applications](docs/applications.md) | Register clients, approve access, and manage individual sign-ins |
+| [Applications](docs/applications.md) | Listed and unlisted clients, approvals, and sign-in removal |
 | [Access keys](docs/http-api.md#access-key-resolution) | Keys for a resolving service: usernames, key types, and the resolution route |
 | [Testing](docs/testing.md) | Offline suites and optional live-provider checks |
 | [Release readiness](docs/release-readiness.md) | Qualification, packaging, and deployment acceptance |

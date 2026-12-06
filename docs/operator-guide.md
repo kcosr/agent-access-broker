@@ -2866,7 +2866,9 @@ an ID, and unlisted programs return only to a local HTTP address. Each
 person has one shared application access, so its **Enabled** and **Read-only**
 settings and 64-sign-in limit apply across all their unlisted clients.
 Register a client separately for its own limits, an approved HTTPS return,
-or `connect = "none"` to block that ID. See
+or `connect = "none"` to block that ID. Use a typed ID as the registration
+key, or set `client_id_url` to the exact HTTPS client address. Matching a
+registration takes precedence over the shared limits. See
 [unlisted applications configuration](configuration.md#unlisted-applications).
 
 Disable the shared application with `enabled = false` or remove the table
@@ -2876,11 +2878,15 @@ application while it is disabled. Re-enabling checks the retained last-use
 times against the then-configured `refresh_idle_ttl`. Changing a shared
 limit reconciles credentials against the new terms. Registering a previously
 unlisted client ID ends only that client's unlisted Broker tokens with
-`client_changed`. The person signs in again under the registration.
+`client_changed`. The person signs in again if the new registration permits
+connecting. The person's **Unlisted applications** row remains in
+**Access paths** while its sign-ins are retained. See
+[shared per-person controls](administrator-guide.md#unlisted-applications).
 
 Use a registration's `.mcp` table or `[unlisted_applications.mcp]` to set
 HTTP MCP presentation defaults for the application's Broker tokens.
-Endpoint query choices take precedence. See
+Endpoint query choices take precedence, and each unset setting falls back
+independently to the usual defaults. See
 [application MCP defaults](configuration.md#application-mcp-defaults).
 
 ### Configure confidential clients

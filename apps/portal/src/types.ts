@@ -932,7 +932,7 @@ export type ApplicationAuthorization = {
   canConnect: boolean;
   denialReason: ApplicationDenialReason | null;
   expiresAt: string;
-  /** Installed applications include the return host and, if registered by address, their client ID. */
+  /** Installed applications include the return host. Unlisted clients and clients registered by address include their client ID. */
   clientType?: "public";
   clientId?: string;
   returnTo?: { kind: "local" | "address"; host: string };
@@ -955,7 +955,7 @@ export type ApplicationGrant = {
   liveTokenCount: number;
 };
 
-/** One person's approval of a registered application. */
+/** One person's access for a listed application or the shared unlisted application. */
 export type ApplicationAccess = {
   accessId: string;
   principalId: string;

@@ -11,12 +11,14 @@ import { usePortalTheme } from "../../app/theme";
 import { FormError } from "../../components/form";
 import { useApplicationAuthorization } from "../../data/queries";
 import {
+  UNLISTED_CLIENT_ID_LABEL,
   applicationDenialMessage,
   applicationLevelLabel,
   applicationLevelMeaning,
   applicationRedirectTarget,
   authorizationInvalid,
   decisionSessionChanged,
+  isUnlistedApplication,
   refusedApprovalReason,
   validAuthorizationRequestId
 } from "../../lib/applications";
@@ -264,33 +266,48 @@ export function ConsentCard({
   onSwitchAccount: () => void;
 }) {
   const name = request.applicationName;
+  const unlisted = isUnlistedApplication(request.applicationId);
+  const program = unlisted ? "the program" : name;
+  const title = denial === null
+    ? `Connect ${unlisted ? "a program that is not listed" : name}?`
+    : `You can’t connect ${unlisted ? "this program" : name}`;
   const busy = pending !== null || leaving;
   const installed = request.clientType === "public";
+  const application = unlisted ? null : { label: "Application", value: name };
   const returnTo = request.returnTo;
   const returnDetails = [
     installed && returnTo ? {
       label: "Browser returns",
       value: returnTo.kind === "local" ? `To a program on this computer (${returnTo.host})` : returnTo.host
     } : null,
-    installed && request.clientId ? { label: "Client address", value: <span className="wb-num break-all">{request.clientId}</span> } : null
+    installed && request.clientId ? {
+      label: unlisted ? UNLISTED_CLIENT_ID_LABEL : "Client address",
+      value: (
+        <>
+          <span className="wb-num break-all">{request.clientId}</span>
+          {unlisted ? <span className="pt-consent-note">The program gave the Broker this ID. The Broker cannot check it.</span> : null}
+        </>
+      )
+    } : null
   ];
   const signedInAs = { label: "Signed in as", value: <SignedInAs principal={request.principal} session={session} /> };
   return (
     <>
-      <Title>{denial === null ? `Connect ${name}?` : `You can’t connect ${name}`}</Title>
+      <Title>{title}</Title>
       {notice ? (
         <Banner tone={notice.tone} live>
           {notice.text}
         </Banner>
       ) : null}
+      {unlisted ? <p className="pt-prose">Your administrator has not listed this program.</p> : null}
       {denial === null ? (
         <>
           <p className="pt-prose">
-            {name} is asking to act as you through the Agent Access Broker. If you approve, it can use what you are already allowed to use, at the access level below, and nothing more.
+            {unlisted ? "This program" : name} is asking to act as you through the Agent Access Broker. If you approve, it can use what you are already allowed to use, at the access level below, and nothing more.
           </p>
           <KeyValue
             items={[
-              { label: "Application", value: name },
+              application,
               {
                 label: "Access level",
                 value: (
@@ -326,13 +343,13 @@ export function ConsentCard({
       ) : (
         <>
           <Banner tone="warning">{applicationDenialMessage(denial)}</Banner>
-          <KeyValue items={[{ label: "Application", value: name }, ...returnDetails, signedInAs]} />
+          <KeyValue items={[application, ...returnDetails, signedInAs]} />
         </>
       )}
       <FormError error={error} />
       {leaving ? (
         <p className="pt-prose" role="status">
-          Returning to {name}…
+          Returning to {program}…
         </p>
       ) : null}
       <div className="pt-consent-actions">
@@ -347,7 +364,7 @@ export function ConsentCard({
           </>
         ) : (
           <Button variant="primary" pending={pending === "cancel"} onClick={() => onDecide("cancel")}>
-            Return to {name}
+            Return to {program}
           </Button>
         )}
         <Button variant="ghost" className="pt-consent-switch" disabled={busy} onClick={onSwitchAccount}>

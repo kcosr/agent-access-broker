@@ -1,4 +1,4 @@
-// Registered applications in the portal: the approval page, the personal
+// Applications in the portal: the approval page, the personal
 // Applications list and the administrator's Access paths rows.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -66,6 +66,25 @@ const installed: ApplicationAccess = {
       liveTokenCount: 1
     }
   ]
+};
+const TYPED_CLIENT = "example-reader";
+const CLIENT_ADDRESS = "https://assistant.example.test/oauth/client.json";
+const unlisted: ApplicationAccess = {
+  ...installed,
+  applicationId: "~unlisted",
+  applicationName: "Unlisted applications",
+  grants: installed.grants.map((grant, index) => ({
+    ...grant,
+    resource: "https://broker.example.test/mcp",
+    clientId: index === 0 ? TYPED_CLIENT : CLIENT_ADDRESS
+  }))
+};
+const unlistedRequest: ApplicationAuthorization = {
+  ...request,
+  applicationId: unlisted.applicationId,
+  applicationName: unlisted.applicationName!,
+  clientType: "public",
+  returnTo: { kind: "local", host: "127.0.0.1" }
 };
 const noop = () => undefined;
 
@@ -196,6 +215,33 @@ describe("the approval page", () => {
     expect(denied).not.toContain("Approve only if");
   });
 
+  test.each([TYPED_CLIENT, CLIENT_ADDRESS])("shows the unverified ID %s as plain text for an unlisted program", (clientId) => {
+    const review = { ...unlistedRequest, clientId, redirectTo: "http://127.0.0.1:49152/private/return?state=private-state" };
+    const markup = card({ request: review });
+    expect(markup).toContain(">Connect a program that is not listed?</h1>");
+    expect(markup).toContain("Your administrator has not listed this program.");
+    expect(markup).toContain("<dt>Client ID (not verified)</dt>");
+    expect(markup).toContain(`>${clientId}</span>`);
+    expect(markup).toContain("The program gave the Broker this ID. The Broker cannot check it.");
+    expect(markup).toContain("<dt>Browser returns</dt><dd>To a program on this computer (127.0.0.1)</dd>");
+    expect(markup).toContain("<dt>Signed in as</dt>");
+    expect(markup).toContain("Approve only if you started this sign-in yourself");
+    expect(markup).not.toMatch(/Unlisted applications|~unlisted|<dt>Application<\/dt>|Client address|<a |49152|private\/return|private-state/);
+    expect(markup).not.toContain(REQUEST_ID);
+  });
+
+  test("an unlisted program's denied or answered request returns to the program", () => {
+    const denied = card({ request: { ...unlistedRequest, clientId: TYPED_CLIENT, canConnect: false }, denial: "access_disabled" });
+    expect(denied).toContain(">You can’t connect this program</h1>");
+    expect(denied).toContain("Your administrator has not listed this program.");
+    expect(denied).toContain("<dt>Client ID (not verified)</dt>");
+    expect(denied).toContain("Return to the program</");
+    expect(denied).not.toMatch(/Unlisted applications|~unlisted|Approve/);
+    const leaving = card({ request: { ...unlistedRequest, clientId: TYPED_CLIENT }, pending: "approve", leaving: true });
+    expect(leaving).toContain("Returning to the program…");
+    expect(leaving).not.toMatch(/Unlisted applications|~unlisted/);
+  });
+
   test("the approval names current key types in server order and explains eligibility", () => {
     const markup = card({ request: { ...request, accessKeyTypes: [
       { id: "packages", displayName: "Package downloads" },
@@ -263,7 +309,7 @@ describe("the approval page", () => {
 });
 
 describe("application access", () => {
-  test("the catalog lists the personal routes only while applications are registered", () => {
+  test("the catalog's personal route indicates application access is available", () => {
     expect(catalogListsApplications({ routes: [{ operation: "tokens.list" }, { operation: "applications.access.list" }] })).toBe(true);
     expect(catalogListsApplications({ routes: [{ operation: "tokens.list" }, { operation: "admin.principals.application_access.list" }] })).toBe(false);
     expect(catalogListsApplications({ routes: [] })).toBe(false);
@@ -288,6 +334,7 @@ describe("application access", () => {
     expect([liveTokenSummary(0), liveTokenSummary(1), liveTokenSummary(2)]).toEqual(["0 live tokens", "1 live token", "2 live tokens"]);
     expect(applicationAccessName(access)).toBe("Example Runner");
     expect(applicationAccessName({ applicationName: null, applicationId: "example-runner" })).toBe("example-runner");
+    expect(applicationAccessName({ applicationName: null, applicationId: "~unlisted" })).toBe("Unlisted applications");
   });
 
   test("the personal list shows the connection date, level, state, last use, live tokens and Remove", () => {
@@ -337,12 +384,30 @@ describe("application access", () => {
     expect(markup).not.toMatch(/MCP address|Client address|Lapsed/);
   });
 
+  test.each(["read_write", "none"] as const)("Account and Access paths label both shared client IDs when the connecting level is %s", (connect) => {
+    const shared = { ...unlisted, connect };
+    const account = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: [shared], busy: false, onRemove: noop, onRemoveGrant: noop }));
+    const admin = renderToStaticMarkup(createElement(ApplicationAccessRow, { access: shared, writable: true, busy: false, onChange: noop, onRemove: noop, onRemoveGrant: noop }));
+    for (const markup of [account, admin]) {
+      expect(markup).toContain('aria-label="Sign-ins for Unlisted applications"');
+      expect(markup.match(/Client ID \(not verified\)/g)).toHaveLength(2);
+      for (const clientId of [TYPED_CLIENT, CLIENT_ADDRESS]) {
+        expect(markup).toContain(`>${clientId}</span>`);
+        expect(markup).toContain(`aria-label="Remove sign-in for ${clientId}"`);
+      }
+      expect(markup).not.toMatch(/~unlisted|Client address/);
+      expect(markup).toContain(connect === "none" ? "Connecting turned off" : "Connected");
+    }
+  });
+
   test("the confirmation identifies which sign-in and its resource when there is one", () => {
     const grant = installed.grants[0]!;
     const unscoped = { ...grant, resource: undefined };
     expect(applicationGrantRemovalBody({ ...installed, readOnly: true }, grant, "personal")).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
     const withUnscopedSignIn = { ...installed, grants: [unscoped, installed.grants[1]!] };
     expect(applicationGrantRemovalBody(withUnscopedSignIn, unscoped, "personal")).toBe("Remove this sign-in for Example Editor? Its tokens stop working immediately.");
+    const shared = unlisted.grants[0]!;
+    expect(applicationGrantRemovalBody(unlisted, shared, "personal")).toBe(`Remove the sign-in with unverified client ID ${TYPED_CLIENT} at ${shared.resource}? Its tokens stop working immediately.`);
   });
 
   test.each([
@@ -433,8 +498,9 @@ describe("a reload's application tokens", () => {
       { applicationId: "example-runner", reason: "registration_narrowed", revokedTokens: 3 },
       { applicationId: "retired-runner", reason: "registration_removed", revokedTokens: 1 },
       { applicationId: "example-notes", reason: "connecting_disabled", revokedTokens: 2 },
-      { applicationId: "example-reports", reason: "new_reason", revokedTokens: 4 }
-    ] })).toEqual({ failed: false, text: "Ended application tokens: example-runner 3 (registration narrowed), retired-runner 1 (no longer registered), example-notes 2 (connecting turned off), example-reports 4 (new reason)" });
+      { applicationId: "example-reports", reason: "new_reason", revokedTokens: 4 },
+      { applicationId: "~unlisted", reason: "connecting_disabled", revokedTokens: 1 }
+    ] })).toEqual({ failed: false, text: "Ended application tokens: example-runner 3 (registration narrowed), retired-runner 1 (no longer registered), example-notes 2 (connecting turned off), example-reports 4 (new reason), Unlisted applications 1 (connecting turned off)" });
   });
 
   test("reports a failed step as a failure that is retried", () => {
@@ -527,6 +593,12 @@ describe("the API client", () => {
     };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, principal: "alex", result: installedResult }))));
     await expect(brokerApi.applicationAuthorization(session, REQUEST_ID)).resolves.toEqual({ ...installedResult, principal: "alex" });
+  });
+
+  test.each([TYPED_CLIENT, CLIENT_ADDRESS])("the unlisted consent contract uses the shared application and exact ID %s", async (clientId) => {
+    const { principal, ...result } = { ...unlistedRequest, clientId };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, principal, result }))));
+    await expect(brokerApi.applicationAuthorization(session, REQUEST_ID)).resolves.toEqual({ ...result, principal });
   });
 
   test("a decision for another account than the signed-in one is a conflict that is not replayed", async () => {

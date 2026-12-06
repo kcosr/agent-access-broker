@@ -741,12 +741,19 @@ change them. The installed application's consent read includes `clientType`,
 `returnTo` (kind and host) and `clientId` for a listed client address or an
 unlisted client's exact ID. The shared application's consent read uses
 `applicationId: "~unlisted"` and `applicationName: "Unlisted applications"`.
-Allow typed IDs in both published `clientId` schemas. Show
-the return host, label a local return as to a program on this computer, and
-show the registered client address when present. Keep the fixed approval
-sentence about trusting the program and keeping the return address private.
-Consent does not
-require a usable username or type eligibility; key mint and resolution do.
+Allow typed IDs in both published `clientId` schemas. Identify the shared
+application in the portal by `applicationId`. Its approval page asks
+**Connect a program that is not listed?**, has the generic **Approve** and
+**Cancel** actions, and returns to the program. Explain that the administrator
+has not listed it. Render the exact ID as plain text under **Client ID (not
+verified)** and explain that the program supplied it and the Broker cannot
+check it. Treat the shared application name as a list label and avoid
+inferring a program name or publisher from the ID or its host.
+Show the return host and label a local return as to a program on this
+computer. Show a listed client's registered address when present. Include
+the fixed sentence about trusting the program and keeping the return address
+private when approval is available. Approval is independent of username
+standing and key type eligibility, which key mint and resolution check.
 The page shows the account the request was read for (the `principal` of the
 read's envelope) and sends that account as the
 decision's `principalId`, once per explicit click and only while the
@@ -754,11 +761,14 @@ browser's session is still that account. It never replays a decision after a
 `version_conflict`, CSRF or session failure: it shows the account that is
 signed in now and asks again. It opens the decision's `redirectTo` only as
 a top-level navigation, and keeps the request ID and that address out of
-rendered text, logs and error messages. A person's list lives on **Account**,
-which accounts without self-service can reach, and is shown from the runtime
-catalog's `account_management` routes, never by probing. An administrator's
-rows are in the principal's **Access paths**. Show individual sign-ins for
-installed applications, including their timestamps, addresses and lapse state.
+rendered text, logs and error messages. Show retained access on **Account**,
+including for people without self-service. Use the runtime catalog's
+`account_management` routes to show the empty list when applications are
+listed or unlisted applications alone are enabled. An administrator's rows
+are in the principal's **Access paths**. Both views show installed sign-ins
+with timestamps, MCP addresses and lapse state. For the shared application,
+label the exact IDs **Client ID (not verified)** and retain the name
+**Unlisted applications** while its sign-ins are shown with connecting off.
 Confirm a sign-in's removal and preserve access-wide controls for confidential
 clients. `docs/testing.md` lists the portal's unit, real-Broker and mocked coverage.
 

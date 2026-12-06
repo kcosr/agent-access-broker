@@ -857,10 +857,11 @@ test.describe("configuration reload", () => {
     await expect(page.getByText("Config reloaded · generation 2", { exact: true })).toBeVisible();
     model.reloadTokens = { status: "reconciled", applications: [
       { applicationId: "example-runner", reason: "registration_narrowed", revokedTokens: 3 },
-      { applicationId: "retired-runner", reason: "registration_removed", revokedTokens: 1 }
+      { applicationId: "retired-runner", reason: "registration_removed", revokedTokens: 1 },
+      { applicationId: "~unlisted", reason: "connecting_disabled", revokedTokens: 2 }
     ] };
     await reload(page);
-    await expect(page.getByText("Config reloaded · generation 2. Ended application tokens: example-runner 3 (registration narrowed), retired-runner 1 (no longer registered)", { exact: true })).toBeVisible();
+    await expect(page.getByText("Config reloaded · generation 2. Ended application tokens: example-runner 3 (registration narrowed), retired-runner 1 (no longer registered), Unlisted applications 2 (connecting turned off)", { exact: true })).toBeVisible();
     // The configuration is active even when the token step failed; the notice says so and what happens next.
     model.reloadTokens = { status: "failed" };
     await reload(page);

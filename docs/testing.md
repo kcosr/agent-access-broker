@@ -1608,6 +1608,13 @@ the retry window. It reads the sign-in's recorded MCP address from the
 person's application list, removes that sign-in and checks that the Broker
 token stops working. The fixture covers registration IDs and listed client
 addresses, with queries on aggregate and service MCP addresses.
+The unlisted scenario in the same file reuses `ScriptedClient` against
+the production assembly. It discovers sign-in from the MCP endpoint for
+both a client address and a typed ID, approves, calls tools, renews, and
+removes each sign-in through the signed-in account routes. With unlisted
+applications switched off, it verifies the authorization refusal and
+audit record. The client address appears in both. The unknown typed ID
+appears in neither.
 Host `tests/applications_discovery.rs` checks the exact 401 challenge,
 public metadata and query handling, and the configuration changes that
 enable or withdraw discovery and authorization server capabilities.
@@ -1626,12 +1633,22 @@ Host `tests/applications_grant_management.rs` covers personal and admin
 grant listings, lapsed and confidential grants, removal of one grant or the
 last one, retained restrictions, ownership, CSRF, bearer refusal on the
 personal route, auditor reads, invalid IDs and both audit actions.
+`tests/applications_unlisted.rs` checks the shared client's lifecycle and
+isolation and uses a connection trap to check for outbound attempts.
+`tests/applications_unlisted_configuration.rs` covers validation, discovery,
+client IDs that become listed, and idle retention while unlisted sign-in
+is off. `tests/applications_mcp_defaults.rs` checks precedence across
+query, application and Broker settings. `tests/mcp/trusted_user.rs` checks
+the distinct defaults for a relayed application token and forwarded
+identities.
 
 Core `managed_store/application_access_tests.rs` covers migration 041.
 `managed_store/application_grants_tests.rs` upgrades a migration-041 store
 with live credentials, a restricted access and an outstanding first exchange.
 It also checks re-approval, immutable credential links and grant checks in
-status and key resolution alongside normal Broker-token admission.
+status and key resolution alongside normal Broker-token admission. Its
+migration 043 case preserves existing grant client bindings and pending
+exchanges.
 `managed_store/application_access_key_tests.rs` covers both resource choices,
 mint ordering, fixed expiry and dynamic type deadlines,
 independent key caps under concurrent inserts, lifecycle and retention,
@@ -1655,8 +1672,9 @@ address and state helpers, the API client and the rendered approval card,
 **Account > Applications** table and **Access paths** row. Consent assertions
 include ordered type IDs/display names, the empty list and the administrator's
 ability to change it for confidential clients, and the installed application's
-return details and sign-in rows with their removal controls. Listings use
-server-provided counts.
+return details and sign-in rows with their removal controls. Unlisted cases
+check the plain-text client ID and its unverified label at approval and
+in the **Unlisted applications** row. Listings use server-provided counts.
 `tests/applications-live.spec.ts` starts a real Broker with synthetic
 confidential and installed applications. It plays the application side of
 OAuth over HTTP and answers the applications' redirect addresses. It checks
@@ -1678,6 +1696,12 @@ the portal document is served with `Referrer-Policy: no-referrer` and that no
 the request ID. Installed-app cases exercise the local and HTTPS return text,
 a listed client address, two sign-ins on **Account** with individual and
 last-sign-in removal, and the administrator and auditor views of the sign-ins.
+Unlisted-app cases use both a client address and a typed ID at approval,
+check the unverified label and local return, and exercise the shared sign-in
+row in **Account** and **Access paths**. They remove one or the last sign-in
+and check the named row with retained sign-ins after switching off. They
+also check the empty application section when only unlisted applications
+are configured.
 `tests/applications.spec.ts`
 uses mocked browser contracts for what a real Broker does not reach
 deterministically: each denial reason, a refused approval, expiry between read

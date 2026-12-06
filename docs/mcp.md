@@ -326,6 +326,9 @@ look for the authorization server at the MCP origin. See
    using the new token on the old session returns 404 with an instruction
    to initialize again. Start a new session with the new token.
 
+For the approval details when the program supplies an unverified client ID,
+see [sign in from a program that is not listed](end-user-guide.md#sign-in-from-a-program-that-is-not-listed).
+
 Approving a sign-in for a service address creates its own grant. A service
 address selects the tools the connection shows. The application's
 `allowed_services` and the person's service grants limit where its token can

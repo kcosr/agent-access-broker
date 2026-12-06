@@ -206,13 +206,14 @@ authorization server and its endpoints through the 401 challenge. See
 2. The Broker validates the request, stores it for 10 minutes and redirects
    the browser to the portal page `/ui/authorize/<request-id>`. A person who
    is not signed in signs in first and returns to that page.
-3. The approval page shows the application, level and signed-in account for
-   every client and offers **Approve** and **Cancel**. For a confidential
-   client it also lists the configured access key types. For a listed
-   installed application it shows the return host, whether the return is to
-   a program on this computer, and the registered client address when
-   present. A person who may not connect is told why and can only return to
-   the application.
+3. The approval page shows the level and signed-in account and offers
+   **Approve** and **Cancel**. It shows a listed application's name and,
+   for a confidential client, its configured access key types. For a
+   listed installed application it shows the return host, whether the
+   return is local, and the registered client address when present. For
+   an unlisted program, it asks **Connect a program that is not listed?**
+   and shows the local return host and the exact **Client ID (not verified)**.
+   A person who may not connect sees the reason and can return to the program.
 4. The Broker returns the browser to the application's redirect URI with
    `iss` and either a one-use code or `error=access_denied`. The code is
    valid for 60 seconds for a confidential client and five minutes for an
@@ -673,14 +674,16 @@ agent-access admin principals application-access grants delete alice ACCESS_ID G
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
 
-The portal shows listed installed applications' sign-ins in the person's
-**Account** and the administrator's **Access paths**. Each sign-in shows when it was
-created and last used, the recorded MCP address and registered client address
-when present, and whether it has **Lapsed**. Choose **Remove** next to a
-sign-in and confirm to end it. Applications with confidential clients keep
-their access-wide controls in the portal. The JSON list includes `clientId`
-for every sign-in of **Unlisted applications** and for listed sign-ins made
-with a registered client address. See
+The portal shows installed applications' sign-ins in the person's
+**Account** and the administrator's **Access paths**. Each sign-in shows its
+creation and last-use times, recorded MCP address when present, and
+whether it has **Lapsed**. A listed sign-in can show its registered client
+address. The **Unlisted applications** row shows each program's exact ID
+under **Client ID (not verified)** and stays named while switched off.
+Choose **Remove** next to a sign-in and confirm to end it. Confidential
+clients have access-wide controls in the portal. The JSON list includes
+`clientId` for every unlisted sign-in and for listed sign-ins with a
+registered client address. See
 [access and grant fields](http-api.md#application-access).
 
 **Enabled** and **Read-only** only narrow what the application's level allows.
