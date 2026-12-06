@@ -1,6 +1,6 @@
-//! A scripted installed application follows MCP discovery through sign-in and renewal.
-use super::{document, seed, write_fixture_secrets};
-use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker};
+//! Installed application discovery, renewal and sign-in removal against a real Broker.
+use super::{admin_cli, document, seed, write_fixture_secrets};
+use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker, RunningBroker};
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Method, Response, StatusCode, header};
@@ -310,6 +310,20 @@ impl ScriptedClient {
         session
     }
 
+    async fn close_session(&self, token: &str, session: &str) {
+        let response = self
+            .http
+            .delete(self.mcp_address.clone())
+            .bearer_auth(token)
+            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
+            .header("Mcp-Session-Id", session)
+            .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
     async fn echo(&self, token: &str, session: &str, message: &str) {
         let listing = rpc_result(
             self.post_mcp(Some(token), Some(session), tools_list())
@@ -343,48 +357,82 @@ impl ScriptedClient {
     }
 }
 
+struct PortalSession<'a> {
+    browser: &'a Client,
+    page: &'a Url,
+    origin: String,
+    cookie: String,
+    csrf: String,
+}
+
+impl<'a> PortalSession<'a> {
+    async fn login(browser: &'a Client, page: &'a Url) -> Self {
+        let origin = page.origin().ascii_serialization();
+        let login = browser
+            .post(page.join("/v1/auth/local/login").unwrap())
+            .header(header::ORIGIN, &origin)
+            .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
+            .json(
+                &json!({"principalId":"alice", "password":"alice-password", "returnTo":page.path()}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let session: Value = login.json().await.unwrap();
+        assert_eq!(session["result"]["returnTo"], page.path());
+        let csrf = session["result"]["csrfToken"].as_str().unwrap().to_owned();
+        Self {
+            browser,
+            page,
+            origin,
+            cookie,
+            csrf,
+        }
+    }
+
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.browser
+            .request(method, self.page.join(path).unwrap())
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, &self.cookie)
+            .header("X-Agent-Access-CSRF", &self.csrf)
+            .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
+    }
+
+    async fn application_access(&self) -> Value {
+        let response = self
+            .request(Method::GET, "/v1/applications/access")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut listing: Value = response.json().await.unwrap();
+        listing["result"].take()
+    }
+}
+
 /// The browser follows the consent location and uses the portal's session and
 /// decision routes. The scripted client receives the result at its callback.
 async fn approve_in_browser(browser: &Client, consent: &Url) -> Url {
     let request_id = consent.path().strip_prefix("/ui/authorize/").unwrap();
-    let origin = consent.origin().ascii_serialization();
-    let login = browser
-        .post(consent.join("/v1/auth/local/login").unwrap())
-        .header(header::ORIGIN, &origin)
-        .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
-        .json(
-            &json!({"principalId":"alice", "password":"alice-password", "returnTo":consent.path()}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), StatusCode::OK);
-    let cookie = login.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = login.json().await.unwrap();
-    assert_eq!(session["result"]["returnTo"], consent.path());
-    let csrf = session["result"]["csrfToken"].as_str().unwrap();
+    let portal = PortalSession::login(browser, consent).await;
     let pending = format!("/v1/applications/authorizations/{request_id}");
-    let on_portal = |method: Method, path: &str| {
-        browser
-            .request(method, consent.join(path).unwrap())
-            .header(header::ORIGIN, &origin)
-            .header(header::COOKIE, &cookie)
-            .header("X-Agent-Access-CSRF", csrf)
-            .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
-    };
-    let review = on_portal(Method::GET, &pending).send().await.unwrap();
+    let review = portal.request(Method::GET, &pending).send().await.unwrap();
     assert_eq!(review.status(), StatusCode::OK);
     let review: Value = review.json().await.unwrap();
     assert_eq!(review["result"]["canConnect"], true);
     let principal = review["principal"].as_str().unwrap();
     assert_eq!(principal, "alice");
-    let decision = on_portal(Method::POST, &format!("{pending}/decision"))
+    let decision = portal
+        .request(Method::POST, &format!("{pending}/decision"))
         .json(&json!({"decision":"approve", "principalId":principal}))
         .send()
         .await
@@ -421,8 +469,7 @@ async fn rpc_result(response: Response) -> Value {
     message["result"].take()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
+async fn start_installed_broker() -> RunningBroker {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
         agent_access_broker::build_identity(),
@@ -431,12 +478,46 @@ async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
     let origin = application.public_url();
     let directory = application.directory().clone();
     write_fixture_secrets(&directory);
-    let _ = seed(&directory);
-    let broker = application
+    directory
+        .secret_file("admin.token", seed(&directory))
+        .unwrap();
+    application
         .config_document(broker_document(&directory, &origin))
         .start()
         .await
-        .unwrap();
+        .unwrap()
+}
+
+fn listed_sign_in<'a>(listing: &'a Value, client: &ScriptedClient) -> (&'a str, &'a str) {
+    let [access] = listing["access"].as_array().unwrap().as_slice() else {
+        panic!("expected one application access");
+    };
+    assert_eq!(access["clientType"], "public");
+    let [grant] = access["grants"].as_array().unwrap().as_slice() else {
+        panic!("expected one installed sign-in");
+    };
+    let mut resource = client.mcp_address.clone();
+    resource.set_query(None);
+    assert_eq!(grant["resource"], resource.as_str());
+    if client.client_id.starts_with("https://") {
+        assert_eq!(grant["clientId"], client.client_id);
+    } else {
+        assert!(grant.get("clientId").is_none());
+    }
+    assert!(grant["createdAt"].is_string());
+    assert!(grant["lastUsedAt"].is_string());
+    assert_eq!(grant["lapsed"], false);
+    assert_eq!(grant["liveTokenCount"], 1);
+    (
+        access["accessId"].as_str().unwrap(),
+        grant["grantId"].as_str().unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
+    let broker = start_installed_broker().await;
+    let origin = broker.public_url();
 
     let mut signed_in = Vec::new();
     for client_id in [TYPED_ID, CLIENT_ADDRESS] {
@@ -468,6 +549,7 @@ async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
                 previous_session.json::<Value>().await.unwrap()["error"],
                 "MCP session unavailable; initialize again"
             );
+            client.close_session(&first.access, &first_session).await;
             let next_session = client.initialize(&renewed.access).await;
             assert_ne!(next_session, first_session);
             client
@@ -479,28 +561,114 @@ async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
 
     // Wait once for every installed client's real retry window to close.
     tokio::time::sleep(Duration::from_secs(61)).await;
-    for (client, server, first, renewed, session) in signed_in {
+    for (client, server, first, renewed, session) in &signed_in {
         let before_reuse = client
-            .post_mcp(Some(&renewed.access), Some(&session), tools_list())
+            .post_mcp(Some(&renewed.access), Some(session), tools_list())
             .await;
         assert_eq!(before_reuse.status(), StatusCode::OK);
-        let reuse = client.refresh(&server, &first.refresh).await;
+        let reuse = client.refresh(server, &first.refresh).await;
         assert_eq!(reuse.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             reuse.json::<Value>().await.unwrap(),
             json!({"error":"invalid_grant"})
         );
         let dead_session = client
-            .post_mcp(Some(&renewed.access), Some(&session), tools_list())
+            .post_mcp(Some(&renewed.access), Some(session), tools_list())
             .await;
         assert_eq!(dead_session.status(), StatusCode::UNAUTHORIZED);
-        let ended_grant = client.refresh(&server, &renewed.refresh).await;
+        let ended_grant = client.refresh(server, &renewed.refresh).await;
         assert_eq!(ended_grant.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             ended_grant.json::<Value>().await.unwrap(),
             json!({"error":"invalid_grant"})
         );
     }
+
+    // A new sign-in can be found and removed from the person's Account.
+    let (client, server, ..) = signed_in.last().unwrap();
+    let minted = client.authorize(server).await;
+    let mcp_session = client.initialize(&minted.access).await;
+    client
+        .echo(&minted.access, &mcp_session, "before removal")
+        .await;
+    let account = Url::parse(&server.issuer)
+        .unwrap()
+        .join("/ui/account")
+        .unwrap();
+    let browser = http_client();
+    let portal = PortalSession::login(&browser, &account).await;
+    let listing = portal.application_access().await;
+    let (access_id, grant_id) = listed_sign_in(&listing, client);
+    let response = portal
+        .request(
+            Method::DELETE,
+            &format!("/v1/applications/access/{access_id}/grants/{grant_id}"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["result"],
+        json!({"removed":true})
+    );
+    assert_eq!(portal.application_access().await["access"], json!([]));
+    let dead_session = client
+        .post_mcp(Some(&minted.access), Some(&mcp_session), tools_list())
+        .await;
+    assert_eq!(dead_session.status(), StatusCode::UNAUTHORIZED);
+
+    broker.shutdown();
+    assert!(broker.join().await.unwrap().is_clean());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_lists_and_removes_an_installed_application_sign_in() {
+    let broker = start_installed_broker().await;
+    let origin = broker.public_url();
+    let client = ScriptedClient {
+        http: http_client(),
+        mcp_address: Url::parse(&format!("{origin}/mcp/fake?outputSchemas=on")).unwrap(),
+        client_id: TYPED_ID,
+    };
+    let server = client.discover_authorization_server().await;
+    let minted = client.authorize(&server).await;
+    let session = client.initialize(&minted.access).await;
+
+    let token_file = broker.directory().join("admin.token");
+    let list = ["principals", "application-access", "list", "alice"];
+    let (success, listing) = admin_cli(&origin, &token_file, &list);
+    assert!(success, "{listing}");
+    let (access_id, grant_id) = listed_sign_in(&listing["result"], &client);
+    let (success, removed) = admin_cli(
+        &origin,
+        &token_file,
+        &[
+            "principals",
+            "application-access",
+            "grants",
+            "delete",
+            "alice",
+            access_id,
+            grant_id,
+        ],
+    );
+    assert!(success, "{removed}");
+    assert_eq!(removed["result"], json!({"removed":true}));
+    let (success, listing) = admin_cli(&origin, &token_file, &list);
+    assert!(success, "{listing}");
+    assert_eq!(listing["result"]["access"], json!([]));
+    let dead_session = client
+        .post_mcp(Some(&minted.access), Some(&session), tools_list())
+        .await;
+    assert_eq!(dead_session.status(), StatusCode::UNAUTHORIZED);
+    let ended = client.refresh(&server, &minted.refresh).await;
+    assert_eq!(ended.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        ended.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_grant"})
+    );
+
     broker.shutdown();
     assert!(broker.join().await.unwrap().is_clean());
 }

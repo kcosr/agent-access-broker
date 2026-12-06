@@ -1411,7 +1411,7 @@ enum AdminIdentityBindingsCommand {
 
 #[derive(Debug, Subcommand)]
 enum AdminApplicationAccessCommand {
-    /// Show the applications a person connected, with each one's live token count.
+    /// Show a person's application access and sign-ins.
     List { principal: String },
     /// Change an application access's Enabled and Read-only settings, ending its live Broker tokens.
     /// Keys end only when the update disables the access.
@@ -1423,12 +1423,27 @@ enum AdminApplicationAccessCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_version: i64,
     },
-    /// Remove an application access with its refresh token and live tokens.
+    /// Remove an application access and end all its sign-ins.
     Delete {
         principal: String,
         access: String,
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_version: i64,
+    },
+    /// Manage a person's individual application sign-ins.
+    Grants {
+        #[command(subcommand)]
+        command: AdminApplicationGrantCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AdminApplicationGrantCommand {
+    /// Remove one sign-in and end its credentials.
+    Delete {
+        principal: String,
+        access: String,
+        grant: String,
     },
 }
 
@@ -12753,6 +12768,22 @@ async fn run_admin_application_access_command(
             None,
             format!("?expectedVersion={expected_version}"),
         ),
+        AdminApplicationAccessCommand::Grants {
+            command:
+                AdminApplicationGrantCommand::Delete {
+                    principal,
+                    access,
+                    grant,
+                },
+        } => {
+            let path = format!(
+                "/v1/admin/principals/{}/application-access/{}/grants/{}",
+                encoded_path_segment(principal),
+                encoded_path_segment(access),
+                encoded_path_segment(grant),
+            );
+            return run_broker_json_method(ctx, reqwest::Method::DELETE, &path, None).await;
+        }
     };
     let suffix = access
         .map(|access| format!("/{}", encoded_path_segment(access)))
@@ -18048,6 +18079,14 @@ mod tests {
                 "2",
             ],
             vec![
+                "application-access",
+                "grants",
+                "delete",
+                "alice",
+                "access",
+                "grant",
+            ],
+            vec![
                 "identity-token",
                 "update",
                 "alice",
@@ -18079,6 +18118,17 @@ mod tests {
             ],
             vec!["identity-bindings", "delete", "alice", "binding"],
             vec!["application-access", "delete", "alice", "access"],
+            vec!["application-access", "grants", "delete", "alice", "access"],
+            vec![
+                "application-access",
+                "grants",
+                "delete",
+                "alice",
+                "access",
+                "grant",
+                "--expected-version",
+                "1",
+            ],
             vec![
                 "application-access",
                 "update",

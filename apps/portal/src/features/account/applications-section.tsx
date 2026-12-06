@@ -2,16 +2,20 @@
 // removing one. Self-service does not gate it. The section appears when the
 // person has an application, or when the broker's catalog shows that
 // applications are registered.
+import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, brokerApi } from "../../api";
 import { useModal } from "../../app/modal";
 import { useSession } from "../../app/session";
 import { useApplicationsRegistered, useOwnApplicationAccess } from "../../data/queries";
-import { applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState } from "../../lib/applications";
-import type { ApplicationAccess } from "../../types";
+import { applicationAccessLevel, applicationAccessName, applicationAccessRestricted, applicationAccessState, applicationGrantRemovalBody } from "../../lib/applications";
+import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
+import type { ApplicationAccess, ApplicationGrant } from "../../types";
 import { Badge, Button, EmptyState, ErrorState, SettingsSection, SkeletonBlock, Time, useToast } from "../../workbench";
+import { ApplicationSignIns } from "../applications/application-sign-ins";
 
 export function ApplicationsSection() {
-  const { attempt } = useSession();
+  const { session, attempt } = useSession();
+  const queryClient = useQueryClient();
   const { confirm } = useModal();
   const toast = useToast();
   const registered = useApplicationsRegistered();
@@ -40,6 +44,28 @@ export function ApplicationsSection() {
     });
   }
 
+  function removeGrant(item: ApplicationAccess, grant: ApplicationGrant) {
+    confirm({
+      title: "Remove sign-in?",
+      body: applicationGrantRemovalBody(item, grant),
+      confirmLabel: "Remove sign-in",
+      tone: "danger",
+      onConfirm: async () => {
+        try {
+          await attempt((current) => brokerApi.removeApplicationGrant(current, item.accessId, grant.grantId));
+        } catch (failure) {
+          if (!(failure instanceof ApiError && failure.reasonCode === "application_access_not_found")) throw failure;
+        } finally {
+          await Promise.all([
+            query.refetch(),
+            queryClient.invalidateQueries({ queryKey: portalQueryKeys.adminApplicationAccess(viewerKey(session), item.principalId) })
+          ]);
+        }
+        toast("Sign-in removed", { tone: "success" });
+      }
+    });
+  }
+
   return (
     <SettingsSection title="Applications" description="Applications you approved to act as you through the broker. Each obtains its own short-lived tokens, which are not listed with your tokens.">
       {query.isError ? (
@@ -51,14 +77,18 @@ export function ApplicationsSection() {
           An application asks for your approval the first time it needs the broker.
         </EmptyState>
       ) : (
-        <ApplicationAccessTable access={access} busy={query.isFetching} onRemove={remove} />
+        <ApplicationAccessTable access={access} busy={query.isFetching} onRemove={remove} onRemoveGrant={removeGrant} />
       )}
     </SettingsSection>
   );
 }
 
-/** One row per application: when it was connected, level, state, last use, live tokens and Remove. */
-export function ApplicationAccessTable({ access, busy, onRemove }: { access: ApplicationAccess[]; busy: boolean; onRemove: (access: ApplicationAccess) => void }) {
+export function ApplicationAccessTable({ access, busy, onRemove, onRemoveGrant }: {
+  access: ApplicationAccess[];
+  busy: boolean;
+  onRemove: (access: ApplicationAccess) => void;
+  onRemoveGrant: (access: ApplicationAccess, grant: ApplicationGrant) => void;
+}) {
   return (
     <div className="wb-table-card overflow-x-auto">
       <table className="wb-table" aria-label="Applications">
@@ -86,6 +116,7 @@ export function ApplicationAccessTable({ access, busy, onRemove }: { access: App
                   <span className="wb-small wb-muted">
                     Connected <Time value={item.connectedAt} format="date" />
                   </span>
+                  <ApplicationSignIns access={item} busy={busy} onRemove={(grant) => onRemoveGrant(item, grant)} />
                 </th>
                 <td className="whitespace-nowrap">{level ?? <span className="wb-muted">Not available</span>}</td>
                 <td>

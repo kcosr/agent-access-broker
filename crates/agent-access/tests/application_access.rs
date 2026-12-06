@@ -16,6 +16,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Command;
 
 #[path = "application_access/mcp_sign_in.rs"]
@@ -232,6 +233,34 @@ fn query(url: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn admin_cli(url: &str, token_file: &Path, args: &[&str]) -> (bool, Value) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));
+    for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AGENT_ACCESS_")) {
+        command.env_remove(key);
+    }
+    let output = command
+        .env("AGENT_ACCESS_CONFIG", "/dev/null")
+        .args(["--url", url, "--token-file"])
+        .arg(token_file)
+        .args([
+            "--identity-header",
+            "Authorization",
+            "--identity-scheme",
+            "Bearer",
+            "admin",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{args:?}: invalid JSON {error}; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.success(), response)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_application_connects_a_person_invokes_and_is_administered() {
     let application = IsolatedBroker::new(
@@ -420,34 +449,8 @@ async fn an_application_connects_a_person_invokes_and_is_administered() {
     assert!(invoked, "{output}");
     assert!(output.contains("from the application"), "{output}");
 
-    // The administrator sees the access, not its individual tokens.
-    let cli = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));
-        for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("AGENT_ACCESS_")) {
-            command.env_remove(key);
-        }
-        let output = command
-            .env("AGENT_ACCESS_CONFIG", "/dev/null")
-            .args(["--url", &url, "--token-file"])
-            .arg(&admin_token)
-            .args([
-                "--identity-header",
-                "Authorization",
-                "--identity-scheme",
-                "Bearer",
-                "admin",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
-            panic!(
-                "{args:?}: invalid JSON {error}; stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        });
-        (output.status.success(), response)
-    };
+    // The administrator sees the access and its sign-in.
+    let cli = |args: &[&str]| admin_cli(&url, &admin_token, args);
     let ok = |args: &[&str]| {
         let (success, response) = cli(args);
         assert!(success, "{args:?}: {response}");
@@ -457,7 +460,13 @@ async fn an_application_connects_a_person_invokes_and_is_administered() {
     let access = &listed["access"][0];
     assert_eq!(access["applicationId"], APP);
     assert_eq!(access["applicationName"], "Example Runner");
+    assert_eq!(access["clientType"], "confidential");
     assert_eq!(access["liveTokenCount"], 1);
+    let [grant] = access["grants"].as_array().unwrap().as_slice() else {
+        panic!("expected one confidential grant");
+    };
+    assert!(grant["grantId"].is_string());
+    assert_eq!(grant["liveTokenCount"], 1);
     assert_eq!(
         (&access["enabled"], &access["readOnly"], &access["version"]),
         (&json!(true), &json!(false), &json!(1))

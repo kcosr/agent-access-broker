@@ -860,17 +860,26 @@ command group:
 | `admin principals application-access list` | `PRINCIPAL` |
 | `admin principals application-access update` | `PRINCIPAL ACCESS_ID [--enabled BOOL] [--read-only BOOL] --expected-version N` |
 | `admin principals application-access delete` | `PRINCIPAL ACCESS_ID --expected-version N` |
+| `admin principals application-access grants delete` | `PRINCIPAL ACCESS_ID GRANT_ID` |
 
 `update` requires at least one of `--enabled` and `--read-only`, each taking
 `true` or `false`. Every actual change, and `delete`, ends the application's
 Broker tokens. Keys end only when an update disables access, or on `delete`;
 read-only changes preserve keys and apply to subsequent forwarded Broker requests.
-`list` reports the server's `liveTokenCount`: the sum of unrevoked, unexpired
-Broker tokens and application keys.
-Read the current version from `list` before
-a mutation; a stale one is refused with `version_conflict`. `list` permits
-auditors; changes require the administrator role. There is no command to
-connect an application: a person approves it in their own browser session.
+`list` prints the Broker's management envelope, including each access's
+`grants` with their IDs, recorded MCP resource and `liveTokenCount`. The count
+sums unrevoked, unexpired Broker tokens and application keys. Use the listed
+`accessId` and `grantId` for `grants delete`. This removes one sign-in in a
+single request and prints the envelope with `removed: true`. Removing the
+last sign-in disconnects that access and preserves administrator restrictions.
+The `grants delete` command takes no `--expected-version`. For `update` and
+whole-access `delete`, read the current version from `list`. The Broker refuses
+a stale version with `version_conflict`. Auditors may list access.
+Changes require the administrator role, and a person connects an application
+by approving it in their browser. See [application access](http-api.md#application-access).
+
+For generic `send`, use `admin.principals.application_access.grants.delete`
+with path parameters `principal`, `access` and `grant`.
 
 [Usernames and access keys](http-api.md#usernames-and-access-keys)
 have three command groups:

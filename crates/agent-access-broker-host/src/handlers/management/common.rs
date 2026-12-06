@@ -2201,6 +2201,8 @@ pub(super) enum Id<'a> {
     PrincipalMember(&'static str, &'a str),
     /// The route's `{token_id}` path segment.
     Token(&'a str),
+    /// An identifier stored as a canonical lowercase UUID.
+    CanonicalUuid(&'static str, &'a str),
 }
 
 /// What a principal or group ID position names.
@@ -2261,6 +2263,9 @@ pub(super) async fn check_ids(
             }
             Id::Token(value) => (!agent_access_core::is_broker_token_id(value))
                 .then(|| "tokenId is invalid".to_string()),
+            Id::CanonicalUuid(name, value) => (!uuid::Uuid::parse_str(value)
+                .is_ok_and(|id| id.to_string() == value))
+            .then(|| format!("{name} must be a canonical lowercase UUID")),
         };
         let Some(message) = message else {
             continue;

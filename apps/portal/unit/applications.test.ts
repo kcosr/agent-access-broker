@@ -14,6 +14,7 @@ import {
   applicationAccessRestricted,
   applicationAccessState,
   applicationDenialMessage,
+  applicationGrantRemovalBody,
   applicationLevelLabel,
   applicationLevelSummary,
   applicationRedirectTarget,
@@ -35,8 +36,36 @@ const session: Session = { authenticated: true, principal: "alex", displayName: 
 const request: ApplicationAuthorization = { principal: "alex", applicationId: "example-runner", applicationName: "Example Runner", connect: "read_write", readOnly: false, accessKeyTypes: [], canConnect: true, denialReason: null, expiresAt: "2026-01-01T00:10:00Z" };
 const access: ApplicationAccess = {
   accessId: "11111111-2222-4333-8444-555555555555", principalId: "alex", applicationId: "example-runner", applicationName: "Example Runner", applicationAvailable: true,
+  clientType: "confidential", grants: [{ grantId: "11111111-2222-4333-8444-000000000001", createdAt: "2026-01-01T00:00:00Z", lastUsedAt: "2026-01-01T00:00:00Z", lapsed: false, liveTokenCount: 2 }],
   connect: "read_write", enabled: true, readOnly: false, effectiveReadOnly: false, version: 3, connected: true,
   createdAt: "2026-01-01T00:00:00Z", connectedAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z", updatedBy: "admin", lastUsedAt: null, liveTokenCount: 2
+};
+const installed: ApplicationAccess = {
+  ...access,
+  applicationId: "example-editor",
+  applicationName: "Example Editor",
+  clientType: "public",
+  liveTokenCount: 3,
+  grants: [
+    {
+      grantId: "11111111-2222-4333-8444-000000000002",
+      resource: "https://broker.example.test/mcp",
+      clientId: "https://editor.example.test/oauth/client.json",
+      createdAt: "2026-01-01T00:00:10.123456789Z",
+      lastUsedAt: "2026-01-01T12:00:00Z",
+      lapsed: false,
+      liveTokenCount: 2
+    },
+    {
+      grantId: "11111111-2222-4333-8444-000000000003",
+      resource: "https://broker.example.test/mcp/notes",
+      clientId: "https://editor.example.test/oauth/client.json",
+      createdAt: "2026-01-01T08:00:00Z",
+      lastUsedAt: "2026-01-01T10:00:00Z",
+      lapsed: true,
+      liveTokenCount: 1
+    }
+  ]
 };
 const noop = () => undefined;
 
@@ -118,6 +147,33 @@ describe("the approval page", () => {
     expect(markup.match(/<button/g)).toHaveLength(3);
     for (const label of ["Approve", "Cancel", "Use a different account"]) expect(markup).toContain(`${label}</`);
     expect(markup).not.toContain("disabled");
+    expect(markup).not.toContain("Browser returns");
+    expect(markup).not.toContain("Approve only if");
+  });
+
+  test.each([
+    { kind: "local", host: "127.0.0.1", clientId: undefined, displayed: "To a program on this computer (127.0.0.1)" },
+    { kind: "address", host: "editor.example.test", clientId: "https://editor.example.test/oauth/client.json", displayed: "editor.example.test" }
+  ] as const)("shows the $kind return host and the fixed safety sentence for installed applications", ({ kind, host, clientId, displayed }) => {
+    const installedRequest = {
+      ...request,
+      applicationName: "Example Editor",
+      clientType: "public" as const,
+      clientId,
+      returnTo: { kind, host },
+      redirectTo: `https://${host}/private/callback?code=fixture-code&state=fixture-state`
+    };
+    const markup = card({ request: installedRequest });
+    expect(markup).toContain(">Connect Example Editor?</h1>");
+    expect(markup).toContain(`<dt>Browser returns</dt><dd>${displayed}</dd>`);
+    if (clientId) {
+      expect(markup).toContain("<dt>Client address</dt>");
+      expect(markup).toContain(clientId);
+    } else {
+      expect(markup).not.toContain("Client address");
+    }
+    expect(markup).toContain("Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.");
+    expect(markup).not.toMatch(/Access key types|private\/callback|fixture-code|fixture-state/);
   });
 
   test("the approval names current key types in server order and explains eligibility", () => {
@@ -215,8 +271,8 @@ describe("application access", () => {
   });
 
   test("the personal list shows the connection date, level, state, last use, live tokens and Remove", () => {
-    const rows = [access, { ...access, accessId: "b", applicationName: "Example Notes", readOnly: true, effectiveReadOnly: true, enabled: false, lastUsedAt: "2026-01-03T00:00:00Z", liveTokenCount: 0 }, { ...access, accessId: "c", applicationId: "retired-runner", applicationName: null, applicationAvailable: false, connect: null }];
-    const markup = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: rows, busy: false, onRemove: noop }));
+    const rows: ApplicationAccess[] = [access, { ...access, accessId: "b", applicationName: "Example Notes", readOnly: true, effectiveReadOnly: true, enabled: false, lastUsedAt: "2026-01-03T00:00:00Z", liveTokenCount: 0 }, { ...access, accessId: "c", applicationId: "retired-runner", applicationName: null, applicationAvailable: false, clientType: null, connect: null }];
+    const markup = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: rows, busy: false, onRemove: noop, onRemoveGrant: noop }));
     expect(markup).toContain('aria-label="Applications"');
     for (const heading of ["Application", "Access level", "Status", "Last used", "Live tokens"]) expect(markup).toContain(`>${heading}</th>`);
     const [, first, second, third] = markup.split("<tr>").slice(1);
@@ -226,6 +282,7 @@ describe("application access", () => {
     expect(first).toContain("Never");
     expect(first).toContain("<td>2</td>");
     expect(first).toContain('aria-label="Remove Example Runner"');
+    expect(first).not.toContain("Sign-ins for");
     expect(second).toContain(">Example Notes</span>");
     expect(second).toContain("<td class=\"whitespace-nowrap\">Read-only</td>");
     expect(second).toContain("Disabled by an administrator");
@@ -236,9 +293,39 @@ describe("application access", () => {
     expect(third).not.toContain("Read and write");
   });
 
+  test("the personal list shows both installed sign-ins and marks a lapsed sign-in that still has a token", () => {
+    const markup = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: [installed], busy: false, onRemove: noop, onRemoveGrant: noop }));
+    expect(markup).toContain('aria-label="Sign-ins for Example Editor"');
+    expect(markup).toContain('aria-label="Remove sign-in for https://broker.example.test/mcp"');
+    expect(markup).toContain('aria-label="Remove sign-in for https://broker.example.test/mcp/notes"');
+    expect(markup).toContain("https://editor.example.test/oauth/client.json");
+    expect(markup).toContain('dateTime="2026-01-01T00:00:10.123Z"');
+    expect(markup).toContain('dateTime="2026-01-01T12:00:00.000Z"');
+    expect(markup.match(/>Lapsed</g)).toHaveLength(1);
+    expect(markup).toContain("1 live token");
+    expect(markup).not.toContain(installed.grants[1]!.grantId);
+  });
+
+  test("a typed ID sign-in with no MCP address still shows its dates and removal action", () => {
+    const typed = { ...installed, grants: access.grants };
+    const markup = renderToStaticMarkup(createElement(ApplicationAccessTable, { access: [typed], busy: true, onRemove: noop, onRemoveGrant: noop }));
+    expect(markup).toContain('aria-label="Sign-ins for Example Editor"');
+    expect(markup).toContain('aria-label="Remove sign-in"');
+    expect(markup).toMatch(/<button(?=[^>]*aria-label="Remove sign-in")(?=[^>]* disabled="")/);
+    expect(markup).toMatch(/Created <time/);
+    expect(markup).toMatch(/Last used <time/);
+    expect(markup).not.toMatch(/MCP address|Client address|Lapsed/);
+  });
+
+  test("the confirmation identifies which sign-in and its resource when there is one", () => {
+    const grant = installed.grants[0]!;
+    expect(applicationGrantRemovalBody(installed, grant)).toBe("Remove this sign-in for Example Editor at https://broker.example.test/mcp? Its tokens stop working immediately.");
+    expect(applicationGrantRemovalBody(access, access.grants[0]!)).toBe("Remove this sign-in for Example Runner? Its tokens stop working immediately.");
+  });
+
   describe("the administrator's access path row", () => {
     const row = (changes: Partial<ApplicationAccess> = {}, writable = true) =>
-      renderToStaticMarkup(createElement(ApplicationAccessRow, { access: { ...access, ...changes }, writable, busy: false, onChange: noop, onRemove: noop }));
+      renderToStaticMarkup(createElement(ApplicationAccessRow, { access: { ...access, ...changes }, writable, busy: false, onChange: noop, onRemove: noop, onRemoveGrant: noop }));
 
     test("has the path controls, the level, the live tokens and Remove", () => {
       const markup = row();
@@ -249,6 +336,7 @@ describe("application access", () => {
       expect(markup).toMatch(/<input aria-label="Application Example Runner read-only" type="checkbox" role="switch"[^>]*"\/>/);
       expect(markup).toContain("<td>3</td>");
       expect(markup).toContain('aria-label="Remove application Example Runner"');
+      expect(markup).not.toContain("Sign-ins for");
     });
 
     test("shows read-only as fixed when the application's level is read-only", () => {
@@ -283,6 +371,19 @@ describe("application access", () => {
       expect(markup).toContain("<td><span>Disabled</span></td>");
       expect(markup).toContain("<td><span>Read-only</span></td>");
     });
+
+    test("shows installed sign-ins to an auditor, with removal controls only for an administrator", () => {
+      const administrator = row(installed);
+      const auditor = row(installed, false);
+      for (const markup of [administrator, auditor]) {
+        expect(markup).toContain('aria-label="Sign-ins for Example Editor"');
+        expect(markup).toContain("https://broker.example.test/mcp/notes");
+        expect(markup).toContain(">Lapsed<");
+      }
+      expect(administrator).toContain('aria-label="Remove sign-in for https://broker.example.test/mcp/notes"');
+      expect(auditor).not.toMatch(/<input|<button/);
+      expect(row({ ...installed, grants: [], connected: false, readOnly: true })).not.toContain("Sign-ins for");
+    });
   });
 });
 
@@ -308,7 +409,11 @@ describe("a reload's application tokens", () => {
 });
 
 describe("the API client", () => {
-  const ok = () => vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify({ ok: true, principal: "alex", result: { access: [] } }))));
+  const ok = () => vi.fn().mockImplementation((_, init) => Promise.resolve(new Response(JSON.stringify({
+    ok: true,
+    principal: "alex",
+    result: init.method === "DELETE" ? { removed: true } : { access: [] }
+  }))));
 
   test("uses the canonical routes, CSRF on every request and the current version on administrator changes", async () => {
     const fetch = ok();
@@ -318,20 +423,24 @@ describe("the API client", () => {
     await brokerApi.decideApplicationAuthorization(session, REQUEST_ID, "cancel", "user/1");
     await brokerApi.applicationAccess(session);
     await brokerApi.removeApplicationAccess(session, "access/1");
+    await expect(brokerApi.removeApplicationGrant(session, "access/1", "grant/1")).resolves.toEqual({ removed: true });
     await brokerApi.adminApplicationAccess(session, "user/1");
     await brokerApi.adminUpdateApplicationAccess(session, "user/1", "access/1", { enabled: false, expectedVersion: 3 });
     await brokerApi.adminUpdateApplicationAccess(session, "user/1", "access/1", { readOnly: true, expectedVersion: 4 });
     await brokerApi.adminRemoveApplicationAccess(session, "user/1", "access/1", 5);
+    await expect(brokerApi.adminRemoveApplicationGrant(session, "user/1", "access/1", "grant/1")).resolves.toEqual({ removed: true });
     expect(fetch.mock.calls.map(([url, init]) => [url, init.method ?? "GET", init.body && JSON.parse(init.body)])).toEqual([
       [`/v1/applications/authorizations/${REQUEST_ID}`, "GET", undefined],
       [`/v1/applications/authorizations/${REQUEST_ID}/decision`, "POST", { decision: "approve", principalId: "alex" }],
       [`/v1/applications/authorizations/${REQUEST_ID}/decision`, "POST", { decision: "cancel", principalId: "user/1" }],
       ["/v1/applications/access", "GET", undefined],
       ["/v1/applications/access/access%2F1", "DELETE", undefined],
+      ["/v1/applications/access/access%2F1/grants/grant%2F1", "DELETE", undefined],
       ["/v1/admin/principals/user%2F1/application-access", "GET", undefined],
       ["/v1/admin/principals/user%2F1/application-access/access%2F1", "PATCH", { enabled: false, expectedVersion: 3 }],
       ["/v1/admin/principals/user%2F1/application-access/access%2F1", "PATCH", { readOnly: true, expectedVersion: 4 }],
-      ["/v1/admin/principals/user%2F1/application-access/access%2F1?expectedVersion=5", "DELETE", undefined]
+      ["/v1/admin/principals/user%2F1/application-access/access%2F1?expectedVersion=5", "DELETE", undefined],
+      ["/v1/admin/principals/user%2F1/application-access/access%2F1/grants/grant%2F1", "DELETE", undefined]
     ]);
     for (const [, init] of fetch.mock.calls) {
       expect(new Headers(init.headers).get("x-csrf-token")).toBe("fixture-csrf");
@@ -341,12 +450,12 @@ describe("the API client", () => {
 
   test("lists return the access rows and the catalog is read without rendered auth", async () => {
     const fetch = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { access: [access] } })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { access: [] } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { access: [access, installed] } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { access: [installed] } })))
       .mockResolvedValueOnce(new Response(JSON.stringify({ version: "v", routes: [{ operation: "applications.access.list" }] })));
     vi.stubGlobal("fetch", fetch);
-    await expect(brokerApi.applicationAccess(session)).resolves.toEqual([access]);
-    await expect(brokerApi.adminApplicationAccess(session, "alex")).resolves.toEqual([]);
+    await expect(brokerApi.applicationAccess(session)).resolves.toEqual([access, installed]);
+    await expect(brokerApi.adminApplicationAccess(session, "alex")).resolves.toEqual([installed]);
     await expect(brokerApi.routeCatalog().then(catalogListsApplications)).resolves.toBe(true);
     expect(fetch.mock.calls[2]![0]).toBe("/v1/spec/catalog?auth=omit");
   });
@@ -372,6 +481,18 @@ describe("the API client", () => {
     // Without it the page could not say, or send, whom the request was shown to.
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, result }))));
     await expect(brokerApi.applicationAuthorization(session, REQUEST_ID)).rejects.toMatchObject({ status: 502 });
+  });
+
+  test("a listed installed application's consent carries only its return host and listed client address", async () => {
+    const { principal: _principal, ...result } = request;
+    const installedResult = {
+      ...result,
+      clientType: "public",
+      clientId: "https://editor.example.test/oauth/client.json",
+      returnTo: { kind: "address", host: "editor.example.test" }
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, principal: "alex", result: installedResult }))));
+    await expect(brokerApi.applicationAuthorization(session, REQUEST_ID)).resolves.toEqual({ ...installedResult, principal: "alex" });
   });
 
   test("a decision for another account than the signed-in one is a conflict that is not replayed", async () => {

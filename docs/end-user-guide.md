@@ -370,6 +370,10 @@ resource-access discovery requires the current helper, route, and response
 contract without compatibility aliases. Refresh MCP tool discovery after an
 upgrade.
 
+For an installed application your operator has listed, use
+[MCP sign-in](#sign-in-from-an-mcp-client). The following setup uses a
+separately issued invocation token.
+
 Create a separate invocation client config:
 
 ```toml
@@ -421,6 +425,30 @@ Use the broker base URL for your intended ingress. There is no CLI flag to asser
 trusted caller. For workspaces with opt-in proxy-attested identity, follow
 [managed workspace identity](managed-identity.md) with your administrator.
 
+## Sign in from an MCP client
+
+1. Add the HTTP MCP address your administrator gave you, such as
+   `https://broker.example.test/mcp` or
+   `https://broker.example.test/mcp/example-service`. Enter the client ID
+   if your administrator gave you one, for example `example-editor`. A
+   client registered for its own client address presents that address
+   automatically.
+2. Start the connection in the client. It opens the Broker in your browser
+   to [approve the application](#approve-an-application). Check the
+   application, signed-in account and return host before you approve.
+3. Return to the client. If your browser runs on another machine and the
+   client asks you to paste the return address, copy the entire address
+   from the browser's address bar into that client within five minutes
+   of approval. For a local return address, the browser may display a page
+   load error on the other machine. Use the address in the bar. Share it
+   only with the client where you started the sign-in.
+
+The client uses your existing service permissions. A **Read-only** sign-in
+permits only read actions. A service-specific address selects the tools shown
+in that connection. The application's configured service limits and your
+permissions determine where its tokens can be used. See
+[MCP sign-in setup](mcp.md#sign-in-with-a-listed-application).
+
 ## Connect Git
 
 Use the separate gateway hostname supplied by your administrator, not the public
@@ -449,18 +477,21 @@ Updating the saved invocation token affects later Git commands. Git `store` and
 Your operator can register an application, such as a job runner, that works
 with the Broker on your behalf. Instead of asking you for a token, the
 application sends your browser to the Broker the first time it needs access.
-You do not need self-service or permission to issue tokens: the application
-obtains its own short-lived Broker tokens and access keys, and you never hold them.
+You do not need self-service or permission to issue tokens. The application
+obtains its own short-lived Broker tokens. A confidential job runner may also
+obtain access keys.
 
 1. Sign in if the Broker asks you to. You return to the request afterwards.
 2. The page names the application, the access level it will have and the
    account you are signed in as. **Read-only** means it can use only actions
    classified as reads; **Read and write** means it can also make changes. In
    both cases it stays within what you are already allowed to do. An
-   administrator sets the level; you cannot change it on this page. **Access key
-   types** lists the types its keys may use when your account is eligible, or
-   **None**. An administrator can change that list. You may approve without a
-   username; the application can mint keys only once your account is eligible.
+   administrator sets the level. A confidential client's **Access key types**
+   shows which types it can use when your account is eligible, or **None**.
+   An administrator can change that list. You may approve before you have a
+   username or are eligible for keys. For an installed application, check
+   **Browser returns** and, when shown, **Client address**. Approve only a
+   sign-in you started in a program you trust.
 3. If the account is not yours, choose **Use a different account** and sign in
    again; the request stays open. If your sign-in changes while the page is
    open, for example in another tab, your answer is not sent: the page shows
@@ -480,15 +511,21 @@ go back to the application and start again. When you may not connect the
 application, the page says why, for example that an administrator disabled
 your access for it, and offers only the way back to the application.
 
-**Account > Applications** lists the applications that are connected for
-you, with their access level, status, when each last connected and was last
-used, and how many unrevoked, unexpired Broker tokens and application keys each
-currently holds. Application tokens and keys are kept out of your individual
-**Tokens** and **Keys** lists. An application your operator no longer registers is shown as
-**Application unavailable**, without an access level, and obtains nothing.
-Choose **Remove** to end an application's access at once: every token and key it holds
-for you stops working, and it must ask for your approval again. The same list
-and removal are available to a `user_manage` client through the
+**Account > Applications** lists the applications connected for you, with
+their access levels, last connection, last use, and counts of unrevoked,
+unexpired Broker tokens and application keys. Application credentials stay
+out of the individual **Tokens** and **Keys** lists. An application your
+operator no longer registers is shown as **Application unavailable**.
+
+An installed application's row shows each sign-in with its creation time,
+last use, recorded MCP address and registered client address when present.
+A **Lapsed** sign-in can no longer renew. It stays listed while any of its
+Broker tokens are unexpired and unrevoked. To stop just one sign-in, choose
+**Remove** next to it and confirm. Its refresh token and Broker tokens end, and your other
+sign-ins keep working. Removing the last one disconnects the application.
+To disconnect every sign-in at once, choose **Remove** on the application row.
+The application must ask for approval again after a disconnect. A
+`user_manage` client can list or disconnect an entire application through the
 [application access routes](applications.md#managing-access).
 
 An administrator can make your access for one application read-only, disable

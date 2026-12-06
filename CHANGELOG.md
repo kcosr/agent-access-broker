@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
-- **Application sign-ins require managed-store migration `042_application_grants`.**
+- **Listed MCP application sign-in requires managed-store migration `042_application_grants`.**
   Listed installed applications obtain Broker tokens without a client
   secret. Each sign-in creates a grant with rotating refresh tokens and a
   60-second retry window. Each access holds up to 64 grants, and each grant
@@ -22,16 +22,21 @@ All notable changes to this project are documented in this file.
   Authorization redirects carry the issuer in `iss` and authorization
   requests accept up to 16 KiB of query parameters. Consent reads add
   `clientType`, optional `clientId` and `returnTo` for installed applications.
+  The approval page shows where the browser will return. People and
+  administrators can view and remove individual installed-application
+  sign-ins in the portal. Access responses add `clientType` and `grants`,
+  and the admin CLI adds `application-access grants delete`. Removing the
+  last sign-in disconnects the application and preserves administrator restrictions.
   Token and revocation requests without an `Authorization` header can now
   return 400. Audit records include `applications.token.attempted`
   before an installed application's exchange or refresh (503 if unavailable),
-  grant IDs and per-grant token eviction on issuance, grant revocation and
-  eviction, reuse refusals that end the affected grant, client addresses
-  on issuance and decisions when present, and the `client_changed`
-  reconciliation reason.
-  Back up before startup with `auto_migrate = true`. Existing confidential
-  refresh tokens and credentials remain usable after migration. Rollback requires the matching
-  pre-migration database and executable. See [application access](docs/applications.md),
+  retries and token eviction on issuance, and grant IDs on removal,
+  revocation, eviction and reuse. Reconciliation records `client_changed`
+  when the registered client changes.
+  Back up before startup with `auto_migrate = true` and upgrade the Broker,
+  CLI and portal together. Existing confidential refresh tokens and credentials
+  remain usable after migration. Rollback requires the matching pre-migration
+  database and executable. See [application access](docs/applications.md),
   [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application),
   [HTTP API](docs/http-api.md#application-access) and
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).

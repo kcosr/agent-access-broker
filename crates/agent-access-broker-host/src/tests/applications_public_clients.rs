@@ -6,6 +6,8 @@ use agent_access_core::{ApplicationClientType, BackendRegistry, ConfigError, Pro
 use chrono::SecondsFormat;
 use rusqlite::{Connection, params};
 
+#[path = "applications_grant_management.rs"]
+mod grant_management;
 #[path = "applications_installed_lifecycle.rs"]
 mod installed_lifecycle;
 #[path = "application_lapse_tests.rs"]
@@ -1151,12 +1153,14 @@ async fn installed_grants_for_the_aggregate_and_two_service_addresses_coexist() 
     }
     let mut minted = Vec::new();
     let mut grant_ids = BTreeSet::new();
+    let mut grants = Vec::new();
     for (code, stored_resource) in approved {
         let (status, token) = exchange(&apps, EDITOR, &code, VERIFIER, &[]).await;
         assert_eq!(status, StatusCode::OK, "{token}");
         let grant = issued_grant(&apps, &token);
-        assert!(grant_ids.insert(grant.id));
+        assert!(grant_ids.insert(grant.id.clone()));
         assert_eq!(grant.resource.as_deref(), Some(stored_resource));
+        grants.push(grant);
         minted.push(token);
     }
     let access = apps.admin_access().await;
@@ -1164,7 +1168,14 @@ async fn installed_grants_for_the_aggregate_and_two_service_addresses_coexist() 
     assert_eq!(access[0]["liveTokenCount"], 3);
     assert_eq!(access[0]["version"], 1);
     assert_eq!(access[0]["connected"], true);
-    assert!(access[0].get("grants").is_none());
+    let personal = grant_management::personal_access(&apps).await;
+    for entry in [&access[0], &personal[0]] {
+        assert_eq!(entry["clientType"], "public");
+        assert_eq!(entry["grants"].as_array().unwrap().len(), 3);
+        for grant in &grants {
+            grant_management::assert_listed_grant(entry, grant, false, 1);
+        }
+    }
     for token in &minted {
         assert_eq!(apps.invoke(credential(token)).await, StatusCode::OK);
         for (path, actions) in [

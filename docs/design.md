@@ -1671,10 +1671,10 @@ secrets into each runtime generation beside the trusted callers
   stays as it is until the code is redeemed. A refused approval rolls back,
   leaving the request for the return to the application. The read supplies the
   current registration's access key type IDs and display names in configured
-  order. Consent shows those types and that an administrator can change them;
-  eligibility and username standing do not gate approval. For installed
-  applications the read also provides the client type, return host and kind,
-  and the client address when present. Browser returns to a client carry `iss`.
+  order. Confidential consent shows those types and explains that an
+  administrator can change them. Eligibility and username standing do not
+  gate approval. Installed consent shows the return host, whether it is local,
+  and the registered client address when present. Browser returns carry `iss`.
 - **Minting.** The token route authenticates Basic for a request with any
   `Authorization` header. Otherwise it validates the form and resolves the
   installed client before inspecting the grant. Code exchange and refresh
@@ -1697,9 +1697,10 @@ secrets into each runtime generation beside the trusted callers
 - **Rotation.** An installed application's refresh token has a fixed
   handle and rotating secret. The transaction classifies the token before
   checking whether the grant can mint. A successful refresh using the
-  current token retires it and changes the secret. For 60 seconds the latest
-  retired token can decrypt the stored current secret and recover the same
-  refresh token in another mint. Earlier tokens retired within 60 seconds
+  current token retires it and changes the secret. For 60 seconds, presenting
+  the latest retired token lets the Broker decrypt the current secret using
+  that token and the Broker's token hash key. The retry returns the same
+  current refresh token in another mint. Earlier tokens retired within 60 seconds
   fail with `invalid_grant` and leave the grant in place. Other tokens with
   the handle of that client's live grant are reuse. The transaction ends the
   grant with its Broker tokens and the refusal records the affected grant.
@@ -1736,7 +1737,10 @@ secrets into each runtime generation beside the trusted callers
   `revokedTokens` result and audit count includes keys. Startup has published
   nothing, so it stops instead of serving when the step fails.
 - **Restrictions outlive consent.** A person's disconnect ends every grant
-  on the access. A confidential client's refresh-token revocation disconnects
+  on the access. Single-sign-in removal through the personal browser route or
+  administrator route ends that grant and its live credentials in the same
+  transaction. Ending the last counted grant through those routes disconnects
+  the access and cancels outstanding codes. A confidential client's refresh-token revocation disconnects
   the access only when the revoked grant is its last. An installed
   application revokes its own grant by refresh-token handle, or a single
   Broker token by its grant link. Revoking or ending the installed grant

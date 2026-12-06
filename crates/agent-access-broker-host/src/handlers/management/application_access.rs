@@ -2,6 +2,7 @@
 //! request and decision, the person's own list, and per-principal
 //! administration. None of the personal routes is gated by self-service.
 use super::admin::deserialize_present;
+use super::audit_actions::{ADMIN_APPLICATION_GRANTS_DELETE, APPLICATIONS_GRANTS_REMOVE};
 use super::common::*;
 use super::identity_access::{
     IdentityMutationOutcome, committed_identity_mutation, invalid_input, parse_body,
@@ -33,6 +34,7 @@ struct AccessResponse {
     access: ApplicationAccessRecord,
     application_name: Option<String>,
     application_available: bool,
+    client_type: Option<ApplicationClientType>,
     connect: Option<ApplicationConnectLevel>,
     effective_read_only: bool,
 }
@@ -43,9 +45,24 @@ fn response(
 ) -> AccessResponse {
     let application = applications.get(&access.application_id);
     let connect = application.map(|application| application.connect());
+    let client_type = application
+        .map(|application| application.client_type())
+        .or_else(|| {
+            let rotates = access.grants.first()?.rotates;
+            access
+                .grants
+                .iter()
+                .all(|grant| grant.rotates == rotates)
+                .then_some(if rotates {
+                    ApplicationClientType::Public
+                } else {
+                    ApplicationClientType::Confidential
+                })
+        });
     AccessResponse {
         application_name: application.map(|application| application.display_name().to_string()),
         application_available: application.is_some(),
+        client_type,
         effective_read_only: access.read_only || connect == Some(ApplicationConnectLevel::ReadOnly),
         connect,
         access,
@@ -84,13 +101,13 @@ struct PatchBody {
     expected_version: i64,
 }
 
-/// The context of a consent route: a signed-in browser session. Bearer
-/// tokens cannot consent.
-async fn consent_context(
+/// Account actions that require a signed-in browser session.
+async fn browser_account_context(
     state: &AppState,
     remote: SocketAddr,
     headers: &HeaderMap,
     operation: &str,
+    message: &str,
 ) -> Result<ManagementContext, Box<Response>> {
     let context =
         management_context(state, remote, headers, operation, ManagementAccess::Account).await?;
@@ -101,13 +118,29 @@ async fn consent_context(
                 StatusCode::FORBIDDEN,
                 operation,
                 ReasonCode::ManagementDenied,
-                "application authorization requires a signed-in browser session",
+                message,
                 None,
             )
             .await,
         ));
     }
     Ok(context)
+}
+
+async fn consent_context(
+    state: &AppState,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    operation: &str,
+) -> Result<ManagementContext, Box<Response>> {
+    browser_account_context(
+        state,
+        remote,
+        headers,
+        operation,
+        "application authorization requires a signed-in browser session",
+    )
+    .await
 }
 
 async fn hasher_unavailable(context: &ManagementContext, operation: &str) -> Response {
@@ -412,6 +445,41 @@ pub(crate) async fn remove_own(
     .await
 }
 
+pub(crate) async fn remove_own_grant(
+    State(state): State<AppState>,
+    Path((access, grant)): Path<(String, String)>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let operation = APPLICATIONS_GRANTS_REMOVE;
+    let context = match browser_account_context(
+        &state,
+        remote,
+        &headers,
+        operation,
+        "removing a sign-in requires a signed-in browser session",
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return *response,
+    };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[
+            Id::CanonicalUuid("accessId", &access),
+            Id::CanonicalUuid("grantId", &grant),
+        ],
+    )
+    .await
+    {
+        return *response;
+    }
+    let principal = context.identity.principal.clone();
+    remove_grant(state, context, operation, principal, access, grant).await
+}
+
 pub(crate) async fn admin_list(
     State(state): State<AppState>,
     Path(principal): Path<String>,
@@ -568,6 +636,74 @@ pub(crate) async fn admin_delete(
             store.remove_application_access(&principal, &access, expected_version, &actor)?;
         let completion = json!({"principal": removed.principal_id, "accessId": removed.access_id,
             "applicationId": removed.application_id, "before": settings(&removed), "after": null});
+        Ok((json!({"removed": true}), completion))
+    })
+    .await
+}
+
+pub(crate) async fn admin_delete_grant(
+    State(state): State<AppState>,
+    Path((principal, access, grant)): Path<(String, String, String)>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let operation = ADMIN_APPLICATION_GRANTS_DELETE;
+    let context = match management_context(
+        &state,
+        remote,
+        &headers,
+        operation,
+        ManagementAccess::AdminWrite,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return *response,
+    };
+    if let Err(response) = check_ids(
+        &context,
+        operation,
+        &[
+            Id::Principal(&principal),
+            Id::CanonicalUuid("accessId", &access),
+            Id::CanonicalUuid("grantId", &grant),
+        ],
+    )
+    .await
+    {
+        return *response;
+    }
+    remove_grant(state, context, operation, principal, access, grant).await
+}
+
+async fn remove_grant(
+    state: AppState,
+    context: ManagementContext,
+    operation: &'static str,
+    principal: String,
+    access: String,
+    grant: String,
+) -> Response {
+    // Preflight uses the canonical UUIDs. Completion adds the principal
+    // resolved by the store from the access it changed.
+    let target = Some(json!({"accessId": access, "grantId": grant}));
+    if let Err(response) =
+        management_write_audit_preflight(&context, operation, target.clone()).await
+    {
+        return *response;
+    }
+    let actor = context.identity.principal.clone();
+    committed_identity_mutation(state, context, operation, target, move |store| {
+        let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;
+        let completion = json!({
+            "principal": removed.access.principal_id,
+            "applicationId": removed.access.application_id,
+            "accessId": removed.access.access_id,
+            "grantId": grant,
+            "revokedTokens": removed.revoked_tokens,
+            "connected": !removed.disconnected,
+            "accessRemoved": removed.row_removed,
+        });
         Ok((json!({"removed": true}), completion))
     })
     .await

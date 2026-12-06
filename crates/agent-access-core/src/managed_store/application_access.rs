@@ -53,6 +53,35 @@ pub struct ApplicationAccessRecord {
     pub last_used_at: Option<String>,
     /// Unexpired, unrevoked Broker tokens and application keys minted through this access.
     pub live_token_count: u64,
+    /// The access's counting grants, as projected by management reads.
+    pub grants: Vec<ApplicationGrantRecord>,
+}
+
+/// A sign-in and the credentials that still count toward its live token total.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationGrantRecord {
+    pub grant_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    pub created_at: String,
+    pub last_used_at: String,
+    pub lapsed: bool,
+    pub live_token_count: u64,
+    /// The grant's original client type, for management of removed registrations.
+    #[serde(skip)]
+    pub rotates: bool,
+}
+
+/// The prior access and the committed effects of removing one grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationGrantRemoval {
+    pub access: ApplicationAccessRecord,
+    pub revoked_tokens: u64,
+    pub disconnected: bool,
+    pub row_removed: bool,
 }
 
 /// A change to an application access's settings; absent fields keep their value.
@@ -452,6 +481,7 @@ fn access_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApplicationAcces
         updated_by: row.get(10)?,
         last_used_at: row.get(11)?,
         live_token_count: live.max(0) as u64,
+        grants: Vec::new(),
     })
 }
 
@@ -658,38 +688,57 @@ fn grant_has_live_broker_token(
     .map_err(sql_unavailable)
 }
 
-fn check_counting_grants(
+fn project_access_grants(
     conn: &Connection,
     access: &mut ApplicationAccessRecord,
     now: DateTime<Utc>,
     idle_ttls: &BTreeMap<String, u64>,
 ) -> Result<(), ManagedStoreError> {
-    let Some(ttl) = idle_ttls
-        .get(&access.application_id)
-        .copied()
-        .filter(|_| access.connected)
-    else {
+    if !access.connected {
         return Ok(());
-    };
+    }
+    let idle_ttl = idle_ttls.get(&access.application_id).copied();
     let current = normalized_timestamp(now);
     let mut grants = conn
-        .prepare_cached(&format!(
-            "SELECT g.rotates, g.last_used_at, {GRANT_HAS_LIVE_BROKER_TOKEN}
-             FROM application_grants g WHERE g.access_id = ?2"
-        ))
+        .prepare_cached(
+            "SELECT g.grant_id, g.rotates, g.client_id_url, g.resource, g.created_at, g.last_used_at,
+                (SELECT COUNT(*) FROM broker_tokens t WHERE t.application_grant_id = g.grant_id
+                   AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1)),
+                (SELECT COUNT(*) FROM access_keys k WHERE k.application_grant_id = g.grant_id
+                   AND k.origin = 'application' AND k.revoked_at IS NULL
+                   AND (k.expires_at IS NULL OR k.expires_at > ?1))
+             FROM application_grants g WHERE g.access_id = ?2
+             ORDER BY RTRIM(g.created_at, 'Z'), g.grant_id",
+        )
         .map_err(sql_unavailable)?;
     let mut rows = grants
         .query(params![current, access.access_id])
         .map_err(sql_unavailable)?;
     while let Some(row) = rows.next().map_err(sql_unavailable)? {
-        let rotates: bool = row.get(0).map_err(sql_unavailable)?;
-        let last_used_at: String = row.get(1).map_err(sql_unavailable)?;
-        let has_live_token: bool = row.get(2).map_err(sql_unavailable)?;
-        if !rotates || has_live_token || !rotating_grant_lapsed(&last_used_at, now, ttl)? {
-            return Ok(());
+        let rotates: bool = row.get(1).map_err(sql_unavailable)?;
+        let last_used_at: String = row.get(5).map_err(sql_unavailable)?;
+        let live_broker_tokens = row.get::<_, i64>(6).map_err(sql_unavailable)?.max(0) as u64;
+        let lapsed = if let (true, Some(ttl)) = (rotates, idle_ttl) {
+            rotating_grant_lapsed(&last_used_at, now, ttl)?
+        } else {
+            false
+        };
+        if lapsed && live_broker_tokens == 0 {
+            continue;
         }
+        let live_keys = row.get::<_, i64>(7).map_err(sql_unavailable)?.max(0) as u64;
+        access.grants.push(ApplicationGrantRecord {
+            grant_id: row.get(0).map_err(sql_unavailable)?,
+            rotates,
+            client_id: row.get(2).map_err(sql_unavailable)?,
+            resource: row.get(3).map_err(sql_unavailable)?,
+            created_at: row.get(4).map_err(sql_unavailable)?,
+            last_used_at,
+            lapsed,
+            live_token_count: live_broker_tokens + live_keys,
+        });
     }
-    access.connected = false;
+    access.connected = !access.grants.is_empty();
     Ok(())
 }
 
@@ -1238,7 +1287,7 @@ impl ManagedStore {
             )?
         };
         for access in &mut records {
-            check_counting_grants(&tx, access, now, &self.application_idle_ttls)?;
+            project_access_grants(&tx, access, now, &self.application_idle_ttls)?;
         }
         tx.commit().map_err(sql_unavailable)?;
         Ok(records)
@@ -1275,7 +1324,7 @@ impl ManagedStore {
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
         let mut before = access_for_principal(&tx, principal, access_id, &now)?;
-        check_counting_grants(&tx, &mut before, observed_at, &self.application_idle_ttls)?;
+        project_access_grants(&tx, &mut before, observed_at, &self.application_idle_ttls)?;
         if before.version != expected_version {
             return Err(ManagedStoreError::VersionConflict);
         }
@@ -1308,7 +1357,7 @@ impl ManagedStore {
             }
         }
         let mut after = access_for_principal(&tx, principal, access_id, &now)?;
-        check_counting_grants(&tx, &mut after, observed_at, &self.application_idle_ttls)?;
+        project_access_grants(&tx, &mut after, observed_at, &self.application_idle_ttls)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok((before, after))
     }
@@ -1335,13 +1384,59 @@ impl ManagedStore {
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
         let mut previous = access_for_principal(&tx, principal, access_id, &now)?;
-        check_counting_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
+        project_access_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
         if !previous.connected {
             return Err(ManagedStoreError::ApplicationAccessNotFound);
         }
         let (_, row_removed) = disconnect_access(&tx, &previous, actor, &now)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok((previous, row_removed))
+    }
+
+    /// Ends an owned grant with its live credentials. Ending the last
+    /// counting grant disconnects the access and cancels its pending codes.
+    pub fn remove_application_grant(
+        &self,
+        principal: &str,
+        access_id: &str,
+        grant_id: &str,
+        actor: &str,
+    ) -> Result<ApplicationGrantRemoval, ManagedStoreError> {
+        validate_principal_id(principal)?;
+        validate_canonical_uuid(access_id, "application access ID")?;
+        validate_canonical_uuid(grant_id, "application grant ID")?;
+        validate_actor(actor)?;
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        let observed_at = Utc::now();
+        let now = normalized_timestamp(observed_at);
+        let mut access = access_for_principal(&tx, principal, access_id, &now)?;
+        let owns_grant: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM application_grants WHERE grant_id = ?1 AND access_id = ?2)",
+                params![grant_id, access_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_unavailable)?;
+        if !owns_grant {
+            return Err(ManagedStoreError::ApplicationAccessNotFound);
+        }
+        project_access_grants(&tx, &mut access, observed_at, &self.application_idle_ttls)?;
+        let disconnected = !access.grants.iter().any(|grant| grant.grant_id != grant_id);
+        let (revoked_tokens, row_removed) = if disconnected {
+            disconnect_access(&tx, &access, actor, &now)?
+        } else {
+            (end_grant(&tx, grant_id, actor, &now)?, false)
+        };
+        tx.commit().map_err(sql_unavailable)?;
+        Ok(ApplicationGrantRemoval {
+            access,
+            revoked_tokens,
+            disconnected,
+            row_removed,
+        })
     }
 
     /// An administrator removes the access, whatever its settings, with its
@@ -1367,7 +1462,7 @@ impl ManagedStore {
             .map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal)?;
         let mut previous = access_for_principal(&tx, principal, access_id, &now)?;
-        check_counting_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
+        project_access_grants(&tx, &mut previous, observed_at, &self.application_idle_ttls)?;
         if expected_version != previous.version {
             return Err(ManagedStoreError::VersionConflict);
         }

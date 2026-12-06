@@ -146,14 +146,19 @@ authorization server and its endpoints through the 401 challenge. See
 2. The Broker validates the request, stores it for 10 minutes and redirects
    the browser to the portal page `/ui/authorize/<request-id>`. A person who
    is not signed in signs in first and returns to that page.
-3. The page names the application, level and configured access key types,
-   states that an administrator can change the types, and offers **Approve** and
-   **Cancel**. A person who may not connect is told why and can only return to
+3. The page shows the application, level and signed-in account, and offers
+   **Approve** and **Cancel**. For a confidential client it lists configured
+   access key types and explains that an administrator can change them. For
+   an installed application it shows the return host, whether the return is
+   to a program on this computer, and the registered client address when
+   present. A person who may not connect is told why and can only return to
    the application.
 4. The Broker returns the browser to the application's redirect URI with
    `iss` and either a one-use code or `error=access_denied`. The code is
    valid for 60 seconds for a confidential client and five minutes for an
-   installed application.
+   installed application. If the installed client asks for the return address
+   from a browser on another machine, copy the full address back into that
+   client within those five minutes.
 5. The application exchanges the code and PKCE verifier for a Broker token
    and a refresh token. A confidential client authenticates with its secret.
    An installed application supplies its client ID.
@@ -552,6 +557,7 @@ indicates a client configuration problem.
 | Event | Broker tokens | Access keys |
 | --- | --- | --- |
 | Disconnect or removal of the access | All live tokens for the access end in the same transaction | All live keys for the access end in the same transaction |
+| Person or administrator removes one sign-in | Tokens of the removed grant end | Keys of the removed grant end |
 | Confidential client's code exchange | Tokens from every prior grant on the access end | Keys from every prior grant on the access end |
 | Confidential client's refresh-token revocation | Tokens of the revoked grant end | Keys of the revoked grant end |
 | Installed application's refresh-token revocation or reuse | Tokens of the affected grant end | — |
@@ -575,13 +581,16 @@ A removed or non-connecting registration yields `no_access_key_type`.
 
 ## Managing access
 
-A person sees and removes their own application access in the portal or with
-a `user_manage` token; neither needs self-service:
+A person manages their own connected applications in **Account > Applications**
+independently of self-service. The list and whole-access removal also accept a
+`user_manage` token. Removing one sign-in requires a browser session and CSRF
+protection.
 
 | Method and route | Result |
 | --- | --- |
 | `GET /v1/applications/access` | `{access: [...]}` |
 | `DELETE /v1/applications/access/{accessId}` | `{removed: true}` |
+| `DELETE /v1/applications/access/{accessId}/grants/{grantId}` | `{removed: true}` |
 
 Administrators manage a person's access, and auditors read it:
 
@@ -589,8 +598,17 @@ Administrators manage a person's access, and auditors read it:
 agent-access admin principals application-access list alice
 agent-access admin principals application-access update alice ACCESS_ID --read-only true --expected-version 1
 agent-access admin principals application-access update alice ACCESS_ID --enabled false --expected-version 2
+agent-access admin principals application-access grants delete alice ACCESS_ID GRANT_ID
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
+
+The portal shows installed applications' sign-ins in the person's **Account**
+and the administrator's **Access paths**. Each sign-in shows when it was
+created and last used, the recorded MCP address and registered client address
+when present, and whether it has **Lapsed**. Choose **Remove** next to a
+sign-in and confirm to end it. Applications with confidential clients keep
+their access-wide controls in the portal. Both kinds of client expose their
+grants in the JSON list. See [access and grant fields](http-api.md#application-access).
 
 **Enabled** and **Read-only** only narrow what the application's level allows.
 A disabled access cannot be refreshed or connected again until an
@@ -598,12 +616,17 @@ administrator enables it. Every actual settings change advances `version` once
 and ends the access's live Broker tokens. Its keys end only when the update
 disables the access. A change that alters nothing writes nothing.
 
-A person's disconnect ends every grant on the access. A confidential
-client's refresh-token revocation ends that grant and disconnects the
-access only if it was the last grant. An installed application's revocation
-or refresh-token reuse ends only the affected grant and preserves the
-access settings and outstanding codes, including when it ends the last
-grant. Disconnect preserves an administrator's restrictions:
+Removing one sign-in ends its refresh token, Broker tokens and any keys in
+the same transaction. The removal needs no `expectedVersion`. Removing the
+last sign-in disconnects the application and cancels outstanding codes. A
+whole-access removal ends every stored grant, including lapsed grants that
+are absent from the list. A confidential client's refresh-token revocation
+also disconnects the application if it ends the last grant. An installed
+application's own revocation or refresh-token reuse preserves outstanding
+codes and access settings, including when it ends the last grant.
+
+A disconnect by the person or by single-grant removal preserves an
+administrator's restrictions.
 
 - the access leaves the person's list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
@@ -691,7 +714,9 @@ request receives the same 404 before any return to the client.
 | `applications.token.revoked` | A revocation that ended a credential or grant. Refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
+| `applications.grants.remove` | A person removes one sign-in. Preflight records the validated `accessId` and `grantId`. Completion adds the store-resolved `principal` and `applicationId`, `revokedTokens`, `connected` and `accessRemoved`. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
+| `admin.principals.application_access.grants.delete` | An administrator removes one sign-in. The administrator is the actor. Preflight and completion record the same fields as personal single-sign-in removal. |
 
 Records name the application ID when known and use `clientId` for a validated
 client address. Client secrets, codes, PKCE verifiers, authorization request

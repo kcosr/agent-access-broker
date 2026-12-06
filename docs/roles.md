@@ -284,6 +284,11 @@ routes, the global policy export, manager-assignment listing, or
 `visibility=all` runtime specs; use an authorized `admin` bearer or browser
 session for those administrative reads. Admins may also write policy with a
 `user_manage` bearer.
+Listing and disconnecting an entire application access are account management
+and available independently of self-service. Removing one of your own
+sign-ins uses a browser session with CSRF protection. Administrators may
+remove another person's sign-in, and auditors may list it. See
+[application access](http-api.md#application-access).
 `agent_invoke` tokens and forwarded identities cannot manage the broker.
 Configured classless operator/recovery identities retain their existing explicit
 configuration boundaries.

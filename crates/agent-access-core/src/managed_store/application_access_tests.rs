@@ -1280,6 +1280,83 @@ fn only_access(store: &ManagedStore, who: &str) -> ApplicationAccessRecord {
 }
 
 #[test]
+fn removing_the_last_counting_grant_also_ends_hidden_grants_and_pending_codes() {
+    let (_temp, store) = fixture();
+    let store = store.with_application_idle_ttls(BTreeMap::from([(APP.into(), 3600)]));
+    let public = ApplicationRegistration {
+        client_type: ApplicationClientType::Public,
+        ..registration(false)
+    };
+    let sign_in = || {
+        let approved = approve_as(&store, "alice", &public, &parameters());
+        mint(
+            &store,
+            Some(&public),
+            code_grant(approved.code.as_deref().unwrap()),
+        )
+        .unwrap()
+    };
+    let hidden = sign_in();
+    let current = sign_in();
+    let restricted = set_settings(&store, &current.access, None, Some(true));
+    let outstanding = approve_as(&store, "alice", &public, &parameters());
+    let current = mint(
+        &store,
+        Some(&public),
+        ApplicationGrant::RotatingRefreshToken {
+            refresh_token: current.refresh_token.as_deref().unwrap(),
+            resource_valid: true,
+        },
+    )
+    .unwrap();
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE application_grants SET created_at = '2000-01-01T00:00:00Z',
+         last_used_at = '2000-01-01T00:00:00Z' WHERE grant_id = ?1",
+            [&hidden.grant_id],
+        )
+        .unwrap();
+
+    let before = only_access(&store, "alice");
+    let [visible] = before.grants.as_slice() else {
+        panic!("expected only the counting grant");
+    };
+    assert_eq!(visible.grant_id, current.grant_id);
+    let removed = store
+        .remove_application_grant("alice", &before.access_id, &current.grant_id, "alice")
+        .unwrap();
+    assert_eq!(removed.access, before);
+    assert!(removed.disconnected && !removed.row_removed);
+    assert_eq!(removed.revoked_tokens, 1);
+    assert!(matches!(
+        resolves(&store, &current.token),
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+
+    let remaining = only_access(&store, "alice");
+    assert_eq!(remaining.access_id, restricted.access_id);
+    assert_eq!(remaining.version, restricted.version);
+    assert!(remaining.read_only && !remaining.connected && remaining.grants.is_empty());
+    let pending_rows = {
+        let conn = store.connection.lock().unwrap();
+        ["application_grants", "application_authorization_codes"]
+            .map(|table| count_table(&conn, table).unwrap())
+    };
+    assert_eq!(pending_rows, [0, 0]);
+    assert_eq!(
+        refusal(mint(
+            &store,
+            Some(&public),
+            code_grant(outstanding.code.as_deref().unwrap()),
+        )),
+        ApplicationGrantRefusal::GrantInvalid
+    );
+}
+
+#[test]
 fn disconnecting_never_lifts_an_administrator_restriction() {
     let (_temp, store) = fixture();
     // Read-only: the person removes their access and approves again.

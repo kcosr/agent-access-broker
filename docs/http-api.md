@@ -4316,11 +4316,11 @@ for its active checks and unavailable outcomes.
 
 ### Personal routes
 
-A browser session or a `user_manage` Broker token; **not** gated by
-self-service, and never an `agent_invoke` or classless credential. The catalog
-lists them with `account_management` access while applications are registered.
-Cookie-authenticated writes need the CSRF header. Responses use the management
-envelope.
+The routes are available independently of self-service. A browser session or
+`user_manage` token can list or remove an entire application access. Consent
+and single-sign-in removal require a signed-in browser session. The catalog
+lists the routes with `account_management` access. Cookie-authenticated
+writes need the CSRF header. Responses use the management envelope.
 
 | Method | Route | Operation | Body / result |
 | --- | --- | --- | --- |
@@ -4328,6 +4328,7 @@ envelope.
 | POST | `/v1/applications/authorizations/{requestId}/decision` | `applications.authorizations.decide` | `{"decision":"approve","principalId":"alice"}` or `{"decision":"cancel","principalId":"alice"}`; `{decision, redirectTo}` |
 | GET | `/v1/applications/access` | `applications.access.list` | `{access: [...]}`, connected applications only |
 | DELETE | `/v1/applications/access/{accessId}` | `applications.access.remove` | `{removed: true}` |
+| DELETE | `/v1/applications/access/{accessId}/grants/{grantId}` | `applications.grants.remove` | `{removed: true}` |
 
 `accessKeyTypes` is the current registered list of `{id, displayName}` in
 configured order, including types for which the person is ineligible.
@@ -4367,12 +4368,31 @@ writes, audit preflight and completion, and unaudited successful reads.
 | GET | `/application-access` | `{access: [...]}` |
 | PATCH | `/application-access/{accessId}` | `{"enabled":false,"readOnly":true,"expectedVersion":1}`; current access |
 | DELETE | `/application-access/{accessId}?expectedVersion=2` | Version-checked removal; `{removed: true}` |
+| DELETE | `/application-access/{accessId}/grants/{grantId}` | `{removed: true}` |
 
 An access is `{accessId, principalId, applicationId, applicationName,
-applicationAvailable, connect, enabled, readOnly, effectiveReadOnly, version,
+applicationAvailable, clientType, grants, connect, enabled, readOnly, effectiveReadOnly, version,
 connected, createdAt, connectedAt, updatedAt, updatedBy, lastUsedAt,
 liveTokenCount}`. `applicationName` and `connect` are null and
 `applicationAvailable` is false while the application is not registered.
+`clientType` is the registration's `public` or `confidential` type. For an
+unavailable application it comes from the listed grants when they all agree,
+and is null when the grants cannot determine the type.
+
+Personal and administrative lists use the same `grants` shape.
+
+| Grant field | Meaning |
+| --- | --- |
+| `grantId` | UUID for this sign-in. |
+| `clientId` | Optional registered client address associated with the sign-in. |
+| `resource` | Optional MCP address named at authorization, with its query removed. |
+| `createdAt`, `lastUsedAt` | Creation and last successful exchange or renewal times. |
+| `lapsed` | True when the installed application's sign-in can no longer renew due to the current idle limit and still has a live Broker token. |
+| `liveTokenCount` | Unexpired, unrevoked Broker tokens and application keys minted by this grant. |
+
+An exchanged confidential access lists its grant using the same shape. A
+lapsed grant with no live Broker tokens is omitted.
+
 `effectiveReadOnly` is true when the application's level is `read_only` or the
 access is read-only. `connected` is true while a grant counts for the access.
 An installed application's grant lapses after the current `refresh_idle_ttl`
@@ -4405,7 +4425,7 @@ redeemed and after a disconnect.
 
 Personal removal applies to connected access without a version check. Other
 access IDs return 404 `application_access_not_found`. Removal ends all grants
-and live credentials. A restricted access stays in the administrator's
+and live credentials, including grants omitted from the list. A restricted access stays in the administrator's
 list with `connected: false` and keeps its ID, settings and version for the
 next approval. Unrestricted access is deleted. Confidential refresh-token
 revocation ends its grant and that grant's Broker tokens and keys. If it was
@@ -4414,6 +4434,32 @@ the last grant, the access disconnects under the same retention rules.
 connecting or disconnecting. The
 personal removal's audit target carries `after: null` when the access was
 deleted and its kept settings otherwise.
+
+### Remove one sign-in
+
+Both grant-removal routes are in the runtime catalog and OpenAPI. The
+personal route is browser-only with CSRF and may remove only the signed-in
+person's own sign-ins. An authenticated `user_manage` bearer alone is
+refused with 403 `management_denied` on that route. The administrative
+route requires administrator write access. Auditors can list sign-ins.
+Neither removal takes an `expectedVersion`.
+Use canonical lowercase UUIDs for `accessId` and `grantId`. An invalid ID
+returns 400 `input_invalid` without echoing the value. An unknown access or
+grant, or a grant belonging to a different person or access, returns 404
+`application_access_not_found`.
+
+Removal ends the grant's refresh token, Broker tokens and application keys
+in one transaction. Removing the last counted grant disconnects the access
+and cancels outstanding codes. A restricted access retains its ID, settings
+and version. An unrestricted access is deleted. Successful calls return
+`{removed: true}` in the management envelope.
+
+Audit preflight and completion use `applications.grants.remove` or
+`admin.principals.application_access.grants.delete`, with the signed-in
+person or administrator as actor. The preflight names the validated
+`accessId` and `grantId`. Completion also records the store-resolved
+`principal` and `applicationId`, `revokedTokens`, `connected` and
+`accessRemoved`.
 
 ## Access key resolution
 

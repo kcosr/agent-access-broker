@@ -398,24 +398,31 @@ self-service nor permission to issue tokens.
 2. Read **Connect _application_?**: check the application's name, the **Access
    level** (**Read-only** or **Read and write**, set by an administrator) and
    **Signed in as**. Choose **Use a different account** if the account is not
-   yours. Review **Access key types**: the application can use those types
-   when your account is eligible, and an administrator can change them.
+   yours. For an installed application, check **Browser returns** and the
+   **Client address** if shown. Approve only a sign-in you started in a
+   program you trust. If the page lists **Access key types**, the application
+   can use those types when your account is eligible, and an administrator
+   can change them.
 3. Choose **Approve**, or **Cancel** to decline. Either returns you to the
    application.
-4. To review or end the access later, open the account menu, choose **Account
-   settings** and find **Applications**. Choose **Remove** on the application's
-   row and confirm **Remove application**.
+4. To review or end access later, open **Account settings > Applications**.
+   An installed application's sign-ins show their creation and last-use times,
+   live token counts, addresses when recorded and a **Lapsed** badge when
+   renewal is no longer possible. Choose **Remove** beside one sign-in and
+   confirm **Remove sign-in** to end just its credentials. Choose **Remove**
+   on the application row and confirm **Remove application** to disconnect
+   the whole application.
 
 Expected result: after **Approve**, the application continues without asking
 you for a token. Once it has finished connecting, normally within moments,
 **Account > Applications** lists it as **Connected** with its access level,
 last use and count of live Broker tokens and application keys; until then the
 list is unchanged, and an application you had already connected keeps working.
-After **Remove**, its
-tokens and keys stop working at once and it must ask for your approval again. Removing
-does not lift an administrator's restriction: the confirmation says so when
-there is one, and approving again gives the same read-only level, or is
-refused while an administrator has your access disabled.
+Removing the last sign-in also disconnects the application. It must ask for
+approval again, and administrator restrictions still apply. Read-only access
+stays read-only, and a disabled access cannot be approved until an
+administrator enables it. For the MCP setup and browser copy-back steps, see
+[Sign in from an MCP client](../end-user-guide.md#sign-in-from-an-mcp-client).
 
 ## 10. Issue and revoke an access key
 

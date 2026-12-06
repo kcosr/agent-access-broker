@@ -319,15 +319,19 @@ look for the authorization server at the MCP origin. See
    `resource`. The person signs in through the portal and approves.
 4. The client checks the browser return's `iss` against the issuer and
    exchanges the code and verifier for a Broker token and a refresh token.
-   It sends the Broker token with every MCP request. After renewal, using
-   the new token on the old session returns 404 with an instruction to
-   initialize again. Start a new session with the new token.
+   If your browser is on another machine and the client prompts you for the
+   return address, paste the full address from the browser back into that
+   client within five minutes of approval.
+5. The client sends the Broker token with every MCP request. After renewal,
+   using the new token on the old session returns 404 with an instruction
+   to initialize again. Start a new session with the new token.
 
 Approving a sign-in for a service address creates its own grant. A service
 address selects the tools the connection shows. The application's
 `allowed_services` and the person's service grants limit where its token can
-act. See
-[registered applications](applications.md).
+act. In **Account > Applications**, use the recorded MCP address to find
+the sign-in you want. Its **Remove** button ends that sign-in's credentials.
+See [managing sign-ins](applications.md#managing-access).
 
 #### Protected resource metadata
 

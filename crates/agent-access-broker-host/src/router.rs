@@ -200,6 +200,10 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
             "/v1/applications/access/{access}",
             delete(application_access::remove_own),
         )
+        .route(
+            "/v1/applications/access/{access}/grants/{grant}",
+            delete(application_access::remove_own_grant),
+        )
         .route("/ui", get(portal_index))
         .route("/ui/{*path}", get(portal_asset))
         .route("/v1/me", get(me))
@@ -307,6 +311,10 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
         .route(
             "/v1/admin/principals/{principal}/application-access/{access}",
             patch(application_access::admin_patch).delete(application_access::admin_delete),
+        )
+        .route(
+            "/v1/admin/principals/{principal}/application-access/{access}/grants/{grant}",
+            delete(application_access::admin_delete_grant),
         )
         .route("/v1/admin/store/status", get(admin_store_status))
         .route("/v1/admin/config/status", get(admin_config_status))

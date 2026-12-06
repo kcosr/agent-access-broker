@@ -195,14 +195,14 @@ and [changelog](CHANGELOG.md) when changing a deployment.
 | [Configuration](docs/configuration.md) | Broker and client settings, defaults, and validation |
 | [CLI](docs/cli.md) | Commands, discovery, input/output, and exit codes |
 | [HTTP API](docs/http-api.md) | Routes, responses, and management API |
-| [MCP](docs/mcp.md) | Local and HTTP connections, discovery, transfers, and sessions |
+| [MCP](docs/mcp.md) | Local and HTTP connections, [sign-in](docs/mcp.md#sign-in-with-a-listed-application), discovery, transfers, and sessions |
 | [Architecture](docs/design.md) | Components, crate layout, and request lifecycle |
 | [Provider SDK](docs/provider-sdk.md) | Writing native integrations |
 | [Downstream assembly](docs/downstream-assembly.md) | Building a custom Broker distribution |
 | [Database](docs/database.md) | Storage, encryption, migrations, and keys |
 | [Providers](docs/providers.md) | Provider capabilities and individual contracts |
 | [OAuth](docs/oauth.md) | Delegated connections to upstream services |
-| [Applications](docs/applications.md) | Client applications that obtain Broker tokens and access keys with user approval |
+| [Applications](docs/applications.md) | Register clients, approve access, and manage individual sign-ins |
 | [Access keys](docs/http-api.md#access-key-resolution) | Keys for a resolving service: usernames, key types, and the resolution route |
 | [Testing](docs/testing.md) | Offline suites and optional live-provider checks |
 | [Release readiness](docs/release-readiness.md) | Qualification, packaging, and deployment acceptance |

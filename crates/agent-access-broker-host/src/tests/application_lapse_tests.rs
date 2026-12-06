@@ -1,7 +1,7 @@
 //! Installed grants that have crossed their refresh idle deadline.
 use super::*;
 
-fn age_grant(apps: &Apps, grant_id: &str) {
+pub(super) fn age_grant(apps: &Apps, grant_id: &str) {
     assert_eq!(
         store_connection(apps)
             .execute(
@@ -14,7 +14,7 @@ fn age_grant(apps: &Apps, grant_id: &str) {
     );
 }
 
-fn expire_broker_token(apps: &Apps, minted: &Value, days_ago: i64) {
+pub(super) fn expire_broker_token(apps: &Apps, minted: &Value, days_ago: i64) {
     assert_eq!(
         store_connection(apps)
             .execute(

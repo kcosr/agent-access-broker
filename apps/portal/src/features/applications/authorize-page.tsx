@@ -265,6 +265,15 @@ export function ConsentCard({
 }) {
   const name = request.applicationName;
   const busy = pending !== null || leaving;
+  const installed = request.clientType === "public";
+  const returnTo = request.returnTo;
+  const returnDetails = [
+    installed && returnTo ? {
+      label: "Browser returns",
+      value: returnTo.kind === "local" ? `To a program on this computer (${returnTo.host})` : returnTo.host
+    } : null,
+    installed && request.clientId ? { label: "Client address", value: <span className="wb-num break-all">{request.clientId}</span> } : null
+  ];
   const signedInAs = { label: "Signed in as", value: <SignedInAs principal={request.principal} session={session} /> };
   return (
     <>
@@ -291,25 +300,35 @@ export function ConsentCard({
                   </>
                 )
               },
-              {
+              ...returnDetails,
+              !installed ? {
                 label: "Access key types",
                 value: request.accessKeyTypes.length
                   ? request.accessKeyTypes.map((kind) => `${kind.displayName} (${kind.id})`).join(", ")
                   : "None"
-              },
+              } : null,
               signedInAs,
               { label: "Request expires", value: <Time value={request.expiresAt} format="time" /> }
             ]}
           />
-          <p className="pt-prose">Its access keys can use these types when your account is eligible. An administrator can change the types.</p>
-          <p className="pt-prose">An administrator sets the access level; you cannot change it here. You can remove the application at any time under Applications in your account settings.</p>
+          {installed ? (
+            <p className="pt-prose">An administrator sets this access level. You can remove this sign-in under Applications in your account settings.</p>
+          ) : (
+            <>
+              <p className="pt-prose">Its access keys can use these types when your account is eligible. An administrator can change the types.</p>
+              <p className="pt-prose">An administrator sets the access level; you cannot change it here. You can remove the application at any time under Applications in your account settings.</p>
+            </>
+          )}
         </>
       ) : (
         <>
           <Banner tone="warning">{applicationDenialMessage(denial)}</Banner>
-          <KeyValue items={[{ label: "Application", value: name }, signedInAs]} />
+          <KeyValue items={[{ label: "Application", value: name }, ...returnDetails, signedInAs]} />
         </>
       )}
+      {installed ? (
+        <p className="pt-prose">Approve only if you started this sign-in yourself, in a program you trust, and do not pass the address the browser shows next to anyone else.</p>
+      ) : null}
       <FormError error={error} />
       {leaving ? (
         <p className="pt-prose" role="status">

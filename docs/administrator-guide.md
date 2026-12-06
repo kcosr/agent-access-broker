@@ -349,10 +349,13 @@ UID 0 and the Broker’s own UID are always refused.
 
 When the operator has registered [applications](applications.md), a person can
 approve one in their browser, and the application then obtains short-lived
-Broker tokens and access keys for that person. Approving needs neither self-service nor
-permission to issue tokens, because the person never holds the tokens. The
-operator sets each application's level for everyone (`none`, `read_only` or
-`read_write`); you narrow or end one person's access. In the portal, open
+Broker tokens for that person. Confidential clients can also obtain access
+keys. Approving is independent of self-service and token issuance permission.
+The operator [lists installed applications](operator-guide.md#list-an-installed-application)
+and sets each application's level for everyone (`none`, `read_only` or
+`read_write`). Any program can present a public client ID. The registration's
+limits, the person's approval and their current service grants govern the
+resulting access. You can narrow or end one person's access. In the portal, open
 **Admin > Principals > the person > Overview**: each application is a row of
 the **Access paths** table under **Identity access**, with **Enabled**,
 **Read-only** and **Remove**
@@ -363,6 +366,7 @@ With the CLI:
 agent-access admin principals application-access list alice
 agent-access admin principals application-access update alice ACCESS_ID --read-only true --expected-version 1
 agent-access admin principals application-access update alice ACCESS_ID --enabled false --expected-version 2
+agent-access admin principals application-access grants delete alice ACCESS_ID GRANT_ID
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
 
@@ -373,23 +377,40 @@ agent-access admin principals application-access delete alice ACCESS_ID --expect
 - **Remove** (`delete` in the CLI) removes the approval and its settings; the
   person may connect again later, unrestricted.
 
+An installed application's row lists its sign-ins with creation and last-use
+times, the recorded MCP address and a registered client address when present.
+Choose **Remove** next to a sign-in and confirm to end only its refresh token
+and Broker tokens. The equivalent CLI command uses the access ID and grant ID
+from `list`. Removing the last sign-in disconnects the application and cancels
+outstanding codes. A restricted access keeps its settings and ID. The
+application row's **Remove** deletes the whole access and its restrictions.
+
+An installed application can hold 64 sign-ins per person's access and 16
+live Broker tokens per sign-in. A new sign-in at its limit ends the least
+recently used sign-in. Another mint at the token limit ends that sign-in's
+oldest live Broker token. A sign-in past its idle lifetime is **Lapsed** and
+can no longer refresh. It stays listed while any of its Broker tokens are
+live. See [application limits and retention](applications.md#limits-and-retention).
+
 Every actual settings change ends the application's live Broker tokens for
 that person. Disabling or removing the access also ends its keys; a read-only
 change preserves keys, and forwarded Broker requests use the current setting.
 Pausing the person's identity access stops keys and forwarded-key access while
-paused, without affecting application Broker tokens. A person can remove their own access under
-**Account > Applications**, with or without self-service, and the application
-can end it, but neither lifts your restriction: a disabled or read-only access
-stays in this list as not connected, and approving again reuses it with the
-same settings. A first approval is also listed as not connected until the
+paused, without affecting application Broker tokens. A person can remove
+their sign-ins or disconnect the application under **Account > Applications**,
+with or without self-service. A disconnected restricted access stays here
+with its settings, and approving again reuses them. A first approval is also
+listed as not connected until the
 application finishes connecting. The list counts unrevoked, unexpired Broker
 tokens and application keys; neither kind is listed in the person's individual
 token or key lists. The count can be zero while the application stays connected,
 for example after all its tokens and keys expire. An
-access whose application is no longer registered is shown as unavailable,
-without a level, and mints nothing. Auditors can read the list. An
-application's tokens act within the person's grants, so review application
-access together with those grants.
+access whose application is no longer registered is shown as unavailable
+and cannot mint. Startup and reload reconcile credentials with current
+registrations. A change of client type or registered client address ends the
+affected credentials and requires a new sign-in. Auditors can read the list.
+Review application access together with the person's service grants. See
+[application operations](operator-guide.md#application-operations).
 
 ## Usernames and access keys
 

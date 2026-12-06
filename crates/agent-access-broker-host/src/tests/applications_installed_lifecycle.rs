@@ -5,7 +5,7 @@ const REVOKE_PATH: &str = "/v1/applications/revoke";
 const INTROSPECT_PATH: &str = "/v1/applications/introspect";
 const OTHER_RESOURCE: &str = "https://outside.example/mcp";
 
-async fn refresh(
+pub(super) async fn refresh(
     apps: &Apps,
     client_id: &str,
     token: &str,

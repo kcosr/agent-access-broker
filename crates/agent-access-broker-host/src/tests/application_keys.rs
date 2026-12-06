@@ -168,6 +168,58 @@ async fn personal_and_admin_access_counts_sum_live_broker_tokens_and_application
 }
 
 #[tokio::test]
+async fn removing_a_confidential_sign_in_revokes_its_application_key_as_well() {
+    let apps = key_apps().await;
+    let connected = apps.connect().await;
+    let refresh = connected["refresh_token"].as_str().unwrap();
+    let (status, minted) = mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    let key = minted["access_token"].as_str().unwrap();
+    assert_eq!(introspect(&apps, key).await["active"], true);
+
+    let admin = apps.admin_access().await;
+    let access = &admin[0];
+    assert_eq!(access["clientType"], "confidential");
+    assert_eq!(access["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(access["grants"][0]["liveTokenCount"], 2);
+    let access_id = access["accessId"].as_str().unwrap();
+    let grant_id = access["grants"][0]["grantId"].as_str().unwrap();
+    let response = apps
+        .fixture
+        .browser_request(
+            Method::DELETE,
+            &format!("/v1/applications/access/{access_id}/grants/{grant_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["result"],
+        json!({"removed": true})
+    );
+
+    assert_eq!(introspect(&apps, key).await, json!({"active": false}));
+    let key_revoked = rusqlite::Connection::open(&apps.fixture.store_path)
+        .unwrap()
+        .query_row(
+            "SELECT revoked_at IS NOT NULL FROM access_keys WHERE application_grant_id = ?1",
+            [grant_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(key_revoked);
+    assert_eq!(
+        apps.invoke(connected["access_token"].as_str().unwrap())
+            .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        apps.refresh(refresh).await,
+        (StatusCode::BAD_REQUEST, json!({"error":"invalid_grant"}))
+    );
+}
+
+#[tokio::test]
 async fn resource_form_checks_precede_refresh_validity_and_use_fixed_protocol_errors() {
     let apps = key_apps().await;
     let code = apps.approve().await;

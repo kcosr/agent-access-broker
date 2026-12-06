@@ -843,12 +843,16 @@ export const brokerApi = {
     managementRequest<{ access: ApplicationAccess[] }>("/v1/applications/access", { cache: "no-store" }, session).then((result) => result.access),
   removeApplicationAccess: (session: Session, accessId: string) =>
     managementRequest<{ removed: true }>(`/v1/applications/access/${enc(accessId)}`, { method: "DELETE" }, session),
+  removeApplicationGrant: (session: Session, accessId: string, grantId: string) =>
+    managementRequest<{ removed: true }>(`/v1/applications/access/${enc(accessId)}/grants/${enc(grantId)}`, { method: "DELETE" }, session),
   adminApplicationAccess: (session: Session, principalId: string) =>
     managementRequest<{ access: ApplicationAccess[] }>(`/v1/admin/principals/${enc(principalId)}/application-access`, { cache: "no-store" }, session).then((result) => result.access),
   adminUpdateApplicationAccess: (session: Session, principalId: string, accessId: string, body: IdentityPathSettings & { expectedVersion: number }) =>
     managementRequest<ApplicationAccess>(`/v1/admin/principals/${enc(principalId)}/application-access/${enc(accessId)}`, { method: "PATCH", body: JSON.stringify(body) }, session),
   adminRemoveApplicationAccess: (session: Session, principalId: string, accessId: string, expectedVersion: number) =>
     managementRequest<{ removed: true }>(`/v1/admin/principals/${enc(principalId)}/application-access/${enc(accessId)}?expectedVersion=${expectedVersion}`, { method: "DELETE" }, session),
+  adminRemoveApplicationGrant: (session: Session, principalId: string, accessId: string, grantId: string) =>
+    managementRequest<{ removed: true }>(`/v1/admin/principals/${enc(principalId)}/application-access/${enc(accessId)}/grants/${enc(grantId)}`, { method: "DELETE" }, session),
   // A person's own access keys: browser session only, not gated by self-service.
   accessKeyOptions: (session: Session) =>
     managementRequest<AccessKeyOptions>("/v1/access-keys/options", { cache: "no-store" }, session),
