@@ -157,9 +157,9 @@ address is removed.
    Broker token.
 
 An existing sign-in keeps working while a new code awaits exchange.
-Exchanging a confidential client's code replaces its prior confidential grant
-and ends that grant's credentials and every other outstanding code for that
-access. Exchanging an installed application's code adds a grant alongside
+Exchanging a confidential client's code replaces every prior grant on the
+access, ends their credentials and cancels its other outstanding codes.
+Exchanging an installed application's code adds a grant alongside
 the others. At 64 grants on that access, the exchange ends the least
 recently used grant and its Broker tokens in the same transaction. This
 is ordered by earliest last use, earliest creation, then lowest grant ID.
@@ -318,9 +318,11 @@ Errors use RFC 6749 section 5.2 JSON, `{"error": "..."}`.
 | 503 | `temporarily_unavailable` | Rate limited, a reload in progress, the store unavailable, or the access already holds 256 live Broker tokens. Retry later; a `Retry-After` header is passed through when the Broker has one. |
 | 500, 503 | `server_error` | An internal failure, including an unavailable audit log. Retry later. |
 
-The store consumes a code on its first presentation after request
-validation, including when a client binding or PKCE check refuses
-the exchange. An installed application's exchange requires a successful
+After request validation, the store consumes a code on its first presentation
+by the client to which it was issued. A wrong return address or PKCE verifier
+from that client still spends the code. Presentation by another client
+returns `invalid_grant` and leaves the code available to its owner.
+An installed application's exchange requires a successful
 attempt audit before the store work. If it fails, the endpoint returns
 503 `server_error` and the same code remains available.
 
@@ -402,9 +404,9 @@ authentication and the form field `token`. The answer is 200 for known and
 unknown tokens.
 
 - A Broker token or access key minted through this application: that credential ends.
-- The refresh token: the person's consent for this application ends, with the
-  refresh token and every Broker token and access key minted through it. The person approves again
-  to reconnect.
+- A refresh token: its grant ends with the Broker tokens and access keys
+  minted by that grant. When it was the last grant, the access disconnects
+  under the same retention rules as a person's disconnect. See [managing access](#managing-access).
 
 An unknown token or one minted through another client has no effect. Repeating
 a revocation is safe; revocation is final. `token_type_hint` is ignored.
@@ -475,7 +477,8 @@ indicates a client configuration problem.
 | Event | Broker tokens | Access keys |
 | --- | --- | --- |
 | Disconnect or removal of the access | All live tokens for the access end in the same transaction | All live keys for the access end in the same transaction |
-| Confidential client's code exchange or refresh-token revocation | Earlier grant's tokens end | Earlier grant's keys end |
+| Confidential client's code exchange | Tokens from every prior grant on the access end | Keys from every prior grant on the access end |
+| Refresh-token revocation | Tokens of the revoked grant end | Keys of the revoked grant end |
 | Installed application's exchange at the grant limit | Least recently used grant's tokens end | — |
 | Access disabled by an administrator | Ended | Ended |
 | Registration removed or set to `none` | Ended by reconciliation | Ended by reconciliation; current lookup also refuses them |
@@ -518,12 +521,12 @@ administrator enables it. Every actual settings change advances `version` once
 and ends the access's live Broker tokens. Its keys end only when the update
 disables the access. A change that alters nothing writes nothing.
 
-A person can disconnect an application. A confidential client can also
-disconnect by revoking its refresh token. Disconnect preserves an
+A person's disconnect ends every grant on the access. A confidential
+client's refresh-token revocation ends that grant and disconnects the
+access only if it was the last grant. Disconnect preserves an
 administrator's restrictions:
 
-- every grant on the access and its live credentials end. The access leaves
-  the person's list, which holds only connected applications;
+- the access leaves the person's list, which holds only connected applications;
 - an access that is enabled and not read-only is deleted;
 - an access that is disabled or read-only is kept, disconnected, with its
   settings and its ID. The administrator's list still shows it, with
@@ -605,7 +608,7 @@ request receives the same 404 before any return to the client.
 | `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. Keys carry the application origin, access ID and key ID. |
 | `applications.authorize.refused` | A refused authorization request, with the application ID when the request named a registration. |
 | `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. |
-| `applications.token.revoked` | A revocation that ended a token or a consent. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
+| `applications.token.revoked` | A revocation that ended a credential or grant. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |

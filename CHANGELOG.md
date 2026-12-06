@@ -10,10 +10,17 @@ All notable changes to this project are documented in this file.
   Listed installed applications exchange a browser approval for a Broker
   token without a client secret, with a separate grant per sign-in.
   Authorization redirects carry the issuer in `iss` and authorization
-  requests accept up to 16 KiB of query parameters. Back up before startup
-  with `auto_migrate = true`. Existing confidential refresh tokens and
-  credentials remain usable after migration. Rollback requires the matching
-  pre-migration database and executable. See [application access](docs/applications.md) and
+  requests accept up to 16 KiB of query parameters. Consent reads add
+  `clientType`, optional `clientId` and `returnTo` for installed applications,
+  and token requests without an `Authorization` header can now return 400.
+  Audit records include `applications.token.attempted` before an installed
+  application's exchange (503 if unavailable), grant IDs on issuance,
+  client addresses on issuance and decisions when present, `grant_limit_eviction`
+  revocations and the `client_changed` reconciliation reason.
+  Back up before startup with `auto_migrate = true`. Existing confidential
+  refresh tokens and credentials remain usable after migration. Rollback requires the matching
+  pre-migration database and executable. See [application access](docs/applications.md),
+  [HTTP API](docs/http-api.md#application-access) and
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
 
 - **Gateway supplemental-action and compound scalar projection contracts.**

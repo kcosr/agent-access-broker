@@ -3121,8 +3121,8 @@ Applications require managed identity authority, `[managed_store]`,
 the authorization server), and `management.enabled = true`.
 
 A client address is at most 512 bytes and must be an HTTPS URL with a DNS
-host, a path besides `/`, and no credentials or fragment. It must be
-written exactly as the URL parser serializes it. Use lowercase host
+host without a trailing dot, a path besides `/`, and no credentials or
+fragment. It must be written exactly as the URL parser serializes it. Use lowercase host
 characters and omit the default port. The address must differ from every
 other registration's client address and have a different origin from
 `browser_auth.public_origin` and `[mcp].public_url`. The Broker uses the

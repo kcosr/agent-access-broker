@@ -225,9 +225,9 @@ fn accepts_redirect_uri(
 }
 
 fn is_dns_name(host: &str) -> bool {
-    let name = host.strip_suffix('.').unwrap_or(host);
-    name.len() <= 253
-        && name.split('.').all(|label| {
+    // A trailing dot would change the URL origin, so reject empty labels.
+    host.len() <= 253
+        && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')

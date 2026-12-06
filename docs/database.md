@@ -384,10 +384,11 @@ The access is connected while it has a row in `application_grants`. Each grant
 has a UUIDv4, a refresh-token hash keyed the same way as Broker tokens, and
 creation and last-use timestamps. Confidential refresh checks the grant's
 last use against its idle lifetime. The confidential code exchange replaces
-the prior confidential grant and ends its credentials and other outstanding codes in one
-transaction. The installed application's code exchange adds a grant. At the
-64-grant limit the transaction deletes the oldest by last use, then creation,
-then grant ID, and revokes its Broker tokens. A new grant's last use is its
+every prior grant on the access and ends their credentials and other
+outstanding codes in one transaction. The installed application's code
+exchange adds a grant. At the 64-grant limit the transaction deletes the
+oldest by last use, then creation, then grant ID, and revokes its Broker
+tokens. A new grant's last use is its
 creation time. An installed grant records a separately keyed hash of the
 refresh-token handle, its client address when present, and the MCP resource
 named at authorization without its query. Each exchange updates
@@ -428,10 +429,12 @@ The trigger `application_access_tokens_on_principal_disable`
 revokes a person's application-minted Broker tokens whenever their status becomes
 `disabled`, on every path that changes it.
 
-Disconnect, confidential code exchange, confidential refresh-token revocation, access
-disable and removal end both kinds transactionally, before an access row is
-deleted. A read-only change ends Broker tokens only. Principal disable and
-identity-access pause make keys inactive without revoking them. Forwarded key
+Disconnect, confidential code exchange, access disable and removal end both
+kinds transactionally, before an access row is deleted. Refresh-token revocation
+ends the credentials minted by that grant and applies disconnect retention
+when it was the last grant. A read-only change ends Broker tokens only.
+Principal disable and identity-access pause make keys inactive without
+revoking them. Forwarded key
 admission uses a read-only fingerprint lookup and rechecks complete active
 state and current limits when comparing its private proof after waits; it
 never writes usage and adds no membership renewal beyond the fingerprint path's.

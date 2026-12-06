@@ -412,10 +412,11 @@ the secret while retaining the committed row; never retry issuance automatically
 (`[applications.<id>]`, `applications_config.rs`,
 `managed_store/application_access.rs`, migrations `037`, `041` and `042`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
-Both client types use authorization code with PKCE S256. Confidential clients
-use `client_secret_basic`, non-rotating refresh tokens, revocation and
-introspection. Installed applications are listed public clients and identify
-themselves in the token form. With any `Authorization` header, authenticate as
+The confidential client's wire contract is fixed, including metadata,
+authorization code with PKCE S256, `client_secret_basic`, non-rotating refresh
+tokens, revocation and introspection. Installed applications are listed public
+clients. They use PKCE S256 and identify themselves in the token form.
+With any `Authorization` header, authenticate as
 a confidential client before looking at the form. Without a header, validate
 the form and resolve the installed client before looking at any code or token.
 Installed refresh requests answer `invalid_grant` after identification.
@@ -443,7 +444,9 @@ never authenticate a Broker principal or caller directly.
 Use one client-ID resolver for authorization and for checking pending
 requests and codes under the current registration. Bind both rows to the
 client ID, application and client type. The read, decision and exchange
-recheck the registered return URI. Confidential clients match it exactly.
+recheck the registered return URI. Bind code consumption to the requesting
+client before checking its verifier and return address. Confidential clients
+match the return URI exactly.
 Installed clients allow any port only on a matching local HTTP address.
 The optional exchange `redirect_uri` for installed clients matches the
 request's exact URI, including its port. Append the issuer as `iss` to
@@ -458,8 +461,8 @@ scope within the parameter cap and the token answer gives `scope: "broker"`.
 Approval and mint recheck the application's level, the access and the
 person's standing in their transaction. Approval issues a code and creates a
 disconnected placeholder on first use. A confidential client's code lasts
-60 seconds and redemption replaces its prior grant, revoking earlier
-credentials and cancelling other outstanding codes. A confidential refresh
+60 seconds and redemption replaces every prior grant on its access, revoking
+their credentials and cancelling other outstanding codes. A confidential refresh
 checks the grant's idle deadline in the mint transaction. An installed
 application's code lasts five minutes and redemption adds a grant. The
 65th grant ends the least recently used grant and its Broker tokens in the
@@ -475,16 +478,17 @@ before the store work for an installed application's code exchange.
 A failed attempt audit leaves the code unspent and grants intact. A failed
 completion audit keeps the committed row and withholds the secret. Never
 retry a mint automatically. Audit every client identification failure and
-request refusal with a fixed reason. Record grant IDs on issuance and
-eviction, and use the validated client address on decision and issuance
-records when present.
+request refusal with a fixed reason and no supplied value. Record grant IDs
+on issuance and eviction, and use the validated client address on decision
+and issuance records when present.
 
 A settings change, administrator removal, disconnect or principal disable
 ends the access's live Broker tokens in the same transaction;
 every actual settings change advances `version` once and a no-op writes nothing.
 Disconnect, administrator disable and removal also end the access's live
-keys in that transaction, before any
-access row is removed. A read-only setting change leaves keys intact. Disabling
+keys in that transaction, before any access row is removed. Refresh-token
+revocation ends the grant's Broker tokens and keys in the same transaction.
+A read-only setting change leaves keys intact. Disabling
 a person or pausing their identity access makes their keys inactive, reversibly,
 without revoking them; identity-access pause still does not affect Broker tokens.
 Startup and every reload end the live tokens the current registration would no
@@ -544,8 +548,8 @@ Validate configuration at startup and candidate reload. The confidential
 `access_key_types` has zero to sixteen distinct configured IDs. Omit it
 and `client_secret_ref` for public clients. `client_id_url` is public-only
 and distinct across registrations. Require a canonical HTTPS address with
-a DNS host and a non-root path, off the portal and MCP origins. A public
-registration with an address accepts that client ID alone. Reject
+a DNS host without a trailing dot and a non-root path, off the portal and
+MCP origins. A public registration with an address accepts that client ID alone. Reject
 application IDs starting with `aab_`. A rejected reload retains the
 previous registration. Key mint ignores `self_service`, stores the application
 ID as its name and no type links, and fixes expiry at the minimum of the
@@ -575,8 +579,8 @@ are never accepted as caller credentials. Store only keyed hashes of codes and
 refresh tokens and the hash of a request ID. Keep them, refresh-token
 handles, verifiers, `state` and client secrets out of logs, audit, errors
 and `Debug`. An unknown client or unmatched return address gets an error
-page. Show the supplied client address as escaped plain text only after
-validating its form. Audit approval, denial, every mint, refusal, revocation and
+page, never a redirect. Show the supplied client address as escaped plain text
+only after validating its form. Audit approval, denial, every mint, refusal, revocation and
 administrator change with the application ID. Never name a specific client
 product in code, tests or docs.
 

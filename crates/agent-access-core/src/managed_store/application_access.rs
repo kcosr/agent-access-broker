@@ -907,8 +907,8 @@ impl ManagedStore {
     /// token. `registration` is the application's current registration, or
     /// `None` when it is not registered; every condition is checked again in
     /// this transaction, including that a code's redirect URI is still
-    /// registered. A code is consumed by its first presentation, whatever the
-    /// outcome.
+    /// registered. The client that owns a code spends it on its first
+    /// presentation, whatever the outcome.
     pub fn mint_application_token(
         &self,
         hasher: &BrokerTokenHasher,
@@ -939,7 +939,7 @@ impl ManagedStore {
             grant,
             now,
         )?;
-        // A refusal still commits the code's consumption and retention.
+        // A refusal still commits retention and any code consumption.
         tx.commit().map_err(sql_unavailable)?;
         Ok(outcome)
     }
@@ -1437,9 +1437,6 @@ struct MintConfig<'a> {
 
 struct ConsumedCode {
     access_id: String,
-    application_id: String,
-    client_id: String,
-    client_type: String,
     redirect_uri: String,
     code_challenge: String,
     resource: Option<String>,
@@ -1448,23 +1445,27 @@ struct ConsumedCode {
 fn consume_code(
     conn: &Connection,
     code_hash: &str,
+    registration: &ApplicationRegistration,
     now: &str,
 ) -> Result<Option<ConsumedCode>, ManagedStoreError> {
     conn.query_row(
         "UPDATE application_authorization_codes SET consumed_at = ?2
          WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
-         RETURNING access_id, application_id, client_id, client_type, redirect_uri,
-                   code_challenge, resource",
-        params![code_hash, now],
+           AND application_id = ?3 AND client_id = ?4 AND client_type = ?5
+         RETURNING access_id, redirect_uri, code_challenge, resource",
+        params![
+            code_hash,
+            now,
+            registration.application_id,
+            registration.client_id(),
+            registration.client_type.as_str(),
+        ],
         |row| {
             Ok(ConsumedCode {
                 access_id: row.get(0)?,
-                application_id: row.get(1)?,
-                client_id: row.get(2)?,
-                client_type: row.get(3)?,
-                redirect_uri: row.get(4)?,
-                code_challenge: row.get(5)?,
-                resource: row.get(6)?,
+                redirect_uri: row.get(1)?,
+                code_challenge: row.get(2)?,
+                resource: row.get(3)?,
             })
         },
     )
@@ -1498,18 +1499,8 @@ fn exchange_for_grant(
                 [&access.access_id],
             )
             .map_err(sql_unavailable)?;
-            let previous: Option<String> = conn
-                .query_row(
-                    "SELECT grant_id FROM application_grants WHERE access_id = ?1 AND rotates = 0",
-                    [&access.access_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_unavailable)?;
-            let replaced = previous
-                .map(|grant| end_grant(conn, &grant, &access.principal_id, &current))
-                .transpose()?
-                .unwrap_or(0);
+            let replaced =
+                end_access_grants(conn, &access.access_id, &access.principal_id, &current)?;
             (
                 generate_application_secret(REFRESH_TOKEN_PREFIX),
                 None,
@@ -1618,22 +1609,20 @@ fn mint_tx(
             if !valid_application_secret(AUTHORIZATION_CODE_PREFIX, code) {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             }
-            let Some(code) = consume_code(tx, &hasher.hash(code)?, &current)? else {
+            let Some(registration) = registration else {
+                return refused(ApplicationGrantRefusal::GrantInvalid, None);
+            };
+            let Some(code) = consume_code(tx, &hasher.hash(code)?, registration, &current)? else {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             };
             let access = access_by(tx, "a.access_id", &code.access_id, &current)?;
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
             let redirect_mismatch = match redirect_uri {
                 Some(redirect_uri) => redirect_uri != code.redirect_uri,
-                None => code.client_type != ApplicationClientType::Public.as_str(),
+                None => registration.client_type != ApplicationClientType::Public,
             };
-            if code.application_id != application_id
-                || redirect_mismatch
-                || registration.is_some_and(|registration| {
-                    registration.client_id() != code.client_id
-                        || registration.client_type.as_str() != code.client_type
-                        || !registration.accepts_redirect_uri(&code.redirect_uri)
-                })
+            if redirect_mismatch
+                || !registration.accepts_redirect_uri(&code.redirect_uri)
                 || !valid_code_verifier(code_verifier)
                 || !constant_time_eq(computed.as_bytes(), code.code_challenge.as_bytes())
             {

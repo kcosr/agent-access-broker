@@ -4302,9 +4302,9 @@ of the read's envelope; a decision sent by another account's session answers
 409 `version_conflict` and changes nothing. The decision's audit target uses
 `{principal, applicationId, decision, accessId}` and includes `clientId`
 when the client has a registered address. An approval issues the code.
-The exchange replaces the grant for a confidential client and adds a
-grant for an installed application. Any return sent to the client includes
-the authorization server's issuer as `iss`.
+The exchange replaces every prior grant on the access for a confidential
+client and adds a grant for an installed application. Any return sent to
+the client includes the authorization server's issuer as `iss`.
 
 ### Administration
 
@@ -4351,8 +4351,10 @@ access IDs return 404 `application_access_not_found`. Removal ends all grants
 and live credentials. A restricted access stays in the administrator's
 list with `connected: false` and keeps its ID, settings and version for the
 next approval. Unrestricted access is deleted. Confidential refresh-token
-revocation follows the same rule. `version` advances only for
-Enabled and Read-only changes, never for connecting or disconnecting. The
+revocation ends its grant and that grant's Broker tokens and keys. If it was
+the last grant, the access disconnects under the same retention rules.
+`version` advances only for Enabled and Read-only changes, never for
+connecting or disconnecting. The
 personal removal's audit target carries `after: null` when the access was
 deleted and its kept settings otherwise.
 

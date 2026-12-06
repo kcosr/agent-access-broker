@@ -1678,7 +1678,7 @@ secrets into each runtime generation beside the trusted callers
   `Authorization` header. Otherwise it validates the form and resolves the
   installed client before inspecting the grant. Code exchange and confidential
   refresh run in an immediate transaction. A confidential exchange replaces
-  the previous grant, ends its credentials and cancels the access's other
+  every prior grant on the access, ends their credentials and cancels its other
   outstanding codes. An installed application adds one grant per exchange, evicts
   the least recently used grant at 64, and keeps the other grants and codes.
   Each installed grant records the authorization resource without its query
@@ -1704,9 +1704,10 @@ secrets into each runtime generation beside the trusted callers
   types.
 - **Ending tokens.** Every actual access-settings change revokes its live
   Broker tokens; it ends keys only when disabling the access. Removal,
-  disconnect, confidential re-approval and confidential refresh-token revocation end both kinds
-  transactionally. A database trigger ends Broker tokens when the person is
-  disabled; keys become inactive while disabled or identity access is paused,
+  disconnect and confidential code exchange end both credential kinds across the
+  access. Refresh-token revocation ends that grant's Broker tokens and keys
+  in the same transaction. A database trigger ends Broker tokens when the
+  person is disabled; keys become inactive while disabled or identity access is paused,
   without revocation. Startup and each reload, once its generation is published
   and can no longer be rejected, revoke the live Broker tokens the generation's registrations would no
   longer mint, so an operator's narrowing never waits for token expiry. The
@@ -1722,8 +1723,9 @@ secrets into each runtime generation beside the trusted callers
   evaluation stops invalid keys even if reconciliation fails. The
   `revokedTokens` result and audit count includes keys. Startup has published
   nothing, so it stops instead of serving when the step fails.
-- **Restrictions outlive consent.** A person's disconnect or a confidential
-  client's refresh-token revocation ends every grant on the access.
+- **Restrictions outlive consent.** A person's disconnect ends every grant
+  on the access. A confidential client's refresh-token revocation disconnects
+  the access only when the revoked grant is its last.
   A disabled or read-only access stays available
   for the next approval, and only an administrator can delete it. The
   settings version does not move for connecting or disconnecting.

@@ -989,8 +989,11 @@ fn installed_applications_validate_fields_and_client_addresses() {
         "https://bad_host.example/oauth/client.json",
         "https://127.0.0.1/oauth/client.json",
         "https://[::1]/oauth/client.json",
+        "https://editor.example./oauth/client.json",
         "https://broker.example.test/oauth/client.json",
+        "https://broker.example.test./oauth/client.json",
         "https://tools.example.test/oauth/client.json",
+        "https://tools.example.test./oauth/client.json",
         &too_long,
     ] {
         invalid(

@@ -15,8 +15,12 @@ const V6_RETURN: &str = "http://[::1]:62/ipv6-callback";
 const LOCALHOST_RETURN: &str = "http://localhost:8/local-callback";
 const HTTPS_RETURN: &str = "https://maker.example/oauth/callback?keep=1";
 const ISSUER: &str = "http://localhost";
+const PORTAL_ORIGIN: &str = "https://portal.example.test";
 const MCP_RESOURCE: &str = "https://broker.example.test/mcp";
+const DOTTED_PORTAL_CLIENT: &str = "https://portal.example.test./oauth/client.json";
+const DOTTED_MCP_CLIENT: &str = "https://broker.example.test./oauth/client.json";
 const TOKEN_PATH: &str = "/v1/applications/token";
+const WRONG_VERIFIER: &str = "alternate-test-verifier-alternate-test-verifier-0123";
 
 fn installed_application(client_id_url: Option<&str>) -> ApplicationConfig {
     ApplicationConfig {
@@ -467,6 +471,9 @@ async fn installed_return_addresses_ignore_only_the_local_port() {
 #[tokio::test]
 async fn authorization_names_only_a_well_formed_unrecognized_client_address() {
     let apps = installed_apps().await;
+    let mut config = apps.config.clone();
+    config.browser_auth.public_origin = Some(PORTAL_ORIGIN.into());
+    apps.fixture._broker.reload_config(&config).await;
     let unknown = "https://other.example/oauth/client.json";
     for (client_id, named) in [
         (unknown, Some(unknown)),
@@ -474,6 +481,8 @@ async fn authorization_names_only_a_well_formed_unrecognized_client_address() {
         ("https://MALFORMED.example/client.json", None),
         ("https://malformed.example/", None),
         ("https://malformed.example/<tag>", None),
+        (DOTTED_PORTAL_CLIENT, None),
+        (DOTTED_MCP_CLIENT, None),
     ] {
         let response = apps.get(&authorize_uri(client_id, PORT_RETURN, &[])).await;
         assert_no_redirect(&response);
@@ -778,26 +787,56 @@ async fn installed_codes_bind_the_client_verifier_and_exact_return_address_for_f
     );
     let wrong_verifier = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
     assert_eq!(
-        exchange(
-            &apps,
-            EDITOR,
-            &wrong_verifier,
-            "alternate-test-verifier-alternate-test-verifier-0123",
-            &[],
-        )
-        .await,
+        exchange(&apps, EDITOR, &wrong_verifier, WRONG_VERIFIER, &[]).await,
         invalid_grant()
     );
-    let wrong_client = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-    assert_eq!(
-        exchange(&apps, CLIENT_ADDRESS, &wrong_client, VERIFIER, &[]).await,
-        invalid_grant()
-    );
+    for spent in [&wrong_port, &wrong_verifier] {
+        assert_eq!(
+            exchange(&apps, EDITOR, spent, VERIFIER, &[]).await,
+            invalid_grant()
+        );
+    }
     let no_return = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
     assert_eq!(
         exchange(&apps, EDITOR, &no_return, VERIFIER, &[]).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn another_client_cannot_spend_a_confidential_or_installed_authorization_code() {
+    let apps = installed_apps().await;
+    let confidential = apps.approve().await;
+    let installed = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
+
+    assert_eq!(
+        exchange(&apps, EDITOR, &confidential, WRONG_VERIFIER, &[]).await,
+        invalid_grant()
+    );
+    assert_eq!(
+        exchange(&apps, CLIENT_ADDRESS, &installed, VERIFIER, &[]).await,
+        invalid_grant()
+    );
+
+    let refusals: Vec<_> = read_audit_records(&apps.fixture.audit_path)
+        .into_iter()
+        .filter(|record| record["action"] == "applications.token.refused")
+        .collect();
+    assert_eq!(refusals.len(), 2);
+    for (record, requesting_application) in refusals.iter().zip([EDITOR, ASSISTANT]) {
+        let details = &record["providerAudit"]["application"];
+        assert_eq!(details["applicationId"], requesting_application);
+        assert_eq!(details["reason"], "grant_invalid");
+        assert!(details["accessId"].is_null());
+        assert_eq!(record["principal"], "anonymous");
+    }
+
+    let (status, minted) = apps.exchange(&confidential).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    assert!(minted.get("scope").is_none());
+    let (status, minted) = exchange(&apps, EDITOR, &installed, VERIFIER, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{minted}");
+    assert_eq!(minted["scope"], "broker");
 }
 
 fn padded_query(mut uri: String, length: usize) -> String {
@@ -1193,45 +1232,87 @@ fn seed_recent_grants(apps: &Apps, access_id: &str, number: usize) {
 #[tokio::test]
 async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_code() {
     let apps = installed_apps().await;
-    let mut tied = Vec::new();
-    for _ in 0..2 {
-        let token = sign_in(&apps, EDITOR, None).await;
-        tied.push((issued_grant(&apps, &token), token));
-    }
-    tied.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
-    let (oldest, old_token) = &tied[0];
-    let (other_old, other_old_token) = &tied[1];
-    let later = sign_in(&apps, EDITOR, None).await;
-    let later_grant = issued_grant(&apps, &later);
+    let higher_tied_id = sign_in(&apps, EDITOR, None).await;
+    let old_token = sign_in(&apps, EDITOR, None).await;
+    let created_later = sign_in(&apps, EDITOR, None).await;
+    let used_later = sign_in(&apps, EDITOR, None).await;
     let recently_created = sign_in(&apps, EDITOR, None).await;
     let recent_grant = issued_grant(&apps, &recently_created);
     assert_eq!(recent_grant.created_at, recent_grant.last_used_at);
-    seed_recent_grants(&apps, &oldest.access_id, 60);
+    seed_recent_grants(&apps, &recent_grant.access_id, 59);
 
-    let conn = store_connection(&apps);
-    let original_creation = utc_seconds(4);
-    let original_last_use = utc_seconds(2);
-    for grant in [oldest, other_old] {
+    let oldest_id = "00000000-0000-4000-8000-000000000003";
+    let least_recent_use = utc_seconds(2);
+    let tied_creation = utc_seconds(4);
+    let ordering = [
+        (
+            issued_grant(&apps, &higher_tied_id),
+            "00000000-0000-4000-8000-000000000004",
+            tied_creation.clone(),
+            least_recent_use.clone(),
+        ),
+        (
+            issued_grant(&apps, &old_token),
+            oldest_id,
+            tied_creation,
+            least_recent_use.clone(),
+        ),
+        (
+            issued_grant(&apps, &created_later),
+            "00000000-0000-4000-8000-000000000002",
+            utc_seconds(3),
+            least_recent_use,
+        ),
+        (
+            issued_grant(&apps, &used_later),
+            "00000000-0000-4000-8000-000000000001",
+            utc_seconds(5),
+            utc_seconds(1),
+        ),
+    ];
+
+    let mut conn = store_connection(&apps);
+    let fixture = conn.transaction().unwrap();
+    // Without the access index, the scan encounters the higher tied ID first.
+    // The eviction query must choose the lower ID independently of scan order.
+    fixture
+        .execute("DROP INDEX idx_application_grants_access", [])
+        .unwrap();
+    for (grant, id, created_at, last_used_at) in ordering {
         assert_eq!(
-            conn.execute(
-                "UPDATE application_grants SET last_used_at = ?1, created_at = ?2 WHERE grant_id = ?3",
-                params![original_last_use, original_creation, grant.id],
-            )
-            .unwrap(),
+            fixture
+                .execute(
+                    "UPDATE application_grants
+                     SET grant_id = ?2, created_at = ?3, last_used_at = ?4 WHERE grant_id = ?1",
+                    params![grant.id, id, created_at, last_used_at],
+                )
+                .unwrap(),
+            1
+        );
+        // Recreate the issued token row with the fixture's grant ID. Token
+        // linkage stays immutable for updates.
+        assert_eq!(
+            fixture
+                .execute(
+                    "INSERT OR REPLACE INTO broker_tokens
+                       (token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
+                        expires_at, revoked_at, revoked_by, last_used_at, created_by, paused_at,
+                        paused_by, application_access_id, application_grant_id)
+                     SELECT token_id, token_hash, principal_id, name, token_class, scopes_json, created_at,
+                            expires_at, revoked_at, revoked_by, last_used_at, created_by, paused_at,
+                            paused_by, application_access_id, ?2
+                     FROM broker_tokens WHERE application_grant_id = ?1",
+                    params![grant.id, id],
+                )
+                .unwrap(),
             1
         );
     }
-    assert_eq!(
-        conn.execute(
-            "UPDATE application_grants SET last_used_at = ?1, created_at = ?2 WHERE grant_id = ?3",
-            params![original_last_use, utc_seconds(3), later_grant.id],
-        )
-        .unwrap(),
-        1
-    );
+    fixture.commit().unwrap();
+
     let before = application_grant_ids(&apps, EDITOR);
     assert_eq!(before.len(), 64);
-    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 4);
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 5);
     let saved_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
     let candidate_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
     let audit = Connection::open(&apps.fixture.audit_path).unwrap();
@@ -1255,7 +1336,7 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
         .query_row(
             "SELECT revoked_at IS NULL FROM broker_tokens
              WHERE token_hash = ?1 AND application_grant_id = ?2",
-            params![token_hash(&apps, credential(old_token)), oldest.id],
+            params![token_hash(&apps, credential(&old_token)), oldest_id],
             |row| row.get::<_, bool>(0),
         )
         .unwrap();
@@ -1263,28 +1344,34 @@ async fn installed_exchange_audit_preflight_protects_the_lru_grant_and_unspent_c
     audit
         .execute_batch("DROP TRIGGER fail_new_grant_audit")
         .unwrap();
-    assert_eq!(apps.invoke(credential(old_token)).await, StatusCode::OK);
+    assert_eq!(apps.invoke(credential(&old_token)).await, StatusCode::OK);
 
     let (status, minted) = exchange(&apps, EDITOR, &candidate_code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{minted}");
     let new_grant = issued_grant(&apps, &minted);
     let mut after = before;
-    assert!(after.remove(&oldest.id));
+    assert!(after.remove(oldest_id));
     assert!(after.insert(new_grant.id.clone()));
     assert_eq!(application_grant_ids(&apps, EDITOR), after);
-    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 4);
+    assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 5);
     assert_eq!(
-        apps.invoke(credential(old_token)).await,
+        apps.invoke(credential(&old_token)).await,
         StatusCode::UNAUTHORIZED
     );
-    for survivor in [&minted, other_old_token, &later, &recently_created] {
+    for survivor in [
+        &minted,
+        &higher_tied_id,
+        &created_later,
+        &used_later,
+        &recently_created,
+    ] {
         assert_eq!(apps.invoke(credential(survivor)).await, StatusCode::OK);
     }
     let revocations = application_audit(&apps, "applications.token.revoked");
     assert_eq!(revocations.len(), 1);
     assert_eq!(revocations[0]["applicationId"], EDITOR);
     assert_eq!(revocations[0]["reason"], "grant_limit_eviction");
-    assert_eq!(revocations[0]["grantId"], oldest.id);
+    assert_eq!(revocations[0]["grantId"], oldest_id);
     assert_eq!(revocations[0]["revokedTokens"], 1);
     let events = read_audit_records(&apps.fixture.audit_path);
     let issue_index = events
@@ -1580,14 +1667,19 @@ fn invalid_registrations(base: &BrokerConfig) -> Vec<(&'static str, BrokerConfig
         .client_id_url = Some(CLIENT_ADDRESS.into());
     cases.push(("duplicate client address", duplicate, "client_id_url"));
 
-    let mut portal_origin = base.clone();
-    portal_origin.browser_auth.public_origin = Some("https://portal.example.test".into());
-    portal_origin
-        .applications
-        .get_mut(EDITOR)
-        .unwrap()
-        .client_id_url = Some("https://portal.example.test/client.json".into());
-    cases.push(("portal origin", portal_origin, "client_id_url"));
+    for (case, address) in [
+        ("portal origin", "https://portal.example.test/client.json"),
+        ("portal origin with trailing dot", DOTTED_PORTAL_CLIENT),
+    ] {
+        let mut portal_origin = base.clone();
+        portal_origin.browser_auth.public_origin = Some(PORTAL_ORIGIN.into());
+        portal_origin
+            .applications
+            .get_mut(EDITOR)
+            .unwrap()
+            .client_id_url = Some(address.into());
+        cases.push((case, portal_origin, "client_id_url"));
+    }
 
     let too_long = format!("https://maker.example/{}", "x".repeat(512));
     for (case, address) in [
@@ -1638,6 +1730,7 @@ fn invalid_registrations(base: &BrokerConfig) -> Vec<(&'static str, BrokerConfig
             "https://maker.example\\client.json",
         ),
         ("MCP origin", "https://broker.example.test/client.json"),
+        ("MCP origin with trailing dot", DOTTED_MCP_CLIENT),
     ] {
         let mut config = base.clone();
         config.applications.get_mut(EDITOR).unwrap().client_id_url = Some(address.into());
