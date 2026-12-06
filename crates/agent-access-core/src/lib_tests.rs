@@ -753,18 +753,22 @@ fn applications_validate_their_registration_and_prerequisites() {
         "/callback",
     ] {
         invalid(
-            &|config| app(config).redirect_uris = vec![redirect.into()],
+            &|config| app(config).redirect_uris = Some(vec![redirect.into()]),
             "redirect_uris entries must be absolute https URIs",
         );
     }
     invalid(
-        &|config| app(config).redirect_uris.clear(),
+        &|config| app(config).redirect_uris = Some(Vec::new()),
         "redirect_uris must list 1 to 16 URIs",
     );
     invalid(
+        &|config| app(config).redirect_uris = None,
+        "redirect_uris is required",
+    );
+    invalid(
         &|config| {
-            let uri = app(config).redirect_uris[0].clone();
-            app(config).redirect_uris.push(uri);
+            let redirects = app(config).redirect_uris.as_mut().unwrap();
+            redirects.push(redirects[0].clone());
         },
         "redirect_uris must not repeat a URI",
     );
@@ -920,22 +924,23 @@ fn installed_applications_validate_fields_and_client_addresses() {
         "access_key_types is not allowed for public clients",
     );
     invalid(
-        &|application| application.redirect_uris.clear(),
+        &|application| application.redirect_uris = Some(Vec::new()),
         "redirect_uris must list 1 to 16 URIs",
     );
     invalid(
         &|application| {
-            application.redirect_uris = (0..17)
-                .map(|index| format!("https://editor.example/callback/{index}"))
-                .collect()
+            application.redirect_uris = Some(
+                (0..17)
+                    .map(|index| format!("https://editor.example/callback/{index}"))
+                    .collect(),
+            )
         },
         "redirect_uris must list 1 to 16 URIs",
     );
     invalid(
         &|application| {
-            application
-                .redirect_uris
-                .push(application.redirect_uris[0].clone())
+            let redirects = application.redirect_uris.as_mut().unwrap();
+            redirects.push(redirects[0].clone());
         },
         "redirect_uris must not repeat a URI",
     );
@@ -950,7 +955,7 @@ fn installed_applications_validate_fields_and_client_addresses() {
         "http://127.1/callback",
     ] {
         invalid(
-            &|application| application.redirect_uris = vec![redirect.into()],
+            &|application| application.redirect_uris = Some(vec![redirect.into()]),
             "redirect_uris entries must be local http or absolute https URIs",
         );
     }
@@ -1050,6 +1055,324 @@ fn listed_installed_clients_resolve_only_their_configured_client_id() {
             .is_none()
     );
     assert!(listed.authenticate(address, "example-secret").is_none());
+}
+
+#[test]
+fn unlisted_applications_validate_their_own_values_and_require_prerequisites_only_when_enabled() {
+    let fixture =
+        fs::read_to_string(workspace_root().join("tests/fixtures/fake-broker.toml")).unwrap();
+    let parse =
+        |table| parse_test_config(&format!("{fixture}\n[unlisted_applications]\n{table}\n"));
+    let absent = parse_test_config(&fixture).unwrap();
+    validate_broker_config(&absent).unwrap();
+    let disabled = parse(
+        "enabled = false\nconnect = 'read_write'\nallowed_execution_contexts = ['default']\n\
+         access_token_ttl = '15m'\nrefresh_idle_ttl = '1d'\n\
+         [unlisted_applications.mcp]\noutput_schemas = 'on'\ninclude_text_copy = false",
+    )
+    .unwrap();
+    validate_broker_config(&disabled).unwrap();
+    for config in [absent, disabled] {
+        let registry = RegisteredApplications::load(&config, &[]).unwrap();
+        assert!(registry.is_empty());
+        assert!(registry.resolve_client_id("example-program").is_none());
+        assert!(registry.unlisted_client_id_remains_unlisted("example-program"));
+        let shared = registry.get(UNLISTED_APPLICATION_ID).unwrap();
+        assert_eq!(shared.client_type(), ApplicationClientType::Public);
+        assert_eq!(shared.display_name(), "Unlisted applications");
+        assert_eq!(shared.connect(), ApplicationConnectLevel::None);
+        assert_eq!(shared.access_token_ttl_seconds(), 8 * 60 * 60);
+        assert!(
+            registry
+                .registration(UNLISTED_APPLICATION_ID)
+                .unwrap()
+                .terms
+                .is_none()
+        );
+        assert!(
+            !registry
+                .refresh_idle_ttls()
+                .contains_key(UNLISTED_APPLICATION_ID)
+        );
+        assert!(registry.mcp_defaults(UNLISTED_APPLICATION_ID).is_none());
+        assert!(!registry.has_mcp_defaults());
+    }
+
+    let missing = parse("enabled = true").unwrap();
+    let errors = validation_errors(validate_broker_config(&missing));
+    for error in [
+        "unlisted_applications requires managed identity",
+        "unlisted_applications requires browser_auth.enabled and browser_auth.public_origin",
+        "unlisted_applications requires management.enabled",
+        "unlisted_applications.connect is required when enabled",
+        "unlisted_applications.allowed_execution_contexts is required when enabled",
+    ] {
+        assert_contains(&errors, error);
+    }
+    for (value, error) in [
+        (
+            "connect = 'none'",
+            "unlisted_applications.connect must be read_only or read_write",
+        ),
+        (
+            "allowed_execution_contexts = []",
+            "allowed_execution_contexts must not be empty",
+        ),
+        (
+            "allowed_execution_contexts = ['other']",
+            "invalid, duplicate, or unconfigured execution context",
+        ),
+        (
+            "allowed_services = ['fake', 'fake']",
+            "allowed_services must list distinct service names",
+        ),
+        (
+            "access_token_ttl = 'soon'",
+            "access_token_ttl must be a duration",
+        ),
+        (
+            "refresh_idle_ttl = '3651d'",
+            "refresh_idle_ttl must be a duration of at most 3650d",
+        ),
+    ] {
+        let config = parse(value).unwrap();
+        assert_contains(&validation_errors(validate_broker_config(&config)), error);
+    }
+    assert!(parse("client_secret_ref = 'env:CLIENT_SECRET'").is_err());
+    assert!(parse("redirect_uris = []").is_err());
+    assert!(parse("[unlisted_applications.mcp]\noutput_schemas = 'bad'").is_err());
+}
+
+#[test]
+fn inactive_unlisted_defaults_do_not_constrain_broker_wide_token_lifetimes() {
+    let mut config = installed_application_config();
+    config.applications.clear();
+    config
+        .broker_tokens
+        .as_mut()
+        .unwrap()
+        .max_self_issued_agent_invoke_ttl = Some("1h".into());
+    let mut errors = Vec::new();
+    applications_config::validate(&config, &mut errors);
+    assert!(errors.is_empty(), "{errors:?}");
+    config.unlisted_applications = UnlistedApplicationsConfig {
+        enabled: true,
+        connect: Some(ApplicationConnectLevel::ReadOnly),
+        allowed_execution_contexts: Some(vec!["default".into()]),
+        ..Default::default()
+    };
+    applications_config::validate(&config, &mut errors);
+    assert_contains(
+        &errors,
+        "unlisted_applications.access_token_ttl must not exceed",
+    );
+    config.unlisted_applications.access_token_ttl = Some("1h".into());
+    errors.clear();
+    applications_config::validate(&config, &mut errors);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn unlisted_client_resolution_reserves_both_forms_of_listed_ids() {
+    let mut config = installed_application_config();
+    config.browser_auth.public_origin = Some("https://broker.example.test".into());
+    config.mcp.public_url = Some("https://tools.example.test/mcp".into());
+    config.unlisted_applications = toml::from_str(
+        "enabled = true\nconnect = 'read_only'\nallowed_execution_contexts = ['default']\n\
+         allowed_services = ['fake']\n[ mcp ]\noutput_schemas = 'on'",
+    )
+    .unwrap();
+    let listed = config.applications["example-editor"].clone();
+    let listed_address = "https://assistant.example.test/oauth/client.json";
+    let mut addressed = listed.clone();
+    addressed.client_id_url = Some(listed_address.into());
+    addressed.connect = ApplicationConnectLevel::None;
+    config
+        .applications
+        .insert("listed-assistant".into(), addressed);
+    config
+        .applications
+        .insert("aac_listed_fixture".into(), listed);
+    validate_broker_config(&config).unwrap();
+    let registry = RegisteredApplications::load(&config, &[]).unwrap();
+    assert_eq!(
+        registry.resolve_client_id("example-editor").unwrap().id(),
+        "example-editor"
+    );
+    assert_eq!(
+        registry
+            .resolve_client_id("aac_listed_fixture")
+            .unwrap()
+            .id(),
+        "aac_listed_fixture"
+    );
+    let blocked = registry.resolve_client_id(listed_address).unwrap();
+    assert_eq!(blocked.id(), "listed-assistant");
+    assert!(blocked.terms().is_none());
+    assert!(registry.resolve_client_id("listed-assistant").is_none());
+    for reserved in [
+        "example-editor",
+        "aac_listed_fixture",
+        "listed-assistant",
+        listed_address,
+    ] {
+        assert!(registry.is_listed_client_id(reserved), "{reserved}");
+        assert!(
+            !registry.unlisted_client_id_remains_unlisted(reserved),
+            "{reserved}"
+        );
+    }
+
+    let maximum = "x".repeat(APPLICATION_ID_MAX_BYTES);
+    for client_id in [
+        "Example_Program.2",
+        "https://maker.example.test/client.json?variant=one",
+        &maximum,
+    ] {
+        assert!(registry.unlisted_client_id_remains_unlisted(client_id));
+        let shared = registry.resolve_client_id(client_id).unwrap();
+        assert!(shared.is_unlisted());
+        let registration = shared.registration_for_client(client_id);
+        assert_eq!(registration.application_id, UNLISTED_APPLICATION_ID);
+        assert_eq!(registration.client_id(), client_id);
+        assert!(
+            registration.accepts_redirect_uri("http://localhost:49213/return/path?layout=wide")
+        );
+        assert!(!registration.accepts_redirect_uri("https://maker.example.test/callback"));
+        let terms = registration.terms.unwrap();
+        assert!(terms.read_only);
+        assert_eq!(terms.allowed_execution_contexts, ["default"]);
+        assert_eq!(terms.allowed_services.unwrap(), ["fake"]);
+        assert_eq!(terms.access_token_ttl_seconds, 8 * 60 * 60);
+        assert_eq!(terms.refresh_idle_ttl_seconds, 90 * 24 * 60 * 60);
+    }
+    assert!(registry.has_mcp_defaults());
+    assert_eq!(
+        registry
+            .mcp_defaults(UNLISTED_APPLICATION_ID)
+            .unwrap()
+            .output_schemas,
+        Some(mcp::OutputSchemas::On)
+    );
+    assert_eq!(
+        registry.refresh_idle_ttls()[UNLISTED_APPLICATION_ID],
+        90 * 24 * 60 * 60
+    );
+    assert!(
+        registry
+            .refresh_idle_ttls()
+            .contains_key("listed-assistant")
+    );
+    let too_long = format!("{maximum}x");
+    for unknown in [
+        UNLISTED_APPLICATION_ID,
+        "",
+        "typed client",
+        "not:typed",
+        &too_long,
+        "aac_synthetic_code",
+        "aar_synthetic_refresh_token",
+        "aab_ai_synthetic_broker_token",
+        "https://MAKER.example.test/client.json",
+        "https://maker.example.test/",
+        "https://127.0.0.1/client.json",
+        "https://broker.example.test/client.json",
+        "https://tools.example.test/client.json",
+    ] {
+        assert!(registry.resolve_client_id(unknown).is_none(), "{unknown}");
+        assert!(
+            !registry.unlisted_client_id_remains_unlisted(unknown),
+            "{unknown}"
+        );
+    }
+}
+
+#[test]
+fn listed_public_without_redirect_uris_uses_the_same_local_address_rule() {
+    let mut config = installed_application_config();
+    config
+        .applications
+        .get_mut("example-editor")
+        .unwrap()
+        .redirect_uris = None;
+    validate_broker_config(&config).unwrap();
+    let registry = RegisteredApplications::load(&config, &[]).unwrap();
+    let application = registry.resolve_client_id("example-editor").unwrap();
+    let registration = application.registration();
+    for accepted in [
+        "http://127.0.0.1:49211/any?x=1",
+        "http://[::1]/other",
+        "http://localhost:49213?x=2",
+    ] {
+        assert!(application.accepts_redirect_uri(accepted), "{accepted}");
+        assert!(registration.accepts_redirect_uri(accepted), "{accepted}");
+    }
+    for refused in [
+        "https://editor.example/callback",
+        "http://foreign.example/callback",
+        "http://127.1/callback",
+        "http://localhost/callback#",
+        "http://name@localhost/callback",
+    ] {
+        assert!(!application.accepts_redirect_uri(refused), "{refused}");
+        assert!(!registration.accepts_redirect_uri(refused), "{refused}");
+    }
+}
+
+#[test]
+fn application_mcp_presentation_tables_use_the_existing_typed_settings() {
+    let settings: ApplicationMcpConfig = toml::from_str(
+        "output_schemas = 'on'\ninclude_text_copy = false\npreferred_output_content_format = 'adf'",
+    )
+    .unwrap();
+    assert_eq!(settings.output_schemas, Some(mcp::OutputSchemas::On));
+    assert_eq!(settings.include_text_copy, Some(false));
+    assert_eq!(
+        settings.preferred_output_content_format,
+        Some(OutputContentFormat::Adf)
+    );
+    assert_eq!(
+        toml::from_str::<ApplicationMcpConfig>("").unwrap(),
+        ApplicationMcpConfig::default()
+    );
+    for invalid in [
+        "output_schemas = true",
+        "output_schemas = 'ON'",
+        "include_text_copy = 'false'",
+        "preferred_output_content_format = 'plain'",
+        "unknown = 'off'",
+    ] {
+        assert!(
+            toml::from_str::<ApplicationMcpConfig>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+
+    let mut config = installed_application_config();
+    config.applications.get_mut("example-editor").unwrap().mcp = Some(settings.clone());
+    validate_broker_config(&config).unwrap();
+    let registry = RegisteredApplications::load(&config, &[]).unwrap();
+    assert!(registry.has_mcp_defaults());
+    assert_eq!(registry.mcp_defaults("example-editor"), Some(&settings));
+    assert!(registry.mcp_defaults("unknown").is_none());
+    assert!(registry.mcp_defaults(UNLISTED_APPLICATION_ID).is_none());
+
+    // A configured listed table makes HTTP MCP check the issuing application.
+    // Shared tokens are reconciled when disabled, so exercise selection directly.
+    config.unlisted_applications.mcp = Some(settings.clone());
+    validate_broker_config(&config).unwrap();
+    let registry = RegisteredApplications::load(&config, &[]).unwrap();
+    assert!(registry.has_mcp_defaults());
+    assert_eq!(registry.mcp_defaults("example-editor"), Some(&settings));
+    assert!(registry.mcp_defaults(UNLISTED_APPLICATION_ID).is_none());
+
+    let mut confidential = application_config();
+    confidential
+        .applications
+        .get_mut("example-runner")
+        .unwrap()
+        .mcp = Some(settings);
+    validate_broker_config(&confidential).unwrap();
 }
 
 /// The production sample with one access key type and username settings.

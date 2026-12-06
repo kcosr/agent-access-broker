@@ -200,9 +200,8 @@ They change only through the configuration and a reload on **System**.
 
 ## Review application access
 
-A person approves a registered [application](../applications.md) in their own
-browser; an administrator cannot connect one for them. To review or limit what
-a person approved:
+A person approves an [application](../applications.md) in their own
+browser. The administrator can review or limit what a person approved.
 
 1. Open **Admin > Principals > the person > Overview** and find **Access
    paths** under **Identity access**. Each application the person approved is
@@ -216,15 +215,20 @@ a person approved:
    to complete, or an access held after disconnect for its settings.
    **Application unavailable** means the application is no longer registered:
    the row shows **Level: not available** and the application obtains nothing.
+   **Unlisted applications** groups the person's unlisted sign-ins. Each
+   includes the exact **Client ID (not verified)**. The row keeps its name
+   while the operator has unlisted sign-in turned off.
 3. Turn **Read-only** on to limit the application to actions classified as
    reads for this person. When the application's level is already read-only,
    the column shows **Read-only, Fixed by the application’s level** instead of
    a toggle: a person's setting only narrows the level.
 4. Turn **Enabled** off to stop the application for this person. It cannot
    obtain tokens, and the person cannot connect it again until you turn it on.
-5. To stop one installed sign-in, locate it using its recorded MCP address
-   or creation and last-use times, choose **Remove** next to it, and confirm
-   **Remove sign-in**. Its credentials end. Removing the last sign-in
+   The shared row's **Enabled** and **Read-only** apply to all of the person's
+   unlisted sign-ins.
+5. To stop one installed sign-in, locate it using its client ID, recorded
+   MCP address or creation and last-use times. Choose **Remove** next to it
+   and confirm **Remove sign-in**. Its credentials end. Removing the last sign-in
    disconnects the application and preserves any settings you set on a
    restricted access.
 6. Choose the application row's **Remove**, then **Remove access**, to

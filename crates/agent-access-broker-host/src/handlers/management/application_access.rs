@@ -177,8 +177,11 @@ pub(crate) async fn authorization_inspect(
         // Resolve the original client ID against this generation.
         let application = applications
             .resolve_client_id(&pending.client_id)
-            .filter(|application| pending.matches_registration(&application.registration()))
             .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+        let registration = application.registration_for_client(&pending.client_id);
+        if !pending.matches_registration(&registration) {
+            return Err(ManagedStoreError::ApplicationAuthorizationInvalid);
+        }
         let connect = application.connect();
         let denial = store.application_connect_denial(
             &principal,
@@ -219,8 +222,8 @@ pub(crate) async fn authorization_inspect(
                 "address"
             };
             result["clientType"] = json!(ApplicationClientType::Public);
-            if let Some(client_id_url) = application.client_id_url() {
-                result["clientId"] = json!(client_id_url);
+            if let Some(client_id) = registration.client_id {
+                result["clientId"] = json!(client_id);
             }
             result["returnTo"] = json!({
                 "kind": kind,
@@ -296,30 +299,31 @@ pub(crate) async fn authorization_decide(
         let issuer = issuer
             .as_deref()
             .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
-        let addressed_client = OnceCell::new();
+        let identified_client = OnceCell::new();
         let decided = store.decide_application_authorization(
             &hasher,
             &request,
             &principal,
             &|client_id| {
                 let application = applications.resolve_client_id(client_id)?;
-                if let Some(address) = application.client_id_url() {
-                    addressed_client.get_or_init(|| (application.id(), address));
+                let registration = application.registration_for_client(client_id);
+                if let Some(client_id) = &registration.client_id {
+                    identified_client.get_or_init(|| (application.id(), client_id.clone()));
                 }
-                Some(application.registration())
+                Some(registration)
             },
             decision == ConsentDecision::Approve,
         );
         let decided = match decided {
             Err(error @ ManagedStoreError::ApplicationAccessDenied(_)) => {
-                let Some((application_id, address)) = addressed_client.into_inner() else {
+                let Some((application_id, client_id)) = identified_client.into_inner() else {
                     return Err(error);
                 };
                 return Ok(IdentityMutationOutcome::Refused {
                     error,
                     audit_target: json!({
                         "applicationId": application_id,
-                        "clientId": address,
+                        "clientId": client_id,
                         "decision": decision,
                     }),
                 });
@@ -344,8 +348,8 @@ pub(crate) async fn authorization_decide(
             "decision": decision,
             "accessId": decided.access.as_ref().map(|access| access.access_id.as_str()),
         });
-        if let Some(client_id_url) = decided.client_id_url.as_deref() {
-            completion["clientId"] = json!(client_id_url);
+        if let Some(client_id) = decided.client_id.as_deref() {
+            completion["clientId"] = json!(client_id);
         }
         Ok(IdentityMutationOutcome::Committed(
             json!({"decision": decision, "redirectTo": redirect_to}),
@@ -697,7 +701,7 @@ async fn remove_grant(
     let actor = context.identity.principal.clone();
     committed_identity_mutation(state, context, operation, target, move |store| {
         let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;
-        let completion = json!({
+        let mut completion = json!({
             "principal": removed.access.principal_id,
             "applicationId": removed.access.application_id,
             "accessId": removed.access.access_id,
@@ -706,6 +710,15 @@ async fn remove_grant(
             "connected": !removed.disconnected,
             "accessRemoved": removed.row_removed,
         });
+        if let Some(client_id) = removed
+            .access
+            .grants
+            .iter()
+            .find(|record| record.grant_id == grant)
+            .and_then(|record| record.client_id.as_deref())
+        {
+            completion["clientId"] = json!(client_id);
+        }
         Ok((json!({"removed": true}), completion))
     })
     .await

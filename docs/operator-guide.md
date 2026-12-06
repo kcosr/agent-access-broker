@@ -1822,6 +1822,14 @@ refresh on the isolated restored copy. For rollback, restore the pre-042
 database with its matching executable, configuration and keys. See
 [application access storage](database.md#application-access).
 
+Migration `043_application_client_ids` preserves existing sign-ins,
+credentials and pending authorizations. It renames the grant's client
+binding to `client_id` and removes unused columns. Back up before startup
+with `auto_migrate = true` and check `agent-access admin store status` for
+`043_application_client_ids`. For rollback, restore the matching pre-043
+database, configuration, keys and executable. See
+[application access storage](database.md#application-access).
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained
@@ -2800,9 +2808,9 @@ failure reports that failure's class. Invalid grants require owner reconnect. No
 
 ## Application operations
 
-[Applications](applications.md) are registered in `[applications.<id>]` and
-loaded at startup and reload. The Broker also loads the secrets of
-confidential clients.
+[Applications](applications.md) use individual `[applications.<id>]`
+registrations or the shared `[unlisted_applications]` limits. These apply at
+startup and reload. The Broker also loads the secrets of confidential clients.
 
 ### List an installed application
 
@@ -2810,7 +2818,6 @@ confidential clients.
 [applications.example-editor]
 display_name = "Example Editor"
 client_type = "public"
-redirect_uris = ["http://127.0.0.1/callback"]
 connect = "read_only"
 allowed_execution_contexts = ["default"]
 allowed_services = ["example-service"]
@@ -2821,10 +2828,11 @@ refresh_idle_ttl = "30d"
 Provide the person with the MCP address and this registration's client ID
 (`example-editor`). If the application presents its own client address, add a
 `client_id_url` such as `https://editor.example.test/oauth/client.json` and
-use that exact address as the client ID. Use the program's approved return
-addresses. For local HTTP returns the client supplies its listening port.
-An HTTPS return address gives its recipient the authorization code. List it
-when you trust that recipient to exchange the code and hold the Broker token.
+use that exact address as the client ID. Omit `redirect_uris` to let the
+program return to any local HTTP address. Set the list to constrain local
+returns or approve an HTTPS return. An HTTPS return address gives its
+recipient the authorization code. List it when you trust that recipient to
+exchange the code and hold the Broker token.
 Enable [MCP sign-in discovery](configuration.md#mcp) and permit the protected
 resource metadata at the MCP origin and the authorization server routes at
 the issuer origin. Use one origin for both when possible. Preserve the
@@ -2848,6 +2856,38 @@ live token. A sign-in past the active `refresh_idle_ttl` cannot renew. It
 remains listed and counts while one of its Broker tokens is live. Retention
 can remove it once all those tokens end. See
 [limits and retention](applications.md#limits-and-retention).
+
+### Enable unlisted applications
+
+Set `[unlisted_applications].enabled = true` with a `connect` level and
+`allowed_execution_contexts` to accept otherwise unclaimed client IDs.
+The table sets a common ceiling for these sign-ins. Any program can present
+an ID, and unlisted programs return only to a local HTTP address. Each
+person has one shared application access, so its **Enabled** and **Read-only**
+settings and 64-sign-in limit apply across all their unlisted clients.
+Register a client separately for its own limits, an approved HTTPS return,
+or `connect = "none"` to block that ID. Use a typed ID as the registration
+key, or set `client_id_url` to the exact HTTPS client address. Matching a
+registration takes precedence over the shared limits. See
+[unlisted applications configuration](configuration.md#unlisted-applications).
+
+Disable the shared application with `enabled = false` or remove the table
+and reload. The reload ends its live Broker tokens and keeps the sign-ins
+and last-use times. Idle expiry and its purge do not run for the shared
+application while it is disabled. Re-enabling checks the retained last-use
+times against the then-configured `refresh_idle_ttl`. Changing a shared
+limit reconciles credentials against the new terms. Registering a previously
+unlisted client ID ends only that client's unlisted Broker tokens with
+`client_changed`. The person signs in again if the new registration permits
+connecting. The person's **Unlisted applications** row remains in
+**Access paths** while its sign-ins are retained. See
+[shared per-person controls](administrator-guide.md#unlisted-applications).
+
+Use a registration's `.mcp` table or `[unlisted_applications.mcp]` to set
+HTTP MCP presentation defaults for the application's Broker tokens.
+Endpoint query choices take precedence, and each unset setting falls back
+independently to the usual defaults. See
+[application MCP defaults](configuration.md#application-mcp-defaults).
 
 ### Configure confidential clients
 
@@ -2911,9 +2951,10 @@ can remove it once all those tokens end. See
   that does not finish in time is logged as
   `application_owner_shutdown_unfinalized`: its store change may have
   committed without its audit record.
-- Removing a redirect URI invalidates pending approvals and unexchanged
-  codes issued for it. A client type or client address change invalidates
-  approvals and codes for the earlier client.
+- Changing `redirect_uris` invalidates pending approvals and unexchanged
+  codes for addresses the current rules now reject. Leaving the list out
+  allows any local return for a public client. A client type or client
+  address change invalidates approvals and codes for the earlier client.
 - A reload fences token requests: one admitted under the previous generation
   answers `temporarily_unavailable` and the application retries.
 - The token, revocation, introspection and authorization endpoints share

@@ -1,4 +1,4 @@
-// Registered applications: the consent page's wording and checks, and how one
+// Applications: the consent page's wording and checks, and how one
 // person's application access is described. Pure helpers, no JSX.
 import { ApiError } from "../api";
 import type { BadgeTone } from "../app-types";
@@ -7,13 +7,19 @@ import type { ApplicationAccess, ApplicationGrant, ApplicationTokensOutcome, Rou
 /** A pending request's ID as the broker issues it: 43 unpadded base64url characters. */
 const AUTHORIZATION_REQUEST_ID = /^[A-Za-z0-9_-]{43}$/;
 
+export const UNLISTED_CLIENT_ID_LABEL = "Client ID (not verified)";
+
+export function isUnlistedApplication(applicationId: string) {
+  return applicationId === "~unlisted";
+}
+
 export function validAuthorizationRequestId(value: string | undefined): value is string {
   return value !== undefined && AUTHORIZATION_REQUEST_ID.test(value);
 }
 
 /**
  * Whether the caller's runtime catalog lists the personal application routes.
- * The broker lists them only while an application is registered.
+ * The broker lists them while an application is registered or unlisted applications are enabled.
  */
 export function catalogListsApplications(catalog: RouteCatalog) {
   return Array.isArray(catalog.routes) && catalog.routes.some((route) => route.operation === "applications.access.list");
@@ -24,9 +30,9 @@ export function applicationLevelLabel(readOnly: boolean) {
   return readOnly ? "Read-only" : "Read and write";
 }
 
-/** The level an access gives now, or null while its application is not registered and gives none. */
-export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicationAvailable" | "effectiveReadOnly">) {
-  return access.applicationAvailable ? applicationLevelLabel(access.effectiveReadOnly) : null;
+/** The access level, or null when the application is unavailable or connecting is turned off. */
+export function applicationAccessLevel(access: Pick<ApplicationAccess, "applicationAvailable" | "connect" | "effectiveReadOnly">) {
+  return access.applicationAvailable && access.connect !== "none" ? applicationLevelLabel(access.effectiveReadOnly) : null;
 }
 
 /** What that level lets the application do, for the consent page. */
@@ -83,8 +89,9 @@ export function applicationRedirectTarget(redirectTo: unknown) {
   }
 }
 
-/** The application's name, or its ID while it is not registered. */
+/** The access label, using the ID for an unavailable listed application. */
 export function applicationAccessName(access: Pick<ApplicationAccess, "applicationName" | "applicationId">) {
+  if (isUnlistedApplication(access.applicationId)) return "Unlisted applications";
   return access.applicationName ?? access.applicationId;
 }
 
@@ -120,7 +127,10 @@ export const APPLICATION_ACCESS_RESTRICTION_NOTICE = "The restriction an adminis
 
 export function applicationGrantRemovalBody(access: ApplicationAccess, grant: ApplicationGrant, audience: "personal" | "administrator") {
   const resource = grant.resource ? ` at ${grant.resource}` : "";
-  const body = `Remove this sign-in for ${applicationAccessName(access)}${resource}? Its tokens stop working immediately.`;
+  const signIn = isUnlistedApplication(access.applicationId) && grant.clientId
+    ? `the sign-in with unverified client ID ${grant.clientId}`
+    : `this sign-in for ${applicationAccessName(access)}`;
+  const body = `Remove ${signIn}${resource}? Its tokens stop working immediately.`;
   if (access.grants.length !== 1) return body;
   const notice = audience === "administrator"
     ? "The restriction an administrator set stays in place if they connect it again."
@@ -150,7 +160,8 @@ export function applicationTokensNotice(outcome: ApplicationTokensOutcome | unde
   if (outcome.status !== "reconciled" || !Array.isArray(outcome.applications) || outcome.applications.length === 0) return null;
   const ended = outcome.applications.map((application) => {
     const reason = Object.hasOwn(RECONCILIATION_REASONS, application.reason) ? RECONCILIATION_REASONS[application.reason] : application.reason.replaceAll("_", " ");
-    return `${application.applicationId} ${application.revokedTokens} (${reason})`;
+    const name = applicationAccessName({ applicationId: application.applicationId, applicationName: null });
+    return `${name} ${application.revokedTokens} (${reason})`;
   });
   return { failed: false, text: `Ended application tokens: ${ended.join(", ")}` };
 }

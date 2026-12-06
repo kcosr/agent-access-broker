@@ -214,6 +214,14 @@ async fn application_keys_filter_discovery_and_enforce_access_and_registration_l
 async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_changing_precedence()
 {
     let (f, connected, key) = application_fixture(false).await;
+    let mut config = f._broker.runtime().config().clone();
+    config.applications.get_mut(application::APP).unwrap().mcp =
+        Some(agent_access_core::ApplicationMcpConfig {
+            output_schemas: Some(agent_access_core::mcp::OutputSchemas::On),
+            include_text_copy: Some(false),
+            preferred_output_content_format: None,
+        });
+    f._broker.reload_config(&config).await;
     let runtime = f._broker.runtime();
     application::set_read_only(&runtime, &connected, true);
     let mut headers = f.path_headers(Via::Fingerprint);
@@ -221,7 +229,11 @@ async fn forwarded_keys_refuse_http_mcp_management_and_raw_credentials_without_c
         let response = f.rest(Method::GET, path, &headers, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
-    for path in ["/mcp", "/mcp/fake"] {
+    for path in [
+        "/mcp",
+        "/mcp/fake",
+        "/mcp/fake?outputSchemas=off&includeTextCopy=true",
+    ] {
         let response = f.mcp(path, Via::Fingerprint, None, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-runner","version":"1"}}})).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }

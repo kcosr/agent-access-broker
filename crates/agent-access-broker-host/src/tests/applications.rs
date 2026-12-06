@@ -33,13 +33,14 @@ fn application(connect: ApplicationConnectLevel, secret_path: &Path) -> Applicat
         client_type: ApplicationClientType::Confidential,
         client_id_url: None,
         client_secret_ref: Some(format!("file:{}", secret_path.display())),
-        redirect_uris: vec![REDIRECT.into()],
+        redirect_uris: Some(vec![REDIRECT.into()]),
         connect,
         allowed_execution_contexts: vec!["default".into()],
         allowed_services: None,
         access_token_ttl: "8h".into(),
         refresh_idle_ttl: "90d".into(),
         access_key_types: None,
+        mcp: None,
     }
 }
 
@@ -1454,7 +1455,7 @@ async fn a_redirect_uri_removed_at_reload_invalidates_pending_requests_and_codes
     let code = apps.approve().await;
     let mut moved = apps.config.clone();
     moved.applications.get_mut(APP).unwrap().redirect_uris =
-        vec!["https://runner.example.test/new-callback".into()];
+        Some(vec!["https://runner.example.test/new-callback".into()]);
     apps.fixture._broker.reload_config(&moved).await;
 
     // Nothing is returned to the removed address: not a code, not a cancel.

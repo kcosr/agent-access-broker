@@ -370,9 +370,9 @@ resource-access discovery requires the current helper, route, and response
 contract without compatibility aliases. Refresh MCP tool discovery after an
 upgrade.
 
-For an installed application your operator has listed, use
-[MCP sign-in](#sign-in-from-an-mcp-client). The following setup uses a
-separately issued invocation token.
+Use [MCP sign-in](#sign-in-from-an-mcp-client) if your operator listed your
+installed application or allows unlisted applications. The following setup
+uses a separately issued invocation token.
 
 Create a separate invocation client config:
 
@@ -430,12 +430,13 @@ trusted caller. For workspaces with opt-in proxy-attested identity, follow
 1. Add the HTTP MCP address your administrator gave you, such as
    `https://broker.example.test/mcp` or
    `https://broker.example.test/mcp/example-service`. Enter the client ID
-   if your administrator gave you one, for example `example-editor`. A
-   client registered for its own client address presents that address
-   automatically.
+   if your administrator gave you one, for example `example-editor`.
+   Some clients send an HTTPS address as their client ID. With unlisted
+   applications enabled, a program can use a typed ID or client address
+   the operator has not registered.
 2. Start the connection in the client. It opens the Broker in your browser
    to [approve the application](#approve-an-application). Check the
-   application, signed-in account and return host before you approve.
+   sign-in details, signed-in account and return host before you approve.
 3. Return to the client. If your browser runs on another machine and the
    client asks you to paste the return address, copy the entire address
    from the browser's address bar into that client within five minutes
@@ -448,7 +449,26 @@ access is **Read-only**, its sign-ins can use only read actions. A
 service-specific address selects the tools shown in that connection. The
 application's configured service limits and your permissions determine where
 its tokens can be used. See
-[MCP sign-in setup](mcp.md#sign-in-with-a-listed-application).
+[MCP sign-in setup](mcp.md#sign-in-from-an-mcp-client).
+
+### Sign in from a program that is not listed
+
+If unlisted applications are enabled, the approval page for an unlisted
+program asks **Connect a program that is not listed?** It says your
+administrator has not listed the program. **Client ID (not verified)**
+shows the exact ID the program gave the Broker, such as `example-notes`
+or `https://notes.example.test/oauth/client.json`. Any program can supply
+that ID, so the Broker cannot verify the program's identity from it.
+
+Before approving, check **Signed in as**, the access level and **Browser
+returns**. An unlisted program can return only to a local address. Approve
+only if you started the sign-in yourself in a program you trust. Choose
+**Cancel** to decline. Keep the address your browser shows after approval
+private, and copy it only into the program that started the sign-in if it
+asks you to.
+
+You can [review or remove the sign-in](#manage-your-sign-ins) under
+**Account > Applications**.
 
 ## Connect Git
 
@@ -475,23 +495,24 @@ Updating the saved invocation token affects later Git commands. Git `store` and
 
 ## Approve an application
 
-Your operator can register an application, such as a job runner, that works
-with the Broker on your behalf. Instead of asking you for a token, the
-application sends your browser to the Broker the first time it needs access.
-You do not need self-service or permission to issue tokens. The application
-obtains its own short-lived Broker tokens. A confidential job runner may also
-obtain access keys.
+An application can ask to work with the Broker on your behalf if your
+operator listed it or allows unlisted applications. The application sends
+your browser to the Broker the first time it needs access. You do not need
+self-service or permission to issue tokens. The application obtains its
+own short-lived Broker tokens. A confidential job runner may also obtain
+access keys.
 
 1. Sign in if the Broker asks you to. You return to the request afterwards.
-2. The page names the application, the access level it will have and the
-   account you are signed in as. **Read-only** means it can use only actions
+2. Check the access level and the account you are signed in as. A listed
+   application also shows its name. **Read-only** means it can use only actions
    classified as reads; **Read and write** means it can also make changes. In
    both cases it stays within what you are already allowed to do. An
    administrator sets the level. A confidential client's **Access key types**
    shows which types it can use when your account is eligible, or **None**.
    An administrator can change that list. You may approve before you have a
    username or are eligible for keys. For an installed application, check
-   **Browser returns** and, when shown, **Client address**. Approve only a
+   **Browser returns** and, when shown, **Client address**. For an unlisted
+   program, the page shows **Client ID (not verified)**. Approve only a
    sign-in you started in a program you trust.
 3. If the account is not yours, choose **Use a different account** and sign in
    again; the request stays open. If your sign-in changes while the page is
@@ -512,6 +533,8 @@ go back to the application and start again. When you may not connect the
 application, the page says why, for example that an administrator disabled
 your access for it, and offers only the way back to the application.
 
+### Manage your sign-ins
+
 **Account > Applications** lists the applications connected for you, with
 their access levels, last connection, last use, and counts of unrevoked,
 unexpired Broker tokens and application keys. Application credentials stay
@@ -519,11 +542,17 @@ out of the individual **Tokens** and **Keys** lists. An application your
 operator no longer registers is shown as **Application unavailable**.
 
 An installed application's row shows each sign-in with its creation time,
-last use, recorded MCP address and registered client address when present.
+last use, and any recorded MCP address. A listed sign-in can show its
+registered client address. **Unlisted applications** groups your unlisted
+sign-ins and labels the client ID of each one **Client ID (not verified)**.
+The row stays visible while your sign-ins are retained, even when your
+operator switches unlisted applications off and their tokens stop working.
 A **Lapsed** sign-in can no longer renew. It stays listed while any of its
-Broker tokens are unexpired and unrevoked. To stop just one sign-in, choose
-**Remove** next to it and confirm. Its refresh token and Broker tokens end, and your other
-sign-ins keep working. Removing the last one disconnects the application.
+Broker tokens are unexpired and unrevoked. Use the client ID, recorded MCP
+address or times to find the sign-in you want to stop. Choose **Remove**
+next to it and confirm. Its refresh token and Broker tokens end, and your
+other sign-ins keep working. Removing the last one disconnects the
+application.
 To disconnect every sign-in at once, choose **Remove** on the application row.
 The application must ask for approval again after a disconnect. A
 `user_manage` client can list or disconnect an entire application through the

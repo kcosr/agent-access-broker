@@ -109,23 +109,29 @@ segments are rejected without redirects. Supported query parameters are literal
 `includeTextCopy=true|false` and `outputSchemas=on|off`, each at most once in any
 order. Empty values or segments, malformed values, encoded aliases, repeated
 keys and unknown keys return HTTP 400. Trusted-username ingress retains its
-audited `identity_assertion_invalid` admission envelope. An omitted
-`includeTextCopy` uses Broker `[mcp].include_text_copy` (built-in `true`);
-`false` returns tool results
+audited `identity_assertion_invalid` admission envelope. `includeTextCopy=false`
+returns tool results
 with `content: []` and complete `structuredContent`, preserving `isError` and
 `_meta`. All three settings apply per request, independently of the session.
-An omitted `outputSchemas` uses Broker `[mcp].output_schemas` (built-in `"off"`);
-`on` advertises
-[MCP output schemas](mcp.md#output-schemas). See
-[MCP text copies](mcp.md#tool-result-text-copies). OpenAPI advertises the
-configured defaults from its admitted snapshot. Unknown, hidden,
+For each setting, use the query value when present, then the issuing
+application's setting when one of its Broker tokens authenticates the
+request, then the normal fallback. This includes a Broker token relayed
+by a trusted caller. The Broker fallbacks are `[mcp].output_schemas`
+(built-in `"off"`) and `[mcp].include_text_copy` (built-in `true`). For
+content format, the fallback is the service preference, then Markdown.
+The application lookup affects presentation only. OpenAPI shows the Broker
+configuration's fallback values from the admitted snapshot. See
+[application MCP defaults](mcp.md#application-presentation-defaults),
+[output schemas](mcp.md#output-schemas) and
+[text copies](mcp.md#tool-result-text-copies).
+Unknown, hidden,
 disabled, unready and gateway targets receive the same unavailable diagnostic
 after authentication. Session bindings include the selected view; cross-view
 POST/cancellation/DELETE cannot use or close the original session. Existing
 authenticated sessions retain ping, cancellation and DELETE after a service
 becomes unavailable; list/call/helper requests use current authorization.
 
-While [MCP sign-in](mcp.md#sign-in-with-a-listed-application) is available,
+While [MCP sign-in](mcp.md#sign-in-from-an-mcp-client) is available,
 every 401 on either MCP endpoint carries a Bearer challenge with
 `resource_metadata` set to the corresponding metadata URL. This applies
 before method and protocol checks, including for unauthenticated `GET` and
@@ -4236,7 +4242,8 @@ invocation admission, not cancellation of already admitted work.
 
 ## Application access
 
-Registered applications obtain Broker tokens for a person who approves them.
+Installed applications and registered confidential clients obtain Broker
+tokens for a person who approves them.
 Confidential clients can also obtain access keys. Five routes serve the OAuth
 2.0 protocol. The consent and access routes use management envelopes.
 See [application access](applications.md).
@@ -4245,8 +4252,8 @@ See [application access](applications.md).
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/.well-known/oauth-authorization-server` | Unauthenticated RFC 8414 metadata with `Cache-Control: no-store`. Returns 404 while no application is registered. |
-| GET | `/v1/applications/authorize` | Browser authorization request. Returns 303 to `/ui/authorize/{requestId}`, 303 to a matching registered return URI with `error` and `iss`, or an HTML error page. |
+| GET | `/.well-known/oauth-authorization-server` | Unauthenticated RFC 8414 metadata with `Cache-Control: no-store`. Returns 404 if no application is registered and unlisted applications are disabled. |
+| GET | `/v1/applications/authorize` | Browser authorization request. Returns 303 to `/ui/authorize/{requestId}`, 303 to an accepted return URI with `error` and `iss`, or an HTML error page. |
 | POST | `/v1/applications/token` | `authorization_code` exchange and `refresh_token` renewal for both client types |
 | POST | `/v1/applications/revoke` | RFC 7009 revocation for both client types |
 | POST | `/v1/applications/introspect` | RFC 7662 status for the confidential client's own tokens |
@@ -4256,7 +4263,7 @@ OpenAPI projection. The token, revocation and introspection routes take
 a form body and answer RFC 6749 JSON errors for every refusal, including
 transport admission and rate limits. Confidential clients authenticate
 with HTTP Basic. To exchange a code, renew or revoke, an installed
-application sends its registered `client_id` in the form and omits the
+application sends its `client_id` in the form and omits the
 `Authorization` header. Any `Authorization` header on the token or
 revocation endpoint selects confidential authentication. All three routes
 count as authentication requests at admission, with the 16 KiB body cap
@@ -4272,9 +4279,12 @@ Authorization server metadata always advertises
 `authorization_response_iss_parameter_supported: true` when served. The
 `issuer` matches the authorization return's `iss` and the issuer in the
 protected resource documents. The token and revocation authentication
-method lists include `none` when an installed application is listed.
+method lists include `none` when an installed application is listed or
+unlisted applications are enabled.
 `client_id_metadata_document_supported: true` is present when a
-registration has `client_id_url`. Introspection advertises
+registration has `client_id_url` or unlisted applications are enabled.
+It advertises client-address support. The Broker makes no request to that
+address. Introspection advertises
 `client_secret_basic`. See the [metadata fields](applications.md#metadata).
 
 Metadata advertises `access_key_resource` and
@@ -4285,6 +4295,15 @@ renewal accept an optional MCP `resource` and any `scope` within the
 parameter limit. Both return `scope: "broker"` with the Broker token and
 refresh token. Confidential code exchanges refuse `resource`. See
 [MCP resource rules](applications.md#mcp-resource).
+
+Unlisted applications use the shared application `~unlisted`. The exact
+client ID used for authorization must match in exchange, refresh and both
+revocation forms. An unlisted application can return only to a local HTTP
+address. A public registration without `redirect_uris` also accepts any
+local address. An HTTPS return must be registered. For an authorization
+refusal with reason `client_unknown`, the error page and audit record include
+the submitted ID only if it is a valid client address. See
+[client resolution and local returns](applications.md#unlisted-applications).
 
 An installed application's successful renewal with its current refresh
 token retires that token and returns a new one. For 60 seconds the immediately
@@ -4319,7 +4338,8 @@ The routes are available independently of self-service. A browser session or
 `user_manage` token can list or remove an entire application access. Consent
 and single-sign-in removal require a signed-in browser session. The catalog
 lists the routes with `account_management` access while at least one
-application is registered. Cookie-authenticated writes need the CSRF header.
+application is registered or unlisted applications are enabled.
+Cookie-authenticated writes need the CSRF header.
 Responses use the management envelope.
 
 | Method | Route | Operation | Body / result |
@@ -4336,14 +4356,17 @@ Approval is independent of key standing and eligibility. For an installed
 application the read also returns `clientType: "public"`,
 `returnTo: {kind, host}` and `clientId` when the application uses a client
 address. `kind` is `local` for a local HTTP return or `address` for an HTTPS
-return. The host is the one in the matching return address.
+return. The host is the one in the accepted return address. For an unlisted
+client, `applicationId` is `~unlisted`, `applicationName` is
+`Unlisted applications`, and `clientId` is always present. It is a string
+containing the exact typed ID or client address. `returnTo.kind` is `local`.
 
 The two authorization routes additionally require a signed-in browser session
 and answer 403 `management_denied` to any bearer token. An unknown, used or
 expired request answers 404 `application_authorization_invalid`. The same
 response applies when the stored client no longer resolves to the same
-application and type, or its return URI no longer matches a registered
-address. Both approval and cancellation enforce those checks. A refused
+application and type, or the current return-address rules reject its URI.
+Both approval and cancellation enforce those checks. A refused
 approval answers 403 `application_access_denied` with
 `details.denialReason` (`connecting_disabled`, `access_disabled`, `not_human` or
 `account_disabled`) and leaves the request pending. The decision's required
@@ -4351,7 +4374,7 @@ approval answers 403 `application_access_denied` with
 of the read's envelope; a decision sent by another account's session answers
 409 `version_conflict` and changes nothing. The decision's audit target uses
 `{principal, applicationId, decision, accessId}` and includes `clientId`
-when the client has a registered address. An approval issues the code.
+for the shared application or a registered client address. An approval issues the code.
 The exchange replaces every prior grant on the access for a confidential
 client and adds a grant for an installed application. Any return sent to
 the client includes the authorization server's issuer as `iss`.
@@ -4373,18 +4396,23 @@ writes, audit preflight and completion, and unaudited successful reads.
 An access is `{accessId, principalId, applicationId, applicationName,
 applicationAvailable, clientType, grants, connect, enabled, readOnly, effectiveReadOnly, version,
 connected, createdAt, connectedAt, updatedAt, updatedBy, lastUsedAt,
-liveTokenCount}`. `applicationName` and `connect` are null and
-`applicationAvailable` is false while the application is not registered.
-`clientType` is the registration's `public` or `confidential` type. For an
-unavailable application it comes from the listed grants when they all agree,
-and is null when the grants cannot determine the type.
+liveTokenCount}`. A removed registration has null `applicationName` and
+`connect` and `applicationAvailable: false`. `clientType` is the
+registration's `public` or `confidential` type. For an unavailable registered
+application it comes from the listed grants when they all agree, and is
+null when the grants cannot determine the type. The shared application has
+`applicationName: "Unlisted applications"`, `applicationAvailable: true`
+and `clientType: "public"` even when switched off, with `connect: "none"`
+while off. The shared sign-ins
+have no idle lifetime while off, so they stay listed with their last-use
+times. Re-enabling applies the configured idle lifetime to those times.
 
 Personal and administrative lists use the same `grants` shape.
 
 | Grant field | Meaning |
 | --- | --- |
 | `grantId` | UUID for this sign-in. |
-| `clientId` | Optional registered client address associated with the sign-in. |
+| `clientId` | Exact typed ID or client address for an unlisted sign-in, or the registered client address for a listed sign-in that used one. |
 | `resource` | Optional MCP address named at authorization, with its query removed. |
 | `createdAt`, `lastUsedAt` | Creation and last successful exchange or renewal times. |
 | `lapsed` | True when the installed application's sign-in can no longer renew due to the current idle limit and still has a live Broker token. |
@@ -4437,7 +4465,9 @@ deleted and its kept settings otherwise.
 
 ### Remove one sign-in
 
-Both grant-removal routes are in the runtime catalog and OpenAPI. The
+Both grant-removal routes are included in the runtime catalog, OpenAPI and
+send schema while an application is registered or unlisted applications are
+enabled. The
 personal route is browser-only with CSRF and may remove only the signed-in
 person's own sign-ins. An authenticated `user_manage` bearer alone is
 refused with 403 `management_denied` on that route. The administrative
@@ -4461,7 +4491,8 @@ person or administrator as actor. Personal preflight and refusal targets
 carry the validated `accessId` and `grantId`. Administrative targets also
 carry the checked path `principal`. Completion records the store-resolved
 `principal` and `applicationId`, the access and grant IDs, `revokedTokens`,
-`connected` and `accessRemoved`.
+`connected`, `accessRemoved` and the removed grant's `clientId` when
+present. Unlisted grants always have a `clientId`.
 
 ## Access key resolution
 

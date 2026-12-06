@@ -97,7 +97,7 @@ impl ManagedStore {
                    AND g.access_id = a.access_id
                  JOIN principals p ON p.principal_id = t.principal_id
                  WHERE t.token_hash = ?1 AND a.application_id = ?2
-                   AND g.rotates = 0 AND g.client_id_url IS NULL
+                   AND g.rotates = 0 AND g.client_id IS NULL
                    AND a.enabled = 1 AND p.status = 'active')",
                     params![hash, application_id],
                     |row| row.get(0),

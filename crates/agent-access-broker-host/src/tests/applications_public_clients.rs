@@ -12,6 +12,12 @@ mod grant_management;
 mod installed_lifecycle;
 #[path = "application_lapse_tests.rs"]
 mod lapse;
+#[path = "applications_mcp_defaults.rs"]
+mod mcp_defaults;
+#[path = "applications_optional_returns.rs"]
+mod optional_returns;
+#[path = "applications_unlisted.rs"]
+mod unlisted;
 
 const EDITOR: &str = "example-editor";
 const ASSISTANT: &str = "example-assistant";
@@ -35,16 +41,19 @@ fn installed_application(client_id_url: Option<&str>) -> ApplicationConfig {
         client_type: ApplicationClientType::Public,
         client_id_url: client_id_url.map(str::to_string),
         client_secret_ref: None,
-        redirect_uris: [LOCAL_RETURN, V6_RETURN, LOCALHOST_RETURN, HTTPS_RETURN]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+        redirect_uris: Some(
+            [LOCAL_RETURN, V6_RETURN, LOCALHOST_RETURN, HTTPS_RETURN]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ),
         connect: ApplicationConnectLevel::ReadWrite,
         allowed_execution_contexts: vec!["default".into()],
         allowed_services: None,
         access_token_ttl: "8h".into(),
         refresh_idle_ttl: "90d".into(),
         access_key_types: None,
+        mcp: None,
     }
 }
 
@@ -192,7 +201,7 @@ struct StoredGrant {
     id: String,
     access_id: String,
     rotates: bool,
-    client_id_url: Option<String>,
+    client_id: Option<String>,
     resource: Option<String>,
     created_at: String,
     last_used_at: String,
@@ -203,7 +212,7 @@ struct StoredGrant {
 fn issued_grant(apps: &Apps, minted: &Value) -> StoredGrant {
     store_connection(apps)
         .query_row(
-            "SELECT g.grant_id, g.access_id, g.rotates, g.client_id_url, g.resource,
+            "SELECT g.grant_id, g.access_id, g.rotates, g.client_id, g.resource,
                     g.created_at, g.last_used_at, g.refresh_token_hash, g.refresh_handle_hash
              FROM application_grants g
              JOIN broker_tokens t ON t.application_grant_id = g.grant_id
@@ -214,7 +223,7 @@ fn issued_grant(apps: &Apps, minted: &Value) -> StoredGrant {
                     id: row.get(0)?,
                     access_id: row.get(1)?,
                     rotates: row.get(2)?,
-                    client_id_url: row.get(3)?,
+                    client_id: row.get(3)?,
                     resource: row.get(4)?,
                     created_at: row.get(5)?,
                     last_used_at: row.get(6)?,
@@ -318,7 +327,7 @@ async fn listed_address_can_authorize_and_mint_without_a_secret_or_state() {
     assert_eq!(refresh_bytes.len(), 48);
     let grant = issued_grant(&apps, &minted);
     assert!(grant.rotates);
-    assert_eq!(grant.client_id_url.as_deref(), Some(CLIENT_ADDRESS));
+    assert_eq!(grant.client_id.as_deref(), Some(CLIENT_ADDRESS));
     assert_eq!(grant.resource, None);
     assert_eq!(grant.last_used_at, grant.created_at);
     assert_eq!(grant.refresh_token_hash, token_hash(&apps, refresh));
@@ -457,8 +466,9 @@ async fn installed_return_addresses_ignore_only_the_local_port() {
     // Approval uses the current registration's local port rule as well.
     let pending = start(&apps, EDITOR, PORT_RETURN, &[]).await;
     let mut moved = apps.config.clone();
-    moved.applications.get_mut(EDITOR).unwrap().redirect_uris =
-        vec!["http://127.0.0.1:43183/callback?layout=compact".into()];
+    moved.applications.get_mut(EDITOR).unwrap().redirect_uris = Some(vec![
+        "http://127.0.0.1:43183/callback?layout=compact".into(),
+    ]);
     apps.fixture._broker.reload_config(&moved).await;
     assert_eq!(apps.inspect(&pending).await.0, StatusCode::OK);
     let (status, decision) = apps.decide(&pending, "approve").await;
@@ -1780,7 +1790,7 @@ fn invalid_registrations(base: &BrokerConfig) -> Vec<(&'static str, BrokerConfig
         ),
     ] {
         let mut config = base.clone();
-        config.applications.get_mut(EDITOR).unwrap().redirect_uris = redirects;
+        config.applications.get_mut(EDITOR).unwrap().redirect_uris = Some(redirects);
         cases.push((case, config, "redirect_uris"));
     }
     cases

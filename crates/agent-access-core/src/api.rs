@@ -245,7 +245,7 @@ pub struct HttpRouteSpec {
 pub enum RouteFeature {
     /// Audit queries: management is enabled and `audit.type = "sqlite"`.
     AuditQuery,
-    /// A person's own application routes: an application is registered.
+    /// A person's own application routes require a registration or enabled unlisted sign-in.
     Applications,
     /// A person's own access key routes: an access key type is configured.
     AccessKeys,
@@ -1514,8 +1514,8 @@ fn spec_route_specs() -> Vec<HttpRouteSpec> {
     .collect()
 }
 
-/// A person's application access with the application's current
-/// registration, as the personal and administrative routes return it.
+/// A person's application access with the application's current configuration,
+/// as the personal and administrative routes return it.
 fn application_access_schema() -> Value {
     json!({
         "title":"ApplicationAccess", "type":"object", "additionalProperties":false,
@@ -1526,11 +1526,11 @@ fn application_access_schema() -> Value {
             "accessId":{"type":"string","format":"uuid"},
             "principalId":{"type":"string"},
             "applicationId":{"type":"string"},
-            "applicationName":{"type":["string","null"],"description":"The registered display name; null while the application is not registered."},
-            "applicationAvailable":{"type":"boolean","description":"Whether the application is currently registered. An unavailable application mints nothing."},
-            "clientType":{"enum":["public","confidential",null],"description":"Current registration type or the type shared by the listed grants. Null when neither determines the type."},
+            "applicationName":{"type":["string","null"],"description":"The application's display name. Null for a missing listed registration."},
+            "applicationAvailable":{"type":"boolean","description":"Whether the application is currently registered or is the shared application."},
+            "clientType":{"enum":["public","confidential",null],"description":"Current application type or the type shared by the listed grants. Null when neither determines the type."},
             "grants":{"type":"array","items":application_grant_schema()},
-            "connect":{"enum":["none","read_only","read_write",null],"description":"The application's current level; null while it is not registered."},
+            "connect":{"enum":["none","read_only","read_write",null],"description":"The application's current level. The shared application reports none while disabled. Null for a missing listed registration."},
             "enabled":{"type":"boolean"},
             "readOnly":{"type":"boolean","description":"This person's access is limited to actions classified as reads."},
             "effectiveReadOnly":{"type":"boolean","description":"Tokens are read-only: the application's level is read_only or this access is read-only."},
@@ -1552,7 +1552,7 @@ fn application_grant_schema() -> Value {
         "required":["grantId","createdAt","lastUsedAt","lapsed","liveTokenCount"],
         "properties":{
             "grantId":{"type":"string","format":"uuid"},
-            "clientId":{"type":"string","format":"uri","description":"The registered client address when this grant has one."},
+            "clientId":{"type":"string","description":"The exact client ID of an unlisted grant, or the registered client address when the grant has one."},
             "resource":{"type":"string","format":"uri","description":"The MCP address named by the grant's sign-in, without its query."},
             "createdAt":{"type":"string","format":"date-time"},
             "lastUsedAt":{"type":"string","format":"date-time"},
@@ -1659,7 +1659,7 @@ fn application_access_route_specs() -> Vec<HttpRouteSpec> {
                         "description":"Why the person may not connect; null when canConnect is true."},
                     "expiresAt":{"type":"string","format":"date-time"},
                     "clientType":{"const":"public","description":"The client type for an installed application."},
-                    "clientId":{"type":"string","format":"uri","description":"The client address of an installed application that uses one."},
+                    "clientId":{"type":"string","description":"The exact client ID of an unlisted application, or the registered client address of a listed application that uses one."},
                     "returnTo":{"type":"object","additionalProperties":false,"required":["kind","host"],
                         "description":"Where the browser returns when deciding an installed application's request.",
                         "properties":{"kind":{"enum":["local","address"]},"host":{"type":"string"}}}

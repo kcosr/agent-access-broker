@@ -53,6 +53,23 @@ fn broker_document(directory: &FixtureDir, origin: &str) -> String {
     toml::to_string(&config).unwrap()
 }
 
+fn unlisted_document(directory: &FixtureDir, origin: &str, enabled: bool) -> String {
+    let mut config: toml::Value = toml::from_str(&broker_document(directory, origin)).unwrap();
+    let root = config.as_table_mut().unwrap();
+    root.remove("applications");
+    root.insert(
+        "unlisted_applications".into(),
+        toml::Value::try_from(json!({
+            "enabled": enabled,
+            "connect": "read_only",
+            "allowed_execution_contexts": ["default"],
+            "allowed_services": ["fake"],
+        }))
+        .unwrap(),
+    );
+    toml::to_string(&config).unwrap()
+}
+
 fn http_client() -> Client {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -204,6 +221,34 @@ impl ScriptedClient {
     }
 
     async fn authorize(&self, server: &AuthorizationServer) -> Tokens {
+        self.authorize_with_review(server, |_| {}).await
+    }
+
+    fn authorization_request(
+        &self,
+        browser: &Client,
+        server: &AuthorizationServer,
+        return_uri: &Url,
+        state: &str,
+        challenge: &str,
+    ) -> reqwest::RequestBuilder {
+        browser.get(server.authorize.clone()).query(&[
+            ("response_type", "code"),
+            ("client_id", self.client_id),
+            ("redirect_uri", return_uri.as_str()),
+            ("state", state),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("resource", self.mcp_address.as_str()),
+            ("scope", server.scope.as_str()),
+        ])
+    }
+
+    async fn authorize_with_review(
+        &self,
+        server: &AuthorizationServer,
+        check_review: impl FnOnce(&Value),
+    ) -> Tokens {
         let callback = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(CALLBACK_PATH))
@@ -218,18 +263,8 @@ impl ScriptedClient {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let state = Uuid::new_v4().to_string();
         let browser = http_client();
-        let authorization = browser
-            .get(server.authorize.clone())
-            .query(&[
-                ("response_type", "code"),
-                ("client_id", self.client_id),
-                ("redirect_uri", return_uri.as_str()),
-                ("state", state.as_str()),
-                ("code_challenge", challenge.as_str()),
-                ("code_challenge_method", "S256"),
-                ("resource", self.mcp_address.as_str()),
-                ("scope", server.scope.as_str()),
-            ])
+        let authorization = self
+            .authorization_request(&browser, server, &return_uri, &state, &challenge)
             .send()
             .await
             .unwrap();
@@ -245,7 +280,7 @@ impl ScriptedClient {
             .join(authorization.headers()[header::LOCATION].to_str().unwrap())
             .unwrap();
         assert_eq!(consent.origin(), server.authorize.origin());
-        let returned = approve_in_browser(&browser, &consent).await;
+        let returned = approve_in_browser(&browser, &consent, check_review).await;
         assert_eq!(returned.origin(), return_uri.origin());
         assert_eq!(returned.path(), return_uri.path());
         let response = browser
@@ -407,21 +442,40 @@ impl<'a> PortalSession<'a> {
             .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
     }
 
+    async fn get_json(&self, path: &str) -> Value {
+        let response = self.request(Method::GET, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+        response.json().await.unwrap()
+    }
+
     async fn application_access(&self) -> Value {
+        self.get_json("/v1/applications/access").await["result"].take()
+    }
+
+    async fn remove_application_grant(&self, access_id: &str, grant_id: &str) {
         let response = self
-            .request(Method::GET, "/v1/applications/access")
+            .request(
+                Method::DELETE,
+                &format!("/v1/applications/access/{access_id}/grants/{grant_id}"),
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let mut listing: Value = response.json().await.unwrap();
-        listing["result"].take()
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["result"],
+            json!({"removed":true})
+        );
     }
 }
 
 /// The browser follows the consent location and uses the portal's session and
 /// decision routes. The scripted client receives the result at its callback.
-async fn approve_in_browser(browser: &Client, consent: &Url) -> Url {
+async fn approve_in_browser(
+    browser: &Client,
+    consent: &Url,
+    check_review: impl FnOnce(&Value),
+) -> Url {
     let request_id = consent.path().strip_prefix("/ui/authorize/").unwrap();
     let portal = PortalSession::login(browser, consent).await;
     let pending = format!("/v1/applications/authorizations/{request_id}");
@@ -431,6 +485,7 @@ async fn approve_in_browser(browser: &Client, consent: &Url) -> Url {
     assert_eq!(review["result"]["canConnect"], true);
     let principal = review["principal"].as_str().unwrap();
     assert_eq!(principal, "alice");
+    check_review(&review["result"]);
     let decision = portal
         .request(Method::POST, &format!("{pending}/decision"))
         .json(&json!({"decision":"approve", "principalId":principal}))
@@ -470,6 +525,12 @@ async fn rpc_result(response: Response) -> Value {
 }
 
 async fn start_installed_broker() -> RunningBroker {
+    start_application_broker(broker_document).await
+}
+
+async fn start_application_broker(
+    config: impl FnOnce(&FixtureDir, &str) -> String,
+) -> RunningBroker {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
         agent_access_broker::build_identity(),
@@ -482,7 +543,7 @@ async fn start_installed_broker() -> RunningBroker {
         .secret_file("admin.token", seed(&directory))
         .unwrap();
     application
-        .config_document(broker_document(&directory, &origin))
+        .config_document(config(&directory, &origin))
         .start()
         .await
         .unwrap()
@@ -599,25 +660,165 @@ async fn installed_clients_discover_sign_in_renew_and_end_a_grant_on_reuse() {
     let portal = PortalSession::login(&browser, &account).await;
     let listing = portal.application_access().await;
     let (access_id, grant_id) = listed_sign_in(&listing, client);
-    let response = portal
-        .request(
-            Method::DELETE,
-            &format!("/v1/applications/access/{access_id}/grants/{grant_id}"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.json::<Value>().await.unwrap()["result"],
-        json!({"removed":true})
-    );
+    portal.remove_application_grant(access_id, grant_id).await;
     assert_eq!(portal.application_access().await["access"], json!([]));
     let dead_session = client
         .post_mcp(Some(&minted.access), Some(&mcp_session), tools_list())
         .await;
     assert_eq!(dead_session.status(), StatusCode::UNAUTHORIZED);
 
+    broker.shutdown();
+    assert!(broker.join().await.unwrap().is_clean());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlisted_clients_discover_sign_in_renew_and_remove_from_account() {
+    let broker =
+        start_application_broker(|directory, origin| unlisted_document(directory, origin, true))
+            .await;
+    let origin = broker.public_url();
+    let mut signed_in = Vec::new();
+    for (client_id, path) in [(CLIENT_ADDRESS, "/mcp"), (TYPED_ID, "/mcp/fake")] {
+        let client = ScriptedClient {
+            http: http_client(),
+            mcp_address: Url::parse(&format!("{origin}{path}")).unwrap(),
+            client_id,
+        };
+        let server = client.discover_authorization_server().await;
+        let first = client
+            .authorize_with_review(&server, |consent| {
+                assert_eq!(consent["applicationId"], "~unlisted");
+                assert_eq!(consent["clientId"], client_id);
+                assert_eq!(
+                    consent["returnTo"],
+                    json!({"kind":"local","host":"127.0.0.1"})
+                );
+            })
+            .await;
+        let first_session = client.initialize(&first.access).await;
+        client
+            .echo(&first.access, &first_session, "before unlisted renewal")
+            .await;
+        let renewed = Tokens::from_response(client.refresh(&server, &first.refresh).await).await;
+        assert!(first.access != renewed.access);
+        assert!(first.refresh != renewed.refresh);
+        client.close_session(&first.access, &first_session).await;
+        let session = client.initialize(&renewed.access).await;
+        client
+            .echo(&renewed.access, &session, "after unlisted renewal")
+            .await;
+        signed_in.push((client, server, first, renewed, session));
+    }
+
+    let (_, server, ..) = &signed_in[0];
+    let account = Url::parse(&server.issuer)
+        .unwrap()
+        .join("/ui/account")
+        .unwrap();
+    let browser = http_client();
+    let portal = PortalSession::login(&browser, &account).await;
+    for (removed, (client, server, first, renewed, session)) in signed_in.iter().enumerate() {
+        let listing = portal.application_access().await;
+        let [access] = listing["access"].as_array().unwrap().as_slice() else {
+            panic!("expected one shared access");
+        };
+        assert_eq!(access["applicationId"], "~unlisted");
+        assert_eq!(access["applicationName"], "Unlisted applications");
+        let grants = access["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), signed_in.len() - removed);
+        let grant = grants
+            .iter()
+            .find(|grant| grant["clientId"] == client.client_id)
+            .expect("the account must list this client's sign-in");
+        assert_eq!(grant["resource"], client.mcp_address.as_str());
+        assert_eq!(grant["liveTokenCount"], 2);
+        let tools = rpc_result(
+            client
+                .post_mcp(Some(&renewed.access), Some(session), tools_list())
+                .await,
+        )
+        .await;
+        assert!(!tools["tools"].as_array().unwrap().is_empty());
+        portal
+            .remove_application_grant(
+                access["accessId"].as_str().unwrap(),
+                grant["grantId"].as_str().unwrap(),
+            )
+            .await;
+        for tokens in [first, renewed] {
+            assert_eq!(
+                client
+                    .post_mcp(Some(&tokens.access), None, initialize_request())
+                    .await
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let refused = client.refresh(server, &tokens.refresh).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused.json::<Value>().await.unwrap(),
+                json!({"error":"invalid_grant"})
+            );
+        }
+    }
+    assert_eq!(portal.application_access().await["access"], json!([]));
+
+    broker
+        .rewrite_config(unlisted_document(broker.directory(), &origin, false))
+        .unwrap();
+    let reloaded = broker.reload().await.unwrap();
+    assert!(reloaded.is_success(), "{reloaded:?}");
+    let callback = MockServer::start().await;
+    let return_uri = Url::parse(&callback.uri())
+        .unwrap()
+        .join(CALLBACK_PATH)
+        .unwrap();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"synthetic verifier with no exchange"));
+    let audit = broker.audit().unwrap();
+    // Try the same clients' cached authorization endpoints after discovery turns off.
+    for (client, server, _, renewed, _) in &signed_in {
+        let discovery = client.post_mcp(None, None, initialize_request()).await;
+        assert_eq!(discovery.status(), StatusCode::UNAUTHORIZED);
+        let authenticate = discovery.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap();
+        assert!(!authenticate.contains("resource_metadata="));
+
+        let request_id = Uuid::new_v4().to_string();
+        let refused = client
+            .authorization_request(&browser, server, &return_uri, &request_id, &challenge)
+            .header(REQUEST_ID_HEADER, &request_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(!refused.headers().contains_key(header::LOCATION));
+        let page = refused.text().await.unwrap();
+        assert!(page.contains("Authorization request refused"));
+        assert!(!page.contains(return_uri.as_str()));
+        let records =
+            audit.require_request(&request_id, "broker", "applications.authorize.refused");
+        let [record] = records.as_slice() else {
+            panic!("expected one authorization refusal");
+        };
+        let details = &record["providerAudit"]["application"];
+        assert_eq!(details["reason"], "client_unknown");
+        if client.client_id == CLIENT_ADDRESS {
+            assert_eq!(details["clientId"], CLIENT_ADDRESS);
+            assert!(page.contains(&format!("<code>{CLIENT_ADDRESS}</code>")));
+        } else {
+            assert!(details.get("clientId").is_none());
+            assert!(!record.to_string().contains(TYPED_ID));
+            assert!(!page.contains(TYPED_ID));
+        }
+        let refused_refresh = client.refresh(server, &renewed.refresh).await;
+        assert_eq!(refused_refresh.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refused_refresh.json::<Value>().await.unwrap(),
+            json!({"error":"invalid_client"})
+        );
+    }
+    assert!(callback.received_requests().await.unwrap().is_empty());
     broker.shutdown();
     assert!(broker.join().await.unwrap().is_clean());
 }
@@ -668,6 +869,110 @@ async fn cli_lists_and_removes_an_installed_application_sign_in() {
         ended.json::<Value>().await.unwrap(),
         json!({"error":"invalid_grant"})
     );
+
+    broker.shutdown();
+    assert!(broker.join().await.unwrap().is_clean());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlisted_only_configuration_exposes_application_routes_and_exact_client_ids() {
+    let broker =
+        start_application_broker(|directory, origin| unlisted_document(directory, origin, true))
+            .await;
+    let origin = broker.public_url();
+    let account = Url::parse(&origin).unwrap().join("/ui/account").unwrap();
+    let browser = http_client();
+    let portal = PortalSession::login(&browser, &account).await;
+    assert_eq!(portal.application_access().await["access"], json!([]));
+
+    let catalog = portal.get_json("/v1/spec/catalog").await;
+    let openapi = portal.get_json("/v1/spec/openapi.json").await;
+    let send = portal.get_json("/v1/spec/send-schema.json").await;
+    let catalog_route = |path: &str, method: &str| {
+        catalog["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["route"] == path && route["method"] == method)
+            .unwrap_or_else(|| panic!("catalog is missing {method} {path}"))
+    };
+    let inspect = "/v1/applications/authorizations/{request}";
+    let list = "/v1/applications/access";
+    for (path, method) in [
+        (inspect, "GET"),
+        ("/v1/applications/authorizations/{request}/decision", "POST"),
+        (list, "GET"),
+        ("/v1/applications/access/{access}", "DELETE"),
+        ("/v1/applications/access/{access}/grants/{grant}", "DELETE"),
+    ] {
+        let route = catalog_route(path, method);
+        let method_key = method.to_ascii_lowercase();
+        assert_eq!(
+            openapi["paths"][path][method_key.as_str()]["operationId"],
+            route["operation"],
+        );
+        assert!(
+            send["oneOf"].as_array().unwrap().iter().any(|variant| {
+                variant["properties"]["route"]["const"] == path
+                    && variant["properties"]["method"]["const"] == method
+            }),
+            "send schema is missing {method} {path}"
+        );
+    }
+    let result_validator = |path: &str| {
+        let schema = &catalog_route(path, "GET")["resultSchema"];
+        assert_eq!(
+            schema,
+            &openapi["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["properties"]["result"]
+        );
+        jsonschema::options()
+            .should_validate_formats(true)
+            .build(schema)
+            .unwrap()
+    };
+    let consent_validator = result_validator(inspect);
+    for client_id in [TYPED_ID, CLIENT_ADDRESS] {
+        let client = ScriptedClient {
+            http: http_client(),
+            mcp_address: Url::parse(&format!("{origin}/mcp")).unwrap(),
+            client_id,
+        };
+        let server = client.discover_authorization_server().await;
+        client
+            .authorize_with_review(&server, |consent| {
+                assert_eq!(consent["applicationId"], "~unlisted");
+                assert_eq!(consent["applicationName"], "Unlisted applications");
+                assert_eq!(consent["clientId"], client_id);
+                assert!(consent_validator.is_valid(consent), "{consent}");
+            })
+            .await;
+    }
+
+    let token_file = broker.directory().join("admin.token");
+    let (success, listing) = admin_cli(
+        &origin,
+        &token_file,
+        &["principals", "application-access", "list", "alice"],
+    );
+    assert!(success, "{listing}");
+    let listing = &listing["result"];
+    assert_eq!(listing, &portal.application_access().await);
+    assert!(result_validator(list).is_valid(listing), "{listing}");
+    let [access] = listing["access"].as_array().unwrap().as_slice() else {
+        panic!("expected one shared application access");
+    };
+    assert_eq!(access["applicationId"], "~unlisted");
+    assert_eq!(access["applicationName"], "Unlisted applications");
+    assert_eq!(access["clientType"], "public");
+    let mut client_ids: Vec<_> = access["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| grant["clientId"].as_str().unwrap())
+        .collect();
+    client_ids.sort_unstable();
+    assert_eq!(client_ids, [TYPED_ID, CLIENT_ADDRESS]);
 
     broker.shutdown();
     assert!(broker.join().await.unwrap().is_clean());

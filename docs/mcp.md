@@ -8,7 +8,7 @@ connection setup.
 HTTP MCP accepts ordinary Broker invocation tokens and
 [managed workspace identity](managed-identity.md) through a named trusted caller.
 An installed application can acquire its Broker token through
-[MCP sign-in](#sign-in-with-a-listed-application).
+[MCP sign-in](#sign-in-from-an-mcp-client).
 Managed clients can use a protected caller bearer plus `X-Agent-Access-User` to
 select an explicitly bound human, directly or through an approved attester.
 Registered identity-token fingerprints also remain available. HTTP MCP refuses
@@ -295,13 +295,13 @@ The exact [delivery failure schema](../schemas/mcp/delivery-failure.v1.schema.js
 distinguishes execution from delivery. Inspect audit or upstream state before
 retrying an uncertain mutation.
 
-### Sign in with a listed application
+### Sign in from an MCP client
 
 Sign-in discovery is available when HTTP MCP is enabled with an `Authorization`
 Bearer identity source of type `broker_tokens`, browser sign-in is enabled with
-`browser_auth.public_origin`, and a registered application has
-`client_type = "public"`. Availability follows the active configuration after
-reload. For a deployment at one origin, set `[mcp].public_url` to
+`browser_auth.public_origin`, and either a public application is registered
+or `[unlisted_applications].enabled = true`. Availability follows the active
+configuration after reload. For a deployment at one origin, set `[mcp].public_url` to
 `https://broker.example.test/mcp` and `browser_auth.public_origin` to
 `https://broker.example.test`. Sharing the origin also supports clients that
 look for the authorization server at the MCP origin. See
@@ -312,11 +312,11 @@ look for the authorization server at the MCP origin. See
 2. The client uses the first 401's `resource_metadata` pointer to fetch the
    protected resource document. It reads authorization server metadata at
    the listed issuer and checks that the issuer matches.
-3. The client uses its configured client ID or, when advertised and
-   registered, its client address. It opens the authorization endpoint with
-   PKCE and a matching return address, such as the configured loopback
-   address with the client's listening port. It sends the MCP address as
-   `resource`. The person signs in through the portal and approves.
+3. The client uses a client ID or, when advertised, its client address. It
+   opens the authorization endpoint with PKCE and an accepted return
+   address. Unlisted applications return to a local HTTP address on their
+   listening port. The client sends the MCP address as `resource`. The
+   person signs in through the portal and approves.
 4. The client checks the browser return's `iss` against the issuer and
    exchanges the code and verifier for a Broker token and a refresh token.
    If your browser is on another machine and the client prompts you for the
@@ -326,12 +326,24 @@ look for the authorization server at the MCP origin. See
    using the new token on the old session returns 404 with an instruction
    to initialize again. Start a new session with the new token.
 
+For the approval details when the program supplies an unverified client ID,
+see [sign in from a program that is not listed](end-user-guide.md#sign-in-from-a-program-that-is-not-listed).
+
 Approving a sign-in for a service address creates its own grant. A service
 address selects the tools the connection shows. The application's
 `allowed_services` and the person's service grants limit where its token can
 act. In **Account > Applications**, use the recorded MCP address to find
 the sign-in you want. Its **Remove** button ends that sign-in's credentials.
 See [managing sign-ins](applications.md#managing-access).
+
+#### Sign in with a listed application
+
+In the [sign-in flow](#sign-in-from-an-mcp-client), use the registration ID
+your operator provided or the exact client address registered for the app.
+A listed public application can return to any local address by default.
+If the operator configures `redirect_uris`, the client must use a return
+address that matches the list. HTTPS returns must be listed. See
+[registering an application](applications.md#registering-an-application).
 
 #### Protected resource metadata
 
@@ -971,6 +983,36 @@ the client must restart the process. This bounds input buffering even for an
 unterminated frame. Other concurrent requests may have uncertain outcomes. Use
 the file input mode to keep large payloads out of protocol frames.
 
+## Application presentation defaults
+
+For an HTTP MCP request authenticated by a Broker token issued through an
+application, the application can set default output schemas, text copies
+and content format. This includes confidential and public registrations
+and the shared **Unlisted applications** configuration. A trusted caller
+can relay the request with that Broker token and receive the same application
+defaults. See
+[application MCP configuration](configuration.md#application-mcp-defaults).
+
+The Broker resolves each setting separately on every request.
+
+| Endpoint query | Application setting under `.mcp` | Fallback |
+| --- | --- | --- |
+| `outputSchemas` | `output_schemas` | `[mcp].output_schemas`, default `off` |
+| `includeTextCopy` | `include_text_copy` | `[mcp].include_text_copy`, default `true` |
+| `preferredOutputContentFormat` | `preferred_output_content_format` | Service preference, then Markdown |
+
+A query value wins, then the value from the application that issued the
+token, then the fallback. An explicit `outputContentFormat` tool argument
+still takes precedence over the connection's content preference. Application
+defaults are skipped when the issuing application cannot be determined,
+its registration is gone or unlisted applications are switched off.
+Separately issued invocation tokens, forwarded usernames and identity tokens,
+and local stdio use their normal defaults. HTTP MCP refuses forwarded
+application keys. A reload applies new defaults to the next request. The
+application lookup selects presentation only. It cannot admit or refuse a
+request or widen the token, and it does not change the identity source
+recorded in audit.
+
 ## Tool-result text copies
 
 MCP tool results carry the complete result in `structuredContent`. By default,
@@ -994,9 +1036,10 @@ agent-access mcp serve --service jira --include-text-copy=false
 ```
 
 Both overrides accept only literal lowercase `true` or `false`. HTTP resolves
-query parameter → Broker `[mcp].include_text_copy` → built-in `true`, separately
-on each request without session state. Stdio resolves command-line option →
-client `[mcp].include_text_copy` → built-in `true` at startup and keeps that
+the query, [application default](#application-presentation-defaults), then
+Broker `[mcp].include_text_copy` (built-in `true`) on each request. Stdio
+resolves command-line option → client `[mcp].include_text_copy` → built-in
+`true` at startup and keeps that
 selection until restart, including for local errors after a config change.
 The control is not an MCP tool argument and has no environment setting.
 
@@ -1037,6 +1080,8 @@ Body-capable action schemas expose optional `outputContentFormat` beside `inputs
 It is an exact request from the action's supported `markdown`, `text`, `adf` or
 `storage` formats. Unsupported selections fail without provider lookup. Omit the
 argument to use the connection preference, service preference, then Markdown.
+An HTTP connection preference comes from its query or the
+[issuing application's default](#application-presentation-defaults).
 If the chosen preference is unsupported, the action's declared native format is
 used without trying lower preference tiers. Body-free actions ignore preferences
 and do not expose the exact argument. Write `contentFormat` and upstream
@@ -1102,9 +1147,10 @@ responses and the non-MCP CLI `actions describe` output.
 | HTTP | `https://broker.example.com/mcp?outputSchemas=on`, likewise `/mcp/<service>?outputSchemas=on` | `outputSchemas=off` |
 | Stdio | `agent-access mcp serve --output-schemas on` | `--output-schemas off` |
 
-When the override is absent, HTTP uses Broker `[mcp].output_schemas` and
-stdio uses client `[mcp].output_schemas`; both default to `"off"`. Set `"on"`
-in the respective TOML to advertise schemas without an explicit override.
+When the query is absent, HTTP uses the
+[application default](#application-presentation-defaults) when available,
+then Broker `[mcp].output_schemas`. Stdio uses client `[mcp].output_schemas`.
+The built-in value is `"off"` for both transports.
 Stdio does not inherit the Broker setting. There is no environment override.
 
 HTTP evaluates the parameter against the admitted configuration on every request

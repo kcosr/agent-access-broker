@@ -31,7 +31,7 @@ pub(super) async fn renew(apps: &Apps, client_id: &str, token: &str) -> Value {
     answer
 }
 
-fn refresh_token(answer: &Value) -> &str {
+pub(super) fn refresh_token(answer: &Value) -> &str {
     answer["refresh_token"].as_str().unwrap()
 }
 
@@ -41,7 +41,7 @@ fn refresh_bytes(token: &str) -> [u8; 48] {
     URL_SAFE_NO_PAD.decode(encoded).unwrap().try_into().unwrap()
 }
 
-fn assert_rotated(before: &str, after: &str) {
+pub(super) fn assert_rotated(before: &str, after: &str) {
     let before = refresh_bytes(before);
     let after = refresh_bytes(after);
     assert!(before[..16] == after[..16], "the grant's handle changed");
@@ -88,7 +88,7 @@ fn retired_tokens(apps: &Apps, grant_id: &str) -> Vec<RetiredToken> {
         .collect()
 }
 
-fn age_retired_token(apps: &Apps, grant_id: &str, token: &str, age_seconds: i64) {
+pub(super) fn age_retired_token(apps: &Apps, grant_id: &str, token: &str, age_seconds: i64) {
     let retired_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     assert_eq!(
         store_connection(apps)
@@ -368,7 +368,7 @@ async fn installed_refresh_accepts_scope_and_local_mcp_resources_without_retarge
     assert_rotated(original, refresh_token(&renewed));
     let renewed_grant = issued_grant(&apps, &renewed);
     assert_eq!(renewed_grant.id, grant.id);
-    assert_eq!(renewed_grant.client_id_url.as_deref(), Some(CLIENT_ADDRESS));
+    assert_eq!(renewed_grant.client_id.as_deref(), Some(CLIENT_ADDRESS));
     assert_eq!(renewed_grant.resource.as_deref(), Some(original_resource));
     assert_eq!(apps.invoke(credential(&renewed)).await, StatusCode::OK);
 }
@@ -710,7 +710,7 @@ async fn changing_the_registered_client_address_or_type_strands_its_refresh_toke
     let editor = changed.applications.get_mut(EDITOR).unwrap();
     editor.client_type = ApplicationClientType::Confidential;
     editor.client_secret_ref = Some(format!("file:{}", secret_path.display()));
-    editor.redirect_uris = vec![REDIRECT.into()];
+    editor.redirect_uris = Some(vec![REDIRECT.into()]);
     apps.fixture._broker.reload_config(&changed).await;
 
     for (old_client_id, old_reply) in [(CLIENT_ADDRESS, &addressed), (EDITOR, &by_id)] {
@@ -767,7 +767,7 @@ async fn installed_revocation_ends_only_the_owned_grant_or_broker_token() {
     assert_eq!(
         store_connection(&apps)
             .execute(
-                "UPDATE application_grants SET client_id_url = ?2 WHERE grant_id = ?1",
+                "UPDATE application_grants SET client_id = ?2 WHERE grant_id = ?1",
                 params![
                     different_grant.id,
                     "https://former.example/oauth/client.json"

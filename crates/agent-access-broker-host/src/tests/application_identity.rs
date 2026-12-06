@@ -55,7 +55,7 @@ pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
             client_type: agent_access_core::ApplicationClientType::Confidential,
             client_id_url: None,
             client_secret_ref: Some(format!("file:{}", secret.display())),
-            redirect_uris: vec![REDIRECT.into()],
+            redirect_uris: Some(vec![REDIRECT.into()]),
             connect: agent_access_core::ApplicationConnectLevel::ReadWrite,
             allowed_execution_contexts: config
                 .execution_context
@@ -65,6 +65,7 @@ pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
             allowed_services: Some(services.iter().map(|value| (*value).into()).collect()),
             access_key_types: Some(vec![KEY_TYPE.into()]),
             access_token_ttl: "1h".into(),
+            mcp: None,
             refresh_idle_ttl: "90d".into(),
         },
     );

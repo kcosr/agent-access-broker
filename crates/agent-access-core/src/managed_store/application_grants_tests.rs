@@ -53,7 +53,7 @@ fn migration_042_keeps_refresh_tokens_credentials_settings_and_open_exchanges() 
     let expires = normalized_timestamp(now + Duration::minutes(5));
     {
         let conn = old.connection.lock().unwrap();
-        // Write the 041 row shapes directly. The current mint paths require 042.
+        // Seed the 041 row shapes before running the newer migrations.
         conn.execute(
             "INSERT INTO application_access
              (access_id, principal_id, application_id, enabled, read_only, version,
@@ -283,6 +283,191 @@ fn migration_042_keeps_refresh_tokens_credentials_settings_and_open_exchanges() 
     assert!(exchanged.access.connected);
     assert_eq!(exchanged.access.access_id, FIRST_APPROVAL);
     assert_eq!(exchanged.access.version, placeholder.version);
+}
+
+#[test]
+fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
+    const ACCESS_ID: &str = "00000000-0000-4000-8000-000000000021";
+    const GRANT_ID: &str = "00000000-0000-4000-8000-000000000022";
+    const TOKEN_ID: &str = "00000000-0000-4000-8000-000000000023";
+    const CLIENT_ID: &str = "https://editor.example/oauth/client.json";
+    const RESOURCE: &str = "https://broker.example.test/mcp";
+    let temp = temp();
+    let path = temp.path().join("store.sqlite");
+    let old = store_at(&path, Some(MANAGED_STORE_APPLICATION_GRANTS_VERSION));
+    principal(&old, "alice", "user");
+    let public = ApplicationRegistration {
+        client_type: ApplicationClientType::Public,
+        client_id: Some(CLIENT_ID.into()),
+        ..registration(false)
+    };
+    let parameters = ApplicationAuthorizationParameters {
+        resource: Some(RESOURCE.into()),
+        ..parameters()
+    };
+    let hasher = hasher();
+    let (refresh_token, handle_hash) = application_refresh::issue_refresh_token(&hasher).unwrap();
+    let broker_token = generate_broker_token(&BrokerTokenClass::AgentInvoke);
+    let code = generate_application_secret(AUTHORIZATION_CODE_PREFIX);
+    let request = generate_application_secret("");
+    let request_hash = request_hash(&request);
+    let nonce = [8_u8; 12];
+    let ciphertext = request_payload_cipher(&hasher, &request)
+        .unwrap()
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &serde_json::to_vec(&parameters).unwrap(),
+                aad: &request_hash,
+            },
+        )
+        .unwrap();
+    let now = Utc::now();
+    let created = normalized_timestamp(now - Duration::minutes(1));
+    let expires = normalized_timestamp(now + Duration::minutes(5));
+    let ledger = |conn: &Connection| -> Vec<(String, String, String)> {
+        let mut statement = conn
+            .prepare("SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version")
+            .unwrap();
+        collect_rows(
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let before = {
+        let conn = old.connection.lock().unwrap();
+        // Write the 042 shapes directly before opening with the new catalog.
+        conn.execute(
+            "INSERT INTO application_access
+             (access_id, principal_id, application_id, enabled, read_only, version,
+              created_at, connected_at, updated_at, updated_by, last_used_at)
+             VALUES (?1, 'alice', ?2, 1, 0, 1, ?3, ?3, ?3, 'alice', ?3)",
+            params![ACCESS_ID, APP, created],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO application_grants
+             (grant_id, access_id, rotates, client_id_url, resource, created_at, last_used_at,
+              refresh_token_hash, refresh_handle_hash)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5, ?6, ?7)",
+            params![
+                GRANT_ID,
+                ACCESS_ID,
+                CLIENT_ID,
+                RESOURCE,
+                created,
+                hasher.hash(&refresh_token).unwrap(),
+                handle_hash
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO broker_tokens
+             (token_id, token_hash, principal_id, name, token_class, scopes_json,
+              created_at, expires_at, created_by, application_access_id, application_grant_id)
+             VALUES (?1, ?2, 'alice', 'Example Editor', 'agent_invoke', ?3, ?4, ?5, 'alice', ?6, ?7)",
+            params![TOKEN_ID, hasher.hash(&broker_token).unwrap(), token_scopes(public.terms.as_ref().unwrap(), false).to_string(), created, expires, ACCESS_ID, GRANT_ID],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO application_authorization_codes
+             (code_hash, access_id, application_id, client_id, client_type, resource,
+              redirect_uri, code_challenge, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, 'public', ?5, ?6, ?7, ?8, ?9)",
+            params![
+                hasher.hash(&code).unwrap(),
+                ACCESS_ID,
+                APP,
+                CLIENT_ID,
+                RESOURCE,
+                parameters.redirect_uri,
+                parameters.code_challenge,
+                created,
+                expires
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO application_authorization_requests
+             (request_sequence, request_hash, application_id, client_id, client_type,
+              encrypted_payload, encryption_nonce, created_at, expires_at)
+             VALUES (7, ?1, ?2, ?3, 'public', ?4, ?5, ?6, ?7)",
+            params![
+                request_hash,
+                APP,
+                CLIENT_ID,
+                ciphertext,
+                nonce.as_slice(),
+                created,
+                expires
+            ],
+        )
+        .unwrap();
+        ledger(&conn)
+    };
+    drop(old);
+
+    let store = store_at(&path, None);
+    assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION));
+    {
+        let conn = store.connection.lock().unwrap();
+        let after = ledger(&conn);
+        let (new, unchanged) = after.split_last().unwrap();
+        assert_eq!(unchanged, before.as_slice());
+        assert_eq!(new.0, MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION);
+        assert_eq!(
+            new.1,
+            sha256_hex(include_str!("application_client_ids.sql").as_bytes())
+        );
+        for (table, column) in [
+            ("application_grants", "client_id_url"),
+            ("application_grants", "client_name"),
+            ("application_authorization_codes", "client_name"),
+            ("application_authorization_requests", "description_name"),
+            ("application_authorization_requests", "description_attempts"),
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "{table}.{column} should be absent");
+        }
+    }
+    let access = only_access(&store, "alice");
+    let [grant] = access.grants.as_slice() else {
+        panic!("expected one preserved grant");
+    };
+    assert_eq!(grant.grant_id, GRANT_ID);
+    assert_eq!(grant.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(grant.resource.as_deref(), Some(RESOURCE));
+    assert_eq!(grant.live_token_count, 1);
+    assert_eq!(
+        store.broker_token_application(TOKEN_ID).unwrap().as_deref(),
+        Some(APP)
+    );
+    assert!(resolves(&store, &broker_token).is_ok());
+    let pending = store
+        .application_authorization_request(&hasher, &request)
+        .unwrap();
+    assert!(pending.matches_registration(&public));
+    assert_eq!(pending.parameters, parameters);
+    let exchanged = mint(&store, Some(&public), code_grant(&code)).unwrap();
+    assert_eq!(exchanged.client_id.as_deref(), Some(CLIENT_ID));
+    let renewed = mint(
+        &store,
+        Some(&public),
+        ApplicationGrant::RotatingRefreshToken {
+            refresh_token: &refresh_token,
+            resource_valid: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(renewed.grant_id, GRANT_ID);
+    assert_eq!(renewed.client_id.as_deref(), Some(CLIENT_ID));
 }
 
 #[test]

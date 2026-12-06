@@ -16,19 +16,20 @@ pub(super) fn add(
     // Evaluated independently on every request, so all three controls are
     // declared on each path item and apply to every HTTP method.
     let query_contract = "Only the literal query keys outputSchemas, preferredOutputContentFormat and includeTextCopy are accepted, each at most once in any order. Keys and values are matched without percent or form decoding; unknown keys, invalid or empty values, repeated keys and empty query segments are rejected with HTTP 400 before dispatch. Trusted-username ingress returns the audited identity_assertion_invalid envelope for malformed queries.";
+    let application_default = "With no query value, an application-issued Broker token uses that application's current MCP setting when available.";
     let output_schemas = json!({
         "in":"query", "name":"outputSchemas", "required":false,
-        "description":format!("MCP output-schema advertisement for this request. on adds each tool's outputSchema and output-schema metadata in action details; off omits that metadata. Omission uses Broker [mcp].output_schemas (built-in off). Evaluated independently on every request and bound to catalog cursors, never stored in session identity. It never changes identity, context, grants, credentials, tool names, inputs or results. {query_contract}"),
+        "description":format!("MCP output-schema advertisement for this request. on adds each tool's outputSchema and output-schema metadata in action details. off omits that metadata. {application_default} The schema default shows the fallback from Broker [mcp].output_schemas (built-in off). Evaluated independently on every request and bound to catalog cursors, never stored in session identity. It never changes identity, context, grants, credentials, tool names, inputs or results. {query_contract}"),
         "schema":{"type":"string","enum":["on","off"],"default":defaults.output_schemas.as_str()}
     });
     let preferred_output_content_format = json!({
         "in":"query", "name":"preferredOutputContentFormat", "required":false,
-        "description":"Soft preference for rich-text fields within JSON results, overridden by an exact outputContentFormat tool argument. Omission uses the service preference, then Markdown; an unsupported preference selects the action's native format. Evaluated per request and bound to catalog cursors.",
+        "description":format!("Soft preference for rich-text fields within JSON results, overridden by an exact outputContentFormat tool argument. {application_default} Without that setting, use the service preference and then Markdown. An unsupported preference selects the action's native format. Evaluated per request and bound to catalog cursors."),
         "schema":{"type":"string","enum":["markdown","text","adf","storage"]}
     });
     let include_text_copy = json!({
         "in":"query", "name":"includeTextCopy", "required":false,
-        "description":"Include a readable text copy beside each structured tool result. false emits top-level content: [] while retaining complete structuredContent, isError and metadata, including tool errors. Omission uses Broker [mcp].include_text_copy (built-in true). Evaluated per request; does not affect session identity or discovery cursors. Only the literal values true and false are accepted.",
+        "description":format!("Include a readable text copy beside each structured tool result. false emits top-level content: [] while retaining complete structuredContent, isError and metadata, including tool errors. {application_default} The schema default shows the fallback from Broker [mcp].include_text_copy (built-in true). Evaluated per request without affecting session identity or discovery cursors. Only the literal values true and false are accepted."),
         "schema":{"type":"boolean","enum":[true,false],"default":defaults.include_text_copy}
     });
     let error = json!({"type":"object","required":["jsonrpc","error"],"properties":{"jsonrpc":{"const":"2.0"},"id":{"type":["string","integer","null"]},"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"data":{}}}}});
@@ -202,6 +203,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(parameter["required"], false, "{path} {name}");
                 assert_eq!(parameter["schema"], schema, "{path} {name}");
+                assert!(
+                    parameter["description"]
+                        .as_str()
+                        .unwrap()
+                        .contains("With no query value, an application-issued Broker token"),
+                    "{path} {name}"
+                );
             }
             let description = document["paths"][path]["description"].as_str().unwrap();
             for contract in [

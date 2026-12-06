@@ -3,19 +3,22 @@
 use crate::{
     BrokerConfig, DEFAULT_EXECUTION_CONTEXT, DEFAULT_MAX_SELF_ISSUED_AGENT_INVOKE_TTL_SECONDS,
     HostConfigError, is_safe_identifier, is_valid_execution_context_value, load_secret_ref_value,
-    parse_ttl_seconds,
+    mcp::OutputSchemas, parse_ttl_seconds,
 };
+use agent_access_provider::presentation::OutputContentFormat;
 use agent_access_provider::{is_loopback_or_localhost, is_service_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
-use url::{Host, Url};
+use url::{Host, Origin, Url};
 
 /// `[applications]`, keyed by application ID.
 pub type ApplicationsConfig = BTreeMap<String, ApplicationConfig>;
 
 pub const APPLICATION_ID_MAX_BYTES: usize = 64;
+/// The shared access for clients not listed in the configuration.
+pub const UNLISTED_APPLICATION_ID: &str = "~unlisted";
 /// Refresh target for a key presented to a resolving service.
 pub const APPLICATION_ACCESS_KEY_RESOURCE: &str = "urn:agent-access-broker:access-key";
 /// Refresh target for a key whose fingerprint may also be forwarded to the Broker.
@@ -27,6 +30,8 @@ const APPLICATION_MAX_REDIRECT_URIS: usize = 16;
 const APPLICATION_DISPLAY_NAME_MAX_BYTES: usize = 128;
 const APPLICATION_SECRET_MIN_BYTES: usize = 16;
 const APPLICATION_SECRET_MAX_BYTES: usize = 1024;
+const APPLICATION_DEFAULT_ACCESS_TOKEN_TTL: &str = "8h";
+const APPLICATION_DEFAULT_REFRESH_IDLE_TTL: &str = "90d";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +41,7 @@ pub struct ApplicationConfig {
     pub client_type: ApplicationClientType,
     pub client_id_url: Option<String>,
     pub client_secret_ref: Option<String>,
-    pub redirect_uris: Vec<String>,
+    pub redirect_uris: Option<Vec<String>>,
     pub connect: ApplicationConnectLevel,
     pub allowed_execution_contexts: Vec<String>,
     pub allowed_services: Option<Vec<String>>,
@@ -46,12 +51,36 @@ pub struct ApplicationConfig {
     pub access_token_ttl: String,
     #[serde(default = "default_refresh_idle_ttl")]
     pub refresh_idle_ttl: String,
+    pub mcp: Option<ApplicationMcpConfig>,
 }
 
 impl ApplicationConfig {
     fn access_key_types(&self) -> &[String] {
         self.access_key_types.as_deref().unwrap_or_default()
     }
+}
+
+/// `[unlisted_applications]`: one set of terms for all unlisted clients.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnlistedApplicationsConfig {
+    pub enabled: bool,
+    pub connect: Option<ApplicationConnectLevel>,
+    pub allowed_execution_contexts: Option<Vec<String>>,
+    pub allowed_services: Option<Vec<String>>,
+    pub access_token_ttl: Option<String>,
+    pub refresh_idle_ttl: Option<String>,
+    pub mcp: Option<ApplicationMcpConfig>,
+}
+
+/// Optional HTTP MCP presentation defaults for Broker tokens issued through
+/// an application. A request's query takes precedence per field.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationMcpConfig {
+    pub output_schemas: Option<OutputSchemas>,
+    pub include_text_copy: Option<bool>,
+    pub preferred_output_content_format: Option<OutputContentFormat>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,11 +101,11 @@ impl ApplicationClientType {
 }
 
 pub fn default_access_token_ttl() -> String {
-    "8h".to_string()
+    APPLICATION_DEFAULT_ACCESS_TOKEN_TTL.to_string()
 }
 
 pub fn default_refresh_idle_ttl() -> String {
-    "90d".to_string()
+    APPLICATION_DEFAULT_REFRESH_IDLE_TTL.to_string()
 }
 
 /// What every person who connects the application receives. The person does
@@ -202,9 +231,13 @@ fn is_valid_public_redirect_uri(value: &str) -> bool {
 
 fn accepts_redirect_uri(
     client_type: ApplicationClientType,
-    registered: &[String],
+    registered: Option<&[String]>,
     requested: &str,
 ) -> bool {
+    let Some(registered) = registered else {
+        return client_type == ApplicationClientType::Public
+            && is_application_local_redirect_uri(requested);
+    };
     if client_type == ApplicationClientType::Confidential {
         return registered.iter().any(|uri| uri == requested);
     }
@@ -239,6 +272,21 @@ fn is_dns_name(host: &str) -> bool {
 
 /// Whether an HTTPS client address is in normal form on a separate origin.
 pub fn is_valid_application_client_id_url(config: &BrokerConfig, value: &str) -> bool {
+    valid_client_id_url(value, &excluded_client_origins(config))
+}
+
+fn excluded_client_origins(config: &BrokerConfig) -> Vec<Origin> {
+    [
+        config.browser_auth.public_origin.as_deref(),
+        config.mcp.public_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| Url::parse(value).ok().map(|url| url.origin()))
+    .collect()
+}
+
+fn valid_client_id_url(value: &str, excluded_origins: &[Origin]) -> bool {
     let Some(address) = HttpAddress::parse(value, APPLICATION_CLIENT_ID_URL_MAX_BYTES) else {
         return false;
     };
@@ -250,21 +298,24 @@ pub fn is_valid_application_client_id_url(config: &BrokerConfig, value: &str) ->
     {
         return false;
     }
-    let origin = url.origin();
-    ![
-        config.browser_auth.public_origin.as_deref(),
-        config.mcp.public_url.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|value| Url::parse(value).ok())
-    .any(|url| url.origin() == origin)
+    !excluded_origins.contains(&url.origin())
 }
 
-pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
-    if config.applications.is_empty() {
-        return;
+fn valid_application_id_syntax(value: &str) -> bool {
+    value.len() <= APPLICATION_ID_MAX_BYTES && is_safe_identifier(value) && !value.contains(':')
+}
+
+fn valid_unlisted_client_id(value: &str, excluded_origins: &[Origin]) -> bool {
+    if value.starts_with("https://") {
+        return valid_client_id_url(value, excluded_origins);
     }
+    !crate::has_broker_secret_prefix(value)
+        && !value.starts_with("aac_")
+        && !value.starts_with("aar_")
+        && valid_application_id_syntax(value)
+}
+
+fn validate_prerequisites(config: &BrokerConfig, label: &str, errors: &mut Vec<String>) {
     if config.identity.authority != "managed"
         || config.managed_store.is_none()
         || config.broker_tokens.is_none()
@@ -274,27 +325,31 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
             .iter()
             .any(|source| source.kind == "broker_tokens")
     {
-        errors.push(
-            "applications requires managed identity, managed_store, broker_tokens and a broker_tokens identity source"
-                .to_string(),
-        );
+        errors.push(format!(
+            "{label} requires managed identity, managed_store, broker_tokens and a broker_tokens identity source"
+        ));
     }
     if !config.browser_auth.enabled || config.browser_auth.public_origin.is_none() {
-        errors.push(
-            "applications requires browser_auth.enabled and browser_auth.public_origin".to_string(),
-        );
+        errors.push(format!(
+            "{label} requires browser_auth.enabled and browser_auth.public_origin"
+        ));
     }
     if !config.management.enabled {
-        errors.push("applications requires management.enabled".to_string());
+        errors.push(format!("{label} requires management.enabled"));
     }
-    let max_ttl = max_access_token_ttl_seconds(config);
+}
+
+pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
+    if !config.applications.is_empty() {
+        validate_prerequisites(config, "applications", errors);
+    }
+    validate_unlisted_applications(config, errors);
     let mut client_addresses = BTreeSet::new();
     for (id, application) in &config.applications {
         let label = format!("applications.{id}");
         if crate::has_broker_secret_prefix(id) {
             errors.push("applications: application IDs must not begin with aab_".to_string());
-        } else if !is_safe_identifier(id) || id.len() > APPLICATION_ID_MAX_BYTES || id.contains(':')
-        {
+        } else if !valid_application_id_syntax(id) {
             errors.push(format!(
                 "{label} has an invalid application ID; use at most {APPLICATION_ID_MAX_BYTES} safe identifier characters"
             ));
@@ -346,35 +401,109 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
                 }
             }
         }
-        if application.redirect_uris.is_empty()
-            || application.redirect_uris.len() > APPLICATION_MAX_REDIRECT_URIS
+        validate_redirect_uris(application, &label, errors);
+        validate_access_limits(
+            config,
+            &label,
+            Some(&application.allowed_execution_contexts),
+            application.allowed_services.as_deref(),
+            Some(&application.access_token_ttl),
+            Some(&application.refresh_idle_ttl),
+            errors,
+        );
+        let mut seen = BTreeSet::new();
+        if application.access_key_types().len() > crate::ACCESS_KEY_MAX_TYPES
+            || application
+                .access_key_types()
+                .iter()
+                .any(|id| !seen.insert(id) || !config.access_key_types.contains_key(id))
         {
             errors.push(format!(
-                "{label}.redirect_uris must list 1 to {APPLICATION_MAX_REDIRECT_URIS} URIs"
+                "{label}.access_key_types must list at most {} distinct configured access key types",
+                crate::ACCESS_KEY_MAX_TYPES
             ));
         }
-        let mut seen = BTreeSet::new();
-        for uri in &application.redirect_uris {
-            match application.client_type {
-                ApplicationClientType::Confidential if !is_valid_application_redirect_uri(uri) => errors.push(format!(
-                    "{label}.redirect_uris entries must be absolute https URIs (http only for loopback hosts) without fragment or credentials"
-                )),
-                ApplicationClientType::Public if !is_valid_public_redirect_uri(uri) => errors.push(format!(
-                    "{label}.redirect_uris entries must be local http or absolute https URIs without fragment or credentials"
-                )),
-                _ => {}
-            }
-            if !seen.insert(uri) {
-                errors.push(format!("{label}.redirect_uris must not repeat a URI"));
-            }
+    }
+}
+
+fn validate_redirect_uris(application: &ApplicationConfig, label: &str, errors: &mut Vec<String>) {
+    let Some(redirect_uris) = application.redirect_uris.as_ref() else {
+        if application.client_type == ApplicationClientType::Confidential {
+            errors.push(format!("{label}.redirect_uris is required"));
         }
-        if application.allowed_execution_contexts.is_empty() {
+        return;
+    };
+    if redirect_uris.is_empty() || redirect_uris.len() > APPLICATION_MAX_REDIRECT_URIS {
+        errors.push(format!(
+            "{label}.redirect_uris must list 1 to {APPLICATION_MAX_REDIRECT_URIS} URIs"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for uri in redirect_uris {
+        match application.client_type {
+            ApplicationClientType::Confidential if !is_valid_application_redirect_uri(uri) => errors.push(format!(
+                "{label}.redirect_uris entries must be absolute https URIs (http only for loopback hosts) without fragment or credentials"
+            )),
+            ApplicationClientType::Public if !is_valid_public_redirect_uri(uri) => errors.push(format!(
+                "{label}.redirect_uris entries must be local http or absolute https URIs without fragment or credentials"
+            )),
+            _ => {}
+        }
+        if !seen.insert(uri) {
+            errors.push(format!("{label}.redirect_uris must not repeat a URI"));
+        }
+    }
+}
+
+fn validate_unlisted_applications(config: &BrokerConfig, errors: &mut Vec<String>) {
+    let application = &config.unlisted_applications;
+    let label = "unlisted_applications";
+    if application.enabled {
+        validate_prerequisites(config, label, errors);
+        if application.connect.is_none() {
+            errors.push(format!("{label}.connect is required when enabled"));
+        }
+        if application.allowed_execution_contexts.is_none() {
+            errors.push(format!(
+                "{label}.allowed_execution_contexts is required when enabled"
+            ));
+        }
+    }
+    if application.connect == Some(ApplicationConnectLevel::None) {
+        errors.push(format!("{label}.connect must be read_only or read_write"));
+    }
+    validate_access_limits(
+        config,
+        label,
+        application.allowed_execution_contexts.as_deref(),
+        application.allowed_services.as_deref(),
+        application.access_token_ttl.as_deref().or(application
+            .enabled
+            .then_some(APPLICATION_DEFAULT_ACCESS_TOKEN_TTL)),
+        application.refresh_idle_ttl.as_deref().or(application
+            .enabled
+            .then_some(APPLICATION_DEFAULT_REFRESH_IDLE_TTL)),
+        errors,
+    );
+}
+
+fn validate_access_limits(
+    config: &BrokerConfig,
+    label: &str,
+    allowed_execution_contexts: Option<&[String]>,
+    allowed_services: Option<&[String]>,
+    access_token_ttl: Option<&str>,
+    refresh_idle_ttl: Option<&str>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(contexts) = allowed_execution_contexts {
+        if contexts.is_empty() {
             errors.push(format!(
                 "{label}.allowed_execution_contexts must not be empty"
             ));
         }
         let mut seen = BTreeSet::new();
-        for context in &application.allowed_execution_contexts {
+        for context in contexts {
             if !is_valid_execution_context_value(context)
                 || !seen.insert(context)
                 || !config
@@ -389,32 +518,22 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
                 ));
             }
         }
-        if let Some(services) = &application.allowed_services {
-            let mut seen = BTreeSet::new();
-            if services.is_empty()
-                || services
-                    .iter()
-                    .any(|service| !is_service_name(service) || !seen.insert(service))
-            {
-                errors.push(format!(
-                    "{label}.allowed_services must list distinct service names when set"
-                ));
-            }
-        }
+    }
+    if let Some(services) = allowed_services {
         let mut seen = BTreeSet::new();
-        if application.access_key_types().len() > crate::ACCESS_KEY_MAX_TYPES
-            || application
-                .access_key_types()
+        if services.is_empty()
+            || services
                 .iter()
-                .any(|id| !seen.insert(id) || !config.access_key_types.contains_key(id))
+                .any(|service| !is_service_name(service) || !seen.insert(service))
         {
             errors.push(format!(
-                "{label}.access_key_types must list at most {} distinct configured access key types",
-                crate::ACCESS_KEY_MAX_TYPES
+                "{label}.allowed_services must list distinct service names when set"
             ));
         }
-        match parse_ttl_seconds(&application.access_token_ttl) {
-            Some(seconds) if seconds <= max_ttl => {}
+    }
+    if let Some(ttl) = access_token_ttl {
+        match parse_ttl_seconds(ttl) {
+            Some(seconds) if seconds <= max_access_token_ttl_seconds(config) => {}
             Some(_) => errors.push(format!(
                 "{label}.access_token_ttl must not exceed broker_tokens.max_self_issued_agent_invoke_ttl"
             )),
@@ -422,13 +541,13 @@ pub(crate) fn validate(config: &BrokerConfig, errors: &mut Vec<String>) {
                 "{label}.access_token_ttl must be a duration such as 30m, 8h, or 1d"
             )),
         }
-        if parse_ttl_seconds(&application.refresh_idle_ttl)
-            .is_none_or(|seconds| seconds > 3650 * 24 * 60 * 60)
-        {
-            errors.push(format!(
-                "{label}.refresh_idle_ttl must be a duration of at most 3650d, such as 90d"
-            ));
-        }
+    }
+    if refresh_idle_ttl.is_some_and(|ttl| {
+        parse_ttl_seconds(ttl).is_none_or(|seconds| seconds > 3650 * 24 * 60 * 60)
+    }) {
+        errors.push(format!(
+            "{label}.refresh_idle_ttl must be a duration of at most 3650d, such as 90d"
+        ));
     }
 }
 
@@ -452,21 +571,24 @@ pub struct ApplicationAccessTerms {
 pub struct ApplicationRegistration {
     pub application_id: String,
     pub client_type: ApplicationClientType,
-    pub client_id_url: Option<String>,
-    pub redirect_uris: Vec<String>,
+    /// A listed client address or the exact ID of an unlisted client.
+    pub client_id: Option<String>,
+    pub redirect_uris: Option<Vec<String>>,
     /// `None` while the application's level is `none`.
     pub terms: Option<ApplicationAccessTerms>,
 }
 
 impl ApplicationRegistration {
     pub fn client_id(&self) -> &str {
-        self.client_id_url
-            .as_deref()
-            .unwrap_or(&self.application_id)
+        self.client_id.as_deref().unwrap_or(&self.application_id)
     }
 
     pub fn accepts_redirect_uri(&self, redirect_uri: &str) -> bool {
-        accepts_redirect_uri(self.client_type, &self.redirect_uris, redirect_uri)
+        accepts_redirect_uri(
+            self.client_type,
+            self.redirect_uris.as_deref(),
+            redirect_uri,
+        )
     }
 }
 
@@ -490,6 +612,57 @@ impl std::fmt::Debug for RegisteredApplication {
 }
 
 impl RegisteredApplication {
+    fn load(
+        id: &str,
+        config: ApplicationConfig,
+        secret: Option<Arc<str>>,
+    ) -> Result<Self, HostConfigError> {
+        let ttl = |value: &str| {
+            parse_ttl_seconds(value).ok_or_else(|| {
+                HostConfigError::invalid(format!("application {id} has an invalid duration"))
+            })
+        };
+        Ok(Self {
+            id: id.to_string(),
+            access_token_ttl_seconds: ttl(&config.access_token_ttl)?,
+            refresh_idle_ttl_seconds: ttl(&config.refresh_idle_ttl)?,
+            config,
+            secret,
+        })
+    }
+
+    fn unlisted(config: &UnlistedApplicationsConfig) -> Result<Self, HostConfigError> {
+        let disabled = UnlistedApplicationsConfig::default();
+        let config = if config.enabled { config } else { &disabled };
+        Self::load(
+            UNLISTED_APPLICATION_ID,
+            ApplicationConfig {
+                display_name: "Unlisted applications".into(),
+                client_type: ApplicationClientType::Public,
+                client_id_url: None,
+                client_secret_ref: None,
+                redirect_uris: None,
+                connect: config.connect.unwrap_or(ApplicationConnectLevel::None),
+                allowed_execution_contexts: config
+                    .allowed_execution_contexts
+                    .clone()
+                    .unwrap_or_default(),
+                allowed_services: config.allowed_services.clone(),
+                access_key_types: None,
+                access_token_ttl: config
+                    .access_token_ttl
+                    .clone()
+                    .unwrap_or_else(default_access_token_ttl),
+                refresh_idle_ttl: config
+                    .refresh_idle_ttl
+                    .clone()
+                    .unwrap_or_else(default_refresh_idle_ttl),
+                mcp: config.mcp.clone(),
+            },
+            None,
+        )
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -506,6 +679,10 @@ impl RegisteredApplication {
         self.config.client_type
     }
 
+    pub fn is_unlisted(&self) -> bool {
+        self.id == UNLISTED_APPLICATION_ID
+    }
+
     pub fn client_id_url(&self) -> Option<&str> {
         self.config.client_id_url.as_deref()
     }
@@ -515,7 +692,11 @@ impl RegisteredApplication {
     }
 
     pub fn accepts_redirect_uri(&self, redirect_uri: &str) -> bool {
-        accepts_redirect_uri(self.client_type(), &self.config.redirect_uris, redirect_uri)
+        accepts_redirect_uri(
+            self.client_type(),
+            self.config.redirect_uris.as_deref(),
+            redirect_uri,
+        )
     }
 
     pub fn access_token_ttl_seconds(&self) -> u64 {
@@ -527,10 +708,20 @@ impl RegisteredApplication {
         ApplicationRegistration {
             application_id: self.id.clone(),
             client_type: self.client_type(),
-            client_id_url: self.config.client_id_url.clone(),
+            client_id: self.config.client_id_url.clone(),
             redirect_uris: self.config.redirect_uris.clone(),
             terms: self.terms(),
         }
+    }
+
+    /// Binds the shared application's registration to a client ID that the
+    /// registry has resolved to this application.
+    pub fn registration_for_client(&self, client_id: &str) -> ApplicationRegistration {
+        let mut registration = self.registration();
+        if self.is_unlisted() {
+            registration.client_id = Some(client_id.to_string());
+        }
+        registration
     }
 
     /// The terms of this registration, or `None` while its level is `none`.
@@ -548,10 +739,24 @@ impl RegisteredApplication {
 }
 
 /// The applications of one runtime generation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RegisteredApplications {
     applications: BTreeMap<String, RegisteredApplication>,
     client_addresses: BTreeMap<String, String>,
+    unlisted: RegisteredApplication,
+    excluded_client_origins: Vec<Origin>,
+}
+
+impl Default for RegisteredApplications {
+    fn default() -> Self {
+        Self {
+            applications: BTreeMap::new(),
+            client_addresses: BTreeMap::new(),
+            unlisted: RegisteredApplication::unlisted(&UnlistedApplicationsConfig::default())
+                .expect("valid built-in application durations"),
+            excluded_client_origins: Vec::new(),
+        }
+    }
 }
 
 impl RegisteredApplications {
@@ -607,56 +812,84 @@ impl RegisteredApplications {
                     "applications.{id}.client_id_url must be distinct across applications"
                 )));
             }
-            let ttl = |value: &str| {
-                parse_ttl_seconds(value).ok_or_else(|| {
-                    HostConfigError::invalid(format!("application {id} has an invalid duration"))
-                })
-            };
             applications.insert(
                 id.clone(),
-                RegisteredApplication {
-                    id: id.clone(),
-                    access_token_ttl_seconds: ttl(&application.access_token_ttl)?,
-                    refresh_idle_ttl_seconds: ttl(&application.refresh_idle_ttl)?,
-                    config: application.clone(),
-                    secret,
-                },
+                RegisteredApplication::load(id, application.clone(), secret)?,
             );
         }
         Ok(Self {
             applications,
             client_addresses,
+            unlisted: RegisteredApplication::unlisted(&config.unlisted_applications)?,
+            excluded_client_origins: excluded_client_origins(config),
         })
     }
 
+    fn unlisted_enabled(&self) -> bool {
+        self.unlisted.connect() != ApplicationConnectLevel::None
+    }
+
+    /// Whether there are no registrations and the shared application is disabled.
     pub fn is_empty(&self) -> bool {
-        self.applications.is_empty()
+        self.applications.is_empty() && !self.unlisted_enabled()
     }
 
     pub fn get(&self, id: &str) -> Option<&RegisteredApplication> {
+        if id == UNLISTED_APPLICATION_ID {
+            return Some(&self.unlisted);
+        }
         self.applications.get(id)
     }
 
     pub(crate) fn refresh_idle_ttls(&self) -> BTreeMap<String, u64> {
         self.applications
-            .iter()
-            .map(|(id, application)| (id.clone(), application.refresh_idle_ttl_seconds))
+            .values()
+            .chain(self.unlisted_enabled().then_some(&self.unlisted))
+            .map(|application| (application.id.clone(), application.refresh_idle_ttl_seconds))
             .collect()
     }
 
-    /// Resolves the exact OAuth client ID of a listed application. A
-    /// registration with a client address is identified only by that address.
+    /// Resolves the exact OAuth client ID. Registrations reserve both their
+    /// ID and their client address, even when they do not accept a sign-in.
     pub fn resolve_client_id(&self, client_id: &str) -> Option<&RegisteredApplication> {
-        if client_id.starts_with("https://") {
-            return self.get(self.client_addresses.get(client_id)?);
+        if let Some(application_id) = self.client_addresses.get(client_id) {
+            return self.applications.get(application_id);
         }
-        self.get(client_id)
-            .filter(|application| application.client_id_url().is_none())
+        if let Some(application) = self.applications.get(client_id) {
+            return application.client_id_url().is_none().then_some(application);
+        }
+        (self.unlisted_enabled() && self.unlisted_client_id_remains_unlisted(client_id))
+            .then_some(&self.unlisted)
     }
 
-    /// The current registration of `id`, or `None` when it is not registered.
+    pub fn is_listed_client_id(&self, client_id: &str) -> bool {
+        self.applications.contains_key(client_id) || self.client_addresses.contains_key(client_id)
+    }
+
+    /// Whether an unlisted client ID still belongs to the shared
+    /// application, even while connecting through it is switched off.
+    pub fn unlisted_client_id_remains_unlisted(&self, client_id: &str) -> bool {
+        !self.is_listed_client_id(client_id)
+            && valid_unlisted_client_id(client_id, &self.excluded_client_origins)
+    }
+
+    /// The current registration of `id`, including the shared application's
+    /// display and connecting state when it is switched off.
     pub fn registration(&self, id: &str) -> Option<ApplicationRegistration> {
         self.get(id).map(RegisteredApplication::registration)
+    }
+
+    pub fn mcp_defaults(&self, id: &str) -> Option<&ApplicationMcpConfig> {
+        self.get(id)?.config.mcp.as_ref()
+    }
+
+    /// Whether a request could use an application's HTTP MCP defaults.
+    pub fn has_mcp_defaults(&self) -> bool {
+        self.unlisted.config.mcp.is_some()
+            || self
+                .applications
+                .values()
+                .any(|app| app.config.mcp.is_some())
     }
 
     /// The application `client_id` names when `client_secret` is its secret.
@@ -716,7 +949,7 @@ mod tests {
         for host in ["127.0.0.1", "[::1]", "localhost"] {
             let registered = [format!("http://{host}:3100/callback?flow=one")];
             let accepts = |requested: &str| {
-                accepts_redirect_uri(ApplicationClientType::Public, &registered, requested)
+                accepts_redirect_uri(ApplicationClientType::Public, Some(&registered), requested)
             };
             for port in ["", ":80", ":4200", ":65535"] {
                 assert!(accepts(&format!("http://{host}{port}/callback?flow=one")));
@@ -753,7 +986,7 @@ mod tests {
         let address = "https://editor.example/callback?flow=one";
         let registered = [address.to_string()];
         let accepts = |requested: &str| {
-            accepts_redirect_uri(ApplicationClientType::Public, &registered, requested)
+            accepts_redirect_uri(ApplicationClientType::Public, Some(&registered), requested)
         };
         assert!(accepts(address));
         for different in [
@@ -768,7 +1001,7 @@ mod tests {
         }
         assert!(!accepts_redirect_uri(
             ApplicationClientType::Confidential,
-            &["http://localhost:3100/callback".into()],
+            Some(&["http://localhost:3100/callback".into()]),
             "http://localhost:4200/callback",
         ));
     }

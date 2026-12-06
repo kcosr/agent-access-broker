@@ -11,9 +11,9 @@ use agent_access_confluence::{
 use agent_access_conformance::ConformanceConfig;
 use agent_access_core::{
     AccessKeyTypeConfig, AccountUsernamesConfig, AggregateInvocationLimitConfig, ApplicationConfig,
-    AttributionConfig, AuditConfig, AuditDurability, BrokerConfig, BrokerTokenTtlOption,
-    BrokerTokensConfig, BrowserAuthConfig, CommandImportConfig, ConnectionConfig,
-    ConnectionOAuthConfig, CredentialConfig, CredentialEncryptionConfig,
+    ApplicationMcpConfig, AttributionConfig, AuditConfig, AuditDurability, BrokerConfig,
+    BrokerTokenTtlOption, BrokerTokensConfig, BrowserAuthConfig, CommandImportConfig,
+    ConnectionConfig, ConnectionOAuthConfig, CredentialConfig, CredentialEncryptionConfig,
     CredentialEncryptionKeyConfig, CredentialsConfig, DeploymentConfig, ExecutionContextConfig,
     GatewayConfig, GatewayUpstreamTokenAuth, IdentityConfig, IdentityGroupConfig,
     IdentitySourceConfig, ImportsConfig, InitialAdminConfig, InvocationLimitConfig,
@@ -22,7 +22,7 @@ use agent_access_core::{
     OAuthConfig, OidcConfig, OutboundTlsConfig, OutboundTlsTrustMode, PolicyConfig,
     PolicyGrantConfig, PortalConfig, PrincipalInvocationLimitConfig, ProvidersConfig,
     ResourceDefinition, ResourceGroupDefinition, ResourceSelection, StaticPrincipalConfig,
-    TrustedCallerConfig, TrustedCallerContextMode,
+    TrustedCallerConfig, TrustedCallerContextMode, UnlistedApplicationsConfig,
 };
 use agent_access_fake::{FakeProviderConfig, OAuthStubProviderConfig};
 use agent_access_gitlab::{
@@ -111,6 +111,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
         command_imports,
         oauth,
         applications,
+        unlisted_applications,
         access_key_types,
         usernames,
         local_socket,
@@ -144,6 +145,10 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
         )
         .put("oauth", oauth_value(oauth))
         .put("applications", keyed(applications, application_value))
+        .put(
+            "unlisted_applications",
+            unlisted_applications_value(unlisted_applications),
+        )
         .put(
             "access_key_types",
             keyed(access_key_types, access_key_type_value),
@@ -320,13 +325,14 @@ fn application_value(application: &ApplicationConfig) -> Value {
         access_token_ttl,
         refresh_idle_ttl,
         access_key_types,
+        mcp,
     } = application;
     Fields::default()
         .put("display_name", display_name.as_str())
         .put("client_type", client_type.as_str())
         .opt("client_id_url", client_id_url.as_deref())
         .opt("client_secret_ref", client_secret_ref.as_deref())
-        .put("redirect_uris", strings(redirect_uris))
+        .opt("redirect_uris", redirect_uris.as_deref().map(strings))
         .put("connect", connect.as_str())
         .put(
             "allowed_execution_contexts",
@@ -336,6 +342,47 @@ fn application_value(application: &ApplicationConfig) -> Value {
         .put("access_token_ttl", access_token_ttl.as_str())
         .put("refresh_idle_ttl", refresh_idle_ttl.as_str())
         .opt("access_key_types", access_key_types.as_deref().map(strings))
+        .opt("mcp", mcp.as_ref().map(application_mcp_value))
+        .value()
+}
+
+fn unlisted_applications_value(application: &UnlistedApplicationsConfig) -> Value {
+    let UnlistedApplicationsConfig {
+        enabled,
+        connect,
+        allowed_execution_contexts,
+        allowed_services,
+        access_token_ttl,
+        refresh_idle_ttl,
+        mcp,
+    } = application;
+    Fields::default()
+        .put("enabled", *enabled)
+        .opt("connect", connect.map(|level| level.as_str()))
+        .opt(
+            "allowed_execution_contexts",
+            allowed_execution_contexts.as_deref().map(strings),
+        )
+        .opt("allowed_services", allowed_services.as_deref().map(strings))
+        .opt("access_token_ttl", access_token_ttl.as_deref())
+        .opt("refresh_idle_ttl", refresh_idle_ttl.as_deref())
+        .opt("mcp", mcp.as_ref().map(application_mcp_value))
+        .value()
+}
+
+fn application_mcp_value(config: &ApplicationMcpConfig) -> Value {
+    let ApplicationMcpConfig {
+        output_schemas,
+        include_text_copy,
+        preferred_output_content_format,
+    } = config;
+    Fields::default()
+        .opt("output_schemas", output_schemas.map(|value| value.as_str()))
+        .opt("include_text_copy", *include_text_copy)
+        .opt(
+            "preferred_output_content_format",
+            preferred_output_content_format.map(|value| value.as_str()),
+        )
         .value()
 }
 

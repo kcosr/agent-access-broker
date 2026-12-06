@@ -12,6 +12,7 @@ mod nonconforming;
 pub(super) mod output_schemas;
 mod rate_wait;
 mod trusted_user;
+pub(super) use content_formats::ContentProvider;
 
 const HOST: &str = "broker.example.test";
 pub(super) const TOKEN_A: &str = "mcp-test-token-alpha";

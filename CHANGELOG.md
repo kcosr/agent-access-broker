@@ -6,14 +6,15 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
-- **Application sign-in requires managed-store migration `042_application_grants`.**
+- **Application sign-in requires managed-store migrations
+  `042_application_grants` and `043_application_client_ids`.**
   Back up before startup with `auto_migrate = true` and upgrade the Broker,
   CLI and portal together.
   Token and revocation requests without an `Authorization` header can now
   return 400. Rollback requires the matching pre-migration database,
   configuration, keys and executable. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143), [#145](https://github.com/kcosr/agent-access-broker/pull/145))
 
 - **Jira issue updates can edit multiple fields in one request.** Existing
   `issue.update` grants authorize supported standard fields and approved custom
@@ -313,14 +314,19 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- **MCP sign-in for listed installed applications.** Register with
+- **MCP sign-in for installed applications.** Register with
   `client_type = "public"` and use `client_id_url` for applications that
-  present their own client address. Clients can discover sign-in from the
-  MCP endpoint. People and administrators can list and remove individual
-  sign-ins in the portal and API, and administrators can use the CLI. See
-  [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application) and
+  present their own client address. Public registrations can omit return
+  addresses to allow local returns. Enable `[unlisted_applications]` for
+  clients with otherwise unclaimed IDs and shared limits. Clients discover
+  sign-in from the MCP endpoint, and applications can set their own MCP
+  presentation defaults. The portal shows an unlisted program's client ID
+  as unverified at approval. People and administrators can list and remove
+  individual sign-ins in the portal or API, and administrators can use the
+  CLI. See
+  [MCP sign-in](docs/mcp.md#sign-in-from-an-mcp-client) and
   [application access](docs/applications.md#managing-access).
-  ([#143](https://github.com/kcosr/agent-access-broker/pull/143))
+  ([#143](https://github.com/kcosr/agent-access-broker/pull/143), [#145](https://github.com/kcosr/agent-access-broker/pull/145))
 
 - **GitLab bounded job logs.** Grant `job.trace.read` to let agents diagnose
   failed jobs with a bounded text tail over HTTP or stdio MCP and the CLI.

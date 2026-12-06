@@ -1965,14 +1965,14 @@ fn tokens_are_listed_and_revoked_by_their_owner_or_an_administrator() {
         assert!(conn.execute(statement, []).is_err(), "{statement}");
     }
     // A token without an access key type is refused at admission.
-    validate_application_grants_structure(&conn).unwrap();
+    validate_structure_at(&conn, MANAGED_STORE_SCHEMA_VERSION).unwrap();
     conn.execute(
         "DELETE FROM access_key_type_links WHERE key_id = ?1",
         [&second.record.key_id],
     )
     .unwrap();
     assert!(matches!(
-        validate_application_grants_structure(&conn),
+        validate_structure_at(&conn, MANAGED_STORE_SCHEMA_VERSION),
         Err(ManagedStoreError::SchemaInvalid(_))
     ));
 }
@@ -3558,7 +3558,7 @@ fn never_expiry_is_stored_listed_counted_and_immutable_in_both_null_directions()
             .unwrap(),
             1
         );
-        validate_application_grants_structure(&conn).unwrap();
+        validate_structure_at(&conn, MANAGED_STORE_SCHEMA_VERSION).unwrap();
     }
     assert_eq!(
         store

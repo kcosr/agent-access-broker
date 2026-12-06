@@ -347,15 +347,16 @@ UID 0 and the Broker’s own UID are always refused.
 
 ## Review application access
 
-When the operator has registered [applications](applications.md), a person can
-approve one in their browser, and the application then obtains short-lived
-Broker tokens for that person. Confidential clients can also obtain access
-keys. Approving is independent of self-service and token issuance permission.
-The operator [lists installed applications](operator-guide.md#list-an-installed-application)
-and sets each application's level for everyone (`none`, `read_only` or
-`read_write`). Any program can present a public client ID. The registration's
-limits, the person's approval and their current service grants govern the
-resulting access. You can narrow or end one person's access. In the portal, open
+When the operator lists [applications](applications.md) or enables unlisted
+applications, a person can approve one in their browser and it can obtain
+short-lived Broker tokens for that person. Confidential clients can also
+obtain access keys. Approval is independent of self-service and permission
+to issue tokens.
+The operator sets each listed application's level for everyone (`none`,
+`read_only` or `read_write`) and one set of limits for unlisted applications.
+The configured limits, the person's approval and their current service
+grants govern the resulting access. You can narrow or end one person's
+access. In the portal, open
 **Admin > Principals > the person > Overview**: each application is a row of
 the **Access paths** table under **Identity access**, with **Enabled**,
 **Read-only** and **Remove**
@@ -378,7 +379,9 @@ agent-access admin principals application-access delete alice ACCESS_ID --expect
   person may connect again later, unrestricted.
 
 An installed application's row lists its sign-ins with creation and last-use
-times, the recorded MCP address and a registered client address when present.
+times and the recorded MCP address when present. It also gives the registered
+client address or, under **Unlisted applications**, the program's exact ID
+as **Client ID (not verified)**.
 Choose **Remove** next to a sign-in and confirm to end only its refresh token
 and Broker tokens. The equivalent CLI command uses the access ID and grant ID
 from `list`. Removing the last sign-in disconnects the application and cancels
@@ -411,6 +414,31 @@ registrations. A change of client type or registered client address ends the
 affected credentials and requires a new sign-in. Auditors can read the list.
 Review application access together with the person's service grants. See
 [application operations](operator-guide.md#application-operations).
+
+### Unlisted applications
+
+The operator can turn on sign-in for unlisted programs with
+`[unlisted_applications].enabled = true`. One set of contexts, service limits,
+lifetimes and access level applies to all of those programs. A client ID is
+the value the program supplies. Any program can present the same ID, so use
+the shared limits for the access you would allow any unlisted program after
+a person's approval. See
+[unlisted applications setup](operator-guide.md#enable-unlisted-applications).
+
+For a person, use **Enabled** and **Read-only** on **Unlisted applications**
+to narrow all of their unlisted sign-ins. To end one, use its own **Remove**
+control. When the operator switches unlisted applications off, the Broker
+ends their live tokens and keeps the named access and its sign-ins. The
+sign-ins do not lapse or get purged while the switch is off. Turning it on
+applies the configured idle lifetime to the retained last-use times.
+
+The operator can list an individual client ID to give it separate limits
+or block it with `connect = "none"`. Listing it ends that ID's old unlisted
+tokens. Unlisted programs and public registrations with no `redirect_uris`
+use local returns. An HTTPS return must be listed. Per-application MCP
+defaults set presentation for the application's Broker tokens, including
+the ones issued through the shared application. See
+[application MCP defaults](configuration.md#application-mcp-defaults).
 
 ## Usernames and access keys
 
