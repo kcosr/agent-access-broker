@@ -11,7 +11,7 @@ All notable changes to this project are documented in this file.
   fields. Review grants and action-restricted tokens before upgrading and
   approve custom edit IDs under `update_allowed_field_ids`.
   [Jira edit grant upgrade](docs/operator-guide.md#upgrade-jira-issue-edit-grants)
-  ([#118](https://github.com/kcosr/agent-access-broker/pull/118))
+  ([#118](https://github.com/kcosr/agent-access-broker/pull/118), [#142](https://github.com/kcosr/agent-access-broker/pull/142))
 
 - **Gateway supplemental-action and compound scalar projection contracts.**
   SDK preflight returns typed forward/refusal outcomes with required actions;
