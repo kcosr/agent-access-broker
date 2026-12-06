@@ -10,6 +10,8 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
+#[path = "applications_discovery.rs"]
+mod discovery;
 #[path = "application_keys.rs"]
 mod keys;
 #[path = "applications_public_clients.rs"]
@@ -345,6 +347,7 @@ async fn code_flow_mints_a_working_agent_token_and_refreshes_and_revokes() {
             "token_endpoint_auth_methods_supported": ["client_secret_basic"],
             "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
             "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+            "authorization_response_iss_parameter_supported": true,
         })
     );
 

@@ -52,6 +52,7 @@ use crate::handlers::management::{identity_access, identity_bindings, identity_t
 use crate::handlers::oidc::{microsoft_oidc_callback, microsoft_oidc_start};
 use crate::handlers::portal::{portal_asset, portal_index};
 use crate::handlers::spec::{spec_catalog, spec_openapi, spec_send_schema};
+use crate::mcp::discovery;
 use crate::observability::{ListenerKind, RequestTracingLayer};
 use crate::reload::{admin_config_reload, admin_config_status};
 use crate::state::{AppState, ReloadableState, RuntimeSnapshot};
@@ -103,6 +104,8 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
             "/mcp/{service}",
             axum::routing::any(crate::mcp::handle).layer(axum::Extension(mcp)),
         )
+        .route(discovery::RESOURCE_PATH, get(discovery::metadata))
+        .route(discovery::SERVICE_RESOURCE_PATH, get(discovery::metadata))
         .route(
             "/v1/admin/imports",
             get(imports::list).post(imports::create),
@@ -640,7 +643,11 @@ async fn verify_caller_ingress(
     } else {
         snapshot.runtime.admit_ingress(request.headers())
     };
-    match admitted {
+    let discovery = mcp
+        .then(|| discovery::ChallengeTarget::from_request(&request))
+        .flatten()
+        .map(|target| (target, snapshot.clone()));
+    let mut response = match admitted {
         Ok(admission) => {
             if mcp {
                 request.extensions_mut().insert(crate::mcp::McpIngress {
@@ -664,7 +671,13 @@ async fn verify_caller_ingress(
             )
             .await
         }
+    };
+    // Cover both ingress refusals and protocol-handler 401s using the
+    // generation that admitted this request.
+    if let Some((target, snapshot)) = discovery {
+        target.set_header(&snapshot, &mut response);
     }
+    response
 }
 
 /// The correlation and source of a request refused before any identity is

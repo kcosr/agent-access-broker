@@ -34,7 +34,7 @@ flowchart TB
         direction TB
         H["Health/discovery/spec: /v1/healthz, /v1/readyz, /v1/me, /v1/capabilities, /v1/services, /v1/spec/*"]
         I["Invoke: POST /v1/invoke/{service}/{action}"]
-        M["Downstream MCP: POST/DELETE /mcp or /mcp/{service}"]
+        M["Downstream MCP: /mcp, /mcp/{service}, protected resource metadata"]
         B["Browser auth + portal: /v1/auth/*, /ui"]
         O["Applications: /.well-known/oauth-authorization-server, /v1/applications/*"]
         S["Self-service: /v1/credentials/*, /v1/tokens/*, /v1/audit/*"]
@@ -124,6 +124,26 @@ after authentication. Session bindings include the selected view; cross-view
 POST/cancellation/DELETE cannot use or close the original session. Existing
 authenticated sessions retain ping, cancellation and DELETE after a service
 becomes unavailable; list/call/helper requests use current authorization.
+
+While [MCP sign-in](mcp.md#sign-in-with-a-listed-application) is available,
+every 401 on either MCP endpoint carries a Bearer challenge with
+`resource_metadata` set to the corresponding metadata URL. This applies
+before method and protocol checks, including for unauthenticated `GET` and
+`HEAD`. It preserves the ordinary 401 body and other headers.
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/.well-known/oauth-protected-resource/mcp` | Protected resource document for `[mcp].public_url` |
+| GET | `/.well-known/oauth-protected-resource/mcp/{service}` | Document for `[mcp].public_url` with the service path appended, for any syntactically valid service name |
+
+The routes are unauthenticated and outside the catalog and OpenAPI. The
+documents contain `resource`, `authorization_servers` with the one issuer,
+`bearer_methods_supported: ["header"]` and `scopes_supported: ["broker"]`.
+They use `Cache-Control: max-age=300` and return 404 when sign-in is
+unavailable. The 401 challenge and metadata `resource` preserve an accepted
+MCP query verbatim. An invalid query returns 400 on the metadata routes and
+is omitted from an MCP 401's pointer. See the
+[header and document examples](mcp.md#protected-resource-metadata).
 
 The HTTP endpoint uses MCP `2025-11-25` Streamable HTTP. POST handles
 initialization, discovery, tool calls and cancellation notifications. DELETE
@@ -4226,7 +4246,7 @@ See [application access](applications.md).
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/.well-known/oauth-authorization-server` | RFC 8414 metadata; 404 while no application is registered |
+| GET | `/.well-known/oauth-authorization-server` | Unauthenticated RFC 8414 metadata with `Cache-Control: no-store`. Returns 404 while no application is registered. |
 | GET | `/v1/applications/authorize` | Browser authorization request. Returns 303 to `/ui/authorize/{requestId}`, 303 to a matching registered return URI with `error` and `iss`, or an HTML error page. |
 | POST | `/v1/applications/token` | `authorization_code` exchange and `refresh_token` renewal for both client types |
 | POST | `/v1/applications/revoke` | RFC 7009 revocation for both client types |
@@ -4248,6 +4268,15 @@ be a Broker envelope is replaced by `invalid_request`,
 `server_error`. A handled key mint at its per-access cap retains its explicit
 429 `token_limit` response. Parameters, statuses and error codes are in
 [the wire contract](applications.md#wire-contract).
+
+Authorization server metadata always advertises
+`authorization_response_iss_parameter_supported: true` when served. The
+`issuer` matches the authorization return's `iss` and the issuer in the
+protected resource documents. The token and revocation authentication
+method lists include `none` when an installed application is listed.
+`client_id_metadata_document_supported: true` is present when a
+registration has `client_id_url`. Introspection advertises
+`client_secret_basic`. See the [metadata fields](applications.md#metadata).
 
 Metadata advertises `access_key_resource` and
 `access_key_broker_tools_resource`. A confidential refresh with either URI

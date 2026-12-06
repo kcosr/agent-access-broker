@@ -412,11 +412,10 @@ the secret while retaining the committed row; never retry issuance automatically
 (`[applications.<id>]`, `applications_config.rs`,
 `managed_store/application_access.rs`, migrations `037`, `041` and `042`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
-The confidential client's wire contract is fixed, including metadata,
-authorization code with PKCE S256, `client_secret_basic`, non-rotating refresh
-tokens, revocation and introspection. Installed applications are listed public
-clients. They use PKCE S256 and identify themselves in token and revocation
-forms.
+Keep confidential clients on authorization code with PKCE S256,
+`client_secret_basic`, non-rotating refresh tokens, revocation and
+introspection. Installed applications are listed public clients. They use
+PKCE S256 and identify themselves in token and revocation forms.
 With any `Authorization` header, authenticate as
 a confidential client before looking at the form. Without a header, validate
 the form and resolve the installed client before looking at any code or token.
@@ -424,6 +423,33 @@ Keep token status confidential-only.
 Preserve RFC 6749 errors, including transport admission refusals. Use "grant"
 here for a sign-in under an application access, and "service grant" for
 policy authority. "Connection" means an outbound provider account.
+
+Use one availability check on the admitted configuration for MCP sign-in.
+Require enabled HTTP MCP, an `Authorization` Bearer `broker_tokens` source,
+browser sign-in with a public origin, and a listed installed application.
+All 401s on `/mcp` and `/mcp/{service}` then carry the
+`resource_metadata` Bearer challenge. Preserve the status, body and other
+headers regardless of method and MCP revision. Derive the pointer's origin
+from `[mcp].public_url` and use the matching aggregate or service path.
+`GET /.well-known/oauth-protected-resource/mcp` and its service form use the
+same availability check and derive `resource` from `[mcp].public_url`. Build
+the document from configuration for every syntactically valid service name.
+Keep both routes public, outside the catalog and OpenAPI, with 300-second
+caching on success. They return 404 when sign-in is unavailable. Use the
+endpoint's strict query parser. Copy accepted
+queries verbatim into the challenge pointer and metadata `resource`. An
+invalid query returns 400 on the metadata routes and is omitted from the
+challenge pointer. `authorization_servers`, authorization server `issuer`
+and the `iss` parameter all use one issuer string. See
+[MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application).
+
+Serve authorization server metadata with `Cache-Control: no-store` and
+`authorization_response_iss_parameter_supported: true` when any application
+is registered. Add `none` beside `client_secret_basic` in token and
+revocation authentication methods when an installed application is listed.
+Publish `client_id_metadata_document_supported: true` when a registration
+has a `client_id_url`. Keep introspection Basic-only, and publish
+`scopes_supported: ["broker"]` only in the protected resource documents.
 
 An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row.
 Ordinary admission checks the token's stored state and caveats independently

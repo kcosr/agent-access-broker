@@ -1598,6 +1598,16 @@ that remove and restore a registration, and a failed mint audit. CLI
 assembly, invokes a service with the minted token through the `agent-access`
 binary and administers the access with
 `admin principals application-access`.
+Its `tests/application_access/mcp_sign_in.rs` scenario starts a real Broker
+and discovers sign-in from an MCP address. It follows the 401's resource
+pointer, checks the issuer in metadata and on the browser return, then drives
+approval, code exchange and tool calls. It also exercises MCP session
+reinitialization after renewal and the effect of refresh-token reuse after
+the retry window. The fixture covers registration IDs and listed client
+addresses, with queries on aggregate and service MCP addresses.
+Host `tests/applications_discovery.rs` checks the exact 401 challenge,
+public metadata and query handling, and the configuration changes that
+enable or withdraw discovery and authorization server capabilities.
 
 Host `tests/applications_public_clients.rs` covers installed client
 identification, local return matching, issuer and state, MCP resources,

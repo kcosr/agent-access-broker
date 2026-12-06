@@ -33,6 +33,10 @@ pub(super) fn add(
     });
     let error = json!({"type":"object","required":["jsonrpc","error"],"properties":{"jsonrpc":{"const":"2.0"},"id":{"type":["string","integer","null"]},"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"integer"},"message":{"type":"string"},"data":{}}}}});
     let result = json!({"oneOf":[{"type":"object","required":["jsonrpc","id","result"],"properties":{"jsonrpc":{"const":"2.0"},"id":{"type":["string","integer"]},"result":{}}},error]});
+    let challenge = json!({"WWW-Authenticate":{
+        "description":"Bearer challenge with a resource_metadata link to the current MCP address's OAuth discovery document when installed application sign-in is available.",
+        "schema":{"type":"string"}
+    }});
     let mut post = json!({
         "operationId":"mcp.message",
         "description":"MCP 2025-11-25 Streamable HTTP. Initialize a session, discover tools, and call JSON provider actions or discovery helpers. File workflows use local stdio MCP. Broker action outcomes are carried inside MCP tool results, not a REST response envelope.",
@@ -42,7 +46,7 @@ pub(super) fn add(
             "200":{"description":"JSON-RPC result/error or request-scoped SSE response stream.","headers":{"Mcp-Session-Id":{"schema":{"type":"string"},"description":"Opaque session established by initialization."}},"content":{"application/json":{"schema":result},"text/event-stream":{"schema":{"type":"string"},"description":"Bounded SSE frames carrying JSON-RPC messages; no replay."}}},
             "202":{"description":"Notification accepted; no response body."},
             "400":{"description":"Malformed protocol request, headers or endpoint query, or unsupported negotiated version."},
-            "401":{"description":"Missing, malformed, wrong-carrier or invalid principal/caller credential.","headers":{"WWW-Authenticate":{"schema":{"type":"string"}}}},
+            "401":{"description":"Missing, malformed, wrong-carrier or invalid principal/caller credential.","headers":challenge},
             "403":{"description":"Origin, token class, execution context, caller capability or trusted human identity denied."},
             "404":{"description":"Unknown, expired, or wrong-owner session, or disabled endpoint."},
             "406":{"description":"Accept must include application/json and text/event-stream."},
@@ -58,9 +62,9 @@ pub(super) fn add(
     let mut delete = json!({
         "operationId":"mcp.closeSession","description":"Terminate the caller's session. Does not roll back dispatched operations or discard their terminal audit ownership.",
         "parameters":[required_session,version],
-        "responses":{"202":{"description":"Session termination accepted; no response body."},"400":{"description":"Missing or malformed session/protocol headers or endpoint query."},"401":{"description":"Principal authentication or a valid trusted caller and subject assertion required."},"403":{"description":"Origin, token class, execution context, caller capability or trusted human identity denied."},"404":{"description":"Unknown, expired, or wrong-owner session, or disabled endpoint."},"503":{"description":"Required identity state is unavailable."}}
+        "responses":{"202":{"description":"Session termination accepted; no response body."},"400":{"description":"Missing or malformed session/protocol headers or endpoint query."},"401":{"description":"Principal authentication or a valid trusted caller and subject assertion required.","headers":challenge},"403":{"description":"Origin, token class, execution context, caller capability or trusted human identity denied."},"404":{"description":"Unknown, expired, or wrong-owner session, or disabled endpoint."},"503":{"description":"Required identity state is unavailable."}}
     });
-    let mut get = json!({"operationId":"mcp.noStandaloneStream","description":"Authenticate every request; authenticated GET returns 405 because standalone notification streams are unsupported. Tools do not advertise listChanged; refresh tools/list.","responses":{"405":{"description":"Use POST or DELETE.","headers":{"Allow":{"schema":{"type":"string","const":"POST, DELETE"}}}}}});
+    let mut get = json!({"operationId":"mcp.noStandaloneStream","description":"Authenticate every request; authenticated GET returns 405 because standalone notification streams are unsupported. Tools do not advertise listChanged; refresh tools/list.","responses":{"401":{"description":"Principal authentication or a valid trusted caller and subject assertion required.","headers":challenge},"405":{"description":"Use POST or DELETE.","headers":{"Allow":{"schema":{"type":"string","const":"POST, DELETE"}}}}}});
     if matches!(auth, RenderAuthMode::Include) {
         let schemes = &mut document["components"]["securitySchemes"];
         schemes["mcpBearer"] = json!({"type":"http","scheme":"bearer","description":"Broker agent_invoke token or configured static principal bearer. No user assertion may accompany this mode."});

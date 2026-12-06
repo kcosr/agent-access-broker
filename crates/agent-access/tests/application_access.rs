@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::process::Command;
 
+#[path = "application_access/mcp_sign_in.rs"]
+mod mcp_sign_in;
+
 const HOST: &str = "127.0.0.1";
 const ORIGIN: &str = "http://127.0.0.1";
 const APP: &str = "example-runner";
@@ -27,6 +30,19 @@ const VERIFIER: &str = "verifier-verifier-verifier-verifier-verifier-0123";
 
 fn toml_string(value: impl std::fmt::Display) -> String {
     serde_json::to_string(&value.to_string()).unwrap()
+}
+
+fn write_fixture_secrets(directory: &FixtureDir) {
+    for (name, value) in [
+        ("hash-key", URL_SAFE_NO_PAD.encode([31_u8; 32])),
+        ("encryption-key", URL_SAFE_NO_PAD.encode([32_u8; 32])),
+        ("csrf-key", URL_SAFE_NO_PAD.encode([33_u8; 32])),
+        ("pepper", URL_SAFE_NO_PAD.encode([34_u8; 32])),
+        ("client-secret", SECRET.to_string()),
+        ("fake-token", "synthetic-fake-service-token".to_string()),
+    ] {
+        directory.secret_file(name, value).unwrap();
+    }
 }
 
 /// Managed identity with browser sign-in, the fake service granted to alice
@@ -224,16 +240,7 @@ async fn an_application_connects_a_person_invokes_and_is_administered() {
     )
     .unwrap();
     let directory = application.directory().clone();
-    for (name, value) in [
-        ("hash-key", URL_SAFE_NO_PAD.encode([31_u8; 32])),
-        ("encryption-key", URL_SAFE_NO_PAD.encode([32_u8; 32])),
-        ("csrf-key", URL_SAFE_NO_PAD.encode([33_u8; 32])),
-        ("pepper", URL_SAFE_NO_PAD.encode([34_u8; 32])),
-        ("client-secret", SECRET.to_string()),
-        ("fake-token", "synthetic-fake-service-token".to_string()),
-    ] {
-        directory.secret_file(name, value).unwrap();
-    }
+    write_fixture_secrets(&directory);
     let admin_token = directory
         .secret_file("admin.token", seed(&directory))
         .unwrap();

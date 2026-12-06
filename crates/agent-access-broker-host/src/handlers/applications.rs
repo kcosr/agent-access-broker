@@ -16,8 +16,8 @@ use agent_access_core::{
     APPLICATION_ACCESS_KEY_BROKER_TOOLS_RESOURCE, APPLICATION_ACCESS_KEY_RESOURCE, AccessKeyTypes,
     ApplicationAuthorizationParameters, ApplicationClientType, ApplicationGrant,
     ApplicationGrantRefusal, ApplicationGrantRefused, ApplicationMint, ApplicationRegistration,
-    ApplicationRevocation, ApplicationTokenTarget, AuditRecord, ManagedStore, ManagedStoreError,
-    RegisteredApplication, RegisteredApplications, SourceContext,
+    ApplicationRevocation, ApplicationTokenTarget, AuditRecord, BrokerConfig, ManagedStore,
+    ManagedStoreError, RegisteredApplication, RegisteredApplications, SourceContext,
     is_valid_application_client_id_url, is_valid_application_code_challenge,
     is_valid_application_state,
 };
@@ -110,21 +110,50 @@ pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Res
     replaced
 }
 
+pub(crate) struct SignInMetadata<'a> {
+    pub(crate) issuer: &'a str,
+    pub(crate) installed: bool,
+    client_addresses: bool,
+}
+
+/// The issuer and OAuth capabilities of the active application configuration.
+pub(crate) fn sign_in_metadata(config: &BrokerConfig) -> Option<SignInMetadata<'_>> {
+    let applications = &config.applications;
+    if applications.is_empty() || !config.browser_auth.enabled {
+        return None;
+    }
+    let origin = config.browser_auth.public_origin.as_deref()?;
+    Some(SignInMetadata {
+        issuer: origin.trim_end_matches('/'),
+        installed: applications
+            .values()
+            .any(|application| application.client_type == ApplicationClientType::Public),
+        client_addresses: applications
+            .values()
+            .any(|application| application.client_id_url.is_some()),
+    })
+}
+
 /// The Broker's public origin while applications are registered.
 pub(crate) fn issuer(snapshot: &RuntimeSnapshot) -> Option<String> {
-    let config = snapshot.runtime.config();
-    (!snapshot.runtime.applications().is_empty())
-        .then_some(config.browser_auth.public_origin.as_deref())
-        .flatten()
-        .map(|origin| origin.trim_end_matches('/').to_string())
+    sign_in_metadata(snapshot.runtime.config()).map(|metadata| metadata.issuer.to_owned())
 }
 
 pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
     let snapshot = state.reloadable.current();
-    let Some(issuer) = issuer(&snapshot) else {
+    let Some(SignInMetadata {
+        issuer,
+        installed,
+        client_addresses,
+    }) = sign_in_metadata(snapshot.runtime.config())
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut response = axum::Json(json!({
+    let mut client_auth_methods = vec!["client_secret_basic"];
+    if installed {
+        client_auth_methods.push("none");
+    }
+    let mut document = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
@@ -135,11 +164,15 @@ pub(crate) async fn metadata(State(state): State<AppState>) -> Response {
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-        "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "authorization_response_iss_parameter_supported": true,
+        "token_endpoint_auth_methods_supported": client_auth_methods,
+        "revocation_endpoint_auth_methods_supported": client_auth_methods,
         "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
-    }))
-    .into_response();
+    });
+    if client_addresses {
+        document["client_id_metadata_document_supported"] = json!(true);
+    }
+    let mut response = axum::Json(document).into_response();
     no_store(response.headers_mut());
     response
 }

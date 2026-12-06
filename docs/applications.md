@@ -138,6 +138,10 @@ address is removed.
 
 ## The flow
 
+An installed application starting with an HTTP MCP address can discover the
+authorization server and its endpoints through the 401 challenge. See
+[MCP sign-in](mcp.md#sign-in-with-a-listed-application).
+
 1. The application sends the person's browser to the authorization endpoint.
 2. The Broker validates the request, stores it for 10 minutes and redirects
    the browser to the portal page `/ui/authorize/<request-id>`. A person who
@@ -171,13 +175,17 @@ See [managing access](#managing-access).
 
 ## Wire contract
 
-All endpoints are on the Broker's public origin
-(`browser_auth.public_origin`). The metadata document publishes the
-endpoint URLs and the confidential client authentication methods.
+The authorization server's endpoints are on `browser_auth.public_origin`.
+Its metadata publishes the endpoint URLs and accepted client authentication
+methods. The separate protected resource documents are served on the MCP
+address's origin. See [protected resource metadata](mcp.md#protected-resource-metadata).
 
 ### Metadata
 
-`GET /.well-known/oauth-authorization-server`, unauthenticated, returns
+`GET /.well-known/oauth-authorization-server` returns 200 with
+`Cache-Control: no-store` while any application is registered, and 404
+otherwise. No authentication is required. This example includes an installed
+application registered with a client address.
 
 ```json
 {
@@ -191,14 +199,26 @@ endpoint URLs and the confidential client authentication methods.
   "response_types_supported": ["code"],
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "code_challenge_methods_supported": ["S256"],
-  "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-  "revocation_endpoint_auth_methods_supported": ["client_secret_basic"],
-  "introspection_endpoint_auth_methods_supported": ["client_secret_basic"]
+  "token_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+  "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "none"],
+  "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+  "authorization_response_iss_parameter_supported": true,
+  "client_id_metadata_document_supported": true
 }
 ```
 
-Both resource URIs are always advertised while any application is registered.
-The document answers 404 while no application is registered.
+Both access-key resource URIs and
+`authorization_response_iss_parameter_supported: true` are always advertised
+in this document. The `issuer` matches `iss` on authorization returns and
+the issuer in MCP's protected resource documents. Token and revocation
+metadata include `none` while an installed application is listed.
+`client_id_metadata_document_supported: true` is present while a
+registration has `client_id_url`. A client without a configured ID may then
+send its registered client address. For listed applications the Broker uses
+the registered address and return addresses for validation. These capabilities
+follow the active configuration after reload. Introspection accepts only
+`client_secret_basic`. The MCP `broker` scope is published in the protected
+resource documents. Client registration is configured by the operator.
 
 ### Authorization request
 

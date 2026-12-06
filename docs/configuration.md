@@ -346,10 +346,23 @@ ordinary anonymous service discovery and browser cookies do not apply here.
 With a Bearer `broker_tokens` source, token options report this URL and the
 portal shows MCP client setup after issuing an agent token.
 
+MCP sign-in discovery is available when `[mcp].enabled = true`, an
+`Authorization` source uses `scheme = "Bearer"` and `type = "broker_tokens"`,
+browser sign-in is enabled with `browser_auth.public_origin`, and an
+application is listed with `client_type = "public"`. The Broker evaluates
+these conditions against the active configuration after reload. Use a shared
+origin for `[mcp].public_url` and `browser_auth.public_origin` when possible,
+for example `https://broker.example.test/mcp` and `https://broker.example.test`.
+Serve the protected resource routes at the MCP origin and the authorization
+server routes at the issuer origin. Preserve the whole query in routing
+both MCP requests and protected resource metadata requests. See
+[MCP sign-in](mcp.md#sign-in-with-a-listed-application).
+
 `allowed_origins` contains exact canonical HTTP(S) origins, without paths or
 wildcards. An empty list permits clients that omit Origin and rejects all
-requests that supply it. This is Origin validation, not a browser CORS or OAuth
-onboarding implementation. Host and session checks also apply to native clients.
+requests that supply it. It validates the request's Origin. Host and session
+checks also apply to native clients. The browser handles application consent
+at the portal. MCP sends no cross-origin response headers for that flow.
 
 The request cap cannot exceed `limits.max_http_body_bytes`. Response size counts
 the serialized MCP result, including structured content and any emitted escaped
@@ -3119,6 +3132,8 @@ Applications require managed identity authority, `[managed_store]`,
 `[broker_tokens]` with a `broker_tokens` identity source,
 `browser_auth.enabled = true` with `browser_auth.public_origin` (the issuer of
 the authorization server), and `management.enabled = true`.
+For discovery from an MCP address, also enable
+[MCP sign-in](#mcp) with a Bearer `broker_tokens` source and a public registration.
 
 A client address is at most 512 bytes and must be an HTTPS URL with a DNS
 host without a trailing dot, a path besides `/`, and no credentials or

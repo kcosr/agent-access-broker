@@ -14,6 +14,11 @@ All notable changes to this project are documented in this file.
   least recently used grant, and minting at the token limit ends the oldest
   live token of that grant. Lapsed grants count while their Broker tokens
   are live. An installed client can revoke its own grants and tokens.
+  Eligible MCP endpoints advertise sign-in with a protected resource URL
+  on 401 responses, including service addresses and accepted MCP queries.
+  Authorization server metadata confirms issuer support, advertises `none`
+  for token and revocation authentication with installed applications, and
+  advertises client address support when an address is registered.
   Authorization redirects carry the issuer in `iss` and authorization
   requests accept up to 16 KiB of query parameters. Consent reads add
   `clientType`, optional `clientId` and `returnTo` for installed applications.
@@ -27,6 +32,7 @@ All notable changes to this project are documented in this file.
   Back up before startup with `auto_migrate = true`. Existing confidential
   refresh tokens and credentials remain usable after migration. Rollback requires the matching
   pre-migration database and executable. See [application access](docs/applications.md),
+  [MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application),
   [HTTP API](docs/http-api.md#application-access) and
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
 
