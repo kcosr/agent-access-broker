@@ -676,13 +676,11 @@ omitted to use effective broker authorization. An empty or ordering-only query
 can browse that boundary. Jira needs finite project narrowing or a caller filter;
 Confluence retains its page/blogpost type restriction even for all-space grants.
 
-Every action tool in `tools/list` publishes a Boolean `annotations.readOnlyHint`.
-HTTP MCP uses the Broker catalog's read-only classification. For imported
-actions, this is the Read-only or Write-capable classification accepted by an
-administrator. Local stdio sets the hint to false whenever the argument contract
-accepts `outputPath`, which can overwrite a local file. All currently offered
-stdio action tools accept it. A tool without that argument uses the catalog
-classification.
+The read-only hint describes a tool's effects on the Broker and the service
+behind it. Every action tool in `tools/list` publishes the Broker catalog's
+read-only classification as a Boolean `annotations.readOnlyHint` on both
+transports. For imported actions, this is the Read-only or Write-capable
+classification accepted by an administrator.
 
 The action tool's only annotation is `readOnlyHint`. The `actions_describe`
 helper returns the tool name and schemas in `mcpTool`. The hint is advisory,
@@ -698,11 +696,11 @@ upstream state, and their successful object appears in `structuredContent` and,
 by default, as an identical JSON text copy. Local stdio helpers also accept
 optional absolute `outputPath`; when set, that object is saved as compact JSON
 with a trailing newline and the tool returns a file receipt instead.
-Because this can overwrite a local file, stdio helper tools
-advertise `readOnlyHint: false` and `destructiveHint: true` for their complete
-argument contract. HTTP helpers reject `outputPath` and retain
-`readOnlyHint: true` and `destructiveHint: false`. Both transports advertise
-idempotent helpers.
+All five helpers publish `readOnlyHint: true`, `destructiveHint: false`,
+`idempotentHint: true` and `openWorldHint: false` on both transports.
+On stdio, any successful tool call with `outputPath` writes its result to
+that local file, whatever the hint. A client that skips approval for read-only
+tools also skips the prompt for that local write.
 Use the client's exact exposed names when calling these capabilities. A client
 can rename, defer or filter helpers independently of the Broker's wire contract.
 

@@ -374,9 +374,10 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
                 .get("inputs")
                 .is_none()
         );
-        assert_eq!(definition["annotations"]["readOnlyHint"], false);
-        assert_eq!(definition["annotations"]["idempotentHint"], true);
-        assert_eq!(definition["annotations"]["destructiveHint"], true);
+        assert_eq!(
+            definition["annotations"],
+            json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false})
+        );
     }
     // The CLI projects the same authenticated policy fixture as the MCP helpers.
     let cli_call = |args: &[&str]| {

@@ -743,12 +743,12 @@ async fn exercise_import(openapi: bool) {
     stdio.initialize().await;
     let tools = stdio.request("tools/list", json!({})).await;
     let stdio_tools = tools["result"]["tools"].as_array().unwrap();
-    for name in [&read_name, &write_name] {
+    for (name, read_only) in [(&read_name, true), (&write_name, false)] {
         let tool = stdio_tools
             .iter()
             .find(|tool| tool["name"] == *name)
             .unwrap();
-        assert_eq!(tool["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": read_only}));
         assert_eq!(
             tool["_meta"]["agent-access/sensitive-output-pointers"],
             json!([sensitive_pointer])

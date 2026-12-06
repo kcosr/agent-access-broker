@@ -261,15 +261,11 @@ impl ToolRegistry {
                         service.service, action.action
                     ));
                 }
-                let input_schema = input_schema(action, mode);
-                // A top-level outputPath lets a stdio call overwrite a local file.
-                let read_only_hint =
-                    action.read_only && input_schema.pointer("/properties/outputPath").is_none();
                 let mut definition = json!({
                     "name": name,
                     "description": description,
-                    "inputSchema": input_schema,
-                    "annotations": {"readOnlyHint": read_only_hint},
+                    "inputSchema": input_schema(action, mode),
+                    "annotations": {"readOnlyHint": action.read_only},
                     "_meta": {
                         "agent-access/service": service.service,
                         "agent-access/action": action.action,
@@ -972,8 +968,7 @@ mod tests {
         let catalog = catalog(&descriptor, true);
         let mut scoped_bytes = 0;
         for view in [McpView::Aggregate, McpView::Service("example".into())] {
-            for (mode, read_hint_bytes) in [(ProjectionMode::Http, 36), (ProjectionMode::Stdio, 37)]
-            {
+            for mode in [ProjectionMode::Http, ProjectionMode::Stdio] {
                 let build = |max_bytes| {
                     ToolRegistry::build(&catalog, &view, mode, OutputSchemas::On, max_bytes)
                 };
@@ -981,20 +976,16 @@ mod tests {
                 assert_eq!(definitions.len(), IMPORT_MAX_TOOLS + 5);
                 let exact = serde_json::to_vec(&definitions).unwrap().len();
                 for (tool, action) in definitions[5..].iter_mut().zip(&descriptor.actions) {
-                    let read_only_hint = mode == ProjectionMode::Http && action.read_only;
                     assert_eq!(
                         tool["annotations"],
-                        json!({"readOnlyHint": read_only_hint}),
+                        json!({"readOnlyHint": action.read_only}),
                         "{mode:?} {view:?}: {}",
                         action.action
                     );
                     tool.as_object_mut().unwrap().remove("annotations").unwrap();
                 }
                 let without_hints = serde_json::to_vec(&definitions).unwrap().len();
-                assert_eq!(
-                    exact - without_hints,
-                    IMPORT_MAX_TOOLS / 2 * (read_hint_bytes + 37)
-                );
+                assert_eq!(exact - without_hints, IMPORT_MAX_TOOLS / 2 * (36 + 37));
                 assert!(build(exact).is_ok());
                 assert_eq!(
                     build(exact - 1).unwrap_err().0,

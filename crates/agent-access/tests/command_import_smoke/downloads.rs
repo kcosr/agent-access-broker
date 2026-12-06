@@ -364,12 +364,12 @@ async fn imported_downloads_cross_real_cli_http_and_stdio_boundaries() {
             .iter()
             .find(|tool| tool["_meta"]["agent-access/action"] == "report.info")
             .unwrap();
-        assert_eq!(report_info["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(report_info["annotations"], json!({"readOnlyHint": true}));
         let tool = tools
             .iter()
             .find(|tool| tool["_meta"]["agent-access/action"] == "report.download")
             .unwrap();
-        assert_eq!(tool["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(tool["annotations"], json!({"readOnlyHint": true}));
         // The imported download advertises its receipt with the adapter's
         // metadata wrapper: computed integrity, open command metadata.
         let metadata = &tool["outputSchema"]["anyOf"][0]["properties"]["result"]["anyOf"][0];

@@ -820,9 +820,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
-- **MCP action tools publish read-only hints.** HTTP MCP uses the Broker's
-  action classification. Stdio marks tools that accept a local output
-  destination as write-capable. See [MCP discovery](docs/mcp.md#discovery-helpers).
+- **MCP publishes read-only hints for service effects.** HTTP and stdio action
+  tools use the Broker's classification. Stdio discovery helpers now publish
+  `readOnlyHint: true` and `destructiveHint: false`, matching HTTP. Stdio tools
+  can write local files through `outputPath`. See [MCP discovery](docs/mcp.md#discovery-helpers).
 
 - **CloudBees CI verification requires a job target.** The `cloudbees_ci`
   consumer now returns HTTP 400 `input_invalid` for an inputless check that

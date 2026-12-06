@@ -449,7 +449,7 @@ async fn provider_create_fields_delivers_cli_send_and_mcp_with_project_scope() {
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert_eq!(local_tool["annotations"], json!({"readOnlyHint": false}));
+        assert_eq!(local_tool["annotations"], tool["annotations"]);
         assert_eq!(
             local_tool["inputSchema"]["properties"]["outputPath"]["type"],
             "string"
