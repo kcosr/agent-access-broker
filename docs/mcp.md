@@ -359,9 +359,11 @@ service name, including names that have no corresponding service.
 }
 ```
 
-`resource` uses the parsed `[mcp].public_url`. `authorization_servers` contains
-the one issuer, which also appears as `issuer` in authorization server
-metadata and `iss` on browser returns. A query that meets the
+Give clients MCP addresses in the parsed form of `[mcp].public_url` used by
+`resource` and the pointer, with a lowercase scheme and host and the default
+port omitted. `authorization_servers` contains the one issuer, which also
+appears as `issuer` in authorization server metadata and `iss` on browser
+returns. A query that meets the
 [MCP query rules](#request-header-and-body-restrictions) is copied verbatim
 from the MCP request to the 401 pointer, then from the metadata request
 to its `resource` value. For example, an MCP request ending in

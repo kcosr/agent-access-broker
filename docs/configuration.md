@@ -353,6 +353,9 @@ application is listed with `client_type = "public"`. The Broker evaluates
 these conditions against the active configuration after reload. Use a shared
 origin for `[mcp].public_url` and `browser_auth.public_origin` when possible,
 for example `https://broker.example.test/mcp` and `https://broker.example.test`.
+Configure and share MCP addresses in the parsed form used by the discovery
+pointer and the metadata document's `resource` value, with a lowercase scheme
+and host and the default port omitted.
 Serve the protected resource routes at the MCP origin and the authorization
 server routes at the issuer origin. Preserve the whole query in routing
 both MCP requests and protected resource metadata requests. See
