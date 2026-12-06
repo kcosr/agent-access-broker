@@ -369,7 +369,25 @@ fn reapproval_replaces_the_grant_without_changing_its_credential_links() {
 #[test]
 fn status_and_key_resolution_require_the_credentials_own_grant() {
     let (_temp, store, first) = key_fixture();
-    let first_key = key(&store, &first);
+    let first_key = identity::tools_key(&store, &first);
+    let registration = key_registration();
+    for token in [&first.token, &first_key.issued.key] {
+        assert!(matches!(
+            status(&store, Some(&registration), token),
+            ApplicationTokenStatus::Active { .. }
+        ));
+    }
+    let resolve_key = || {
+        resolution(
+            &store,
+            Some(registration.clone()),
+            &types(),
+            &first_key.issued.key,
+            Utc::now(),
+        )
+    };
+    assert!(resolve_key().is_active());
+    assert!(identity::lookup(&store, &first_key).is_ok());
     {
         // Simulate retained credential rows without revocation to exercise the
         // grant check separately from the normal transactional revocations.
@@ -400,21 +418,16 @@ fn status_and_key_resolution_require_the_credentials_own_grant() {
         "ordinary admission only checks the token"
     );
     assert_eq!(
-        status(&store, Some(&key_registration()), &first.token),
+        status(&store, Some(&registration), &first.token),
         ApplicationTokenStatus::Inactive
     );
+    assert_eq!(reason(resolve_key()), AccessKeyInactiveReason::Revoked);
     assert_eq!(
-        reason(resolution(
-            &store,
-            Some(key_registration()),
-            &types(),
-            &first_key.issued.key,
-            Utc::now()
-        )),
-        AccessKeyInactiveReason::Revoked
-    );
-    assert_eq!(
-        status(&store, Some(&key_registration()), &first_key.issued.key),
+        status(&store, Some(&registration), &first_key.issued.key),
         ApplicationTokenStatus::Inactive
     );
+    assert!(matches!(
+        identity::lookup(&store, &first_key),
+        Err(ManagedStoreError::AttestedIdentityDenied)
+    ));
 }

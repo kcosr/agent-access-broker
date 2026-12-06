@@ -421,7 +421,8 @@ a person's application access.
 
 An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row.
 Ordinary admission checks the token's stored state and caveats independently
-of the application, access and grant. Minting fixes its caveats using the
+of the application, access and grant. Never add an identity path or special
+admission for that token. Minting fixes its caveats using the
 application's contexts and services, and sets `readOnly` when the level is
 `read_only` or the access is read-only. Per-person settings only narrow.
 Connecting is independent of self-service and agent-token issuance policy.

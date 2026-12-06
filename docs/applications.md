@@ -25,7 +25,7 @@ A Broker token minted for an application is an ordinary `agent_invoke` token own
 person. It works on every path (HTTP API, CLI, MCP, Git gateway) and
 is limited exactly as an issued agent token is:
 
-- The person's current grants decide what it may do. Connecting grants nothing.
+- The person's current service grants decide what it may do. Connecting grants nothing.
 - `allowedExecutionContexts` is the application's
   `allowed_execution_contexts`. List every execution context in which the
   application's tokens will be presented, by the application itself and by
@@ -77,7 +77,7 @@ no group setting:
 | --- | --- |
 | `none` | Nobody can connect, and existing refresh tokens mint nothing. |
 | `read_only` | Broker tokens and forwarded Broker access are read-only. |
-| `read_write` | Broker tokens and forwarded Broker access follow the person's grants, unless an administrator made that person's access read-only. |
+| `read_write` | Broker tokens and forwarded Broker access follow the person's service grants, unless an administrator made that person's access read-only. |
 
 A changed registration applies at startup and at the reload that admits it.
 As soon as the new configuration is active, and before any further token is

@@ -4,7 +4,10 @@ fn fingerprint(key: &str) -> String {
     format!("sha256:{}", sha256_hex(key.as_bytes()))
 }
 
-fn tools_key(store: &ManagedStore, connection: &ApplicationTokenMint) -> ApplicationAccessKeyMint {
+pub(super) fn tools_key(
+    store: &ManagedStore,
+    connection: &ApplicationTokenMint,
+) -> ApplicationAccessKeyMint {
     mint_key(
         store,
         Some(&key_registration()),
@@ -14,7 +17,7 @@ fn tools_key(store: &ManagedStore, connection: &ApplicationTokenMint) -> Applica
     .unwrap()
 }
 
-fn lookup(
+pub(super) fn lookup(
     store: &ManagedStore,
     key: &ApplicationAccessKeyMint,
 ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {

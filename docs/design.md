@@ -1691,8 +1691,9 @@ secrets into each runtime generation beside the trusted callers
   types, the person's key standing and eligibility, then its independent cap
   of 256 live keys per access. The key records the access link, its grant ID,
   the username incarnation and a fixed expiry bounded by the registration
-  TTL and eligible types' current maxima. Only a Broker-tools key stores a
-  fingerprint (migration `041_application_access_keys`). Resolution and status
+  TTL and eligible types' current maxima. Application keys carry no stored
+  type links. Only a Broker-tools key stores a fingerprint (migration
+  `041_application_access_keys`). Resolution and status
   evaluate current standing, linked access and grant, registration and eligible
   types.
 - **Ending tokens.** Every actual access-settings change revokes its live

@@ -407,9 +407,9 @@ uses the stored token state.
 The personal and administrative Broker-token lists select only rows with a
 null `application_access_id`. The access reports the count of its unrevoked,
 unexpired Broker tokens and application keys in `liveTokenCount`. Each kind has
-its own minting cap. Application keys resolve against the current
-registration's eligible types and have an independent cap of 256 live keys
-per access, counted and inserted in one immediate transaction.
+its own minting cap. Application keys have no stored type links and resolve
+against the current registration's eligible types. They have an independent cap
+of 256 live keys per access, counted and inserted in one immediate transaction.
 Portal and administrator key lists and key-id operations exclude them; the
 per-account cap of 100 excludes them, while username key counts include them.
 The trigger `application_access_tokens_on_principal_disable`
