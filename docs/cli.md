@@ -1801,7 +1801,7 @@ agent-access --url http://127.0.0.1:8787 jira issue create --project PROJ --issu
 agent-access --url http://127.0.0.1:8787 jira issue transition list PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue transition apply PROJ-123 --transition-id 31 --to-status-id 10002
 agent-access --url http://127.0.0.1:8787 jira issue update PROJ-123 --summary 'Clarify startup failure handling'
-agent-access --url http://127.0.0.1:8787 jira issue custom-field set PROJ-123 --field-id customfield_12345 --value-json '"https://reports.example.com/issues/PROJ-123"'
+agent-access --url http://127.0.0.1:8787 jira issue update PROJ-123 --priority-id 2 --add-label reviewed --clear-due-date
 agent-access --url http://127.0.0.1:8787 jira issue child create --project PROJ --issue-type-id 10001 --summary 'Add rollout checklist' --parent PROJ-100 --content 'Follow the deployment checklist.' --content-format plain_text
 agent-access --url http://127.0.0.1:8787 jira issue parent set PROJ-124 --parent PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue dependency add --blocking PROJ-123 --blocked PROJ-124
@@ -1829,14 +1829,16 @@ issue types requiring additional custom fields are unsupported by these create
 commands. Raw field passthrough is not available. To attach an existing issue to the
 Epic instead of creating a new child, use `jira issue parent set <issue> --parent <epic>`.
 
-Use `jira issue custom-field set` for one operator-allowlisted custom field.
-`--value-json` is required and accepts any JSON value, including `null` to
-request clearing. Quote JSON strings explicitly, for example
-`--value-json '"Report ready"'`; strings are not parsed again. Jira determines
-which values and clears the field accepts. `--expected-issue-id` guards the immutable Jira
-issue ID, and `--issue-url` can replace the positional issue key.
-See [Custom-field writes](providers-jira.md#issuecustom_fieldset) for authority,
-limits, and acknowledgement semantics.
+Use `jira issue update` to submit several fields in one Jira edit. Set
+standard fields with the create flags. Use `--clear-assignee`,
+`--clear-due-date`, `--clear-labels`, `--clear-components`,
+`--clear-affected-versions`, or `--clear-fix-versions` to request a clear.
+Use `--add-label` and `--remove-label` to apply label deltas. Supply
+`--custom-fields-file` with an array of objects containing `fieldId` and a
+present JSON `value` for approved custom field edits. The update file limit
+is 1 MiB. Jira validates each value and clear request. Use
+`--expected-issue-id` to guard the immutable issue ID and `--issue-url`
+to use a Jira browser URL. See [Jira issue edits](providers-jira.md#issueupdate).
 
 See [providers-jira.md](providers-jira.md) for provider examples, canonical
 `jira.<action>` invoke inputs, JSON `send` payloads, and lookup-backed

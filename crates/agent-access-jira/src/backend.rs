@@ -175,27 +175,15 @@ pub trait JiraBackend: Send + Sync {
         ))
     }
 
+    /// Edit an issue in one PUT to the confirmed immutable issue ID.
     async fn update_issue(
         &self,
-        _issue_key: &str,
+        _issue_id: &str,
         _request: JiraIssueUpdateRequest,
         _credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
         Err(JiraBackendError::Protocol(
             "Jira issue update is not supported by this backend".to_string(),
-        ))
-    }
-
-    /// Set only the selected custom field on the confirmed immutable issue ID.
-    async fn set_issue_custom_field(
-        &self,
-        _issue_id: &str,
-        _field_id: &str,
-        _value: &Value,
-        _credential: &AtlassianCredential,
-    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
-        Err(JiraBackendError::Protocol(
-            "Jira custom-field writes are not supported by this backend".to_string(),
         ))
     }
 
@@ -526,11 +514,46 @@ pub(crate) struct PartialJiraCreatedIssue {
     pub(crate) key: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct JiraIssueUpdateRequest {
     pub summary: Option<String>,
     pub description: Option<Value>,
     pub notify_users: Option<bool>,
+    /// Validated Jira-form field values, including requested clears.
+    pub additional_fields: serde_json::Map<String, Value>,
+    pub label_changes: Option<JiraIssueLabelChanges>,
+}
+
+impl std::fmt::Debug for JiraIssueUpdateRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JiraIssueUpdateRequest")
+            .field("summary_changed", &self.summary.is_some())
+            .field("description_changed", &self.description.is_some())
+            .field("notify_users", &self.notify_users)
+            .field(
+                "additional_field_ids",
+                &self.additional_fields.keys().collect::<Vec<_>>(),
+            )
+            .field("label_changes", &self.label_changes)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct JiraIssueLabelChanges {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+impl std::fmt::Debug for JiraIssueLabelChanges {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("JiraIssueLabelChanges")
+            .field("add_count", &self.add.len())
+            .field("remove_count", &self.remove.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1533,13 +1556,13 @@ impl JiraBackend for HttpJiraBackend {
 
     async fn update_issue(
         &self,
-        issue_key: &str,
+        issue_id: &str,
         request: JiraIssueUpdateRequest,
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
         let mut url = self
             .api_base(credential)?
-            .join(&format!("issue/{issue_key}"))
+            .join(&format!("issue/{issue_id}"))
             .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
         if let Some(notify_users) = request.notify_users {
             url.query_pairs_mut()
@@ -1548,7 +1571,7 @@ impl JiraBackend for HttpJiraBackend {
         let body = issue_update_body(&request);
         let started = Instant::now();
         let client = self.request_client(credential)?;
-        let response = send_jira_request(
+        let mut response = send_jira_request(
             client,
             credential,
             client
@@ -1559,42 +1582,26 @@ impl JiraBackend for HttpJiraBackend {
         )
         .await?;
         let status = response.status().as_u16();
+        let extended = !request.additional_fields.is_empty() || request.label_changes.is_some();
+        if extended && matches!(status, 400 | 422) {
+            let trace = take_upstream_trace(&mut response);
+            let value = if response_has_json_content_type(&response) {
+                read_validation_json(response, self.limits.max_upstream_response_bytes)
+                    .await
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            if let Some(trace) = trace {
+                trace.complete(Some(ReasonCode::InputInvalid.into()));
+            }
+            return Err(JiraBackendError::Validation {
+                status,
+                message: update_fields::validation_message(&value, &body),
+                body_malformed: false,
+            });
+        }
         jira_response_unit(response, self.limits.max_upstream_response_bytes)
-            .await
-            .map_err(accepted_if_success(status))?;
-        Ok(JiraBackendResponse {
-            value: (),
-            status,
-            duration_ms: elapsed_ms(started),
-        })
-    }
-
-    async fn set_issue_custom_field(
-        &self,
-        issue_id: &str,
-        field_id: &str,
-        value: &Value,
-        credential: &AtlassianCredential,
-    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
-        let url = self
-            .api_base(credential)?
-            .join(&format!("issue/{issue_id}"))
-            .map_err(|error| JiraBackendError::Protocol(error.to_string()))?;
-        let body = json!({"fields": {field_id: value}});
-        let started = Instant::now();
-        let client = self.request_client(credential)?;
-        let response = send_jira_request(
-            client,
-            credential,
-            client
-                .request(Method::PUT, url)
-                .header("Accept", "application/json")
-                .json(&body),
-            UpstreamCall::new("issue.custom_field.set"),
-        )
-        .await?;
-        let status = response.status().as_u16();
-        custom_field_response_unit(response, self.limits.max_upstream_response_bytes)
             .await
             .map_err(accepted_if_success(status))?;
         Ok(JiraBackendResponse {
@@ -2498,14 +2505,36 @@ pub(crate) fn comment_write_body(
 }
 
 pub(crate) fn issue_update_body(request: &JiraIssueUpdateRequest) -> Value {
-    let mut fields = serde_json::Map::new();
+    let mut fields = request.additional_fields.clone();
     if let Some(summary) = &request.summary {
         fields.insert("summary".to_string(), json!(summary));
     }
     if let Some(description) = &request.description {
         fields.insert("description".to_string(), description.clone());
     }
-    json!({ "fields": fields })
+    issue_update_body_from_parts(fields, request.label_changes.as_ref())
+}
+
+pub(super) fn issue_update_body_from_parts(
+    fields: serde_json::Map<String, Value>,
+    label_changes: Option<&JiraIssueLabelChanges>,
+) -> Value {
+    let mut body = serde_json::Map::new();
+    if !fields.is_empty() {
+        body.insert("fields".to_string(), Value::Object(fields));
+    }
+    if let Some(changes) = label_changes {
+        let operations: Vec<_> = changes
+            .add
+            .iter()
+            .map(|label| json!({"add": label}))
+            .chain(changes.remove.iter().map(|label| json!({"remove": label})))
+            .collect();
+        if !operations.is_empty() {
+            body.insert("update".to_string(), json!({"labels": operations}));
+        }
+    }
+    Value::Object(body)
 }
 
 pub(crate) fn issue_parent_set_body(request: &JiraIssueParentSetRequest) -> Value {
@@ -2677,23 +2706,6 @@ pub(crate) async fn jira_response_unit(
     jira_response_bytes_for_body(response, byte_cap)
         .await
         .map(|_| ())
-}
-
-// Custom-field validation errors deliberately discard Jira's body. Classify
-// their upstream trace with the same value-free domain reason as invocation.
-async fn custom_field_response_unit(
-    mut response: reqwest::Response,
-    byte_cap: u64,
-) -> Result<(), JiraBackendError> {
-    let trace = take_upstream_trace(&mut response);
-    let result = jira_response_unit(response, byte_cap).await;
-    if let Some(trace) = trace {
-        trace.complete(result.as_ref().err().map(|error| match error {
-            JiraBackendError::HttpStatus(400 | 422) => (&custom_field::REJECTED).into(),
-            error => jira_backend_reason_code(error).into(),
-        }));
-    }
-    result
 }
 
 // Preserve the same value-free validation reason in the trace and invocation.

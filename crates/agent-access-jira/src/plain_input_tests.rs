@@ -131,7 +131,7 @@ fn plain_schemas_keep_fields_requirements_and_content_formats() {
     for comments in [false, true] {
         let descriptor = jira_descriptor(&config(comments));
         assert_eq!(descriptor.validate(), Ok(()));
-        assert_eq!(descriptor.actions.len(), if comments { 28 } else { 25 });
+        assert_eq!(descriptor.actions.len(), if comments { 27 } else { 24 });
         for action in &descriptor.actions {
             let schema = &action.input_schema;
             assert_eq!(schema["type"], "object", "{}", action.action);
@@ -452,7 +452,9 @@ fn optional_content_pairs_and_update_requirement_preserve_missing_and_null() {
     assert_denial(
         parse_issue_update_inputs(&json!({"issue": "PROJ-1"}), &config).unwrap_err(),
         ReasonCode::InputInvalid,
-        Some("jira.issue.update requires summary or content with contentFormat"),
+        Some(
+            "jira.issue.update requires summary or content with contentFormat or an additional field edit",
+        ),
     );
     for field in ["summary", "notifyUsers"] {
         let mut input = inputs("issue.update");
@@ -473,7 +475,8 @@ fn optional_content_pairs_and_update_requirement_preserve_missing_and_null() {
     let content_only =
         json!({"issue": "PROJ-1", "contentFormat": "plain_text", "content": "caller-secret"});
     let parsed = parse_issue_update_inputs(&content_only, &config).unwrap();
-    assert_eq!(parsed.changed_fields(), vec!["description"]);
+    assert!(parsed.description.is_some());
+    assert!(parsed.additional_fields.is_empty());
     assert!(parsed.summary.is_none());
 }
 

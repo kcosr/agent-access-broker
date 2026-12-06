@@ -30,7 +30,7 @@ pub struct JiraProviderConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JiraCustomFieldsConfig {
-    pub allowed_field_ids: Vec<String>,
+    pub update_allowed_field_ids: Vec<String>,
     pub create_allowed_field_ids: Vec<String>,
 }
 
@@ -319,8 +319,7 @@ pub static JIRA_BACKEND: BackendRegistration = BackendRegistration::new(
 )
 .with_resource_types(&[&JIRA_PROJECT_RESOURCE])
 .with_domain_reasons(&[
-    &custom_field::NOT_ALLOWED,
-    &custom_field::REJECTED,
+    &update_fields::CUSTOM_FIELD_NOT_ALLOWED,
     &transitions::UNAVAILABLE,
     &transitions::REJECTED,
 ]);
@@ -381,23 +380,24 @@ impl BackendConfig for JiraProviderConfig {
             );
         }
         validate_jira_issue_links_config("providers.jira.issue_links", &self.issue_links, errors);
-        let mut field_ids = BTreeSet::new();
-        if self
-            .custom_fields
-            .allowed_field_ids
-            .iter()
-            .any(|id| !custom_fields::is_custom_field_id(id) || !field_ids.insert(id))
-        {
-            errors.push("providers.jira.custom_fields.allowed_field_ids must contain unique canonical custom-field IDs".to_string());
-        }
-        field_ids.clear();
-        let create_ids = &self.custom_fields.create_allowed_field_ids;
-        if create_ids.len() > 100
-            || create_ids
-                .iter()
-                .any(|id| !create_fields::valid_field_id(id) || !field_ids.insert(id))
-        {
-            errors.push("providers.jira.custom_fields.create_allowed_field_ids must contain at most 100 unique canonical custom-field IDs of at most 128 bytes".to_string());
+        for (key, ids) in [
+            (
+                "update_allowed_field_ids",
+                &self.custom_fields.update_allowed_field_ids,
+            ),
+            (
+                "create_allowed_field_ids",
+                &self.custom_fields.create_allowed_field_ids,
+            ),
+        ] {
+            let mut field_ids = BTreeSet::new();
+            if ids.len() > 100
+                || ids
+                    .iter()
+                    .any(|id| !create_fields::valid_field_id(id) || !field_ids.insert(id))
+            {
+                errors.push(format!("providers.jira.custom_fields.{key} must contain at most 100 unique canonical custom-field IDs of at most 128 bytes"));
+            }
         }
         validate_provider_limit_relation("jira", &self.attachments, context.limits, errors);
     }

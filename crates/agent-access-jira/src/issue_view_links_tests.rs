@@ -472,7 +472,14 @@ async fn mutation_readbacks_and_search_ignore_unsolicited_links_and_custom_field
         .and(path("/rest/api/3/issue/PROJ-1"))
         .and(query_param("fields", ISSUE_FIELDS))
         .respond_with(ResponseTemplate::new(200).set_body_json(source.clone()))
-        .expect(2)
+        .expect(1)
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/api/3/issue/10001"))
+        .and(query_param("fields", ISSUE_FIELDS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(source.clone()))
+        .expect(1)
         .mount(&api)
         .await;
     Mock::given(method("GET"))
@@ -491,7 +498,7 @@ async fn mutation_readbacks_and_search_ignore_unsolicited_links_and_custom_field
         .mount(&api)
         .await;
     Mock::given(method("PUT"))
-        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(path("/rest/api/3/issue/10001"))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&api)

@@ -826,7 +826,7 @@ existence, ownership of a particular object, or an authorization outcome.
 
 - **Jira** (`jira`) — `project.list`, `project.view`, `issue_type.list`,
   `issue_type.fields.list`, `issue.view`, `issue.create`,
-  `issue.child.create`, `issue.update`, `issue.custom_field.set`,
+  `issue.child.create`, `issue.update`,
   `issue.transition.list`, `issue.transition.apply`, `issue.parent.set`,
   `issue.dependency.add`, `search`,
   `comment.list`, `comment.view`, `comment.add`, `comment.reply`, `comment.update`,
@@ -857,12 +857,11 @@ existence, ownership of a particular object, or an authorization outcome.
   Format, a `{ "type": "doc", "version": 1, "content": [...] }` JSON
   document). Comment property actions require an issue locator and are limited
   to broker-owned key prefixes.
-  `issue.custom_field.set` writes or clears one operator-allowlisted custom
-  field on the confirmed immutable issue ID. It accepts a present JSON value
-  within the content-body limit and returns an acknowledgement without readback.
-  Jira validates the field's type, context and editability. The provider-global
-  allowlist defaults to empty and is checked after authorization; field values
-  are neither returned nor audited.
+  `issue.update` edits summary, description, supported standard fields, and
+  allowlisted custom fields in one Jira PUT by immutable issue ID. The edit
+  allowlist defaults to empty and is checked after authorization. Jira owns
+  field validation. The Broker reads back the compact issue by ID and records
+  field IDs in audit while excluding submitted values.
   [Workflow transitions](providers-jira.md#issue-workflow-transitions) use the
   execution credential to discover issue-specific choices and apply one selected
   transition by immutable issue ID, with resolution as the only submitted field.

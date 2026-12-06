@@ -1,5 +1,5 @@
 //! Project-scoped Jira create-field metadata and typed writes.
-mod standard;
+pub(super) mod standard;
 
 use super::*;
 use custom_fields::FieldType;
@@ -180,7 +180,7 @@ pub(super) fn valid_field_id(id: &str) -> bool {
     id.len() <= FIELD_ID_CAP && custom_fields::is_custom_field_id(id)
 }
 
-fn valid_option_id(id: &str) -> bool {
+pub(super) fn valid_option_id(id: &str) -> bool {
     id.len() <= OPTION_ID_CAP && positive_decimal(id)
 }
 
@@ -294,7 +294,7 @@ impl AdditionalFields {
                 .contains(&field.id)
         }) {
             return Err(ProviderError::domain(
-                &custom_field::NOT_ALLOWED,
+                &update_fields::CUSTOM_FIELD_NOT_ALLOWED,
                 "Jira custom field is not allowlisted for issue creation",
             ));
         }

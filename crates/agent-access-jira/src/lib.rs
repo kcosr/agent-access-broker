@@ -9,7 +9,6 @@ mod config;
 mod create_fields;
 #[cfg(test)]
 mod create_fields_backend_tests;
-mod custom_field;
 mod custom_fields;
 mod documentation;
 mod issue_view_context;
@@ -26,6 +25,7 @@ mod search_diagnostics;
 #[cfg(test)]
 mod tests;
 mod transitions;
+mod update_fields;
 mod validation;
 
 pub use backend::*;
@@ -323,33 +323,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .audit_input("parentIssue", "Parent issue")
         .audit_input("parentUrl", "Parent URL")
         .audit_input("summary", "Summary"),
-        jira_action(
-            "issue.update",
-            "Update a Jira issue summary and/or explicitly formatted content after project confirmation",
-            json!({
-                "type": "object",
-                "properties": {
-                    "issue": { "type": "string", "description": "Issue key. Give exactly one of issue or url." },
-                    "url": { "type": "string", "description": "Issue web URL. Give exactly one of issue or url." },
-                    "summary": {
-                        "type": "string",
-                        "description": "1-1024 UTF-8 bytes after broker validation; must not contain NUL, CR, or LF. Give at least one of summary or content."
-                    },
-                    "contentFormat": { "type": "string", "enum": ["adf", "markdown", "plain_text"], "description": "Required with content. Use adf for an ADF document object, or markdown or plain_text for a string." },
-                    "content": { "type": ["string", "object"], "description": "Text for markdown and plain_text; an ADF document object for adf. Required with contentFormat. Give at least one of summary or content." },
-                    "notifyUsers": { "type": "boolean" }
-                },
-                "additionalProperties": false
-            }),
-        )
-        .lookup(LookupRequirement::ScopeResolution)
-        .attribution(AttributionCapability::optional(
-            AttributionVerb::Update,
-            "description",
-            AttributionRepresentation::Adf,
-        ))
-        .audit_input("issue", "Issue")
-        .audit_input("url", "URL"),
+        update_fields::descriptor(config),
         jira_action(
             "issue.parent.set",
             "Assign one authorized Jira issue to an authorized parent issue",
@@ -758,7 +732,6 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     ];
     actions.push(project_list::descriptor(&config.listing));
     actions.push(project_view::descriptor());
-    actions.push(custom_field::descriptor(&config.custom_fields));
     actions.push(create_fields::list_descriptor());
     actions.extend(transitions::descriptors());
     if !config
@@ -883,7 +856,6 @@ impl JiraProvider {
         match action {
             "issue.view"
             | "issue.update"
-            | "issue.custom_field.set"
             | "issue.transition.list"
             | "issue.transition.apply"
             | "issue.child.create"
@@ -1026,7 +998,6 @@ impl Provider for JiraProvider {
             "issue.create" => self.invoke_issue_create(request).await,
             "issue.child.create" => self.invoke_issue_child_create(request).await,
             "issue.update" => self.invoke_issue_update(request).await,
-            "issue.custom_field.set" => self.invoke_issue_custom_field_set(request).await,
             "issue.transition.list" => self.invoke_transition_list(request).await,
             "issue.transition.apply" => self.invoke_transition_apply(request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
@@ -1842,71 +1813,119 @@ impl JiraProvider {
         &self,
         request: ProviderInvocation,
     ) -> Result<ProviderResult, ProviderError> {
-        let credential = &self.execution_credential(request.admitted())?;
-        let lookup_credential = &self.lookup_credential(request.admitted())?;
         let mut inputs = parse_issue_update_inputs(request.inputs(), &self.config)?;
-        let attribution = if let Some(description) = inputs.description.as_mut() {
-            self.apply_adf_attribution("issue.update", description, &request)?
-        } else if self.attribution.capability("issue.update").is_some() {
-            Some(attribution_skip_target_absent_audit())
-        } else {
-            None
-        };
-        if let (Some(description), Some(content_audit)) =
-            (&inputs.description, inputs.content_audit.as_mut())
-        {
-            finalize_jira_content(
-                description,
-                content_audit,
-                self.config.content.max_body_bytes,
-                attribution_audit_applied(attribution.as_ref()),
-            )?;
-        }
-        let changed_fields = inputs.changed_fields();
         let summary_changed = inputs.summary.is_some();
         let description_changed = inputs.description.is_some();
-        let metadata_response = self
-            .confirm_authorized_issue(
-                &inputs.locator,
-                lookup_credential,
-                request.resource_scopes()?,
-            )
-            .await?;
-        let metadata = metadata_response.value;
-        let write = JiraWrite::new(issue_create_object_ids_partial(
-            Some(&metadata.id),
-            Some(&metadata.key),
-        ));
-        let update_response = self
-            .backend
-            .update_issue(
-                &metadata.key,
-                JiraIssueUpdateRequest {
-                    summary: inputs.summary,
-                    description: inputs.description,
-                    notify_users: inputs.notify_users,
-                },
-                credential,
-            )
-            .await
-            .map_err(|error| write.failed(error))?;
-        after_accepted_write(
-            "post_update_readback",
-            issue_create_object_ids_partial(Some(&metadata.id), Some(&metadata.key)),
-            async {
+        let standard_field_ids = inputs.additional_fields.standard_field_ids();
+        let custom_field_ids = inputs.additional_fields.custom_field_ids();
+        let mut changed_fields = Vec::new();
+        if summary_changed {
+            changed_fields.push("summary".to_string());
+        }
+        if description_changed {
+            changed_fields.push("description".to_string());
+        }
+        changed_fields.extend(
+            standard_field_ids
+                .iter()
+                .chain(&custom_field_ids)
+                .map(|id| id.to_string()),
+        );
+        let label_changes = inputs.additional_fields.label_changes.as_ref();
+        let mut audit = json!({
+            "provider": "jira",
+            "operation": "issue.update",
+            "changedFields": changed_fields,
+            "summaryChanged": summary_changed,
+            "descriptionChanged": description_changed,
+            "standardFieldIds": standard_field_ids,
+            "standardFieldCount": standard_field_ids.len(),
+            "customFieldIds": custom_field_ids,
+            "customFieldCount": custom_field_ids.len(),
+            "labelAddCount": label_changes.map_or(0, |changes| changes.add.len()),
+            "labelRemoveCount": label_changes.map_or(0, |changes| changes.remove.len()),
+            "notifyUsers": inputs.notify_users,
+            "credentialMode": request.credential_mode(),
+        });
+        let outcome = async {
+            // Allowlist and byte-limit denials belong after the host admits
+            // the action, before reconfirming the target with Jira.
+            inputs.additional_fields.check_configuration(&self.config)?;
+            let credential = &self.execution_credential(request.admitted())?;
+            let lookup_credential = &self.lookup_credential(request.admitted())?;
+            audit["egressProxy"] = self.backend.egress_proxy_audit(credential);
+            let attribution = if let Some(description) = inputs.description.as_mut() {
+                self.apply_adf_attribution("issue.update", description, &request)?
+            } else if self.attribution.capability("issue.update").is_some() {
+                Some(attribution_skip_target_absent_audit())
+            } else {
+                None
+            };
+            if let (Some(description), Some(content_audit)) =
+                (&inputs.description, inputs.content_audit.as_mut())
+            {
+                finalize_jira_content(
+                    description,
+                    content_audit,
+                    self.config.content.max_body_bytes,
+                    attribution_audit_applied(attribution.as_ref()),
+                )?;
+            }
+            merge_attribution_audit(&mut audit, attribution);
+            merge_content_write_audit(&mut audit, inputs.content_audit.as_ref());
+
+            let metadata_response = self
+                .confirm_authorized_issue(
+                    &inputs.locator,
+                    lookup_credential,
+                    request.resource_scopes()?,
+                )
+                .await?;
+            let metadata = metadata_response.value;
+            audit["issueKey"] = json!(metadata.key);
+            audit["project"] = json!(metadata.project);
+            if !create_fields::valid_option_id(&metadata.id) {
+                return Err(ProviderError::error(
+                    ReasonCode::UpstreamProtocolFailed,
+                    "Jira issue returned an invalid immutable ID",
+                ));
+            }
+            audit["issueId"] = json!(metadata.id);
+            if inputs
+                .expected_issue_id
+                .as_ref()
+                .is_some_and(|id| id != &metadata.id)
+            {
+                return Err(ProviderError::deny(
+                    ReasonCode::ScopeUnresolved,
+                    "Jira issue identity no longer matches expectedIssueId",
+                ));
+            }
+            let write = JiraWrite::new(issue_create_object_ids_partial(
+                Some(&metadata.id),
+                Some(&metadata.key),
+            ));
+            let update_response = self
+                .backend
+                .update_issue(
+                    &metadata.id,
+                    JiraIssueUpdateRequest {
+                        summary: inputs.summary,
+                        description: inputs.description,
+                        notify_users: inputs.notify_users,
+                        additional_fields: inputs.additional_fields.values,
+                        label_changes: inputs.additional_fields.label_changes,
+                    },
+                    credential,
+                )
+                .await
+                .map_err(|error| write.failed(error))?;
+            after_accepted_write("post_update_readback", write.locators(), async {
                 let readback_response = self
                     .backend
-                    .issue(&metadata.key, credential)
+                    .issue(&metadata.id, credential)
                     .await
-                    .map_err(|error| {
-                        jira_backend_error(error).unverified_after_atlassian_write(
-                            "post_update_readback",
-                            issue_create_object_ids_partial(
-                                Some(&metadata.id),
-                                Some(&metadata.key),
-                            ),
-                        )
-                    })?;
+                    .map_err(jira_backend_error)?;
                 let issue = readback_response.value;
                 if !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project {
                     return Err(ProviderError::error(
@@ -1927,27 +1946,12 @@ impl JiraProvider {
                 let result = json!({
                     "operation": "issue.update",
                     "issue": issue_view_result(&issue, &self.config),
-                    "changedFields": changed_fields.clone(),
+                    "changedFields": changed_fields,
                     "notifyUsers": inputs.notify_users,
                 });
                 enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
-                let mut audit = json!({
-                    "provider": "jira",
-                    "operation": "issue.update",
-                    "issueKey": issue.key,
-                    "project": issue.project,
-                    "changedFields": changed_fields,
-                    "summaryChanged": summary_changed,
-                    "descriptionChanged": description_changed,
-                    "notifyUsers": inputs.notify_users,
-                    "credentialMode": request.credential_mode(),
-                    "egressProxy": self.backend.egress_proxy_audit(credential),
-                });
-                merge_attribution_audit(&mut audit, attribution);
-                merge_content_write_audit(&mut audit, inputs.content_audit.as_ref());
                 Ok(ProviderResult::new(result)
                     .with_presentation_recovery_receipt(MutationReceipt::applied())
-                    .with_audit(audit)
                     .with_upstream(
                         Some(update_response.status),
                         Some(
@@ -1956,13 +1960,22 @@ impl JiraProvider {
                                 + readback_response.duration_ms,
                         ),
                     )
-                    .with_object_ids(json!({
-                        "issueId": issue.id,
-                        "issueKey": issue.key,
-                    })))
-            },
-        )
-        .await
+                    .with_object_ids(write.locators()))
+            })
+            .await
+        }
+        .await;
+        match outcome {
+            Ok(result) => Ok(result.with_audit(audit)),
+            Err(mut error) => {
+                if let Some(Value::Object(existing)) = error.audit.take().map(|audit| *audit)
+                    && let Some(fields) = audit.as_object_mut()
+                {
+                    fields.extend(existing);
+                }
+                Err(error.with_audit(audit))
+            }
+        }
     }
 
     async fn invoke_issue_parent_set(
@@ -3738,7 +3751,6 @@ fn issue_locator_for_action(
     match action {
         "issue.view" => parse_issue_view_inputs(inputs, config).map(|(locator, _)| locator),
         "issue.update" => parse_issue_update_inputs(inputs, config).map(|inputs| inputs.locator),
-        "issue.custom_field.set" => custom_field::scope_locator(inputs, config),
         "issue.transition.list" => {
             transitions::parse_list(inputs, config).map(|inputs| inputs.locator)
         }
@@ -4138,14 +4150,14 @@ struct IssueChildCreateInputs {
     content_audit: Option<ContentWriteAudit>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssueUpdateRawInputs {
     issue: Option<String>,
     url: Option<String>,
     summary: Option<String>,
-    content_format: Option<String>,
-    content: Option<Value>,
+    #[serde(rename = "contentFormat")]
+    _content_format: Option<String>,
     notify_users: Option<bool>,
 }
 
@@ -4179,25 +4191,24 @@ struct IssueParentSetInputs {
     parent: IssueLocator,
 }
 
-#[derive(Debug)]
 struct IssueUpdateInputs {
     locator: IssueLocator,
+    expected_issue_id: Option<String>,
     summary: Option<String>,
     description: Option<Value>,
     content_audit: Option<ContentWriteAudit>,
     notify_users: Option<bool>,
+    additional_fields: update_fields::AdditionalFields,
 }
 
-impl IssueUpdateInputs {
-    fn changed_fields(&self) -> Vec<String> {
-        let mut fields = Vec::new();
-        if self.summary.is_some() {
-            fields.push("summary".to_string());
-        }
-        if self.description.is_some() {
-            fields.push("description".to_string());
-        }
-        fields
+impl std::fmt::Debug for IssueUpdateInputs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IssueUpdateInputs")
+            .field("summary_changed", &self.summary.is_some())
+            .field("description_changed", &self.description.is_some())
+            .field("additional_fields", &self.additional_fields)
+            .finish_non_exhaustive()
     }
 }
 
@@ -4412,13 +4423,29 @@ fn parse_issue_update_inputs(
             "jira.issue.update notifyUsers must be a boolean",
         ));
     }
-    let parsed: IssueUpdateRawInputs = serde_json::from_value(inputs.clone()).map_err(|_| {
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "issue"
+                | "url"
+                | "summary"
+                | "content"
+                | "contentFormat"
+                | "notifyUsers"
+                | "expectedIssueId"
+        ) && !update_fields::recognizes_input(key)
+    }) {
+        return Err(ProviderError::deny(
+            ReasonCode::InputInvalid,
+            "jira.issue.update inputs are invalid",
+        ));
+    }
+    let parsed = IssueUpdateRawInputs::deserialize(inputs).map_err(|_| {
         ProviderError::deny(
             ReasonCode::InputInvalid,
             "jira.issue.update inputs are invalid",
         )
     })?;
-    let _validated_content_fields = (&parsed.content_format, &parsed.content);
     let locator = issue_locator_from_optional(
         parsed.issue,
         parsed.url,
@@ -4426,12 +4453,27 @@ fn parse_issue_update_inputs(
         "jira.issue.update",
         ("issue", "url"),
     )?;
+    let expected_issue_id = object
+        .get("expectedIssueId")
+        .map(|id| {
+            id.as_str()
+                .filter(|id| create_fields::valid_option_id(id))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ProviderError::deny(
+                        ReasonCode::InputInvalid,
+                        "jira.issue.update expectedIssueId must be a positive decimal string of at most 32 bytes",
+                    )
+                })
+        })
+        .transpose()?;
+    let additional_fields = update_fields::AdditionalFields::parse(object)?;
     let prepared_content =
         prepare_optional_jira_content(object, "jira.issue.update", config.content.max_body_bytes)?;
-    if parsed.summary.is_none() && prepared_content.is_none() {
+    if parsed.summary.is_none() && prepared_content.is_none() && additional_fields.is_empty() {
         return Err(ProviderError::deny(
             ReasonCode::InputInvalid,
-            "jira.issue.update requires summary or content with contentFormat",
+            "jira.issue.update requires summary or content with contentFormat or an additional field edit",
         ));
     }
     if let Some(summary) = &parsed.summary {
@@ -4442,10 +4484,12 @@ fn parse_issue_update_inputs(
         .unwrap_or((None, None));
     Ok(IssueUpdateInputs {
         locator,
+        expected_issue_id,
         summary: parsed.summary,
         description,
         content_audit,
         notify_users: parsed.notify_users,
+        additional_fields,
     })
 }
 

@@ -23,8 +23,8 @@ mod documentation_tests;
 #[path = "issue_type_tests.rs"]
 mod issue_type_tests;
 
-#[path = "custom_field_tests.rs"]
-mod custom_field_tests;
+#[path = "update_fields_backend_tests.rs"]
+mod update_fields_backend_tests;
 
 #[path = "transitions_tests.rs"]
 mod transitions_tests;
@@ -432,15 +432,13 @@ struct StubJiraBackend {
     issue_type_requests: Mutex<Vec<(String, JiraIssueTypeListRequest)>>,
     issues: BTreeMap<String, JiraIssue>,
     issue_readbacks: Mutex<BTreeMap<String, JiraIssue>>,
-    /// Errors for `issue` reads of a key, such as a throttled read-back.
+    /// Errors for issue reads of a particular key or immutable ID.
     issue_errors: Mutex<BTreeMap<String, JiraBackendError>>,
     created_issue: Mutex<Option<JiraCreatedIssue>>,
     issue_create_error: Mutex<Option<JiraBackendError>>,
     created_issues: Mutex<Vec<JiraIssueCreateRequest>>,
     updated_issues: Mutex<Vec<(String, JiraIssueUpdateRequest)>>,
     issue_update_error: Mutex<Option<JiraBackendError>>,
-    custom_field_error: Mutex<Option<JiraBackendError>>,
-    custom_field_updates: Mutex<Vec<(String, String, Value)>>,
     parent_updates: Mutex<Vec<(String, JiraIssueParentSetRequest)>>,
     issue_parent_update_error: Mutex<Option<JiraBackendError>>,
     issue_parent_readbacks: Mutex<BTreeMap<String, JiraIssueParentReadback>>,
@@ -616,6 +614,7 @@ impl JiraBackend for StubJiraBackend {
             value: self
                 .issues
                 .get(issue_key)
+                .or_else(|| self.issues.values().find(|issue| issue.id == issue_key))
                 .cloned()
                 .ok_or(JiraBackendError::NotFound)?,
             status: 200,
@@ -670,29 +669,6 @@ impl JiraBackend for StubJiraBackend {
                 }),
             status: 201,
             duration_ms: 11,
-        })
-    }
-
-    async fn set_issue_custom_field(
-        &self,
-        issue_id: &str,
-        field_id: &str,
-        value: &Value,
-        credential: &AtlassianCredential,
-    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
-        self.record_credential("set_issue_custom_field", credential);
-        self.custom_field_updates.lock().unwrap().push((
-            issue_id.to_owned(),
-            field_id.to_owned(),
-            value.clone(),
-        ));
-        if let Some(error) = self.custom_field_error.lock().unwrap().clone() {
-            return Err(error);
-        }
-        Ok(JiraBackendResponse {
-            value: (),
-            status: 204,
-            duration_ms: 1,
         })
     }
 
@@ -3450,7 +3426,7 @@ async fn issue_parent_set_readback_mismatch_fails_closed() {
 }
 
 #[tokio::test]
-async fn issue_update_uses_current_key_and_redacts_submitted_content_from_audit() {
+async fn issue_update_pins_current_issue_id_and_redacts_submitted_content_from_audit() {
     let mut backend = StubJiraBackend::default();
     let updated_issue = JiraIssue {
         id: "10001".to_string(),
@@ -3514,7 +3490,7 @@ async fn issue_update_uses_current_key_and_redacts_submitted_content_from_audit(
 
     let updated = backend.updated_issues.lock().unwrap();
     assert_eq!(updated.len(), 1);
-    assert_eq!(updated[0].0, "PROJ-1");
+    assert_eq!(updated[0].0, "10001");
     assert_eq!(updated[0].1.summary.as_deref(), Some("  updated summary  "));
     assert_eq!(
         updated[0].1.description.as_ref().unwrap()["content"][0]["content"][0]["text"],
@@ -3636,14 +3612,9 @@ async fn issue_update_attribution_is_visible_in_update_readback_and_issue_view()
     let expected_description =
         attributed_adf_text("description before attribution", broker_request_id);
     let mut backend = StubJiraBackend::default();
-    backend.issues.insert("PROJ-1".to_string(), visible_issue());
     let mut readback = visible_issue();
     readback.description = Some(expected_description.clone());
-    backend
-        .issue_readbacks
-        .lock()
-        .unwrap()
-        .insert("PROJ-1".to_string(), readback);
+    backend.issues.insert("PROJ-1".to_string(), readback);
     let backend = Arc::new(backend);
     let provider = JiraProvider {
         attribution: ProviderAttributionConfig::from_patterns(
@@ -3784,7 +3755,7 @@ async fn issue_update_readback_failures_fail_closed_without_body_leakage() {
             .issue_readbacks
             .lock()
             .unwrap()
-            .insert("PROJ-1".to_string(), readback);
+            .insert("10001".to_string(), readback);
         let backend = Arc::new(backend);
         let provider =
             JiraProvider::with_backend(jira_config(), ProviderLimits::default(), backend.clone());
@@ -3816,7 +3787,7 @@ async fn issue_update_readback_validates_returned_description() {
         .issue_readbacks
         .lock()
         .unwrap()
-        .insert("PROJ-1".to_string(), malformed);
+        .insert("10001".to_string(), malformed);
     let malformed_backend = Arc::new(malformed_backend);
     let malformed_provider = JiraProvider::with_backend(
         jira_config(),
@@ -3850,7 +3821,7 @@ async fn issue_update_readback_validates_returned_description() {
         .issue_readbacks
         .lock()
         .unwrap()
-        .insert("PROJ-1".to_string(), oversize);
+        .insert("10001".to_string(), oversize);
     let oversize_backend = Arc::new(oversize_backend);
     let mut config = jira_config();
     config.content.max_body_bytes = 120;
@@ -6684,7 +6655,7 @@ async fn write_receipts_follow_what_jira_may_have_applied() {
                 .issue_errors
                 .lock()
                 .unwrap()
-                .insert("PROJ-1".to_string(), readback);
+                .insert("10001".to_string(), readback);
         }
         JiraProvider::with_backend(jira_config(), ProviderLimits::default(), Arc::new(backend))
     };
@@ -6939,7 +6910,7 @@ async fn throttled_readbacks_after_applied_writes_are_unverified_not_rate_limite
         .issue_errors
         .lock()
         .unwrap()
-        .insert("PROJ-1".to_string(), throttled());
+        .insert("10001".to_string(), throttled());
     let backend = Arc::new(backend);
     let error =
         JiraProvider::with_backend(jira_config(), ProviderLimits::default(), backend.clone())
@@ -7651,7 +7622,7 @@ async fn http_backend_search_requests_bounded_output_fields() {
 async fn http_backend_issue_update_sends_controlled_fields_and_optional_notify_query() {
     let api = MockServer::start().await;
     Mock::given(method("PUT"))
-        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(path("/rest/api/3/issue/10001"))
         .respond_with(ResponseTemplate::new(204))
         .mount(&api)
         .await;
@@ -7665,11 +7636,12 @@ async fn http_backend_issue_update_sends_controlled_fields_and_optional_notify_q
 
     backend
         .update_issue(
-            "PROJ-1",
+            "10001",
             JiraIssueUpdateRequest {
                 summary: Some("Preserve surrounding spaces ".to_string()),
                 description: Some(adf_text("description secret")),
                 notify_users: None,
+                ..Default::default()
             },
             &AtlassianCredential::from_static(test_credential()),
         )
@@ -7677,11 +7649,12 @@ async fn http_backend_issue_update_sends_controlled_fields_and_optional_notify_q
         .unwrap();
     backend
         .update_issue(
-            "PROJ-1",
+            "10001",
             JiraIssueUpdateRequest {
                 summary: Some("Notify".to_string()),
                 description: None,
                 notify_users: Some(true),
+                ..Default::default()
             },
             &AtlassianCredential::from_static(test_credential()),
         )
@@ -7689,11 +7662,12 @@ async fn http_backend_issue_update_sends_controlled_fields_and_optional_notify_q
         .unwrap();
     backend
         .update_issue(
-            "PROJ-1",
+            "10001",
             JiraIssueUpdateRequest {
                 summary: None,
                 description: Some(adf_text("quiet description")),
                 notify_users: Some(false),
+                ..Default::default()
             },
             &AtlassianCredential::from_static(test_credential()),
         )
@@ -7704,7 +7678,7 @@ async fn http_backend_issue_update_sends_controlled_fields_and_optional_notify_q
     assert_eq!(requests.len(), 3);
     for request in &requests {
         assert_eq!(request.method.as_str(), "PUT");
-        assert_eq!(request.url.path(), "/rest/api/3/issue/PROJ-1");
+        assert_eq!(request.url.path(), "/rest/api/3/issue/10001");
     }
     assert!(
         !requests[0]
@@ -8287,7 +8261,7 @@ async fn http_backend_lookup_does_not_expose_structured_validation_body() {
 async fn http_backend_mutation_ignores_non_json_validation_body() {
     let api = MockServer::start().await;
     Mock::given(method("PUT"))
-        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(path("/rest/api/3/issue/10001"))
         .respond_with(
             ResponseTemplate::new(422)
                 .insert_header("Content-Type", "text/plain")
@@ -8305,11 +8279,12 @@ async fn http_backend_mutation_ignores_non_json_validation_body() {
 
     let backend_error = backend
         .update_issue(
-            "PROJ-1",
+            "10001",
             JiraIssueUpdateRequest {
                 summary: None,
                 description: Some(adf_text("malformed")),
                 notify_users: None,
+                ..Default::default()
             },
             &AtlassianCredential::from_static(test_credential()),
         )
@@ -8367,7 +8342,7 @@ async fn http_backend_issue_create_invalid_201_carries_partial_created_issue() {
 async fn http_backend_issue_update_permission_failure_is_sanitized() {
     let api = MockServer::start().await;
     Mock::given(method("PUT"))
-        .and(path("/rest/api/3/issue/PROJ-1"))
+        .and(path("/rest/api/3/issue/10001"))
         .respond_with(ResponseTemplate::new(403).set_body_string(
             r#"{"errorMessages":["cannot suppress notifications for secret summary"]}"#,
         ))
@@ -8383,11 +8358,12 @@ async fn http_backend_issue_update_permission_failure_is_sanitized() {
 
     let backend_error = backend
         .update_issue(
-            "PROJ-1",
+            "10001",
             JiraIssueUpdateRequest {
                 summary: Some("secret summary".to_string()),
                 description: None,
                 notify_users: Some(false),
+                ..Default::default()
             },
             &AtlassianCredential::from_static(test_credential()),
         )

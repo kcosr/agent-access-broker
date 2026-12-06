@@ -750,8 +750,8 @@ async fn additional_create_fields_share_a_byte_cap_before_jira_requests() {
 #[tokio::test]
 async fn create_field_allowlist_denies_without_contacting_jira() {
     for config in [
-        json!({"allowed_field_ids": [FIELD_ID]}),
-        json!({"allowed_field_ids": [FIELD_ID], "create_allowed_field_ids": ["customfield_10422"]}),
+        json!({"update_allowed_field_ids": [FIELD_ID]}),
+        json!({"update_allowed_field_ids": [FIELD_ID], "create_allowed_field_ids": ["customfield_10422"]}),
     ] {
         let fixture = Fixture::with_custom_fields(4096, config).await;
         let error = fixture
