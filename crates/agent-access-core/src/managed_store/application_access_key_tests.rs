@@ -586,7 +586,7 @@ fn every_connection_end_revokes_both_kinds_and_neither_resume_nor_reconnect_rest
                     ..key_registration()
                 });
                 let result = store
-                    .reconcile_application_tokens(&registered(current))
+                    .reconcile_application_tokens(&registered(current), &|_| false)
                     .unwrap();
                 assert_eq!(result.len(), 1);
                 assert_eq!(result[0].revoked_tokens, 2);
@@ -660,7 +660,7 @@ fn narrowed_limits_end_broker_tokens_but_leave_keys_in_the_live_count() {
     ] {
         assert!(
             store
-                .reconcile_application_tokens(&registered(Some(narrowed.clone())))
+                .reconcile_application_tokens(&registered(Some(narrowed.clone())), &|_| false)
                 .unwrap()
                 .is_empty()
         );
@@ -687,7 +687,7 @@ fn reconciliation_ends_confidential_credentials_when_the_client_type_changes() {
     public.client_type = ApplicationClientType::Public;
     public.terms.as_mut().unwrap().access_key_types.clear();
     let reconciled = store
-        .reconcile_application_tokens(&registered(Some(public)))
+        .reconcile_application_tokens(&registered(Some(public)), &|_| false)
         .unwrap();
     assert_eq!(
         reconciled,
@@ -852,6 +852,7 @@ fn key_at(
             access_key_types: &configured,
             usernames: &policy,
             installed_idle_ttl: None,
+            idle_ttls: &store.application_idle_ttls,
         },
         ApplicationGrant::RefreshToken {
             refresh_token: connection.refresh_token.as_deref().unwrap(),

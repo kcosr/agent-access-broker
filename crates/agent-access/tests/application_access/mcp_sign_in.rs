@@ -204,6 +204,14 @@ impl ScriptedClient {
     }
 
     async fn authorize(&self, server: &AuthorizationServer) -> Tokens {
+        self.authorize_with_review(server, |_| {}).await
+    }
+
+    async fn authorize_with_review(
+        &self,
+        server: &AuthorizationServer,
+        check_review: impl FnOnce(&Value),
+    ) -> Tokens {
         let callback = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(CALLBACK_PATH))
@@ -245,7 +253,7 @@ impl ScriptedClient {
             .join(authorization.headers()[header::LOCATION].to_str().unwrap())
             .unwrap();
         assert_eq!(consent.origin(), server.authorize.origin());
-        let returned = approve_in_browser(&browser, &consent).await;
+        let returned = approve_in_browser(&browser, &consent, check_review).await;
         assert_eq!(returned.origin(), return_uri.origin());
         assert_eq!(returned.path(), return_uri.path());
         let response = browser
@@ -407,21 +415,24 @@ impl<'a> PortalSession<'a> {
             .header(REQUEST_ID_HEADER, Uuid::new_v4().to_string())
     }
 
+    async fn get_json(&self, path: &str) -> Value {
+        let response = self.request(Method::GET, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {path}");
+        response.json().await.unwrap()
+    }
+
     async fn application_access(&self) -> Value {
-        let response = self
-            .request(Method::GET, "/v1/applications/access")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut listing: Value = response.json().await.unwrap();
-        listing["result"].take()
+        self.get_json("/v1/applications/access").await["result"].take()
     }
 }
 
 /// The browser follows the consent location and uses the portal's session and
 /// decision routes. The scripted client receives the result at its callback.
-async fn approve_in_browser(browser: &Client, consent: &Url) -> Url {
+async fn approve_in_browser(
+    browser: &Client,
+    consent: &Url,
+    check_review: impl FnOnce(&Value),
+) -> Url {
     let request_id = consent.path().strip_prefix("/ui/authorize/").unwrap();
     let portal = PortalSession::login(browser, consent).await;
     let pending = format!("/v1/applications/authorizations/{request_id}");
@@ -431,6 +442,7 @@ async fn approve_in_browser(browser: &Client, consent: &Url) -> Url {
     assert_eq!(review["result"]["canConnect"], true);
     let principal = review["principal"].as_str().unwrap();
     assert_eq!(principal, "alice");
+    check_review(&review["result"]);
     let decision = portal
         .request(Method::POST, &format!("{pending}/decision"))
         .json(&json!({"decision":"approve", "principalId":principal}))
@@ -470,6 +482,12 @@ async fn rpc_result(response: Response) -> Value {
 }
 
 async fn start_installed_broker() -> RunningBroker {
+    start_application_broker(broker_document).await
+}
+
+async fn start_application_broker(
+    config: impl FnOnce(&FixtureDir, &str) -> String,
+) -> RunningBroker {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
         agent_access_broker::build_identity(),
@@ -482,7 +500,7 @@ async fn start_installed_broker() -> RunningBroker {
         .secret_file("admin.token", seed(&directory))
         .unwrap();
     application
-        .config_document(broker_document(&directory, &origin))
+        .config_document(config(&directory, &origin))
         .start()
         .await
         .unwrap()
@@ -668,6 +686,124 @@ async fn cli_lists_and_removes_an_installed_application_sign_in() {
         ended.json::<Value>().await.unwrap(),
         json!({"error":"invalid_grant"})
     );
+
+    broker.shutdown();
+    assert!(broker.join().await.unwrap().is_clean());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlisted_only_configuration_exposes_application_routes_and_exact_client_ids() {
+    let broker = start_application_broker(|directory, origin| {
+        let mut config: toml::Value = toml::from_str(&broker_document(directory, origin)).unwrap();
+        let root = config.as_table_mut().unwrap();
+        root.remove("applications");
+        root.insert(
+            "unlisted_applications".into(),
+            toml::Value::try_from(json!({
+                "enabled": true,
+                "connect": "read_only",
+                "allowed_execution_contexts": ["default"],
+                "allowed_services": ["fake"],
+            }))
+            .unwrap(),
+        );
+        toml::to_string(&config).unwrap()
+    })
+    .await;
+    let origin = broker.public_url();
+    let account = Url::parse(&origin).unwrap().join("/ui/account").unwrap();
+    let browser = http_client();
+    let portal = PortalSession::login(&browser, &account).await;
+    assert_eq!(portal.application_access().await["access"], json!([]));
+
+    let catalog = portal.get_json("/v1/spec/catalog").await;
+    let openapi = portal.get_json("/v1/spec/openapi.json").await;
+    let send = portal.get_json("/v1/spec/send-schema.json").await;
+    let catalog_route = |path: &str, method: &str| {
+        catalog["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["route"] == path && route["method"] == method)
+            .unwrap_or_else(|| panic!("catalog is missing {method} {path}"))
+    };
+    let inspect = "/v1/applications/authorizations/{request}";
+    let list = "/v1/applications/access";
+    for (path, method) in [
+        (inspect, "GET"),
+        ("/v1/applications/authorizations/{request}/decision", "POST"),
+        (list, "GET"),
+        ("/v1/applications/access/{access}", "DELETE"),
+        ("/v1/applications/access/{access}/grants/{grant}", "DELETE"),
+    ] {
+        let route = catalog_route(path, method);
+        let method_key = method.to_ascii_lowercase();
+        assert_eq!(
+            openapi["paths"][path][method_key.as_str()]["operationId"],
+            route["operation"],
+        );
+        assert!(
+            send["oneOf"].as_array().unwrap().iter().any(|variant| {
+                variant["properties"]["route"]["const"] == path
+                    && variant["properties"]["method"]["const"] == method
+            }),
+            "send schema is missing {method} {path}"
+        );
+    }
+    let result_validator = |path: &str| {
+        let schema = &catalog_route(path, "GET")["resultSchema"];
+        assert_eq!(
+            schema,
+            &openapi["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["properties"]["result"]
+        );
+        jsonschema::options()
+            .should_validate_formats(true)
+            .build(schema)
+            .unwrap()
+    };
+    let consent_validator = result_validator(inspect);
+    for client_id in [TYPED_ID, CLIENT_ADDRESS] {
+        let client = ScriptedClient {
+            http: http_client(),
+            mcp_address: Url::parse(&format!("{origin}/mcp")).unwrap(),
+            client_id,
+        };
+        let server = client.discover_authorization_server().await;
+        client
+            .authorize_with_review(&server, |consent| {
+                assert_eq!(consent["applicationId"], "~unlisted");
+                assert_eq!(consent["applicationName"], "Unlisted applications");
+                assert_eq!(consent["clientId"], client_id);
+                assert!(consent_validator.is_valid(consent), "{consent}");
+            })
+            .await;
+    }
+
+    let token_file = broker.directory().join("admin.token");
+    let (success, listing) = admin_cli(
+        &origin,
+        &token_file,
+        &["principals", "application-access", "list", "alice"],
+    );
+    assert!(success, "{listing}");
+    let listing = &listing["result"];
+    assert_eq!(listing, &portal.application_access().await);
+    assert!(result_validator(list).is_valid(listing), "{listing}");
+    let [access] = listing["access"].as_array().unwrap().as_slice() else {
+        panic!("expected one shared application access");
+    };
+    assert_eq!(access["applicationId"], "~unlisted");
+    assert_eq!(access["applicationName"], "Unlisted applications");
+    assert_eq!(access["clientType"], "public");
+    let mut client_ids: Vec<_> = access["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|grant| grant["clientId"].as_str().unwrap())
+        .collect();
+    client_ids.sort_unstable();
+    assert_eq!(client_ids, [TYPED_ID, CLIENT_ADDRESS]);
 
     broker.shutdown();
     assert!(broker.join().await.unwrap().is_clean());

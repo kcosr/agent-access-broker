@@ -1031,12 +1031,46 @@ pub(crate) async fn handle(
         ))
         .unwrap(),
     );
+    let applications = snapshot.runtime.applications();
+    // The authenticated token ID is enough to look up presentation defaults.
+    // Keep this read outside identity checks and leave query options intact if
+    // the store cannot identify an application.
+    let application_defaults = if ingress.caller_id().is_none()
+        && applications.has_mcp_defaults()
+        && (options.output_schemas.is_none()
+            || options.preferred_output_content_format.is_none()
+            || options.include_text_copy.is_none())
+        && let Some(token_id) = identity
+            .source
+            .as_ref()
+            .filter(|source| source.kind == "broker_tokens")
+            .and_then(|source| source.token_id.clone())
+    {
+        let permits = request_permits.clone();
+        snapshot
+            .managed_store_call(move |store| {
+                let _permits = permits;
+                store.broker_token_application(&token_id)
+            })
+            .await
+            .ok()
+            .flatten()
+            .and_then(|application_id| applications.mcp_defaults(&application_id))
+    } else {
+        None
+    };
     let mut admitted = Admitted {
         view,
-        output_schemas: options.output_schemas.unwrap_or(config.output_schemas),
-        preferred_output_content_format: options.preferred_output_content_format,
+        output_schemas: options
+            .output_schemas
+            .or(application_defaults.and_then(|defaults| defaults.output_schemas))
+            .unwrap_or(config.output_schemas),
+        preferred_output_content_format: options
+            .preferred_output_content_format
+            .or(application_defaults.and_then(|defaults| defaults.preferred_output_content_format)),
         include_text_copy: options
             .include_text_copy
+            .or(application_defaults.and_then(|defaults| defaults.include_text_copy))
             .unwrap_or(config.include_text_copy),
         snapshot: snapshot.clone(),
         http_span: tracing::Span::current(),

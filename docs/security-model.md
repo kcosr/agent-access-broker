@@ -1201,8 +1201,8 @@ an administrator reduces its memberships.
 | Broker implementation defect allows an overbroad operation. | Use reviewed code, deterministic tests, config validation, staged rollout, and release gates. |
 | A linked provider, OAuth companion, or import adapter misuses the process's authority. | Link only modules you have reviewed and qualified; SDK contracts are not a sandbox. Run mutually untrusted modules in separate deployments. See [linked module trust](#linked-module-trust). |
 | An approved import command leaks the credentials or attributes it receives, ignores the grants of a command-enforced action, or is replaced by a different binary. | Approve only reviewed commands, protect their paths like the Broker executable, run discovery again after every upgrade, and prefer Broker-enforced resource inputs. Commands have the Broker's authority and no sandbox. See [command imports](#command-imports). |
-| An application or the credentials it holds are compromised. | Requests stay within the person's service grants and the application's contexts, services and read-only limits. Remove the affected sign-in to end its refresh token and minted credentials. A compromise of an entire application calls for setting `connect = "none"` or removing its registration and reloading. End affected sign-ins before allowing the application to mint again, and rotate its secret if it is a confidential client. Audit records identify the application and sign-in (`grantId`). |
-| A person approves an application they did not intend to. | The approval page shows the application and level, and for an installed application it shows where the browser will return and the registered client address when present. The request returns only to a registered address. The person or an administrator can remove the sign-in and end its tokens. |
+| An application or the credentials it holds are compromised. | Requests stay within the person's service grants and the application's contexts, services and read-only limits. Remove the affected sign-in to end its refresh token and minted credentials. To stop a listed application, set `connect = "none"` or remove its registration and reload. A registration set to `connect = "none"` can also block an unlisted client ID. Disable `[unlisted_applications]` to stop the whole shared application. End affected sign-ins before allowing the application to mint again, and rotate its secret if it is a confidential client. Audit records identify the application and sign-in (`grantId`). |
+| A person approves an application they did not intend to. | An installed application uses PKCE and the person's approval. Public clients with no configured return list and all unlisted clients return only to a local address. A registered HTTPS return allows the party operating that address to receive the authorization code. The person or an administrator can remove the sign-in and end its tokens. |
 | Users bypass the broker by giving direct upstream tokens to agents. | Establish policy and network controls so approved agent access to protected services uses brokered access unless an exception is approved. |
 
 ## Outbound server authentication
@@ -1277,7 +1277,7 @@ mutation was rolled back. Inspect the recorded outcome before retrying.
 
 ### Installed application credentials
 
-After browser approval, a listed installed application exchanges a one-use
+After browser approval, an installed application exchanges a one-use
 code and its PKCE verifier for an ordinary `agent_invoke` Broker token and a
 rotating refresh token. The refresh token renews that sign-in at the token
 endpoint. The Broker token is the credential presented to MCP, HTTP APIs or
@@ -1285,14 +1285,25 @@ other Broker invocation paths. A service-scoped MCP address selects the tools
 shown by that connection. The registration's limits and the person's current
 service grants govern all uses of its token.
 
-Any program can present a listed public client ID. Operators approve the
-allowed return addresses, contexts, service limits and level for that
-registration. An HTTPS return can deliver the code to the party operating
-that address. The person approves each sign-in and can remove it in
-**Account > Applications**. A lost refresh response can be retried within
-the 60-second window. Reusing a retired refresh token after its window ends
-the live sign-in and the tokens it minted. See
+Any program can present a public client ID. An unlisted program's ID is
+unverified text supplied by the program. A typed ID proves no identity,
+and an HTTPS client address does not prove the program controls the host.
+The Broker makes no outbound request to verify or describe a client.
+The safeguards are the person's approval, the code bound to its PKCE
+verifier and exact return address, and the access limits. Unlisted clients
+return only to a local address and share one set of limits. Operators can
+give a registration its own contexts, service limits and level. They can
+also permit a registered HTTPS return that delivers the code to the party
+operating that address. The person or an administrator can remove one
+sign-in. Reusing a retired refresh token after its retry window ends the
+live sign-in and the tokens it minted. See
 [application sign-in and revocation](applications.md).
+
+An application's HTTP MCP defaults can select schemas, text copies and
+content format for its Broker tokens. The lookup happens for presentation
+after authentication and leaves token authority and audit identity attribution
+alone. Forwarded application keys never select these defaults. See
+[application presentation defaults](mcp.md#application-presentation-defaults).
 
 ## Private Workflow destination credentials
 

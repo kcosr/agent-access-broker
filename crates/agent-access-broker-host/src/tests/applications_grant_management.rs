@@ -54,7 +54,7 @@ pub(super) fn assert_listed_grant(
         "lapsed": lapsed,
         "liveTokenCount": live_token_count,
     });
-    if let Some(client_id) = &stored.client_id_url {
+    if let Some(client_id) = &stored.client_id {
         expected["clientId"] = json!(client_id);
     }
     if let Some(resource) = &stored.resource {

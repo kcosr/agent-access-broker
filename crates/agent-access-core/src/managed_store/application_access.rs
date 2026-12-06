@@ -1,10 +1,11 @@
-//! A person's approval of a registered client application: pending browser
+//! A person's approval of a client application: pending browser
 //! authorization requests, one-use codes and grants with the credentials
 //! minted through them. Raw request IDs, codes, verifiers and refresh
 //! tokens are never stored and never reach errors or `Debug` output.
 use super::*;
 use crate::{
     AccessKeyTypes, AccountUsernamePolicy, ApplicationClientType, ApplicationRegistration,
+    UNLISTED_APPLICATION_ID,
 };
 use sha2::Digest;
 
@@ -167,7 +168,7 @@ impl std::fmt::Debug for PendingApplicationAuthorization {
 #[derive(Clone)]
 pub struct ApplicationAuthorizationDecision {
     pub application_id: String,
-    pub client_id_url: Option<String>,
+    pub client_id: Option<String>,
     pub parameters: ApplicationAuthorizationParameters,
     /// `Some` for an approval.
     pub code: Option<String>,
@@ -278,7 +279,7 @@ pub struct ApplicationTokenMint {
     pub refresh_token: Option<String>,
     pub access: ApplicationAccessRecord,
     pub grant_id: String,
-    pub client_id_url: Option<String>,
+    pub client_id: Option<String>,
     pub principal_name: String,
     pub read_only: bool,
     pub expires_in_seconds: u64,
@@ -295,7 +296,7 @@ pub struct ApplicationTokenMint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationGrantEviction {
     pub grant_id: String,
-    pub client_id_url: Option<String>,
+    pub client_id: Option<String>,
     pub revoked_tokens: u64,
 }
 
@@ -439,9 +440,10 @@ fn validate_parameters(
 }
 
 fn validate_application_id(application_id: &str) -> Result<(), ManagedStoreError> {
-    if is_safe_identifier(application_id)
-        && application_id.len() <= crate::APPLICATION_ID_MAX_BYTES
-        && !application_id.contains(':')
+    if application_id == UNLISTED_APPLICATION_ID
+        || (is_safe_identifier(application_id)
+            && application_id.len() <= crate::APPLICATION_ID_MAX_BYTES
+            && !application_id.contains(':'))
     {
         Ok(())
     } else {
@@ -535,7 +537,7 @@ pub(super) fn key_access(
              JOIN access_keys k ON k.application_access_id = a.access_id
              JOIN application_grants g ON g.grant_id = k.application_grant_id
                AND g.access_id = a.access_id
-             WHERE k.key_id = ?2 AND g.rotates = 0 AND g.client_id_url IS NULL"
+             WHERE k.key_id = ?2 AND g.rotates = 0 AND g.client_id IS NULL"
         ),
         params![now, key_id],
         access_from_row,
@@ -701,7 +703,7 @@ fn project_access_grants(
     let current = normalized_timestamp(now);
     let mut grants = conn
         .prepare_cached(
-            "SELECT g.grant_id, g.rotates, g.client_id_url, g.resource, g.created_at, g.last_used_at,
+            "SELECT g.grant_id, g.rotates, g.client_id, g.resource, g.created_at, g.last_used_at,
                 (SELECT COUNT(*) FROM broker_tokens t WHERE t.application_grant_id = g.grant_id
                    AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1)),
                 (SELECT COUNT(*) FROM access_keys k WHERE k.application_grant_id = g.grant_id
@@ -898,6 +900,26 @@ impl ManagedStore {
         self
     }
 
+    /// Finds the issuing application of an already authenticated Broker
+    /// token. This lookup is for presentation and performs no admission.
+    pub fn broker_token_application(
+        &self,
+        token_id: &str,
+    ) -> Result<Option<String>, ManagedStoreError> {
+        self.connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT a.application_id FROM broker_tokens t
+                 JOIN application_access a ON a.access_id = t.application_access_id
+                 WHERE t.token_id = ?1 AND t.token_class = 'agent_invoke'",
+                [token_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_unavailable)
+    }
+
     /// Stores a pending authorization request and returns its raw ID, which
     /// only the browser holds.
     pub fn create_application_authorization_request(
@@ -1047,7 +1069,7 @@ impl ManagedStore {
         }
         let mut decision = ApplicationAuthorizationDecision {
             application_id: pending.application_id.clone(),
-            client_id_url: registration.client_id_url.clone(),
+            client_id: registration.client_id.clone(),
             parameters: pending.parameters,
             code: None,
             access: None,
@@ -1134,9 +1156,9 @@ impl ManagedStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
         let rotating_refresh = matches!(grant, ApplicationGrant::RotatingRefreshToken { .. });
-        let now = if rotating_refresh {
-            // Resolve the state after acquiring the transaction. Unknown and
-            // superseded tokens must leave even unrelated retained data alone.
+        let now = if rotating_refresh || application_id == UNLISTED_APPLICATION_ID {
+            // The refresh or shared code must match its owner before
+            // any retention work can change unrelated state.
             Utc::now()
         } else {
             purge(&tx, now, &self.application_idle_ttls)?;
@@ -1153,6 +1175,7 @@ impl ManagedStore {
                 access_key_types,
                 usernames: &usernames,
                 installed_idle_ttl: registration.and_then(|r| self.installed_idle_ttl(r)),
+                idle_ttls: &self.application_idle_ttls,
             },
             grant,
             now,
@@ -1475,6 +1498,7 @@ impl ManagedStore {
     pub fn reconcile_application_tokens(
         &self,
         registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+        unlisted_client_id_remains_unlisted: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<ApplicationTokenReconciliation>, ManagedStoreError> {
         let now = normalized_now_string();
         let mut conn = self.connection.lock().unwrap();
@@ -1485,20 +1509,17 @@ impl ManagedStore {
         let mut registrations = BTreeMap::<String, Option<ApplicationRegistration>>::new();
         let mut ended = BTreeMap::new();
         for credential in live {
-            let application_id = credential.application_id;
+            let application_id = &credential.application_id;
             let current = registrations
                 .entry(application_id.clone())
                 .or_insert_with(|| {
-                    registration(&application_id)
-                        .filter(|current| current.application_id == application_id)
+                    registration(application_id)
+                        .filter(|current| current.application_id == *application_id)
                 });
             let reason = match current.as_ref() {
                 None => ApplicationTokenReconciliationReason::RegistrationRemoved,
                 Some(current)
-                    if credential.rotates.is_some_and(|rotates| {
-                        rotates != (current.client_type == ApplicationClientType::Public)
-                            || credential.client_id_url != current.client_id_url
-                    }) =>
+                    if !credential.matches_client(current, unlisted_client_id_remains_unlisted) =>
                 {
                     ApplicationTokenReconciliationReason::ClientChanged
                 }
@@ -1528,7 +1549,9 @@ impl ManagedStore {
                 "system:application_registration",
                 &now,
             )?;
-            *ended.entry((application_id, reason)).or_insert(0) += count;
+            *ended
+                .entry((credential.application_id, reason))
+                .or_insert(0) += count;
         }
         tx.commit().map_err(sql_unavailable)?;
         Ok(ended
@@ -1549,7 +1572,29 @@ struct LiveApplicationCredential {
     application_id: String,
     broker_scopes: Option<String>,
     rotates: Option<bool>,
-    client_id_url: Option<String>,
+    client_id: Option<String>,
+}
+
+impl LiveApplicationCredential {
+    fn matches_client(
+        &self,
+        registration: &ApplicationRegistration,
+        unlisted_client_id_remains_unlisted: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let Some(rotates) = self.rotates else {
+            return true;
+        };
+        if rotates != (registration.client_type == ApplicationClientType::Public) {
+            return false;
+        }
+        if self.application_id == UNLISTED_APPLICATION_ID {
+            return self
+                .client_id
+                .as_deref()
+                .is_some_and(unlisted_client_id_remains_unlisted);
+        }
+        self.client_id == registration.client_id
+    }
 }
 
 fn live_application_credentials(
@@ -1558,14 +1603,14 @@ fn live_application_credentials(
 ) -> Result<Vec<LiveApplicationCredential>, ManagedStoreError> {
     let mut statement = conn
         .prepare(
-            "SELECT t.token_id, a.application_id, t.scopes_json, g.rotates, g.client_id_url
+            "SELECT t.token_id, a.application_id, t.scopes_json, g.rotates, g.client_id
              FROM broker_tokens t
              JOIN application_access a ON a.access_id = t.application_access_id
              LEFT JOIN application_grants g
                ON g.grant_id = t.application_grant_id AND g.access_id = a.access_id
              WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?1)
              UNION ALL
-             SELECT k.key_id, a.application_id, NULL, g.rotates, g.client_id_url
+             SELECT k.key_id, a.application_id, NULL, g.rotates, g.client_id
              FROM access_keys k
              JOIN application_access a ON a.access_id = k.application_access_id
              LEFT JOIN application_grants g
@@ -1582,7 +1627,7 @@ fn live_application_credentials(
                     application_id: row.get(1)?,
                     broker_scopes: row.get(2)?,
                     rotates: row.get(3)?,
-                    client_id_url: row.get(4)?,
+                    client_id: row.get(4)?,
                 })
             })
             .map_err(sql_unavailable)?,
@@ -1709,6 +1754,7 @@ struct MintConfig<'a> {
     access_key_types: &'a AccessKeyTypes,
     usernames: &'a AccountUsernamePolicy,
     installed_idle_ttl: Option<u64>,
+    idle_ttls: &'a BTreeMap<String, u64>,
 }
 
 struct ConsumedCode {
@@ -1801,14 +1847,14 @@ fn exchange_for_grant(
     let grant_id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO application_grants
-         (grant_id, access_id, rotates, client_id_url, resource, created_at, last_used_at,
+         (grant_id, access_id, rotates, client_id, resource, created_at, last_used_at,
           refresh_token_hash, refresh_handle_hash)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
         params![
             grant_id,
             access.access_id,
             handle_hash.is_some(),
-            registration.client_id_url,
+            registration.client_id,
             resource,
             grant_time,
             hasher.hash(&refresh_token)?,
@@ -1837,7 +1883,7 @@ fn evict_application_grant(
 ) -> Result<Option<ApplicationGrantEviction>, ManagedStoreError> {
     let previous: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT grant_id, client_id_url FROM application_grants
+            "SELECT grant_id, client_id FROM application_grants
              WHERE access_id = ?1
                AND (SELECT COUNT(*) FROM application_grants WHERE access_id = ?1) >= ?2
              ORDER BY RTRIM(last_used_at, 'Z'), RTRIM(created_at, 'Z'), grant_id LIMIT 1",
@@ -1846,13 +1892,13 @@ fn evict_application_grant(
         )
         .optional()
         .map_err(sql_unavailable)?;
-    let Some((grant_id, client_id_url)) = previous else {
+    let Some((grant_id, client_id)) = previous else {
         return Ok(None);
     };
     let revoked_tokens = end_grant(conn, &grant_id, "system:application_grant_limit", now)?;
     Ok(Some(ApplicationGrantEviction {
         grant_id,
-        client_id_url,
+        client_id,
         revoked_tokens,
     }))
 }
@@ -1899,6 +1945,9 @@ fn mint_tx(
             let Some(code) = consume_code(tx, &hasher.hash(code)?, registration, &current)? else {
                 return refused(ApplicationGrantRefusal::GrantInvalid, None);
             };
+            if application_id == UNLISTED_APPLICATION_ID {
+                purge(tx, now, config.idle_ttls)?;
+            }
             let access = access_by(tx, "a.access_id", &code.access_id, &current)?;
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
             let redirect_mismatch = match redirect_uri {
@@ -1966,7 +2015,7 @@ fn mint_tx(
                         access_id: Some(grant.access_id),
                         ended_grant: Some(ApplicationGrantEviction {
                             grant_id: grant.grant_id,
-                            client_id_url: registration.client_id_url.clone(),
+                            client_id: registration.client_id.clone(),
                             revoked_tokens,
                         }),
                     }));
@@ -2122,7 +2171,7 @@ fn mint_tx(
         ),
         access,
         grant_id: minted.grant_id,
-        client_id_url: registration.client_id_url.clone(),
+        client_id: registration.client_id.clone(),
         read_only,
         expires_in_seconds: terms.access_token_ttl_seconds,
         replaced_tokens: minted.replaced_tokens,

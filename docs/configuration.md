@@ -331,10 +331,12 @@ fragment. Clients append optional
 [`preferredOutputContentFormat`](mcp.md#output-content-formats) and
 [`includeTextCopy`](mcp.md#tool-result-text-copies) query parameters to their own
 endpoint URLs. An explicit `outputSchemas` or `includeTextCopy` wins over the
-corresponding `[mcp].output_schemas` or `[mcp].include_text_copy` default.
-Without configuration, schemas are `off` and text copies are `true`. Values
-are validated even when HTTP MCP is disabled. These Broker defaults apply only
-to HTTP MCP; local stdio uses its own [client defaults](#cli-client-config-and-config-validate).
+corresponding application setting and Broker default. Application-issued
+Broker tokens can have [application MCP defaults](#application-mcp-defaults)
+between the query selection and `[mcp].output_schemas` or
+`[mcp].include_text_copy`. Without configuration, schemas are `off` and text
+copies are `true`. Values are validated even when HTTP MCP is disabled.
+Local stdio uses its own [client defaults](#cli-client-config-and-config-validate).
 Loopback HTTP is permitted only in development/test deployments.
 Enable an `Authorization` identity source with canonical `scheme = "Bearer"` and
 type `static_principals` or `broker_tokens`, or a named trusted caller with
@@ -348,8 +350,9 @@ portal shows MCP client setup after issuing an agent token.
 
 MCP sign-in discovery is available when `[mcp].enabled = true`, an
 `Authorization` source uses `scheme = "Bearer"` and `type = "broker_tokens"`,
-browser sign-in is enabled with `browser_auth.public_origin`, and an
-application is listed with `client_type = "public"`. The Broker evaluates
+browser sign-in is enabled with `browser_auth.public_origin`, and either an
+application is listed with `client_type = "public"` or
+`[unlisted_applications].enabled = true`. The Broker evaluates
 these conditions against the active configuration after reload. Use a shared
 origin for `[mcp].public_url` and `browser_auth.public_origin` when possible,
 for example `https://broker.example.test/mcp` and `https://broker.example.test`.
@@ -359,7 +362,7 @@ and host and the default port omitted.
 Serve the protected resource routes at the MCP origin and the authorization
 server routes at the issuer origin. Preserve the whole query in routing
 both MCP requests and protected resource metadata requests. See
-[MCP sign-in](mcp.md#sign-in-with-a-listed-application).
+[MCP sign-in](mcp.md#sign-in-from-an-mcp-client).
 
 `allowed_origins` contains exact canonical HTTP(S) origins, without paths or
 wildcards. An empty list permits clients that omit Origin and rejects all
@@ -3111,7 +3114,6 @@ refresh_idle_ttl = "90d"
 display_name = "Example Editor"
 client_type = "public"
 client_id_url = "https://editor.example.test/oauth/client.json"
-redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
 connect = "read_only"
 allowed_execution_contexts = ["internal"]
 access_token_ttl = "8h"
@@ -3123,20 +3125,22 @@ access_token_ttl = "8h"
 | `client_type` | no | `confidential` (default) or `public` for an installed application. |
 | `client_id_url` | no | Optional HTTPS client address for a public registration. If set, the client sends this address as its client ID. Omit for confidential clients. |
 | `client_secret_ref` | confidential only | An `env:` or `file:` reference to the client secret. Omit for public clients. |
-| `redirect_uris` | yes | 1 to 16 distinct return addresses, each at most 2,048 bytes, without fragments or credentials. Confidential clients use exact `https` or loopback `http` addresses. Public clients use exact `https` addresses or `http` on `127.0.0.1`, `[::1]` or `localhost`, for which the port is ignored when matching. |
+| `redirect_uris` | confidential only | Omit for a public client to allow any local return address. If provided, list 1 to 16 distinct addresses of at most 2,048 bytes without fragments or credentials. Confidential clients match exact HTTPS or loopback HTTP addresses. Public clients match HTTPS addresses exactly and local HTTP addresses by host, path and query, regardless of port. |
 | `connect` | yes | `none`, `read_only` or `read_write`: what everyone who connects receives. |
 | `allowed_execution_contexts` | yes | The context caveat of minted Broker tokens and current forwarded Broker access: one or more distinct values from the configured [execution contexts](#execution_context). It must contain every context in which the application or its agents use Broker access. |
 | `allowed_services` | no | When set, the service caveat of minted Broker tokens and current forwarded Broker access: one or more distinct service names. A name no service has grants nothing. |
 | `access_key_types` | no | Zero to 16 distinct configured access key type IDs for a confidential registration. Absent or empty means no key minting. Omit for public clients. |
 | `access_token_ttl` | no | Lifetime of each minted Broker token and upper bound for application key expiry; default `8h`, at most `broker_tokens.max_self_issued_agent_invoke_ttl`. Eligible key types' finite maxima may shorten a key's expiry. |
 | `refresh_idle_ttl` | no | Idle lifetime of a grant's refresh token, measured from grant creation or last successful renewal. Default `90d`, at most `3650d`. A lapsed installed grant counts toward the access's grant limit while any of its Broker tokens remain live. |
+| `mcp` | no | [MCP presentation defaults](#application-mcp-defaults) for HTTP MCP with Broker tokens issued through this application. |
 
 Applications require managed identity authority, `[managed_store]`,
 `[broker_tokens]` with a `broker_tokens` identity source,
 `browser_auth.enabled = true` with `browser_auth.public_origin` (the issuer of
 the authorization server), and `management.enabled = true`.
 For discovery from an MCP address, also enable
-[MCP sign-in](#mcp) with a Bearer `broker_tokens` source and a public registration.
+[MCP sign-in](#mcp) with a Bearer `broker_tokens` source and a public
+registration or enabled unlisted applications.
 
 A client address is at most 512 bytes and must be an HTTPS URL with a DNS
 host without a trailing dot, a path besides `/`, and no credentials or
@@ -3145,6 +3149,12 @@ characters and omit the default port. The address must differ from every
 other registration's client address and have a different origin from
 `browser_auth.public_origin` and `[mcp].public_url`. The Broker uses the
 configured address as a client identifier.
+
+A local return address for an installed application uses `http` on
+`127.0.0.1`, `[::1]` or `localhost`, with any port, path and query. It can be
+at most 2,048 bytes and cannot contain credentials or a fragment. Set a list
+to constrain those returns or to allow an HTTPS address. An explicit empty
+`redirect_uris` list is invalid.
 
 A confidential client's secret holds 16 to 1,024 visible ASCII bytes.
 It cannot start with `aab_` and must differ from every other client secret
@@ -3161,6 +3171,59 @@ require `lifetime_options` and `default_lifetime`, and normally set
 registration's `access_token_ttl` when that registration should set the key's
 lifetime. An administrator can change registered types without a new approval;
 resolution intersects the current list with the person's current eligibility.
+
+### Unlisted applications
+
+```toml
+[unlisted_applications]
+enabled = false
+connect = "read_only"
+allowed_execution_contexts = ["internal"]
+# allowed_services = ["example-service"]
+access_token_ttl = "8h"
+refresh_idle_ttl = "30d"
+```
+
+`enabled` defaults to `false`. With `enabled = true`, the table requires
+the application prerequisites above and both `connect` and
+`allowed_execution_contexts`. Choose `read_only` or `read_write` for
+`connect`. Disable the table with `enabled = false`. The contexts,
+optional services and lifetimes have the same meaning, defaults and
+validation as on a registered application. An enabled table works with an
+empty `[applications]` map. An absent table and a disabled table both
+turn off unlisted sign-in. The Broker validates supplied values and rejects
+unknown keys whenever the table is present, at startup and candidate reload.
+
+This table sets the shared limits for **Unlisted applications**. It accepts
+otherwise unclaimed [client IDs](applications.md#unlisted-applications) and
+allows local return addresses only. Entries under `[applications]` keep
+precedence, including a registration set to `connect = "none"`. While off,
+unlisted sign-ins keep their last-use times and have no idle deadline.
+Re-enabling applies the configured `refresh_idle_ttl` to those times.
+
+### Application MCP defaults
+
+```toml
+[applications.example-editor.mcp]
+output_schemas = "on"
+include_text_copy = false
+preferred_output_content_format = "markdown"
+```
+
+These optional keys are accepted on confidential and public registrations
+and under `[unlisted_applications.mcp]`. `output_schemas` is `on` or `off`.
+`include_text_copy` is a boolean. `preferred_output_content_format` is
+`markdown`, `text`, `adf` or `storage`. A successful reload changes the
+defaults used on the next request.
+
+For each HTTP MCP request and each setting, a literal endpoint query value
+wins, then the issuing application's `.mcp` value, then the normal defaults.
+Those are `[mcp].output_schemas` and `[mcp].include_text_copy` for their
+respective settings. With no connection content preference, the service
+preference and then Markdown apply. Separately issued tokens, requests
+through a trusted caller, application keys and local stdio skip the application
+setting. See
+[MCP presentation defaults](mcp.md#application-presentation-defaults).
 
 ## Access key types
 

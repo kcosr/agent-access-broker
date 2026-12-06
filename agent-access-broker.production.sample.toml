@@ -77,12 +77,30 @@ scheme = "Bearer"
 # [applications.example-editor]
 # display_name = "Example Editor"
 # client_type = "public"
-# redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
 # connect = "read_only"
 # allowed_execution_contexts = ["default"]
 # client_id_url = "https://editor.example.test/oauth/client.json"
+# redirect_uris = ["http://127.0.0.1/callback"] # omit to allow any local return
 # The client sends this exact address as its client ID when client_id_url
 # is set. Otherwise it sends the table's application ID.
+# [applications.example-editor.mcp] # optional HTTP MCP presentation defaults
+# output_schemas = "on"
+# include_text_copy = false
+# preferred_output_content_format = "markdown"
+#
+# Optional shared limits for installed applications with unclaimed client IDs.
+# Unlisted applications can return only to local HTTP addresses.
+# [unlisted_applications]
+# enabled = false
+# connect = "read_only"                   # required when enabled; read_only | read_write
+# allowed_execution_contexts = ["default"] # required when enabled
+# allowed_services = ["example-service"]
+# access_token_ttl = "8h"
+# refresh_idle_ttl = "30d"
+# [unlisted_applications.mcp]             # optional HTTP MCP presentation defaults
+# output_schemas = "on"
+# include_text_copy = false
+# preferred_output_content_format = "markdown"
 
 # Optional access key types and usernames for access keys, which a trusted
 # caller resolves through the Broker and no Broker route accepts.

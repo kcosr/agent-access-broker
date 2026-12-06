@@ -2030,6 +2030,12 @@ pub(super) fn validate_application_grants_structure(
     validate_structure_at(conn, MANAGED_STORE_APPLICATION_GRANTS_VERSION)
 }
 
+pub(super) fn validate_application_client_ids_structure(
+    conn: &Connection,
+) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
+}
+
 fn validate_structure_at(conn: &Connection, version: &str) -> Result<(), ManagedStoreError> {
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;

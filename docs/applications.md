@@ -1,16 +1,15 @@
 # Applications
 
-A registered **application** can obtain a short-lived Broker token on a
-person's behalf. The application opens a browser, the person signs in to the
-Broker and approves, and the application exchanges the approval for a token.
+An **application** can obtain a short-lived Broker token on a person's
+behalf. The application opens a browser, the person signs in to the Broker
+and approves, and the application exchanges the approval for a token.
 
 - A **confidential client** can hold a client secret, such as a server-side
   job runner. It authenticates with HTTP Basic and can use its refresh token
   to obtain Broker tokens or access keys.
 - An **installed application** is a public client, such as a program on the
-  person's computer. It identifies itself by the registered client ID and
-  uses the authorization code and PKCE verifier to obtain a Broker token
-  and a rotating refresh token.
+  person's computer. It supplies a client ID and uses the authorization code
+  and PKCE verifier to obtain a Broker token and a rotating refresh token.
 
 In this document an *application* is the inbound client and an *application
 access* is one person's approval of it. A *grant* is a sign-in under that
@@ -18,8 +17,8 @@ access and holds its refresh token. The Broker's outbound accounts at provider
 services are called [credential connections](providers.md).
 
 The Broker is the OAuth 2.0 authorization server. Both kinds of client use
-authorization code with PKCE (S256). Operators register clients in the
-Broker configuration.
+authorization code with PKCE (S256). Operators can list clients individually
+or allow unlisted installed applications under shared limits.
 
 ## What a connected application can do
 
@@ -84,8 +83,9 @@ access_token_ttl = "8h"
 The registration ID (`example-editor` here) is the client's OAuth
 `client_id` when `client_id_url` is omitted. With `client_id_url` set,
 the client sends that exact address and the Broker uses the registration
-ID for access entries and audit. The operator supplies the return
-addresses in `redirect_uris`.
+ID for access entries and audit. An installed application can omit
+`redirect_uris` to allow any local return address. Set the list to restrict
+local returns or allow a particular HTTPS return address.
 See [configuration](configuration.md#applications) for prerequisites,
 client address rules and limits.
 
@@ -133,26 +133,85 @@ Removing a registration keeps each person's access row, shown to
 administrators as unavailable. An existing confidential refresh token can
 work again if the same confidential client is registered again. Pending
 requests and unexchanged codes become invalid when the stored client ID
-resolves to a different application or type, or when its registered return
-address is removed.
+resolves to a different application or type, or the current registration
+no longer accepts the return address.
+
+### Unlisted applications
+
+Set `[unlisted_applications].enabled = true` to allow installed applications
+whose client IDs are unclaimed. All such clients use the shared application
+**Unlisted applications** (`~unlisted`) and the limits set by that table.
+Each person has one access for the shared application. The person's Enabled
+and Read-only settings apply across their unlisted sign-ins. That access
+holds up to 64 sign-ins, each with up to 16 live Broker tokens. See
+[configuration](configuration.md#unlisted-applications).
+
+A client ID resolves by the same rule at authorization, token exchange,
+renewal, revocation and when checking pending requests and codes.
+
+1. An exact match for a registration's `client_id_url` uses that registration.
+2. A registration's ID uses that registration if it accepts the ID. When the
+   registration sets `client_id_url`, the registration ID is refused and
+   cannot match the shared application. A registration set to
+   `connect = "none"` blocks sign-in under its accepted client ID.
+3. With unlisted applications enabled, an otherwise unclaimed ID uses the
+   shared application if it has one of the forms below. Otherwise the ID is
+   unknown. The shared application's internal ID `~unlisted` is never a
+   client ID.
+
+| Client ID form | Requirements |
+| --- | --- |
+| Typed ID | 1 to 64 ASCII letters, digits, dots, underscores or hyphens. Prefixes `aab_`, `aac_` and `aar_` are reserved for credentials. |
+| Client address | Canonical HTTPS URL up to 512 bytes, with a DNS host without a trailing dot and a path other than `/`. Credentials and fragments are refused. Its origin must differ from the portal and MCP origins. |
+
+The client ID is an assertion the program supplies. The Broker uses the
+exact ID for matching and does not contact the client address. An unlisted
+application can return only to `http` on `127.0.0.1`, `[::1]` or `localhost`.
+The return can use any port, path and query, with no credentials or fragment
+and a maximum of 2,048 bytes. Invalid return addresses produce an error page
+with no redirect.
+
+Each unlisted sign-in records its exact client ID. A code presented under
+a different client ID fails without spending the code. A refresh token
+presented under a different client ID returns `invalid_grant` and leaves
+the sign-in and its credentials intact. Both forms of token revocation
+also require the exact ID of the sign-in that minted the credential.
+
+Switching off unlisted applications, either by setting `enabled = false`
+or removing the table, prevents new approvals and refreshes. Reconciliation
+ends the shared application's live Broker tokens with reason
+`connecting_disabled` and keeps the sign-ins. The access still has the name
+**Unlisted applications**, type `public` and level `none`. While it is off,
+the sign-ins keep their last-use times and have no idle expiry or lapse
+purge. Switching it back on applies the current `refresh_idle_ttl` to the
+retained last-use times. Grants within that limit can refresh again if the
+client and access remain eligible. Narrowing the shared limits reconciles
+credentials the same way as for a registration. If an unlisted client ID
+becomes a registration's ID or client address, its old sign-ins cannot renew
+and reconciliation ends their Broker tokens with reason `client_changed`.
+The token endpoint returns
+`invalid_client` if the ID no longer identifies an installed application
+that accepts it, or `invalid_grant` if a public registration accepts it.
+The person signs in again under the registration. Pending requests and
+unexchanged codes for an unlisted client fail their binding check when it
+becomes listed or when unlisted applications are switched off.
 
 ## The flow
 
 An installed application starting with an HTTP MCP address can discover the
 authorization server and its endpoints through the 401 challenge. See
-[MCP sign-in](mcp.md#sign-in-with-a-listed-application).
+[MCP sign-in](mcp.md#sign-in-from-an-mcp-client).
 
 1. The application sends the person's browser to the authorization endpoint.
 2. The Broker validates the request, stores it for 10 minutes and redirects
    the browser to the portal page `/ui/authorize/<request-id>`. A person who
    is not signed in signs in first and returns to that page.
-3. The page shows the application, level and signed-in account, and offers
-   **Approve** and **Cancel**. For a confidential client it lists configured
-   access key types and explains that an administrator can change them. For
-   an installed application it shows the return host, whether the return is
-   to a program on this computer, and the registered client address when
-   present. A person who may not connect is told why and can only return to
-   the application.
+3. The page offers **Approve** and **Cancel**. For a confidential client it
+   shows the application, level, signed-in account and configured access key
+   types. For a listed installed application it shows the return host, whether
+   the return is to a program on this computer, and the registered client
+   address when present. A person who may not connect is told why and can
+   only return to the application.
 4. The Broker returns the browser to the application's redirect URI with
    `iss` and either a one-use code or `error=access_denied`. The code is
    valid for 60 seconds for a confidential client and five minutes for an
@@ -188,9 +247,9 @@ address's origin. See [protected resource metadata](mcp.md#protected-resource-me
 ### Metadata
 
 `GET /.well-known/oauth-authorization-server` returns 200 with
-`Cache-Control: no-store` while any application is registered, and 404
-otherwise. No authentication is required. This example includes an installed
-application registered with a client address.
+`Cache-Control: no-store` while any application is registered or unlisted
+applications are enabled, and 404 otherwise. No authentication is required.
+This example includes an installed application registered with a client address.
 
 ```json
 {
@@ -216,12 +275,14 @@ Both access-key resource URIs and
 `authorization_response_iss_parameter_supported: true` are always advertised
 in this document. The `issuer` matches `iss` on authorization returns and
 the issuer in MCP's protected resource documents. Token and revocation
-metadata include `none` while an installed application is listed.
+metadata include `none` while an installed application is listed or
+unlisted applications are enabled.
 `client_id_metadata_document_supported: true` is present while a
-registration has `client_id_url`. That registration accepts only the exact
-configured address as its client ID. The Broker validates requests against
-the configured client and return addresses without fetching the client
-address. These capabilities follow the active configuration after reload.
+registration has `client_id_url` or unlisted applications are enabled. This
+flag advertises that a client address can be used as a client ID. A
+registration with `client_id_url` accepts only the exact configured address.
+The Broker does not read a document at the client address. These capabilities
+follow the active configuration after reload.
 Introspection accepts only `client_secret_basic`. The MCP `broker` scope is
 published in the protected resource documents. Client registration is
 configured by the operator.
@@ -234,11 +295,14 @@ A full-page browser `GET` of the authorization endpoint requires
 SHA-256 of the verifier (43 characters). The query is limited to 16 KiB,
 with a 4 KiB limit per parameter. Unrecognized parameters are ignored.
 
-Return addresses match exactly for confidential clients. For an installed
-application, `http` return addresses on `127.0.0.1`, `[::1]` or
-`localhost` match the registered scheme, host, path and query on any port,
-including when the request omits the port. Each host form must be registered
-separately. An `https` return address matches character for character.
+Return addresses match exactly for confidential clients. A public
+registration with `redirect_uris` accepts local HTTP returns whose host,
+path and query match a listed address. The port can differ or be absent.
+Each host form is matched separately. An HTTPS address must be listed and
+match character for character. A public registration with no
+`redirect_uris`, or any unlisted application, accepts any local address
+under the [local return rules](#unlisted-applications). The approval and
+exchange recheck the current return rules before proceeding.
 
 Confidential clients supply `state` with 1 to 512 printable ASCII
 characters. Installed applications can omit `state` and can send up to
@@ -252,9 +316,10 @@ An installed application can include `resource` to record its MCP address
 with the sign-in. An invalid value returns `invalid_target`. See [MCP resource](#mcp-resource).
 
 An unknown client ID, an unmatched `redirect_uri`, or a repeated or
-oversized parameter produces an HTML error page (400). For an unregistered
-client address that meets the address rules, the page displays that address
-as plain text. Other outcomes sent to the validated return address carry
+oversized parameter produces an HTML error page (400). An unknown ID is
+shown as plain text under **Client address** only if it meets the
+[client address rules](#unlisted-applications). Other outcomes sent to the
+validated return address carry
 `iss` with the value of the metadata document's `issuer`, either `code` or
 `error`, and the request's `state` when valid and present. Error codes
 include `access_denied` for cancellation, `invalid_request` for a missing
@@ -325,6 +390,8 @@ To renew, send `grant_type=refresh_token` with `client_id` and
 `refresh_token`. Renewal accepts the same optional `scope` and `resource`
 as code exchange. The token endpoint validates any supplied `resource`.
 The grant retains the resource from its authorization request.
+For unlisted applications, exchange and renewal must present the exact
+client ID used to authorize that sign-in.
 
 A successful exchange or renewal returns status 200 and
 `Cache-Control: no-store`. It includes the Broker-token fields shown
@@ -531,7 +598,7 @@ indicates a client configuration problem.
   ends that grant's oldest live Broker token in the same transaction.
   Other grants keep their tokens.
 - An installed application's grant lapses once it has been idle longer than
-  the registration's current `refresh_idle_ttl`, measured from its creation or
+  the application's current `refresh_idle_ttl`, measured from its creation or
   last successful renewal. It can no longer renew.
   While any of its Broker tokens are live, the grant still counts toward
   the 64 and keeps the access connected. Lapsing lets those tokens run to
@@ -567,6 +634,8 @@ indicates a client configuration problem.
 | Access disabled by an administrator | Ended | Ended |
 | Registration removed or set to `none` | Ended by reconciliation | Ended by reconciliation; current lookup also refuses them |
 | Registration's client type or client address changed | Tokens of grants bound to the previous client end by reconciliation | Keys of grants bound to the previous client end by reconciliation |
+| Unlisted applications switched off | The shared application's live tokens end by reconciliation | — |
+| An unlisted client ID becomes listed | Only that client's unlisted Broker tokens end by reconciliation | — |
 | Person disabled | Ended permanently | Inactive while disabled |
 | Identity access paused | Unaffected | Inactive, including forwarded Broker access; usable again on resume if otherwise active |
 | Registration made read-only, or contexts/services changed | Reconciled against current terms | Not revoked; forwarded-key requests use current limits |
@@ -603,13 +672,15 @@ agent-access admin principals application-access grants delete alice ACCESS_ID G
 agent-access admin principals application-access delete alice ACCESS_ID --expected-version 3
 ```
 
-The portal shows installed applications' sign-ins in the person's **Account**
-and the administrator's **Access paths**. Each sign-in shows when it was
+The portal shows listed installed applications' sign-ins in the person's
+**Account** and the administrator's **Access paths**. Each sign-in shows when it was
 created and last used, the recorded MCP address and registered client address
 when present, and whether it has **Lapsed**. Choose **Remove** next to a
 sign-in and confirm to end it. Applications with confidential clients keep
-their access-wide controls in the portal. Both kinds of client expose their
-grants in the JSON list. See [access and grant fields](http-api.md#application-access).
+their access-wide controls in the portal. The JSON list includes `clientId`
+for every sign-in of **Unlisted applications** and for listed sign-ins made
+with a registered client address. See
+[access and grant fields](http-api.md#application-access).
 
 **Enabled** and **Read-only** only narrow what the application's level allows.
 A disabled access cannot be refreshed or connected again until an
@@ -685,6 +756,10 @@ host. For a local return address this is
 `{"kind":"local","host":"127.0.0.1"}`. An HTTPS return address can produce
 `{"kind":"address","host":"editor.example.test"}`. When the client uses an
 HTTPS client address as its client ID, that address appears in `clientId`.
+For an unlisted application, `applicationId` is `~unlisted` and
+`applicationName` is `Unlisted applications`. `clientId` always contains the
+exact typed ID or client address the program presented, and `returnTo.kind`
+is `local`.
 
 `POST /v1/applications/authorizations/{requestId}/decision` with
 `{"decision": "approve", "principalId": "..."}` or
@@ -701,18 +776,18 @@ the request pending, so the person can still cancel back to the application.
 An unknown, used or expired request answers 404
 `application_authorization_invalid` on both routes. Both routes check that
 the stored client still resolves to the same application and type, and that
-the request's return address still matches the registration. An invalidated
+the current application accepts the request's return address. An invalidated
 request receives the same 404 before any return to the client.
 
 ## Audit
 
 | Action | Recorded when |
 | --- | --- |
-| `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. The record includes the matched registration's client address when it has one. |
+| `applications.authorizations.decide` | A person approves or cancels, or an approval is refused. The record includes the unlisted client ID or the matched registration's client address when it has one. |
 | `applications.token.attempted` | Before the store work for an installed application's code exchange or renewal. |
-| `applications.token.issued` | Every mint records `grantId` and, when present, the client address. Broker tokens also carry the grant type, access ID, token ID and caveats. For installed applications, `endedOldestBrokerToken` records whether the mint ended its grant's oldest live token. `refreshRetry` is true only when a retry returns the same current refresh token. Keys carry the application origin, access ID and key ID. |
-| `applications.authorize.refused` | A refused authorization request, with the application ID when the request named a registration. |
-| `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and never a supplied value. A reuse refusal records `reason: "refresh_token_reuse"`, `grantId` and `revokedTokens`. |
+| `applications.token.issued` | Every mint records `grantId` and includes `clientId` for an unlisted client or a registered client address. Broker tokens also carry the grant type, access ID, token ID and caveats. For installed applications, `endedOldestBrokerToken` records whether the mint ended its grant's oldest live token. `refreshRetry` is true only when a retry returns the same current refresh token. Keys carry the application origin, access ID and key ID. |
+| `applications.authorize.refused` | A refused authorization request. When the reason is `client_unknown`, the record includes `clientId` only for a valid client address. This is the address shown on the error page. |
+| `applications.token.refused` | Refused token/revocation requests and introspection authentication or form refusals. The record carries a fixed reason and includes `clientId` for an identified unlisted client. A reuse refusal records `reason: "refresh_token_reuse"`, `grantId` and `revokedTokens`. |
 | `applications.token.revoked` | A revocation that ended a credential or grant. Refresh-token revocation records `revoked: "refresh_token"`, `grantId` and `revokedTokens`. An eviction records the grant ID, count and reason `grant_limit_eviction`. |
 | `applications.tokens.reconciled` | Startup or reload ended credentials the registration no longer permits. The record includes `revokedTokens`, counting both Broker tokens and keys, and a reason. `client_changed` identifies credentials whose grant no longer belongs to the configured client. |
 | `applications.access.remove` | A person removes their own access. |
@@ -720,8 +795,11 @@ request receives the same 404 before any return to the client.
 | `admin.principals.application_access.patch`, `.delete` | An administrator changes or removes an access, with the settings before and after. |
 | `admin.principals.application_access.grants.delete` | An administrator removes one sign-in. The administrator is the actor. Preflight and refusal targets carry the validated path `principal`, `accessId` and `grantId`. Completion uses the same store-resolved fields as personal removal. |
 
-Records name the application ID when known and use `clientId` for a validated
-client address. Client secrets, codes, PKCE verifiers, authorization request
+Records name the application ID when known. Approval, denial, issuance,
+refusal and revocation for the shared application carry its validated
+`clientId`. Unknown typed IDs stay out of audit and the error page. Values
+beginning with `aab_`, `aac_` or `aar_` are ineligible as typed IDs. Client
+secrets, codes, PKCE verifiers, authorization request
 IDs, refresh tokens and their handles, raw keys and their fingerprints, and
 access tokens stay out of audit records, logs, errors and diagnostics. The
 Broker releases issued credentials only after the completion audit succeeds.
@@ -734,9 +812,10 @@ retrying a committed rotation within its original 60-second window.
 - The client secret authenticates a confidential client. Keep it out of
   workloads and user-editable settings. See [trusted caller credentials](trusted-callers.md).
 - Any program can present a public client ID. The person's approval and the
-  PKCE verifier control issuance within that registration's configured limits.
-- The Broker returns the authorization result to a matching registered
-  address. The client should check `iss` against the metadata document's issuer.
+  PKCE verifier control issuance within the configured limits. The Broker
+  makes no outbound request for sign-in.
+- The Broker returns the authorization result to an address the current
+  rules accept. The client checks `iss` against the metadata document's issuer.
 - Register an HTTPS return address when you intend its recipient to complete
   the exchange and receive a Broker token using its PKCE verifier.
 - Codes and refresh tokens use prefixes outside the `aab_` token namespace.

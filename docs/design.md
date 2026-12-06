@@ -1637,8 +1637,8 @@ and [account settings](roles.md#agent-token-issuance).
 
 ## Application access
 
-A registered application obtains Broker tokens for a person who approved
-it. Both confidential clients and listed installed applications use OAuth
+A client application obtains Broker tokens for a person who approved it.
+Both confidential clients and installed applications use OAuth
 authorization code with PKCE. Confidential clients also use HTTP Basic
 authentication, non-rotating refresh tokens, revocation and token status.
 Installed applications use rotating refresh tokens and can revoke their
@@ -1646,16 +1646,21 @@ own grants and Broker tokens. A Broker token is an ordinary `agent_invoke` row i
 `broker_tokens`. An access key lives in `access_keys` and identifies its owner
 to a resolving service. A Broker-tools key also supports the trusted
 fingerprint identity path, within the application's current Broker limits;
-the raw key is never a Broker credential. See [registered applications](applications.md).
+the raw key is never a Broker credential. See [application access](applications.md).
 
-Registrations are TOML (`[applications.<id>]`), loaded with confidential client
-secrets into each runtime generation beside the trusted callers
-(`applications_config.rs`). The managed store owns everything else
+Each runtime generation loads TOML registrations, confidential client
+secrets and the shared `[unlisted_applications]` configuration beside the
+trusted callers (`applications_config.rs`). The managed store owns sign-in state
 (`managed_store/application_access.rs`, migrations `037_application_access`,
-`041_application_access_keys` and `042_application_grants`):
+`041_application_access_keys`, `042_application_grants` and
+`043_application_client_ids`).
 
-- **Pending requests.** The authorization endpoint resolves the client by
-  registered ID or client address and matches its return URI. It stores the request for 10 minutes and redirects the
+- **Pending requests.** Authorization resolves the client by registered
+  address or ID, or by an unclaimed typed ID or address when unlisted
+  applications are enabled. The shared application uses `~unlisted` and
+  local returns only. A public registration without a return list also
+  uses local returns. The Broker validates both IDs and return addresses
+  locally. It stores the request for 10 minutes and redirects the
   browser to the literal portal path `/ui/authorize/<id>`, which the existing
   sign-in return rule carries through local or Microsoft sign-in. The store
   keeps the ID's hash and encrypts the request under a key derived from the
@@ -1672,8 +1677,9 @@ secrets into each runtime generation beside the trusted callers
   current registration's access key type IDs and display names in configured
   order. Confidential consent shows those types and explains that an
   administrator can change them. Eligibility and username standing do not
-  gate approval. Installed consent shows the return host, whether it is local,
-  and the registered client address when present. Browser returns carry `iss`.
+  gate approval. The installed client's read includes the return host and
+  kind, with `clientId` for a listed client address or the exact presented
+  unlisted ID. Browser returns carry `iss`.
 - **Minting.** The token route authenticates Basic for a request with any
   `Authorization` header. Otherwise it validates the form and resolves the
   installed client before inspecting the grant. Code exchange and refresh
@@ -1681,6 +1687,8 @@ secrets into each runtime generation beside the trusted callers
   every prior grant on the access, ends their credentials and cancels its other
   outstanding codes. An installed application adds one grant per exchange, evicts
   the least recently used grant at 64, and keeps the other grants and codes.
+  Unlisted grants share one access per person. Exchanges, renewal and both
+  forms of revocation compare the exact client ID for a shared grant.
   Each installed grant records the authorization resource without its query
   when supplied. Another mint at 16 live Broker tokens for that grant ends
   its oldest live token in the same transaction. A Broker token's caveats
@@ -1747,20 +1755,29 @@ secrets into each runtime generation beside the trusted callers
   A disabled or read-only access stays available
   for the next approval, and only an administrator can delete it. The
   settings version does not move for connecting or disconnecting.
-- **Idle grants.** A rotating grant past the current registration's idle
+- **Idle grants.** A rotating grant past the current application's idle
   TTL cannot refresh. It still keeps the access connected and counts toward
   the cap while its Broker tokens are live. When they have all ended, it
   ceases to count and retention purges it. The access survives retention
   while a code awaits exchange, a live credential remains or an
-  administrator's restriction applies.
-- **Current registration.** Consent reads, decisions and code exchange
+  administrator's restriction applies. Disabling the shared application
+  ends its Broker tokens but preserves grant rows and last-use times without
+  an idle deadline. Re-enabling evaluates the configured TTL against those times.
+- **Current configuration.** Consent reads, decisions and code exchange
   resolve the stored client ID against the fenced generation and require
   the same application, type and a matching return URI. Tokens carry
   `application_access_id` and keys have the `application` origin, which hide
   them from the individual inventories and select them for deletion 7 days
   after they end. Access lists' `liveTokenCount` counts unrevoked, unexpired
   Broker tokens and application keys; username key counts include application
-  keys.
+  keys. If an unlisted client becomes listed, reconciliation ends Broker
+  tokens only from unlisted sign-ins made with that client ID and keeps
+  those grants.
+- **MCP presentation.** HTTP MCP can use an authenticated Broker token's
+  issuing application to resolve presentation settings on each request.
+  A query value wins, then the application's setting, then the normal
+  default. Missing application provenance skips the application tier.
+  This lookup neither decides admission nor changes audit identity.
 
 The token, revocation and introspection endpoints answer RFC 6749 JSON. A
 response layer outside transport admission rewrites other refusals on those

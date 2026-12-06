@@ -33,7 +33,7 @@ fn add_installed(config: &mut BrokerConfig) {
     installed.display_name = "Example Editor".into();
     installed.client_type = ApplicationClientType::Public;
     installed.client_secret_ref = None;
-    installed.redirect_uris = vec!["http://127.0.0.1/return".into()];
+    installed.redirect_uris = Some(vec!["http://127.0.0.1/return".into()]);
     config.applications.insert(INSTALLED.into(), installed);
 }
 

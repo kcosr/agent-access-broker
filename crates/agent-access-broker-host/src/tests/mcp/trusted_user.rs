@@ -245,6 +245,80 @@ async fn initialize(fixture: &Fixture, relayed: bool) -> String {
     );
     session
 }
+
+#[tokio::test]
+async fn trusted_user_mcp_does_not_use_application_defaults() {
+    let (fixture, store, _) = fixture(4).await;
+    store
+        .patch_principal_access(
+            agent_access_core::PrincipalAccessPatchRequest {
+                agent_token_issuance: None,
+                principal_id: "bob".into(),
+                role: Some(PrincipalRole::Admin),
+                self_service_enabled: None,
+                actor: "fixture".into(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .unwrap();
+    publish_reload(&fixture, |config| {
+        config.management.enabled = true;
+        crate::tests::application_identity::configure(config, &["fake"]);
+        config.mcp.output_schemas = OutputSchemas::Off;
+        config.mcp.include_text_copy = true;
+        config
+            .applications
+            .get_mut(crate::tests::application_identity::APP)
+            .unwrap()
+            .mcp = Some(agent_access_core::ApplicationMcpConfig {
+            output_schemas: Some(OutputSchemas::On),
+            include_text_copy: Some(false),
+            preferred_output_content_format: None,
+        });
+    })
+    .await;
+
+    for relayed in [false, true] {
+        let session = initialize(&fixture, relayed).await;
+        for (uri, schemas, text) in [
+            ("/mcp", false, true),
+            ("/mcp?outputSchemas=on&includeTextCopy=false", true, false),
+        ] {
+            let listed = fixture
+                .send(at_uri(
+                    uri,
+                    user_request(
+                        relayed,
+                        Some(&session),
+                        json!({
+                            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+                        }),
+                    ),
+                ))
+                .await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            let listed = rpc_body(listed).await;
+            let tool = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "fake_echo")
+                .unwrap();
+            assert_eq!(tool.get("outputSchema").is_some(), schemas);
+            let result = fixture
+                .send(at_uri(uri, user_request(relayed, Some(&session), call(3))))
+                .await;
+            assert_eq!(result.status(), StatusCode::OK);
+            let result = rpc_body(result).await;
+            assert_eq!(result["result"]["isError"], false, "{result}");
+            assert_eq!(
+                result["result"]["content"].as_array().unwrap().is_empty(),
+                !text
+            );
+        }
+    }
+}
+
 fn gate_aba(store: &ManagedStore) {
     let gate = store.identity_access("alice").unwrap();
     let paused = store

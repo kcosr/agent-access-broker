@@ -722,9 +722,10 @@ impl RuntimeSnapshot {
         }
         let applications = self.runtime.applications().clone();
         self.managed_store_call(move |store| {
-            store.reconcile_application_tokens(&|application_id| {
-                applications.registration(application_id)
-            })
+            store.reconcile_application_tokens(
+                &|application_id| applications.registration(application_id),
+                &|client_id| applications.unlisted_client_id_remains_unlisted(client_id),
+            )
         })
         .await
     }

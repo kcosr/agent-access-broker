@@ -102,8 +102,8 @@ fn registration(read_only: bool) -> ApplicationRegistration {
     ApplicationRegistration {
         application_id: APP.into(),
         client_type: ApplicationClientType::Confidential,
-        client_id_url: None,
-        redirect_uris: vec![REDIRECT.into()],
+        client_id: None,
+        redirect_uris: Some(vec![REDIRECT.into()]),
         terms: Some(terms(read_only)),
     }
 }
@@ -173,7 +173,7 @@ fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
     let (_temp, store) = fixture();
     let public = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
-        client_id_url: Some(CLIENT_ADDRESS.into()),
+        client_id: Some(CLIENT_ADDRESS.into()),
         ..registration(false)
     };
     let codes = [(); 2].map(|()| {
@@ -219,7 +219,7 @@ fn public_exchanges_keep_each_grant_and_store_only_keyed_rotation_material() {
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM application_grants
                    WHERE grant_id = ?1 AND access_id = ?2 AND rotates = 1
-                     AND client_id_url = ?3 AND resource = ?4 AND last_used_at = created_at
+                     AND client_id = ?3 AND resource = ?4 AND last_used_at = created_at
                      AND refresh_token_hash = ?5 AND refresh_handle_hash = ?6)",
                 params![
                     token.grant_id,
@@ -253,7 +253,7 @@ fn changing_client_type_counts_old_grants_at_the_cap_and_replaces_them_on_confid
         ..registration(false)
     };
     let changes = store
-        .reconcile_application_tokens(&registered(Some(installed.clone())))
+        .reconcile_application_tokens(&registered(Some(installed.clone())), &|_| false)
         .unwrap();
     assert_eq!(
         changes[0].reason,
@@ -435,6 +435,7 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
                 access_key_types: &AccessKeyTypes::default(),
                 usernames: &usernames,
                 installed_idle_ttl: store.installed_idle_ttl(&public),
+                idle_ttls: &store.application_idle_ttls,
             },
             ApplicationGrant::RotatingRefreshToken {
                 refresh_token,
@@ -721,7 +722,7 @@ fn another_client_cannot_spend_a_code_or_reveal_its_owner() {
         ..installed.clone()
     };
     let with_address = ApplicationRegistration {
-        client_id_url: Some("https://assistant.example/oauth/client.json".into()),
+        client_id: Some("https://assistant.example/oauth/client.json".into()),
         ..installed.clone()
     };
     for (owner, other) in [
@@ -1512,7 +1513,7 @@ fn an_abandoned_approval_leaves_no_access() {
 fn a_redirect_uri_removed_from_the_registration_is_never_used() {
     let (_temp, store) = fixture();
     let moved = ApplicationRegistration {
-        redirect_uris: vec!["https://runner.example.test/new-callback".into()],
+        redirect_uris: Some(vec!["https://runner.example.test/new-callback".into()]),
         ..registration(false)
     };
     // A pending request for the removed address is invalid for either decision.
@@ -1561,7 +1562,7 @@ fn reconciliation_ends_tokens_the_current_registration_would_not_mint() {
     let alice_refresh = alice.refresh_token.clone().unwrap();
     let reconcile = |registration: Option<ApplicationRegistration>| {
         store
-            .reconcile_application_tokens(&registered(registration))
+            .reconcile_application_tokens(&registered(registration), &|_| false)
             .unwrap()
     };
     let ended = |reason, revoked_tokens| {

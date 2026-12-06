@@ -66,7 +66,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `035_imported_gateway_routes`, `036_microsoft_enrollments`, and
 `037_application_access`, `038_confluence_content_resources`,
 `039_resource_browser_urls`, `040_access_keys`,
-`041_application_access_keys`, and `042_application_grants` in order. The
+`041_application_access_keys`, `042_application_grants`, and
+`043_application_client_ids` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -108,6 +109,12 @@ state and open authorizations. It also creates
 `application_grant_retired_tokens` for the rotation retry window. See
 [application access storage](#application-access) and the
 [upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
+
+Migration `043_application_client_ids` renames the grant's client binding
+column to `client_id` and removes four unused columns from the application
+grants, codes and pending requests. Existing client bindings, refresh
+state, codes and requests are preserved. Older binaries reject the newer
+ledger. See [upgrade and rollback](operator-guide.md#upgrade-and-rollback).
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
@@ -177,11 +184,11 @@ erDiagram
 | `credential_secret_material` | Encrypted credential secret bytes. | `secret_ref`, `credential_id`, `secret_ciphertext`, `secret_nonce`, `key_id` |
 | `principal_login_methods` | Browser-login methods for managed principals. | `login_method_id`, `principal_id`, `method`, external subject fields, `status`, password hash metadata |
 | `pending_microsoft_enrollments` | Explicit tenant/email reservations for first Microsoft sign-in, separate from profile email and established methods. | `enrollment_id`, unique `principal_id`, unique (`tenant_id`, `match_email`), `revision`, create/update timestamps and actors |
-| `application_access` | One person's approval of one registered application. Cascades on principal deletion. | `access_id`, unique (`principal_id`, `application_id`), `enabled`, `read_only`, `version`, `created_at`, `connected_at`, `last_used_at`, `updated_at`, `updated_by` |
-| `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, nullable `client_id_url`, `client_name` and `resource`, unique `refresh_token_hash`, unique nullable `refresh_handle_hash`, `created_at`, `last_used_at` |
+| `application_access` | One person's access to a registration or the shared unlisted application. Cascades on principal deletion. | `access_id`, unique (`principal_id`, `application_id`), `enabled`, `read_only`, `version`, `created_at`, `connected_at`, `last_used_at`, `updated_at`, `updated_by` |
+| `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, nullable `client_id` and `resource`, unique `refresh_token_hash`, unique nullable `refresh_handle_hash`, `created_at`, `last_used_at` |
 | `application_grant_retired_tokens` | Recent refresh-token retirements and the latest encrypted retry secret. Cascades with its grant. | `grant_id`, `refresh_token_hash` (composite primary key), `retired_at`, nullable `retry_secret_nonce` and `retry_secret_ciphertext` |
-| `application_authorization_requests` | Pending browser authorization requests: one use, 10 minutes, at most 1,000. | `request_sequence`, unique `request_hash`, `application_id`, `client_id`, `client_type`, `description_attempts`, `description_name`, `encrypted_payload`, `encryption_nonce`, `created_at`, `expires_at`, `consumed_at` |
-| `application_authorization_codes` | One-use authorization codes bound to client, redirect URI and PKCE challenge. Cascade with their access. | `code_hash`, `access_id`, `application_id`, `client_id`, `client_type`, nullable `client_name` and `resource`, `redirect_uri`, `code_challenge`, `created_at`, `expires_at`, `consumed_at` |
+| `application_authorization_requests` | Pending browser authorization requests: one use, 10 minutes, at most 1,000. | `request_sequence`, unique `request_hash`, `application_id`, `client_id`, `client_type`, `encrypted_payload`, `encryption_nonce`, `created_at`, `expires_at`, `consumed_at` |
+| `application_authorization_codes` | One-use authorization codes bound to client, redirect URI and PKCE challenge. Cascade with their access. | `code_hash`, `access_id`, `application_id`, `client_id`, `client_type`, nullable `resource`, `redirect_uri`, `code_challenge`, `created_at`, `expires_at`, `consumed_at` |
 | `account_usernames` | The username of a person or service account; one row per allocation, cascading on principal deletion. | primary key `account_username`, unique `principal_id`, `holder_kind`, unique `incarnation`, `origin`, `assigned_at`, `assigned_by`, `confirmed_at`, `confirmed_by` |
 | `access_keys` | HMAC-hashed access keys, apart from `broker_tokens`; cascade on principal deletion. | `key_id`, unique `key_hash`, `principal_id`, `name`, `origin`, `username_incarnation`, `application_access_id`, `application_grant_id`, `created_at`, `created_by`, `expires_at`, `revoked_at`, `revoked_by`, `last_used_at` |
 | `access_key_type_links` | The access key type names an access key carries, in order; cascade with their token. | `key_id`, `access_key_type`, `access_key_type_order` (composite primary key on the first two) |
@@ -374,13 +381,14 @@ path as finite tokens.
 
 ### Application access
 
-Registered applications mint `agent_invoke` Broker tokens for a person
+Applications mint `agent_invoke` Broker tokens for a person
 who approved them. Confidential clients can also mint access keys. Migration
 `042_application_grants` moves the refresh-token hash from each connected
 access to a non-rotating grant. It retains existing codes, requests and
 credential links and binds the existing requests and codes to the
-confidential client with their application ID. See
-[registered applications](applications.md).
+confidential client with their application ID. `043_application_client_ids`
+enables the same grant column to store a typed ID or client address for
+a sign-in under `~unlisted`. See [application access](applications.md).
 
 | Table and columns | Meaning |
 | --- | --- |
@@ -388,23 +396,25 @@ confidential client with their application ID. See
 | `application_access`: `enabled`, `read_only`, `version` | Access settings and their version. Approval, renewal, lapsing and disconnect leave the settings and version unchanged on a retained row. |
 | `application_access`: `created_at`, `connected_at`, `last_used_at`, `updated_at`, `updated_by` | Creation time, latest successful exchange time (initially the first approval), latest exchange or refresh time, and the time and actor of the latest settings write. `last_used_at` is null before the first exchange. |
 | `application_grants`: `grant_id`, `access_id`, `rotates` | UUIDv4 identifying the sign-in, link to its access, and whether the refresh token rotates. Confidential grants have `rotates = 0`, with at most one non-rotating grant per access. |
-| `application_grants`: `client_id_url`, `client_name`, `resource` | Optional registered client address and optional MCP resource from authorization without its query. `client_name` is unused and always null. |
+| `application_grants`: `client_id`, `resource` | Exact client ID for an unlisted sign-in or a registered client address for a listed sign-in that used one. `client_id` is null otherwise. `resource` is the optional MCP address from authorization with its query removed. |
 | `application_grants`: `created_at`, `last_used_at` | Creation and last successful mint by exchange or refresh. A migrated grant takes these times from its access, falling back to the access's connection time for an unset `last_used_at`. |
 | `application_grants`: `refresh_token_hash`, `refresh_handle_hash` | Unique keyed hashes of the current whole token and, for a rotating grant, its stable handle. The handle hash uses a separate key label. |
 | `application_grant_retired_tokens`: `grant_id`, `refresh_token_hash`, `retired_at` | Grant link, keyed hash of a retired token, and when it was retired. The grant and token hash identify the row. The Broker honors the row for 60 seconds after retirement. The next purge during token activity removes it after the window ends. Ending a grant cascades to its retired rows. |
 | `application_grant_retired_tokens`: `retry_secret_nonce`, `retry_secret_ciphertext` | Nonce and ciphertext for the current token's secret half. The Broker derives the encryption key by hashing the immediately previous token with the Broker's token hash key and a context label for refresh retries. Only that token's retirement row carries these values, and both are null on earlier rows. |
 | `application_authorization_requests`: `request_sequence`, `request_hash` | Insertion order and the unique SHA-256 hash of the browser's request ID. |
 | `application_authorization_requests`: `application_id`, `client_id`, `client_type` | Application and exact OAuth client binding. `client_type` is `confidential` or `public`. |
-| `application_authorization_requests`: `description_attempts`, `description_name` | Unused. `description_attempts` is always `0` and `description_name` is always null. |
 | `application_authorization_requests`: `encrypted_payload`, `encryption_nonce` | AES-256-GCM-encrypted redirect URI, PKCE challenge, and optional state and resource, with its encryption nonce. Decryption requires the raw request ID and the Broker-token hash key. |
 | `application_authorization_requests`: `created_at`, `expires_at`, `consumed_at` | Creation, expiration and optional consumption timestamps. |
 | `application_authorization_codes`: `code_hash`, `access_id` | Keyed hash of the one-use code and the access bound to it. |
-| `application_authorization_codes`: `application_id`, `client_id`, `client_type`, `client_name`, `resource` | Exact application and OAuth client binding and optional MCP resource. `client_name` is unused and always null. |
+| `application_authorization_codes`: `application_id`, `client_id`, `client_type`, `resource` | Exact application and OAuth client binding and optional MCP resource. |
 | `application_authorization_codes`: `redirect_uri`, `code_challenge`, `created_at`, `expires_at`, `consumed_at` | Bound return URI and PKCE S256 challenge, plus creation, expiration and optional consumption timestamps. |
 | `broker_tokens`, `access_keys`: `application_grant_id` | Indexed, immutable link to the grant that minted the credential. Older application credentials with no surviving grant and non-application credentials have null here. The column has no foreign key, so retention preserves the link after its grant ends. |
 
-The current registration must resolve an authorization request's or code's
+The current configuration must resolve an authorization request's or code's
 client ID to the same application and type and still accept the return URI.
+For an unlisted client, its presented ID must match exactly at code exchange,
+refresh and revocation. A reload that lists that client ends the affected
+credentials while retaining their grants under `~unlisted`.
 Codes and refresh tokens use the prefixes `aac_` and `aar_`, outside the
 `aab_` token namespace, and no identity path resolves them.
 
@@ -449,18 +459,22 @@ state and current limits when comparing its private proof after waits; it
 never writes usage and adds no membership renewal beyond the fingerprint path's.
 
 An access stays connected while a grant counts. A rotating grant that has
-exceeded the registration's current `refresh_idle_ttl` cannot refresh, but
+exceeded the application's current `refresh_idle_ttl` cannot refresh, but
 counts while it still has a live Broker token. Once it has none, retention
 removes that grant without changing any code or access settings. A removed
-registration has no current idle TTL, so this rule leaves its grants stored.
+registration and the disabled shared application have no current idle TTL.
+Their grants and last-use times remain stored. Re-enabling unlisted
+applications compares their last-use times against the configured idle TTL.
 Retention deletes used or expired requests, expired codes, and
 application-minted Broker tokens and keys once expired or revoked for 7 days.
 It retains an access while a grant counts, a code awaits exchange, a live
 credential remains or an administrator's restriction applies.
-Startup and reload revoke Broker tokens the current
-registrations no longer mint. Keys end in the same reconciliation when their
-registration is removed or set to `none`, or their grant no longer belongs to
-the client after a change to its type or client address. Reconciliation sets
+Startup and reload revoke Broker tokens the current configuration no longer
+mints. This includes tokens of the shared application when it is disabled
+and tokens of unlisted sign-ins whose client IDs become listed. Keys end in
+the same reconciliation when their registration is removed or set to `none`,
+or their grant no longer belongs to the client after a change to its type
+or client address. Reconciliation sets
 `revoked_by` to `system:application_registration` and counts both credential
 kinds in `revokedTokens`. The key evaluator checks the current registration
 even if reconciliation fails. Older binaries refuse the advanced ledger; rollback

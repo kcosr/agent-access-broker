@@ -408,15 +408,15 @@ the secret while retaining the committed row; never retry issuance automatically
 
 ## Application access
 
-`docs/applications.md` is the contract for registered applications
-(`[applications.<id>]`, `applications_config.rs`,
-`managed_store/application_access.rs`, migrations `037`, `041` and `042`, host
+`docs/applications.md` is the contract for applications
+(`[applications.<id>]`, `[unlisted_applications]`, `applications_config.rs`,
+`managed_store/application_access.rs`, migrations `037`, `041`, `042` and `043`, host
 `handlers/applications.rs` and `handlers/management/application_access.rs`).
 The confidential client's wire contract is fixed, including authorization
 code with PKCE S256, `client_secret_basic`, non-rotating refresh tokens,
 revocation and introspection. The protocol additions for confidential clients
 are `iss` on authorization returns and the authorization server metadata
-members describing issuer support and listed-client capabilities. Installed
+members describing issuer support and installed-client capabilities. Installed
 applications are public clients. They use PKCE S256 and identify themselves
 in token and revocation forms.
 With any `Authorization` header, authenticate as
@@ -431,7 +431,8 @@ outbound provider account.
 
 Use one availability check on the admitted configuration for MCP sign-in.
 Require enabled HTTP MCP, an `Authorization` Bearer `broker_tokens` source,
-browser sign-in with a public origin, and a listed installed application.
+browser sign-in with a public origin, and either a listed installed
+application or enabled unlisted applications.
 All 401s on `/mcp` and `/mcp/{service}` then carry the
 `resource_metadata` Bearer challenge. Preserve the status, body and other
 headers regardless of method and MCP revision. Derive the pointer's origin
@@ -446,14 +447,17 @@ queries verbatim into the challenge pointer and metadata `resource`. An
 invalid query returns 400 on the metadata routes and is omitted from the
 challenge pointer. `authorization_servers`, authorization server `issuer`
 and the `iss` parameter all use one issuer string. See
-[MCP sign-in](docs/mcp.md#sign-in-with-a-listed-application).
+[MCP sign-in](docs/mcp.md#sign-in-from-an-mcp-client).
 
 Serve authorization server metadata with `Cache-Control: no-store` and
 `authorization_response_iss_parameter_supported: true` when any application
-is registered. Add `none` beside `client_secret_basic` in token and
-revocation authentication methods when an installed application is listed.
-Publish `client_id_metadata_document_supported: true` when a registration
-has a `client_id_url`. Keep introspection Basic-only, and publish
+is registered or unlisted applications are enabled. Expose the application
+management routes in the catalog, OpenAPI and send schema under the same
+condition. Add `none` beside `client_secret_basic` in token and revocation
+authentication methods when an installed application is listed or unlisted
+applications are enabled. Publish `client_id_metadata_document_supported: true`
+when a registration has a `client_id_url` or unlisted applications are enabled.
+Keep introspection Basic-only, and publish
 `scopes_supported: ["broker"]` only in the protected resource documents.
 
 An application's Broker token is an ordinary `agent_invoke` `broker_tokens` row.
@@ -474,17 +478,30 @@ through the fingerprint identity path; see [Usernames and access keys](#username
 and [Trusted managed human identity](#trusted-managed-human-identity). Raw keys
 never authenticate a Broker principal or caller directly.
 
-Use one client-ID resolver for authorization and for checking pending
-requests and codes under the current registration. Bind both rows to the
-client ID, application and client type. The read, both decisions and code
-exchange recheck the registered return URI before issuing a code or
-returning the browser. Bind code consumption to the requesting
-client before checking its verifier and return address. Confidential clients
-match the return URI exactly.
-Installed clients allow any port only on a matching local HTTP address.
+Use one client-ID resolver at authorization, token and revocation endpoints
+and for pending request and code checks. Resolve an exact registered client
+address first. A registration's ID stays reserved even if the registration
+requires its `client_id_url`, or `connect = "none"` blocks sign-in. When the
+switch is on, otherwise unclaimed IDs with a valid client address or typed
+form resolve to `~unlisted`, **Unlisted applications**, with client type
+`public`. Typed IDs follow the application ID grammar, up to 64 bytes, with
+no `aab_`, `aac_` or `aar_` prefix. Registration ID resolution is unchanged.
+Never contact the supplied address or make an outbound request for application
+sign-in. Enforce the shared limits and per-person settings across all unlisted
+clients. Their requests, codes and grants bind to the exact presented client
+ID. Recheck that binding on code exchange, refresh and both revocation forms.
+
+Bind requests and codes to the client ID, application and client type. The
+read, both decisions and code exchange recheck the current return rule
+before issuing a code or returning the browser. Bind code consumption to
+the requesting client before checking its verifier and return address.
+Require exact registered returns for confidential clients. Unlisted clients
+and public registrations omitting `redirect_uris` accept any valid local
+HTTP return address. Public registrations with a list match a local return's
+host, path and query regardless of port or match an HTTPS address exactly.
 The optional exchange `redirect_uri` for installed clients matches the
 request's exact URI, including its port. Append the issuer as `iss` to
-every response sent to the registered URI. Keep the 16 KiB authorization
+every response sent to the accepted URI. Keep the 16 KiB authorization
 query cap, the 4 KiB parameter cap, required confidential `state` up to
 512 bytes and optional installed `state` up to 1,024 bytes. Installed
 requests may name an MCP resource. Record the authorization resource
@@ -493,7 +510,7 @@ and the registration. Installed authorization, exchange and refresh accept
 any scope within the parameter cap. Installed token answers include
 `scope: "broker"` and a refresh token.
 
-Approval and mint recheck that the current registration allows connecting,
+Approval and mint recheck that the current application allows connecting,
 the access is enabled and the person is an enabled human in their transaction.
 Approval issues a code and creates a disconnected placeholder on first use.
 An unexchanged approval leaves an existing sign-in in place. A confidential
@@ -505,7 +522,7 @@ application's code lasts five minutes and redemption adds a grant. The
 65th grant ends the least recently used grant and its Broker tokens in the
 same transaction, ordered by last use, creation, then grant ID. Initialize
 last use at creation and advance it after successful renewal. A grant that
-rotates is lapsed once past the registration's current `refresh_idle_ttl`.
+rotates is lapsed once past the application's current `refresh_idle_ttl`.
 It cannot refresh and still counts toward the cap and keeps the access
 connected while it has a live Broker token. Delete lapsed grants with no
 live Broker tokens during retention and before counting grants for an
@@ -515,9 +532,19 @@ and the counted `grants` in personal and administrator access entries. Take
 the registration's type, or infer it from the visible grants when unanimous.
 Use null when neither determines the type. Include each grant's `grantId`,
 creation and last-use times, `lapsed`, and its unrevoked, unexpired credential
-count as `liveTokenCount`. Include `clientId` and `resource` when present.
+count as `liveTokenCount`. Include `clientId` for every unlisted grant and
+for a listed grant with a client address. Include `resource` when present.
 Omit lapsed grants with no live Broker tokens. Lapsing leaves
 outstanding codes and access settings intact.
+
+For successful HTTP MCP admission with an application-minted Broker token,
+resolve each presentation setting per request from query, issuing
+application's `.mcp` table, then normal defaults. Use the application
+lookup exclusively for presentation and only for authenticated Broker
+tokens. Missing application provenance or configuration skips that tier.
+Do not consult the access or application to admit or refuse the token, add
+this attribution to audit identity, or use it through a trusted caller or
+on stdio.
 
 Installed refresh tokens encode a stable handle and rotating secret. Use
 a separate key label for the handle hash. The immediate refresh transaction
@@ -545,7 +572,8 @@ A failed attempt audit leaves the code unspent and rotation untouched. A
 failed completion audit keeps the committed result and withholds the secret.
 The client can recover a committed rotation within its original retry window.
 Never retry a mint automatically. Audit client identification failures and
-request refusals with a fixed reason and no supplied value. Record grant IDs
+request refusals with fixed reasons and the permitted client IDs below.
+Record grant IDs
 on issuance, grant eviction and refresh-token revocation. Installed issuance
 includes `endedOldestBrokerToken` and `refreshRetry`. Set `refreshRetry` to
 true only when a retry returned the same current refresh token. Reuse
@@ -561,13 +589,20 @@ revocation ends the grant's Broker tokens and keys in the same transaction.
 A read-only setting change leaves keys intact. Disabling
 a person or pausing their identity access makes their keys inactive, reversibly,
 without revoking them; identity-access pause still does not affect Broker tokens.
-Startup and every reload end the live tokens the current registration would no
+Startup and every reload end the live tokens the current configuration would no
 longer mint (removed, `none`, `read_only` against a write-capable token, or
 different contexts or services). A change to `client_type` or `client_id_url`
 also ends the credentials of the affected grants and records the reason
 `client_changed`. Reconciliation keeps the grants and includes both Broker
 tokens and keys in `revokedTokens` in its results and audit. Write a record
-for each application and reason that ended credentials. Key revocation
+for each application and reason that ended credentials. When an unlisted
+client ID becomes listed, end only the credentials of its grants with
+`client_changed`. Disabling or omitting the unlisted table ends the shared
+application's live Broker tokens as `connecting_disabled`, keeps its grants
+and last-use times, and prevents minting. Apply no idle TTL to those grants
+while off. Re-enabling applies the configured TTL to their retained times.
+Report the shared name and public type while off with level `none`.
+Key revocation
 applies to a removed registration, a level of `none`, or a grant bound to a
 previous client. Narrowing services, contexts or read-only limits preserves
 keys. Resolution independently checks the current registration, including
@@ -589,7 +624,7 @@ and introspection requests are authentication-budget requests at pre-body
 admission whatever other Broker credential they carry. An installed
 application revokes a refresh grant by its handle, including a retained
 lapsed grant, or one Broker token by its own grant link. Require the same
-application and exact client address as the grant. After valid identification
+application and exact client binding as the grant. After valid identification
 and form checks, answer 200 even if no token matches. Installed revocation
 and reuse preserve other grants,
 outstanding codes and administrator settings, even for the last grant.
@@ -649,7 +684,11 @@ and distinct across registrations. Require a canonical HTTPS address with
 a DNS host without a trailing dot and a non-root path, off the portal and
 MCP origins. A public registration with an address accepts that client ID alone. Reject
 application IDs starting with `aab_`. A rejected reload retains the
-previous registration. Key mint ignores `self_service`, stores the application
+previous registration. Validate every supplied unlisted setting at startup
+and candidate reload. Require `connect`, contexts and the application
+prerequisites only when enabled. `connect = "none"` is invalid for the
+unlisted table. Treat absent and disabled tables identically at runtime.
+Keep prior migration checksums and golden rows unchanged. Key mint ignores `self_service`, stores the application
 ID as its name and no type links, and fixes expiry at the minimum of the
 registration TTL and eligible types' finite maxima. Lifetime options are not
 selected by application issuance. Resolution reads the current eligible types
@@ -679,9 +718,12 @@ secret half may be stored in the encrypted retry state described above. Keep cod
 request IDs, refresh-token
 handles, verifiers, `state` and client secrets out of logs, audit, errors
 and `Debug`. An unknown client or unmatched return address gets an error
-page, never a redirect. Show the supplied client address as escaped plain text
-only after validating its form. Audit approval, denial, every mint, refusal, revocation and
-administrator change with the application ID. Never name a specific client
+page, never a redirect. For `applications.authorize.refused` with reason
+`client_unknown`, allow only a valid client address in `clientId` and on
+the error page, as escaped plain text. Keep unknown typed IDs out of audit
+and the page. Include the validated exact `clientId` on approval, denial,
+issuance, refusal and revocation for the shared application. Audit each
+known application by its ID. Never name a specific client
 product in code, tests or docs.
 
 The portal's approval page (`/ui/authorize/<request>`) stays a focused page in
@@ -689,7 +731,10 @@ the sign-in frame, without portal navigation or the command palette, and
 works without self-service. For confidential clients it shows the current
 access key type IDs and display names and explains that an administrator can
 change them. The installed application's consent read includes `clientType`,
-`returnTo` (kind and host) and `clientId` when it has a client address. Show
+`returnTo` (kind and host) and `clientId` for a listed client address or an
+unlisted client's exact ID. The shared application's consent read uses
+`applicationId: "~unlisted"` and `applicationName: "Unlisted applications"`.
+Allow typed IDs in both published `clientId` schemas. Show
 the return host, label a local return as to a program on this computer, and
 show the registered client address when present. Keep the fixed approval
 sentence about trusting the program and keeping the return address private.

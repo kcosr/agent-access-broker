@@ -852,8 +852,7 @@ auditors; reveal and changes require the administrator role. See
 [managed identity](managed-identity.md) for lifecycle and
 [access path controls](managed-identity.md#access-path-controls).
 
-A person's access for [registered applications](applications.md) has one
-command group:
+[Application access](applications.md) has one administration command group:
 
 | Command | Arguments |
 | --- | --- |
@@ -868,7 +867,10 @@ Broker tokens. Keys end only when an update disables access, or on `delete`;
 read-only changes preserve keys and apply to subsequent forwarded Broker requests.
 `list` prints the Broker's management envelope, including each access's
 `grants` with their IDs, recorded MCP resource and `liveTokenCount`. The count
-sums unrevoked, unexpired Broker tokens and application keys. Use the listed
+sums unrevoked, unexpired Broker tokens and application keys. For **Unlisted
+applications** (`~unlisted`), each sign-in has a `clientId` containing its
+typed ID or client address. For a listed application, `clientId` appears
+only on a sign-in made with its registered client address. Use the listed
 `accessId` and `grantId` for `grants delete`. This removes one sign-in in a
 single request and prints the envelope with `removed: true`. Removing the
 last sign-in disconnects that access and preserves administrator restrictions.

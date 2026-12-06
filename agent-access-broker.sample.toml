@@ -1174,12 +1174,31 @@ durability = "write" # write | sync_data | sync_all
 # [applications.example-editor]
 # display_name = "Example Editor"
 # client_type = "public"
-# redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
 # connect = "read_only"
 # allowed_execution_contexts = ["internal"]
 # client_id_url = "https://editor.example.test/oauth/client.json"
+# redirect_uris = ["http://127.0.0.1/callback"] # omit to allow any local return
 # With client_id_url set, use that exact address as the client ID. With it
 # omitted, use the table's application ID.
+# [applications.example-editor.mcp] # presentation for its Broker tokens on HTTP MCP
+# output_schemas = "on"
+# include_text_copy = false
+# preferred_output_content_format = "markdown"
+#
+# Optional shared limits for installed applications with unclaimed client IDs.
+# Uses the same managed identity, browser sign-in and management prerequisites.
+# Unlisted applications can return only to local HTTP addresses.
+# [unlisted_applications]
+# enabled = false
+# connect = "read_only"                    # required when enabled; read_only | read_write
+# allowed_execution_contexts = ["internal"] # required when enabled
+# allowed_services = ["example-service"]
+# access_token_ttl = "8h"
+# refresh_idle_ttl = "30d"
+# [unlisted_applications.mcp]              # optional HTTP MCP presentation defaults
+# output_schemas = "on"
+# include_text_copy = false
+# preferred_output_content_format = "markdown"
 
 # Access key types: what an access key may be used for at the service
 # that resolves it. Access keys are a separate kind of credential: no Broker route

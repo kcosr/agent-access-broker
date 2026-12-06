@@ -9002,6 +9002,7 @@ pub(super) fn base_fake_config() -> BrokerConfig {
         command_imports: Default::default(),
         oauth: Default::default(),
         applications: Default::default(),
+        unlisted_applications: Default::default(),
         access_key_types: Default::default(),
         usernames: Default::default(),
         local_socket: Default::default(),

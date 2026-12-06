@@ -34,7 +34,7 @@ impl EmbeddedBodyCodec for TestBody {
 }
 
 #[derive(Clone, Default)]
-struct ContentProvider {
+pub(in crate::tests) struct ContentProvider {
     lookups: Arc<AtomicUsize>,
     executions: Arc<AtomicUsize>,
 }

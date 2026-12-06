@@ -589,6 +589,9 @@ pub struct BrokerConfig {
     /// application ID.
     #[serde(default)]
     pub applications: ApplicationsConfig,
+    /// `[unlisted_applications]`: shared settings for clients not listed above.
+    #[serde(default)]
+    pub unlisted_applications: UnlistedApplicationsConfig,
     /// `[access_key_types.<id>]`: what an access key may be used for at the
     /// service that resolves it, keyed by access key type ID.
     #[serde(default)]

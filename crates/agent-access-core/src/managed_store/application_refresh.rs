@@ -148,11 +148,11 @@ fn owned_grant(
         "SELECT g.grant_id, g.access_id, a.principal_id, g.last_used_at, g.refresh_token_hash
              FROM application_grants g JOIN application_access a ON a.access_id = g.access_id
              WHERE g.refresh_handle_hash = ?1 AND g.rotates = 1 AND a.application_id = ?2
-               AND g.client_id_url IS ?3",
+               AND g.client_id IS ?3",
         params![
             handle_hash,
             registration.application_id,
-            registration.client_id_url
+            registration.client_id
         ],
         |row| {
             Ok(InstalledGrant {
@@ -414,14 +414,14 @@ fn revoke_installed_broker_token(
              JOIN application_access a ON a.access_id = g.access_id
              WHERE g.grant_id = broker_tokens.application_grant_id
                AND g.access_id = broker_tokens.application_access_id
-               AND g.rotates = 1 AND a.application_id = ?4 AND g.client_id_url IS ?5)
+               AND g.rotates = 1 AND a.application_id = ?4 AND g.client_id IS ?5)
          RETURNING token_id, principal_id, application_access_id",
         params![
             token_hash,
             now,
             actor,
             registration.application_id,
-            registration.client_id_url
+            registration.client_id
         ],
         |row| {
             Ok(ApplicationRevocation::AccessToken {

@@ -108,7 +108,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_GRANTS_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION;
+const MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION: &str = "043_application_client_ids";
 const MANAGED_STORE_APPLICATION_GRANTS_VERSION: &str = "042_application_grants";
 const MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION: &str = "041_application_access_keys";
 const MANAGED_STORE_ACCESS_KEYS_VERSION: &str = "040_access_keys";
@@ -382,6 +383,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/application_grants.sql"),
         seed: None,
         structural_validation: access_keys::validate_application_grants_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION,
+        checksum: "fb4c2584cbc4db1d29466ea3631d9d34969b2e86ea48a7362882854de52035a0",
+        sql: include_str!("managed_store/application_client_ids.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_application_client_ids_structure,
     },
 ];
 
