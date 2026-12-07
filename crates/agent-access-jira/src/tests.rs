@@ -401,6 +401,10 @@ fn returned_body_validation_has_exact_serialized_caps_and_sanitized_failures() {
         comment_error.message,
         "Jira comment response body was invalid"
     );
+    assert_eq!(
+        comment_error.internal_diagnostic_code,
+        Some("jira_comment_adf_size_limit")
+    );
 
     comment.body = None;
     validate_returned_comment_body(&comment, 0).unwrap();
@@ -409,6 +413,10 @@ fn returned_body_validation_has_exact_serialized_caps_and_sanitized_failures() {
     let malformed = validate_returned_comment_body(&comment, u64::MAX).unwrap_err();
     assert_eq!(malformed.reason_code(), ReasonCode::UpstreamProtocolFailed);
     assert_eq!(malformed.message, "Jira comment response body was invalid");
+    assert_eq!(
+        malformed.internal_diagnostic_code,
+        Some("jira_comment_adf_invalid")
+    );
     assert!(!malformed.message.contains("sentinel"));
 }
 
@@ -5081,6 +5089,137 @@ async fn comment_view_rejects_non_adf_upstream_body() {
 }
 
 #[tokio::test]
+async fn comment_view_preserves_inline_media_from_jira() {
+    let mut backend = StubJiraBackend::default();
+    backend.issues.insert("PROJ-1".to_string(), visible_issue());
+    let mut comment = test_comment("10042");
+    let body = json!({
+        "type": "doc",
+        "version": 1,
+        "content": [{
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "Before attachment."},
+                {"type": "mediaInline", "attrs": {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "collection": "",
+                    "type": "file",
+                    "localId": "22222222-2222-4222-8222-222222222222"
+                }},
+                {"type": "text", "text": "After attachment."}
+            ]
+        }]
+    });
+    comment.body = Some(body.clone());
+    backend
+        .comments
+        .lock()
+        .unwrap()
+        .insert("10042".to_string(), comment);
+    let backend = Arc::new(backend);
+    let provider =
+        JiraProvider::with_backend(jira_config(), ProviderLimits::default(), backend.clone());
+
+    let view = provider
+        .invoke_checked(per_user_invocation(
+            "comment.view",
+            json!({"issue": "PROJ-1", "commentId": "10042"}),
+            vec![],
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(view.result["comment"]["body"], body);
+
+    for (action, target_field) in [
+        ("comment.add", None),
+        ("comment.reply", Some("parentCommentId")),
+        ("comment.update", Some("commentId")),
+    ] {
+        let mut inputs = json!({"issue":"PROJ-1","contentFormat":"adf","content":body});
+        if let Some(field) = target_field {
+            inputs[field] = json!("10042");
+        }
+        let error = provider
+            .invoke_checked(per_user_invocation(action, inputs, vec![]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::BodyMalformed, "{action}");
+    }
+    assert!(backend.added_comments.lock().unwrap().is_empty());
+    assert!(backend.updated_comments.lock().unwrap().is_empty());
+
+    *backend.returned_comment_body.lock().unwrap() = Some(body.clone());
+    let added = provider
+        .invoke_checked(per_user_invocation(
+            "comment.add",
+            json!({"issue":"PROJ-1","contentFormat":"adf","content":adf_text("Submitted comment")}),
+            vec![],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(added.result["comment"]["body"], body);
+}
+
+#[test]
+fn submitted_adf_rejects_response_only_nodes_and_marks() {
+    let decorated_media = |mark| {
+        json!({
+            "type":"mediaSingle","attrs":{"layout":"center"},
+            "content":[{"type":"media","attrs":{"type":"file","id":"synthetic-media","collection":""},"marks":[mark]}]
+        })
+    };
+    for node in [
+        json!({"type":"blockCard","attrs":{"url":"https://example.test/card"}}),
+        decorated_media(
+            json!({"type":"annotation","attrs":{"id":"synthetic-note","annotationType":"inlineComment"}}),
+        ),
+        decorated_media(json!({"type":"border","attrs":{"color":"#091e42","size":2}})),
+    ] {
+        let body = json!({"type":"doc","version":1,"content":[node]});
+        let error = validate_submitted_adf_body(&body).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::BodyMalformed);
+
+        let mut comment = test_comment("10042");
+        comment.body = Some(body);
+        validate_returned_comment_body(&comment, u64::MAX).unwrap();
+    }
+}
+
+#[test]
+fn jira_comment_response_diagnostics_categorize_unsupported_and_malformed_adf() {
+    let mut comment = test_comment("10042");
+    for (node, diagnostic) in [
+        (
+            json!({"type":"synthetic-unknown-node","attrs":{"data":"sentinel"}}),
+            "jira_comment_adf_unsupported_node",
+        ),
+        (
+            json!({"type":"mediaInline","marks":[{"type":"synthetic-unknown-mark","attrs":{"data":"sentinel"}}]}),
+            "jira_comment_adf_unsupported_mark",
+        ),
+        (
+            json!({"type":"text","text":"sentinel","marks":[{"type":"border"}]}),
+            "jira_comment_adf_unsupported_mark",
+        ),
+        (
+            json!({"type":"mediaInline","attrs":["sentinel"]}),
+            "jira_comment_adf_invalid",
+        ),
+    ] {
+        comment.body = Some(json!({
+            "type":"doc","version":1,"content":[{"type":"paragraph","content":[node]}]
+        }));
+        let error = validate_returned_comment_body(&comment, u64::MAX).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+        assert_eq!(error.message, "Jira comment response body was invalid");
+        assert_eq!(error.internal_diagnostic_code, Some(diagnostic));
+        assert!(error.audit.is_none());
+        assert!(error.result.is_none());
+    }
+}
+
+#[tokio::test]
 async fn comment_view_rejects_oversize_upstream_body_as_sanitized_502() {
     let sentinel = "returned-comment-view-sentinel".repeat(16);
     let mut backend = StubJiraBackend::default();
@@ -9217,7 +9356,7 @@ fn normalized_jira_content_contract_is_canonical_and_bounded() {
     )
     .unwrap()
     .0;
-    validate_adf_body(&table).unwrap();
+    validate_submitted_adf_body(&table).unwrap();
     assert_eq!(table["content"][0]["type"], "table");
     assert_eq!(table["content"][0]["content"][0]["type"], "tableRow");
     assert_eq!(
@@ -9546,14 +9685,30 @@ fn jira_descriptor_audits_targets_searches_and_create_summaries_only() {
 }
 
 #[test]
-fn native_adf_validation_has_a_depth_bound() {
+fn native_adf_validation_bounds_depth_and_node_count() {
     let mut node = json!({"type":"text","text":"leaf"});
     for _ in 0..130 {
         node = json!({"type":"paragraph","content":[node]});
     }
-    let body = json!({"type":"doc","version":1,"content":[node]});
-    let error = validate_adf_body(&body).unwrap_err();
-    assert_eq!(error.reason_code(), ReasonCode::BodyMalformed);
+    for body in [
+        json!({"type":"doc","version":1,"content":[node]}),
+        json!({
+            "type":"doc","version":1,"content":[{
+                "type":"paragraph","content":vec![json!({"type":"hardBreak"}); 100_000]
+            }]
+        }),
+    ] {
+        let error = validate_submitted_adf_body(&body).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::BodyMalformed);
+        let mut comment = test_comment("10042");
+        comment.body = Some(body);
+        let error = validate_returned_comment_body(&comment, u64::MAX).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+        assert_eq!(
+            error.internal_diagnostic_code,
+            Some("jira_comment_adf_complexity_limit")
+        );
+    }
 }
 
 fn jira_config_with_search_cap(max_results: u32) -> JiraProviderConfig {

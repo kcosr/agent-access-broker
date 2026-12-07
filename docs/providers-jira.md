@@ -656,13 +656,15 @@ and safe links. Only absolute `http`/`https` links with a host and no user
 information, plus `mailto`, remain active. Unknown containers preserve safe
 textual descendants, unknown leaves emit `[unsupported content]`, and media
 fallbacks never disclose internal IDs. Plain text uses the same structural
-traversal without Markdown markers. Conversion is offline, preserves source
-order, never fetches linked content, and never truncates a body.
+traversal without Markdown markers. After source validation, conversion runs
+offline over the complete document in source order. Media and card rendering
+uses the attributes already present in the document.
 
 Every declared ADF field is structurally validated and bounded by
 `providers.jira.content.max_body_bytes`, including exact ADF output. Malformed
 custom ADF is withheld as described under [custom fields](#custom-fields);
-malformed descriptions or comments fail the request. Complexity and byte
+malformed descriptions and comments fail the request. Comment responses also
+require supported nodes and marks. Complexity and byte
 exhaustion fail the entire result as sanitized `upstream_protocol_failed`/502.
 No failed selection or conversion triggers fallback. The separate
 [comment-page byte budget](#comment-pagination-and-limits) selects complete
@@ -2019,10 +2021,10 @@ authorization and re-confirms the issue during invocation.
   or email-like user fields. Use `comment.view` for a selected individual body.
 - `comment.view` fetches one comment through the scoped
   `issue/{key}/comment/{id}` path and validates that Jira returned the requested
-  numeric comment id. Its native ADF body is structurally validated and
-  bounded by `providers.jira.content.max_body_bytes` before producing the selected
-  `{format,value}` representation; overflow or malformed upstream ADF returns the fixed sanitized
-  `upstream_protocol_failed`/502.
+  numeric comment id. The native body must satisfy the comment response ADF
+  allowlist, structural checks, and `providers.jira.content.max_body_bytes`
+  before producing the selected `{format,value}` representation. Unsupported
+  content, malformed ADF and exceeded limits return `upstream_protocol_failed`/502.
 - `comment.reply` fetches the requested parent through the scoped issue-comment
   path. If the requested parent is already a reply, the broker resolves the
   top-level thread root and creates the new reply under that root, matching the
@@ -2075,6 +2077,21 @@ same ADF, Markdown, or text body representations as individual comment reads. Re
 parent can be on another page. Metadata listing followed by `comment.view`
 remains useful for selecting individual comments in any order.
 
+Submitted ADF accepts `blockquote`, `bulletList`, `codeBlock`, `date`,
+`decisionItem`, `decisionList`, `doc`, `emoji`, `expand`, `hardBreak`,
+`heading`, `inlineCard`, `listItem`, `media`, `mediaGroup`, `mediaSingle`,
+`mention`, `nestedExpand`, `orderedList`, `panel`, `paragraph`, `rule`,
+`status`, `table`, `tableCell`, `tableHeader`, `tableRow`, `taskItem`,
+`taskList` and `text`. It accepts `backgroundColor`, `breakout`, `code`, `em`,
+`link`, `strike`, `strong`, `subsup`, `textColor` and `underline` marks.
+
+Comment responses accept those types plus `mediaInline`, `blockCard`, and
+`border` and `annotation` marks on `media` and `mediaInline`. Native ADF
+preserves their attributes and marks. Markdown and text preserve surrounding
+text and render media as `[attachment]` or `[attachment: <alt>]`. A block card
+with a safe URL renders as a Markdown link or a plain text URL. Other cards
+render as `[card]`.
+
 The flags preserve existing read authority. `issue.view` with comments also
 requires `comment.list` and `comment.view` on the resolved project, each with
 an ordinary winning grant in the issue read's credential mode. A body-enabled
@@ -2087,6 +2104,27 @@ credential. A missing proof denies the requested inclusion before provider
 content reads, although host scope-resolution lookup may already have occurred.
 Without an inclusion flag, the ordinary issue or metadata-list read does not
 require the companion permissions. See [companion reads](provider-sdk.md#companion-reads).
+
+### Diagnosing rejected comment bodies
+
+Comment response validation returns `upstream_protocol_failed`/502 with
+`Jira comment response body was invalid`. Renderer preflight for a comment
+page with bodies can return the same reason with
+`Jira comment page response was invalid`. This applies to `comment.list` with
+`includeBodies` and `issue.view` with `includeComments`. The correlated
+`invoke_completed` log can carry a static `diagnosticCode`.
+
+| Diagnostic code | Check |
+| --- | --- |
+| `jira_comment_adf_invalid` | The document or a node or mark has an invalid shape. |
+| `jira_comment_adf_unsupported_node` | A node type is outside the comment response allowlist. |
+| `jira_comment_adf_unsupported_mark` | A mark type is outside the allowlist for its node. |
+| `jira_comment_adf_complexity_limit` | The document exceeds a depth, node, or work limit, including shared render limits on comment pages. |
+| `jira_comment_adf_size_limit` | The serialized ADF body or its page render preflight exceeds the per-body byte limit. |
+
+The log records the check category without response text, attributes, or the
+upstream node or mark name. The API response and audit record carry the
+ordinary sanitized reason.
 
 ### Comment pagination and limits
 
