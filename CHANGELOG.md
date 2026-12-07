@@ -1005,6 +1005,7 @@ All notable changes to this project are documented in this file.
 - Jira comment reads preserve ADF with inline attachments, block cards,
   and documented media marks. Markdown and text show inline
   attachments as placeholders. See [Jira comment bodies](docs/providers-jira.md#reading-comment-bodies).
+  ([#148](https://github.com/kcosr/agent-access-broker/pull/148))
 
 - GitLab merge request comments, discussions, and drafts load when GitLab omits
   line codes from multiline positions. Results preserve the range and omit
