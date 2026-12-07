@@ -113,7 +113,7 @@
         "oldLine": {"type": "integer"},
         "newLine": {"type": "integer"}
       },
-      "required": ["lineCode", "type"]
+      "required": ["type"]
     },
     "position": {
       "type": "object",

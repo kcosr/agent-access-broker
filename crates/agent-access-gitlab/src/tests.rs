@@ -2800,8 +2800,9 @@ fn discussion_parser_preserves_exact_diff_association_and_suggestions() {
             .as_ref()
             .unwrap()
             .end
-            .line_code,
-        "abc_32_35"
+            .line_code
+            .as_deref(),
+        Some("abc_32_35")
     );
     assert!(note.suggestions[0].applicable);
     let normalized = serde_json::to_value(note).unwrap();
@@ -2815,6 +2816,13 @@ fn discussion_parser_preserves_exact_diff_association_and_suggestions() {
         "position": { "position_type": "text" }
     }));
     assert!(matches!(malformed, Err(GitlabBackendError::Protocol(_))));
+
+    let mut malformed = positioned_note_json(false);
+    malformed["position"]["line_range"]["start"]["line_code"] = json!(123);
+    assert!(matches!(
+        note_from_value(malformed),
+        Err(GitlabBackendError::Protocol(_))
+    ));
 
     let image = note_from_value(json!({
         "id": 903,
@@ -5332,11 +5340,11 @@ fn multiline_patch_resolution_builds_native_anchor_types_and_line_codes() {
     assert_eq!(resolved.end.old_line, None);
     assert_eq!(
         resolved.start.line_code,
-        format!("{}_39_40", sha1_hex(b"src/lib.rs"))
+        Some(format!("{}_39_40", sha1_hex(b"src/lib.rs")))
     );
     assert_eq!(
         resolved.end.line_code,
-        format!("{}_41_41", sha1_hex(b"src/lib.rs"))
+        Some(format!("{}_41_41", sha1_hex(b"src/lib.rs")))
     );
 }
 
@@ -5390,7 +5398,7 @@ fn public_multiline_renamed_file_capture_matches_literal_gitlab_positions() {
         y: None,
     };
     assert_eq!(
-        diff_position_body(&expected),
+        diff_position_body(&expected).unwrap(),
         capture["derivedRequestPosition"]
     );
     let observed = optional_diff_position(&json!({
@@ -5475,16 +5483,16 @@ fn gitlab_like_patch_line_codes_use_running_counters_not_nullable_display_lines(
         .iter()
         .map(|line| patch_line_range_point(line, &hash))
         .collect::<Vec<_>>();
-    assert_eq!(points[0].line_code, format!("{hash}_31_34"));
+    assert_eq!(points[0].line_code, Some(format!("{hash}_31_34")));
     assert_eq!(
         (points[0].old_line, points[0].new_line),
         (Some(31), Some(34))
     );
-    assert_eq!(points[1].line_code, format!("{hash}_32_35"));
+    assert_eq!(points[1].line_code, Some(format!("{hash}_32_35")));
     assert_eq!((points[1].old_line, points[1].new_line), (Some(32), None));
-    assert_eq!(points[2].line_code, format!("{hash}_33_35"));
+    assert_eq!(points[2].line_code, Some(format!("{hash}_33_35")));
     assert_eq!((points[2].old_line, points[2].new_line), (None, Some(35)));
-    assert_eq!(points[3].line_code, format!("{hash}_33_36"));
+    assert_eq!(points[3].line_code, Some(format!("{hash}_33_36")));
     assert_eq!(
         (points[3].old_line, points[3].new_line),
         (Some(33), Some(36))
@@ -6775,13 +6783,13 @@ fn published_note_position_matching_ignores_only_multiline_anchor_serialization(
     expected.new_line = Some(36);
     expected.line_range = Some(GitlabLineRange {
         start: GitlabLineRangePoint {
-            line_code: "old-anchor".to_string(),
+            line_code: Some("old-anchor".to_string()),
             line_type: Some("old".to_string()),
             old_line: Some(31),
             new_line: Some(34),
         },
         end: GitlabLineRangePoint {
-            line_code: "new-anchor".to_string(),
+            line_code: Some("new-anchor".to_string()),
             line_type: Some("new".to_string()),
             old_line: Some(33),
             new_line: Some(36),
@@ -6789,9 +6797,9 @@ fn published_note_position_matching_ignores_only_multiline_anchor_serialization(
     });
     let mut observed = expected.clone();
     let range = observed.line_range.as_mut().unwrap();
-    range.start.line_code = "different-anchor".to_string();
+    range.start.line_code = None;
     range.start.line_type = None;
-    range.end.line_code = "another-anchor".to_string();
+    range.end.line_code = Some("another-anchor".to_string());
     range.end.line_type = Some("old".to_string());
     assert!(semantic_gitlab_position_matches(
         Some(&observed),
@@ -7036,7 +7044,7 @@ fn draft_page_token_and_integer_image_schemas_are_bounded_and_numeric() {
         x: input.x,
         y: input.y,
     };
-    let body = diff_position_body(&expected);
+    let body = diff_position_body(&expected).unwrap();
     assert_eq!(body["x"], 12);
     assert_eq!(body["y"], 24);
     assert!(position_matches_input(Some(&expected), &expected, &input));
@@ -8925,6 +8933,14 @@ fn positioned_note_json(applied: bool) -> Value {
 async fn full_and_summary_collections_conform_to_their_result_schemas() {
     let server = MockServer::start().await;
     serve_merge_request_reads(&server).await;
+    let mut positioned_note = positioned_note_json(false);
+    let range = &mut positioned_note["position"]["line_range"];
+    range["start"].as_object_mut().unwrap().remove("line_code");
+    range["end"]["line_code"] = Value::Null;
+    let expected_range = json!({
+        "start": { "type": "new", "newLine": 11 },
+        "end": { "type": null, "oldLine": 12, "newLine": 12 }
+    });
     serve_get(
         &server,
         "/api/v4/projects/42/issues/7",
@@ -8940,17 +8956,14 @@ async fn full_and_summary_collections_conform_to_their_result_schemas() {
     serve_get(
         &server,
         "/api/v4/projects/42/merge_requests/5/notes",
-        json!([
-            positioned_note_json(false),
-            note_json(902, "plain", "MergeRequest", 5)
-        ]),
+        json!([positioned_note, note_json(902, "plain", "MergeRequest", 5)]),
     )
     .await;
     serve_get(
         &server,
         "/api/v4/projects/42/merge_requests/5/discussions",
         json!([
-            { "id": "d1", "individual_note": false, "notes": [positioned_note_json(false)] },
+            { "id": "d1", "individual_note": false, "notes": [positioned_note] },
             { "id": "d2", "notes": [note_json(902, "plain", "MergeRequest", 5)] }
         ]),
     )
@@ -8996,6 +9009,18 @@ async fn full_and_summary_collections_conform_to_their_result_schemas() {
             assert!(result["nextPageToken"].is_null(), "{action}");
             let items = result[key].as_array().unwrap();
             assert!(!items.is_empty(), "{action}");
+            match action {
+                "merge_request.note.list" => {
+                    assert_eq!(items[0]["position"]["lineRange"], expected_range);
+                }
+                "merge_request.discussion.list" => {
+                    assert_eq!(
+                        items[0]["notes"][0]["position"]["lineRange"],
+                        expected_range
+                    );
+                }
+                _ => {}
+            }
             for item in items {
                 let notes = match key {
                     "discussions" => item["notes"].as_array().unwrap().clone(),
@@ -9017,6 +9042,72 @@ async fn full_and_summary_collections_conform_to_their_result_schemas() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn draft_body_update_replays_only_a_complete_multiline_position() {
+    let route = "/api/v4/projects/42/merge_requests/5/draft_notes/11";
+    for missing_endpoint in [None, Some("start"), Some("end")] {
+        let server = MockServer::start().await;
+        serve_merge_request_reads(&server).await;
+        let mut draft = draft_note_json(11, "positioned draft");
+        draft["position"] = positioned_note_json(false)["position"].take();
+        if let Some(endpoint) = missing_endpoint {
+            draft["position"]["line_range"][endpoint]
+                .as_object_mut()
+                .unwrap()
+                .remove("line_code");
+        }
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&draft))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut updated_draft = draft;
+        updated_draft["note"] = json!("updated draft");
+        serve_get(&server, route, updated_draft.clone()).await;
+        Mock::given(method("PUT"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(updated_draft))
+            .expect(u64::from(missing_endpoint.is_none()))
+            .mount(&server)
+            .await;
+
+        let outcome = provider_for_server(&server)
+            .invoke_strict(test_invocation(
+                "merge_request.draft_note.update",
+                json!({
+                    "project": "sip/service", "iid": 5, "draftNoteId": 11,
+                    "content": "updated draft", "contentFormat": "markdown"
+                }),
+            ))
+            .await;
+        if let Some(endpoint) = missing_endpoint {
+            assert_eq!(
+                outcome.unwrap_err().reason_code(),
+                ReasonCode::VersionConflict,
+                "missing {endpoint} line code"
+            );
+        } else {
+            assert_eq!(outcome.unwrap().result["mutationStatus"], "applied");
+            let requests = server.received_requests().await.unwrap();
+            let put = requests
+                .iter()
+                .find(|request| request.method == "PUT")
+                .unwrap();
+            let body: Value = serde_json::from_slice(&put.body).unwrap();
+            assert_eq!(body["note"], "updated draft");
+            assert_eq!(
+                body["position"]["line_range"],
+                json!({
+                    "start": { "line_code": "abc_11_11", "type": "new", "new_line": 11 },
+                    "end": { "line_code": "abc_12_12", "old_line": 12, "new_line": 12 }
+                })
+            );
         }
     }
 }

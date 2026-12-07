@@ -790,6 +790,12 @@ async fn broker_exposes_gitlab_merge_request_review_reads_against_stubbed_backen
     assert_eq!(note["position"]["oldLine"], 31);
     assert_eq!(note["position"]["newLine"], 34);
     assert_eq!(note["position"]["lineRange"]["start"]["type"], "old");
+    assert_eq!(note["position"]["lineRange"]["start"]["newLine"], 34);
+    assert!(
+        note["position"]["lineRange"]["start"]
+            .get("lineCode")
+            .is_none()
+    );
     assert_eq!(note["position"]["lineRange"]["end"]["type"], "new");
     assert_eq!(note["resolvedAt"], "2026-06-05T14:00:00.000Z");
     assert_eq!(note["suggestions"][0]["toContent"], "safe_call()");
@@ -9334,13 +9340,13 @@ fn discussion(id: &str, body: &str, iid: u64) -> GitlabDiscussion {
         new_line: Some(34),
         line_range: Some(agent_access_gitlab::GitlabLineRange {
             start: agent_access_gitlab::GitlabLineRangePoint {
-                line_code: "line-code-31-34".to_string(),
+                line_code: None,
                 line_type: Some("old".to_string()),
                 old_line: Some(31),
                 new_line: Some(34),
             },
             end: agent_access_gitlab::GitlabLineRangePoint {
-                line_code: "line-code-33-36".to_string(),
+                line_code: Some("line-code-33-36".to_string()),
                 line_type: Some("new".to_string()),
                 old_line: Some(33),
                 new_line: Some(36),

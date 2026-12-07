@@ -1120,7 +1120,9 @@ fn assert_diff_position(value: &Value) {
 
 fn assert_line_range_point(value: &Value, label: &str) {
     let point = object_at_value(value, label);
-    assert_nonempty_string(&point["lineCode"], &format!("{label}.lineCode"));
+    if let Some(line_code) = point.get("lineCode") {
+        assert_nonempty_string(line_code, &format!("{label}.lineCode"));
+    }
     assert!(
         matches!(point["type"].as_str(), Some("old" | "new")),
         "{label}.type must be old or new"

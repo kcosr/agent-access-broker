@@ -13355,6 +13355,10 @@ fn require_replayable_draft_position(position: &GitlabDiffPosition) -> Result<()
     if !position.base_sha.as_deref().is_some_and(is_full_commit_sha)
         || !is_full_commit_sha(&position.start_sha)
         || !is_full_commit_sha(&position.head_sha)
+        || position
+            .line_range
+            .as_ref()
+            .is_some_and(|range| range.start.line_code.is_none() || range.end.line_code.is_none())
     {
         return Err(ProviderError::deny(
             ReasonCode::VersionConflict,
@@ -13484,7 +13488,10 @@ fn resolve_patch_coordinate<'a>(
 
 fn patch_line_range_point(line: &ParsedPatchLine, path_hash: &str) -> GitlabLineRangePoint {
     GitlabLineRangePoint {
-        line_code: format!("{path_hash}_{}_{}", line.old_counter, line.new_counter),
+        line_code: Some(format!(
+            "{path_hash}_{}_{}",
+            line.old_counter, line.new_counter
+        )),
         line_type: Some(
             if line.kind == ParsedPatchLineKind::Added {
                 "new"
