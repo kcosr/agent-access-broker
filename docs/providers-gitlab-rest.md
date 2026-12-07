@@ -1106,9 +1106,10 @@ Discussion results preserve every note's `type`, `commitId`, `position`,
 resolver and resolution time, and suggestions. A diff note's `position`
 contains its exact reported base/start/head SHA association, old/new paths,
 old/new lines or line range, and image coordinates where applicable.
-`lineRange` endpoints keep
-GitLab's native line code and side/type. A missing position means a general
-thread. A position is bound to the diff version on which it was created: after
+`lineRange` endpoints keep their reported coordinates and side/type. Each
+endpoint includes `lineCode` when GitLab provides one and omits it when GitLab
+leaves `line_code` absent or null. A missing position means a general thread.
+A position is bound to the diff version on which it was created: after
 a push, an old `headSha` and line remain historical evidence and are not
 silently remapped to current HEAD. Use `merge_request.diff_version.view` to inspect that
 historical snapshot. Malformed present association data fails the whole result
@@ -1184,8 +1185,9 @@ Draft Notes are the current upstream credential owner's unpublished review:
 - `draft_note.update` changes content and/or replaces a positioned draft's
   position, preserving the current content or position when the caller omits
   that field; it cannot assign an independent position to a reply draft. A
-  body-only update whose stored position lacks a complete full-SHA triplet
-  fails with `version_conflict` before the write; retry with
+  body-only update whose stored position lacks a full-SHA triplet or a line
+  code for either multiline endpoint fails with `version_conflict` before
+  writing. Retry with
   `expectedHeadSha` and a replacement position from the current diff;
 - `draft_note.delete` removes one current-owner draft;
 - `draft_note.publish` publishes one draft and, on verified success, returns
@@ -1212,9 +1214,7 @@ draft exists, belongs to another actor, or was otherwise unresolved.
 
 Normalized draft notes use `position` as their only authoritative current
 location. They do not expose GitLab's top-level `line_code`, which GitLab can
-leave stale after a position-only update. Multiline
-`position.lineRange.start.lineCode` and `.end.lineCode` remain native anchor
-components and are not top-level draft locations.
+leave stale after a position-only update.
 
 `merge_request.review.submit` uses the publish-all shape plus required
 `reviewerState = reviewed|requestedChanges`. It requires GitLab 19.2 or newer,

@@ -1211,7 +1211,8 @@ pub struct GitlabLineRange {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitlabLineRangePoint {
-    pub line_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_code: Option<String>,
     #[serde(rename = "type")]
     pub line_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3189,7 +3190,7 @@ impl GitlabBackend for HttpGitlabBackend {
                     "projects/{project_id}/merge_requests/{}/discussions",
                     request.iid
                 ))?,
-                positioned_discussion_create_body(&request),
+                positioned_discussion_create_body(&request)?,
                 credential,
             )
             .await?;
@@ -3264,7 +3265,7 @@ impl GitlabBackend for HttpGitlabBackend {
                     "projects/{project_id}/merge_requests/{}/draft_notes",
                     request.iid
                 ))?,
-                draft_note_create_body(&request),
+                draft_note_create_body(&request)?,
                 credential,
             )
             .await?;
@@ -3284,7 +3285,7 @@ impl GitlabBackend for HttpGitlabBackend {
                     "projects/{project_id}/merge_requests/{}/draft_notes/{}",
                     request.iid, request.draft_note_id
                 ))?,
-                draft_note_update_body(&request),
+                draft_note_update_body(&request)?,
                 credential,
             )
             .await?;
@@ -4477,17 +4478,19 @@ pub(crate) fn note_update_body(body: &str) -> Value {
 
 pub(crate) fn positioned_discussion_create_body(
     request: &GitlabPositionedDiscussionCreateRequest,
-) -> Value {
-    json!({
+) -> Result<Value, GitlabBackendError> {
+    Ok(json!({
         "body": request.body,
-        "position": diff_position_body(&request.position),
-    })
+        "position": diff_position_body(&request.position)?,
+    }))
 }
 
-pub(crate) fn draft_note_create_body(request: &GitlabDraftNoteCreateRequest) -> Value {
+pub(crate) fn draft_note_create_body(
+    request: &GitlabDraftNoteCreateRequest,
+) -> Result<Value, GitlabBackendError> {
     let mut body = serde_json::Map::from_iter([("note".to_string(), json!(request.body))]);
     if let Some(position) = &request.position {
-        body.insert("position".to_string(), diff_position_body(position));
+        body.insert("position".to_string(), diff_position_body(position)?);
     }
     if let Some(discussion_id) = &request.in_reply_to_discussion_id {
         body.insert(
@@ -4498,18 +4501,22 @@ pub(crate) fn draft_note_create_body(request: &GitlabDraftNoteCreateRequest) -> 
     if let Some(resolve_discussion) = request.resolve_discussion {
         body.insert("resolve_discussion".to_string(), json!(resolve_discussion));
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
-pub(crate) fn draft_note_update_body(request: &GitlabDraftNoteUpdateRequest) -> Value {
+pub(crate) fn draft_note_update_body(
+    request: &GitlabDraftNoteUpdateRequest,
+) -> Result<Value, GitlabBackendError> {
     let mut body = serde_json::Map::from_iter([("note".to_string(), json!(request.body))]);
     if let Some(position) = &request.position {
-        body.insert("position".to_string(), diff_position_body(position));
+        body.insert("position".to_string(), diff_position_body(position)?);
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
-pub(crate) fn diff_position_body(position: &GitlabDiffPosition) -> Value {
+pub(crate) fn diff_position_body(
+    position: &GitlabDiffPosition,
+) -> Result<Value, GitlabBackendError> {
     let mut body = serde_json::Map::from_iter([
         ("position_type".to_string(), json!(position.position_type)),
         ("base_sha".to_string(), json!(position.base_sha)),
@@ -4528,8 +4535,8 @@ pub(crate) fn diff_position_body(position: &GitlabDiffPosition) -> Value {
         body.insert(
             "line_range".to_string(),
             json!({
-                "start": line_range_point_body(&line_range.start),
-                "end": line_range_point_body(&line_range.end),
+                "start": line_range_point_body(&line_range.start)?,
+                "end": line_range_point_body(&line_range.end)?,
             }),
         );
     }
@@ -4543,11 +4550,15 @@ pub(crate) fn diff_position_body(position: &GitlabDiffPosition) -> Value {
             body.insert(key.to_string(), json!(value));
         }
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
-pub(crate) fn line_range_point_body(point: &GitlabLineRangePoint) -> Value {
-    let mut body = serde_json::Map::from_iter([("line_code".to_string(), json!(point.line_code))]);
+fn line_range_point_body(point: &GitlabLineRangePoint) -> Result<Value, GitlabBackendError> {
+    let line_code = point.line_code.as_deref().ok_or_else(|| {
+        GitlabBackendError::Protocol("GitLab write position line_code missing".to_string())
+            .unbuilt()
+    })?;
+    let mut body = serde_json::Map::from_iter([("line_code".to_string(), json!(line_code))]);
     if let Some(line_type) = &point.line_type {
         body.insert("type".to_string(), json!(line_type));
     }
@@ -4557,7 +4568,7 @@ pub(crate) fn line_range_point_body(point: &GitlabLineRangePoint) -> Value {
     if let Some(new_line) = point.new_line {
         body.insert("new_line".to_string(), json!(new_line));
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 pub(crate) fn discussion_state_change_body(change: GitlabDiscussionStateChange) -> Value {
@@ -5749,7 +5760,7 @@ pub(crate) fn line_range_point_from_value(
     value: &Value,
 ) -> Result<GitlabLineRangePoint, GitlabBackendError> {
     Ok(GitlabLineRangePoint {
-        line_code: required_string(value, "line_code")?,
+        line_code: optional_string_strict(value, "line_code")?,
         line_type: optional_string_strict(value, "type")?,
         old_line: optional_u64_strict(value, "old_line")?,
         new_line: optional_u64_strict(value, "new_line")?,
