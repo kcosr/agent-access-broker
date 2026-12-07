@@ -1009,6 +1009,10 @@ All notable changes to this project are documented in this file.
   and a replacement position to update it.
   ([#147](https://github.com/kcosr/agent-access-broker/pull/147))
 
+- Broker uses `serde_json` 1.0.157, which addresses RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
+  ([#147](https://github.com/kcosr/agent-access-broker/pull/147))
+
 - Concurrent managed-store initializers wait for a transient SQLite WAL lock
   instead of failing during startup.
   ([#134](https://github.com/kcosr/agent-access-broker/pull/134))
