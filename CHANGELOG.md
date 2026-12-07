@@ -1002,6 +1002,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Jira comment reads preserve ADF with inline attachments, block cards,
+  and documented media marks. Markdown and text show inline
+  attachments as placeholders. See [Jira comment bodies](docs/providers-jira.md#reading-comment-bodies).
+
 - GitLab merge request comments, discussions, and drafts load when GitLab omits
   line codes from multiline positions. Results preserve the range and omit
   `lineCode` on affected endpoints. A body-only update to a multiline draft

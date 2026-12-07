@@ -1051,6 +1051,10 @@ fingerprints, and independent check results. See
 [Jira search diagnostics](providers-jira.md#diagnosing-rejected-search-results)
 for the fields and reproduction collection steps; debug logging is unnecessary.
 
+The `jira_comment_adf_*` codes distinguish invalid comment ADF, unsupported
+nodes or marks, and byte or complexity limits. The log carries a fixed category
+without comment content. See [Jira comment body diagnostics](providers-jira.md#diagnosing-rejected-comment-bodies).
+
 For correlation troubleshooting, start with the `agentRequestId` and
 `brokerRequestId` in the CLI or HTTP response envelope, then search broker JSON
 logs for either ID. Broker-owned upstream Jira, Confluence, GitLab REST, and

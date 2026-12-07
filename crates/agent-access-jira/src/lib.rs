@@ -1035,10 +1035,10 @@ impl JiraProvider {
         let Some(capability) = self.attribution.capability(action) else {
             return Ok(None);
         };
-        validate_adf_body(body)?;
+        validate_submitted_adf_body(body)?;
         let mutation =
             append_adf_attribution(body, capability, &request.correlation().broker_request_id)?;
-        validate_adf_body(body)?;
+        validate_submitted_adf_body(body)?;
         Ok(Some(mutation.audit_value()))
     }
 
@@ -3996,7 +3996,7 @@ fn prepare_jira_content(
                     format!("{action} content must be an object for adf"),
                 ));
             }
-            validate_adf_body(content)?;
+            validate_submitted_adf_body(content)?;
             content.clone()
         }
         "markdown" => markdown_to_adf_bounded(
@@ -4015,7 +4015,7 @@ fn prepare_jira_content(
         .map_err(map_content_write_error)?,
         _ => unreachable!("content format was validated"),
     };
-    validate_adf_body(&body)?;
+    validate_submitted_adf_body(&body)?;
     Ok((
         body,
         ContentWriteAudit {
@@ -4045,7 +4045,7 @@ fn finalize_jira_content(
     max_body_bytes: u64,
     after_attribution: bool,
 ) -> Result<(), ProviderError> {
-    validate_adf_body(body)?;
+    validate_submitted_adf_body(body)?;
     let final_bytes = serialized_body_size(body)?;
     if final_bytes > max_body_bytes {
         let message = if after_attribution {
@@ -6045,20 +6045,18 @@ fn validate_returned_comment_body(
     comment: &JiraComment,
     max_body_bytes: u64,
 ) -> Result<(), ProviderError> {
-    if let Some(body) = &comment.body {
-        validate_adf_body(body).map_err(|_| {
+    let Some(body) = &comment.body else {
+        return Ok(());
+    };
+    validate_adf_document(body, AdfPolicy::CommentResponse)
+        .and_then(|()| enforce_returned_body_size(body, max_body_bytes))
+        .map_err(|error| {
             ProviderError::error(
                 ReasonCode::UpstreamProtocolFailed,
                 "Jira comment response body was invalid",
             )
-        })?;
-        enforce_returned_body_size(
-            body,
-            max_body_bytes,
-            "Jira comment response body was invalid",
-        )?;
-    }
-    Ok(())
+            .with_internal_diagnostic_code(error.comment_diagnostic_code())
+        })
 }
 
 fn verification_mismatch_result(
@@ -6239,11 +6237,12 @@ fn validate_returned_issue_description(
         return Ok(());
     };
     validate_returned_adf_document(description)?;
-    enforce_returned_body_size(
-        description,
-        config.content.max_body_bytes,
-        "Jira issue description response was invalid",
-    )
+    enforce_returned_body_size(description, config.content.max_body_bytes).map_err(|_| {
+        ProviderError::error(
+            ReasonCode::UpstreamProtocolFailed,
+            "Jira issue description response was invalid",
+        )
+    })
 }
 
 fn validate_returned_adf_document(value: &Value) -> Result<(), ProviderError> {
@@ -6259,38 +6258,79 @@ fn validate_returned_adf_document(value: &Value) -> Result<(), ProviderError> {
     ))
 }
 
-fn enforce_returned_body_size(
-    value: &Value,
-    cap: u64,
-    message: &'static str,
-) -> Result<(), ProviderError> {
+fn enforce_returned_body_size(value: &Value, cap: u64) -> Result<(), AdfValidationError> {
     let size = serde_json::to_vec(value)
         .map(|bytes| bytes.len() as u64)
-        .map_err(|_| ProviderError::error(ReasonCode::UpstreamProtocolFailed, message))?;
+        .map_err(|_| AdfValidationError::MalformedStructure)?;
     if size > cap {
-        return Err(ProviderError::error(
-            ReasonCode::UpstreamProtocolFailed,
-            message,
-        ));
+        return Err(AdfValidationError::SizeLimit);
     }
     Ok(())
 }
 
-fn validate_adf_body(value: &Value) -> Result<(), ProviderError> {
+#[derive(Clone, Copy)]
+enum AdfPolicy {
+    Submitted,
+    CommentResponse,
+}
+
+impl AdfPolicy {
+    fn permits_node(self, node_type: &str) -> bool {
+        allowed_submitted_adf_node_types().contains(node_type)
+            || (matches!(self, Self::CommentResponse)
+                && matches!(node_type, "mediaInline" | "blockCard"))
+    }
+
+    fn permits_mark(self, node_type: &str, mark_type: &str) -> bool {
+        allowed_submitted_adf_mark_types().contains(mark_type)
+            || (matches!(self, Self::CommentResponse)
+                && matches!(node_type, "media" | "mediaInline")
+                && matches!(mark_type, "annotation" | "border"))
+    }
+}
+
+enum AdfValidationError {
+    MalformedDocument,
+    MalformedStructure,
+    UnsupportedNode,
+    UnsupportedMark,
+    ComplexityLimit,
+    SizeLimit,
+}
+
+impl AdfValidationError {
+    fn comment_diagnostic_code(self) -> &'static str {
+        match self {
+            Self::MalformedDocument | Self::MalformedStructure => "jira_comment_adf_invalid",
+            Self::UnsupportedNode => "jira_comment_adf_unsupported_node",
+            Self::UnsupportedMark => "jira_comment_adf_unsupported_mark",
+            Self::ComplexityLimit => "jira_comment_adf_complexity_limit",
+            Self::SizeLimit => "jira_comment_adf_size_limit",
+        }
+    }
+}
+
+fn validate_submitted_adf_body(value: &Value) -> Result<(), ProviderError> {
+    validate_adf_document(value, AdfPolicy::Submitted).map_err(|error| {
+        let message = match error {
+            AdfValidationError::MalformedDocument => "ADF body must be a Jira document",
+            _ => "ADF body must be a structurally valid Jira document",
+        };
+        ProviderError::deny(ReasonCode::BodyMalformed, message)
+    })
+}
+
+fn validate_adf_document(value: &Value, policy: AdfPolicy) -> Result<(), AdfValidationError> {
     if value.get("type").and_then(Value::as_str) != Some("doc")
         || value.get("version").and_then(Value::as_u64) != Some(1)
         || !value.get("content").is_some_and(Value::is_array)
     {
-        return Err(ProviderError::deny(
-            ReasonCode::BodyMalformed,
-            "ADF body must be a Jira document",
-        ));
+        return Err(AdfValidationError::MalformedDocument);
     }
-    validate_adf_node(value)?;
-    Ok(())
+    validate_adf_nodes(value, policy)
 }
 
-fn validate_adf_node(value: &Value) -> Result<(), ProviderError> {
+fn validate_adf_nodes(value: &Value, policy: AdfPolicy) -> Result<(), AdfValidationError> {
     const MAX_ADF_DEPTH: usize = 128;
     const MAX_ADF_NODES: usize = 100_000;
     const MAX_ADF_WORK: usize = 1_000_000;
@@ -6300,83 +6340,95 @@ fn validate_adf_node(value: &Value) -> Result<(), ProviderError> {
     let mut work = 0_usize;
     while let Some((node, depth)) = pending.pop() {
         if depth > MAX_ADF_DEPTH {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::ComplexityLimit);
         }
-        nodes_seen = nodes_seen.checked_add(1).ok_or_else(adf_malformed)?;
+        nodes_seen = nodes_seen
+            .checked_add(1)
+            .ok_or(AdfValidationError::ComplexityLimit)?;
         if nodes_seen > MAX_ADF_NODES {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::ComplexityLimit);
         }
         let Some(object) = node.as_object() else {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::MalformedStructure);
         };
-        work = work.checked_add(object.len()).ok_or_else(adf_malformed)?;
+        work = work
+            .checked_add(object.len())
+            .ok_or(AdfValidationError::ComplexityLimit)?;
         if work > MAX_ADF_WORK {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::ComplexityLimit);
         }
         let Some(node_type) = object.get("type").and_then(Value::as_str) else {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::MalformedStructure);
         };
-        if !allowed_adf_node_types().contains(&node_type) {
-            return Err(adf_malformed());
+        if !policy.permits_node(node_type) {
+            return Err(AdfValidationError::UnsupportedNode);
         }
         if node_type == "text" && !object.get("text").is_some_and(Value::is_string) {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::MalformedStructure);
         }
         if let Some(text) = object.get("text")
             && !text.is_string()
         {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::MalformedStructure);
         }
         if let Some(attrs) = object.get("attrs")
             && !attrs.is_object()
         {
-            return Err(adf_malformed());
+            return Err(AdfValidationError::MalformedStructure);
         }
         if let Some(content) = object.get("content") {
             let Some(children) = content.as_array() else {
-                return Err(adf_malformed());
+                return Err(AdfValidationError::MalformedStructure);
             };
-            work = work.checked_add(children.len()).ok_or_else(adf_malformed)?;
+            work = work
+                .checked_add(children.len())
+                .ok_or(AdfValidationError::ComplexityLimit)?;
             if work > MAX_ADF_WORK {
-                return Err(adf_malformed());
+                return Err(AdfValidationError::ComplexityLimit);
             }
             pending.extend(children.iter().rev().map(|child| (child, depth + 1)));
         }
         if let Some(marks) = object.get("marks") {
             let Some(marks) = marks.as_array() else {
-                return Err(adf_malformed());
+                return Err(AdfValidationError::MalformedStructure);
             };
-            work = work.checked_add(marks.len()).ok_or_else(adf_malformed)?;
+            work = work
+                .checked_add(marks.len())
+                .ok_or(AdfValidationError::ComplexityLimit)?;
             if work > MAX_ADF_WORK {
-                return Err(adf_malformed());
+                return Err(AdfValidationError::ComplexityLimit);
             }
             for mark in marks {
-                validate_adf_mark(mark)?;
+                validate_adf_mark(mark, node_type, policy)?;
             }
         }
     }
     Ok(())
 }
 
-fn validate_adf_mark(value: &Value) -> Result<(), ProviderError> {
+fn validate_adf_mark(
+    value: &Value,
+    node_type: &str,
+    policy: AdfPolicy,
+) -> Result<(), AdfValidationError> {
     let Some(object) = value.as_object() else {
-        return Err(adf_malformed());
+        return Err(AdfValidationError::MalformedStructure);
     };
     let Some(mark_type) = object.get("type").and_then(Value::as_str) else {
-        return Err(adf_malformed());
+        return Err(AdfValidationError::MalformedStructure);
     };
-    if !allowed_adf_mark_types().contains(&mark_type) {
-        return Err(adf_malformed());
+    if !policy.permits_mark(node_type, mark_type) {
+        return Err(AdfValidationError::UnsupportedMark);
     }
     if let Some(attrs) = object.get("attrs")
         && !attrs.is_object()
     {
-        return Err(adf_malformed());
+        return Err(AdfValidationError::MalformedStructure);
     }
     Ok(())
 }
 
-fn allowed_adf_node_types() -> &'static BTreeSet<&'static str> {
+fn allowed_submitted_adf_node_types() -> &'static BTreeSet<&'static str> {
     static TYPES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
     TYPES.get_or_init(|| {
         [
@@ -6415,7 +6467,7 @@ fn allowed_adf_node_types() -> &'static BTreeSet<&'static str> {
     })
 }
 
-fn allowed_adf_mark_types() -> &'static BTreeSet<&'static str> {
+fn allowed_submitted_adf_mark_types() -> &'static BTreeSet<&'static str> {
     static TYPES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
     TYPES.get_or_init(|| {
         [
@@ -6432,13 +6484,6 @@ fn allowed_adf_mark_types() -> &'static BTreeSet<&'static str> {
         ]
         .into()
     })
-}
-
-fn adf_malformed() -> ProviderError {
-    ProviderError::deny(
-        ReasonCode::BodyMalformed,
-        "ADF body must be a structurally valid Jira document",
-    )
 }
 
 fn validate_numeric_id(value: &str, label: &str) -> Result<(), ProviderError> {

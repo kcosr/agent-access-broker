@@ -1,5 +1,6 @@
 //! A single, bounded comments page shared by issue inclusion and comment listing.
 use super::*;
+use agent_access_content::ContentRenderError;
 
 pub(super) struct ProjectedCommentPage {
     pub result: Value,
@@ -12,6 +13,21 @@ fn invalid_page() -> ProviderError {
         ReasonCode::UpstreamProtocolFailed,
         "Jira comment page response was invalid",
     )
+}
+
+fn invalid_page_render(error: ContentRenderError) -> ProviderError {
+    let validation = match error {
+        ContentRenderError::MalformedDocument | ContentRenderError::UnsupportedFormat => {
+            AdfValidationError::MalformedStructure
+        }
+        ContentRenderError::NestingLimitExceeded
+        | ContentRenderError::NodeLimitExceeded
+        | ContentRenderError::WorkLimitExceeded => AdfValidationError::ComplexityLimit,
+        ContentRenderError::SourceTooLarge { .. } | ContentRenderError::OutputTooLarge { .. } => {
+            AdfValidationError::SizeLimit
+        }
+    };
+    invalid_page().with_internal_diagnostic_code(validation.comment_diagnostic_code())
 }
 
 pub(super) fn project(
@@ -64,7 +80,7 @@ pub(super) fn project(
                     config.content.max_body_bytes,
                     &mut RenderBudget::default(),
                 )
-                .map_err(|_| invalid_page())?;
+                .map_err(invalid_page_render)?;
                 serde_json::to_vec(body).map_err(|_| invalid_page())?.len() as u64
             } else {
                 0
@@ -92,7 +108,7 @@ pub(super) fn project(
                 // This budget may already contain the issue description and custom
                 // fields. Native output must honor the same combined complexity cap.
                 validate_adf_bounded_with_budget(body, config.content.max_body_bytes, budget)
-                    .map_err(|_| invalid_page())?;
+                    .map_err(invalid_page_render)?;
             }
             comments.push(comment_result(comment));
         } else {

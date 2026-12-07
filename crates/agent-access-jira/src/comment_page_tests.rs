@@ -328,26 +328,34 @@ fn comment_body_pages_reject_bad_native_structure_but_metadata_remains_tolerant(
 fn comment_bodies_consume_the_shared_issue_rich_content_budget() {
     let upstream = page(2, 0, Some(2));
     let mut budget = RenderBudget::with_limits(5, 1_000_000);
-    assert!(
-        comment_pages::project(
-            &upstream,
-            &page_inputs(0, true),
-            &jira_config(),
-            &mut budget
-        )
-        .is_err()
+    let error = comment_pages::project(
+        &upstream,
+        &page_inputs(0, true),
+        &jira_config(),
+        &mut budget,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.internal_diagnostic_code,
+        Some("jira_comment_adf_complexity_limit")
     );
     // A description already consumed the same budget before comment projection.
     let mut budget = RenderBudget::with_limits(5, 1_000_000);
     validate_adf_bounded_with_budget(&adf_text("issue description"), 1024, &mut budget).unwrap();
-    assert!(
-        comment_pages::project(
-            &page(1, 0, Some(1)),
-            &page_inputs(0, true),
-            &jira_config(),
-            &mut budget
-        )
-        .is_err()
+    let error = comment_pages::project(
+        &page(1, 0, Some(1)),
+        &page_inputs(0, true),
+        &jira_config(),
+        &mut budget,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+    assert_eq!(error.message, "Jira comment page response was invalid");
+    assert_eq!(
+        error.internal_diagnostic_code,
+        Some("jira_comment_adf_complexity_limit")
     );
 }
 

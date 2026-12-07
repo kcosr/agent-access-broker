@@ -188,6 +188,132 @@ fn tool<'a>(listing: &'a Value, action: &str) -> &'a Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_media_survives_exact_and_collected_comment_reads() {
+    let server = MockServer::start().await;
+    mount(&server).await;
+    let body = json!({
+        "type": "doc",
+        "version": 1,
+        "content": [{
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": "Before attachment. "},
+                {
+                    "type": "mediaInline",
+                    "attrs": {
+                        "id": "11111111-1111-4111-8111-111111111111",
+                        "collection": "",
+                        "type": "file",
+                        "localId": "22222222-2222-4222-8222-222222222222"
+                    },
+                    "marks": [
+                        {"type": "border", "attrs": {"color": "#091e42", "size": 2}},
+                        {"type": "annotation", "attrs": {"id": "synthetic-note", "annotationType": "inlineComment"}}
+                    ]
+                },
+                {"type": "text", "text": " After attachment."}
+            ]
+        }, {"type": "blockCard", "attrs": {"url": "https://example.test/card"}}]
+    });
+    let mut media_comment = comment(0);
+    media_comment["body"] = body.clone();
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/PROJ-1/comment/10000")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&media_comment))
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/PROJ-1/comment")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "startAt":0, "maxResults":20, "total":2, "comments":[media_comment, comment(1)]
+        })))
+        .with_priority(1)
+        .expect(6)
+        .mount(&server)
+        .await;
+    let broker = start(&server, READ_ACTIONS, None).await;
+    let base = broker.public_url();
+    let client = reqwest::Client::new();
+
+    for (action, inputs, comment_path) in [
+        (
+            "comment.view",
+            json!({"issue":"PROJ-1","commentId":"10000"}),
+            "/comment",
+        ),
+        (
+            "comment.list",
+            json!({"issue":"PROJ-1","includeBodies":true}),
+            "/comments/0",
+        ),
+        (
+            "issue.view",
+            json!({"issue":"PROJ-1","includeComments":true}),
+            "/commentPage/comments/0",
+        ),
+    ] {
+        for (format, expected) in [
+            ("adf", body.clone()),
+            (
+                "markdown",
+                json!(concat!(
+                    r"Before attachment\. [attachment] After attachment\.",
+                    "\n\n[card](https://example.test/card)"
+                )),
+            ),
+            (
+                "text",
+                json!(
+                    "Before attachment. [attachment] After attachment.\n\nhttps://example.test/card"
+                ),
+            ),
+        ] {
+            let response = client
+                .post(format!("{base}/v1/invoke/jira/{action}"))
+                .bearer_auth("agent-token")
+                .header(
+                    REQUEST_ID_HEADER,
+                    format!("jira-adf-{}-{format}", action.replace('.', "-")),
+                )
+                .json(&json!({"inputs": inputs, "outputContentFormat": format}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let result: Value = response.json().await.unwrap();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::OK,
+                "{action} {format}: {}",
+                result["reasonCode"]
+            );
+            let comment = result["result"].pointer(comment_path).unwrap();
+            assert_eq!(comment["commentId"], "10000", "{action} {format}");
+            assert_eq!(
+                comment["body"],
+                json!({"format":format,"value":expected}),
+                "{action} {format}"
+            );
+        }
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    for request in requests {
+        let route = request.url.path().strip_prefix(API).unwrap();
+        assert_eq!(request.method, "GET");
+        assert!(
+            matches!(
+                route,
+                "/issue/PROJ-1" | "/issue/PROJ-1/comment" | "/issue/PROJ-1/comment/10000"
+            ),
+            "unexpected upstream request: {route}"
+        );
+    }
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_comment_pages_accept_zero_upstream_maximum_across_read_modes() {
     let server = MockServer::start().await;
     mount(&server).await;
