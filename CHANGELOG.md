@@ -1007,6 +1007,7 @@ All notable changes to this project are documented in this file.
   `lineCode` on affected endpoints. A body-only update to a multiline draft
   with a missing line code returns `version_conflict`. Supply `expectedHeadSha`
   and a replacement position to update it.
+  ([#147](https://github.com/kcosr/agent-access-broker/pull/147))
 
 - Concurrent managed-store initializers wait for a transient SQLite WAL lock
   instead of failing during startup.
