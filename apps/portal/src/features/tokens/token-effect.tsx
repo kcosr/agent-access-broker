@@ -1,8 +1,8 @@
 import { Badge, Button, Checkbox } from "../../workbench";
 
 /** Only the stored Boolean or explicit draft choice describes a token's ceiling. */
-export function TokenEffect({ readOnly, quiet = false }: { readOnly: unknown; quiet?: boolean }) {
-  if (readOnly === false) return <Badge tone="warning" icon="pencil" title="May use granted write actions">Write-capable</Badge>;
+export function TokenEffect({ readOnly, quiet = false, compact = false }: { readOnly: unknown; quiet?: boolean; compact?: boolean }) {
+  if (readOnly === false) return <Badge tone="warning" icon="pencil" title={compact ? "Write-capable: may use granted write actions" : "May use granted write actions"}>{compact ? <span className="wb-sr-only">Write-capable</span> : "Write-capable"}</Badge>;
   if (!quiet) return null;
   return <span className="wb-muted">{readOnly === true ? "Read-only" : "Restriction unavailable"}</span>;
 }
