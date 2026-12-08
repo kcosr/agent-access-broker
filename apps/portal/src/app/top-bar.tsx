@@ -1,6 +1,8 @@
 import { canViewAdmin, canUseSelfService } from "../lib/capabilities";
-// The portal top bar: brand, space switch, the space's tabs, search, status,
-// theme, System, and the account menu.
+// The portal frame. Wide: a top bar with the brand, space switch, the space's
+// tabs, search, status, theme, System, and the account menu. Narrow (phones):
+// a bar with the brand, the section, search and the account menu, and a menu
+// with the space switch, the space's sections, status, theme and System.
 import type { ReactNode } from "react";
 import { useNavigate } from "react-router";
 import {
@@ -12,7 +14,11 @@ import {
   NavTab,
   NavTabs,
   SegLinks,
+  SidebarFoot,
+  SidebarItem,
+  SidebarNav,
   SidebarToggle,
+  SidebarTop,
   Spacer,
   ThemeMenu,
   TopBar,
@@ -29,76 +35,184 @@ import { useActiveRoute, useSelfSubject } from "./active-route";
 import { usePalette } from "./palette";
 import { ROUTE } from "./paths";
 import { useSession } from "./session";
-import { hasAdminSpace, landingPath, spaceTabs, type SpaceKey } from "./spaces";
+import { ADMIN_TABS, KEYS_TAB, SELF_TABS, hasAdminSpace, landingPath, spaceTabs, type SpaceKey, type TabKey } from "./spaces";
 import { usePortalTheme } from "./theme";
 
 const SIDEBAR_KEY = "aab.portal.sidebar-width";
+/** Below this width the narrow bar and its menu replace the top bar. */
+const NARROW = "(max-width: 900px)";
 
-/** A portal page: the app frame with the top bar, an optional sidebar, and an optional drawer. */
+/**
+ * A portal page: the app frame with the top bar, an optional sidebar, and an
+ * optional drawer. While the password-change lock is on, the frame keeps the
+ * minimal top bar at every width.
+ */
 export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode; drawer?: ReactNode; children: ReactNode }) {
+  const nav = usePortalNav();
   return (
-    <AppShell topBar={<PortalTopBar />} sidebar={sidebar} sidebarStorageKey={SIDEBAR_KEY} drawer={drawer}>
+    <AppShell
+      topBar={<PortalTopBar nav={nav} />}
+      sidebar={sidebar}
+      sidebarStorageKey={SIDEBAR_KEY}
+      drawer={drawer}
+      narrow={nav.locked ? undefined : NARROW}
+      narrowMenu="sheet"
+      narrowBar={<PortalNarrowBar nav={nav} />}
+      narrowNav={<PortalNarrowNav nav={nav} />}
+    >
       {children}
     </AppShell>
   );
 }
 
-/** Admin | My access: navigation links with the segmented look. */
-function SpaceSwitch({ space, landing }: { space: SpaceKey; landing: string }) {
-  return (
-    <SegLinks
-      label="Space"
-      size="sm"
-      items={[
-        { href: ROUTE.policies, label: "Admin", current: space === "admin" },
-        { href: landing, label: "My access", current: space === "self" }
-      ]}
-    />
-  );
-}
+type PortalNav = ReturnType<typeof usePortalNav>;
 
-export function PortalTopBar() {
+/** What the top bar and the narrow menu show: the space, its tabs, and the space switch. */
+function usePortalNav() {
   const { session } = useSession();
   const route = useActiveRoute();
-  const { mode, setMode } = usePortalTheme();
-  const { openPalette } = usePalette();
   const locked = Boolean(session.passwordChangeRequired);
   const space: SpaceKey = route?.space ?? (hasAdminSpace(session) ? "admin" : "self");
   const keys = useOwnAccessKeysNav(!locked);
   const tabs = locked ? [] : spaceTabs(space, session, keys);
   const attention = useCredentialAttention(!locked && space === "self" && canUseSelfService(session));
+  return {
+    session,
+    locked,
+    space,
+    tab: route?.tab,
+    tabs,
+    attention,
+    spaceSwitch: !locked && hasAdminSpace(session) && (canUseSelfService(session) || keys),
+    selfLanding: canUseSelfService(session) ? ROUTE.access : ROUTE.keys,
+    auditor: !locked && space === "admin" && session.role === "auditor",
+    system: !locked && canViewAdmin(session)
+  };
+}
+
+/** The Credentials attention count, for a NavTab or a SidebarItem. */
+function attentionCount(nav: PortalNav, key: TabKey) {
+  return key === "credentials" && nav.attention > 0 ? nav.attention : undefined;
+}
+
+/** Admin | My access: navigation links with the segmented look. */
+function SpaceSwitch({ nav, full = false }: { nav: PortalNav; full?: boolean }) {
+  return (
+    <SegLinks
+      label="Space"
+      size="sm"
+      full={full}
+      items={[
+        { href: ROUTE.policies, label: "Admin", current: nav.space === "admin" },
+        { href: nav.selfLanding, label: "My access", current: nav.space === "self" }
+      ]}
+    />
+  );
+}
+
+function SystemLink({ nav }: { nav: PortalNav }) {
+  return <IconButton href={ROUTE.system} icon="gear" label="System" aria-current={nav.tab === "system" ? "page" : undefined} />;
+}
+
+function AuditorBadge() {
+  return <Badge variant="outline">Auditor · read-only</Badge>;
+}
+
+function PortalTopBar({ nav }: { nav: PortalNav }) {
+  const { mode, setMode } = usePortalTheme();
+  const { openPalette } = usePalette();
   return (
     <TopBar>
       <SidebarToggle />
-      <Brand name="Agent Access Broker" icon="shield" href={landingPath(session)} />
-      {!locked && hasAdminSpace(session) && (canUseSelfService(session) || keys) ? <SpaceSwitch space={space} landing={canUseSelfService(session) ? ROUTE.access : ROUTE.keys} /> : null}
-      {tabs.length ? (
-        <NavTabs label={space === "admin" ? "Admin" : "My access"}>
-          {tabs.map((tab) => (
-            <NavTab
-              key={tab.key}
-              href={tab.href}
-              icon={tab.icon}
-              current={route?.tab === tab.key}
-              {...(tab.key === "credentials" && attention > 0
-                ? { count: attention, countTone: "warning" as const, countLabel: `${attention} ${attention === 1 ? "credential needs" : "credentials need"} attention` }
-                : {})}
-            >
-              {tab.label}
-            </NavTab>
-          ))}
+      <Brand name="Agent Access Broker" icon="shield" href={landingPath(nav.session)} />
+      {nav.spaceSwitch ? <SpaceSwitch nav={nav} /> : null}
+      {nav.tabs.length ? (
+        <NavTabs label={nav.space === "admin" ? "Admin" : "My access"}>
+          {nav.tabs.map((tab) => {
+            const count = attentionCount(nav, tab.key);
+            return (
+              <NavTab
+                key={tab.key}
+                href={tab.href}
+                icon={tab.icon}
+                current={nav.tab === tab.key}
+                {...(count
+                  ? { count, countTone: "warning" as const, countLabel: `${count} ${count === 1 ? "credential needs" : "credentials need"} attention` }
+                  : {})}
+              >
+                {tab.label}
+              </NavTab>
+            );
+          })}
         </NavTabs>
       ) : null}
-      {!locked && space === "admin" && session.role === "auditor" ? <Badge variant="outline">Auditor · read-only</Badge> : null}
+      {nav.auditor ? <AuditorBadge /> : null}
       <Spacer />
-      {!locked ? <TopSearch onClick={openPalette} placeholder="Search or jump to…" /> : null}
-      {!locked ? <RuntimeStatus /> : null}
+      {!nav.locked ? <TopSearch onClick={openPalette} placeholder="Search or jump to…" /> : null}
+      {!nav.locked ? <RuntimeStatus /> : null}
       <ThemeMenu mode={mode} onChange={setMode} />
-      {!locked && canViewAdmin(session) ? (
-        <IconButton href={ROUTE.system} icon="gear" label="System" aria-current={route?.tab === "system" ? "page" : undefined} />
-      ) : null}
+      {nav.system ? <SystemLink nav={nav} /> : null}
       <AccountMenu />
     </TopBar>
+  );
+}
+
+/** The current section's name, for the narrow bar. */
+function sectionTitle(tab: TabKey | undefined) {
+  if (tab === "account") return "Account";
+  if (tab === "system") return "System";
+  return [...SELF_TABS, KEYS_TAB, ...ADMIN_TABS].find((item) => item.key === tab)?.label ?? "Agent Access Broker";
+}
+
+/** The narrow bar after Menu: the brand's mark, the section, search, and the account menu. */
+function PortalNarrowBar({ nav }: { nav: PortalNav }) {
+  const { openPalette } = usePalette();
+  return (
+    <>
+      <Brand name="Agent Access Broker" icon="shield" href={landingPath(nav.session)} />
+      <b className="wb-truncate">{sectionTitle(nav.tab)}</b>
+      <Spacer />
+      <TopSearch onClick={openPalette} placeholder="Search or jump to…" />
+      <AccountMenu />
+    </>
+  );
+}
+
+/** The narrow menu's navigation: the space switch, the space's sections, then status, theme, System and the auditor badge. */
+function PortalNarrowNav({ nav }: { nav: PortalNav }) {
+  const { mode, setMode } = usePortalTheme();
+  return (
+    <>
+      {nav.spaceSwitch ? (
+        <SidebarTop>
+          <SpaceSwitch nav={nav} full />
+        </SidebarTop>
+      ) : null}
+      {nav.tabs.length ? (
+        <SidebarNav label={nav.space === "admin" ? "Admin" : "My access"}>
+          {nav.tabs.map((tab) => {
+            const count = attentionCount(nav, tab.key);
+            return (
+              <SidebarItem
+                key={tab.key}
+                href={tab.href}
+                icon={tab.icon}
+                label={tab.label}
+                current={nav.tab === tab.key}
+                {...(count ? { count, countTone: "warning" as const } : {})}
+              />
+            );
+          })}
+        </SidebarNav>
+      ) : null}
+      <SidebarFoot>
+        <RuntimeStatus />
+        <Spacer />
+        <ThemeMenu mode={mode} onChange={setMode} />
+        {nav.system ? <SystemLink nav={nav} /> : null}
+        {nav.auditor ? <AuditorBadge /> : null}
+      </SidebarFoot>
+    </>
   );
 }
 
