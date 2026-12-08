@@ -11,8 +11,7 @@
     background: var(--wb-page);
     color: var(--wb-fg);
   }
-  /* AppShell's box around the top bar (inert with the page while the narrow
-     sidebar is open) lays nothing out itself. */
+  /* AppShell's box around the top bar lays nothing out itself. */
   .wb-app-topbar {
     display: contents;
   }
@@ -105,6 +104,45 @@
   .wb-app--narrow .wb-sidebar-resize {
     display: none;
   }
+  /* An open drawer covers the viewport over the inert page, below the open
+     narrow sidebar and every overlay, its content inside the safe area. */
+  .wb-app--narrow > .wb-app-drawer {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--wb-z-overlay) - 3);
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    background: var(--wb-surface);
+  }
+  .wb-app--narrow > .wb-app-drawer > .wb-drawer {
+    width: auto;
+    max-width: none;
+    border-left: 0;
+    box-shadow: none;
+  }
+  /* narrowNav: the app's navigation, then the page's sidebar, in one scroll
+     container (outside the narrow layout it holds only the sidebar). The
+     last part fills the rest, keeping a SidebarFoot at the bottom. */
+  .wb-narrow-menu {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  .wb-app--narrow .wb-narrow-menu {
+    overflow: auto;
+  }
+  .wb-app--narrow .wb-narrow-menu > .wb-sidebar {
+    flex: none;
+    overflow: visible;
+  }
+  .wb-app--narrow .wb-narrow-menu > .wb-sidebar:last-child {
+    flex-grow: 1;
+  }
+  .wb-app--narrow .wb-narrow-menu > .wb-sidebar + .wb-sidebar {
+    border-top: 1px solid var(--wb-border);
+  }
   /* narrowMenu="sheet": the open sidebar fills the viewport below a bar
      whose Close menu button takes Menu's place. */
   .wb-app--narrow.wb-app--menu-sheet > .wb-sidebar-pane {
@@ -137,6 +175,10 @@
   }
   .wb-app--menu-sheet > .wb-sidebar-pane > .wb-sidebar:has(> .wb-side-foot) {
     padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .wb-app--menu-sheet > .wb-sidebar-pane > .wb-narrow-menu {
+    padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
   }
   /* Touch-sized rows and foot controls. */
   .wb-app--narrow .wb-side-item {
@@ -363,6 +405,8 @@
   }
   .wb-top-status-short {
     display: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Crowded top bar: TopBar applies these steps in order until everything
@@ -374,6 +418,7 @@
   .wb-topbar[data-wb-brand="compact"]
     .wb-brand:has(> .wb-brand-mark)
     > .wb-brand-name,
+  .wb-narrow-bar .wb-brand:has(> .wb-brand-mark) > .wb-brand-name,
   .wb-topbar[data-wb-status="short"] .wb-top-status-text {
     position: absolute;
     width: 1px;
@@ -385,7 +430,10 @@
     white-space: nowrap;
     border: 0;
   }
-  .wb-topbar[data-wb-search="icon"] .wb-top-search {
+  /* In the narrow bar too, a top bar's Brand shows its mark only (above)
+     and TopSearch its icon only. */
+  .wb-topbar[data-wb-search="icon"] .wb-top-search,
+  .wb-narrow-bar .wb-top-search {
     flex: none;
     width: var(--wb-ctl-lg);
     min-width: 0;
@@ -393,11 +441,23 @@
     justify-content: center;
   }
   .wb-topbar[data-wb-search="icon"] .wb-top-search-text,
-  .wb-topbar[data-wb-search="icon"] .wb-top-search .wb-kbd {
+  .wb-topbar[data-wb-search="icon"] .wb-top-search .wb-kbd,
+  .wb-narrow-bar .wb-top-search-text,
+  .wb-narrow-bar .wb-top-search .wb-kbd {
     display: none;
   }
   .wb-topbar[data-wb-status="short"] .wb-top-status-short {
     display: inline;
+  }
+  /* The short label gives way to an ellipsis, then to the dot alone: its
+     column can shrink to nothing, the status no narrower than its dot (or
+     icon) and padding, so nothing in it paints over the next control. */
+  .wb-topbar[data-wb-status="short"] .wb-top-status {
+    display: grid;
+    grid-template-columns: auto;
+    grid-auto-columns: minmax(0, max-content);
+    grid-auto-flow: column;
+    min-width: min-content;
   }
   .wb-topbar[data-wb-nav-icons="off"]
     .wb-nav-tab:not(.wb-nav-more-btn)
@@ -423,6 +483,11 @@
   }
   .wb-nav[data-wb-more] > .wb-nav-more-btn {
     display: flex;
+  }
+  /* Once tabs move into More, the tabs left (at least the current one) and
+     More stay whole: the bar's other items give way first. */
+  .wb-nav[data-wb-more] {
+    min-width: max-content;
   }
   .wb-nav > .wb-nav-more-btn[aria-expanded="true"] {
     background: var(--wb-surface-2);
@@ -1007,6 +1072,7 @@
   }
   .wb-page-actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-left: auto;
   }

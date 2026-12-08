@@ -2,8 +2,8 @@
 
 Do not edit; change workbench-ui and re-vendor.
 
-- Kit commit: `461a9069ebcde4b1e126b7a74b4cf73b1c2394cd`
-- Vendored on: 2026-11-27
+- Kit commit: `81fedf89aa52a3f0d7d37dcf681043900ce37d24`
+- Vendored on: 2026-12-08
 
 Check this copy with `node verify-vendor.mjs` from this directory.
 
