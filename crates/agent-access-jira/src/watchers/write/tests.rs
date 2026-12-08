@@ -146,13 +146,13 @@ async fn batch_keeps_order_and_reconfirms_the_issue_before_each_write() {
         );
         let requests = fixture.jira.received_requests().await.unwrap();
         assert_eq!(requests.len(), 6);
-        for (pair, id) in requests.chunks_exact(2).zip(input()) {
-            assert_eq!(pair[0].method.as_str(), "GET");
+        for ([check, write], id) in requests.as_chunks::<2>().0.iter().zip(input()) {
+            assert_eq!(check.method.as_str(), "GET");
             if action == ADD {
-                assert_eq!(serde_json::from_slice::<String>(&pair[1].body).unwrap(), id);
+                assert_eq!(serde_json::from_slice::<String>(&write.body).unwrap(), id);
             } else {
                 assert_eq!(
-                    pair[1]
+                    write
                         .url
                         .query_pairs()
                         .find(|(key, _)| key == "accountId")

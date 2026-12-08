@@ -91,13 +91,13 @@ async fn watchers_use_selected_route_and_send_only_documented_arguments() {
     }
     let requests = api.received_requests().await.unwrap();
     assert_eq!(requests.len(), 8);
-    for group in requests.chunks_exact(4) {
-        assert_eq!(group[0].url.query_pairs().count(), 4);
-        assert!(group[1].url.query().is_none());
-        assert!(group[2].url.query().is_none());
-        assert_eq!(group[3].url.query_pairs().count(), 1);
-        for index in [0, 1, 3] {
-            assert!(group[index].body.is_empty());
+    for [search, list, add, remove] in requests.as_chunks::<4>().0 {
+        assert_eq!(search.url.query_pairs().count(), 4);
+        assert!(list.url.query().is_none());
+        assert!(add.url.query().is_none());
+        assert_eq!(remove.url.query_pairs().count(), 1);
+        for request in [search, list, remove] {
+            assert!(request.body.is_empty());
         }
     }
 }
