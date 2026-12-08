@@ -319,6 +319,7 @@ All notable changes to this project are documented in this file.
   space switch, the space's sections, status, theme, System and the page's
   filters. Row details open full screen, and tables and settings fit the
   screen.
+  ([#150](https://github.com/kcosr/agent-access-broker/pull/150))
 
 - **Jira issue watchers.** Search for people who can view an issue, list its
   visible watchers, and add or remove up to ten accounts per call. Each action
@@ -847,6 +848,7 @@ All notable changes to this project are documented in this file.
 
 - **A collapsed portal sidebar leaves no rail.** The sidebar button in the
   top bar brings it back.
+  ([#150](https://github.com/kcosr/agent-access-broker/pull/150))
 
 - **MCP publishes read-only hints for service effects.** HTTP and stdio action
   tools use the Broker's classification. Stdio discovery helpers now publish
