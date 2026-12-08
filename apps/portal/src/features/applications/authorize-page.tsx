@@ -8,6 +8,7 @@ import { useParams } from "react-router";
 import { brokerApi } from "../../api";
 import { useSession } from "../../app/session";
 import { usePortalTheme } from "../../app/theme";
+import { BrokerBrand } from "../../components/broker-brand";
 import { FormError } from "../../components/form";
 import { useApplicationAuthorization } from "../../data/queries";
 import {
@@ -25,7 +26,7 @@ import {
 import { errorMessage, identityDisplayName } from "../../lib/helpers";
 import { useAuthActions } from "../../mutations/auth";
 import type { ApplicationAuthorization, ApplicationDecision, Session } from "../../types";
-import { Banner, Brand, Button, ErrorState, KeyValue, SkeletonBlock, Spacer, ThemeMenu, Time, TopBar } from "../../workbench";
+import { Banner, Button, ErrorState, KeyValue, SkeletonBlock, Spacer, ThemeMenu, Time, TopBar } from "../../workbench";
 
 type Decision = ApplicationDecision["decision"];
 
@@ -40,7 +41,7 @@ export function AuthorizePage() {
   return (
     <div className="pt-auth">
       <TopBar>
-        <Brand name="Agent Access Broker" icon="shield" />
+        <BrokerBrand />
         <Spacer />
         <ThemeMenu mode={mode} onChange={setMode} />
       </TopBar>

@@ -1671,6 +1671,11 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   Follow [the contribution workflow](docs/workbench-vendoring.md).
   `npm --prefix apps/portal run check:workbench` verifies the snapshot; portal
   builds and unit tests also run this check.
+- `apps/android`: Android System WebView client (`dev.agentaccess.broker`) for
+  the Broker management portal (`/ui`), with optional unauthenticated SOCKS5
+  proxy routing, a launcher shortcut to edit connection settings, and the
+  Bastion adaptive icon. Builds independently with Gradle, JDK 17+, and Android
+  SDK 36. See [apps/android/README.md](apps/android/README.md).
 - `demo/`: tracked local managed-mode browser demo config and setup script; the
   generated database, logs, token files, and copied portal assets live under
   `/tmp/agent-access-broker-demo` by default. The resume launcher preserves this

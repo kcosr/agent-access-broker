@@ -314,6 +314,14 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Android client with optional SOCKS5 proxy.** The Android app
+  (`dev.agentaccess.broker`) opens the Broker portal (`/ui`), supports an
+  optional unauthenticated SOCKS5 proxy, includes a launcher shortcut to reopen
+  connection settings, and uses the Bastion adaptive launcher icon. Local and
+  Microsoft Entra ID portal sign-in work in the app; pop-up-based OAuth
+  credential connections remain in a standard browser. See
+  [apps/android/README.md](apps/android/README.md).
+
 - **The portal works on phones.** Below 900px one bar shows the section,
   search and the Account menu, and Menu opens a full-screen sheet with the
   space switch, the space's sections, status, theme, System and the page's
@@ -845,6 +853,12 @@ All notable changes to this project are documented in this file.
   ([#85](https://github.com/kcosr/agent-access-broker/pull/85))
 
 ### Changed
+
+- **Portal Bastion emblem and platform Back dismissal.** The portal adds the
+  Bastion SVG favicon and replaces the blue shield brand mark across the top
+  bar, sign-in, and authorization pages. Android Back and supported browser
+  dismiss gestures close the topmost menu, dialog, drawer, or sidebar sheet
+  before navigating back.
 
 - **A collapsed portal sidebar leaves no rail.** The sidebar button in the
   top bar brings it back.

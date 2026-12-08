@@ -8,7 +8,6 @@ import { useNavigate } from "react-router";
 import {
   AppShell,
   Badge,
-  Brand,
   IconButton,
   Menu,
   NavTab,
@@ -29,6 +28,7 @@ import {
   useToast,
   type SidebarItemProps
 } from "../workbench";
+import { BrokerBrand } from "../components/broker-brand";
 import { credentialNeedsAttention } from "../lib/credentials";
 import { identityDisplayName } from "../lib/helpers";
 import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, usePolicyStatus } from "../data/queries";
@@ -126,7 +126,7 @@ function PortalTopBar({ nav }: { nav: PortalNav }) {
   return (
     <TopBar>
       <SidebarToggle />
-      <Brand name="Agent Access Broker" icon="shield" href={landingPath(nav.session)} />
+      <BrokerBrand href={landingPath(nav.session)} />
       {nav.spaceSwitch ? <SpaceSwitch nav={nav} /> : null}
       {nav.tabs.length ? (
         <NavTabs label={nav.space === "admin" ? "Admin" : "My access"}>
@@ -171,7 +171,7 @@ function PortalNarrowBar({ nav }: { nav: PortalNav }) {
   const { openPalette } = usePalette();
   return (
     <>
-      <Brand name="Agent Access Broker" icon="shield" href={landingPath(nav.session)} />
+      <BrokerBrand href={landingPath(nav.session)} />
       <b className="wb-truncate">{sectionTitle(nav.tab)}</b>
       <Spacer />
       <TopSearch onClick={openPalette} placeholder="Search or jump to…" />

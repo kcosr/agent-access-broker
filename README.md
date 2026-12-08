@@ -171,8 +171,9 @@ npm --prefix apps/portal run build
 Configure `[portal].static_dir` with the absolute path to the generated
 `apps/portal/dist` directory. Deploy the portal and broker from the same source
 revision. See the [portal build instructions](apps/portal/README.md) for supported
-Node.js versions and the [demo instructions](demo/README.md) for local setup on
-Linux and macOS.
+Node.js versions, the [Android client instructions](apps/android/README.md) to
+build the Android WebView wrapper with optional SOCKS5 proxy support, and the
+[demo instructions](demo/README.md) for local setup on Linux and macOS.
 
 ## Operate and upgrade
 

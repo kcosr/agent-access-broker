@@ -290,3 +290,66 @@ for (const viewport of VIEWPORTS) {
     });
   });
 }
+
+test("Bastion emblem and platform Back dismissal close overlays one layer at a time", async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 });
+  await page.addInitScript(() => {
+    type Watcher = EventTarget & { destroy(): void; requestClose(): void };
+    const host = window as Window & { CloseWatcher?: new () => Watcher; dismissPortalLayer?: () => boolean };
+    const { CloseWatcher } = host;
+    if (!CloseWatcher) throw new Error("Expected Chromium to support CloseWatcher");
+    let active: Watcher | undefined;
+    host.CloseWatcher = class extends CloseWatcher {
+      constructor() {
+        super();
+        active = this;
+        this.addEventListener("close", () => {
+          if (active === this) active = undefined;
+        });
+      }
+
+      override destroy() {
+        if (active === this) active = undefined;
+        super.destroy();
+      }
+    };
+    host.dismissPortalLayer = () => {
+      if (!active) return false;
+      active.requestClose();
+      return true;
+    };
+  });
+  const dismiss = () => page.evaluate(() => (window as Window & { dismissPortalLayer?: () => boolean }).dismissPortalLayer?.());
+  const model = await fixture(page);
+  await page.goto(`${baseUrl}/ui/admin/policies`);
+  await expect(page.getByRole("main", { name: "Policies", exact: true })).toBeVisible();
+
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute("href", /^data:image\/svg\+xml,/);
+  await expect(bar(page).locator(".pt-broker-mark")).toBeVisible();
+
+  // Open a drawer over Policies, then dismiss it via CloseWatcher without leaving the page.
+  await page.getByRole("table", { name: "Grants", exact: true }).getByRole("link", { name: "jira-issue-readers", exact: true }).tap();
+  const drawer = page.getByRole("complementary", { name: /jira-issue-readers/ });
+  await expect(drawer).toBeVisible();
+  expect(await dismiss()).toBe(true);
+  await expect(drawer).toHaveCount(0);
+  await expect(page).toHaveURL(/\/ui\/admin\/policies$/);
+
+  // Open the narrow Menu sheet and its Theme menu, then dismiss them one layer at a time.
+  await openMenu(page);
+  const closeMenu = page.getByRole("button", { name: "Close menu", exact: true });
+  await expect(closeMenu).toBeVisible();
+  const themeTrigger = page.getByRole("button", { name: /^Theme:/ });
+  await themeTrigger.tap();
+  const themeMenu = page.getByRole("menu", { name: "Theme", exact: true });
+  await expect(themeMenu).toBeVisible();
+
+  expect(await dismiss()).toBe(true);
+  await expect(themeMenu).toHaveCount(0);
+  await expect(closeMenu).toBeVisible();
+
+  expect(await dismiss()).toBe(true);
+  await expect(closeMenu).toHaveCount(0);
+  expect(await dismiss()).toBe(false);
+  expect(model.errors).toEqual([]);
+});

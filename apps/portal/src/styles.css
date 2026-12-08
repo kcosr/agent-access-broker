@@ -10,6 +10,22 @@
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 
+/* ---------- brand mark (replaces the kit's default accent square) */
+.wb-brand-mark.pt-brand-mark {
+  width: auto;
+  height: auto;
+  border-radius: 0;
+  background: none;
+}
+.pt-broker-mark {
+  display: block;
+  flex: none;
+}
+[data-theme="dark"] .pt-broker-mark-seal {
+  stroke: var(--wb-border-strong);
+  stroke-width: 1;
+}
+
 /* ---------- sign-in */
 .pt-auth {
   display: flex;

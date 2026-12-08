@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Agent Access Broker</string>
+    <string name="edit_connection">Edit connection</string>
+    <string name="edit_connection_short">Connection</string>
+    <string name="server_url">Broker server URL</string>
+    <string name="proxy_address">SOCKS5 proxy (optional)</string>
+    <string name="proxy_help">Leave blank to use Android’s network settings.</string>
+    <string name="connect">Connect</string>
+    <string name="cancel">Cancel</string>
+    <string name="retry">Retry</string>
+    <string name="invalid_server">Enter the Broker origin as an HTTPS URL. Use HTTP for loopback addresses.</string>
+    <string name="invalid_proxy">Enter the SOCKS5 host and optional port, such as proxy.example.com:1080.</string>
+    <string name="proxy_unavailable">Update Android System WebView to use a SOCKS5 proxy, or edit the connection.</string>
+    <string name="proxy_apply_failed">Android System WebView couldn’t apply the proxy settings.</string>
+    <string name="connection_failed">Couldn’t reach the page. Check the server and network settings.</string>
+    <string name="server_response_failed">The Broker server returned an HTTP error.</string>
+    <string name="proxy_connection_failed">Couldn’t reach the page through the SOCKS5 proxy. Check the proxy and server addresses.</string>
+    <string name="external_site">External site · %1$s</string>
+    <string name="certificate_error">Couldn’t verify the site’s HTTPS certificate.</string>
+    <string name="navigation_blocked">This address can’t be opened here.</string>
+    <string name="popup_unsupported">New windows aren’t supported here. Use a standard browser to connect OAuth accounts.</string>
+    <string name="webview_failed">The web page closed unexpectedly.</string>
+    <string name="file_picker_unavailable">Couldn’t open the file picker.</string>
+    <string name="download_unavailable">Open this download in your browser.</string>
+    <string name="download_failed">Couldn’t save the file.</string>
+    <string name="download_complete">File saved.</string>
+</resources>

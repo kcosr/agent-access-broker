@@ -4,7 +4,8 @@
 import { useState } from "react";
 import { useMatch, useSearchParams } from "react-router";
 import { errorMessage } from "../lib/helpers";
-import { Banner, Brand, Button, Field, Input, Spacer, ThemeMenu, TopBar } from "../workbench";
+import { Banner, Button, Field, Input, Spacer, ThemeMenu, TopBar } from "../workbench";
+import { BrokerBrand } from "../components/broker-brand";
 import { FormError } from "../components/form";
 import { useAuthActions } from "../mutations/auth";
 import { ROUTE } from "./paths";
@@ -68,7 +69,7 @@ export function SignInPage() {
   return (
     <div className="pt-auth">
       <TopBar>
-        <Brand name="Agent Access Broker" icon="shield" />
+        <BrokerBrand />
         <Spacer />
         <ThemeMenu mode={mode} onChange={setMode} />
       </TopBar>

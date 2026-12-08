@@ -6,7 +6,7 @@ syntax is documented in `docs/cli.md`; provider behavior is documented in
 
 ## Test Taxonomy
 
-The repository uses six test categories:
+The repository uses seven test categories:
 
 - Deterministic local tests run with nextest and a separate Cargo doctest pass,
   or with ordinary `cargo test`, and require no live upstream credentials.
@@ -26,8 +26,10 @@ The repository uses six test categories:
   mocked API contracts at 360, 412 and 480px portrait and 915x412 landscape.
   It checks that the bar's controls are on screen and on top, every section
   of both spaces and Sign out are reachable, row drawers open (covering the
-  screen below 900px) and close, and tables and settings rows fit or scroll
-  in their own wrapper. Select it with
+  screen below 900px) and close, tables and settings rows fit or scroll in
+  their own wrapper, the Bastion brand mark and SVG favicon render, and
+  `CloseWatcher` dismisses open overlays one layer at a time without leaving
+  the page. Select it with
   `npm --prefix apps/portal run test:e2e -- --project chromium-phone`.
   The harness builds the React app and both Rust binaries locally by
   default. `BUILD_SERVICE_ENABLED=true` selects the optional build service
@@ -39,6 +41,14 @@ The repository uses six test categories:
   any Content Security Policy violation or uncaught page error, one test checks
   that every page and top-bar control fits a 1024px window, and the specs
   select by role and accessible name rather than CSS classes.
+- The Android client Gradle checks under `apps/android` require JDK 17+ and
+  Android SDK 36 (separate from Cargo and Node). Run
+  `./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest :app:assembleDebug`
+  from `apps/android` for lint, JVM unit tests (`ConnectionSettingsTest`), and
+  APK + instrumentation compilation. With a connected device or emulator, run
+  `./gradlew :app:connectedDebugAndroidTest` to exercise `ConnectionRoutingTest`
+  against live WebView and SOCKS5 loopback fixtures. See
+  [apps/android/README.md](../apps/android/README.md).
 - Live smoke tests are `#[ignore]`-gated integration tests that drive the real
   `agent-access` binary against a live broker and real upstream services.
 - Conformance smoke tests are `#[ignore]`-gated, manifest-driven live tests that

@@ -1,7 +1,8 @@
 // Route gating: sign-in, the required password change lock, and role checks.
 import { capabilityKey } from "../lib/capabilities";
 import { Navigate, Outlet } from "react-router";
-import { Brand, Button, EmptyState, ErrorState, List, Main, TopBar } from "../workbench";
+import { Button, EmptyState, ErrorState, List, Main, TopBar } from "../workbench";
+import { BrokerBrand } from "../components/broker-brand";
 import { AccountPage } from "../features/account/account-page";
 import { useActiveRoute } from "./active-route";
 import { useSession } from "./session";
@@ -13,7 +14,7 @@ function BootScreen() {
   return (
     <div className="pt-auth" aria-busy="true">
       <TopBar>
-        <Brand name="Agent Access Broker" icon="shield" />
+        <BrokerBrand />
       </TopBar>
     </div>
   );
@@ -23,7 +24,7 @@ function SessionErrorScreen() {
   const { sessionError, retrySession, retryingSession } = useSession();
   return (
     <div className="pt-auth">
-      <TopBar><Brand name="Agent Access Broker" icon="shield" /></TopBar>
+      <TopBar><BrokerBrand /></TopBar>
       <main className="pt-auth-body" aria-label="Broker connection">
         <section className="wb-card pt-auth-card">
           <ErrorState title="Couldn’t connect to the broker" error={sessionError} onRetry={retrySession} retrying={retryingSession} />

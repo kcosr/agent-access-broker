@@ -5,6 +5,7 @@ import { ResourceTypesProvider } from "../lib/resource-types";
 import { useResourceTypesQuery } from "../data/queries";
 import { ModalHost } from "./modal-host";
 import { ModalProvider } from "./modal";
+import { useOverlayDismissal } from "./overlay-dismissal";
 import { PaletteProvider } from "./palette";
 import { SessionProvider } from "./session";
 import { TokenIssuanceProvider } from "./token-issuance";
@@ -18,6 +19,7 @@ function ResourceTypes({ children }: { children: React.ReactNode }) {
 }
 
 export function RootLayout() {
+  useOverlayDismissal();
   return (
     <LinkProvider component={RouterLink}>
       <ToastProvider>
