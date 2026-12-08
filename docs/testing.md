@@ -21,9 +21,17 @@ The repository uses six test categories:
   separately from Cargo. It combines real-service integration fixtures with
   mocked API contracts for UI behavior. Real-service fixtures start a Broker
   with a temporary managed store and drive desktop Chromium through the
-  same-origin portal; there is no phone project. The harness builds the React
-  app and both Rust binaries locally by default. `BUILD_SERVICE_ENABLED=true`
-  selects the optional build service for those binaries. Setting both
+  same-origin portal. The `chromium-phone` project runs the `*.phone.ts`
+  specs with touch and mobile emulation. `tests/phone-layout.phone.ts` uses
+  mocked API contracts at 360, 412 and 480px portrait and 915x412 landscape.
+  It checks that the bar's controls are on screen and on top, every section
+  of both spaces and Sign out are reachable, row drawers open (covering the
+  screen below 900px) and close, and tables and settings rows fit or scroll
+  in their own wrapper. Select it with
+  `npm --prefix apps/portal run test:e2e -- --project chromium-phone`.
+  The harness builds the React app and both Rust binaries locally by
+  default. `BUILD_SERVICE_ENABLED=true` selects the optional build service
+  for those binaries. Setting both
   `AAB_BROKER_BIN` and `AAB_CLI_BIN` to freshly built executables from the
   selected revision skips Cargo; one override builds the remaining executable.
   The independent OAuth fixture is skipped without `OAUTH_STUB_REPO`.
