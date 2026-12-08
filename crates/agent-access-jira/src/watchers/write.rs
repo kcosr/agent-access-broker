@@ -33,13 +33,12 @@ impl Stop {
                 E::Forbidden => ("not_applied", "permission_denied"),
                 E::NotFound => ("not_applied", "issue_or_account_unavailable"),
                 E::RateLimited(_) => ("not_applied", "rate_limited"),
-                E::Validation {
-                    status: 400 | 422, ..
-                }
-                | E::HttpStatus(400 | 422) => ("not_applied", "input_rejected"),
-                E::HttpStatus(400..=499) | E::Validation { .. } => {
-                    ("not_applied", "upstream_rejected")
-                }
+                E::HttpStatus(400 | 422) => ("not_applied", "input_rejected"),
+                E::HttpStatus(400..=499) => ("not_applied", "upstream_rejected"),
+                // change_watcher returns bare Protocol only for local URL construction
+                // or allowlist refusal. A redirect and an invalid acknowledgement have
+                // distinct errors (Redirected and AcceptedUnreadable).
+                E::Protocol(_) => ("not_applied", "request_blocked"),
                 E::NotSent { timed_out: false } => ("not_sent", "connect_failed"),
                 E::NotSent { timed_out: true } => ("not_sent", "upstream_timeout"),
                 E::Timeout | E::NoResponse { timed_out: true } => ("unknown", "upstream_timeout"),
@@ -68,10 +67,7 @@ impl Stop {
                 ReasonCode::UpstreamFailed,
                 "Jira could not resolve the issue or watcher account",
             ),
-            Self::Write(
-                JiraBackendError::Validation { status, .. }
-                | JiraBackendError::HttpStatus(status @ (400 | 422)),
-            ) => ProviderError::deny(
+            Self::Write(JiraBackendError::HttpStatus(status @ (400 | 422))) => ProviderError::deny(
                 ReasonCode::InputInvalid,
                 "Jira rejected the watcher request",
             )
@@ -175,7 +171,7 @@ fn check_result_budget(
         operation,
         issue,
         accounts,
-        Some((0, ("not_attempted", "credential_failed"))),
+        Some((0, ("not_applied", "credential_failed"))),
     );
     let error = ProviderError::error(ReasonCode::UpstreamRateLimited, "Watcher budget check")
         .with_result(throttled)
@@ -209,13 +205,14 @@ enum Expiry {
 impl BatchTime {
     fn new(deadline: Option<Deadline>, request_timeout: Duration) -> Self {
         Self {
-            cutoff: deadline.map(|d| d - RESERVE),
+            cutoff: deadline.map(|d| d.checked_sub(RESERVE).unwrap_or_else(Deadline::now)),
             request_timeout,
         }
     }
 
-    // Includes time spent presenting credentials and recovering a 401.
-    // Prefer an already expired timer, even if dispatch is also ready.
+    // Polling the request can dispatch after credential presentation or a 401
+    // recovery. At simultaneous readiness prefer the deadline and treat an
+    // in-flight write conservatively.
     async fn run<T>(&self, request: impl Future<Output = T>) -> Result<T, Expiry> {
         let now = Deadline::now();
         if self.cutoff.is_some_and(|cutoff| cutoff <= now) {
@@ -232,34 +229,36 @@ impl BatchTime {
             value = request => Ok(value),
         }
     }
-}
 
-// The two futures are lazy. The mutation is never polled after a failed
-// check or when the host deadline reserve has been reached.
-async fn change_one<C, W>(
-    time: BatchTime,
-    check: impl Future<Output = Result<C, WatcherCheckError>>,
-    write: impl Future<Output = Result<W, JiraBackendError>>,
-) -> Result<(), Stop> {
-    time.run(check)
-        .await
-        .map_err(|expiry| match expiry {
-            Expiry::BeforeRequest | Expiry::Reserve => Stop::Reserve,
-            Expiry::RequestTimeout => {
-                Stop::Check(WatcherCheckError::Backend(JiraBackendError::Timeout))
-            }
-        })?
-        .map_err(Stop::Check)?;
-    time.run(write)
-        .await
-        .map_err(|expiry| match expiry {
-            Expiry::BeforeRequest => Stop::Reserve,
-            Expiry::Reserve | Expiry::RequestTimeout => {
-                Stop::Write(JiraBackendError::NoResponse { timed_out: true })
-            }
-        })?
-        .map_err(Stop::Write)?;
-    Ok(())
+    async fn check<C>(
+        &self,
+        check: impl Future<Output = Result<C, WatcherCheckError>>,
+    ) -> Result<C, Stop> {
+        self.run(check)
+            .await
+            .map_err(|expiry| match expiry {
+                Expiry::BeforeRequest | Expiry::Reserve => Stop::Reserve,
+                Expiry::RequestTimeout => {
+                    Stop::Check(WatcherCheckError::Backend(JiraBackendError::Timeout))
+                }
+            })?
+            .map_err(Stop::Check)
+    }
+
+    async fn write<W>(
+        &self,
+        write: impl Future<Output = Result<W, JiraBackendError>>,
+    ) -> Result<W, Stop> {
+        self.run(write)
+            .await
+            .map_err(|expiry| match expiry {
+                Expiry::BeforeRequest => Stop::Reserve,
+                Expiry::Reserve | Expiry::RequestTimeout => {
+                    Stop::Write(JiraBackendError::NoResponse { timed_out: true })
+                }
+            })?
+            .map_err(Stop::Write)
+    }
 }
 
 pub(super) async fn execute(
@@ -268,7 +267,27 @@ pub(super) async fn execute(
     issue: &JiraIssueMetadata,
     credential: &AtlassianCredential,
     accounts: &[String],
+    key_check_ms: u64,
 ) -> Result<ProviderResult, ProviderError> {
+    let started = Instant::now();
+    let duration = || Some(key_check_ms.saturating_add(elapsed_ms(started)));
+    let with_duration = |error: ProviderError| {
+        let status = error.upstream_status;
+        error.with_upstream(status, duration())
+    };
+    let time = BatchTime::new(
+        current_provider_finalization().and_then(|ctx| ctx.deadline()),
+        Duration::from_millis(provider.limits.request_timeout_ms),
+    );
+    let confirm = || confirm_execution_issue(provider, &issue.id, issue, credential);
+    // The lookup credential may see a canonical issue the execution credential
+    // cannot see. Admit its metadata into batch results only after this check.
+    let confirmed = time
+        .check(confirm())
+        .await
+        .map_err(Stop::first_error)
+        .map_err(with_duration)?;
+    require_expected_id(&confirmed.value, request.inputs()).map_err(with_duration)?;
     let issue_value = issue_metadata_result(issue, &provider.config);
     let locators = json!({"issueId":issue.id, "issueKey":issue.key});
     let action = request.action();
@@ -278,19 +297,23 @@ pub(super) async fn execute(
         accounts,
         &locators,
         provider.limits.max_upstream_response_bytes,
-    )?;
-    let time = BatchTime::new(
-        current_provider_finalization().and_then(|ctx| ctx.deadline()),
-        Duration::from_millis(provider.limits.request_timeout_ms),
-    );
-    let started = Instant::now();
+    )
+    .map_err(with_duration)?;
     let mut stopped = None;
     for (index, account) in accounts.iter().enumerate() {
-        let check = confirm_execution_issue(provider, &issue.id, issue, credential);
-        let write = provider
-            .backend
-            .change_watcher(&issue.id, account, action == ADD, credential);
-        if let Err(error) = change_one(time, check, write).await {
+        let change = async {
+            if index > 0 {
+                time.check(confirm()).await?;
+            }
+            time.write(provider.backend.change_watcher(
+                &issue.id,
+                account,
+                action == ADD,
+                credential,
+            ))
+            .await
+        };
+        if let Err(error) = change.await {
             stopped = Some((index, error));
             break;
         }
@@ -312,19 +335,16 @@ pub(super) async fn execute(
         "failureStage":stopped.as_ref().map(|(_,stop)|stop.stage()),
         "credentialMode":request.credential_mode(),
         "egressProxy":provider.backend.egress_proxy_audit(credential)});
-    let duration = Some(elapsed_ms(started));
     if let Some((accepted, stop)) = stopped {
         let error = stop.into_error(accepted, result, &locators);
-        let status = error.upstream_status;
-        return Err(error
+        return Err(with_duration(error)
             .with_audit(audit)
-            .with_upstream(status, duration)
             .with_object_ids(locators));
     }
     Ok(ProviderResult::new(result)
         .with_presentation_recovery_receipt(MutationReceipt::applied())
         .with_audit(audit)
-        .with_upstream(Some(204), duration)
+        .with_upstream(Some(204), duration())
         .with_object_ids(locators))
 }
 

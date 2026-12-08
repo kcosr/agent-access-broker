@@ -342,7 +342,7 @@
     "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
     "workflow": "Add 1–10 distinct, case-sensitive account IDs to an existing issue. Use issue.watcher.candidate.search for discovery if granted, or supply known IDs directly. Jira acknowledges an account already watching. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
     "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to add another account. Supply an explicit account ID even for self-watch.",
-    "result": "One ordered items entry per submitted account ID. status=complete acknowledges all requests. A failed or partial batch carries its rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
+    "result": "The execution account must confirm issue visibility before the batch starts. A failed initial check returns the ordinary error without issue locators or items and sends no watcher writes. A started batch returns one ordered items entry per account. status=complete acknowledges all requests. A later stop retains the rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
     "inputExamples": [
       {
         "label": "Add two selected accounts",
@@ -393,7 +393,7 @@
     "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
     "workflow": "Remove 1–10 distinct, case-sensitive account IDs from an existing issue. Use issue.watcher.list if granted, or supply known IDs directly. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
     "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to remove another account. Supply an explicit account ID even for self-watch.",
-    "result": "One ordered items entry per submitted account ID. status=complete acknowledges all requests. A failed or partial batch carries its rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
+    "result": "The execution account must confirm issue visibility before the batch starts. A failed initial check returns the ordinary error without issue locators or items and sends no watcher writes. A started batch returns one ordered items entry per account. status=complete acknowledges all requests. A later stop retains the rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
     "inputExamples": [
       {
         "label": "Remove a selected watcher",

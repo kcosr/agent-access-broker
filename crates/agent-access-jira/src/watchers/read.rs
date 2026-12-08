@@ -43,6 +43,10 @@ pub(super) async fn invoke(
     let rechecked = super::confirm_execution_issue(provider, confirm_at, &issue, &credential)
         .await
         .map_err(super::WatcherCheckError::into_provider_error)?;
+    let duration = confirmed
+        .duration_ms
+        .saturating_add(duration)
+        .saturating_add(rechecked.duration_ms);
     let mut result = page;
     result["operation"] = json!(request.action());
     result["issue"] = issue_metadata_result(&issue, &provider.config);
@@ -55,10 +59,7 @@ pub(super) async fn invoke(
     });
     Ok(ProviderResult::new(result)
         .with_audit(audit)
-        .with_upstream(
-            Some(response_status),
-            Some(confirmed.duration_ms + duration + rechecked.duration_ms),
-        )
+        .with_upstream(Some(response_status), Some(duration))
         .with_object_ids(json!({"issueId": issue.id, "issueKey": issue.key})))
 }
 
@@ -71,12 +72,19 @@ fn protocol() -> ProviderError {
 
 // Omit unusable identities. Explicit projection keeps private Jira profile
 // attributes (email, avatars, profile links) out of all Broker results.
-fn person(user: &Value) -> Option<(&str, Option<&str>)> {
-    let id = user
-        .get("accountId")?
-        .as_str()
-        .filter(|id| valid_account_id(id))?;
-    Some((id, user["displayName"].as_str()))
+fn visible_people(users: &[Value]) -> Result<Vec<(&str, Option<&str>)>, ProviderError> {
+    let mut people = Vec::new();
+    for row in users {
+        let user = row.as_object().ok_or_else(protocol)?;
+        if let Some(id) = user
+            .get("accountId")
+            .and_then(Value::as_str)
+            .filter(|id| valid_account_id(id))
+        {
+            people.push((id, user.get("displayName").and_then(Value::as_str)));
+        }
+    }
+    Ok(people)
 }
 
 fn item((id, name): (&str, Option<&str>)) -> Value {
@@ -88,7 +96,7 @@ fn candidate_page(raw: &Value, start_at: u32, width: u32) -> Result<Value, Provi
         .as_array()
         .filter(|a| a.len() <= width as usize)
         .ok_or_else(protocol)?;
-    let items: Vec<_> = users.iter().filter_map(person).map(item).collect();
+    let items: Vec<_> = visible_people(users)?.into_iter().map(item).collect();
     // Jira filters each source window *after* selecting it. Even an empty
     // window may be followed by visible matches, up to the 1000-user limit.
     let end = start_at + width;
@@ -101,7 +109,7 @@ fn watcher_page(raw: &Value, start_at: u32, max_results: u32) -> Result<Value, P
         None => &[][..],
         Some(value) => value.as_array().ok_or_else(protocol)?.as_slice(),
     };
-    let mut visible: Vec<_> = users.iter().filter_map(person).collect();
+    let mut visible = visible_people(users)?;
     visible.sort_by_key(|(id, _)| *id);
     visible.dedup_by_key(|(id, _)| *id);
     let start = start_at as usize;
@@ -126,6 +134,33 @@ fn watcher_page(raw: &Value, start_at: u32, max_results: u32) -> Result<Value, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_rejects_non_object_rows_and_omits_unusable_identities() {
+        let rows = json!([{}, {"accountId":null}, {"accountId":"bad id"}, {"accountId":"a"}]);
+        let expected = json!([{"accountId":"a", "displayName":null}]);
+        assert_eq!(candidate_page(&rows, 0, 10).unwrap()["items"], expected);
+        assert_eq!(
+            watcher_page(&json!({"watchers":rows}), 0, 10).unwrap()["items"],
+            expected
+        );
+
+        for malformed in [
+            Value::Null,
+            json!(1),
+            json!(true),
+            json!("private"),
+            json!([]),
+        ] {
+            let rows = json!([{"accountId":"a"}, malformed]);
+            for error in [
+                candidate_page(&rows, 0, 10).unwrap_err(),
+                watcher_page(&json!({"watchers":rows}), 0, 1).unwrap_err(),
+            ] {
+                assert_eq!(error.reason_code(), ReasonCode::UpstreamProtocolFailed);
+            }
+        }
+    }
 
     #[test]
     fn candidate_windows_advance_after_filtering_and_stop_at_the_source_limit() {

@@ -1422,8 +1422,12 @@ from a discovery result as `expectedIssueId` on a subsequent page or write.
 Each action has a separate `jira_project` grant. A picker can use
 `issue.watcher.candidate.search` and `issue.watcher.add` to add people, or
 `issue.watcher.list` and `issue.watcher.remove` to remove them. A caller that
-already has account IDs needs only the write grant. The Broker checks the caller’s project grant.
-Jira checks permissions for the execution credential selected for that action.
+already has account IDs needs only the write grant. The Broker checks the
+caller's project grant, then confirms the issue with the selected Jira
+execution credential before returning issue locators or starting a batch.
+If that first visibility check fails, the call returns the ordinary error with
+no issue locators or account rows and sends no watcher writes. A Jira 429 at
+this stage includes only the usual bounded rate-limit metadata in its result.
 
 | Action | Jira permissions and behavior |
 | --- | --- |
@@ -1460,9 +1464,10 @@ An account missing from a filtered list may still watch the issue.
 
 **Membership changes.** Supply 1–10 distinct, case-sensitive Jira account IDs
 in `accountIds`. The Broker checks the authorized project immediately before
-each write and sends one Jira request per account, in input order. A move or
-loss of visibility stops further writes when detected. The check and the
-following write are separate Jira requests. Jira acknowledges an add even
+each write and sends one Jira request per account, in input order. If a
+later check detects a move or loss of visibility, the batch returns the
+earlier outcomes and marks the remaining writes `not_attempted`. The check
+and the following write are separate Jira requests. Jira acknowledges an add even
 when the account already watches the issue.
 
 The batch `status` is `complete` if every request was accepted, `partial` if
@@ -1473,7 +1478,7 @@ envelope. Each row contains a submitted `accountId` and one status.
 | Row status | What the caller knows |
 | --- | --- |
 | `accepted` | Jira acknowledged the write. Leave this account out of a retry. |
-| `not_applied` | A refusal or credential failure established that this write had no effect. Inspect its reason. |
+| `not_applied` | A refusal or credential failure established that this write had no effect. The reason `request_blocked` means the Broker could not construct the watcher URL or its allowlist blocked that URL before dispatch. |
 | `not_sent` | The transport established that the write never reached Jira. |
 | `unknown` | The write may have reached Jira. |
 | `applied_unverified` | Jira returned success but its response failed validation. |
@@ -1483,16 +1488,21 @@ A receipt's `mutationStatus` and `retrySafe` apply to the **whole batch**.
 A first 429 carries the bounded retry wait when supplied. A throttle after
 an accepted account yields `mutation_verification_failed` and
 `retrySafe: false`. Reconcile uncertain rows using a roster that reveals the
-account or an administrator who can see it. After a disconnect, final audit
-failure, or compact MCP delivery error, use the original list to reconcile
-if no rows are available. Replaying an earlier add can reverse a later removal.
+account or an administrator who can see it. If terminal audit fails after the
+provider completes, the HTTP 503 `audit_unavailable` result contains only
+`executionState: "completed"` and `retrySafe: false`. Use the original list
+to reconcile in that case, or when a disconnect or compact MCP delivery
+error leaves no rows. Replaying an earlier add can reverse a later removal.
 
 Audits identify the caller, action, credential mode, issue and available
 outcome counts. Account IDs, names and search terms are excluded. A caller
 needing an account-level history should retain the original IDs and authorized
-result under its own access controls. Typed CLI and generic `invoke` write a
-`mutation_verification_failed` envelope to stderr. JSON `send` writes its
-error envelope to stdout. Prepared output files are committed on success.
+result under its own access controls.
+
+Typed CLI and generic `invoke` write ordinary error envelopes to stdout,
+including failed and partial batches with ordered `items`. They write a
+`mutation_verification_failed` envelope to stderr. JSON `send` writes both
+kinds of error envelope to stdout. Prepared output files are committed on success.
 MCP clients can read `structuredContent` even when the optional text contains
 only a rate-limit notice.
 

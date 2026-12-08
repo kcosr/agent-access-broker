@@ -180,6 +180,54 @@ async fn watcher_picker_roster_and_grants_use_issue_scope_and_selected_credentia
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_writes_do_not_disclose_an_issue_only_the_lookup_account_can_see() {
+    let server = MockServer::start().await;
+    let canonical = "PROJ-872";
+    let hidden_id = "1287419382";
+    let lookup = format!(
+        "Basic {}",
+        BASE64.encode("lookup@example.com:jira-lookup-token")
+    );
+    let execution = format!("Basic {}", BASE64.encode("service@example.com:jira-token"));
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/PROJ-1")))
+        .and(wiremock::matchers::header("authorization", lookup.as_str()))
+        .respond_with(metadata(hidden_id, canonical, "PROJ"))
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/{hidden_id}")))
+        .and(wiremock::matchers::header(
+            "authorization",
+            execution.as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let broker = gateway::start(&server, &[ADD, REMOVE], None).await;
+    for action in [ADD, REMOVE] {
+        let (status, body) = http(
+            &broker,
+            "agent-token",
+            action,
+            json!({"issue":"PROJ-1","accountIds":[ACCOUNT]}),
+        )
+        .await;
+        assert!(status.is_client_error(), "{body}");
+        assert!(body.pointer("/result/items").is_none(), "{body}");
+        for private in [canonical, hidden_id, ACCOUNT] {
+            assert!(!body.to_string().contains(private), "disclosed {private}");
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_partial_receipts_reach_cli_http_mcp_and_json_send() {
     let server = MockServer::start().await;
     mount_issue(&server, Duration::ZERO).await;
@@ -541,5 +589,64 @@ async fn watcher_http_mcp_wire_cap_with_and_without_text_copy() {
         }
         client.close().await;
     }
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_acknowledged_write_survives_local_output_commit_failure() {
+    let server = MockServer::start().await;
+    mount_issue(&server, Duration::ZERO).await;
+    let broker = gateway::start(&server, &[ADD], None).await;
+    let destination = broker.directory().join("watcher-result.json");
+    let blocked_destination = destination.clone();
+    Mock::given(method("POST"))
+        .and(path(format!("{API}/issue/{ID}/watchers")))
+        .and(body_json(json!(ACCOUNT)))
+        .respond_with(move |_: &Request| {
+            // The CLI has reserved its temporary file. Prevent the final rename
+            // while Jira accepts the membership change.
+            std::fs::create_dir(&blocked_destination).unwrap();
+            ResponseTemplate::new(204)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = provider_actions::command(&broker)
+        .args([
+            "jira",
+            "issue",
+            "watcher",
+            "add",
+            "PROJ-1",
+            "--account-id",
+            ACCOUNT,
+            "--output",
+        ])
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let receipt: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(receipt["operationStatus"], "succeeded", "{receipt}");
+    assert_eq!(receipt["action"], ADD);
+    assert_eq!(receipt["output"]["status"], "failed");
+    assert_eq!(receipt["output"]["destinationReplaced"], false);
+    assert!(
+        receipt["message"]
+            .as_str()
+            .unwrap()
+            .contains("Do not repeat")
+    );
+    assert!(!receipt.to_string().contains(ACCOUNT));
+    assert!(destination.is_dir());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .count(),
+        1
+    );
     stop(broker).await;
 }

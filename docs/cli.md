@@ -1850,8 +1850,9 @@ and ordering defaults. Optional list overrides use `--max-results` and
 the selected credential mode. See [comment reads](providers-jira.md#reading-comment-bodies).
 
 Watcher commands accept an issue key. Pass the discovered `issue.id` as
-`--expected-issue-id` to bind a later command to the same issue. Add and remove return
-one ordered outcome per account, including when a later write fails.
+`--expected-issue-id` to bind a later command to the same issue. Once the
+execution credential confirms issue visibility and the batch starts, add and
+remove return one ordered outcome per account, including on a later stop.
 [Watcher results and recovery](providers-jira.md#issue-watchers)
 
 For an Epic/child/dependency workflow, create the Epic with `jira issue create`,

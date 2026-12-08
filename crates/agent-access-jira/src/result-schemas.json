@@ -90,7 +90,7 @@
         "properties": {
           "accountId": {"type": "string"},
           "status": {"enum": ["accepted", "not_applied", "not_sent", "unknown", "applied_unverified", "not_attempted"]},
-          "reason": {"enum": ["input_rejected", "credential_failed", "permission_denied", "issue_or_account_unavailable", "rate_limited", "upstream_rejected", "connect_failed", "upstream_timeout", "upstream_uncertain", "invalid_success", "issue_changed", "issue_check_failed", "deadline_reserve"]}
+          "reason": {"enum": ["input_rejected", "credential_failed", "permission_denied", "issue_or_account_unavailable", "rate_limited", "upstream_rejected", "request_blocked", "connect_failed", "upstream_timeout", "upstream_uncertain", "invalid_success", "issue_changed", "issue_check_failed", "deadline_reserve"]}
         },
         "required": ["accountId", "status"]
       }

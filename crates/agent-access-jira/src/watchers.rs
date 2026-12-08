@@ -19,7 +19,6 @@ pub(super) fn is_watcher_action(action: &str) -> bool {
 
 pub(super) struct Inputs {
     locator: IssueLocator,
-    expected_id: Option<String>,
     operation: Operation,
 }
 
@@ -56,25 +55,20 @@ pub(super) fn parse(action: &str, value: &Value) -> Result<Inputs, ProviderError
             .as_str()
             .ok_or_else(|| invalid("Jira watcher inputs require an issue key"))?,
     )?;
-    let expected_id = inputs
+    if inputs
         .get("expectedIssueId")
-        .map(|id| {
-            id.as_str()
-                .filter(|id| valid_bounded_numeric_id(id))
-                .map(str::to_owned)
-                .ok_or_else(|| invalid("Jira expectedIssueId must be a positive decimal issue ID"))
-        })
-        .transpose()?;
+        .is_some_and(|id| !id.as_str().is_some_and(valid_bounded_numeric_id))
+    {
+        return Err(invalid(
+            "Jira expectedIssueId must be a positive decimal issue ID",
+        ));
+    }
     let operation = if matches!(action, ADD | REMOVE) {
         Operation::Write(parse_accounts(value)?)
     } else {
         parse_read(action, value)?
     };
-    Ok(Inputs {
-        locator,
-        expected_id,
-        operation,
-    })
+    Ok(Inputs { locator, operation })
 }
 
 fn parse_accounts(value: &Value) -> Result<Vec<String>, ProviderError> {
@@ -204,6 +198,18 @@ pub(super) async fn confirm_execution_issue(
     Ok(response)
 }
 
+/// Compare the caller's expectation only after the execution credential
+/// confirms the issue, so an invisible issue cannot confirm an ID guess.
+fn require_expected_id(issue: &JiraIssueMetadata, inputs: &Value) -> Result<(), ProviderError> {
+    if inputs["expectedIssueId"]
+        .as_str()
+        .is_some_and(|expected| expected != issue.id)
+    {
+        return Err(WatcherCheckError::Changed.into_provider_error());
+    }
+    Ok(())
+}
+
 pub(super) async fn invoke(
     provider: &JiraProvider,
     request: ProviderInvocation,
@@ -211,13 +217,6 @@ pub(super) async fn invoke(
     let pinned = ProviderState::require::<JiraIssueMetadata>(request.state())?;
     let inputs = parse(request.action(), request.inputs())?;
     ensure_authorized_issue_metadata(pinned, request.resource_scopes()?)?;
-    if inputs
-        .expected_id
-        .as_ref()
-        .is_some_and(|id| id != &pinned.id)
-    {
-        return Err(WatcherCheckError::Changed.into_provider_error());
-    }
     let lookup = provider.lookup_credential(request.admitted())?;
     let key_check = confirm_execution_issue(provider, &inputs.locator.issue_key, pinned, &lookup)
         .await
@@ -232,6 +231,7 @@ pub(super) async fn invoke(
             let mut issue = confirm_execution_issue(provider, &pinned.id, pinned, &credential)
                 .await
                 .map_err(WatcherCheckError::into_provider_error)?;
+            require_expected_id(&issue.value, request.inputs())?;
             issue.duration_ms = issue.duration_ms.saturating_add(key_check.duration_ms);
             read::invoke(
                 provider,
@@ -245,7 +245,15 @@ pub(super) async fn invoke(
             .await
         }
         Operation::Write(ids) => {
-            write::execute(provider, &request, pinned, &credential, &ids).await
+            write::execute(
+                provider,
+                &request,
+                pinned,
+                &credential,
+                &ids,
+                key_check.duration_ms,
+            )
+            .await
         }
     }
 }

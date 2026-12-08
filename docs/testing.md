@@ -56,6 +56,23 @@ invoke, send, direct HTTP and both MCP transports, checking independent action
 grants, project denial and service/personal credentials. These tests do not
 contact a live Jira tenant or validate a particular production workflow.
 
+Jira watcher provider tests cover issue identity, project checks before
+each write, deadline handling and per-account receipts. The `jira_smoke`
+watcher and comment-body tests share the local Atlassian gateway fixture in
+`jira_smoke/gateway.rs`. The watcher smoke drives an isolated Broker through
+typed CLI, HTTP, JSON send and MCP to check grants, partial results, a move
+out of the granted project, and the compact receipt after terminal audit
+failure. It runs a ten-account batch at 750 ms per Jira request through both
+typed CLI and stdio MCP under the default 30-second client timeout. The
+host OAuth fixture exercises a missing candidate-search scope and recovery
+for a concurrent Jira read. Run these tests from the repository root.
+
+```bash
+cargo test --locked -p agent-access-jira --lib watchers::
+cargo test --locked -p agent-access-broker-host --lib watcher_search_missing_scope
+cargo test --locked -p agent-access --test jira_smoke watchers::
+```
+
 Jira `issue.update` tests use a local HTTP fixture for the production provider
 to check the custom-field policy, explicit clears, JSON value preservation,
 content limits, immutable issue guards, one PUT for a multi-field edit, credential

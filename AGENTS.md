@@ -1488,6 +1488,9 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `create_fields.rs` project-and-type metadata discovery and typed create with
   standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
+  `watchers.rs` issue identity pinning and execution-credential checks,
+  `watchers/{descriptor,read,write,backend}.rs` watcher grants, discovery,
+  per-write project rechecks, ordered batch receipts and Jira HTTP transport,
   `issue_view_context.rs` standard context and guarded hierarchy projection,
   `jql.rs` search and JQL parser, `config.rs`, `present.rs`). Detailed context,
   embedded hierarchy and general custom-field projection belong only to `JiraIssueView`; search
