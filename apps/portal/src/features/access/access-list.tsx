@@ -257,14 +257,14 @@ function CredentialSummary({ connection, administered }: { connection: Credentia
     );
   if (connection.method === "oauth") {
     return (
-      <span className="inline-flex items-center gap-2">
+      <span className="inline-flex flex-wrap items-center gap-2">
         <span>OAuth · {connection.displayName}</span>
         {connection.registration ? manage(oauthRowKey(connection.registration)) : null}
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex flex-wrap items-center gap-2">
       <Badge tone={credentialTone(connection)}>{credentialStatus(connection.credential)}</Badge>
       <span className="wb-muted">{connection.displayName}</span>
       {manage(connection.connection)}
