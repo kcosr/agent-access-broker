@@ -1,0 +1,42 @@
+apply plugin: 'com.android.application'
+
+def cargoToml = rootProject.file('../../Cargo.toml').getText('UTF-8')
+def workspacePkg = (cargoToml =~ /(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\z)/)
+if (!workspacePkg.find()) {
+    throw new GradleException('Missing [workspace.package] in Cargo.toml')
+}
+def versionMatch = (workspacePkg.group(1) =~ /(?m)^version\s*=\s*"([^"]+)"/)
+if (!versionMatch.find()) {
+    throw new GradleException('Missing workspace version in Cargo.toml')
+}
+def brokerVersion = versionMatch.group(1)
+def versionParts = brokerVersion.split('-')[0].tokenize('.').collect { it as int }
+
+android {
+    namespace = 'dev.agentaccess.broker'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.agentaccess.broker'
+        minSdk 29
+        targetSdk 36
+        versionCode versionParts[0] * 1000000 + versionParts[1] * 1000 + versionParts[2]
+        versionName brokerVersion
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.activity:activity:1.11.0'
+    implementation 'androidx.core:core:1.17.0'
+    implementation 'androidx.webkit:webkit:1.14.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+}
