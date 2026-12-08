@@ -25,7 +25,9 @@ import {
   TopSearch,
   TopStatus,
   formatDateTime,
-  useToast
+  useAppShell,
+  useToast,
+  type SidebarItemProps
 } from "../workbench";
 import { credentialNeedsAttention } from "../lib/credentials";
 import { identityDisplayName } from "../lib/helpers";
@@ -213,6 +215,23 @@ function PortalNarrowNav({ nav }: { nav: PortalNav }) {
         {nav.auditor ? <AuditorBadge /> : null}
       </SidebarFoot>
     </>
+  );
+}
+
+/**
+ * A sidebar item that acts on click instead of linking (an in-page anchor, a
+ * list switch): in the narrow layout it closes the menu before acting.
+ */
+export function SidebarAction({ onClick, ...item }: SidebarItemProps & { onClick: () => void }) {
+  const shell = useAppShell();
+  return (
+    <SidebarItem
+      {...item}
+      onClick={() => {
+        shell?.closeMenu("main");
+        onClick();
+      }}
+    />
   );
 }
 

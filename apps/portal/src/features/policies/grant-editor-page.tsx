@@ -38,7 +38,6 @@ import {
   Seg,
   Select,
   Sidebar,
-  SidebarItem,
   SidebarSection,
   SkeletonBlock,
   Textarea
@@ -51,7 +50,7 @@ import { COMMAND_CHECK_CAVEAT } from "../../lib/import-command";
 import { GrantResourcePicker } from "../../components/resource-picker";
 import { paths, portalReturnTo } from "../../app/paths";
 import { useSession } from "../../app/session";
-import { PortalPage } from "../../app/top-bar";
+import { PortalPage, SidebarAction } from "../../app/top-bar";
 import { usePolicyCatalog, usePolicyGrants, usePolicyStatus } from "../../data/queries";
 import { usePolicyActions } from "../../mutations/policy";
 
@@ -217,7 +216,7 @@ function GrantEditor({
         {SECTIONS.filter((section) => section.id !== "resources" || !service || Object.keys(service.resourceScopes).length > 0).map((section) => {
           const issues = shownMessages.filter((message) => sectionOf(message) === section.id).length;
           return (
-            <SidebarItem
+            <SidebarAction
               key={section.id}
               icon={section.icon}
               label={section.label}
