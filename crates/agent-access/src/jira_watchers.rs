@@ -87,7 +87,6 @@ impl WatcherCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::{Cli, Command, JiraCommand, JiraIssueCommand};
     use clap::Parser;
     use serde_json::json;
