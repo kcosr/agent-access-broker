@@ -45,7 +45,7 @@ export function PrincipalGroupsToolbar({
             }
           }}
         >
-          <div className="min-w-72">
+          <div className="w-full max-w-72">
             <Combobox
               aria-label="Group"
               placeholder={groupWritesEnabled ? (available.length ? "Add to a group…" : "No other groups") : `Read-only under ${identityAuthority} identity authority`}

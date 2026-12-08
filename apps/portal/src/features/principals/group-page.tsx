@@ -342,7 +342,7 @@ function MembersTab(props: TabProps) {
             }
           }}
         >
-          <div className="min-w-72">
+          <div className="w-full max-w-72">
             <Combobox
               aria-label="Principal to add"
               placeholder={groupWritesEnabled ? "Add a member…" : `Read-only under ${identityAuthority} identity authority`}
@@ -459,7 +459,7 @@ function MicrosoftTab(props: TabProps) {
         >
           <Input
             mono
-            className="min-w-80"
+            className="w-full max-w-80"
             aria-label="Microsoft Group Object ID"
             placeholder="00000000-0000-0000-0000-000000000000"
             value={objectId}

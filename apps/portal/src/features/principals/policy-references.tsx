@@ -332,7 +332,7 @@ function AddToGrant({
       }}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-72 flex-1">
+        <div className="min-w-0 grow basis-72">
           <Combobox
             aria-label={`Add ${subject} to an existing grant`}
             placeholder={candidates.length ? "Add to an existing grant…" : "No other grants are available"}
