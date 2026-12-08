@@ -321,6 +321,7 @@ All notable changes to this project are documented in this file.
   Microsoft Entra ID portal sign-in work in the app; pop-up-based OAuth
   credential connections remain in a standard browser. See
   [apps/android/README.md](apps/android/README.md).
+  ([#151](https://github.com/kcosr/agent-access-broker/pull/151))
 
 - **The portal works on phones.** Below 900px one bar shows the section,
   search and the Account menu, and Menu opens a full-screen sheet with the
@@ -859,6 +860,7 @@ All notable changes to this project are documented in this file.
   bar, sign-in, and authorization pages. Android Back and supported browser
   dismiss gestures close the topmost menu, dialog, drawer, or sidebar sheet
   before navigating back.
+  ([#151](https://github.com/kcosr/agent-access-broker/pull/151))
 
 - **A collapsed portal sidebar leaves no rail.** The sidebar button in the
   top bar brings it back.
