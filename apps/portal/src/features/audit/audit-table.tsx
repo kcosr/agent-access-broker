@@ -51,7 +51,7 @@ type ColumnOptions = {
   tokenNames: Map<string, string>;
   /** Node shows only when the loaded records come from several nodes. */
   showNode: boolean;
-  /** The narrow (phone) layout: the action gets the room the related-service badge would take. */
+  /** The narrow (phone) layout: decisions show their dot and services drop the related-service badge, so the action has room. */
   narrow: boolean;
 };
 
@@ -79,7 +79,7 @@ function auditColumns({ types, who, principalNames, tokenNames, showNode, narrow
       cell: (record) => {
         const decision = decisionMeta(record.decision);
         const outcome = auditResourcePresentation(record, types)?.outcome;
-        return <StateCell label={outcome?.label ?? decision.label} tone={outcome?.tone ?? decision.tone} quiet={record.decision === "allow"} />;
+        return <StateCell label={outcome?.label ?? decision.label} tone={outcome?.tone ?? decision.tone} quiet={narrow || record.decision === "allow"} />;
       }
     },
     {
