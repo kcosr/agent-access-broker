@@ -22,6 +22,18 @@ export default defineConfig({
         ...devices["Desktop Chrome"],
         viewport: { width: 1280, height: 900 }
       }
+    },
+    {
+      // Phone layout checks; each spec file sets its viewports.
+      name: "chromium-phone",
+      testMatch: "**/*.phone.ts",
+      use: {
+        browserName: "chromium",
+        viewport: { width: 360, height: 740 },
+        deviceScaleFactor: 2,
+        isMobile: true,
+        hasTouch: true
+      }
     }
   ]
 });

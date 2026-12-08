@@ -17,7 +17,7 @@ import { useTableUrlState } from "../../app/list-state";
 import { useModal } from "../../app/modal";
 import { paths, type PrincipalListKind } from "../../app/paths";
 import { useSession } from "../../app/session";
-import { PortalPage } from "../../app/top-bar";
+import { PortalPage, SidebarAction } from "../../app/top-bar";
 import { useAdminGroup, useAdminGroups, useAdminPrincipals, useConfigStatus, writeAuthorities } from "../../data/queries";
 
 const KINDS = ["users", "service-accounts", "groups"] as const;
@@ -107,7 +107,7 @@ export function PrincipalsPage() {
     <Sidebar label="Principal filters">
       <SidebarSection title="Principals">
         {KINDS.map((kind) => (
-          <SidebarItem
+          <SidebarAction
             key={kind}
             icon={kind === "users" ? "user" : kind === "service-accounts" ? "server" : "users"}
             label={KIND_LABEL[kind].plural}

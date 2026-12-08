@@ -45,7 +45,8 @@ export function ServicePage() {
   }
   const data = imported ? preview.data ?? null : null;
   const refetching = (index.fetching || (imported && preview.isFetching) || managers.query.isFetching) && !index.loading;
-  const drawer = tab === "actions" && service ? <ActionDrawer model={actions} data={data} /> : null;
+  // Only an open action is a drawer: on phones any drawer covers the page.
+  const drawer = tab === "actions" && service && actions.open ? <ActionDrawer model={actions} data={data} /> : null;
 
   let toolbar = null;
   let header = null;

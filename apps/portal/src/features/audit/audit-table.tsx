@@ -10,11 +10,13 @@ import { auditDayGroups, auditRecordPhase, auditTokenLabel, auditUpstreamSummary
 import {
   Banner,
   Button,
+  cx,
   type DataColumn,
   DataTable,
   EmptyState,
   errorMessage,
   ErrorState,
+  Icon,
   List,
   ListFooter,
   ListPager,
@@ -22,6 +24,8 @@ import {
   StateCell,
   TableGroupHeader,
   Time,
+  toneClass,
+  useAppShell,
   useNow
 } from "../../workbench";
 import { AUDIT_TIMEOUT_MESSAGE, type AuditEventsModel } from "./audit-data";
@@ -50,6 +54,8 @@ type ColumnOptions = {
   tokenNames: Map<string, string>;
   /** Node shows only when the loaded records come from several nodes. */
   showNode: boolean;
+  /** The narrow (phone) layout: decisions show their icon and services drop the related-service badge, so the action has room. */
+  narrow: boolean;
 };
 
 /*
@@ -63,7 +69,7 @@ type ColumnOptions = {
  * primary cell reads "<action> on <service>" to assistive tech (the row
  * link's name).
  */
-function auditColumns({ types, who, principalNames, tokenNames, showNode }: ColumnOptions): DataColumn<AuditRecord>[] {
+function auditColumns({ types, who, principalNames, tokenNames, showNode, narrow }: ColumnOptions): DataColumn<AuditRecord>[] {
   const columns: (DataColumn<AuditRecord> | null)[] = [
     {
       key: "time",
@@ -76,14 +82,18 @@ function auditColumns({ types, who, principalNames, tokenNames, showNode }: Colu
       cell: (record) => {
         const decision = decisionMeta(record.decision);
         const outcome = auditResourcePresentation(record, types)?.outcome;
-        return <StateCell label={outcome?.label ?? decision.label} tone={outcome?.tone ?? decision.tone} quiet={record.decision === "allow"} />;
+        const label = outcome?.label ?? decision.label;
+        const tone = outcome?.tone ?? decision.tone;
+        // Phones: the decision's icon, so its shape and not only its colour tells it apart.
+        if (narrow) return <Icon name={decision.icon} title={label} className={cx("pt-decision-icon", toneClass(tone))} />;
+        return <StateCell label={label} tone={tone} quiet={record.decision === "allow"} />;
       }
     },
     {
       key: "service",
       header: "Service",
       cell: (record) => record.service,
-      extra: (record) => (relatedServiceOf(record) ? <RelatedService record={record} /> : null)
+      extra: (record) => (!narrow && relatedServiceOf(record) ? <RelatedService record={record} /> : null)
     },
     {
       key: "action",
@@ -182,7 +192,8 @@ export function AuditTable({ label, model, url, who, principalNames, tokenNames,
     return { byRecord, titles };
   }, [records, now]);
   const showNode = useMemo(() => showAuditNodeColumn(records), [records]);
-  const columns = useMemo(() => auditColumns({ types, who, principalNames, tokenNames, showNode }), [types, who, principalNames, tokenNames, showNode]);
+  const narrow = useAppShell()?.narrow ?? false;
+  const columns = useMemo(() => auditColumns({ types, who, principalNames, tokenNames, showNode, narrow }), [types, who, principalNames, tokenNames, showNode, narrow]);
   const last = records[records.length - 1];
 
   const loading = model.loading || (records.length === 0 && !events.isError && (events.isPlaceholderData || !events.data));

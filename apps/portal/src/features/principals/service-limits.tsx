@@ -60,7 +60,7 @@ export function ServiceLimitsTab({ principalId, identityAuthority }: { principal
   return (
     <>
       <p className="pt-prose">Invocations this principal may make to each service within a rolling window. An override replaces the service default for this principal only.</p>
-      <div className="wb-table-card">
+      <div className="wb-table-card overflow-x-auto">
         <table className="wb-table service-limits">
           <thead>
             <tr>

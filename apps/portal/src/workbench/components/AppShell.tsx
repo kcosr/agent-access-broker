@@ -26,11 +26,17 @@ import { IconButton } from "./Button";
 export interface AppShellProps {
   /**
    * <TopBar>. Omit it when the sidebar carries the navigation (brand,
-   * SidebarNav, SidebarFoot): the sidebar then runs the full height.
+   * SidebarNav, SidebarFoot): the sidebar then runs the full height. Not
+   * rendered while the `narrow` layout is in effect: its bar replaces it.
    */
   topBar?: ReactNode;
   /** <Sidebar>; omit on settings-style pages. */
   sidebar?: ReactNode;
+  /**
+   * Controls below the expand button in the collapsed desktop rail. With
+   * them the rail is shown even beside a SidebarToggle outside the sidebar.
+   */
+  sidebarRail?: ReactNode;
   /**
    * A media query ("(max-width: 900px)") under which the sidebar leaves the
    * layout: a bar atop the main pane holds a Menu button that opens the
@@ -38,6 +44,7 @@ export interface AppShellProps {
    * and focus stays in the sidebar and the overlays opened from it. Escape,
    * the scrim, a link or a navigation closes it; focus then returns to Menu,
    * or goes to the main pane after a link to another page or a navigation.
+   * Applies to pages with a sidebar or `narrowNav`.
    */
   narrow?: string | undefined;
   /**
@@ -48,6 +55,14 @@ export interface AppShellProps {
   narrowMenu?: "drawer" | "sheet" | undefined;
   /** The narrow bar's content after the Menu button (a Brand, a way back). */
   narrowBar?: ReactNode;
+  /**
+   * The app's navigation for the narrow menu, in a shell whose top bar
+   * carries it (a space switch, the tabs as SidebarNav links, a SidebarFoot
+   * with status and theme). The menu shows it first, then the page's
+   * sidebar, in one scroll container; pages without a sidebar get the
+   * narrow layout too.
+   */
+  narrowNav?: ReactNode;
   /**
    * Keep the narrow sidebar open for selected links, such as section switches
    * inside the sidebar. Their matching URL change also keeps it open; other
@@ -68,7 +83,10 @@ export interface AppShellProps {
   sidebarMin?: number | undefined;
   sidebarMax?: number | undefined;
   sidebarDefault?: number | undefined;
-  /** <Drawer> when an item is open, else null. Pushes the layout (third column). */
+  /**
+   * <Drawer> when an item is open, else null. Pushes the layout (third
+   * column); in the narrow layout it covers the viewport over the inert page.
+   */
   drawer?: ReactNode;
   /** Enable a pointer/keyboard separator on the drawer's left edge. */
   drawerResizable?: boolean | undefined;
@@ -169,6 +187,15 @@ export interface AppShellState {
 const AppShellContext = createContext<AppShellState | null>(null);
 
 /**
+ * Registers a SidebarToggle shown outside the sidebar (null inside the
+ * sidebar and outside a shell): while one is mounted, a collapsed sidebar
+ * needs no rail to come back.
+ */
+const SidebarToggleRegistry = createContext<
+  ((toggle: HTMLElement) => () => void) | null
+>(null);
+
+/**
  * Keyboard skip link: visually hidden until focused, then moves focus to the
  * element with `targetId` (without touching the URL, so hash routers are
  * safe). AppShell renders one; use this outside AppShell.
@@ -205,16 +232,28 @@ export function useAppShell(): AppShellState | null {
   return useContext(AppShellContext);
 }
 
-/** Top-bar button that collapses/expands the sidebar; renders nothing without one. */
+/**
+ * Top-bar button that collapses/expands the sidebar; renders nothing without
+ * one. Outside the sidebar it replaces the collapsed sidebar's rail.
+ */
 export function SidebarToggle({
   className,
 }: {
   className?: string | undefined;
 }) {
   const shell = useAppShell();
-  if (!shell?.hasSidebar || shell.narrow) return null;
+  const register = useContext(SidebarToggleRegistry);
+  const ref = useRef<HTMLButtonElement | null>(null);
+  const shown = !!shell?.hasSidebar && !shell.narrow;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!shown || !register || !el) return;
+    return register(el);
+  }, [shown, register]);
+  if (!shell || !shown) return null;
   return (
     <IconButton
+      ref={ref}
       icon="sidebar"
       label={shell.sidebarCollapsed ? "Show sidebar" : "Hide sidebar"}
       aria-expanded={!shell.sidebarCollapsed}
@@ -233,17 +272,20 @@ function cssPx(el: Element, name: string): number {
 /**
  * The app frame: top bar across (optional), then sidebar | main | drawer. The document
  * never scrolls; only panes do. The sidebar is resizable (drag, or arrow keys
- * on the separator; double-click resets), collapsible (SidebarToggle or the
- * rail), and both are persisted. With a drawer open the layout keeps the main
+ * on the separator; double-click resets), collapsible (SidebarToggle, and
+ * the rail when no SidebarToggle outside the sidebar can expand it), and both
+ * are persisted. With a drawer open the layout keeps the main
  * pane at least 360px wide: the sidebar narrows or collapses and the drawer
  * narrows. Below the `narrow` query the sidebar opens over the page instead.
  */
 export function AppShell({
   topBar,
   sidebar,
+  sidebarRail,
   narrow: narrowQuery,
   narrowMenu = "drawer",
   narrowBar,
+  narrowNav,
   sidebarStorageKey,
   sidebarMin = 220,
   sidebarMax = 480,
@@ -263,6 +305,7 @@ export function AppShell({
 }: AppShellProps) {
   const frame = useRef<HTMLDivElement | null>(null);
   const drawerSlot = useRef<HTMLDivElement | null>(null);
+  const mainPane = useRef<HTMLDivElement | null>(null);
   const pane = useRef<HTMLDivElement | null>(null);
   const rail = useRef<HTMLDivElement | null>(null);
   // Where focus should go once the sidebar is shown again.
@@ -285,13 +328,41 @@ export function AppShell({
     () => !!collapsedKey && readStorage(collapsedKey) === "1",
   );
   const [forceExpanded, setForceExpanded] = useState(false);
+  // SidebarToggles shown outside the sidebar (SidebarToggleRegistry).
+  const [toggles, setToggles] = useState<readonly HTMLElement[]>([]);
+  const registerToggle = useCallback((toggle: HTMLElement) => {
+    setToggles((list) => [...list, toggle]);
+    return () => setToggles((list) => list.filter((t) => t !== toggle));
+  }, []);
   const [geo, setGeo] = useState({ frame: 0, drawer: 0 });
-  const hasTopBar = topBar !== undefined && topBar !== null && topBar !== false;
   const hasSidebar =
     sidebar !== undefined && sidebar !== null && sidebar !== false;
+  const hasNarrowNav =
+    narrowNav !== undefined && narrowNav !== null && narrowNav !== false;
   const hasDrawer = drawer !== undefined && drawer !== null && drawer !== false;
-  const narrow = useMediaQuery(narrowQuery) && hasSidebar;
+  const narrow = useMediaQuery(narrowQuery) && (hasSidebar || hasNarrowNav);
+  // While narrow, the narrow bar replaces the top bar.
+  const hasTopBar =
+    !narrow && topBar !== undefined && topBar !== null && topBar !== false;
   const sheet = narrow && narrowMenu === "sheet";
+  // In the narrow layout an open drawer covers the page, which is inert.
+  const drawerOverlay = narrow && hasDrawer;
+  // A drawer already open when the layout turns narrow (a rotation) now
+  // covers the inert page: move focus from the page into it. Focus in a
+  // dialog above stays where it is.
+  useLayoutEffect(() => {
+    if (!drawerOverlay) return;
+    const active = document.activeElement;
+    if (
+      !active ||
+      active === document.body ||
+      mainPane.current?.contains(active)
+    ) {
+      (drawerSlot.current?.firstElementChild as HTMLElement | null)?.focus({
+        preventScroll: true,
+      });
+    }
+  }, [drawerOverlay]);
   const [menuWanted, setMenuWanted] = useState(false);
   const menuOpen = narrow && menuWanted;
   const keptMenuLocation = useRef<string | null>(null);
@@ -357,6 +428,16 @@ export function AppShell({
   const collapsed =
     hasSidebar && (userCollapsed || (autoCollapsed && !forceExpanded));
   const sidebarShown = hasSidebar && !collapsed && !narrow;
+  // The collapsed sidebar's rail: for its controls, or as the way back when
+  // no SidebarToggle outside the sidebar can bring the sidebar back.
+  const railShown =
+    hasSidebar &&
+    collapsed &&
+    !narrow &&
+    ((sidebarRail !== undefined &&
+      sidebarRail !== null &&
+      sidebarRail !== false) ||
+      toggles.length === 0);
 
   const limit = laidOut
     ? Math.max(
@@ -370,7 +451,7 @@ export function AppShell({
       ? Math.max(
           drawerResizable ? drawerMin : DRAWER_MIN,
           geo.frame -
-            (sidebarShown ? width : hasSidebar ? RAIL_W : 0) -
+            (sidebarShown ? width : railShown ? RAIL_W : 0) -
             MAIN_MIN,
         )
       : null;
@@ -415,7 +496,7 @@ export function AppShell({
     },
     frame,
     {
-      enabled: hasDrawer && drawerResizable,
+      enabled: hasDrawer && drawerResizable && !narrow,
       preferred: drawerPreferred,
       width: drawerWidth,
       limit: drawerLimit,
@@ -593,7 +674,8 @@ export function AppShell({
   // Keep keyboard focus alive across collapse/expand, without fighting other
   // focus owners (a closing drawer returning focus to its row): expanding
   // moves focus into the sidebar only when asked (the rail, showSidebar's
-  // `focus`); collapsing moves it to the rail only when it was inside.
+  // `focus`); collapsing moves it to the rail (without one, to the
+  // SidebarToggle outside the sidebar) only when it was inside.
   const wasCollapsed = useRef(collapsed);
   useLayoutEffect(() => {
     if (wasCollapsed.current === collapsed) return;
@@ -607,7 +689,9 @@ export function AppShell({
       (focusInPane.current &&
         (!document.activeElement || document.activeElement === document.body))
     ) {
-      rail.current?.querySelector<HTMLElement>("button")?.focus();
+      (
+        rail.current?.querySelector<HTMLElement>("button") ?? toggles[0]
+      )?.focus();
     }
   }, [collapsed]);
 
@@ -647,115 +731,133 @@ export function AppShell({
 
   return (
     <AppShellContext.Provider value={shellState}>
-      <div
-        ref={frame}
-        className={cx(
-          "wb-app",
-          !hasTopBar && "wb-app--no-topbar",
-          narrow && "wb-app--narrow",
-          sheet && "wb-app--menu-sheet",
-          menuOpen && "is-menu-open",
-          (sidebarResize.dragging || drawerResize.dragging) && "is-resizing",
-          className,
-        )}
-        style={style as CSSProperties}
-      >
-        {/* While the narrow sidebar is open the page is inert: the skip link would lead nowhere. */}
-        {skipLink === false || menuOpen ? null : (
-          <SkipLink targetId={mainId}>{skipLink}</SkipLink>
-        )}
-        {/* Its own box: the top bar is inert with the page while the narrow sidebar is open. */}
-        {hasTopBar ? (
-          <div className="wb-app-topbar" inert={menuOpen}>
-            {topBar}
-          </div>
-        ) : null}
-        {menuOpen && !sheet ? (
-          <div
-            className="wb-scrim wb-narrow-scrim"
-            aria-hidden="true"
-            onClick={() => closeMenu("menu")}
-          />
-        ) : null}
-        {hasSidebar && collapsed && !narrow ? (
-          <div className="wb-sidebar-rail" ref={rail}>
-            <IconButton
-              icon="sidebar"
-              label="Show sidebar"
-              aria-expanded={false}
-              aria-controls={paneId}
-              onClick={() => showSidebar({ focus: "first" })}
+      <SidebarToggleRegistry.Provider value={registerToggle}>
+        <div
+          ref={frame}
+          className={cx(
+            "wb-app",
+            !hasTopBar && "wb-app--no-topbar",
+            narrow && "wb-app--narrow",
+            sheet && "wb-app--menu-sheet",
+            menuOpen && "is-menu-open",
+            (sidebarResize.dragging || drawerResize.dragging) && "is-resizing",
+            className,
+          )}
+          style={style as CSSProperties}
+        >
+          {/* While the narrow sidebar is open, or a narrow drawer covers the page, the page is inert: the skip link would lead nowhere. */}
+          {skipLink === false || menuOpen || drawerOverlay ? null : (
+            <SkipLink targetId={mainId}>{skipLink}</SkipLink>
+          )}
+          {/* Not rendered while narrow: the narrow bar replaces it. */}
+          {hasTopBar ? <div className="wb-app-topbar">{topBar}</div> : null}
+          {menuOpen && !sheet ? (
+            <div
+              className="wb-scrim wb-narrow-scrim"
+              aria-hidden="true"
+              onClick={() => closeMenu("menu")}
             />
-          </div>
-        ) : null}
-        {hasSidebar ? (
-          <div
-            className="wb-sidebar-pane"
-            id={paneId}
-            ref={pane}
-            hidden={narrow ? !menuOpen : collapsed}
-            onFocus={() => {
-              focusInPane.current = true;
-            }}
-            onBlur={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null))
-                focusInPane.current = false;
-            }}
-          >
-            {sheet ? (
-              <div className="wb-menu-sheet-bar">
-                <IconButton
-                  icon="x"
-                  label="Close menu"
-                  onClick={() => closeMenu("menu")}
-                />
-              </div>
-            ) : null}
-            {narrowQuery ? (
-              <OverlayScope layers={menuLayers} owner={menuOwner}>
-                {sidebar}
-              </OverlayScope>
-            ) : (
-              sidebar
-            )}
-            {sidebarResize.separator}
-          </div>
-        ) : null}
-        <div className="wb-app-main" inert={menuOpen}>
-          {narrow ? (
-            <header className="wb-narrow-bar">
-              <IconButton
-                ref={menuButton}
-                icon="list"
-                label="Menu"
-                aria-expanded={menuOpen}
-                aria-controls={paneId}
-                onClick={() => {
-                  if (menuOpen) closeMenu("menu");
-                  else {
-                    menuOpener.current = null;
-                    setMenuWanted(true);
-                  }
-                }}
-              />
-              {narrowBar}
-            </header>
           ) : null}
-          {children}
-        </div>
-        {hasDrawer ? (
+          {railShown ? (
+            <div className="wb-sidebar-rail" ref={rail}>
+              <IconButton
+                icon="sidebar"
+                label="Show sidebar"
+                aria-expanded={false}
+                aria-controls={paneId}
+                onClick={() => showSidebar({ focus: "first" })}
+              />
+              {sidebarRail}
+            </div>
+          ) : null}
+          {hasSidebar || narrow ? (
+            <div
+              className="wb-sidebar-pane"
+              id={paneId}
+              ref={pane}
+              hidden={narrow ? !menuOpen : collapsed}
+              onFocus={() => {
+                focusInPane.current = true;
+              }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+                  focusInPane.current = false;
+              }}
+            >
+              {sheet ? (
+                <div className="wb-menu-sheet-bar">
+                  <IconButton
+                    icon="x"
+                    label="Close menu"
+                    onClick={() => closeMenu("menu")}
+                  />
+                </div>
+              ) : null}
+              <SidebarToggleRegistry.Provider value={null}>
+                {narrowQuery ? (
+                  <OverlayScope layers={menuLayers} owner={menuOwner}>
+                    {/* The sidebar keeps its place in the tree as the layout
+                        changes, so its state survives a rotation. */}
+                    {hasNarrowNav ? (
+                      <div className="wb-narrow-menu">
+                        {narrow ? (
+                          <div className="wb-sidebar wb-narrow-nav">
+                            {narrowNav}
+                          </div>
+                        ) : null}
+                        {sidebar}
+                      </div>
+                    ) : (
+                      sidebar
+                    )}
+                  </OverlayScope>
+                ) : (
+                  sidebar
+                )}
+              </SidebarToggleRegistry.Provider>
+              {sidebarResize.separator}
+            </div>
+          ) : null}
           <div
-            className={cx("wb-app-drawer", drawerResizable && "is-resizable")}
-            inert={menuOpen}
-            ref={drawerSlot}
-            id={drawerId}
-            data-wb-drawer-slot=""
+            className="wb-app-main"
+            ref={mainPane}
+            inert={menuOpen || drawerOverlay}
           >
-            {drawer}
-            {drawerResizable ? drawerResize.separator : null}
+            {narrow ? (
+              <header className="wb-narrow-bar">
+                <IconButton
+                  ref={menuButton}
+                  icon="menu"
+                  label="Menu"
+                  aria-expanded={menuOpen}
+                  aria-controls={paneId}
+                  onClick={() => {
+                    if (menuOpen) closeMenu("menu");
+                    else {
+                      menuOpener.current = null;
+                      setMenuWanted(true);
+                    }
+                  }}
+                />
+                {narrowBar}
+              </header>
+            ) : null}
+            {children}
           </div>
-        ) : null}
-      </div>
+          {hasDrawer ? (
+            <div
+              className={cx("wb-app-drawer", drawerResizable && "is-resizable")}
+              inert={menuOpen}
+              ref={drawerSlot}
+              id={drawerId}
+              data-wb-drawer-slot=""
+            >
+              {drawer}
+              {drawerResizable ? drawerResize.separator : null}
+            </div>
+          ) : null}
+        </div>
+      </SidebarToggleRegistry.Provider>
     </AppShellContext.Provider>
   );
 }

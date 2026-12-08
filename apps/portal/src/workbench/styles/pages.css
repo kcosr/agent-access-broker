@@ -297,6 +297,10 @@
     line-height: var(--wb-lh-prose);
     color: var(--wb-fg-2);
   }
+  /* Its rows stack (below) when the section is narrow, as on a phone. */
+  .wb-settings-sec-body {
+    container: wb-settings / inline-size;
+  }
   .wb-settings-sec-body > p {
     margin: 0 0 10px;
     font-size: var(--wb-fs-13);
@@ -350,6 +354,18 @@
     flex-direction: column;
     flex-wrap: nowrap;
     align-items: stretch;
+  }
+  /* A narrow section puts each label above its control. */
+  @container wb-settings (max-width: 559px) {
+    .wb-settings-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+    .wb-settings-label,
+    .wb-settings-control {
+      flex: none;
+    }
   }
   .wb-settings-actions {
     display: flex;

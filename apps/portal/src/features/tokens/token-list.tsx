@@ -40,7 +40,8 @@ import {
   type Tone,
   Toolbar,
   ToolbarRow,
-  ToolbarSummary
+  ToolbarSummary,
+  useAppShell
 } from "../../workbench";
 import type { AccountSubject } from "../../app/active-route";
 import { useActionRunner } from "../../app/actions";
@@ -156,6 +157,8 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
   const { data, shown, list, actions, options, names, counts, activityHref } = model;
   const runner = useActionRunner();
   const executionContexts = options.options?.executionContexts;
+  // On phones the effect badge shows its icon and the name gives way sooner, so the row actions fit at 360px.
+  const narrow = useAppShell()?.narrow ?? false;
   const columns = useMemo<DataColumn<BrokerTokenRecord>[]>(
     () => [
       {
@@ -164,10 +167,10 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         sortable: true,
         // The name takes the spare width, so the row (and its highlight) spans the table.
         truncate: true,
-        minWidth: "16ch",
+        minWidth: narrow ? "10ch" : "16ch",
         title: (token) => token.name,
         cell: (token) => token.name,
-        extra: (token) => token.tokenClass === "agent_invoke" ? <TokenEffect readOnly={token.scopes.readOnly} /> : null
+        extra: (token) => token.tokenClass === "agent_invoke" ? <TokenEffect readOnly={token.scopes.readOnly} compact={narrow} /> : null
       },
       {
         key: "id",
@@ -256,7 +259,7 @@ export function TokenTable({ model, label = "Tokens" }: { model: TokenListModel;
         }
       }
     ],
-    [executionContexts, names, activityHref, runner, actions]
+    [executionContexts, names, activityHref, runner, actions, narrow]
   );
   const filtered = Boolean(list.state.q || list.state.status !== "current");
   const empty =

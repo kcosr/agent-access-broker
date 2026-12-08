@@ -33,6 +33,7 @@ import {
   ToolbarRow,
   ToolbarSummary,
   plural,
+  useAppShell,
   type DataColumn
 } from "../../workbench";
 import { GroupMenu } from "../../components/table-cells";
@@ -256,14 +257,14 @@ function CredentialSummary({ connection, administered }: { connection: Credentia
     );
   if (connection.method === "oauth") {
     return (
-      <span className="inline-flex items-center gap-2">
+      <span className="inline-flex flex-wrap items-center gap-2">
         <span>OAuth · {connection.displayName}</span>
         {connection.registration ? manage(oauthRowKey(connection.registration)) : null}
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex flex-wrap items-center gap-2">
       <Badge tone={credentialTone(connection)}>{credentialStatus(connection.credential)}</Badge>
       <span className="wb-muted">{connection.displayName}</span>
       {manage(connection.connection)}
@@ -275,6 +276,8 @@ export function AccessRows({ model }: { model: AccessListModel }) {
   const { data, options, effective, shown, list, services, grouped } = model;
   const query = options.query.isError ? options.query : effective.query;
   const byService = useMemo(() => new Map(services.map((service) => [service.service, service])), [services]);
+  // On phones the ungrouped Service column stays, so same-named actions of different services stay apart.
+  const narrow = useAppShell()?.narrow ?? false;
   const columns = useMemo<DataColumn<AccessRow>[]>(
     () => [
       // Action names are identifiers: the column hugs them (long ones end at the
@@ -295,7 +298,7 @@ export function AccessRows({ model }: { model: AccessListModel }) {
               key: "service",
               header: "Service",
               sortable: true,
-              priority: 3,
+              ...(narrow ? {} : { priority: 3 as const }),
               cell: (row: AccessRow) => <span title={row.service}>{byService.get(row.service)?.displayName ?? row.service}</span>
             } satisfies DataColumn<AccessRow>
           ]),
@@ -337,7 +340,7 @@ export function AccessRows({ model }: { model: AccessListModel }) {
         cell: (row) => row.description
       }
     ],
-    [grouped, byService]
+    [grouped, byService, narrow]
   );
   const filtered = Boolean(list.state.q || list.state.service || model.context || list.state.effect.length === 1);
   return (

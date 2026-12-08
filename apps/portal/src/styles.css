@@ -151,6 +151,12 @@
 
 /* Effective access: actions · contexts · resources, merged exactly (grant and
    token drawers, the grant editor's preview, the issue-token dialog). */
+/* Phone audit tables: the decision's icon in its tone. */
+.pt-decision-icon {
+  color: var(--wb-tone);
+  vertical-align: middle;
+}
+
 .pt-access-table {
   width: 100%;
   border-collapse: collapse;
@@ -236,11 +242,12 @@
 
 /* ---------- forms */
 /* Field spacing comes from the kit's wb-form-stack and wb-form-row. This row
-   keeps two fixed equal columns where wb-form-row would wrap: in narrow
-   modals (under its 2 × 200px) and around bare inputs (no Field). */
+   keeps two equal columns where wb-form-row would wrap: in narrow modals
+   (under its 2 × 200px) and around bare inputs (no Field). Narrower than
+   2 × 180px, as on a phone, it stacks. */
 .pt-form-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
   gap: 12px;
 }
 .pt-form-row > .wb-field {

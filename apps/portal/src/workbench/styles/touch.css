@@ -1,29 +1,45 @@
 /*
  * Touch targets: on narrow viewports and coarse pointers, controls grow to
  * 44px (rows of options to 40px) and text fields use 16px text, below which
- * mobile browsers zoom the page into a focused field. Desktop layouts are
- * unchanged.
+ * mobile browsers zoom the page into a focused field. Without hover (touch
+ * screens), keyboard-only hints are hidden. Desktop layouts are unchanged.
  */
 @layer wb.components {
   @media (max-width: 760px), (pointer: coarse) {
     .wb-btn,
     .wb-input,
-    .wb-copy-btn {
+    .wb-copy-btn,
+    .wb-filter-input,
+    .wb-combo,
+    .wb-top-search {
       min-height: 44px;
     }
     .wb-btn--icon,
-    .wb-copy-btn {
+    .wb-copy-btn,
+    .wb-topbar[data-wb-search="icon"] .wb-top-search,
+    .wb-narrow-bar .wb-top-search {
       min-width: 44px;
     }
     .wb-input,
-    .wb-input--mono {
+    .wb-input--mono,
+    .wb-filter-input,
+    .wb-combo-input {
       font-size: 16px;
     }
     .wb-seg-btn,
     .wb-tab,
     .wb-check,
-    .wb-switch-label {
+    .wb-switch-label,
+    .wb-nav-tab,
+    .wb-side-item,
+    .wb-side-check {
       min-height: 40px;
+    }
+    /* A combobox's toggle keeps its small look; its target overhangs it. */
+    .wb-combo-toggle::after {
+      content: "";
+      position: absolute;
+      inset: -9px;
     }
     /* A copy button's target overhangs its one-line block or line. */
     .wb-copy:not(.wb-copy--multiline) .wb-copy-actions {
@@ -31,6 +47,17 @@
     }
     .wb-copy--plain .wb-copy-actions {
       margin-block: -12px;
+    }
+  }
+  @media (hover: none) {
+    /* No hover to reveal them: row actions stay visible. */
+    .wb-row-actions {
+      opacity: 1;
+    }
+    .wb-list-foot > span:has(> .wb-kbd),
+    .wb-filter > .wb-kbd,
+    .wb-palette-foot {
+      display: none;
     }
   }
 }

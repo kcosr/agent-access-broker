@@ -169,7 +169,7 @@ function OwnServiceLimits() {
           No services are available to you.
         </EmptyState>
       ) : (
-        <div className="wb-table-card">
+        <div className="wb-table-card overflow-x-auto">
           <table className="wb-table own-service-limits">
             <thead>
               <tr>

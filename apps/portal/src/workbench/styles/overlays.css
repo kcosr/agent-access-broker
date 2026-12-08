@@ -158,6 +158,7 @@
     flex-direction: column;
     width: min(560px, 92vw);
     max-height: 82vh;
+    max-height: 82dvh;
     border: 1px solid var(--wb-border-strong);
     border-radius: var(--wb-radius-modal);
     background: var(--wb-surface);
@@ -172,11 +173,13 @@
     top: 18vh;
     width: min(440px, 92vw);
     max-height: 70vh;
+    max-height: 70dvh;
   }
   .wb-modal--lg {
     top: 7vh;
     width: min(760px, 92vw);
     max-height: 86vh;
+    max-height: 86dvh;
   }
   .wb-modal-head {
     display: flex;
@@ -238,6 +241,7 @@
     flex-direction: column;
     width: min(660px, 92vw);
     max-height: 76vh;
+    max-height: 76dvh;
     overflow: hidden;
     border: 1px solid var(--wb-border-strong);
     border-radius: var(--wb-radius-modal);

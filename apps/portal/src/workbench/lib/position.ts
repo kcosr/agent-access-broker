@@ -2,7 +2,12 @@
 import { useLayoutEffect, useState } from "react";
 import type { CSSProperties, RefObject } from "react";
 
-export type Placement = "bottom-start" | "bottom-end" | "top-start" | "top-end";
+export type Placement =
+  | "bottom-start"
+  | "bottom-end"
+  | "top-start"
+  | "top-end"
+  | "right-start";
 
 const GAP = 6;
 const MARGIN = 8;
@@ -14,24 +19,40 @@ export function computePosition(
   viewport: { width: number; height: number },
   gap = GAP,
 ): { top: number; left: number } {
-  const below = anchor.bottom + gap;
-  const above = anchor.top - gap - size.height;
-  const fitsBelow = below + size.height <= viewport.height - MARGIN;
-  const fitsAbove = above >= MARGIN;
-  const wantsTop = placement.startsWith("top");
-  let top = wantsTop
-    ? fitsAbove || !fitsBelow
-      ? above
-      : below
-    : fitsBelow || !fitsAbove
-      ? below
-      : above;
-  top = Math.max(MARGIN, Math.min(top, viewport.height - size.height - MARGIN));
-  let left = placement.endsWith("end")
-    ? anchor.right - size.width
-    : anchor.left;
-  left = Math.max(MARGIN, Math.min(left, viewport.width - size.width - MARGIN));
-  return { top: Math.round(top), left: Math.round(left) };
+  let top: number;
+  let left: number;
+  if (placement === "right-start") {
+    const right = anchor.right + gap;
+    const roomRight = viewport.width - MARGIN - right;
+    const roomLeft = anchor.left - gap - MARGIN;
+    left =
+      size.width <= roomRight || roomRight >= roomLeft
+        ? right
+        : anchor.left - gap - size.width;
+    top = anchor.top;
+  } else {
+    const below = anchor.bottom + gap;
+    const above = anchor.top - gap - size.height;
+    const fitsBelow = below + size.height <= viewport.height - MARGIN;
+    const fitsAbove = above >= MARGIN;
+    const wantsTop = placement.startsWith("top");
+    top = wantsTop
+      ? fitsAbove || !fitsBelow
+        ? above
+        : below
+      : fitsBelow || !fitsAbove
+        ? below
+        : above;
+    left = placement.endsWith("end") ? anchor.right - size.width : anchor.left;
+  }
+  return {
+    top: Math.round(
+      Math.max(MARGIN, Math.min(top, viewport.height - size.height - MARGIN)),
+    ),
+    left: Math.round(
+      Math.max(MARGIN, Math.min(left, viewport.width - size.width - MARGIN)),
+    ),
+  };
 }
 
 /**
