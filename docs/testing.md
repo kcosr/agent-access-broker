@@ -68,7 +68,7 @@ host OAuth fixture exercises a missing candidate-search scope and recovery
 for a concurrent Jira read. Run these tests from the repository root.
 
 ```bash
-cargo test --locked -p agent-access-jira --lib watchers::
+cargo test --locked -p agent-access-jira --lib watcher
 cargo test --locked -p agent-access-broker-host --lib watcher_search_missing_scope
 cargo test --locked -p agent-access --test jira_smoke watchers::
 ```
