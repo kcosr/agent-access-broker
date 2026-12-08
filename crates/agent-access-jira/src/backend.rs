@@ -10,8 +10,49 @@ use agent_access_provider::host::UpstreamClientFactory;
 #[path = "backend_issue_types_tests.rs"]
 mod issue_types_tests;
 
+#[path = "watchers/backend.rs"]
+mod watcher_wire;
+
 #[async_trait]
 pub trait JiraBackend: Send + Sync {
+    /// One issue-scoped search window of users with browse permission.
+    async fn watcher_candidates(
+        &self,
+        _issue_key: &str,
+        _query: &str,
+        _start_at: u32,
+        _max_results: u32,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira watcher search".into(),
+        ))
+    }
+
+    /// Watcher identities visible to this credential on a confirmed issue ID.
+    async fn issue_watchers(
+        &self,
+        _issue_id: &str,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira watcher list".into(),
+        ))
+    }
+
+    /// One explicit account, with one mutation request to a confirmed issue ID.
+    async fn change_watcher(
+        &self,
+        _issue_id: &str,
+        _account_id: &str,
+        _add: bool,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira watcher mutation".into(),
+        ))
+    }
+
     /// Compact identity and status read, addressed by confirmed immutable issue ID.
     async fn issue_status(
         &self,
@@ -1068,6 +1109,35 @@ impl HttpJiraBackend {
 
 #[async_trait]
 impl JiraBackend for HttpJiraBackend {
+    async fn watcher_candidates(
+        &self,
+        issue_key: &str,
+        query: &str,
+        start_at: u32,
+        max_results: u32,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        watcher_wire::search(self, issue_key, query, start_at, max_results, credential).await
+    }
+
+    async fn issue_watchers(
+        &self,
+        issue_id: &str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        watcher_wire::list(self, issue_id, credential).await
+    }
+
+    async fn change_watcher(
+        &self,
+        issue_id: &str,
+        account_id: &str,
+        add: bool,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
+        watcher_wire::change(self, issue_id, account_id, add, credential).await
+    }
+
     async fn issue_status(
         &self,
         issue_id: &str,

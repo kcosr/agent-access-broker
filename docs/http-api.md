@@ -3362,7 +3362,10 @@ verification. The closed result reports
 `mutationStatus = "applied_unverified"`, `retrySafe = false`, a fixed
 `verificationStage`, and only proven IDs under `safeLocators`; a partial Jira
 or Confluence attachment batch also keeps its `status`, `attachments`, and
-`failures`. GitLab provisioning
+`failures`. For Jira watcher batches, the result retains the caller's submitted
+account IDs and per-account outcomes in `items`. Only the confirmed issue
+locators appear in `safeLocators`. See
+[watcher batch recovery](providers-jira.md#issue-watchers). GitLab provisioning
 uses `userId`, `tokenId`, and `previousTokenId` when available. It never carries
 submitted bodies, paths, patches, messages, user names, or tokens. Callers must
 refresh by the returned IDs and must not automatically retry.
@@ -3677,8 +3680,9 @@ reported as `upstream_rate_limited`, because waiting and retrying would repeat
 the write. The action reports `mutation_verification_failed` with
 `mutationStatus: "applied_unverified"`, `retrySafe: false`, its
 `verificationStage`, and `safeLocators` identifying what was created or
-changed; a partial batch keeps its `status`, `attachments`, and `failures`. The
-result carries no `retryAfterSeconds`, so the response has no `Retry-After`.
+changed. Partial attachment batches retain `status`, `attachments` and
+`failures`. Partial Jira watcher batches retain `status` and ordered `items`.
+The result carries no `retryAfterSeconds`, so the response has no `Retry-After`.
 Inspect the reported objects instead of repeating the mutation.
 
 JSON provider invocations have a supervised operation owner independent of the

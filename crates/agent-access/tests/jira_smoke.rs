@@ -2,6 +2,8 @@
 mod comment_bodies;
 #[path = "jira_smoke/create_fields.rs"]
 mod create_fields;
+#[path = "jira_smoke/gateway.rs"]
+mod gateway;
 #[path = "common/jira_catalog.rs"]
 mod jira_catalog;
 #[path = "common/list_mcp.rs"]
@@ -20,6 +22,8 @@ mod search_exclusions;
 mod transitions;
 #[path = "jira_smoke/update_fields.rs"]
 mod update_fields;
+#[path = "jira_smoke/watchers.rs"]
+mod watchers;
 use agent_access_broker_host::test_support::{
     FixtureDir, IsolatedBroker, ProviderFixture, RunningBroker,
 };

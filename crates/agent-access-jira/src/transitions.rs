@@ -4,7 +4,6 @@ use super::*;
 pub(super) const RESPONSE_BYTE_LIMIT: u64 = 1024 * 1024;
 const ITEM_LIMIT: usize = 100;
 const TEXT_LIMIT: usize = 1024;
-const ID_LIMIT: usize = 64;
 
 pub(super) static UNAVAILABLE: ProviderReasonDefinition = ProviderReasonDefinition::deny(
     "jira_transition_unavailable",
@@ -18,7 +17,7 @@ pub(super) static REJECTED: ProviderReasonDefinition = ProviderReasonDefinition:
 pub(super) fn descriptors() -> [ActionDescriptor; 2] {
     let locator = json!({"type":["string","null"], "description":"Issue key. Give exactly one non-null issue or url."});
     let url = json!({"type":["string","null"], "description":"Issue web URL. Give exactly one non-null issue or url."});
-    let id = json!({"type":"string", "pattern":"^[1-9][0-9]*$", "maxLength":ID_LIMIT});
+    let id = json!({"type":"string", "pattern":"^[1-9][0-9]*$", "maxLength":NUMERIC_ID_BYTES});
     [
         jira_read_action(
             "issue.transition.list",
@@ -134,7 +133,7 @@ pub(super) fn parse_apply(
         "resolutionId",
     ] {
         if let Some(value) = inputs.get(key)
-            && !value.as_str().is_some_and(is_id)
+            && !value.as_str().is_some_and(valid_bounded_numeric_id)
         {
             return Err(invalid(
                 "Jira transition IDs and status, issue and resolution IDs must be positive decimal strings of at most 64 bytes",
@@ -178,16 +177,10 @@ fn unavailable() -> ProviderError {
     )
 }
 
-fn is_id(value: &str) -> bool {
-    value.len() <= ID_LIMIT
-        && matches!(value.as_bytes().first(), Some(b'1'..=b'9'))
-        && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
 fn id(value: &Value) -> Result<&str, ProviderError> {
     value
         .as_str()
-        .filter(|value| is_id(value))
+        .filter(|value| valid_bounded_numeric_id(value))
         .ok_or_else(protocol)
 }
 
@@ -212,7 +205,7 @@ fn status(value: &Value) -> Result<Value, ProviderError> {
 
 fn confirmed_status(value: Value, expected: &JiraIssueMetadata) -> Result<Value, ProviderError> {
     let metadata = backend::issue_metadata_from_value(value.clone()).map_err(jira_backend_error)?;
-    if !is_id(&metadata.id)
+    if !valid_bounded_numeric_id(&metadata.id)
         || !is_issue_key(&metadata.key)
         || issue_key_project(&metadata.key) != metadata.project
     {
@@ -319,7 +312,7 @@ impl JiraProvider {
             .confirm_authorized_issue(&inputs.locator, &lookup, request.resource_scopes()?)
             .await?;
         let metadata = confirmed.value;
-        if !is_id(&metadata.id) {
+        if !valid_bounded_numeric_id(&metadata.id) {
             return Err(protocol());
         }
         let current = self
@@ -368,7 +361,7 @@ impl JiraProvider {
             .confirm_authorized_issue(&inputs.locator, &lookup, request.resource_scopes()?)
             .await?;
         let metadata = confirmed.value;
-        if !is_id(&metadata.id) {
+        if !valid_bounded_numeric_id(&metadata.id) {
             return Err(protocol());
         }
         if inputs

@@ -82,7 +82,7 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "jira")
         .unwrap();
-    assert_eq!(jira.actions.len(), 27);
+    assert_eq!(jira.actions.len(), 31);
     assert!(jira.actions.iter().all(|action| !matches!(
         action.action.as_str(),
         "issue.create.with_fields" | "issue.custom_field.set"

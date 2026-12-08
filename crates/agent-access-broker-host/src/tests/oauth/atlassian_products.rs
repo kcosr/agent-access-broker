@@ -19,7 +19,7 @@ use wiremock::matchers::{body_partial_json, query_param};
 
 const JIRA_GATEWAY: &str = "/ex/jira/11111111-2222-4333-8444-555555555555/rest/api/3";
 const CONFLUENCE_GATEWAY: &str = "/ex/confluence/11111111-2222-4333-8444-555555555555/wiki";
-/// The Jira scopes of the action inventory.
+/// Jira work scopes. Watcher candidate search requires additional consent.
 const JIRA_SCOPES: [&str; 2] = ["read:jira-work", "write:jira-work"];
 /// The Confluence scopes of the action inventory.
 const CONFLUENCE_SCOPES: [&str; 15] = [
@@ -40,8 +40,7 @@ const CONFLUENCE_SCOPES: [&str; 15] = [
     "delete:comment:confluence",
 ];
 
-/// The shared registration's scopes: the inventory with `read:me` and
-/// `offline_access`.
+/// The shared registration's configured scopes, including identity and refresh.
 fn profile_scopes() -> Vec<String> {
     ["read:me", "offline_access"]
         .into_iter()
@@ -665,6 +664,91 @@ async fn jira_project_listing_uses_oauth_refresh_and_filters_the_live_collection
             format!("GET {collection} Bearer atlassian-access-2"),
         ]
     );
+}
+
+#[tokio::test]
+async fn watcher_search_missing_scope_rejects_both_versions_and_other_jira_reads_recover() {
+    let atlassian = MockServer::start().await;
+    let fixture = products_fixture(&atlassian, false).await;
+    fixture.grant_collection("jira", "issue.watcher.candidate.search", "jira-eng");
+    fixture.atlassian_connected(&atlassian, 1, "connect").await;
+    let consented = atlassian.received_requests().await.unwrap().len();
+    for number in 1..=2 {
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_partial_json(json!({
+                "grant_type": "refresh_token",
+                "refresh_token": format!("atlassian-refresh-{number}")
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token(number + 1, None)))
+            .expect(1)
+            .mount(&atlassian)
+            .await;
+    }
+    let issue = format!("{JIRA_GATEWAY}/issue/ENG-1");
+    let by_id = format!("{JIRA_GATEWAY}/issue/10001");
+    for number in 1..=3 {
+        mount_gateway(&atlassian, &issue, number, jira_issue()).await;
+        mount_gateway(&atlassian, &by_id, number, jira_issue()).await;
+    }
+    let search = format!("{JIRA_GATEWAY}/user/viewissue/search");
+    mount_gateway(&atlassian, &search, 1, ResponseTemplate::new(401)).await;
+    let replayed = Arc::new(tokio::sync::Notify::new());
+    let on_replay = replayed.clone();
+    Mock::given(method("GET"))
+        .and(path(search.as_str()))
+        .and(header_is("authorization", "Bearer atlassian-access-2"))
+        .respond_with(move |_: &wiremock::Request| {
+            on_replay.notify_one();
+            ResponseTemplate::new(401).set_body_string("PRIVATE_SCOPE_REJECTION")
+        })
+        .expect(1)
+        .mount(&atlassian)
+        .await;
+
+    let candidate_search = fixture.invoke_product(
+        "jira",
+        "issue.watcher.candidate.search",
+        "watcher-search-missing-scope",
+        json!({"issue": "ENG-1", "query": "Alice"}),
+    );
+    let concurrent_view = async {
+        tokio::time::timeout(Duration::from_secs(10), replayed.notified())
+            .await
+            .expect("candidate search must replay its first 401");
+        fixture
+            .invoke_product(
+                "jira",
+                "issue.view",
+                "watcher-concurrent-view",
+                json!({"issue": "ENG-1"}),
+            )
+            .await
+    };
+    let ((_, failed), (status, viewed)) = tokio::join!(candidate_search, concurrent_view);
+    assert_eq!(failed["reasonCode"], "credential_invalid", "{failed}");
+    assert!(!failed.to_string().contains("PRIVATE_SCOPE_REJECTION"));
+    assert_eq!(status, StatusCode::OK, "{viewed}");
+
+    // Once the second 401 has fenced version 2, later reads use version 3.
+    let before_view = atlassian.received_requests().await.unwrap().len();
+    let (status, viewed) = fixture
+        .invoke_product(
+            "jira",
+            "issue.view",
+            "watcher-subsequent-view",
+            json!({"issue": "ENG-1"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{viewed}");
+    let requests = gateway_requests(&atlassian, before_view).await;
+    assert!(!requests.is_empty());
+    assert!(
+        requests
+            .iter()
+            .all(|call| call.ends_with("Bearer atlassian-access-3"))
+    );
+    assert_eq!(refreshes(&atlassian, consented).await, 2);
 }
 
 #[tokio::test]

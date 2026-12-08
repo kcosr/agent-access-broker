@@ -201,16 +201,20 @@ document one service-account token holding both products' scopes.
   service tokens, each probed on the route its type selects; OAuth connections
   are checked by connecting them.
 
-Each action needs these Atlassian OAuth scopes:
+The following table lists the classic Atlassian OAuth scopes.
 
 | Actions | Scopes |
 | --- | --- |
-| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
-| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
+| `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
+| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
+| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
-`read:jira-user` serves only token verification and is not needed. The
-registration also requests `read:me` and `offline_access`; see
-[Atlassian scopes](oauth.md#atlassian-scopes).
+For delegated candidate search, enable the user-search scope in both the
+Atlassian app and the selected Broker OAuth profile. Reconnect affected users
+before granting search. If Jira returns 401 for missing scope, the ordinary
+one-time OAuth recovery can invalidate the current access version shared by
+other requests. Repair the configured scopes before reconnecting. Registration
+also requires `read:me` and `offline_access`. [Atlassian scopes](oauth.md#atlassian-scopes)
 
 Create `jira_project` resources and action grants through the configured policy
 authority, then validate and reload configuration. Start with a granted view or
@@ -516,6 +520,10 @@ The provider exposes these actions.
 | `issue.update` | `project` | yes |
 | `issue.transition.list` | `project` | yes |
 | `issue.transition.apply` | `project` | yes |
+| `issue.watcher.candidate.search` | `project` | yes |
+| `issue.watcher.list` | `project` | yes |
+| `issue.watcher.add` | `project` | yes |
+| `issue.watcher.remove` | `project` | yes |
 | `issue.parent.set` | `project` | yes |
 | `issue.dependency.add` | `project` | yes |
 | `search` | `project` | no |
@@ -588,14 +596,14 @@ that readback, or Jira rejecting its access again, reports the same
 `mutation_verification_failed` receipt; before the mutation, such a failure
 keeps its own reason without a receipt.
 
-A Jira write action sends its mutation request after its reads. When the Broker
-proves that request never reached Jira, because no connection was established
+For a single Jira mutation or the first write in a batch, when the Broker
+proves the request never reached Jira, because no connection was established
 (including a connect timeout) or the request could not be built, the action
 keeps its ordinary failure and adds `mutationStatus: "not_applied"`,
 `retrySafe: true` to its result: nothing was applied, and the action can be
-repeated. Every write action except `attachment.add` sends a single mutation
-and fails with `upstream_connection_failed` (`Jira request failed`) or
-`upstream_timeout` (`Jira request timed out`). An `attachment.add` batch whose
+repeated. Single mutations keep `upstream_connection_failed` or
+`upstream_timeout`. [Watcher batches](#issue-watchers) return their ordered
+per-account outcomes. An `attachment.add` batch whose
 first upload was never sent keeps `upstream_failed` with `Jira attachment
 upload failed` (see [Attachments](#attachments)). A read that was never sent
 carries no receipt.
@@ -1406,6 +1414,87 @@ attempted field IDs, counts, and notification mode while excluding field
 values and raw Jira errors. If Jira accepts the write and readback fails,
 the result carries an `applied_unverified` receipt with confirmed issue locators.
 Use a fresh authorized read to reconcile an uncertain write.
+
+## Issue watchers
+
+All four actions take an existing `issue` key. Pass the immutable `issue.id`
+from a discovery result as `expectedIssueId` on a subsequent page or write.
+Each action has a separate `jira_project` grant. A picker can use
+`issue.watcher.candidate.search` and `issue.watcher.add` to add people, or
+`issue.watcher.list` and `issue.watcher.remove` to remove them. A caller that
+already has account IDs needs only the write grant. The Broker checks the caller’s project grant.
+Jira checks permissions for the execution credential selected for that action.
+
+| Action | Jira permissions and behavior |
+| --- | --- |
+| `issue.watcher.candidate.search` | Requires issue visibility and global **Browse users and groups**. Without that global permission Jira may return an empty page. Results can include existing watchers. |
+| `issue.watcher.list` | Requires **Browse Projects** and applicable issue security. **View voters and watchers** allows the execution account to see other people's identities. |
+| `issue.watcher.add`, `issue.watcher.remove` | Require **Browse Projects** and applicable issue security. Changing someone else's membership requires **Manage watcher list**. Pass an explicit ID even for the execution account itself. |
+
+Jira's **Allow users to watch issues** setting must be on for list, add and
+remove. Jira controls notification delivery. A successful watcher operation
+acknowledges membership processing. [Jira watcher API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-watchers/)
+
+For classic OAuth scopes, see [OAuth connections](#oauth-connections). With
+granular scopes, include the scopes required by Jira's **Get issue** endpoint
+for each credential that confirms issue identity. The watcher endpoints have
+these additional scope requirements. [Get issue](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get) · [User search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-user-search/#api-rest-api-3-user-viewissue-search-get)
+
+| Endpoint | Granular scopes |
+| --- | --- |
+| Search candidates | `read:issue:jira`, `read:project:jira`, `read:user:jira`, `read:application-role:jira`, `read:avatar:jira`, `read:group:jira` |
+| List watchers | `read:issue.watcher:jira`, `read:user:jira`, `read:avatar:jira` |
+| Add or remove a watcher | `write:issue.watcher:jira` |
+
+**Discovery.** Both reads return the confirmed issue, an `items` array and
+`nextStartAt`. Pass `startAt` and `maxResults` to page (default 25, maximum
+50). Candidate search takes a trimmed `query` of at least two characters and at
+most 128 UTF-8 bytes. Jira filters each requested window within its first 1,000
+users. Follow a non-null `nextStartAt` even after an empty page.
+
+Listing fetches Jira's visible watcher collection anew for each page and orders
+identifiable rows by account ID. Results can include inactive accounts and
+rows without display names. When Jira supplies them, `watchCount` and
+`isWatching` describe its count and the execution account's own membership.
+An account missing from a filtered list may still watch the issue.
+
+**Membership changes.** Supply 1–10 distinct, case-sensitive Jira account IDs
+in `accountIds`. The Broker checks the authorized project immediately before
+each write and sends one Jira request per account, in input order. A move or
+loss of visibility stops further writes when detected. The check and the
+following write are separate Jira requests. Jira acknowledges an add even
+when the account already watches the issue.
+
+The batch `status` is `complete` if every request was accepted, `partial` if
+at least one was accepted before the stop, and `failed` if there was no
+confirmed prefix. On a batch error, read `result.items` in the error
+envelope. Each row contains a submitted `accountId` and one status.
+
+| Row status | What the caller knows |
+| --- | --- |
+| `accepted` | Jira acknowledged the write. Leave this account out of a retry. |
+| `not_applied` | A refusal or credential failure established that this write had no effect. Inspect its reason. |
+| `not_sent` | The transport established that the write never reached Jira. |
+| `unknown` | The write may have reached Jira. |
+| `applied_unverified` | Jira returned success but its response failed validation. |
+| `not_attempted` | The Broker did not send this write. The stopping row includes its reason. Later rows have none. |
+
+A receipt's `mutationStatus` and `retrySafe` apply to the **whole batch**.
+A first 429 carries the bounded retry wait when supplied. A throttle after
+an accepted account yields `mutation_verification_failed` and
+`retrySafe: false`. Reconcile uncertain rows using a roster that reveals the
+account or an administrator who can see it. After a disconnect, final audit
+failure, or compact MCP delivery error, use the original list to reconcile
+if no rows are available. Replaying an earlier add can reverse a later removal.
+
+Audits identify the caller, action, credential mode, issue and available
+outcome counts. Account IDs, names and search terms are excluded. A caller
+needing an account-level history should retain the original IDs and authorized
+result under its own access controls. Typed CLI and generic `invoke` write a
+`mutation_verification_failed` envelope to stderr. JSON `send` writes its
+error envelope to stdout. Prepared output files are committed on success.
+MCP clients can read `structuredContent` even when the optional text contains
+only a rate-limit notice.
 
 ## Issue workflow transitions
 

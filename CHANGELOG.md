@@ -314,6 +314,10 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Jira issue watchers.** Search for people who can view an issue, list its
+  visible watchers, and add or remove up to ten accounts per call. Each action
+  has its own project grant. [Watcher permissions and results](docs/providers-jira.md#issue-watchers)
+
 - **Independent Jira custom-field defaults for create and update.**
   `update_default_policy` and `create_default_policy` default to `"deny"`
   with allowed field IDs. Operators can set either to `"allow"` with

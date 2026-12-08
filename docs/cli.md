@@ -1823,6 +1823,10 @@ agent-access --url http://127.0.0.1:8787 jira issue view PROJ-123 --output-conte
 agent-access --url http://127.0.0.1:8787 jira issue view --issue-url https://example.atlassian.net/browse/PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue create --project PROJ --issue-type-id 10001 --summary 'Document deployment rollout'
 agent-access --url http://127.0.0.1:8787 jira issue create --project PROJ --issue-type-id 10001 --summary 'Document deployment rollout' --content-file description.md --content-format markdown
+agent-access --url http://127.0.0.1:8787 jira issue watcher candidate search PROJ-123 --query Taylor
+agent-access --url http://127.0.0.1:8787 jira issue watcher add PROJ-123 --account-id acct-a --account-id acct-b
+agent-access --url http://127.0.0.1:8787 jira issue watcher list PROJ-123
+agent-access --url http://127.0.0.1:8787 jira issue watcher remove PROJ-123 --account-id acct-a
 agent-access --url http://127.0.0.1:8787 jira issue transition list PROJ-123
 agent-access --url http://127.0.0.1:8787 jira issue transition apply PROJ-123 --transition-id 31 --to-status-id 10002
 agent-access --url http://127.0.0.1:8787 jira issue update PROJ-123 --summary 'Clarify startup failure handling'
@@ -1844,6 +1848,11 @@ add `--include-bodies` to retrieve bodies in batches and continue with
 and ordering defaults. Optional list overrides use `--max-results` and
 `--order-by`. Included bodies require the existing comment-read permissions in
 the selected credential mode. See [comment reads](providers-jira.md#reading-comment-bodies).
+
+Watcher commands accept an issue key. Pass the discovered `issue.id` as
+`--expected-issue-id` to bind a later command to the same issue. Add and remove return
+one ordered outcome per account, including when a later write fails.
+[Watcher results and recovery](providers-jira.md#issue-watchers)
 
 For an Epic/child/dependency workflow, create the Epic with `jira issue create`,
 create already-parented child issues with `jira issue child create`, then link

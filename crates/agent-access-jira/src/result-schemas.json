@@ -65,6 +65,36 @@
       },
       "required": ["id", "key", "project", "webUrl"]
     },
+    "watcherUsers": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "properties": {"accountId": {"type": "string"}, "displayName": {"$ref": "#/definitions/nstr"}},
+        "required": ["accountId", "displayName"]
+      }
+    },
+    "acceptedWatchers": {
+      "type": "array", "minItems": 1, "maxItems": 10,
+      "items": {
+        "type": "object",
+        "properties": {"accountId": {"type": "string"}, "status": {"const": "accepted"}},
+        "required": ["accountId", "status"]
+      }
+    },
+    "watcherOutcomes": {
+      "type": "array", "minItems": 1, "maxItems": 10,
+      "description": "One row per submitted account, in input order. Only the stopping row carries a reason.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "accountId": {"type": "string"},
+          "status": {"enum": ["accepted", "not_applied", "not_sent", "unknown", "applied_unverified", "not_attempted"]},
+          "reason": {"enum": ["input_rejected", "credential_failed", "permission_denied", "issue_or_account_unavailable", "rate_limited", "upstream_rejected", "connect_failed", "upstream_timeout", "upstream_uncertain", "invalid_success", "issue_changed", "issue_check_failed", "deadline_reserve"]}
+        },
+        "required": ["accountId", "status"]
+      }
+    },
     "user": {
       "type": ["object", "null"],
       "properties": {
@@ -538,6 +568,76 @@
           "nextStartAt": {"type": ["integer", "null"], "description": "null on the last page"}
         },
         "required": ["operation", "project", "issueTypes", "startAt", "maxResults", "total", "count", "isLast", "nextStartAt"]
+      }
+    },
+    "issue.watcher.candidate.search": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.candidate.search"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "items": {"$ref": "#/definitions/watcherUsers"},
+          "nextStartAt": {"type": ["integer", "null"]}
+        },
+        "required": ["operation", "issue", "items", "nextStartAt"]
+      }
+    },
+    "issue.watcher.list": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.list"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "items": {"$ref": "#/definitions/watcherUsers"},
+          "nextStartAt": {"type": ["integer", "null"]},
+          "watchCount": {"type": "integer", "minimum": 0},
+          "isWatching": {"type": "boolean"}
+        },
+        "required": ["operation", "issue", "items", "nextStartAt"]
+      }
+    },
+    "issue.watcher.add": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.add"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "status": {"const": "complete"},
+          "items": {"$ref": "#/definitions/acceptedWatchers"}
+        },
+        "required": ["operation", "issue", "status", "items"]
+      },
+      "error": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.add"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "status": {"enum": ["failed", "partial"]},
+          "items": {"$ref": "#/definitions/watcherOutcomes"}
+        },
+        "required": ["operation", "issue", "status", "items"]
+      }
+    },
+    "issue.watcher.remove": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.remove"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "status": {"const": "complete"},
+          "items": {"$ref": "#/definitions/acceptedWatchers"}
+        },
+        "required": ["operation", "issue", "status", "items"]
+      },
+      "error": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "issue.watcher.remove"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "status": {"enum": ["failed", "partial"]},
+          "items": {"$ref": "#/definitions/watcherOutcomes"}
+        },
+        "required": ["operation", "issue", "status", "items"]
       }
     },
     "issue.view": {

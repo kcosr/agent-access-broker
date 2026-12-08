@@ -338,6 +338,76 @@
     ],
     "typedCommand": "Typed CLI wrapper: agent-access jira issue view [OPTIONS] [ISSUE]; run agent-access jira issue view --help for flags and input alternatives."
   },
+  "issue.watcher.add": {
+    "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
+    "workflow": "Add 1–10 distinct, case-sensitive account IDs to an existing issue. Use issue.watcher.candidate.search for discovery if granted, or supply known IDs directly. Jira acknowledges an account already watching. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
+    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to add another account. Supply an explicit account ID even for self-watch.",
+    "result": "One ordered items entry per submitted account ID. status=complete acknowledges all requests. A failed or partial batch carries its rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
+    "inputExamples": [
+      {
+        "label": "Add two selected accounts",
+        "inputs": {
+          "issue": "PROJ-123",
+          "expectedIssueId": "10042",
+          "accountIds": [
+            "acct-a",
+            "acct-b"
+          ]
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue watcher add [OPTIONS] --account-id <ACCOUNT_ID> <ISSUE>; run agent-access jira issue watcher add --help for flags and input alternatives."
+  },
+  "issue.watcher.candidate.search": {
+    "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
+    "workflow": "Find people who can view the issue, including current watchers. Supply a query of at least two characters and at most 128 UTF-8 bytes after trimming. Choose an accountId from the results if you have a separate issue.watcher.add grant.",
+    "requirements": "Jira requires global Browse users and groups and visibility of the issue. For delegated credentials, configure the user-search scope in the Atlassian app and Broker profile and reconnect before granting search.",
+    "result": "Returns the confirmed issue, items and nextStartAt. Pass maxResults from 1–50 (default 25). Jira selects a window of users before filtering it. Follow nextStartAt even on an empty page, until null at the 1,000-user boundary. Missing Jira permission can also produce an empty result.",
+    "inputExamples": [
+      {
+        "label": "Find by name on an issue",
+        "inputs": {
+          "issue": "PROJ-123",
+          "query": "Taylor"
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue watcher candidate search [OPTIONS] --query <QUERY> <ISSUE>; run agent-access jira issue watcher candidate search --help for flags and input alternatives."
+  },
+  "issue.watcher.list": {
+    "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
+    "workflow": "List identifiable current watchers visible to the selected Jira account. Select an accountId for a separately granted issue.watcher.remove. The list can include inactive accounts.",
+    "requirements": "Enable watching in Jira and grant the execution account Browse Projects and applicable issue visibility. View voters and watchers reveals other people's identities.",
+    "result": "Returns the confirmed issue, items, nextStartAt and Jira's watchCount and isWatching when supplied. Each page reads a fresh collection, sorted by account ID. Pass maxResults from 1–50 (default 25). A roster can withhold identities even with a positive count.",
+    "inputExamples": [
+      {
+        "label": "List visible watchers",
+        "inputs": {
+          "issue": "PROJ-123"
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue watcher list [OPTIONS] <ISSUE>; run agent-access jira issue watcher list --help for flags and input alternatives."
+  },
+  "issue.watcher.remove": {
+    "scope": "Use one issue key. This action authorizes its own Jira project grant. Pass the issue.id returned by discovery as expectedIssueId on a later page or selection.",
+    "workflow": "Remove 1–10 distinct, case-sensitive account IDs from an existing issue. Use issue.watcher.list if granted, or supply known IDs directly. Broker validates all IDs, rechecks the issue project before each write and stops at the first failure.",
+    "requirements": "Jira watching must be enabled. The execution account needs Browse Projects, applicable issue visibility and Manage watcher list to remove another account. Supply an explicit account ID even for self-watch.",
+    "result": "One ordered items entry per submitted account ID. status=complete acknowledges all requests. A failed or partial batch carries its rows in the error result. Keep accepted accounts out of retries. Reconcile unknown and applied_unverified rows using an authorized roster or someone with sufficient visibility. retrySafe, when present, applies to the entire batch.",
+    "inputExamples": [
+      {
+        "label": "Remove a selected watcher",
+        "inputs": {
+          "issue": "PROJ-123",
+          "expectedIssueId": "10042",
+          "accountIds": [
+            "acct-a"
+          ]
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue watcher remove [OPTIONS] --account-id <ACCOUNT_ID> <ISSUE>; run agent-access jira issue watcher remove --help for flags and input alternatives."
+  },
   "issue_type.fields.list": {
     "authorization": "Uses the selected execution credential in the authorized project. That credential needs Jira Browse Projects and Create Issues permissions. The Broker grant is read-only and independently authorized.",
     "workflow": "Choose the decimal-string issueTypeId from issue_type.list. Review the fields Jira reports for that project and type. Follow nextStartAt until it is null, using the same project, issue type and maxResults. The reported required and hasDefaultValue flags guide creation. Jira can enforce other rules when creating an issue.",

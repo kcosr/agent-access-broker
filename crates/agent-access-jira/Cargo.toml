@@ -32,5 +32,6 @@ url.workspace = true
 agent-access-provider = { path = "../agent-access-provider", features = ["test-support"] }
 bytes.workspace = true
 jsonschema.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 wiremock.workspace = true

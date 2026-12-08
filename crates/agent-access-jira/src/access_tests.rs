@@ -1628,3 +1628,6 @@ async fn project_listing_continuations_survive_access_refresh_but_not_a_credenti
     assert_eq!(second.result["items"][0]["key"], "OPS");
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+#[path = "watchers/oauth_tests.rs"]
+mod watcher_oauth;

@@ -443,6 +443,8 @@ read_only = true
 # encoding = "json"
 # rotation = "rotate_refresh"
 #
+# Add read:jira-user in the app and this profile for delegated watcher candidate
+# search. After changing the profile, reconnect users before granting search.
 # [oauth.registrations.atlassian.permission_profiles.default]
 # scopes = ["read:me", "offline_access",
 #           "read:jira-work", "write:jira-work",
@@ -596,6 +598,18 @@ credential_mode = "service"
 # subjects = ["user:alice@example.com"]
 # service = "jira"
 # actions = ["issue_type.list", "issue.view", "issue.create", "issue.child.create", "issue.update", "issue.parent.set", "issue.dependency.add", "search", "comment.list", "comment.view", "comment.add", "comment.reply", "comment.update", "comment.delete", "comment.property.list", "comment.property.get", "comment.property.set", "comment.property.delete", "attachment.add", "attachment.list", "attachment.download", "verify"]
+# resources = { resource_ids = ["jira-ops"] }
+# execution_contexts = ["external"]
+# credential_mode = "per_user"
+#
+# Example: find and add watchers for OPS. For removal, grant issue.watcher.remove
+# and optionally issue.watcher.list to discover visible accounts. Each action
+# can be granted independently; callers with account IDs only need the write.
+#
+# [[policy.grants]]
+# subjects = ["user:alice@example.com"]
+# service = "jira"
+# actions = ["issue.watcher.candidate.search", "issue.watcher.add"]
 # resources = { resource_ids = ["jira-ops"] }
 # execution_contexts = ["external"]
 # credential_mode = "per_user"

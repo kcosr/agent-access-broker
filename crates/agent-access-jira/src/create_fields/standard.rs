@@ -1,4 +1,5 @@
 use super::{Choice, Field, OPTION_ID_CAP, invalid, valid_option_id};
+use crate::{ACCOUNT_ID_BYTES, ACCOUNT_ID_PATTERN, valid_account_id};
 use agent_access_provider::ProviderError;
 use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
@@ -6,9 +7,7 @@ use std::collections::BTreeSet;
 
 pub(crate) const LIST_LIMIT: usize = 20;
 const LABEL_BYTES: usize = 255;
-const ACCOUNT_ID_BYTES: usize = 128;
 const OPTION_ID_PATTERN: &str = "^[1-9][0-9]*$";
-const ACCOUNT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9:-]*$";
 const DATE_PATTERN: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$";
 
 // This order is also the order of the acknowledged standard field IDs.
@@ -213,14 +212,6 @@ fn valid_label(value: &str) -> bool {
         && !value
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
-}
-
-fn valid_account_id(id: &str) -> bool {
-    id.len() <= ACCOUNT_ID_BYTES
-        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
 }
 
 fn calendar_date(date: &str) -> Option<NaiveDate> {

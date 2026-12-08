@@ -27,6 +27,7 @@ mod tests;
 mod transitions;
 mod update_fields;
 mod validation;
+mod watchers;
 
 pub use backend::*;
 pub use config::*;
@@ -734,6 +735,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.push(project_view::descriptor());
     actions.push(create_fields::list_descriptor());
     actions.extend(transitions::descriptors());
+    actions.extend(watchers::descriptor::descriptors());
     if !config
         .content
         .comment_formats
@@ -933,6 +935,9 @@ impl Provider for JiraProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         let lookup_credential = self.optional_lookup_credential(request.lookup_access())?;
+        if watchers::is_watcher_action(request.action()) {
+            return watchers::resolve(self, &request, lookup_credential.as_ref()).await;
+        }
         self.lookup_scopes(
             request.action(),
             request.inputs(),
@@ -1000,6 +1005,7 @@ impl Provider for JiraProvider {
             "issue.update" => self.invoke_issue_update(request).await,
             "issue.transition.list" => self.invoke_transition_list(request).await,
             "issue.transition.apply" => self.invoke_transition_apply(request).await,
+            action if watchers::is_watcher_action(action) => watchers::invoke(self, request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
             "issue.dependency.add" => self.invoke_issue_dependency_add(request).await,
             "search" => self.invoke_search(request).await,
@@ -6484,6 +6490,25 @@ fn allowed_submitted_adf_mark_types() -> &'static BTreeSet<&'static str> {
         ]
         .into()
     })
+}
+
+const NUMERIC_ID_BYTES: usize = 64;
+
+fn valid_bounded_numeric_id(value: &str) -> bool {
+    value.len() <= NUMERIC_ID_BYTES
+        && matches!(value.as_bytes().first(), Some(b'1'..=b'9'))
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+const ACCOUNT_ID_BYTES: usize = 128;
+const ACCOUNT_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9:-]*$";
+
+fn valid_account_id(id: &str) -> bool {
+    id.len() <= ACCOUNT_ID_BYTES
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':'))
 }
 
 fn validate_numeric_id(value: &str, label: &str) -> Result<(), ProviderError> {

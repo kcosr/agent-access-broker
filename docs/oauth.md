@@ -564,12 +564,17 @@ Confluence `space.list` needs `read:space:confluence`. Existing connections are
 not broadened automatically; missing upstream permission remains a denial.
 
 Scopes are deployment configuration: the integration's permissions allow them
-and the profile requests them. The registration above requests what every Jira
-and Confluence action needs:
+and the profile requests them. The example above covers work on Jira issues
+and Confluence content. Choose additional scopes for the actions you grant.
 
 - `read:me` (User Identity API) lets the Broker identify the connected account,
   and `offline_access` lets it refresh access. The profile must request both.
-- Jira: `read:jira-work` for every action and `write:jira-work` for its writes.
+- Jira uses `read:jira-work` for reads and `write:jira-work` in addition for
+  writes. To grant `issue.watcher.candidate.search` to delegated users, also
+  enable `read:jira-user` in the Atlassian app and the selected Broker profile,
+  then reconnect affected users before granting search. Listing and changing
+  watchers by known account ID only need the work scopes. See the
+  [granular scopes and Jira permissions](providers-jira.md#issue-watchers).
 - Confluence: the classic scopes of its REST API v1 calls
   (`read:confluence-content.all`, `write:confluence-content`,
   `search:confluence`, `write:confluence-file` and
@@ -585,9 +590,9 @@ and Confluence action needs:
 [Confluence's](providers-confluence.md#oauth-connections) provider guides list
 the scopes of each action. A deployment that grants only some actions, such as
 reads, may request only their scopes; Atlassian refuses an action whose scope
-the profile omits. `read:jira-user` and
-`read:confluence-user` serve only token verification, which OAuth connections
-do not use. Request only scopes the integration's permissions include.
+the profile omits. Confluence's `read:confluence-user` serves only token
+verification, which OAuth connections do not use. Request only scopes the
+integration's permissions include.
 
 Changing the profile's scopes changes the registration, so every person
 reconnects.

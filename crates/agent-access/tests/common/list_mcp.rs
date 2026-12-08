@@ -12,11 +12,16 @@ pub struct StdioMcp {
     stdin: Option<ChildStdin>,
     responses: tokio::sync::mpsc::UnboundedReceiver<String>,
     next_id: u64,
+    response_timeout: std::time::Duration,
     tools: mcp_output::AdvertisedTools,
 }
 
 impl StdioMcp {
-    pub fn start(mut command: Command) -> Self {
+    pub fn start(command: Command) -> Self {
+        Self::start_with_timeout(command, std::time::Duration::from_secs(15))
+    }
+
+    pub fn start_with_timeout(mut command: Command, response_timeout: std::time::Duration) -> Self {
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AGENT_ACCESS_") {
                 command.env_remove(key);
@@ -46,6 +51,7 @@ impl StdioMcp {
             stdin,
             responses,
             next_id: 1,
+            response_timeout,
             tools: mcp_output::AdvertisedTools::new(
                 Some(agent_access_core::mcp::OutputSchemas::On),
                 None,
@@ -100,7 +106,7 @@ impl StdioMcp {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::time::timeout(self.response_timeout, async {
             loop {
                 let line = self.responses.recv().await.expect("stdio MCP closed");
                 let value: Value = serde_json::from_str(&line).unwrap();

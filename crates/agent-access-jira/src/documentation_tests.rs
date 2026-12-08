@@ -108,6 +108,9 @@ fn parse_example(
         }
         "issue.view" => parse_issue_view_inputs(inputs, config).map(|_| ()),
         "issue.update" => parse_issue_update_inputs(inputs, config).map(|_| ()),
+        watchers::SEARCH | watchers::LIST | watchers::ADD | watchers::REMOVE => {
+            watchers::parse(action, inputs).map(|_| ())
+        }
         "issue.transition.list" => transitions::parse_list(inputs, config).map(|_| ()),
         "issue.transition.apply" => transitions::parse_apply(inputs, config).map(|_| ()),
         "issue.create" => parse_issue_create_inputs(inputs, config).map(|_| ()),
@@ -218,7 +221,7 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 27);
+    assert_eq!(published.len(), 31);
     assert!(published.contains("issue.create"));
     assert!(!published.contains("issue.create.with_fields"));
     assert!(published.contains("issue.transition.list"));
