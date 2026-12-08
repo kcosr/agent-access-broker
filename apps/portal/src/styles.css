@@ -151,6 +151,12 @@
 
 /* Effective access: actions · contexts · resources, merged exactly (grant and
    token drawers, the grant editor's preview, the issue-token dialog). */
+/* Phone audit tables: the decision's icon in its tone. */
+.pt-decision-icon {
+  color: var(--wb-tone);
+  vertical-align: middle;
+}
+
 .pt-access-table {
   width: 100%;
   border-collapse: collapse;

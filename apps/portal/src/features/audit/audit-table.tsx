@@ -10,11 +10,13 @@ import { auditDayGroups, auditRecordPhase, auditTokenLabel, auditUpstreamSummary
 import {
   Banner,
   Button,
+  cx,
   type DataColumn,
   DataTable,
   EmptyState,
   errorMessage,
   ErrorState,
+  Icon,
   List,
   ListFooter,
   ListPager,
@@ -22,6 +24,7 @@ import {
   StateCell,
   TableGroupHeader,
   Time,
+  toneClass,
   useAppShell,
   useNow
 } from "../../workbench";
@@ -51,7 +54,7 @@ type ColumnOptions = {
   tokenNames: Map<string, string>;
   /** Node shows only when the loaded records come from several nodes. */
   showNode: boolean;
-  /** The narrow (phone) layout: decisions show their dot and services drop the related-service badge, so the action has room. */
+  /** The narrow (phone) layout: decisions show their icon and services drop the related-service badge, so the action has room. */
   narrow: boolean;
 };
 
@@ -79,7 +82,11 @@ function auditColumns({ types, who, principalNames, tokenNames, showNode, narrow
       cell: (record) => {
         const decision = decisionMeta(record.decision);
         const outcome = auditResourcePresentation(record, types)?.outcome;
-        return <StateCell label={outcome?.label ?? decision.label} tone={outcome?.tone ?? decision.tone} quiet={narrow || record.decision === "allow"} />;
+        const label = outcome?.label ?? decision.label;
+        const tone = outcome?.tone ?? decision.tone;
+        // Phones: the decision's icon, so its shape and not only its colour tells it apart.
+        if (narrow) return <Icon name={decision.icon} title={label} className={cx("pt-decision-icon", toneClass(tone))} />;
+        return <StateCell label={label} tone={tone} quiet={record.decision === "allow"} />;
       }
     },
     {

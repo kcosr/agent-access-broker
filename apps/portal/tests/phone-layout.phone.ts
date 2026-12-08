@@ -206,6 +206,8 @@ for (const viewport of VIEWPORTS) {
       }
       await page.goto(`${baseUrl}/ui/admin/audit`);
       const auditTable = page.getByRole("table", { name: "Audit records", exact: true });
+      // Decisions keep a shape cue, not only a colour: each phone row shows its decision's icon.
+      if (narrow) for (const decision of ["Allowed", "Denied"]) await expect(auditTable.getByRole("img", { name: decision, exact: true }).first()).toBeVisible();
       for (const action of ["auth.local.login", "issue.view", "issue.create"]) {
         const link = auditTable.getByRole("link", { name: new RegExp(`^${action.replace(".", "\\.")} on `) }).first();
         await expectTappable(link);
