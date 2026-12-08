@@ -11,7 +11,7 @@ named `workbench-ui` or `workbench-ui-kit`.
 [`VENDORED.md`](../apps/portal/src/workbench/VENDORED.md) records the upstream
 commit, and [`VENDORED.json`](../apps/portal/src/workbench/VENDORED.json) records
 the copied file hashes. The current pin is
-`81fedf89aa52a3f0d7d37dcf681043900ce37d24`. The copied components, helpers and
+`f7ab395c975bc0da2449d32d6e27f676f07a5623`. The copied components, helpers and
 styles originated in `kcosr/gh-dash` and were extracted into the shared kit.
 The snapshot also includes the kit's MIT `LICENSE`, local fonts and a portable
 verifier.

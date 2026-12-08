@@ -198,7 +198,12 @@ for (const viewport of VIEWPORTS) {
         for (const name of ["Jira", "Tracker"]) await expect(accessTable.getByRole("cell", { name, exact: true }).first()).toBeVisible();
       }
       await page.goto(`${baseUrl}/ui/tokens`);
-      for (const name of ["Pause laptop-cli", "Revoke laptop-cli"]) await expectTappable(page.getByRole("button", { name, exact: true }));
+      for (const name of ["Pause laptop-cli", "Revoke laptop-cli"]) {
+        const button = page.getByRole("button", { name, exact: true });
+        await expectTappable(button);
+        // Touch screens have no hover to reveal row actions; they stay shown.
+        expect(await button.evaluate((element) => getComputedStyle(element.closest(".wb-row-actions") ?? element).opacity)).toBe("1");
+      }
       await page.goto(`${baseUrl}/ui/admin/audit`);
       const auditTable = page.getByRole("table", { name: "Audit records", exact: true });
       for (const action of ["auth.local.login", "issue.view", "issue.create"]) {

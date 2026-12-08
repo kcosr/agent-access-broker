@@ -1,5 +1,5 @@
 {
-  "commit": "81fedf89aa52a3f0d7d37dcf681043900ce37d24",
+  "commit": "f7ab395c975bc0da2449d32d6e27f676f07a5623",
   "files": {
     ".gitattributes": "b204f987d9c4231fe20681f6c0c36db0f558a3ff0b4e9a1072881864c43ade29",
     "components/AppShell.tsx": "c97b8b5bde899e67d57fb47cafdd988c34e256089e3ad5beeb4fcb7155113c70",
@@ -124,7 +124,7 @@
     "styles/syntax.css": "9e6c59b44426d9711a1964a811cddacb4fa332b4c7d8cda49d7b588706b129f9",
     "styles/table.css": "91ea433277e9bf49964ab4f3437b079a941dab333c2cf0f00f600b49afe543c3",
     "styles/tokens.css": "ff7d557cf8e8bac4aff54bdae72b7f34ac33c9f8f24b1ac34fed72b27bb8d6c9",
-    "styles/touch.css": "7ca3ef8669b45f39480eb6bdc0244df458330141e1c9161608c71fb5fee8ccd3",
+    "styles/touch.css": "88e1675c812e423321a7170de00eac1b8320412b6733e4ba0e7fbbe99552340d",
     "styles/utilities.css": "e7853fec875f68d79564f1e26ed1524f2232e8748421d392a61b8a02f0bbdd24",
     "verify-vendor.mjs": "1d33ce0f47b632719953b45545bf8988609f369f0fba0c82a11e5e8eafb4d763"
   }

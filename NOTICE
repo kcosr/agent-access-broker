@@ -8,7 +8,7 @@ This declaration applies to the Broker distribution; it does not change the
 visibility or licensing metadata of the separate upstream repository.
 
 The shared UI snapshot comes from https://github.com/kcosr/workbench-ui at
-commit 81fedf89aa52a3f0d7d37dcf681043900ce37d24. Its components, helpers and
+commit f7ab395c975bc0da2449d32d6e27f676f07a5623. Its components, helpers and
 styles were originally extracted from https://github.com/kcosr/gh-dash.
 The gh-dash-derived portions retain this upstream notice:
 

@@ -50,6 +50,10 @@
     }
   }
   @media (hover: none) {
+    /* No hover to reveal them: row actions stay visible. */
+    .wb-row-actions {
+      opacity: 1;
+    }
     .wb-list-foot > span:has(> .wb-kbd),
     .wb-filter > .wb-kbd,
     .wb-palette-foot {
