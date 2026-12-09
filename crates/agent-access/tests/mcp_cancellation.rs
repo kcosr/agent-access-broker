@@ -1,4 +1,4 @@
-//! Exercise cancellation and current-protocol discovery through the actual CLI
+//! Exercise cancellation and current-protocol tool calls through the actual CLI
 //! subprocess. The delayed HTTP response makes cancellation observable at EOF.
 #[path = "common/mcp_output.rs"]
 mod mcp_output;
@@ -298,9 +298,30 @@ fn directory_entries(path: &Path) -> std::collections::BTreeSet<std::ffi::OsStri
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn current_protocol_discovers_and_lists_tools_without_initialize() {
+async fn current_protocol_discovers_lists_and_calls_tools_without_initialize() {
     let directory = tempfile::tempdir().unwrap();
     let broker = broker_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/services"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&broker)
+        .await;
+    let denial = json!({
+        "agentRequestId":"agent-echo",
+        "brokerRequestId":"broker-echo",
+        "decision":"deny",
+        "service":"fake",
+        "action":"echo",
+        "resourceScopes":{},
+        "reasonCode":"service_action_denied"
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/invoke/fake/echo"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(&denial))
+        .expect(1)
+        .mount(&broker)
+        .await;
     let mut client = Client::start(&config(directory.path(), &broker));
     let metadata = json!({
         "io.modelcontextprotocol/protocolVersion":"2026-07-28",
@@ -327,5 +348,29 @@ async fn current_protocol_discovers_and_lists_tools_without_initialize() {
     assert_eq!(listed["result"]["ttlMs"], 0);
     assert_eq!(listed["result"]["cacheScope"], "private");
     assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+    let services = client
+        .request(
+            3,
+            "tools/call",
+            json!({"_meta":metadata,"name":"services_list","arguments":{}}),
+        )
+        .await;
+    assert_eq!(services["result"]["resultType"], "complete", "{services}");
+    assert_eq!(services["result"]["isError"], false);
+    assert_eq!(
+        services["result"]["structuredContent"],
+        json!({"services":[]})
+    );
+    let refused = client
+        .request(
+            4,
+            "tools/call",
+            json!({"_meta":metadata,"name":"fake_echo","arguments":{"inputs":{}}}),
+        )
+        .await;
+    assert_eq!(refused["result"]["resultType"], "complete", "{refused}");
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(refused["result"]["structuredContent"], denial);
     client.finish().await;
+    broker.verify().await;
 }
