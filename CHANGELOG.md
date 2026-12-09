@@ -1036,6 +1036,7 @@ All notable changes to this project are documented in this file.
 
 - Local stdio MCP returns `resultType: "complete"` on completed tool replies
   for clients using MCP `2026-07-28`. See [MCP client interfaces](docs/mcp.md).
+  ([#152](https://github.com/kcosr/agent-access-broker/pull/152))
 
 - Jira comment reads preserve ADF with inline attachments, block cards,
   and documented media marks. Markdown and text show inline
