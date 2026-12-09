@@ -506,6 +506,7 @@ async fn stdio_discovers_authorized_actions_and_enforces_resources_with_live_tok
     let services = client
         .request("tools/call", json!({"name":"services_list","arguments":{}}))
         .await;
+    assert!(services["result"].get("resultType").is_none(), "{services}");
     assert_eq!(
         services["result"]["structuredContent"]["services"][0]["actions"],
         json!(["echo"])

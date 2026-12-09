@@ -28,13 +28,15 @@ HTTP client of the existing broker. The application launches it as a subprocess
 and exchanges MCP messages over stdin/stdout. No broker-side MCP endpoint or
 separately managed daemon is needed.
 
-The adapter uses the official Rust MCP SDK. It supports initialization and
-protocol negotiation, tool listing, tool calls, and cancellation. It exposes
-individual provider actions from the broker's runtime catalog, including Jira,
-Confluence, GitLab, CloudBees CI, Gmail, and Teams operations, plus five broker discovery
-helpers. It does
-not expose generic `invoke`/`send` tools, broker management operations, or
-gateway execution. Ordinary service/action discovery also omits gateways,
+The adapter uses the official Rust MCP SDK. It supports `server/discover` for
+`2026-07-28`, legacy `initialize` negotiation, tool listing, tool calls, and
+cancellation. Completed `2026-07-28` tool replies carry
+`resultType: "complete"`, including tool errors reported with `isError: true`.
+It exposes individual provider actions from the broker's runtime catalog,
+including Jira, Confluence, GitLab, CloudBees CI, Gmail, and Teams operations,
+plus five broker discovery helpers. It does not expose generic `invoke`/`send`
+tools, broker management operations, or gateway execution. Ordinary
+service/action discovery also omits gateways,
 including Git. Native clients use the administrator-provided gateway address
 and authentication setup. `resource_access_describe` can inspect caller-authorized
 access to a known gateway service; it does not list gateway services.
@@ -1378,7 +1380,8 @@ transport framing, pagination, local file/secret handling, multipart adaptation,
 verified downloads, and safe errors. `cargo test -p agent-access --test mcp_stdio`
 drives the real stdio binary against HTTP services, including the real broker's
 policy enforcement. `cargo test -p agent-access --test mcp_cancellation` checks
-in-flight cancellation, no retries, and current per-request protocol discovery.
+in-flight cancellation, no retries, and completed tool replies after
+`2026-07-28` discovery.
 Use the repository's build-service wrapper when available.
 
 Gmail’s eleven JSON actions are available through both MCP transports when granted.

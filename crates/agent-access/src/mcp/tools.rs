@@ -5,7 +5,7 @@ use agent_access_core::mcp::{
 use agent_access_core::{ApiActionSpec, ApiCatalog, InvokeRequest};
 use agent_access_provider::{ActionIo, presentation::ResponseOptions};
 use anyhow::{Context, Result, bail};
-use rmcp::model::{CallToolResult, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, MetaObject, Tool};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -321,12 +321,14 @@ pub(super) async fn call_tool(
                 .save_json(&value)?;
         }
     }
-    let mut result = envelope_result(status, value, is_error, include_text_copy)?;
+    let mut result = envelope_result(status, value, is_error, include_text_copy);
     if !file_receipt && !action.sensitive_output_pointers.is_empty() {
-        result["_meta"] =
-            json!({"agent-access/sensitive-output-pointers":action.sensitive_output_pointers});
+        result.meta.get_or_insert_with(MetaObject::new).insert(
+            "agent-access/sensitive-output-pointers".into(),
+            json!(action.sensitive_output_pointers),
+        );
     }
-    Ok(serde_json::from_value(result)?)
+    Ok(result)
 }
 
 /// A tool result with the broker envelope (or file receipt) as structured
@@ -337,17 +339,23 @@ pub(super) fn envelope_result(
     value: Value,
     is_error: bool,
     include_text_copy: bool,
-) -> Result<Value> {
+) -> CallToolResult {
     let content = if include_text_copy {
         let text = match crate::rate_limit_message(status, &value) {
             Some(message) if is_error => message.to_owned(),
-            _ => serde_json::to_string(&value)?,
+            _ => value.to_string(),
         };
-        json!([{"type":"text","text":text}])
+        vec![ContentBlock::text(text)]
     } else {
-        json!([])
+        Vec::new()
     };
-    Ok(json!({"content":content,"structuredContent":value,"isError":is_error}))
+    let mut result = if is_error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    };
+    result.structured_content = Some(value);
+    result
 }
 
 pub(super) fn save_json_response(path: &Path, value: &Value) -> Result<Value> {
@@ -2510,14 +2518,16 @@ mod tests {
         let failure = error
             .downcast_ref::<crate::output::LocalOutputFailure>()
             .unwrap();
-        let result = envelope_result(200, failure.details.clone(), true, true).unwrap();
-        assert_eq!(result["isError"], true);
-        assert_eq!(
-            result["structuredContent"]["operationStatus"],
-            "applied_unverified"
+        let result = envelope_result(200, failure.details.clone(), true, true);
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["operationStatus"], "applied_unverified");
+        assert_eq!(structured["retrySafe"], false);
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("private-locator")
         );
-        assert_eq!(result["structuredContent"]["retrySafe"], false);
-        assert!(!result.to_string().contains("private-locator"));
         assert_eq!(std::fs::read(&destination).unwrap(), b"original");
         server.verify().await;
     }

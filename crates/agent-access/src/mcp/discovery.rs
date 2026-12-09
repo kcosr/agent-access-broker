@@ -100,7 +100,7 @@ pub(super) async fn call(
             include_text_copy,
         )
     {
-        return Ok(serde_json::from_value(super::tools::envelope_result(
+        return Ok(super::tools::envelope_result(
             422,
             serde_json::json!({
                 "decision": "error", "reasonCode": "resource_access_too_complex", "result": null,
@@ -108,14 +108,14 @@ pub(super) async fn call(
             }),
             true,
             include_text_copy,
-        )?)?);
+        ));
     }
-    Ok(serde_json::from_value(super::tools::envelope_result(
+    Ok(super::tools::envelope_result(
         status,
         value,
         is_error,
         include_text_copy,
-    )?)?)
+    ))
 }
 
 /// Count the selected MCP representation before allocating its optional JSON
@@ -149,13 +149,11 @@ fn resource_access_result_fits(value: &Value, maximum: usize, include_text_copy:
             Ok(())
         }
     }
-    let content = if include_text_copy {
-        serde_json::json!([{"type":"text","text":""}])
-    } else {
-        serde_json::json!([])
-    };
-    let shell = serde_json::json!({"content":content,"structuredContent":null,"isError":false});
-    let base = serde_json::to_vec(&shell).expect("fixed MCP shell").len() - 4;
+    // Count the SDK wrapper before its legacy wire adaptation. Remove the
+    // four placeholder bytes per copy to leave room for the actual value.
+    let shell = super::tools::envelope_result(200, Value::Null, false, include_text_copy);
+    let base = serde_json::to_vec(&shell).expect("fixed MCP shell").len()
+        - if include_text_copy { 8 } else { 4 };
     if base > maximum {
         return false;
     }
@@ -212,8 +210,7 @@ mod tests {
                     value.clone(),
                     false,
                     include_text_copy,
-                )
-                .unwrap();
+                );
                 let bytes = serde_json::to_vec(&result).unwrap().len();
                 assert!(resource_access_result_fits(
                     &value,

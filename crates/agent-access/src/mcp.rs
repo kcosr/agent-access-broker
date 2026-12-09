@@ -157,13 +157,11 @@ impl ServerHandler for BrokerMcp {
                     }
                     Err(error) if error.is::<crate::output::ResponseContentFailure>() => {
                         let failure = error.downcast_ref::<crate::output::ResponseContentFailure>().expect("matched content failure");
-                        serde_json::from_value(tools::envelope_result(200, failure.details.clone(), true, self.include_text_copy).expect("content failure is serializable")).expect("content failure is a tool result")
+                        tools::envelope_result(200, failure.details.clone(), true, self.include_text_copy)
                     }
                     Err(error) if error.is::<crate::output::LocalOutputFailure>() => {
                         let failure = error.downcast_ref::<crate::output::LocalOutputFailure>().expect("matched local output failure");
-                        serde_json::from_value(tools::envelope_result(200, failure.details.clone(), true, self.include_text_copy)
-                            .expect("local failure is serializable"))
-                            .expect("local failure is a tool result")
+                        tools::envelope_result(200, failure.details.clone(), true, self.include_text_copy)
                     }
                     Err(error) => tool_error(error.to_string(), self.include_text_copy),
                 }
