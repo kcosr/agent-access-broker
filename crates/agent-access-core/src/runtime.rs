@@ -2447,7 +2447,14 @@ impl BrokerRuntime {
             register_service_provider(&mut provider_map, &config, provider)?;
         }
         let managed_store =
-            load_managed_store(&config, &execution_context_registry, previous.is_some())?;
+            load_managed_store(&config, &execution_context_registry, previous.is_some())?.map(
+                |store| {
+                    store.with_microsoft_directory(
+                        config.browser_auth.oidc.microsoft.enabled
+                            && config.browser_auth.oidc.microsoft.directory_enabled,
+                    )
+                },
+            );
         let credential_key_ring = config
             .credential_encryption
             .as_ref()
@@ -2503,14 +2510,8 @@ impl BrokerRuntime {
         };
         let trusted_callers = load_trusted_callers(&config)?;
         let applications = trusted_callers::load_applications(&config, &trusted_callers)?;
-        let managed_store = managed_store.map(|store| {
-            store
-                .with_application_idle_ttls(applications.refresh_idle_ttls())
-                .with_microsoft_directory(
-                    config.browser_auth.oidc.microsoft.enabled
-                        && config.browser_auth.oidc.microsoft.directory_enabled,
-                )
-        });
+        let managed_store = managed_store
+            .map(|store| store.with_application_idle_ttls(applications.refresh_idle_ttls()));
         let local_password_hasher = config
             .browser_auth
             .local_password
@@ -2747,7 +2748,7 @@ impl BrokerRuntime {
             .check_import_catalog_budgets()
             .map_err(runtime_managed_store_error)?;
         if previous.is_none() {
-            runtime.activate_oauth()?;
+            runtime.activate_oauth_inner(None)?;
             runtime.warn_aggregate_mcp_names();
         }
         Ok(runtime)
@@ -2799,10 +2800,17 @@ impl BrokerRuntime {
     /// Activate only after candidate validation succeeds. Staged reloads must
     /// not change persisted OAuth admission or invalidate a running snapshot.
     pub fn activate_oauth(&self) -> Result<(), RuntimeError> {
+        self.activate_oauth_inner(
+            self.managed_store()
+                .map(ManagedStore::microsoft_directory_enabled),
+        )
+    }
+
+    fn activate_oauth_inner(&self, directory_switch: Option<bool>) -> Result<(), RuntimeError> {
         let result = if let Some(manager) = &self.oauth {
-            manager.activate()
+            manager.activate_with_directory_switch(directory_switch)
         } else if let Some(store) = &self.managed_store {
-            crate::OAuthManager::disable_all(store)
+            store.oauth_disable_all(directory_switch)
         } else {
             Ok(())
         };
@@ -2992,9 +3000,20 @@ impl BrokerRuntime {
     /// normal configuration admission still refuses this staged feature.
     #[cfg(feature = "test-support")]
     pub fn with_microsoft_directory_fixture(mut self) -> Self {
+        if let Some(config) = &mut self.microsoft_oidc {
+            config.enable_directory_fixture();
+        }
         self.managed_store = self
             .managed_store
             .map(|store| store.with_microsoft_directory(true));
+        self.identity_sources = Arc::new(
+            load_identity_sources(
+                &self.config,
+                self.managed_store.clone(),
+                self.broker_token_hasher.clone(),
+            )
+            .expect("validated fixture identity sources"),
+        );
         self
     }
 
@@ -4200,7 +4219,12 @@ impl BrokerRuntime {
             return Ok(false);
         };
         let managed_policy_groups = if self.config.identity.authority == "managed" {
-            Some(crate::managed_store::principal_policy_groups(conn, owner)?)
+            Some(crate::managed_store::principal_policy_groups(
+                self.managed_store()
+                    .is_some_and(ManagedStore::microsoft_directory_enabled),
+                conn,
+                owner,
+            )?)
         } else {
             None
         };
@@ -9119,6 +9143,7 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
         }
         ManagedStoreError::PrincipalBlockedByMicrosoft => "principal is blocked by Microsoft",
         ManagedStoreError::OidcLoginMethodConflict
+        | ManagedStoreError::DirectoryGroupOwned(_)
         | ManagedStoreError::ExternalGroupBindingConflict => {
             "managed identity configuration conflicts with an existing record"
         }

@@ -1327,8 +1327,9 @@ truthfully report that a Microsoft contribution still keeps it effective.
 Membership rows can be edited for disabled managed principals, but disabled
 principals cannot authenticate or exercise group-derived policy until re-enabled.
 
-Microsoft-derived membership comes only from group object IDs in a validated ID
-token. Administrators map those IDs to managed groups. Each successful Microsoft
+With directory integration off, Microsoft-derived membership comes from group
+object IDs in a validated ID token. With integration on, see
+[directory-backed group membership](#directory-backed-group-membership). Administrators map those IDs to managed groups. Each successful Microsoft
 login replaces that login method's external membership evidence with a complete
 snapshot that expires after the configured finite TTL (eight hours by default);
 an empty complete snapshot is valid and removes earlier Microsoft contributions.
@@ -1399,7 +1400,28 @@ read preserves the last account state. The worker audits each change as
 `microsoft_directory.account_updated`. The directory switch remains gated by
 configuration validation during implementation.
 
-### Microsoft membership renewal
+#### Directory-backed group membership
+
+With directory integration on, the configured tenant and Microsoft object ID
+identify each existing method. The timer and administrator refresh replace each
+successful active mapping's evidence in one transaction for the trigger. A newer
+attempt, including a failure, fences an older result. Reads skip methods created
+at or after their start. Mapping failures keep the last successful evidence.
+Local membership survives. Any mapping, including a disabled one, prevents
+new local memberships and automatic enrollment for that group.
+
+A contradictory enabled state across lists or within one list preserves the
+person's prior evidence across the pass. The timer first resolves that person
+by ID and reuses the answer for the account update. Manual refresh defers
+the decision. Only an authoritative by-ID read can lift a block.
+
+Existing-account sign-in makes no directory request. JIT and pending completion
+use a bounded person read before the store transaction. Only mappings whose latest
+attempt succeeded and whose identity and sequence still match may grant access.
+Access keys and identity tokens use the same active groups. The key resolution
+limit of 64 covers local and Microsoft-linked groups together.
+
+## Microsoft membership renewal
 
 `browser_auth.oidc.microsoft.membership_renewal` (default `false`) adds
 on-demand renewal of Microsoft group evidence. Sign-in then also requests
@@ -3440,6 +3462,13 @@ read certificate files. See [configuration](configuration.md#networkoutbound_tls
 for the native-store and custom-bundle contracts.
 
 ## Dynamic config reload
+
+OAuth activation commits the directory switch’s evidence clean-up and marker as its final SQL operations before publishing a generation. A rejected switch-only
+reload leaves membership, renewal tokens and browser sessions intact. A
+candidate that also changes the Microsoft sign-in client ID can withdraw
+Microsoft evidence, renewal tokens and sessions during OIDC reconciliation,
+even if a later OAuth activation rejects the candidate.
+
 
 Two triggers run the same reload admission path:
 

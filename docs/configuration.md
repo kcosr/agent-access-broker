@@ -1102,7 +1102,10 @@ secret references are not resolved.
   [Microsoft membership renewal](operator-guide.md#microsoft-membership-renewal).
 - `directory_enabled` defaults to false and requires Microsoft sign-in. Configuration validation rejects true in this release.
 - `directory_refresh_interval` defaults to `1h`. With Microsoft sign-in enabled, the accepted range is `5m` through `24h`. Directory settings do not invalidate pending sign-ins.
-- An explicit overage or distributed marker lets an existing or email-prepared
+  While directory integration is on, the timer and mapping refreshes decide
+  Microsoft group membership. Sign-in still captures the renewal token when
+  configured. Turning the switch off resumes renewal from the retained tokens.
+- With directory integration off, an explicit overage or distributed marker lets an existing or email-prepared
   user sign in with no Microsoft groups and retires their membership renewal. JIT
   refuses that sign-in. Malformed claims and lists over 200 entries refuse every login. The broker
   does not call Microsoft Graph to expand them. Microsoft groups can contribute

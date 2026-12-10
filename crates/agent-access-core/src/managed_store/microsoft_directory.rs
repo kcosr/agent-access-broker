@@ -114,7 +114,7 @@ impl ManagedStore {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT COUNT(*) FROM external_group_bindings WHERE directory_error IS NOT NULL",
+                "SELECT COUNT(*) FROM external_group_bindings WHERE status='active' AND directory_error IS NOT NULL",
                 [],
                 |r| r.get(0),
             )
@@ -178,6 +178,7 @@ impl ManagedStore {
         account: &MicrosoftDirectoryAccount,
         user: Option<&User>,
         start: &str,
+        by_id: bool,
     ) -> Result<Option<MicrosoftDirectoryAccountChange>, ManagedStoreError> {
         if !self.microsoft_directory {
             return Err(ManagedStoreError::VersionConflict);
@@ -222,7 +223,7 @@ impl ManagedStore {
             None
         };
         let blocked = !enabled && !blocked_before;
-        let unblocked = enabled && blocked_before;
+        let unblocked = by_id && enabled && blocked_before;
         let mut kept = 0;
         let mut no_active_administrator = false;
         if blocked {
@@ -263,5 +264,308 @@ impl ManagedStore {
                 },
             ),
         )
+    }
+}
+
+impl ManagedStore {
+    /// Called at startup and as the final fallible step of an accepted reload.
+    pub fn apply_directory_switch(&self) -> Result<(), ManagedStoreError> {
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        apply_switch_tx(&tx, self.microsoft_directory)?;
+        tx.commit().map_err(sql_unavailable)
+    }
+}
+
+/// Final SQL operations of OAuth activation at reload; startup reconciles
+/// the OIDC provider before calling this on its own transaction.
+pub(super) fn apply_switch_tx(tx: &Connection, enabled: bool) -> Result<(), ManagedStoreError> {
+    let applied: Option<bool> = tx
+        .query_row(
+            "SELECT directory_applied FROM oidc_provider_state WHERE provider_id='microsoft'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_unavailable)?;
+    if applied.is_some_and(|old| old != enabled) {
+        if enabled {
+            tx.execute("DELETE FROM external_principal_groups AS epg
+                    WHERE epg.valid_until <= ?1 OR NOT EXISTS (
+                    SELECT 1 FROM oidc_membership_refresh_state rs WHERE rs.login_method_id=epg.login_method_id AND rs.valid_until > ?1)",
+                    [normalized_now_string()]).map_err(sql_unavailable)?;
+        }
+        tx.execute(
+            "UPDATE oidc_provider_state SET directory_applied=?1 WHERE provider_id='microsoft'",
+            [enabled],
+        )
+        .map_err(sql_unavailable)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryMapping {
+    pub binding_id: String,
+    pub external_group_id: String,
+    pub group_id: String,
+    pub status: String,
+    pub directory_name: Option<String>,
+    pub directory_refreshed_at: Option<String>,
+    pub directory_error: Option<String>,
+    #[serde(skip)]
+    pub read_seq: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectoryPerson {
+    pub user: User,
+    pub groups: BTreeSet<String>,
+    pub targets: Vec<DirectoryMapping>,
+}
+
+pub struct MappingRead {
+    pub binding_id: String,
+    pub sequence: i64,
+    pub started: String,
+    pub result: Result<(String, Vec<User>), crate::microsoft_oidc::directory::DirectoryError>,
+}
+
+#[derive(Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipDelta {
+    pub binding_id: String,
+    pub group_id: String,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+fn directory_mappings(
+    conn: &Connection,
+    group: Option<&str>,
+    active: bool,
+) -> Result<Vec<DirectoryMapping>, ManagedStoreError> {
+    let mut stmt=conn.prepare("SELECT binding_id, external_group_id, group_id, directory_name, directory_refreshed_at, directory_error, directory_read_seq, status
+        FROM external_group_bindings WHERE (?1 IS NULL OR group_id=?1) AND (NOT ?2 OR status='active') ORDER BY group_id, binding_id").map_err(sql_unavailable)?;
+    collect_rows(
+        stmt.query_map(params![group, active], |r| {
+            Ok(DirectoryMapping {
+                binding_id: r.get(0)?,
+                external_group_id: r.get(1)?,
+                group_id: r.get(2)?,
+                directory_name: r.get(3)?,
+                directory_refreshed_at: r.get(4)?,
+                directory_error: r.get(5)?,
+                read_seq: r.get(6)?,
+                status: r.get(7)?,
+            })
+        })
+        .map_err(sql_unavailable)?,
+    )
+}
+
+pub(super) fn matched_directory_groups(
+    tx: &Connection,
+    person: &DirectoryPerson,
+) -> Result<Vec<(String, String)>, ManagedStoreError> {
+    let targets = serde_json::json!(
+        person
+            .targets
+            .iter()
+            .filter(|t| person.groups.contains(&t.external_group_id))
+            .map(|t| (&t.binding_id, t.read_seq))
+            .collect::<Vec<_>>()
+    )
+    .to_string();
+    let mut stmt = tx
+        .prepare(
+            "SELECT b.binding_id,b.external_group_id FROM external_group_bindings b
+        JOIN groups g USING(group_id) JOIN json_each(?1) target ON b.binding_id=target.value->>0
+        WHERE b.directory_read_seq=target.value->>1 AND b.status='active' AND g.status='active'
+          AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL",
+        )
+        .map_err(sql_unavailable)?;
+    collect_rows(
+        stmt.query_map([targets], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(sql_unavailable)?,
+    )
+}
+
+impl ManagedStore {
+    pub fn directory_mappings(
+        &self,
+        group: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<DirectoryMapping>, ManagedStoreError> {
+        directory_mappings(&self.connection.lock().unwrap(), group, active_only)
+    }
+
+    pub fn group_directory_summaries(
+        &self,
+        group: Option<&str>,
+    ) -> Result<BTreeMap<String, (bool, u64, u64)>, ManagedStoreError> {
+        let conn = self.connection.lock().unwrap();
+        let mut stmt=conn.prepare("SELECT g.group_id,
+            EXISTS(SELECT 1 FROM external_group_bindings b WHERE b.group_id=g.group_id),
+            (SELECT COUNT(*) FROM principal_groups p WHERE p.group_id=g.group_id),
+            (SELECT COUNT(*) FROM external_group_bindings b WHERE b.group_id=g.group_id AND b.status='active' AND b.directory_error IS NOT NULL)
+            FROM groups g WHERE ?1 IS NULL OR g.group_id=?1").map_err(sql_unavailable)?;
+        stmt.query_map([group], |r| {
+            Ok((
+                r.get(0)?,
+                (
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                ),
+            ))
+        })
+        .map_err(sql_unavailable)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_unavailable)
+    }
+
+    pub fn directory_sequence_max(&self) -> Result<i64, ManagedStoreError> {
+        self.connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(MAX(directory_read_seq),0) FROM external_group_bindings",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql_unavailable)
+    }
+
+    pub fn sign_in_read_targets(
+        &self,
+        generation: u64,
+        subject: &str,
+        email: Option<&str>,
+        jit: bool,
+    ) -> Result<Option<Vec<DirectoryMapping>>, ManagedStoreError> {
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_unavailable)?;
+        let provider = require_oidc_provider_generation(&tx, generation)?;
+        if oidc_login_method_for_subject(&tx, subject)?.is_some()
+            || (!jit
+                && microsoft_enrollments::find_match(&tx, &provider.tenant_id, email)?.is_none())
+        {
+            return Ok(None);
+        }
+        directory_mappings(&tx, None, true).map(Some)
+    }
+
+    /// Apply every result in one write transaction; readers observe the complete
+    /// move even when the old and new mappings both grant the same local group.
+    pub fn apply_mapping_results(
+        &self,
+        generation: u64,
+        reads: &[MappingRead],
+        disputed: &BTreeMap<String, Option<bool>>,
+        observed: &str,
+    ) -> Result<Vec<(String, Option<MembershipDelta>)>, ManagedStoreError> {
+        if !self.microsoft_directory {
+            return Err(ManagedStoreError::VersionConflict);
+        }
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        let provider = require_oidc_provider_generation(&tx, generation)?;
+        let mut applied = Vec::new();
+        for read in reads {
+            let binding = &read.binding_id;
+            let group: Option<String> = tx.query_row("UPDATE external_group_bindings SET directory_read_seq=?2 WHERE binding_id=?1 AND status='active' AND directory_read_seq<?2 RETURNING group_id",
+                params![binding,read.sequence], |r|r.get(0)).optional().map_err(sql_unavailable)?;
+            let Some(group) = group else { continue };
+            let (name, users) = match &read.result {
+                Ok(result) => result,
+                Err(error) => {
+                    tx.execute(
+                        "UPDATE external_group_bindings SET directory_error=?2 WHERE binding_id=?1",
+                        params![binding, error.reason().as_str()],
+                    )
+                    .map_err(sql_unavailable)?;
+                    applied.push((binding.clone(), None));
+                    continue;
+                }
+            };
+            let prefix = format!("entra:v1:{}:", provider.tenant_id);
+            let ids: BTreeSet<_> = users
+                .iter()
+                .filter(|u| {
+                    disputed
+                        .get(&u.id)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(u.account_enabled)
+                })
+                .map(|u| u.id.as_str())
+                .collect();
+            let started = DateTime::parse_from_rfc3339(&read.started)
+                .map_err(|_| input_invalid("directory read time is invalid"))?
+                .with_timezone(&Utc);
+            let until = normalized_timestamp(
+                started + Duration::seconds(provider.external_membership_ttl_seconds as i64),
+            );
+            let mut delta = MembershipDelta {
+                binding_id: binding.clone(),
+                group_id: group,
+                ..Default::default()
+            };
+            let mut stmt=tx.prepare("SELECT m.login_method_id,m.principal_id,m.external_subject,m.status,e.login_method_id IS NOT NULL
+                FROM principal_login_methods m LEFT JOIN external_principal_groups e ON e.login_method_id=m.login_method_id AND e.binding_id=?1
+                WHERE m.method='oidc' AND m.external_provider='microsoft' AND m.created_at<?2 ORDER BY m.principal_id").map_err(sql_unavailable)?;
+            let methods = collect_rows(
+                stmt.query_map(params![binding, read.started], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                })
+                .map_err(sql_unavailable)?,
+            )?;
+            drop(stmt);
+            let observed = observed.max(&read.started);
+            for (method, principal, subject, status, held) in methods {
+                let object = subject.strip_prefix(&prefix);
+                if object.is_some_and(|id| disputed.get(id) == Some(&None)) {
+                    continue;
+                }
+                let wanted = status == "active" && object.is_some_and(|id| ids.contains(id));
+                if wanted == held {
+                    continue;
+                }
+                if wanted {
+                    tx.execute("INSERT INTO external_principal_groups(login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at) VALUES(?1,?2,?3,?4,?5,?3)",
+                        params![method,binding,observed,read.started,until]).map_err(sql_unavailable)?;
+                    delta.added_count += 1;
+                    if delta.added.len() < 20 {
+                        delta.added.push(principal);
+                    }
+                } else {
+                    tx.execute("DELETE FROM external_principal_groups WHERE login_method_id=?1 AND binding_id=?2",params![method,binding]).map_err(sql_unavailable)?;
+                    delta.removed_count += 1;
+                    if delta.removed.len() < 20 {
+                        delta.removed.push(principal);
+                    }
+                }
+            }
+            tx.execute("UPDATE external_group_bindings SET directory_name=?2,directory_refreshed_at=?3,directory_error=NULL WHERE binding_id=?1",
+                params![binding,name,read.started]).map_err(sql_unavailable)?;
+            let changed = delta.added_count != 0 || delta.removed_count != 0;
+            applied.push((binding.clone(), changed.then_some(delta)));
+        }
+        tx.commit().map_err(sql_unavailable)?;
+        Ok(applied)
     }
 }

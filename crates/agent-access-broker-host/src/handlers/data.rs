@@ -198,7 +198,7 @@ async fn me_account(
             store
                 .microsoft_membership(&principal)?
                 .map(|membership| MeMicrosoftMembership {
-                    directory: false,
+                    directory: store.microsoft_directory_enabled(),
                     groups_received: membership.groups_received,
                     valid_until: membership.valid_until,
                     renewal: membership

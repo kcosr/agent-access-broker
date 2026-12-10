@@ -13,7 +13,7 @@ import { accessDraftPatch } from "../../lib/access-draft";
 import { useAccessDraft } from "./use-access-draft";
 import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
 // User page › Overview: profile, status and role, sign-in methods, identity token.
-import { LOCAL_SIGN_IN_EXPLANATION, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
+import { localSignInExplanation, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
 import { useEffect, useState } from "react";
 import type { LoginMethodRecord, PrincipalDetail } from "../../types";
 import { errorMessage, identityDisplayName, microsoftLoginControl } from "../../lib/helpers";
@@ -377,7 +377,8 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   const microsoft = loginMethods.find((method) => method.method === "oidc" && method.oidc?.provider === "microsoft");
   const enrollment = principal.microsoftEnrollment;
   const control = microsoftLoginControl(microsoft?.status, Boolean(session.loginOptions?.microsoft?.enabled));
-  const renewal = microsoft?.oidc?.groupsReceived === false ? groupsNotReceived : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
+  const directoryOn = useConfigStatus().data?.microsoftDirectory?.enabled;
+  const renewal = directoryOn ? null : microsoft?.oidc?.groupsReceived === false ? groupsNotReceived : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
   const [objectId, setObjectId] = useState("");
   const [confirmId, setConfirmId] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
@@ -424,7 +425,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             </>
           }
         >
-          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password is generated and must be changed at first local sign-in.</p>
+          <p className="pt-prose">{localSignInExplanation(directoryOn)} A fresh temporary password is generated and must be changed at first local sign-in.</p>
           <Checkbox label={LOCAL_SIGN_IN_ACKNOWLEDGMENT} checked={enableAcknowledged} onChange={(event) => setEnableAcknowledged(event.target.checked)} disabled={enablePending} />
           <FormError error={enableError} />
         </Modal>

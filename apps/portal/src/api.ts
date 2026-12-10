@@ -382,6 +382,10 @@ export const brokerApi = {
   adminGroups: (session: Session) => managementRequest<GroupRecord[]>("/v1/admin/groups", {}, session),
   adminGroup: (session: Session, groupId: string) =>
     managementRequest<GroupDetail>(`/v1/admin/groups/${enc(groupId)}`, {}, session),
+  refreshDirectoryGroup: (session: Session, groupId: string) =>
+    managementRequest<ExternalGroupBinding[]>(`/v1/admin/groups/${enc(groupId)}/directory-refresh`, {method:"POST"},session),
+  directoryMembers: (session: Session, objectId: string) =>
+    managementRequest<import("./types").DirectoryMemberList>(`/v1/admin/directory/microsoft/groups/${enc(objectId)}/members`,{},session),
   adminExternalGroupBindings: (session: Session, groupId: string) =>
     managementRequest<ExternalGroupBinding[]>(
       `/v1/admin/groups/${enc(groupId)}/external-group-bindings`,

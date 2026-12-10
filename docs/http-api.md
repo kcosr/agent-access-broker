@@ -736,7 +736,7 @@ cross-origin navigation.
 Microsoft group claims are consumed only from a validated ID token, from a
 sign-in or a [membership renewal](#microsoft-membership-renewal). The
 broker never follows distributed-claim URLs.
-The Microsoft directory feature registers three administrator-only, audited reads.
+The Microsoft directory feature registers three administrator-only, audited reads and one administrator-only refresh action.
 Configuration validation currently keeps the feature disabled in deployments.
 The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
 
@@ -746,11 +746,24 @@ The caller catalog, OpenAPI and send schema omit the routes while it is disabled
 | `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. |
 | `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and the exact identity's `principalId` if linked. |
 
+`POST /v1/admin/groups/{group}/directory-refresh` accepts no body. It returns
+HTTP 200 and an array of all the group's mappings, including their status,
+`directoryName`, `directoryRefreshedAt` and `directoryError`. Only active
+mappings are read. One preflight audit records the number read, the number
+failed, and the first ten failures. Each changed mapping separately records
+counts and up to 20 principal IDs added and 20 removed.
+
+The groups list and detail include `linked`, `localMemberCount` and
+`failingMappingCount`. With the switch on, either manual membership PUT and
+enabling auto-enrollment on a linked group return HTTP 409
+`group_membership_managed_by_microsoft`. A group create may include
+`externalGroupId` to create the group and verified mapping together.
+
 The administrator principal list and detail include `microsoftBlockedAt`, a timestamp
 or null. While directory integration is enabled, a profile PATCH returns
 `input_invalid` for a linked account’s display name or email or a pending
 account’s email. Enabling a blocked account returns HTTP 409
-`principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of mappings reporting a directory error in `microsoftDirectory.failingMappings`.
+`principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of active mappings reporting a directory error in `microsoftDirectory.failingMappings`.
 
 Searches accept 2–100 characters. A GUID identifies one object exactly. Successful
 searches and member reads write one audit record without the query or any results.
@@ -1343,6 +1356,7 @@ Admin management (also on the public listener):
 | `GET` | `/v1/admin/directory/microsoft/users?q=…` |
 | `GET` | `/v1/admin/directory/microsoft/groups?q=…` |
 | `GET` | `/v1/admin/directory/microsoft/groups/{object_id}/members` |
+| `POST` | `/v1/admin/groups/{group}/directory-refresh` (directory integration) |
 | `GET` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `POST` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `PATCH` | `/v1/admin/groups/{group}/external-group-bindings/{binding}` |
@@ -1641,7 +1655,8 @@ Microsoft mapping and established-method operations are:
 
 - `GET /v1/admin/groups/{group}/external-group-bindings` returns the group's
   bindings as an array. Each record contains `bindingId`, `externalGroupId`,
-  `groupId`, `status`, and create/update actor and timestamp fields.
+  `groupId`, `status`, create/update actor and timestamp fields, and
+  `directoryName`, `directoryRefreshedAt`, and `directoryError` (nullable).
 - `POST /v1/admin/groups/{group}/external-group-bindings` accepts exactly
   `{"externalGroupId":"<Microsoft-group-object-UUID>"}` and returns the new
   binding record. The broker group must already exist. An external group Object
@@ -4907,7 +4922,7 @@ in the way:
 | `no_account_username` | holds no username |
 | `account_username_awaiting_confirmation` | holds a username that awaits an administrator's confirmation |
 | `account_username_reserved` | holds a username, or for a service account an ID, that the operator reserved |
-| `group_limit_exceeded` | is in more than 64 local groups |
+| `group_limit_exceeded` | is in more than 64 active groups counted for keys (including linked groups while directory integration is on) |
 
 While it is not null no key is issued for the account: a
 [mint](#access-key-administration) is refused with the same code. A principal's username is:
@@ -5211,7 +5226,7 @@ A refused mint answers 403 `broker_access_key_denied` with
 | `principal_disabled` | The owner's account is disabled. |
 | `identity_access_paused`, `identity_access_missing` | The owner is a person whose identity access is paused, or has no record. |
 | `no_account_username`, `account_username_awaiting_confirmation`, `account_username_reserved` | The owner has no usable username; an administrator sets or confirms one. |
-| `group_limit_exceeded` | The owner is in more than 64 local groups, so no key of theirs resolves; an administrator reduces the memberships. |
+| `group_limit_exceeded` | The owner is in more than 64 active groups counted for keys (including linked groups while directory integration is on), so no key of theirs resolves; an administrator reduces the memberships. |
 | `owner_kind` | The owner is neither a person nor a service account, or a person's own route was used for another kind of account. |
 | `access_key_type_not_eligible` | The access key type in `details.accessKeyType` is not one the owner may hold. On a person's own request this is also the answer for a type that is not configured: a type they may not hold cannot be told from one that does not exist. |
 | `access_key_type_not_self_service` | The person may hold the type in `details.accessKeyType`, and people do not create it themselves; their options list it with `selfService: false`. |

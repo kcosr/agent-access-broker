@@ -880,6 +880,13 @@ and sets `groups_received = 0`. A complete list sets it to 1. Malformed claims
 refuse sign-in and preserve earlier evidence until its original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
 configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
 
+With directory integration on and `oidc_provider_state.directory_applied = 1`,
+the same evidence rows count without either expiration check. Switch-on removes
+already lapsed rows before setting the marker. Switch-off clears the marker and
+keeps rows and renewal tokens. Each active mapping's `directory_read_seq` fences
+both successes and failures. `directory_refreshed_at` records the last successful
+read start. `directory_error` describes the latest failed attempt.
+
 With `membership_renewal` enabled, a successful sign-in with a complete list also upserts the login
 method's `oidc_membership_renewals` row: a new `token_version` holding the
 returned refresh token in state `active`, or state `ended` with

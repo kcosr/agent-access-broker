@@ -289,6 +289,7 @@ pub(super) fn find_match(
 }
 
 pub(super) fn enroll_initial_groups(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
     now: &str,
@@ -307,12 +308,13 @@ pub(super) fn enroll_initial_groups(
     let mut statement = conn
         .prepare(
             "SELECT group_id FROM groups WHERE status = 'active'
-         AND auto_enroll_new_microsoft_users = 1 ORDER BY group_id",
+         AND auto_enroll_new_microsoft_users = 1 AND (NOT ?1 OR NOT EXISTS (
+             SELECT 1 FROM external_group_bindings b WHERE b.group_id=groups.group_id)) ORDER BY group_id",
         )
         .map_err(sql_unavailable)?;
     let groups: Vec<String> = collect_rows(
         statement
-            .query_map([], |row| row.get(0))
+            .query_map([directory_on], |row| row.get(0))
             .map_err(sql_unavailable)?,
     )?;
     let mut inserted = Vec::new();

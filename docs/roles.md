@@ -19,7 +19,9 @@ verification, import discovery, and every administrative mutation require an
 administrator. Metadata never includes stored plaintext secrets. Read access
 and write access use distinct authorization scopes throughout the control plane.
 
-Only administrators may search the Microsoft directory for users or security groups or read a group's live Microsoft members.
+Only administrators may search the Microsoft directory, inspect live Microsoft
+members or select **Refresh now**. Auditors can inspect stored membership sources
+and mapping status.
 
 Administrators and auditors can inspect a person's OAuth connection status and
 nonsecret upstream account metadata, including its display name or email when
@@ -77,8 +79,9 @@ Groups accept the three modes without `inherit`. Within each context, only group
 that list that context contribute. Their modes combine as Disabled < Read-only <
 Write-capable; Disabled does not veto another group's permission. An explicit
 account setting replaces group permission completely, including outside its
-selected contexts. A Microsoft group-overage sign-in clears Microsoft-derived membership while preserving local roles. Disabled groups and expired Microsoft membership evidence do
-not contribute; a current local membership can still contribute. Under TOML
+selected contexts. With directory integration off, group overage at sign-in clears Microsoft-derived
+membership and expired evidence grants nothing. With it on, directory refreshes
+decide membership. Disabled groups grant nothing in either mode. Under TOML
 identity authority, managed groups contribute nothing and `inherit` resolves to
 Disabled. Explicit account overrides still work under either identity or policy
 authority; there is no TOML group issuance setting.
@@ -140,10 +143,11 @@ account and each type the Broker decides in this order:
 
 1. the account's `deny` names the type: no;
 2. the account's `allow` names the type: yes;
-3. otherwise yes when at least one active managed group, which the account
-   belongs to by current local membership, allows the type.
+3. otherwise yes when at least one active managed group the account belongs to
+   allows the type.
 
-Membership that comes only from Microsoft group evidence does not count, and
+With directory integration off only local membership counts. With it on,
+Microsoft-linked group membership counts too, and
 a disabled group allows nothing while it is disabled. Access key types require
 managed identity authority, so the groups are always managed groups.
 

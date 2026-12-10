@@ -38,6 +38,7 @@ pub(super) fn read_stamp(conn: &Connection) -> Result<ResolutionStamp, ManagedSt
 /// Closing the connection (including on error) releases its WAL read mark.
 pub struct AccessKeySnapshotCut {
     reader: Connection,
+    microsoft_directory: bool,
     policy: Arc<AccountUsernamePolicy>,
     types: AccessKeyTypes,
     stamp: ResolutionStamp,
@@ -79,8 +80,16 @@ impl ManagedStore {
         let stamp = read_stamp(&tx)?;
         let now = Utc::now();
         drop(gate);
-        let (answer, last_used) =
-            resolve_key_in_view(&tx, &policy, hasher, types, registration, raw_token, now)?;
+        let (answer, last_used) = resolve_key_in_view(
+            self.microsoft_directory,
+            &tx,
+            &policy,
+            hasher,
+            types,
+            registration,
+            raw_token,
+            now,
+        )?;
         tx.commit().map_err(sql_unavailable)?;
         record_key_use(&conn, &answer, last_used, now);
         Ok((stamp, answer))
@@ -120,6 +129,7 @@ impl ManagedStore {
         tx.commit().map_err(sql_unavailable)?;
         Ok(AccessKeySnapshotCut {
             reader,
+            microsoft_directory: self.microsoft_directory,
             policy: self.account_username_policy(),
             types: types.clone(),
             stamp: ResolutionStamp {
@@ -221,6 +231,7 @@ impl AccessKeySnapshotCut {
                 let mut record = token_from_row(row).map_err(sql_unavailable)??;
                 load_access_key_types(reader, &mut record)?;
                 let mut answer = evaluate(
+                    self.microsoft_directory,
                     reader,
                     &self.policy,
                     &self.types,

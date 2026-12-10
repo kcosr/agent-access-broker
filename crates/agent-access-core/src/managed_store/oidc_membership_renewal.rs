@@ -134,6 +134,7 @@ impl OidcMembershipRenewalFailureCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcMembershipEvidence {
+    Directory,
     Replaced,
     KeptNewer,
     GroupsNotReceived,
@@ -145,6 +146,7 @@ impl OidcMembershipEvidence {
             Self::Replaced => "replaced",
             Self::KeptNewer => "kept_newer",
             Self::GroupsNotReceived => "groups_not_received",
+            Self::Directory => "directory",
         }
     }
 }
@@ -1594,7 +1596,12 @@ impl ManagedStore {
         let record = self::row(&tx, login_method_id)?
             .ok_or_else(invalid_row)?
             .record()?;
-        let membership = effective_membership_at_conn(&tx, &request.fence.principal_id, &now)?;
+        let membership = effective_membership_at_conn(
+            self.microsoft_directory,
+            &tx,
+            &request.fence.principal_id,
+            &now,
+        )?;
         let valid_until = evidence_valid_until(&tx, login_method_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(OidcMembershipRenewalCommit::Committed(Box::new(

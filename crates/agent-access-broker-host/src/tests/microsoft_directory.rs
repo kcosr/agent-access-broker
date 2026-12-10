@@ -748,6 +748,14 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
 }
 
 fn enable_directory(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
+    for binding in f.store.list_external_group_bindings(None).unwrap() {
+        f.store
+            .set_external_group_binding_enabled(&binding.binding_id, false, "test")
+            .unwrap();
+    }
+    enable_directory_with_mappings(f)
+}
+fn enable_directory_with_mappings(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
     let state = f.broker.state();
     state.directory_refresh.stop();
     let snapshot = state.current();
@@ -755,9 +763,15 @@ fn enable_directory(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
         .caller_security_publication
         .try_write()
         .expect("idle directory fixture");
+    let runtime = snapshot.runtime.clone().with_microsoft_directory_fixture();
+    runtime
+        .managed_store()
+        .unwrap()
+        .apply_directory_switch()
+        .unwrap();
     state.publish_snapshot_locked(
         Arc::new(RuntimeSnapshot {
-            runtime: snapshot.runtime.clone().with_microsoft_directory_fixture(),
+            runtime,
             ..(*snapshot).clone()
         }),
         publication,
@@ -1407,3 +1421,6 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
     assert!(f.store.microsoft_blocked_at("a").unwrap().is_none());
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);
 }
+
+#[path = "directory_membership.rs"]
+mod membership;

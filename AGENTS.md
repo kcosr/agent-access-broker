@@ -148,7 +148,7 @@ actions and exposes typed wrappers for supported services.
   selected execution and lookup credentials. Preserve grant precedence and hide
   unknown availability too. Discovery must not contact upstream services,
   refresh OAuth connections, or record credential use/verification. Identity
-  admission may renew the caller's own Microsoft membership (see
+  admission with directory integration off may renew the caller's own Microsoft membership (see
   `docs/design.md`). Keep management and setup previews independent so missing
   credentials cannot prevent onboarding.
 - Ordinary agent service/action lists and describes exclude gateways, including
@@ -363,9 +363,11 @@ enrollment ID/revision and provider changes; include pending rows in the tenant
 change guard. Paused reconciled providers permit preparation.
 
 With directory integration on, the startup and interval worker reads Microsoft-linked
-accounts by tenant and object ID. Snapshot, provider generation, login method and
-method creation time fence every write. Only an authoritative by-ID response
-updates the profile or blocks and lifts an account. Use the administrator’s disable
+accounts by tenant and object ID. Use enabled mappings' completed transitive member
+lists as the bulk read. Resolve conflicting enabled states by ID before committing
+the timer's mappings together. Manual refresh preserves disputed evidence.
+Only a by-ID read can lift a block. Snapshot, provider generation, mapping sequence,
+login method and method creation time fence writes. Use the administrator’s disable
 transaction and preserve an independent local disable. A block can disable the
 last administrator. Startup and reload accept that state and identify Management
 bootstrap for recovery. Existing-account sign-in preserves name and email.
@@ -909,7 +911,7 @@ read-only apart from the last-used write, at most once per token per five
 minutes, whose failure never fails it. Never issue a key that could not work: portal and administrator mints first require an account
 whose keys resolve (`account_standing`, the account-level states
 `evaluate` answers inactive for, in its order: disabled, identity access
-paused or missing, no usable username, more than 64 local groups) and
+paused or missing, no usable username, more than 64 active groups counted for keys (including linked groups while directory integration is on)) and
 refuse with the same code that `problem`, `accessKeyProblem` and a key's
 `status` report, before any type is judged, so that the refusal says
 nothing about a type; extend `AccountProblem` when resolution gains an
@@ -946,8 +948,8 @@ The access key type settings (`managed_store/access_key_types.rs`, the
 `principal_access_key_types` and `group_access_key_types` tables of
 migration `040`) decide who may hold each type, one type at a time:
 the account's `deny` refuses, its `allow` permits, and otherwise at least
-one active managed group the account belongs to by current local membership
-must allow it. Never count Microsoft group evidence or a disabled group,
+one active managed group the account belongs to by current local membership or, with directory integration on and applied,
+Microsoft membership must allow it. Exclude disabled groups,
 never let a group deny, and never let `[access_key_types]` say who may hold a
 type: `self_service` gates only a person's own creation, never an
 administrator's issuance. Use only the complete objects
@@ -1184,7 +1186,9 @@ Microsoft login method (`managed_store/oidc_membership_renewal.rs`, migration
 `031`). The record, its AAD inputs and its payload are durable contracts: it
 stays in key readiness, the used-key inventory and rewrap (which keeps its token
 version), and its golden vector freezes the stored row format; never
-regenerate it. While a record exists, sign-in and renewal order evidence by
+regenerate it. With directory integration on, capture tokens at sign-in and pause renewal. Use
+the directory for membership, including the one-person read for JIT and pending
+completion. With integration off, sign-in and renewal order evidence by
 Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete
 claim replaces evidence, and every trusted observation, complete or not, raises
 the watermark. Every outcome write, success or failure, runs through

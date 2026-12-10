@@ -2594,3 +2594,61 @@ async fn the_attempt_time_is_read_after_the_start_waits_for_its_locks() {
     assert_eq!(row.last_attempt_at.as_deref(), Some(started_at.as_str()));
     assert_eq!(f.renewal_audit("renewal-start-blocked")["action"], RENEWED);
 }
+
+#[tokio::test]
+async fn microsoft_directory_switch_resumes_renewal_from_the_stored_token() {
+    let f = fixture().await;
+    let method = &f.person.method;
+    f.store
+        .create_principal(
+            agent_access_core::PrincipalWriteRequest {
+                agent_token_issuance: Default::default(),
+                role: agent_access_core::PrincipalRole::Admin,
+                self_service_enabled: None,
+                principal_id: "admin".into(),
+                kind: "user".into(),
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "test".into(),
+            },
+            f.broker.runtime().execution_context_registry(),
+        )
+        .unwrap();
+    f.expires_in(method, 3600);
+    let state = f.state();
+    state.directory_refresh.stop();
+    for on in [true, false, true] {
+        state
+            .directory_candidate_enabled
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+        f.broker.reload_config(&f.config).await;
+        assert!(f.renewal(method).is_some());
+        if on {
+            f.expire(method);
+            let before = f.provider.refresh_arrivals();
+            let store = f.broker.runtime().managed_store().unwrap().clone();
+            assert!(store.microsoft_directory_enabled());
+            assert_eq!(
+                store
+                    .effective_membership_at(&f.person.principal, "2100-01-01T00:00:00Z")
+                    .unwrap()
+                    .policy_groups,
+                ["microsoft-users"]
+            );
+            let result = f.invoke("directory-renewal-paused").await;
+            let status = result.status();
+            let body = super::response_json(result).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(f.provider.refresh_arrivals(), before);
+        } else {
+            f.clock.advance_seconds(61);
+            f.provider.push_refresh(token(|_| {}));
+            assert_eq!(
+                f.invoke("directory-renewal-resumed").await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(f.provider.refresh_arrivals(), 1);
+        }
+    }
+}

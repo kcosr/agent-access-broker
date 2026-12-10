@@ -411,7 +411,7 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let (principal, proof) = resolve_username_conn(&tx, namespace, username)?;
-        let resolved = with_membership(&tx, principal, proof, None)?;
+        let resolved = with_membership(self.microsoft_directory, &tx, principal, proof, None)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolved)
     }
@@ -425,9 +425,15 @@ impl ManagedStore {
         let policy = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
-        let (principal, proof, scopes) =
-            resolve_fingerprint_conn(&tx, fingerprint, &policy, registration, access_key_types)?;
-        let resolved = with_membership(&tx, principal, proof, scopes)?;
+        let (principal, proof, scopes) = resolve_fingerprint_conn(
+            self.microsoft_directory,
+            &tx,
+            fingerprint,
+            &policy,
+            registration,
+            access_key_types,
+        )?;
+        let resolved = with_membership(self.microsoft_directory, &tx, principal, proof, scopes)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolved)
     }
@@ -442,12 +448,18 @@ impl ManagedStore {
         let policy = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
-        let (principal, current, scopes) =
-            resolve_proof_conn(&tx, expected, &policy, registration, access_key_types)?;
+        let (principal, current, scopes) = resolve_proof_conn(
+            self.microsoft_directory,
+            &tx,
+            expected,
+            &policy,
+            registration,
+            access_key_types,
+        )?;
         if current != *expected {
             return Err(ManagedStoreError::AttestedIdentityDenied);
         }
-        let resolved = with_membership(&tx, principal, current, scopes)?;
+        let resolved = with_membership(self.microsoft_directory, &tx, principal, current, scopes)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolved)
     }
@@ -465,7 +477,14 @@ impl ManagedStore {
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let mut current = Vec::with_capacity(proofs.len());
         for expected in proofs {
-            match resolve_proof_conn(&tx, expected, &policy, registration, access_key_types) {
+            match resolve_proof_conn(
+                self.microsoft_directory,
+                &tx,
+                expected,
+                &policy,
+                registration,
+                access_key_types,
+            ) {
                 Ok((_, proof, _)) => current.push(proof == *expected),
                 Err(ManagedStoreError::AttestedIdentityDenied) => current.push(false),
                 Err(error) => return Err(error),
@@ -671,6 +690,7 @@ fn resolve_username_conn(
 }
 
 fn resolve_fingerprint_conn(
+    directory_on: bool,
     conn: &Connection,
     fingerprint: &str,
     policy: &AccountUsernamePolicy,
@@ -688,6 +708,7 @@ fn resolve_fingerprint_conn(
         .map_err(sql_unavailable)?;
     let Some((principal_id, inventory_revision, enabled, read_only)) = row else {
         return application_keys::resolve(
+            directory_on,
             conn,
             fingerprint,
             policy,
@@ -714,6 +735,7 @@ fn resolve_fingerprint_conn(
 }
 
 fn resolve_proof_conn(
+    directory_on: bool,
     conn: &Connection,
     proof: &AttestedIdentityProof,
     policy: &AccountUsernamePolicy,
@@ -728,20 +750,30 @@ fn resolve_proof_conn(
         } => resolve_username_conn(conn, namespace, username)
             .map(|(principal, proof)| (principal, proof, None)),
         AttestedIdentityKind::Fingerprint { fingerprint, .. }
-        | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => {
-            resolve_fingerprint_conn(conn, fingerprint, policy, registration, access_key_types)
-        }
+        | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => resolve_fingerprint_conn(
+            directory_on,
+            conn,
+            fingerprint,
+            policy,
+            registration,
+            access_key_types,
+        ),
     }
 }
 
 fn with_membership(
+    directory_on: bool,
     conn: &Connection,
     mut principal: PrincipalRecord,
     proof: AttestedIdentityProof,
     application_key_scopes: Option<Value>,
 ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {
-    let membership =
-        effective_membership_at_conn(conn, &principal.principal_id, &normalized_now_string())?;
+    let membership = effective_membership_at_conn(
+        directory_on,
+        conn,
+        &principal.principal_id,
+        &normalized_now_string(),
+    )?;
     principal.groups = membership.groups;
     let membership_renewal = oidc_membership_renewal::renewal_hint(conn, &principal.principal_id)?;
     Ok(ResolvedAttestedIdentity {

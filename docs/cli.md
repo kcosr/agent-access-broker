@@ -1011,6 +1011,10 @@ commands described below. All `admin` subcommands reject `--token-value`.
   Profile `update --email` never changes the enrollment address. See
   [Microsoft onboarding](administrator-guide.md#microsoft-onboarding).
 - `admin groups list | inspect <group> | create <group> [--display-name ...] [--description ...] [--auto-enroll-new-microsoft-users] [--agent-token-issuance disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...]] | update <group> [--display-name ... | --clear-display-name] [--description ... | --clear-description] [--auto-enroll-new-microsoft-users true|false] [--agent-token-issuance disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...]] | enable <group> | disable <group> | members list <group> | members add <group> <principal> | members delete <group> <principal> | external-group-bindings list <group> | external-group-bindings create <group> --external-group-id <UUID> | external-group-bindings enable <group> <binding-id> | external-group-bindings disable <group> <binding-id> | external-group-bindings delete <group> <binding-id>`.
+  With directory integration on, the administrator catalog exposes
+  `POST /v1/admin/groups/{group}/directory-refresh` for generic send.
+  Manual additions to a group with any Microsoft mapping are refused.
+  Existing local memberships can still be removed.
   Group issuance defaults to Disabled with an empty list. The same mode/context
   flag pairing and whole-object replacement rules apply; update omission preserves
   both fields. Groups do not accept `inherit`. See

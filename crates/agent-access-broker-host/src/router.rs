@@ -435,6 +435,10 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
             "/v1/admin/groups/{group}/members/{principal}",
             put(admin_group_member_add).delete(admin_group_member_delete),
         )
+        .route(
+            "/v1/admin/groups/{group}/directory-refresh",
+            post(directory::refresh),
+        )
         .route("/v1/admin/directory/microsoft/users", get(directory::users))
         .route(
             "/v1/admin/directory/microsoft/groups",

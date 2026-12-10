@@ -901,6 +901,7 @@ impl Fixture {
             .complete_oidc_login(
                 &hasher(),
                 OidcCompleteLoginRequest {
+                    directory: None,
                     flow_sequence: flow,
                     provider_generation: self.generation,
                     external_subject: subject(user),
@@ -1114,6 +1115,7 @@ fn jit_sign_in_records_the_renewal_row_with_group_enrollment_in_one_transaction(
         fixture.store.complete_oidc_login(
             &hasher(),
             OidcCompleteLoginRequest {
+                directory: None,
                 flow_sequence: fixture.flow.get(),
                 provider_generation: fixture.generation,
                 external_subject: subject(USER),

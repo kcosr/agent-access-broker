@@ -1,4 +1,4 @@
-import { canViewAdmin, canUseSelfService } from "../lib/capabilities";
+import { canWriteAdmin, canViewAdmin, canUseSelfService } from "../lib/capabilities";
 // The portal frame. Wide: a top bar with the brand, space switch, the space's
 // tabs, search, status, theme, System, and the account menu. Narrow (phones):
 // a bar with the brand, the section, search and the account menu, and a menu
@@ -52,6 +52,9 @@ const NARROW = "(max-width: 900px)";
  */
 export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode; drawer?: ReactNode; children: ReactNode }) {
   const nav = usePortalNav();
+  const { session } = useSession();
+  const admin = !nav.locked && canWriteAdmin(session);
+  const directory = useConfigStatus(admin).data?.microsoftDirectory;
   const { notice } = useOwnAccountDetails(!nav.locked);
   return (
     <AppShell
@@ -64,6 +67,11 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       narrowBar={<PortalNarrowBar nav={nav} />}
       narrowNav={<PortalNarrowNav nav={nav} />}
     >
+      {admin && directory?.enabled && directory.failingMappings > 0 ? (
+        <Banner tone="warning" title="Microsoft directory refresh failed">
+          {directory.failingMappings} {directory.failingMappings === 1 ? "mapping needs" : "mappings need"} attention. See the Microsoft tab on the affected groups.
+        </Banner>
+      ) : null}
       {notice ? (
         <Banner tone="warning" title="Your account username changed">
           {notice.currentName

@@ -1,3 +1,6 @@
+import { brokerApi } from "../../api";
+import { canWriteAdmin } from "../../lib/capabilities";
+import type { DirectoryMemberList } from "../../types";
 import { issuanceSettingBlocker } from "../../lib/token-issuance-policy";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { accessKeyTypeSettingBlocker } from "../../lib/access-keys";
@@ -189,7 +192,10 @@ function GroupFrame({ group, tab, tabs, toolbar, drawer, tint = false, children 
 function OverviewTab(props: TabProps) {
   const { group } = props;
   const groups = useGroupActions();
-  const { groupWritesEnabled, identityAuthority } = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const directory = config?.microsoftDirectory?.enabled;
+  const managedMembers = directory && group.linked;
+  const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const [displayName, setDisplayName] = useState(group.displayName ?? "");
   const [description, setDescription] = useState(group.description ?? "");
   const [autoEnrollNewMicrosoftUsers, setAutoEnrollNewMicrosoftUsers] = useState(group.autoEnrollNewMicrosoftUsers);
@@ -236,7 +242,8 @@ function OverviewTab(props: TabProps) {
               <Textarea className="flex-1" rows={3} value={description} onChange={(event) => setDescription(event.target.value)} disabled={!groupWritesEnabled} />
             </SettingsRow>
             <SettingsRow label="Microsoft enrollment" group alignTop>
-              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
+              {managedMembers ? <p>Automatic local enrollment is ignored for Microsoft-linked groups.</p> : null}
+              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || Boolean(managedMembers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
             </SettingsRow>
             <FormError error={error} />
             <div className="wb-settings-actions">
@@ -265,7 +272,10 @@ function MembersTab(props: TabProps) {
   const { group } = props;
   const groups = useGroupActions();
   const principals = useAdminPrincipals().data ?? [];
-  const { groupWritesEnabled, identityAuthority } = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const directory = config?.microsoftDirectory?.enabled;
+  const managedMembers = directory && group.linked;
+  const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const [member, setMember] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -295,7 +305,7 @@ function MembersTab(props: TabProps) {
       cell: (item) => (item.kind === "service_account" ? "Service account" : item.kind === "system" ? "System" : "User")
     },
     { key: "email", header: "Email", priority: 4, truncate: true, minWidth: "12ch", cell: (item) => item.email ?? "" },
-    { key: "source", header: "Source", cell: (item) => <MembershipSource membership={item.membership} /> },
+    { key: "source", header: "Source", cell: (item) => <MembershipSource membership={item.membership} directory={directory} /> },
     {
       key: "added",
       header: "Added",
@@ -325,7 +335,7 @@ function MembersTab(props: TabProps) {
   const toolbar = (
     <Toolbar>
       <ToolbarRow>
-        <AdminForm
+        {managedMembers ? <span>Microsoft manages new members of this group. Existing local members can be removed.</span> : <AdminForm
           className="flex flex-1 flex-wrap items-center gap-2"
           onSubmit={async (event) => {
             event.preventDefault();
@@ -357,7 +367,7 @@ function MembersTab(props: TabProps) {
             Add member
           </AdminButton>
           <FormError error={error} />
-        </AdminForm>
+        </AdminForm>}
         <ToolbarSummary>
           <b>{group.members.length}</b> {plural(group.members.length, "member")}
         </ToolbarSummary>
@@ -431,6 +441,11 @@ function MicrosoftTab(props: TabProps) {
   const config = useConfigStatus().data;
   const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const bindings = useExternalGroupBindings(group.groupId, identityAuthority === "managed");
+  const {session, attempt} = useSession();
+  const directory = config?.microsoftDirectory?.enabled;
+  const admin = canWriteAdmin(session);
+  const memberSources = new Map(group.members.map((member) => [member.principalId, member.membership]));
+  const [live, setLive] = useState<DirectoryMemberList | null>(null);
   const runner = useActionRunner();
   const toast = useToast();
   const [objectId, setObjectId] = useState("");
@@ -471,6 +486,12 @@ function MicrosoftTab(props: TabProps) {
           </AdminButton>
           <FormError error={error} />
         </AdminForm>
+        {directory && admin ? (
+          <AdminButton pending={runner.isPending("refresh")} onClick={() => void runner.run("refresh", async () => {
+            await groups.refreshDirectory(group.groupId);
+            setLive(null);
+          })}>Refresh now</AdminButton>
+        ) : null}
       </ToolbarRow>
     </Toolbar>
   );
@@ -478,11 +499,11 @@ function MicrosoftTab(props: TabProps) {
     <GroupFrame {...props} toolbar={toolbar}>
       <div className="pt-header-banners">
         <Banner tone="warning" slim>
-          Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants.
+          {directory ? "The directory refresh updates membership for enabled mappings." : "Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants."}
         </Banner>
         {group.autoEnrollNewMicrosoftUsers && rows.length > 0 ? (
           <Banner tone="warning" slim>
-            Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership.
+            {directory ? "Automatic local enrollment is ignored while this group has a Microsoft mapping." : "Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership."}
           </Banner>
         ) : null}
       </div>
@@ -507,7 +528,8 @@ function MicrosoftTab(props: TabProps) {
                 header: "Microsoft group Object ID",
                 primary: true,
                 className: "wb-cell-mono",
-                cell: (binding) => binding.externalGroupId
+                cell: (binding) => <>{directory && binding.directoryName ? <strong>{binding.directoryName} </strong> : null}{binding.externalGroupId}
+                  {directory ? <div>{binding.directoryRefreshedAt ? <>Last refreshed <Time value={binding.directoryRefreshedAt} /></> : "Never refreshed"} {binding.directoryError ? <Badge tone="warning">{binding.directoryError}</Badge> : null}</div> : null}</>
               },
               {
                 key: "updated",
@@ -522,6 +544,12 @@ function MicrosoftTab(props: TabProps) {
                 className: "wb-cell-actions",
                 cell: (binding) => (
                   <span className="wb-btn-group">
+                    {directory && admin ? (
+                      <AdminButton size="sm" pending={runner.isPending("members")} onClick={() => void runner.run("members", async () => {
+                        setLive(null);
+                        setLive(await attempt(current => brokerApi.directoryMembers(current, binding.externalGroupId)));
+                      })}>Members in Microsoft</AdminButton>
+                    ) : null}
                     <IconButton
                       size="sm"
                       icon="copy"
@@ -566,6 +594,15 @@ function MicrosoftTab(props: TabProps) {
           />
         )}
       </List>
+      {live && directory && admin ? <SettingsSection title={`Members in Microsoft · ${live.group.displayName} (${live.count})`}>
+        <DataTable label="Members in Microsoft" rows={live.members} rowId={row=>row.objectId}
+          columns={[
+            {key:"name",header:"Name",cell:row=>row.displayName},
+            {key:"email",header:"Email",cell:row=>row.mail},
+            {key:"status",header:"Microsoft account",cell:row=>row.accountEnabled ? "Enabled" : "Disabled"},
+            {key:"source",header:"Broker membership",cell:row=>row.principalId ? <MembershipSource directory membership={memberSources.get(row.principalId)}/> : "No Broker account"}
+          ]}/>
+      </SettingsSection> : null}
     </GroupFrame>
   );
 }

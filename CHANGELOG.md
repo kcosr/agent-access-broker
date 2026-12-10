@@ -325,6 +325,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Directory-backed membership for Microsoft-linked groups.** The startup and
+  interval worker, group linking and administrator refresh update existing
+  memberships. Access keys count linked groups while the directory switch is
+  applied. The configuration gate stays closed in this build.
+  ([#157](https://github.com/kcosr/agent-access-broker/pull/157))
+
 - **Microsoft directory account refresh is staged behind configuration validation.**
   A worker refreshes linked profiles and applies or lifts directory blocks using
   the existing account disable rules. The account page identifies Microsoft blocks.

@@ -4,7 +4,7 @@ import { AdminButton } from "../../components/admin-access";
 import type { GroupAgentTokenIssuanceSetting, PrincipalAgentTokenIssuanceSetting, PrincipalRole } from "../../types";
 import { ROLE_LABELS } from "../../lib/capabilities";
 // Short create forms: user or service account, and group.
-import { LOCAL_SIGN_IN_EXPLANATION, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
+import { localSignInExplanation, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
 import { useState } from "react";
 import { errorMessage, formatGroupOption } from "../../lib/helpers";
 import { Banner, Button, Checkbox, Combobox, Field, Input, Modal, Select, Textarea } from "../../workbench";
@@ -111,11 +111,11 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
             onChange={setMemberOf}
             disabled={!groupWritesEnabled}
             placeholder="Add a group…"
-            options={groups.filter((group) => group.status === "active").map((group) => ({ value: group.groupId, label: formatGroupOption(group) }))}
+            options={groups.filter((group) => group.status === "active" && !(config?.microsoftDirectory?.enabled && group.linked)).map((group) => ({ value: group.groupId, label: formatGroupOption(group) }))}
           />
         </Field>
         {!serviceAccount && localAccount ? <>
-          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password will be shown once.</p>
+          <p className="pt-prose">{localSignInExplanation(config?.microsoftDirectory?.enabled)} A fresh temporary password will be shown once.</p>
           <Checkbox label={LOCAL_SIGN_IN_ACKNOWLEDGMENT} checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
         </> : null}
         {!serviceAccount ? (

@@ -593,8 +593,9 @@ agent-access admin principals inspect alice
 ```
 
 - A group's setting lists the types it lets its members hold. It counts for
-  members you added to the group while the group is enabled; membership that
-  comes only from Microsoft group evidence does not count.
+  members of enabled groups. With directory integration off only local memberships
+  count. With it on, a Microsoft-linked group can also allow a key type. Losing
+  the last group allowing a type immediately withdraws that access from existing keys.
 - An account's setting can allow a type whatever its groups say, or deny a
   type although a group allows it. A type the account names in neither list
   follows its groups. Here Alice holds `inference` through `platform` and is
@@ -1051,7 +1052,7 @@ unlink its Microsoft method, cancel the prepared account's pending enrollment,
 then Object-ID link the prepared account before retrying sign-in. This transfers
 no account data or independently issued tokens.
 
-Every successful Microsoft sign-in refreshes the display name from the first
+With directory integration off, every successful Microsoft sign-in refreshes the display name from the first
 usable sanitized `name`, `preferred_username`, or token `email`; with none it
 keeps the current name. An administrator's name edit may be replaced at the next
 sign-in. A sign-in that carries a usable token email restores that email on the
@@ -1074,6 +1075,10 @@ holds. Enabling a blocked account while the switch is on returns
 `principal_blocked_by_microsoft`. With the switch off, an administrator may enable
 it and clear the block. Unlinking clears the Microsoft markers and keeps the
 current account status.
+
+A group with any Microsoft mapping, including a disabled mapping, takes no new
+manual or automatic local members while directory integration is on. Existing local
+members stay until removed. The Members tab distinguishes Local, Entra and Both.
 
 To give newly created Microsoft users a local baseline membership, enable
 **Automatically add new Microsoft users** on each desired group's **Overview**

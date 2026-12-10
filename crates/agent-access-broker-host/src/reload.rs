@@ -135,6 +135,9 @@ pub(crate) async fn start_reloadable_state(
             "application token reconciliation failed at startup: tokens minted under an earlier application registration could keep authority the current configuration no longer grants; restore access to the managed store and start again"
         );
     }
+    if let Some(store) = snapshot.runtime.managed_store() {
+        store.apply_directory_switch()?;
+    }
     let mut state = ReloadableState::from_snapshot(
         config_path,
         backends,
@@ -1431,6 +1434,15 @@ impl ReloadableState {
                         )
                         .await;
                 }
+                #[cfg(test)]
+                {
+                    let barrier = self.before_oauth_activation.lock().unwrap().take();
+                    if let Some(barrier) = barrier {
+                        tokio::task::spawn_blocking(move || barrier.wait())
+                            .await
+                            .expect("activation barrier");
+                    }
+                }
                 // Ordered reads can be pinned on SQLite workers. Await their
                 // publication fence before entering the final synchronous swap.
                 let publication = self.caller_security_publication.write().await;
@@ -1697,12 +1709,22 @@ impl ReloadableState {
                             };
                         #[cfg(not(test))]
                         let (transport, clock) = (None, None);
+                        let runtime = snapshot.runtime.clone();
+                        #[cfg(test)]
+                        let runtime = if self
+                            .directory_candidate_enabled
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            runtime.with_microsoft_directory_fixture()
+                        } else {
+                            runtime
+                        };
                         let prepared = tokio::time::timeout(
                             remaining,
                             RuntimeSnapshot::new_microsoft_oidc_candidate_with_components(
                                 snapshot.generation,
                                 snapshot.config_hash.clone(),
-                                snapshot.runtime.clone(),
+                                runtime,
                                 Arc::clone(&snapshot.state_locks),
                                 transport,
                                 clock,

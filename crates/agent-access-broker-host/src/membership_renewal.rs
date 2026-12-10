@@ -138,7 +138,10 @@ pub(crate) async fn admit_membership_renewal(
     let Some(provider) = snapshot.microsoft_oidc.as_ref() else {
         return RenewalAdmission::Proceed;
     };
-    if !provider.config().membership_renewal()
+    if !snapshot
+        .runtime
+        .microsoft_oidc()
+        .is_some_and(|config| config.membership_renewal_active())
         || provider.provider_generation() == 0
         || hint.state == OidcMembershipRenewalState::Ended
     {
@@ -543,7 +546,12 @@ impl MembershipRenewals {
             return FlightEnd::Skipped("provider_changed");
         };
         let config_generation = provider.provider_generation();
-        if !provider.config().membership_renewal() || config_generation == 0 {
+        if !snapshot
+            .runtime
+            .microsoft_oidc()
+            .is_some_and(|config| config.membership_renewal_active())
+            || config_generation == 0
+        {
             return FlightEnd::Skipped("provider_changed");
         }
         if self.throttle_active(provider.clock().now()) {

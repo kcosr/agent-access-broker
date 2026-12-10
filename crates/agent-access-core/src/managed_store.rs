@@ -20,9 +20,7 @@ pub use identity_resolution::{
 };
 mod principal_access;
 pub use principal_access::*;
-use principal_access::{
-    management_authority_conn, require_self_service, validate_principal_access,
-};
+use principal_access::{require_self_service, validate_principal_access};
 #[path = "imported_store.rs"]
 mod imported_store;
 pub use imported_store::*;
@@ -38,7 +36,10 @@ mod local_identity;
 pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
 mod microsoft_directory;
-pub use microsoft_directory::{MicrosoftDirectoryAccount, MicrosoftDirectoryAccountChange};
+pub use microsoft_directory::{
+    DirectoryMapping, DirectoryPerson, MappingRead, MembershipDelta, MicrosoftDirectoryAccount,
+    MicrosoftDirectoryAccountChange,
+};
 mod microsoft_enrollments;
 pub use microsoft_enrollments::*;
 pub(crate) mod oauth;
@@ -646,6 +647,8 @@ pub enum ManagedStoreError {
     ExternalGroupBindingNotFound,
     #[error("external group binding conflicts with an existing mapping")]
     ExternalGroupBindingConflict,
+    #[error("Microsoft group is already mapped")]
+    DirectoryGroupOwned(String),
     #[error("OIDC admission was denied")]
     OidcAdmissionDenied,
     #[error("credential was not found")]
@@ -722,7 +725,9 @@ impl ManagedStoreError {
             }
             Self::PrincipalBlockedByMicrosoft => ReasonCode::PrincipalBlockedByMicrosoft,
             Self::OidcLoginMethodConflict => ReasonCode::OidcLoginMethodConflict,
-            Self::ExternalGroupBindingConflict => ReasonCode::ExternalGroupBindingConflict,
+            Self::DirectoryGroupOwned(_) | Self::ExternalGroupBindingConflict => {
+                ReasonCode::ExternalGroupBindingConflict
+            }
             Self::ExternalGroupBindingNotFound => ReasonCode::ExternalGroupBindingNotFound,
             Self::OidcAdmissionDenied => ReasonCode::OidcAdmissionDenied,
             Self::CredentialNotFound => ReasonCode::CredentialNotFound,
@@ -1961,7 +1966,7 @@ impl ManagedStore {
             "user",
             "system:initial_admin",
         )?;
-        let principal = principal_by_id(&tx, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(principal)
     }
@@ -1993,7 +1998,7 @@ impl ManagedStore {
             .optional()
             .map_err(sql_unavailable)?;
         if existing.is_some() {
-            let current = principal_by_id(&conn, &request.principal_id)?;
+            let current = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
             if current.kind != request.kind && (current.kind == "user" || request.kind == "user") {
                 return Err(input_invalid("human principal kind cannot be changed"));
             }
@@ -2080,7 +2085,7 @@ impl ManagedStore {
                 &request.created_by,
             )?;
         }
-        let principal = principal_by_id(&conn, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
         conn.commit().map_err(sql_unavailable)?;
         Ok(principal)
     }
@@ -2191,7 +2196,7 @@ impl ManagedStore {
             &request.kind,
             &request.created_by,
         )?;
-        let principal = principal_by_id(&conn, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id)?;
         conn.commit().map_err(sql_unavailable)?;
         Ok(PrincipalCreation {
             principal,
@@ -2262,7 +2267,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let before = principal_by_id(&tx, &request.principal_id)?;
+        let before = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         if self.microsoft_directory {
             let linked = before.sign_in_methods.microsoft != SignInMethodStatus::Absent;
             if (linked && request.display_name.is_some())
@@ -2324,7 +2329,7 @@ impl ManagedStore {
             }
             _ => 0,
         };
-        let principal = principal_by_id(&tx, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         tx.commit().map_err(sql_unavailable)?;
         if kept > 0 {
             crate::oauth::revocation::wake();
@@ -2338,7 +2343,7 @@ impl ManagedStore {
     pub fn principal(&self, principal_id: &str) -> Result<PrincipalRecord, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let conn = self.connection.lock().unwrap();
-        principal_by_id(&conn, principal_id)
+        principal_by_id(self.microsoft_directory, &conn, principal_id)
     }
 
     pub fn active_principal(
@@ -2373,7 +2378,8 @@ impl ManagedStore {
             principal.sign_in_methods = sign_in_methods
                 .remove(&principal.principal_id)
                 .unwrap_or_default();
-            principal.groups = principal_groups(&conn, &principal.principal_id)?;
+            principal.groups =
+                principal_groups(self.microsoft_directory, &conn, &principal.principal_id)?;
             principal.microsoft_enrollment =
                 microsoft_enrollments::read(&conn, &principal.principal_id)?;
         }
@@ -2395,7 +2401,7 @@ impl ManagedStore {
         request: GroupWriteRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
-        self.create_group_inner(request, None, false, registry)
+        self.create_group_inner(request, None, false, registry, None)
     }
 
     /// Creates a group, with its access key type setting when one is given; a
@@ -2406,7 +2412,23 @@ impl ManagedStore {
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
-        self.create_group_inner(request, access_key_types, true, registry)
+        self.create_group_inner(request, access_key_types, true, registry, None)
+    }
+
+    pub fn create_directory_group(
+        &self,
+        request: GroupWriteRequest,
+        access: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
+        registry: &ConfiguredExecutionContexts,
+        link: DirectoryGroupLink,
+    ) -> Result<GroupMutationResult, ManagedStoreError> {
+        if !self.microsoft_directory {
+            return Err(input_invalid("Microsoft directory is not enabled"));
+        }
+        if request.auto_enroll_new_microsoft_users {
+            return Err(ManagedStoreError::GroupMembershipManagedByMicrosoft);
+        }
+        self.create_group_inner(request, access, true, registry, Some(link))
     }
 
     fn create_group_inner(
@@ -2415,6 +2437,7 @@ impl ManagedStore {
         access_key_types: Option<AccessKeyTypesWrite<'_, GroupAccessKeyTypes>>,
         report_access_key_types: bool,
         registry: &ConfiguredExecutionContexts,
+        link: Option<DirectoryGroupLink>,
     ) -> Result<GroupMutationResult, ManagedStoreError> {
         let mut request = request;
         request.agent_token_issuance = request.agent_token_issuance.canonicalized(registry)?;
@@ -2459,9 +2482,22 @@ impl ManagedStore {
             access_key_types,
             report_access_key_types,
         )?;
-        let group = group_by_id(&tx, &group_id)?;
+        let directory_binding = link
+            .map(|link| {
+                insert_external_binding(
+                    &tx,
+                    &group_id,
+                    &link.object_id,
+                    &request.created_by,
+                    &now,
+                    Some(&link),
+                )
+            })
+            .transpose()?;
+        let group = group_by_id(self.microsoft_directory, &tx, &group_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(GroupMutationResult {
+            directory_binding,
             access_key_types,
             agent_token_issuance_change: (request.agent_token_issuance
                 != GroupAgentTokenIssuanceSetting::default())
@@ -2529,7 +2565,10 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let previous = group_by_id(&tx, &group_id)?;
+        let previous = group_by_id(self.microsoft_directory, &tx, &group_id)?;
+        if self.microsoft_directory && request.auto_enroll_new_microsoft_users == Some(true) {
+            require_manual_membership(&tx, &group_id)?;
+        }
         let auto_enrollment_change = request
             .auto_enroll_new_microsoft_users
             .filter(|value| *value != previous.auto_enroll_new_microsoft_users)
@@ -2618,9 +2657,10 @@ impl ManagedStore {
             )
             .map_err(sql_unavailable)?;
         }
-        let group = group_by_id(&tx, &group_id)?;
+        let group = group_by_id(self.microsoft_directory, &tx, &group_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(GroupMutationResult {
+            directory_binding: None,
             group,
             auto_enrollment_change,
             agent_token_issuance_change,
@@ -2631,27 +2671,20 @@ impl ManagedStore {
     pub fn group(&self, group_id: &str) -> Result<GroupRecord, ManagedStoreError> {
         validate_group_name(group_id)?;
         let conn = self.connection.lock().unwrap();
-        group_by_id(&conn, group_id)
+        group_by_id(self.microsoft_directory, &conn, group_id)
     }
 
     pub fn list_groups(&self) -> Result<Vec<GroupRecord>, ManagedStoreError> {
         let mut connection = self.connection.lock().unwrap();
         let conn = connection.transaction().map_err(sql_unavailable)?;
         let resolved_at = normalized_now_string();
+        let contributions = microsoft_contributions(self.microsoft_directory);
         let mut statement = conn
             .prepare(
-                "WITH effective(principal_id, group_id) AS (
+                &format!("WITH effective(principal_id, group_id) AS (
                    SELECT principal_id, group_id FROM principal_groups
                    UNION
-                   SELECT lm.principal_id, b.group_id
-                   FROM principal_login_methods lm
-                   JOIN oidc_membership_refresh_state rs ON rs.login_method_id = lm.login_method_id
-                   JOIN external_principal_groups epg ON epg.login_method_id = lm.login_method_id
-                   JOIN external_group_bindings b ON b.binding_id = epg.binding_id
-                   JOIN oidc_provider_state ps ON ps.provider_id = 'microsoft'
-                   WHERE lm.method = 'oidc' AND lm.external_provider = 'microsoft'
-                     AND lm.status = 'active' AND ps.enabled = 1 AND b.status = 'active'
-                     AND rs.valid_until > ?1 AND epg.valid_until > ?1
+                   SELECT principal_id, group_id FROM ({contributions})
                  )
                  SELECT g.group_id, g.display_name, g.description, g.status, g.created_at,
                         g.created_by, g.updated_at, g.updated_by, g.disabled_at,
@@ -2661,11 +2694,11 @@ impl ManagedStore {
                  GROUP BY g.group_id, g.display_name, g.description, g.status, g.created_at,
                           g.created_by, g.updated_at, g.updated_by, g.disabled_at,
                           g.auto_enroll_new_microsoft_users, g.agent_token_issuance
-                 ORDER BY g.group_id",
+                 ORDER BY g.group_id"),
             )
             .map_err(sql_unavailable)?;
         let rows = statement
-            .query_map(params![resolved_at], group_from_row)
+            .query_map(rusqlite::named_params! {":now": resolved_at, ":directory_on": self.microsoft_directory}, group_from_row)
             .map_err(sql_unavailable)?;
         let mut groups = collect_rows(rows)?;
         for group in &mut groups {
@@ -2682,8 +2715,8 @@ impl ManagedStore {
     ) -> Result<Vec<GroupMemberRecord>, ManagedStoreError> {
         validate_group_name(group_id)?;
         let conn = self.connection.lock().unwrap();
-        group_by_id(&conn, group_id)?;
-        group_members(&conn, group_id)
+        group_by_id(self.microsoft_directory, &conn, group_id)?;
+        group_members(self.microsoft_directory, &conn, group_id)
     }
 
     pub fn add_group(
@@ -2695,9 +2728,15 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         validate_group_name(group)?;
         validate_actor(actor)?;
-        let conn = self.connection.lock().unwrap();
-        principal_by_id_for_membership(&conn, principal_id)?;
-        group_by_id(&conn, group)?;
+        let mut connection = self.connection.lock().unwrap();
+        let conn = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        principal_by_id_without_groups(&conn, principal_id)?;
+        group_by_id(self.microsoft_directory, &conn, group)?;
+        if self.microsoft_directory {
+            require_manual_membership(&conn, group)?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO principal_groups
              (principal_id, group_id, created_at, created_by)
@@ -2705,7 +2744,7 @@ impl ManagedStore {
             params![principal_id, group, now_string(), actor],
         )
         .map_err(sql_unavailable)?;
-        Ok(())
+        conn.commit().map_err(sql_unavailable)
     }
 
     pub fn remove_group(&self, principal_id: &str, group: &str) -> Result<(), ManagedStoreError> {
@@ -2724,15 +2763,20 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        principal_by_id_for_membership(&tx, principal_id)?;
-        group_by_id(&tx, group)?;
+        principal_by_id_without_groups(&tx, principal_id)?;
+        group_by_id(self.microsoft_directory, &tx, group)?;
         let removed = tx
             .execute(
                 "DELETE FROM principal_groups WHERE principal_id = ?1 AND group_id = ?2",
                 params![principal_id, group],
             )
             .map_err(sql_unavailable)?;
-        let membership = effective_membership_at_conn(&tx, principal_id, &normalized_now_string())?;
+        let membership = effective_membership_at_conn(
+            self.microsoft_directory,
+            &tx,
+            principal_id,
+            &normalized_now_string(),
+        )?;
         let still_effective = membership.groups.iter().any(|candidate| candidate == group);
         tx.commit().map_err(sql_unavailable)?;
         Ok(LocalGroupRemovalResult {
@@ -2744,13 +2788,13 @@ impl ManagedStore {
     pub fn groups(&self, principal_id: &str) -> Result<Vec<String>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let conn = self.connection.lock().unwrap();
-        principal_groups(&conn, principal_id)
+        principal_groups(self.microsoft_directory, &conn, principal_id)
     }
 
     pub fn policy_groups(&self, principal_id: &str) -> Result<Vec<String>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let conn = self.connection.lock().unwrap();
-        principal_policy_groups(&conn, principal_id)
+        principal_policy_groups(self.microsoft_directory, &conn, principal_id)
     }
 
     pub fn effective_membership_at(
@@ -2763,7 +2807,7 @@ impl ManagedStore {
             .expect("present timestamp normalizes to a value");
         let conn = self.connection.lock().unwrap();
         principal_by_id_without_groups(&conn, principal_id)?;
-        effective_membership_at_conn(&conn, principal_id, &resolved_at)
+        effective_membership_at_conn(self.microsoft_directory, &conn, principal_id, &resolved_at)
     }
 
     pub fn issue_broker_token(
@@ -2812,8 +2856,13 @@ impl ManagedStore {
                 return Err(ManagedStoreError::SelfServiceDisabled);
             }
             let resolved_at = normalized_now_string();
-            let policy =
-                agent_token_issuance::policy_at_conn(&conn, &principal, authority, &resolved_at)?;
+            let policy = agent_token_issuance::policy_at_conn(
+                self.microsoft_directory,
+                &conn,
+                &principal,
+                authority,
+                &resolved_at,
+            )?;
             let caveats = AgentInvokeTokenCaveats::parse_stored(&request.scopes)
                 .map_err(|error| input_invalid(error.to_string()))?;
             agent_token_issuance::authorize(
@@ -2913,7 +2962,7 @@ impl ManagedStore {
         if record.paused_at.is_some() {
             return Err(ManagedStoreError::BrokerTokenPaused);
         }
-        let principal = principal_by_id(&conn, &record.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &conn, &record.principal_id)?;
         if principal.status == "disabled" {
             return Err(ManagedStoreError::PrincipalDisabled);
         }
@@ -2935,7 +2984,11 @@ impl ManagedStore {
         Ok(BrokerTokenIdentity {
             principal_id: record.principal_id.clone(),
             principal_kind: principal.principal_kind(),
-            policy_groups: principal_policy_groups(&conn, &record.principal_id)?,
+            policy_groups: principal_policy_groups(
+                self.microsoft_directory,
+                &conn,
+                &record.principal_id,
+            )?,
             membership_renewal: oidc_membership_renewal::renewal_hint(&conn, &record.principal_id)?,
             groups: principal.groups,
             role: principal.role,
@@ -2971,7 +3024,7 @@ impl ManagedStore {
     ) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let conn = self.connection.lock().unwrap();
-        principal_by_id(&conn, principal_id)?;
+        principal_by_id(self.microsoft_directory, &conn, principal_id)?;
         let mut statement = conn
             .prepare(
                 "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
@@ -3293,28 +3346,44 @@ impl ManagedStore {
         &self,
         request: ExternalGroupBindingCreateRequest,
     ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
+        self.create_verified_external_binding(request, None)
+    }
+
+    pub fn create_verified_external_binding(
+        &self,
+        request: ExternalGroupBindingCreateRequest,
+        link: Option<DirectoryGroupLink>,
+    ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
         validate_external_group_id(&request.external_group_id)?;
         validate_group_name(&request.group_id)?;
         validate_actor(&request.actor)?;
-        let binding_id = Uuid::new_v4().to_string();
-        let now = normalized_now_string();
-        let conn = self.connection.lock().unwrap();
-        group_by_id(&conn, &request.group_id)?;
-        conn.execute(
-            "INSERT INTO external_group_bindings
-             (binding_id, external_group_id, group_id, status, created_at, created_by,
-              updated_at, updated_by)
-             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?4, ?5)",
-            params![
-                binding_id,
-                request.external_group_id,
-                request.group_id,
-                now,
-                request.actor
-            ],
-        )
-        .map_err(map_external_binding_insert_error)?;
-        external_group_binding_by_id(&conn, &binding_id)
+        if self.microsoft_directory != link.is_some()
+            || link
+                .as_ref()
+                .is_some_and(|g| g.object_id != request.external_group_id)
+        {
+            return Err(input_invalid(
+                "A Microsoft directory group must be verified when directory integration is enabled",
+            ));
+        }
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        if !group_exists(&tx, &request.group_id)? {
+            return Err(ManagedStoreError::GroupNotFound);
+        }
+        let binding = insert_external_binding(
+            &tx,
+            &request.group_id,
+            &request.external_group_id,
+            &request.actor,
+            &normalized_now_string(),
+            link.as_ref(),
+        )?;
+        let record = external_group_binding_by_id(&tx, &binding)?;
+        tx.commit().map_err(sql_unavailable)?;
+        Ok(record)
     }
 
     pub fn list_external_group_bindings(
@@ -3343,6 +3412,16 @@ impl ManagedStore {
         enabled: bool,
         actor: &str,
     ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
+        self.set_directory_binding_enabled(binding_id, enabled, actor, None)
+    }
+
+    pub fn set_directory_binding_enabled(
+        &self,
+        binding_id: &str,
+        enabled: bool,
+        actor: &str,
+        sequence: Option<i64>,
+    ) -> Result<ExternalGroupBindingRecord, ManagedStoreError> {
         validate_uuid_id(binding_id, "bindingId")?;
         validate_actor(actor)?;
         let now = normalized_now_string();
@@ -3350,8 +3429,16 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        external_group_binding_by_id(&tx, binding_id)?;
-        if !enabled {
+        let previous = external_group_binding_by_id(&tx, binding_id)?;
+        let reenable = enabled && previous.status == "disabled";
+        if reenable {
+            if self.microsoft_directory && sequence.is_none() {
+                return Err(input_invalid("directory read sequence required"));
+            }
+            tx.execute("UPDATE external_group_bindings SET directory_read_seq=COALESCE(?2,directory_read_seq),
+                directory_refreshed_at=NULL,directory_error=NULL WHERE binding_id=?1",params![binding_id,sequence]).map_err(sql_unavailable)?;
+        }
+        if !enabled || reenable {
             tx.execute(
                 "DELETE FROM external_principal_groups WHERE binding_id = ?1",
                 params![binding_id],
@@ -3410,7 +3497,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let principal = principal_by_id(&tx, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         require_interactive_principal(&principal)?;
         if principal.microsoft_enrollment.is_some() {
             return Err(ManagedStoreError::OidcLoginMethodConflict);
@@ -3581,13 +3668,18 @@ impl ManagedStore {
             tx.commit().map_err(sql_unavailable)?;
             return Ok(OidcCompletionOutcome::Superseded);
         }
+        let evidence_at = if self.microsoft_directory {
+            callback_now.clone()
+        } else {
+            evidence_at
+        };
         let evidence_at_value = DateTime::parse_from_rfc3339(&evidence_at)
             .map_err(|_| input_invalid("OIDC evidence time is invalid"))?
             .with_timezone(&Utc);
         let valid_until = normalized_timestamp(
             evidence_at_value + Duration::seconds(provider.external_membership_ttl_seconds as i64),
         );
-        if valid_until <= callback_now {
+        if !self.microsoft_directory && valid_until <= callback_now {
             tx.commit().map_err(sql_unavailable)?;
             return Ok(OidcCompletionOutcome::Denied {
                 reason: "evidence_expired".to_string(),
@@ -3631,15 +3723,42 @@ impl ManagedStore {
             }
         }
         let jit_created = method.is_none() && pending.is_none();
-        let matched = match &request.external_group_ids {
-            Some(ids) => matched_external_group_bindings(&tx, ids)?,
-            None if jit_created => {
-                tx.commit().map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
-                    reason: "group_claims_incomplete".into(),
-                });
+        let mut display_name = request.display_name;
+        let mut email = request.email;
+        let matched = if self.microsoft_directory {
+            if existing_directory_account || (jit_created && !request.jit_provisioning) {
+                Vec::new()
+            } else {
+                let Some(person) = request.directory.as_ref() else {
+                    return Ok(OidcCompletionOutcome::Denied {
+                        reason: "directory_read_required".into(),
+                    });
+                };
+                if request.external_subject
+                    != format!("entra:v1:{}:{}", provider.tenant_id, person.user.id)
+                {
+                    return Err(ManagedStoreError::VersionConflict);
+                }
+                if !person.user.account_enabled {
+                    return Ok(OidcCompletionOutcome::Denied {
+                        reason: "microsoft_account_disabled".into(),
+                    });
+                }
+                display_name = Some(person.user.name());
+                email = person.user.email();
+                microsoft_directory::matched_directory_groups(&tx, person)?
             }
-            None => Vec::new(),
+        } else {
+            match &request.external_group_ids {
+                Some(ids) => matched_external_group_bindings(&tx, ids)?,
+                None if jit_created => {
+                    tx.commit().map_err(sql_unavailable)?;
+                    return Ok(OidcCompletionOutcome::Denied {
+                        reason: "group_claims_incomplete".into(),
+                    });
+                }
+                None => Vec::new(),
+            }
         };
         if jit_created && (!request.jit_provisioning || matched.is_empty()) {
             tx.commit().map_err(sql_unavailable)?;
@@ -3675,8 +3794,8 @@ impl ManagedStore {
                      VALUES (?1, 'user', ?2, ?3, NULL, 'active', ?4, ?4, NULL, ?5, 'user', 1, 'inherit')",
                     params![
                         request.jit_principal_id,
-                        normalized_optional_profile_value(request.display_name.as_deref()),
-                        normalized_optional_profile_value(request.email.as_deref()),
+                        normalized_optional_profile_value(display_name.as_deref()),
+                        normalized_optional_profile_value(email.as_deref()),
                         callback_now,
                         request.created_by
                     ],
@@ -3717,7 +3836,7 @@ impl ManagedStore {
             && microsoft_enrollments::refresh_email(
                 &tx,
                 &method.principal_id,
-                request.email.as_deref(),
+                email.as_deref(),
                 &callback_now,
             )?;
         let account_username_change = if email_updated {
@@ -3741,10 +3860,11 @@ impl ManagedStore {
             && microsoft_enrollments::refresh_display_name(
                 &tx,
                 &method.principal_id,
-                request.display_name.as_deref(),
+                display_name.as_deref(),
                 &callback_now,
             )?;
         let auto_enrolled_group_ids = microsoft_enrollments::enroll_initial_groups(
+            self.microsoft_directory,
             &tx,
             &method.principal_id,
             &callback_now,
@@ -3755,16 +3875,17 @@ impl ManagedStore {
         // trusted observation replaces it. Without one, sign-in replaces it.
         let observation = oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
         let membership_evidence = match observation {
+            _ if self.microsoft_directory => OidcMembershipEvidence::Directory,
             _ if request.external_group_ids.is_none() => OidcMembershipEvidence::GroupsNotReceived,
             Some(observed) if request.issued_at <= observed => OidcMembershipEvidence::KeptNewer,
             _ => OidcMembershipEvidence::Replaced,
         };
-        if membership_evidence != OidcMembershipEvidence::KeptNewer {
+        if !existing_directory_account && membership_evidence != OidcMembershipEvidence::KeptNewer {
             replace_oidc_membership_evidence_tx(
                 &tx,
                 &method.login_method_id,
                 &matched,
-                request.external_group_ids.is_some(),
+                self.microsoft_directory || request.external_group_ids.is_some(),
                 &OidcEvidenceWindow {
                     observed_at: &callback_now,
                     evidence_at: &evidence_at,
@@ -3775,7 +3896,7 @@ impl ManagedStore {
         // Retiring the row also fences an in-flight renewal. A complete claim
         // can record its token even if a newer group observation was retained.
         match request.membership_renewal.as_ref() {
-            _ if request.external_group_ids.is_none() => {
+            _ if !self.microsoft_directory && request.external_group_ids.is_none() => {
                 oidc_membership_renewal::delete_for_method(&tx, &method.login_method_id)?
             }
             Some(sign_in) => oidc_membership_renewal::record_sign_in(
@@ -3803,7 +3924,12 @@ impl ManagedStore {
         };
         validate_browser_session_issue_request(&session_request)?;
         let session = issue_browser_session_tx(&tx, hasher, &session_request, &callback_now)?;
-        let membership = effective_membership_at_conn(&tx, &method.principal_id, &callback_now)?;
+        let membership = effective_membership_at_conn(
+            self.microsoft_directory,
+            &tx,
+            &method.principal_id,
+            &callback_now,
+        )?;
         let mut principal = principal_by_id_without_groups(&tx, &method.principal_id)?;
         principal.groups = membership.groups.clone();
         let result = OidcCompleteLoginResult {
@@ -3928,7 +4054,12 @@ impl ManagedStore {
         )? {
             return Err(ManagedStoreError::LocalLoginLocked);
         }
-        let Some(mut verified) = recheck_local_password_candidate(&tx, candidate.as_ref(), verify)?
+        let Some(mut verified) = recheck_local_password_candidate(
+            self.microsoft_directory,
+            &tx,
+            candidate.as_ref(),
+            verify,
+        )?
         else {
             // Failed password changes must retain failure accounting. Drop this
             // transaction before the failure counter's own write transaction.
@@ -3953,6 +4084,7 @@ impl ManagedStore {
         let agent_token_issuance_policy = issuance_authority
             .map(|authority| {
                 agent_token_issuance::policy_at_conn(
+                    self.microsoft_directory,
                     &tx,
                     &principal_by_id_without_groups(&tx, &verified.principal_id)?,
                     authority,
@@ -4138,9 +4270,12 @@ impl ManagedStore {
         )? {
             return Err(ManagedStoreError::LocalLoginLocked);
         }
-        if let Some(verified) =
-            recheck_local_password_candidate(&conn, candidate.as_ref(), &request)?
-        {
+        if let Some(verified) = recheck_local_password_candidate(
+            self.microsoft_directory,
+            &conn,
+            candidate.as_ref(),
+            &request,
+        )? {
             local_password_failures::clear_source(&conn, &request.principal_id, &request.source)?;
             return Ok(verified);
         }
@@ -4228,7 +4363,12 @@ impl ManagedStore {
         )? {
             return Err(ManagedStoreError::LocalLoginLocked);
         }
-        let Some(verified) = recheck_local_password_candidate(&tx, candidate.as_ref(), &request)?
+        let Some(verified) = recheck_local_password_candidate(
+            self.microsoft_directory,
+            &tx,
+            candidate.as_ref(),
+            &request,
+        )?
         else {
             // Failure accounting owns its own immediate transaction.
             drop(tx);
@@ -4252,6 +4392,7 @@ impl ManagedStore {
         let agent_token_issuance_policy = issuance_authority
             .map(|authority| {
                 agent_token_issuance::policy_at_conn(
+                    self.microsoft_directory,
                     &tx,
                     &principal_by_id_without_groups(&tx, &verified.principal_id)?,
                     authority,
@@ -6678,6 +6819,7 @@ pub struct GroupAutoEnrollmentChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMutationResult {
+    pub directory_binding: Option<String>,
     pub group: GroupRecord,
     pub auto_enrollment_change: Option<GroupAutoEnrollmentChange>,
     pub agent_token_issuance_change: Option<GroupAgentTokenIssuanceChange>,
@@ -7073,6 +7215,7 @@ pub struct OidcLoginMethodLinkRequest {
 
 #[derive(Debug, Clone)]
 pub struct OidcCompleteLoginRequest {
+    pub directory: Option<DirectoryPerson>,
     pub flow_sequence: u64,
     pub provider_generation: u64,
     pub external_subject: String,
@@ -8352,11 +8495,13 @@ fn write_local_password_tx(
 }
 
 fn principal_by_id(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
 ) -> Result<PrincipalRecord, ManagedStoreError> {
     let mut principal = principal_by_id_without_groups(conn, principal_id)?;
-    let membership = effective_membership_at_conn(conn, principal_id, &normalized_now_string())?;
+    let membership =
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?;
     principal.groups = membership.groups;
     Ok(principal)
 }
@@ -8390,13 +8535,6 @@ fn principal_by_id_without_groups(
         .unwrap_or_default();
     principal.microsoft_enrollment = microsoft_enrollments::read(conn, principal_id)?;
     Ok(principal)
-}
-
-fn principal_by_id_for_membership(
-    conn: &Connection,
-    principal_id: &str,
-) -> Result<PrincipalRecord, ManagedStoreError> {
-    principal_by_id(conn, principal_id)
 }
 
 fn hydrate_principal_issuance(
@@ -8980,38 +9118,71 @@ where
     })
 }
 
-fn group_by_id(conn: &Connection, group_id: &str) -> Result<GroupRecord, ManagedStoreError> {
+/// Only a directory-enabled generation consults the switch marker. All
+/// generations use the same joins and expiry rule.
+fn microsoft_contributions(directory_on: bool) -> String {
+    let applied = if directory_on {
+        "ps.directory_applied"
+    } else {
+        "0"
+    };
+    format!(
+        "
+ SELECT lm.principal_id, b.group_id, b.binding_id, b.external_group_id,
+        epg.observed_at, epg.valid_until, {applied} AS directory_applied
+ FROM principal_login_methods lm
+ JOIN external_principal_groups epg ON epg.login_method_id=lm.login_method_id
+ JOIN external_group_bindings b ON b.binding_id=epg.binding_id
+ JOIN oidc_provider_state ps ON ps.provider_id='microsoft'
+ LEFT JOIN oidc_membership_refresh_state rs ON rs.login_method_id=lm.login_method_id
+ WHERE lm.method='oidc' AND lm.external_provider='microsoft' AND lm.status='active'
+   AND ps.enabled=1 AND b.status='active'
+   AND ((:directory_on AND {applied}=1)
+        OR (rs.valid_until > :now AND epg.valid_until > :now))"
+    )
+}
+
+/// Active groups available to keys and the identity-token resolver. Their
+/// directory contribution starts only once the on transition has committed.
+fn key_groups_sql(directory_on: bool) -> String {
+    let contributions = microsoft_contributions(directory_on);
+    format!(
+        "SELECT g.group_id FROM groups g JOIN (
+        SELECT group_id FROM principal_groups WHERE principal_id=:principal
+        UNION SELECT group_id FROM ({contributions})
+              WHERE principal_id=:principal AND :directory_on AND directory_applied=1
+     ) held USING(group_id) WHERE g.status='active'"
+    )
+}
+fn group_by_id(
+    directory_on: bool,
+    conn: &Connection,
+    group_id: &str,
+) -> Result<GroupRecord, ManagedStoreError> {
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;
-        let group = group_by_id(&tx, group_id)?;
+        let group = group_by_id(directory_on, &tx, group_id)?;
         tx.commit().map_err(sql_unavailable)?;
         return Ok(group);
     }
     let resolved_at = normalized_now_string();
+    let contributions = microsoft_contributions(directory_on);
     let mut group = conn.query_row(
-        "WITH effective(principal_id, group_id) AS (
+        &format!("WITH effective(principal_id, group_id) AS (
            SELECT principal_id, group_id FROM principal_groups
            UNION
-           SELECT lm.principal_id, b.group_id
-           FROM principal_login_methods lm
-           JOIN oidc_membership_refresh_state rs ON rs.login_method_id = lm.login_method_id
-           JOIN external_principal_groups epg ON epg.login_method_id = lm.login_method_id
-           JOIN external_group_bindings b ON b.binding_id = epg.binding_id
-           JOIN oidc_provider_state ps ON ps.provider_id = 'microsoft'
-           WHERE lm.method = 'oidc' AND lm.external_provider = 'microsoft'
-             AND lm.status = 'active' AND ps.enabled = 1 AND b.status = 'active'
-             AND rs.valid_until > ?2 AND epg.valid_until > ?2
+           SELECT principal_id, group_id FROM ({contributions})
          )
          SELECT g.group_id, g.display_name, g.description, g.status, g.created_at,
                 g.created_by, g.updated_at, g.updated_by, g.disabled_at,
                 COUNT(e.principal_id) AS member_count, g.auto_enroll_new_microsoft_users, g.agent_token_issuance
          FROM groups g
          LEFT JOIN effective e ON e.group_id = g.group_id
-         WHERE g.group_id = ?1
+         WHERE g.group_id = :group
          GROUP BY g.group_id, g.display_name, g.description, g.status, g.created_at,
                   g.created_by, g.updated_at, g.updated_by, g.disabled_at,
-                  g.auto_enroll_new_microsoft_users, g.agent_token_issuance",
-        params![group_id, resolved_at],
+                  g.auto_enroll_new_microsoft_users, g.agent_token_issuance"),
+        rusqlite::named_params! {":group": group_id, ":now": resolved_at, ":directory_on": directory_on},
         group_from_row,
     )
     .optional()
@@ -9019,6 +9190,21 @@ fn group_by_id(conn: &Connection, group_id: &str) -> Result<GroupRecord, Managed
     .ok_or(ManagedStoreError::GroupNotFound)?;
     hydrate_group_issuance(conn, &mut group)?;
     Ok(group)
+}
+
+fn require_manual_membership(conn: &Connection, group: &str) -> Result<(), ManagedStoreError> {
+    let linked: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_group_bindings WHERE group_id=?1)",
+            [group],
+            |row| row.get(0),
+        )
+        .map_err(sql_unavailable)?;
+    if linked {
+        Err(ManagedStoreError::GroupMembershipManagedByMicrosoft)
+    } else {
+        Ok(())
+    }
 }
 
 fn group_exists(conn: &Connection, group_id: &str) -> Result<bool, ManagedStoreError> {
@@ -9089,19 +9275,27 @@ fn principal_is_active_admin(
 }
 
 fn principal_groups(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
-    Ok(effective_membership_at_conn(conn, principal_id, &normalized_now_string())?.groups)
+    Ok(
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?
+            .groups,
+    )
 }
 
 /// Resolve current policy membership on an already-open store connection,
 /// including expiry of externally supplied group evidence.
 pub(crate) fn principal_policy_groups(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
-    Ok(effective_membership_at_conn(conn, principal_id, &normalized_now_string())?.policy_groups)
+    Ok(
+        effective_membership_at_conn(directory_on, conn, principal_id, &normalized_now_string())?
+            .policy_groups,
+    )
 }
 
 /// The stored kind of `principal_id` on `conn`; `None` for a principal the
@@ -9122,6 +9316,7 @@ pub(crate) fn principal_kind_at_conn(
 }
 
 fn effective_membership_at_conn(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
     resolved_at: &str,
@@ -9161,25 +9356,13 @@ fn effective_membership_at_conn(
             },
         );
     }
-    let mut external = conn
-        .prepare(
-            "SELECT g.group_id, g.status, b.binding_id, b.external_group_id,
-                    epg.observed_at, epg.valid_until
-             FROM principal_login_methods lm
-             JOIN oidc_membership_refresh_state rs ON rs.login_method_id = lm.login_method_id
-             JOIN external_principal_groups epg ON epg.login_method_id = lm.login_method_id
-             JOIN external_group_bindings b ON b.binding_id = epg.binding_id
-             JOIN groups g ON g.group_id = b.group_id
-             JOIN oidc_provider_state ps ON ps.provider_id = 'microsoft'
-             WHERE lm.principal_id = ?1 AND lm.method = 'oidc'
-               AND lm.external_provider = 'microsoft' AND lm.status = 'active'
-               AND ps.enabled = 1 AND b.status = 'active'
-               AND rs.valid_until > ?2 AND epg.valid_until > ?2
-             ORDER BY g.group_id, b.binding_id",
-        )
-        .map_err(sql_unavailable)?;
-    let rows = external
-        .query_map(params![principal_id, resolved_at], |row| {
+    let contributions = microsoft_contributions(directory_on);
+    let mut external = conn.prepare(&format!(
+        "SELECT g.group_id, g.status, c.binding_id, c.external_group_id, c.observed_at, c.valid_until
+         FROM ({contributions}) c JOIN groups g USING(group_id)
+         WHERE c.principal_id=:principal ORDER BY g.group_id, c.binding_id"
+    )).map_err(sql_unavailable)?;
+    let rows = external.query_map(rusqlite::named_params! {":principal": principal_id, ":now": resolved_at, ":directory_on": directory_on}, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -9233,36 +9416,30 @@ fn effective_membership_at_conn(
 }
 
 fn group_members(
+    directory_on: bool,
     conn: &Connection,
     group_id: &str,
 ) -> Result<Vec<GroupMemberRecord>, ManagedStoreError> {
     let resolved_at = normalized_now_string();
+    let contributions = microsoft_contributions(directory_on);
     let mut statement = conn
-        .prepare(
+        .prepare(&format!(
             "WITH contributions(principal_id, created_at, created_by) AS (
                SELECT pg.principal_id, pg.created_at, pg.created_by
-               FROM principal_groups pg WHERE pg.group_id = ?1
+               FROM principal_groups pg WHERE pg.group_id = :group
                UNION ALL
-               SELECT lm.principal_id, epg.observed_at, 'oidc-microsoft'
-               FROM principal_login_methods lm
-               JOIN oidc_membership_refresh_state rs ON rs.login_method_id = lm.login_method_id
-               JOIN external_principal_groups epg ON epg.login_method_id = lm.login_method_id
-               JOIN external_group_bindings b ON b.binding_id = epg.binding_id
-               JOIN oidc_provider_state ps ON ps.provider_id = 'microsoft'
-               WHERE b.group_id = ?1 AND lm.method = 'oidc'
-                 AND lm.external_provider = 'microsoft' AND lm.status = 'active'
-                 AND ps.enabled = 1 AND b.status = 'active'
-                 AND rs.valid_until > ?2 AND epg.valid_until > ?2
+               SELECT principal_id, observed_at, 'oidc-microsoft' FROM ({contributions})
+               WHERE group_id = :group
              )
              SELECT p.principal_id, p.kind, p.display_name, p.email, p.status,
                     MIN(c.created_at), MIN(c.created_by)
              FROM contributions c JOIN principals p ON p.principal_id = c.principal_id
              GROUP BY p.principal_id, p.kind, p.display_name, p.email, p.status
-             ORDER BY p.principal_id",
-        )
+             ORDER BY p.principal_id"
+        ))
         .map_err(sql_unavailable)?;
     let rows = statement
-        .query_map(params![group_id, resolved_at], |row| {
+        .query_map(rusqlite::named_params! {":group":group_id, ":now":resolved_at, ":directory_on":directory_on}, |row| {
             Ok(GroupMemberRecord {
                 principal_id: row.get(0)?,
                 kind: Some(row.get(1)?),
@@ -9277,10 +9454,11 @@ fn group_members(
         .map_err(sql_unavailable)?;
     let mut members = collect_rows(rows)?;
     for member in &mut members {
-        member.membership = effective_membership_at_conn(conn, &member.principal_id, &resolved_at)?
-            .details
-            .into_iter()
-            .find(|membership| membership.group_id == group_id);
+        member.membership =
+            effective_membership_at_conn(directory_on, conn, &member.principal_id, &resolved_at)?
+                .details
+                .into_iter()
+                .find(|membership| membership.group_id == group_id);
     }
     Ok(members)
 }
@@ -9822,6 +10000,7 @@ fn local_password_candidate(
 }
 
 fn recheck_local_password_candidate(
+    directory_on: bool,
     conn: &Connection,
     candidate: Option<&LocalPasswordCandidate>,
     request: &LocalPasswordVerifyRequest,
@@ -9832,7 +10011,7 @@ fn recheck_local_password_candidate(
     if local_password_candidate(conn, request)?.as_ref() != Some(candidate) {
         return Ok(None);
     }
-    let principal = principal_by_id(conn, &request.principal_id)?;
+    let principal = principal_by_id(directory_on, conn, &request.principal_id)?;
     let method = local_password_login_method(conn, &request.principal_id)?
         .ok_or(ManagedStoreError::LocalLoginFailed)?;
     Ok(Some(VerifiedLocalPassword {
@@ -9840,7 +10019,7 @@ fn recheck_local_password_candidate(
         principal_id: request.principal_id.clone(),
         display_name: principal.display_name,
         email: principal.email,
-        policy_groups: principal_policy_groups(conn, &request.principal_id)?,
+        policy_groups: principal_policy_groups(directory_on, conn, &request.principal_id)?,
         groups: principal.groups,
         role: principal.role,
         self_service_enabled: principal.self_service_enabled,
@@ -10027,7 +10206,7 @@ fn issue_browser_session_tx(
     now: &str,
 ) -> Result<IssuedBrowserSession, ManagedStoreError> {
     validate_browser_session_issue_request(request)?;
-    let principal = principal_by_id(conn, &request.principal_id)?;
+    let principal = principal_by_id_without_groups(conn, &request.principal_id)?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
@@ -10447,6 +10626,42 @@ fn map_oidc_flow_insert_error(error: rusqlite::Error) -> ManagedStoreError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DirectoryGroupLink {
+    pub object_id: String,
+    pub display_name: String,
+    pub sequence: i64,
+}
+
+fn insert_external_binding(
+    tx: &Connection,
+    group: &str,
+    object: &str,
+    actor: &str,
+    now: &str,
+    link: Option<&DirectoryGroupLink>,
+) -> Result<String, ManagedStoreError> {
+    validate_external_group_id(object)?;
+    if link.is_some() {
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT group_id FROM external_group_bindings WHERE external_group_id=?1",
+                [object],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_unavailable)?;
+        if let Some(owner) = owner {
+            return Err(ManagedStoreError::DirectoryGroupOwned(owner));
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    tx.execute("INSERT INTO external_group_bindings
+        (binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by,directory_name,directory_read_seq)
+        VALUES (?1,?2,?3,'active',?4,?5,?4,?5,?6,?7)",params![id,object,group,now,actor,link.map(|v| &v.display_name),link.map_or(0,|v|v.sequence)]).map_err(map_external_binding_insert_error)?;
+    Ok(id)
+}
+
 fn map_external_binding_insert_error(error: rusqlite::Error) -> ManagedStoreError {
     if matches!(
         error,
@@ -10748,6 +10963,7 @@ mod tests {
         callback_now: &str,
     ) -> OidcCompleteLoginRequest {
         OidcCompleteLoginRequest {
+            directory: None,
             flow_sequence,
             provider_generation,
             external_subject: test_oidc_subject(user_object_id),

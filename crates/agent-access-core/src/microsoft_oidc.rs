@@ -271,6 +271,16 @@ impl MicrosoftOidcRuntimeConfig {
         self.membership_renewal
     }
 
+    /// Renew at admission only when directory reads do not own membership.
+    pub fn membership_renewal_active(&self) -> bool {
+        self.membership_renewal && !self.directory_enabled
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn enable_directory_fixture(&mut self) {
+        self.directory_enabled = true;
+    }
+
     /// The scopes a sign-in requests: the base OIDC scopes, and
     /// `offline_access` when membership renewal is enabled.
     pub fn sign_in_scopes(&self) -> Vec<&'static str> {

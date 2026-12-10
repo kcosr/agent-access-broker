@@ -81,7 +81,7 @@ export function useGroupActions() {
       const removed = await attempt((current) => brokerApi.adminRemoveGroupMember(current, groupId, principalId));
       toast(
         removed.effectiveMembershipRemains
-          ? "Local membership removed. Microsoft membership remains effective until its displayed expiry."
+          ? "Local membership removed. Microsoft membership remains effective through its group mapping."
           : "Member removed",
         { tone: "success" }
       );
@@ -90,6 +90,11 @@ export function useGroupActions() {
 
     function confirmRemoveMember(groupId: string, principalId: string) {
       confirm({ title: "Remove member?", body: `Remove ${principalId} from ${groupId}?`, confirmLabel: "Remove member", onConfirm: () => removeMember(groupId, principalId) });
+    }
+
+    async function refreshDirectory(groupId: string) {
+      await attempt(current => brokerApi.refreshDirectoryGroup(current,groupId));
+      refreshMembership();
     }
 
     async function createMapping(groupId: string, externalGroupId: string) {
@@ -119,6 +124,6 @@ export function useGroupActions() {
       });
     }
 
-    return { create, patch, confirmDisable, addMember, removeMember, confirmRemoveMember, createMapping, setMappingStatus, deleteMapping, confirmDeleteMapping };
+    return { refreshDirectory, create, patch, confirmDisable, addMember, removeMember, confirmRemoveMember, createMapping, setMappingStatus, deleteMapping, confirmDeleteMapping };
   }, [attempt, toast, setModal, confirm, invalidate, navigate]);
 }

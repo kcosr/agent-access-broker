@@ -837,6 +837,75 @@ pub(crate) async fn microsoft_oidc_callback(
             .await;
         }
     };
+    let directory_on = snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    let directory = if directory_on {
+        let subject = identity.external_subject.clone();
+        let token_email = email.clone();
+        let jit = provider.config().jit_provisioning();
+        let targets = snapshot
+            .managed_store_call(move |store| {
+                store.sign_in_read_targets(
+                    provider_generation,
+                    &subject,
+                    token_email.as_deref(),
+                    jit,
+                )
+            })
+            .await;
+        match targets {
+            Ok(Some(targets)) => {
+                let mapped = targets
+                    .iter()
+                    .map(|target| target.external_group_id.clone())
+                    .collect();
+                match provider
+                    .person_at_sign_in(&identity.user_object_id, &mapped)
+                    .await
+                {
+                    Ok((user, groups)) => Some(agent_access_core::DirectoryPerson {
+                        user,
+                        groups,
+                        targets,
+                    }),
+                    Err(_) => {
+                        return oidc_callback_error(
+                            &snapshot,
+                            &request_id,
+                            &broker_request_id,
+                            operation,
+                            &source,
+                            ReasonCode::DirectoryUnavailable,
+                            Some(flow.return_path.as_str()),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(_) => {
+                return oidc_callback_error(
+                    &snapshot,
+                    &request_id,
+                    &broker_request_id,
+                    operation,
+                    &source,
+                    ReasonCode::OidcUnavailable,
+                    Some(flow.return_path.as_str()),
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+    let external_group_ids = if directory_on {
+        None
+    } else {
+        external_group_ids
+    };
     let callback_now = provider.clock().now();
     let evidence_at = std::cmp::min(identity.issued_at, callback_now);
     let callback_now = callback_now.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -861,6 +930,7 @@ pub(crate) async fn microsoft_oidc_callback(
     // completion to the audit record, whatever happens to the response
     // waiter: a first sign-in can allocate a username, and that allocation
     // is recorded only by this sign-in's audit record.
+    let method_clock = provider.clock_arc();
     let lease = state.reloadable.application_owners.register();
     #[cfg(test)]
     let barrier = state
@@ -893,7 +963,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             ManagedStoreError::Unavailable("managed store is unavailable".into())
                         })?;
                         let membership_renewal = renewal
-                            .filter(|_| external_group_ids.is_some())
+                            .filter(|_| directory_on || external_group_ids.is_some())
                             .map(|(refresh_token, reference)| {
                                 let ring =
                                     runtime.credential_key_ring().cloned().ok_or_else(|| {
@@ -911,9 +981,13 @@ pub(crate) async fn microsoft_oidc_callback(
                                 }
                             })
                             .transpose()?;
+                        // First attachment and the refresh start use the same mutation fence.
+                        // The Graph read and token validation run outside it.
+                        let callback_now = if directory_on { method_clock.now().to_rfc3339_opts(SecondsFormat::Secs,true) } else {callback_now};
                         store.complete_oidc_login(
                             &token_hasher,
                             OidcCompleteLoginRequest {
+                                directory,
                                 flow_sequence: flow.flow_sequence,
                                 provider_generation,
                                 external_subject,
@@ -952,7 +1026,9 @@ pub(crate) async fn microsoft_oidc_callback(
                             &broker_request_id,
                             operation,
                             &source,
-                            if reason == "group_claims_incomplete" {
+                            if reason == "directory_read_required" {
+                                ReasonCode::DirectoryUnavailable
+                            } else if reason == "group_claims_incomplete" {
                                 ReasonCode::OidcGroupClaimsIncomplete
                             } else {
                                 ReasonCode::OidcAdmissionDenied

@@ -144,7 +144,7 @@ fn present_link<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>
     String::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
     #[serde(deserialize_with = "deserialize_id")]

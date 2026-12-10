@@ -45,7 +45,10 @@ connection and service names and IDs, profiles, and credential IDs; secret
 values are never searched. Selecting a service action opens its authorized access view.
 See [portal search](portal-guide/index.md#search-and-jump-with-ctrlk--k).
 
-Microsoft groups come from your Microsoft sign-in and expire after a period your
+With directory integration enabled, your Microsoft groups follow Entra. The Broker
+refreshes them periodically, and an administrator can refresh a group immediately.
+
+With directory integration off, Microsoft groups come from your Microsoft sign-in and expire after a period your
 operator configures (eight hours by default). A new Microsoft login refreshes
 them. If your deployment enables automatic renewal, one Microsoft sign-in is
 enough: while you or your agents keep using the Broker, it renews your groups

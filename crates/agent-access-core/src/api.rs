@@ -2633,6 +2633,22 @@ fn microsoft_directory_routes() -> Vec<HttpRouteSpec> {
         }
         routes.push(route);
     }
+    let mut refresh = no_body_route(
+        "POST",
+        "/v1/admin/groups/{group}/directory-refresh",
+        "admin.groups.directory_refresh",
+        RouteAccess::AdminWrite,
+        ResponseKind::ManagementEnvelope,
+        ExitPolicy::ManagementOk,
+    );
+    refresh.required_feature = Some(RouteFeature::MicrosoftDirectory);
+    refresh.result_schema = Some(json!({"type":"array","items":object(&[
+        ("bindingId",json!({"type":"string","format":"uuid"})),
+        ("externalGroupId",json!({"type":"string","format":"uuid"})),
+        ("groupId",json!({"type":"string"})),("status",json!({"enum":["active","disabled"]})),
+        ("directoryName",json!({"type":["string","null"]})),("directoryRefreshedAt",json!({"type":["string","null"]})),("directoryError",json!({"type":["string","null"]})),
+    ])}));
+    routes.push(refresh);
     routes
 }
 
@@ -3311,6 +3327,7 @@ fn group_write_body_schema(patch: bool) -> Value {
         schema["minProperties"] = json!(1);
         schema["properties"]["status"] = json!({"enum":["active","disabled"]});
     } else {
+        schema["properties"]["externalGroupId"] = json!({"type":"string","format":"uuid"});
         schema["required"] = json!(["groupId"]);
         schema["properties"]["groupId"] = json!({"type":"string","minLength":1});
         schema["properties"]["autoEnrollNewMicrosoftUsers"]["default"] = json!(false);
@@ -3334,6 +3351,7 @@ fn group_record_schema(detail: bool) -> Value {
             "autoEnrollNewMicrosoftUsers":group_auto_enrollment_schema(),
             "createdAt":{"type":["string","null"]}, "createdBy":{"type":["string","null"]},
             "updatedAt":{"type":["string","null"]}, "updatedBy":{"type":["string","null"]},
+            "linked":{"type":"boolean"}, "localMemberCount":{"type":"integer","minimum":0}, "failingMappingCount":{"type":"integer","minimum":0},
             "disabledAt":{"type":["string","null"]}, "memberCount":{"type":"integer","minimum":0}
         }
     });

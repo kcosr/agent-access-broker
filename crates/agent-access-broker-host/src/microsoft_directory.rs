@@ -323,6 +323,11 @@ impl MicrosoftOidcProviderRuntime {
         read.finish("search_groups", result)
     }
 
+    pub(crate) async fn directory_group(&self, id: &str) -> ReadResult<Group> {
+        let mut read = Read::new(self);
+        let result = read.one_group(id).await;
+        read.finish("group", result)
+    }
     pub(crate) async fn group_members(&self, id: &str) -> ReadResult<(Group, Vec<User>)> {
         let mut read = Read::new(self);
         let result = async {

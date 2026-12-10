@@ -1167,6 +1167,7 @@ impl ManagedStore {
         let registration =
             registration.filter(|registration| registration.application_id == application_id);
         let outcome = mint_tx(
+            self.microsoft_directory,
             &tx,
             hasher,
             application_id,
@@ -1913,6 +1914,7 @@ enum MintSource {
 }
 
 fn mint_tx(
+    directory_on: bool,
     tx: &rusqlite::Transaction<'_>,
     hasher: &BrokerTokenHasher,
     application_id: &str,
@@ -2078,6 +2080,7 @@ fn mint_tx(
             }
             if let ApplicationTokenTarget::AccessKey { broker_tools } = target {
                 let minted = access_keys::mint_application_key(
+                    directory_on,
                     tx,
                     hasher,
                     config.usernames,

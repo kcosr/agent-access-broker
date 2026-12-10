@@ -169,6 +169,48 @@ test("mapped groups explain durable local membership when Microsoft enrollment i
 });
 
 for (const role of ["admin", "auditor"] as const) {
+  test(`${role} sees directory membership and its permitted group controls`, async ({ page }) => {
+    const model = await fixture(page, role, false);
+    const group = "00000000-0000-0000-0000-000000000123";
+    let refreshes = 0;
+    await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}})}));
+    await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:1}})}));
+    await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
+      groupId:"onboarding",displayName:"Onboarding",status:"active",linked:true,memberCount:1,
+      autoEnrollNewMicrosoftUsers:false,agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},
+      members:[{principalId:"target",displayName:"Target",membership:{source:"microsoft",microsoft:[],local:null}}],
+      policyReferenceSections:[]
+    })}));
+    await page.route("**/external-group-bindings",route=>route.fulfill({json:envelope([{
+      bindingId:"mapping",externalGroupId:group,groupId:"onboarding",status:"active",directoryName:"Entra Readers",
+      directoryRefreshedAt:null,directoryError:"directory_unavailable"
+    }])}));
+    await page.route("**/directory-refresh",route=>{refreshes++;return route.fulfill({json:envelope([])});});
+    await page.route(`**/microsoft/groups/${group}/members`,route=>route.fulfill({json:envelope({
+      group:{objectId:group,displayName:"Entra Readers"},count:1,
+      members:[{objectId:group,principalId:"target",displayName:"Target",mail:null,accountEnabled:true}]
+    })}));
+    await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
+    await expect(page.getByText("Entra Readers",{exact:true})).toBeVisible();
+    const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
+    const refresh = page.getByRole("button",{name:"Refresh now",exact:true});
+    if(role==="admin"){
+      await expect(page.getByText("Microsoft directory refresh failed",{exact:true})).toBeVisible();
+      await live.click();
+      await expect(page.getByRole("table",{name:"Members in Microsoft"})).toContainText("Entra");
+      await refresh.click();
+      await expect.poll(()=>refreshes).toBe(1);
+    }else{
+      await expect(live).toHaveCount(0);
+      await expect(refresh).toHaveCount(0);
+      await expect(page.getByText("Microsoft directory refresh failed",{exact:true})).toHaveCount(0);
+    }
+    await page.goto(`${baseUrl}/ui/admin/groups/onboarding/members`);
+    await expect(page.getByText("Entra",{exact:true})).toBeVisible();
+  });
+}
+
+for (const role of ["admin", "auditor"] as const) {
   test(`${role} sees no human identity sections or requests for a system principal`, async ({ page }) => {
     const model = await fixture(page, role, false);
     await page.route("**/v1/admin/principals/target", (route) => route.fulfill({ json: envelope({ ...principal(), kind: "system" }) }));

@@ -3,13 +3,14 @@ use crate::microsoft_directory::Endpoint;
 use crate::state::{MicrosoftOidcProviderRuntime, ReloadableState, RuntimeSnapshot};
 use agent_access_core::microsoft_oidc::directory::{DirectoryError, User};
 use agent_access_core::{
-    AuditRecord, ManagedStoreError, MicrosoftDirectoryAccount, MicrosoftDirectoryAccountChange,
-    SourceContext, new_broker_request_id,
+    AuditRecord, ManagedStore, ManagedStoreError, MappingRead, MicrosoftDirectoryAccount,
+    MicrosoftDirectoryAccountChange, SourceContext, new_broker_request_id,
 };
 use agent_access_provider::{Decision, ResourceScopes};
 use chrono::{SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
@@ -25,6 +26,7 @@ pub(crate) struct DirectoryWorker {
     stop: CancellationToken,
     wake: Arc<Notify>,
     restart: AtomicBool,
+    sequence: Mutex<(u64, i64)>,
 }
 
 fn provider(snapshot: &RuntimeSnapshot) -> Option<&Arc<MicrosoftOidcProviderRuntime>> {
@@ -40,6 +42,23 @@ fn provider(snapshot: &RuntimeSnapshot) -> Option<&Arc<MicrosoftOidcProviderRunt
 }
 
 impl DirectoryWorker {
+    // Seed from the database before issuing the generation's first ticket.
+    pub(crate) fn next_sequence(
+        &self,
+        store: &ManagedStore,
+        generation: u64,
+    ) -> Result<i64, ManagedStoreError> {
+        let mut cursor = self.sequence.lock().unwrap();
+        if cursor.0 != generation {
+            cursor.1 = cursor.1.max(store.directory_sequence_max()?);
+            cursor.0 = generation;
+        }
+        cursor.1 = cursor.1.checked_add(1).ok_or_else(|| {
+            ManagedStoreError::Unavailable("Microsoft directory sequence exhausted".into())
+        })?;
+        Ok(cursor.1)
+    }
+
     pub(crate) fn start(&self, state: &Arc<ReloadableState>) {
         *self.task.lock().unwrap() = Some(tokio::spawn(
             run(Arc::downgrade(state), self.wake.clone(), self.stop.clone())
@@ -113,6 +132,197 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
     }
 }
 
+pub(crate) struct MappingPass {
+    reads: Vec<MappingRead>,
+    token_failed: bool,
+}
+
+impl MappingPass {
+    pub(crate) fn audit_target(&self, group: &str) -> serde_json::Value {
+        let failures = self.reads.iter().filter_map(|read| {
+            read.result
+                .as_ref()
+                .err()
+                .map(|error| json!({"bindingId":read.binding_id,"code":error.reason().as_str()}))
+        });
+        json!({"group":group,"mappingsRead":self.reads.len(),"mappingsFailed":failures.clone().count(),
+               "failures":failures.take(10).collect::<Vec<_>>()})
+    }
+}
+
+/// Sample each start under the sign-in mutation fence, then release it before Graph I/O.
+pub(crate) async fn read_mappings(
+    state: &Arc<ReloadableState>,
+    snapshot: &Arc<RuntimeSnapshot>,
+    group: Option<String>,
+    only_binding: Option<String>,
+) -> Result<MappingPass, ManagedStoreError> {
+    let provider = provider(snapshot).ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+    let mappings = snapshot
+        .managed_store_call(move |store| {
+            if let Some(id) = group.as_ref() {
+                store.group(id)?;
+            }
+            store.directory_mappings(group.as_deref(), true)
+        })
+        .await?;
+    let mut reads = Vec::new();
+    let mut token_failed = false;
+    for mapping in mappings
+        .into_iter()
+        .filter(|m| only_binding.as_ref().is_none_or(|id| id == &m.binding_id))
+    {
+        let serving = state.clone();
+        let clock = provider.clock_arc();
+        let generation = snapshot.generation;
+        let binding_id = mapping.binding_id.clone();
+        let ticket = state
+            .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                let store = runtime
+                    .managed_store()
+                    .ok_or(ManagedStoreError::VersionConflict)?;
+                match store.external_group_binding(&binding_id) {
+                    Ok(binding) if binding.status == "active" => (),
+                    Ok(_) | Err(ManagedStoreError::ExternalGroupBindingNotFound) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(Some((
+                    serving.directory_refresh.next_sequence(store, generation)?,
+                    clock.now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                )))
+            })
+            .await?;
+        let Some((sequence, started)) = ticket else {
+            continue;
+        };
+        let result = match provider.group_members(&mapping.external_group_id).await {
+            Ok((group, users)) => Ok((group.name(), users)),
+            Err(error) => {
+                token_failed = error.endpoint == Endpoint::Token;
+                tracing::warn!(event="microsoft_directory_refresh_failed",bindingId=%mapping.binding_id,
+                    reasonCode=error.kind.reason().as_str(),httpStatus=error.status,"Could not refresh Microsoft group");
+                Err(error.kind)
+            }
+        };
+        reads.push(MappingRead {
+            binding_id: mapping.binding_id,
+            sequence,
+            started,
+            result,
+        });
+        if token_failed {
+            break;
+        }
+    }
+    Ok(MappingPass {
+        reads,
+        token_failed,
+    })
+}
+
+impl MappingPass {
+    /// Preserve every contradictory observation, including duplicates across pages of one list.
+    fn disputes(&self) -> BTreeMap<String, Option<bool>> {
+        let mut enabled = BTreeMap::new();
+        let mut disputed = BTreeMap::new();
+        for user in self
+            .reads
+            .iter()
+            .filter_map(|r| r.result.as_ref().ok())
+            .flat_map(|(_, users)| users)
+        {
+            if enabled
+                .insert(&user.id, user.account_enabled)
+                .is_some_and(|previous| previous != user.account_enabled)
+            {
+                disputed.insert(user.id.clone(), None);
+            }
+        }
+        disputed
+    }
+}
+type CoveredAccounts = BTreeMap<String, Option<User>>;
+
+/// The same owner holds the commit and the audit if its HTTP or timer waiter goes away.
+pub(crate) async fn apply_mappings(
+    state: &Arc<ReloadableState>,
+    snapshot: &Arc<RuntimeSnapshot>,
+    pass: MappingPass,
+    actor: String,
+) -> Result<CoveredAccounts, ManagedStoreError> {
+    let disputed = pass.disputes();
+    commit_mappings(state, snapshot, pass, disputed, actor).await
+}
+async fn commit_mappings(
+    state: &Arc<ReloadableState>,
+    snapshot: &Arc<RuntimeSnapshot>,
+    pass: MappingPass,
+    disputed: BTreeMap<String, Option<bool>>,
+    actor: String,
+) -> Result<CoveredAccounts, ManagedStoreError> {
+    let provider = provider(snapshot).ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+    let generation = provider.provider_generation();
+    let clock = provider.clock_arc();
+    let state = state.clone();
+    let snapshot = snapshot.clone();
+    let lease = state.application_owners.register();
+    tokio::spawn(
+        async move {
+            let _lease = lease;
+            let (applied, reads) = state
+                .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+                    let applied = runtime
+                        .managed_store()
+                        .ok_or(ManagedStoreError::VersionConflict)?
+                        .apply_mapping_results(
+                            generation,
+                            &pass.reads,
+                            &disputed,
+                            &clock.now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                        )?;
+                    Ok((applied, pass.reads))
+                })
+                .await?;
+            let reads: BTreeMap<_, _> = reads
+                .into_iter()
+                .map(|r| (r.binding_id, r.result))
+                .collect();
+            let mut covered = CoveredAccounts::new();
+            for (binding, change) in applied {
+                if let Some(change) = change {
+                    audit_directory(
+                        &snapshot,
+                        &actor,
+                        "microsoft_directory.members_updated",
+                        json!(change),
+                        new_broker_request_id(),
+                    )
+                    .await;
+                }
+                if let Some(Ok((_, users))) = reads.get(&binding) {
+                    for user in users {
+                        covered
+                            .entry(user.id.clone())
+                            .and_modify(|previous| {
+                                if previous.as_ref() != Some(user) {
+                                    *previous = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(user.clone()));
+                    }
+                }
+            }
+            Ok(covered)
+        }
+        .in_current_span()
+        .with_current_subscriber(),
+    )
+    .await
+    .map_err(|error| ManagedStoreError::Unavailable(error.to_string()))?
+}
+
 // False asks the timer to repeat on a superseding snapshot.
 pub(crate) async fn refresh_accounts(
     state: &Arc<ReloadableState>,
@@ -147,14 +357,90 @@ pub(crate) async fn refresh_accounts(
             return true;
         }
     };
+    let pass = match read_mappings(state, &snapshot, None, None).await {
+        Ok(pass) => pass,
+        Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "microsoft_directory_refresh_failed",
+                reasonCode = error.reason_code().as_str(),
+                "Could not read mappings"
+            );
+            return true;
+        }
+    };
+    let mut token_failed = pass.token_failed;
+    let mut disputed = pass.disputes();
+    let mut decisions = BTreeMap::new();
+    for account in &accounts {
+        if token_failed {
+            break;
+        }
+        if let Some(enabled) = disputed.get_mut(&account.object_id) {
+            let answer = provider.directory_user(&account.object_id).await;
+            match &answer {
+                Ok(user) => *enabled = Some(user.account_enabled),
+                Err(failure)
+                    if failure.kind == DirectoryError::NotFound
+                        && failure.endpoint == Endpoint::Graph =>
+                {
+                    *enabled = Some(false)
+                }
+                Err(failure) => token_failed = failure.endpoint == Endpoint::Token,
+            }
+            decisions.insert(account.object_id.clone(), answer);
+        }
+    }
+    let disputed_ids: BTreeSet<_> = disputed.keys().cloned().collect();
+    let covered = match commit_mappings(
+        state,
+        &snapshot,
+        pass,
+        disputed,
+        "system:microsoft-directory".into(),
+    )
+    .await
+    {
+        Ok(covered) => covered,
+        Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "microsoft_directory_refresh_failed",
+                reasonCode = error.reason_code().as_str(),
+                "Could not apply mappings"
+            );
+            return true;
+        }
+    };
     let reads = stream::iter(accounts)
-        .map(|account| async move {
-            let result = provider.directory_user(&account.object_id).await;
-            (account, result)
+        .filter_map(|account| {
+            let from_list = (!account.blocked)
+                .then(|| covered.get(&account.object_id))
+                .flatten()
+                .and_then(Option::as_ref)
+                .cloned();
+            let decision = decisions.remove(&account.object_id);
+            let available = decision.is_some()
+                || (!disputed_ids.contains(&account.object_id)
+                    && (from_list.is_some() || !token_failed));
+            std::future::ready(available.then_some((account, from_list, decision)))
+        })
+        .map(|(account, from_list, decision)| async move {
+            let by_id = decision.is_some() || from_list.is_none();
+            let result = match (decision, from_list) {
+                (Some(read), _) => read,
+                (_, Some(user)) => Ok(user),
+                _ => provider.directory_user(&account.object_id).await,
+            };
+            (account, result, by_id)
         })
         .buffer_unordered(4);
     tokio::pin!(reads);
-    while let Some((account, read)) = reads.next().await {
+    while let Some((account, read, by_id)) = reads.next().await {
         if !Arc::ptr_eq(&state.current(), &snapshot) {
             return false;
         }
@@ -189,7 +475,7 @@ pub(crate) async fn refresh_accounts(
         let owner = tokio::spawn(
             async move {
                 let _lease = lease;
-                apply_and_audit(&state, &snapshot, generation, account, user, start).await
+                apply_and_audit(&state, &snapshot, generation, account, user, start, by_id).await
             }
             .in_current_span()
             .with_current_subscriber(),
@@ -217,6 +503,7 @@ async fn apply_and_audit(
     account: MicrosoftDirectoryAccount,
     user: Option<User>,
     start: String,
+    by_id: bool,
 ) -> Result<(), ManagedStoreError> {
     let principal_id = account.principal_id.clone();
     let change = state
@@ -224,7 +511,13 @@ async fn apply_and_audit(
             runtime
                 .managed_store()
                 .ok_or(ManagedStoreError::VersionConflict)?
-                .apply_microsoft_directory_account(generation, &account, user.as_ref(), &start)
+                .apply_microsoft_directory_account(
+                    generation,
+                    &account,
+                    user.as_ref(),
+                    &start,
+                    by_id,
+                )
         })
         .await?;
     if let Some(change) = change {
@@ -246,18 +539,35 @@ async fn audit_change(
         tracing::warn!(event="microsoft_directory_no_active_administrator", principalId=id,
             brokerRequestId=%request_id, "Microsoft blocked the last active administrator. See Management bootstrap in the operator guide.");
     }
+    audit_directory(
+        snapshot,
+        "system:microsoft-directory",
+        "microsoft_directory.account_updated",
+        details,
+        request_id,
+    )
+    .await;
+}
+
+async fn audit_directory(
+    snapshot: &RuntimeSnapshot,
+    actor: &str,
+    action: &str,
+    details: serde_json::Value,
+    request_id: String,
+) {
     let record = AuditRecord {
         timestamp: Utc::now().to_rfc3339(),
         agent_request_id: request_id.clone(),
         broker_request_id: request_id.clone(),
         config_generation: Some(snapshot.generation),
         policy_generation: Some(snapshot.runtime.policy_generation()),
-        principal: "system:microsoft-directory".into(),
+        principal: actor.into(),
         principal_subject: None,
         groups: vec![],
         caller_id: None,
         service: "broker".into(),
-        action: "microsoft_directory.account_updated".into(),
+        action: action.into(),
         resource_scopes: ResourceScopes::new(),
         required_actions: vec![],
         matched_grant: None,
@@ -281,7 +591,7 @@ async fn audit_change(
         provider_audit: Some(json!({"microsoftDirectory":details})),
     };
     if let Err(error) = snapshot.runtime.append_audit_record(&record).await {
-        tracing::error!(event="microsoft_directory_account_audit_failed", brokerRequestId=%request_id,
+        tracing::error!(event="microsoft_directory_audit_failed", action, brokerRequestId=%request_id,
             change=%details, %error, "Microsoft directory account change committed and the audit write failed");
     }
 }

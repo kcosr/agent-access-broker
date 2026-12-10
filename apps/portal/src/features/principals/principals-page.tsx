@@ -84,7 +84,8 @@ export function PrincipalsPage() {
   const { setModal } = useModal();
   const principalsQuery = useAdminPrincipals();
   const groupsQuery = useAdminGroups();
-  const authorities = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const authorities = writeAuthorities(config);
   const principals = principalsQuery.data ?? [];
   const groups = groupsQuery.data ?? [];
   const list = useTableUrlState(PRINCIPALS_STATE, "item");
@@ -218,7 +219,7 @@ export function PrincipalsPage() {
       label="Groups"
       rows={shownGroups}
       rowId={(group) => group.groupId}
-      columns={GROUP_COLUMNS}
+      columns={groupColumns(config?.microsoftDirectory?.enabled === true)}
       rowHref={(group) => list.itemHref(group.groupId)}
       onRowFollow={(group) => list.open(group.groupId, "replace")}
       rowDim={(group) => group.status !== "active"}
@@ -354,7 +355,7 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
 const USER_COLUMNS = principalColumns(false);
 const SERVICE_ACCOUNT_COLUMNS = principalColumns(true);
 
-const GROUP_COLUMNS: DataColumn<GroupRecord>[] = [
+const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
   statusColumn<GroupRecord>(),
   {
     key: "name",
@@ -381,7 +382,13 @@ const GROUP_COLUMNS: DataColumn<GroupRecord>[] = [
     sortable: true,
     firstSortDir: "desc",
     align: "end",
-    cell: (group) => group.memberCount
+    cell: (group) => <>
+      {group.memberCount}
+      {directory && group.linked && group.localMemberCount !== undefined
+        ? ` · ${group.localMemberCount} local ${plural(group.localMemberCount, "member")}`
+        : null}
+      {directory && Boolean(group.failingMappingCount) ? <Badge tone="warning">Refresh failed</Badge> : null}
+    </>
   },
   {
     key: "description",

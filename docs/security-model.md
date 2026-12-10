@@ -1111,7 +1111,7 @@ credential with the resolution capability, which lets it ask whose key a
 value is and nothing else: the capability admits no principal and asserts
 nobody to the Broker. It necessarily sees the raw keys its clients present,
 so it is trusted to protect them. The Broker tells it facts an
-administrator decided (the subject, its local groups, the types the key
+administrator decided (the subject, its effective key groups, the types the key
 holds); what those facts permit is the resolving service's own policy. The
 Broker stores a keyed hash of each key and, only for Broker-tools application
 keys, an immutable SHA-256 fingerprint. It keeps both the raw value and the
@@ -1181,7 +1181,7 @@ Residual risks: the Broker cannot end a session a resolving service already
 admitted, only answer its next question; a compromised resolving service
 can use every key it sees; the Broker retains no resolution history beyond
 a coarse last-used time, so investigation relies on the resolving service's
-logs; and an account in more than 64 local groups has no working key until
+logs; and an account in more than 64 active groups counted for keys (local groups, plus linked groups with directory integration on) has no working key until
 an administrator reduces its memberships.
 
 ## Residual risks
@@ -1204,7 +1204,7 @@ an administrator reduces its memberships.
 | Admin browser account is compromised. | Use short session TTLs, protect administrator workstations, monitor management audit records, disable the compromised principal, and rotate affected credentials or tokens. |
 | A service policy manager reads other principals' audit records for their services. | This is intended: managers need the full records to operate the service. Assign service management deliberately and revoke it when no longer needed; visibility follows current assignments on every page. Records without a service scope remain visible to administrators, auditors, and their owner with self-service enabled. |
 | Successful management reads, such as an administrator listing principals or credential metadata, or a user reading audit records, are not in the audit store, so who viewed what cannot be reconstructed from audit. | These reads return only data the caller is already authorized to see and no secret material; denials and failures are audited, and reveals, the policy export, and credential verification stay audited. Protect and monitor administrator sessions and tokens, and keep access logs at the fronting proxy where per-read records are required. |
-| A user is removed from a mapped Microsoft group after a successful login. | Microsoft-derived membership expires after the configured finite TTL (eight hours by default) and is replaced by the next login or, with membership renewal, the next renewal, which carries Microsoft's current groups; expired evidence never authorizes, so the removal applies within one TTL of Microsoft reflecting it. Local memberships remain independent. Reduce that TTL or disable the principal directly when faster revocation is required. |
+| A user is removed from a mapped Microsoft group after a successful login. | With directory integration on, a successful mapping refresh withdraws the membership and any dependent access key permission. A failed read keeps the previous membership. With integration off, Microsoft-derived membership expires after the configured finite TTL (eight hours by default) and is replaced by the next login or, with membership renewal, the next renewal, which carries Microsoft's current groups; expired evidence never authorizes, so the removal applies within one TTL of Microsoft reflecting it. Local memberships remain independent. Reduce that TTL or disable the principal directly when faster revocation is required. |
 | The Broker's store or a backup is stolen together with its credential key ring and the Entra client secret while membership renewal is enabled. | The stored Microsoft refresh tokens can then obtain ID tokens, and tokens for the app's other delegated permissions, for those people until Microsoft revokes them. Protect the store, keys and secret like other credential material, keep delegated Graph data permissions absent, rotate the client secret, and use Entra **Revoke sessions** for affected users; deleting Broker rows does not revoke tokens at Microsoft. |
 | A tenant relies on Conditional Access sign-in frequency to force periodic interactive sign-in. | Renewal is a non-interactive confidential-client refresh, and Microsoft defers sign-in frequency to the next interactive sign-in, so renewal does not enforce it. Leave `membership_renewal` off where periodic interactive sign-in must gate Broker group access; `external_membership_ttl` then bounds how long one sign-in lasts. |
 | Broker logout is mistaken for Microsoft account logout. | Treat logout as revocation of the broker session only; it does not end the user's Microsoft session. Use Microsoft tenant controls for federated-session revocation. |

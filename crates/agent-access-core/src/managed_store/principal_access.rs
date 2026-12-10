@@ -187,10 +187,11 @@ pub(super) fn require_self_service(
     Ok(())
 }
 pub(super) fn management_authority_conn(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
 ) -> Result<ManagedManagementAuthority, ManagedStoreError> {
-    let principal = principal_by_id(conn, principal_id)?;
+    let principal = principal_by_id(directory_on, conn, principal_id)?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
@@ -240,7 +241,7 @@ impl ManagedStore {
         validate_principal_id(principal_id)?;
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
-        let authority = management_authority_conn(&tx, principal_id)?;
+        let authority = management_authority_conn(self.microsoft_directory, &tx, principal_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(authority)
     }
@@ -310,7 +311,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let principal = principal_by_id(&tx, &request.principal_id)?;
+        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         let role = request.role.unwrap_or(principal.role);
         let self_service_enabled = request
             .self_service_enabled
@@ -380,7 +381,7 @@ impl ManagedStore {
             .map_err(sql_unavailable)?;
         }
         let result = PrincipalAccessChange {
-            principal: principal_by_id(&tx, &request.principal_id)?,
+            principal: principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?,
             previous_role: principal.role,
             previous_self_service_enabled: principal.self_service_enabled,
             previous_agent_token_issuance: principal.agent_token_issuance,
@@ -402,7 +403,8 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        let authority = management_authority_conn(&tx, &request.principal_id)?;
+        let authority =
+            management_authority_conn(self.microsoft_directory, &tx, &request.principal_id)?;
         if authority.principal.role != PrincipalRole::ServicePolicyManager {
             return Err(input_invalid(
                 "service policy scope requires the service_policy_manager role",

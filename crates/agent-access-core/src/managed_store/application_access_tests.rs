@@ -427,6 +427,7 @@ fn installed_refresh_retry_window_is_inclusive_and_does_not_move() {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let outcome = mint_tx(
+            false,
             &tx,
             &hasher(),
             APP,

@@ -52,7 +52,7 @@ async fn admit(
     Ok((context, provider))
 }
 
-async fn graph_error(
+pub(super) async fn graph_error(
     context: &ManagementContext,
     operation: &str,
     error: DirectoryError,
@@ -260,4 +260,122 @@ pub(crate) async fn members(
         }),
     )
     .await
+}
+
+pub(super) async fn verify_group(
+    context: &ManagementContext,
+    operation: &str,
+    id: &str,
+) -> Result<directory::Group, Box<Response>> {
+    let Some(provider) = context.snapshot.microsoft_oidc.as_ref() else {
+        return Err(Box::new(
+            graph_error(context, operation, DirectoryError::Unavailable, None).await,
+        ));
+    };
+    let id = match directory::object_id(id) {
+        Ok(id) => id,
+        Err(_) => {
+            return Err(Box::new(
+                graph_error(context, operation, DirectoryError::InvalidInput, None).await,
+            ));
+        }
+    };
+    match provider.directory_group(&id).await {
+        Ok(group) => Ok(group),
+        Err(error) => Err(Box::new(
+            graph_error(context, operation, error.kind, Some(json!({"objectId":id}))).await,
+        )),
+    }
+}
+
+pub(super) async fn refresh_link(
+    state: &AppState,
+    context: &ManagementContext,
+    group: String,
+    binding: String,
+) {
+    let result = async {
+        let pass = crate::directory_refresh::read_mappings(
+            &state.reloadable,
+            &context.snapshot,
+            Some(group),
+            Some(binding.clone()),
+        )
+        .await?;
+        crate::directory_refresh::apply_mappings(
+            &state.reloadable,
+            &context.snapshot,
+            pass,
+            context.identity.principal.clone(),
+        )
+        .await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(event="microsoft_directory_refresh_failed",bindingId=%binding,reasonCode=error.reason_code().as_str(),"Could not apply the saved mapping's initial refresh");
+    }
+}
+
+pub(crate) async fn refresh(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(group): Path<String>,
+) -> Response {
+    let operation = "admin.groups.directory_refresh";
+    let (context, _) = match admit(&state, remote, &headers, operation).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    if let Err(response) =
+        super::common::check_ids(&context, operation, &[super::common::Id::Group(&group)]).await
+    {
+        return *response;
+    }
+    let target = Some(json!({"group":group}));
+    let pass = match crate::directory_refresh::read_mappings(
+        &state.reloadable,
+        &context.snapshot,
+        Some(group.clone()),
+        None,
+    )
+    .await
+    {
+        Ok(pass) => pass,
+        Err(error) => {
+            return management_store_error_response(&context, operation, target, error).await;
+        }
+    };
+    if let Err(response) = super::common::management_write_audit_preflight(
+        &context,
+        operation,
+        Some(pass.audit_target(&group)),
+    )
+    .await
+    {
+        return *response;
+    }
+    match crate::directory_refresh::apply_mappings(
+        &state.reloadable,
+        &context.snapshot,
+        pass,
+        context.identity.principal.clone(),
+    )
+    .await
+    {
+        Ok(_) => match management_store_call(&context, move |store| {
+            store.directory_mappings(Some(&group), false)
+        })
+        .await
+        {
+            Ok(rows) => super::common::management_pre_audited_success_response(
+                &context,
+                operation,
+                target,
+                json!(rows),
+            ),
+            Err(error) => management_store_error_response(&context, operation, target, error).await,
+        },
+        Err(error) => management_store_error_response(&context, operation, target, error).await,
+    }
 }

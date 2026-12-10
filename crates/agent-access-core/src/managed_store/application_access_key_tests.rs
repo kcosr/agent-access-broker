@@ -844,6 +844,7 @@ fn key_at(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     let minted = mint_tx(
+        false,
         &tx,
         &hasher(),
         APP,

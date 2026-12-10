@@ -350,6 +350,7 @@ pub(super) fn resolve_policy(
 }
 
 pub(super) fn policy_at_conn(
+    directory_on: bool,
     conn: &Connection,
     principal: &PrincipalRecord,
     environment: &AgentTokenIssuanceEnvironment,
@@ -362,7 +363,8 @@ pub(super) fn policy_at_conn(
     if principal.agent_token_issuance.mode == PrincipalAgentTokenIssuance::Inherit
         && environment.authority() == AgentTokenIssuanceAuthority::Managed
     {
-        let membership = effective_membership_at_conn(conn, &principal.principal_id, resolved_at)?;
+        let membership =
+            effective_membership_at_conn(directory_on, conn, &principal.principal_id, resolved_at)?;
         for group_id in membership.policy_groups {
             let mode: Option<String> = conn
                 .query_row(
@@ -432,7 +434,13 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let principal = principal_by_id_without_groups(&tx, principal_id)?;
-        let policy = policy_at_conn(&tx, &principal, environment, &normalized_now_string())?;
+        let policy = policy_at_conn(
+            self.microsoft_directory,
+            &tx,
+            &principal,
+            environment,
+            &normalized_now_string(),
+        )?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(policy)
     }

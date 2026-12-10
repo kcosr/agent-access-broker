@@ -110,6 +110,8 @@ agent_access_core::deserialize_object_only!(PrincipalPatchBody);
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct GroupCreateBody {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    external_group_id: Option<String>,
     group_id: String,
     display_name: Option<String>,
     description: Option<String>,
@@ -929,21 +931,33 @@ pub(crate) async fn admin_groups_list(
         // TOML groups carry no access key types: they allow nothing.
         let groups = toml_group_records(context.snapshot.runtime.config())
             .into_iter()
-            .map(|group| with_access_key_types(json!(group), &GroupAccessKeyTypes::default()))
+            .map(|group| {
+                group_projection(
+                    with_access_key_types(json!(group), &GroupAccessKeyTypes::default()),
+                    (false, group.member_count, 0),
+                )
+            })
             .collect::<Vec<_>>();
         return management_success_response(&context, operation, None, json!(groups)).await;
     }
     match management_store_call(&context, |store| {
-        Ok((store.list_groups()?, store.group_access_key_types()?))
+        Ok((
+            store.list_groups()?,
+            store.group_access_key_types()?,
+            store.group_directory_summaries(None)?,
+        ))
     })
     .await
     {
-        Ok((groups, mut access)) => {
+        Ok((groups, mut access, mut summaries)) => {
             let groups = groups
                 .into_iter()
                 .map(|group| {
                     let access = access.remove(&group.group_id).unwrap_or_default();
-                    with_access_key_types(json!(group), &access)
+                    group_projection(
+                        with_access_key_types(json!(group), &access),
+                        summaries.remove(&group.group_id).unwrap_or_default(),
+                    )
                 })
                 .collect::<Vec<_>>();
             management_success_response(&context, operation, None, json!(groups)).await
@@ -999,11 +1013,18 @@ pub(crate) async fn admin_groups_get(
         let subject = group_subject(&group);
         let policy_references = toml_policy_references(context.snapshot.runtime.config(), &subject);
         let section = direct_group_policy_section(&record, subject, policy_references);
+        let local = record.member_count;
         let detail = with_access_key_types(
             json!(group_detail(record, members, vec![section])),
             &GroupAccessKeyTypes::default(),
         );
-        return management_success_response(&context, operation, target, detail).await;
+        return management_success_response(
+            &context,
+            operation,
+            target,
+            group_projection(detail, (false, local, 0)),
+        )
+        .await;
     }
     let managed_policy = context.snapshot.runtime.config().policy.authority == "managed";
     let group_for_store = group.clone();
@@ -1019,11 +1040,20 @@ pub(crate) async fn admin_groups_get(
             .group_access_key_types()?
             .remove(&group_for_store)
             .unwrap_or_default();
-        Ok((record, members, policy_grants, access))
+        Ok((
+            record,
+            members,
+            policy_grants,
+            access,
+            store
+                .group_directory_summaries(Some(&group_for_store))?
+                .remove(&group_for_store)
+                .unwrap_or_default(),
+        ))
     })
     .await
     {
-        Ok((record, members, policy_grants, access)) => {
+        Ok((record, members, policy_grants, access, summary)) => {
             let subject = group_subject(&record.group_id);
             let policy_references =
                 if context.snapshot.runtime.config().policy.authority == "managed" {
@@ -1034,10 +1064,23 @@ pub(crate) async fn admin_groups_get(
             let section = direct_group_policy_section(&record, subject, policy_references);
             let detail =
                 with_access_key_types(json!(group_detail(record, members, vec![section])), &access);
-            management_success_response(&context, operation, target, detail).await
+            management_success_response(
+                &context,
+                operation,
+                target,
+                group_projection(detail, summary),
+            )
+            .await
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
+}
+
+fn group_projection(mut row: Value, (linked, local, failed): (bool, u64, u64)) -> Value {
+    row["linked"] = json!(linked);
+    row["localMemberCount"] = json!(local);
+    row["failingMappingCount"] = json!(failed);
+    row
 }
 
 pub(crate) async fn admin_group_members_list(
@@ -1129,6 +1172,15 @@ where
             .await
             {
                 Ok(result) => {
+                    if let Some(binding) = result.directory_binding {
+                        super::directory::refresh_link(
+                            &state,
+                            &context,
+                            result.group.group_id.clone(),
+                            binding,
+                        )
+                        .await;
+                    }
                     let mut completion = json!({"group": result.group.group_id});
                     if let Some(change) = result.auto_enrollment_change {
                         completion["autoEnrollNewMicrosoftUsers"] = json!({
@@ -1236,6 +1288,30 @@ pub(crate) async fn admin_groups_create(
         )
         .await;
     }
+    let directory_group = if let Some(id) = body.external_group_id.as_deref() {
+        if !context
+            .snapshot
+            .runtime
+            .managed_store()
+            .is_some_and(|store| store.microsoft_directory_enabled())
+        {
+            return super::identity_access::invalid_input(
+                &context,
+                operation,
+                target,
+                "externalGroupId requires Microsoft directory integration",
+            )
+            .await;
+        }
+        match super::directory::verify_group(&context, operation, id).await {
+            Ok(group) => Some(group),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
     let actor = context.identity.principal.clone();
     // The mutation runs under the reload fence, so these are the
     // access key types of the generation in force when it writes.
@@ -1246,25 +1322,36 @@ pub(crate) async fn admin_groups_create(
         operation,
         target,
         move |store, environment| {
-            store.create_group_with_access(
-                GroupWriteRequest {
-                    group_id: body.group_id,
-                    display_name: body.display_name,
-                    description: body.description,
-                    auto_enroll_new_microsoft_users: body
-                        .auto_enroll_new_microsoft_users
-                        .unwrap_or(false),
-                    agent_token_issuance: body.agent_token_issuance.unwrap_or_default(),
-                    created_by: actor,
-                },
-                body.access_key_types
-                    .as_ref()
-                    .map(|setting| AccessKeyTypesWrite {
-                        setting,
-                        configured: runtime.access_key_types(),
-                    }),
-                environment.contexts(),
-            )
+            let request = GroupWriteRequest {
+                group_id: body.group_id,
+                display_name: body.display_name,
+                description: body.description,
+                auto_enroll_new_microsoft_users: body
+                    .auto_enroll_new_microsoft_users
+                    .unwrap_or(false),
+                agent_token_issuance: body.agent_token_issuance.unwrap_or_default(),
+                created_by: actor,
+            };
+            let access = body
+                .access_key_types
+                .as_ref()
+                .map(|setting| AccessKeyTypesWrite {
+                    setting,
+                    configured: runtime.access_key_types(),
+                });
+            match directory_group {
+                None => store.create_group_with_access(request, access, environment.contexts()),
+                Some(group) => {
+                    let link = agent_access_core::DirectoryGroupLink {
+                        display_name: group.name(),
+                        object_id: group.id,
+                        sequence: serving
+                            .directory_refresh
+                            .next_sequence(&store, generation)?,
+                    };
+                    store.create_directory_group(request, access, environment.contexts(), link)
+                }
+            }
         },
     )
     .await
@@ -1393,7 +1480,7 @@ pub(crate) async fn admin_group_member_add(
     let group_for_store = group.clone();
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_token_store_call(&state, &context, move |store, _, _| {
         store.add_group(&principal_for_store, &group_for_store, &actor)
     })
     .await
@@ -1499,7 +1586,25 @@ pub(crate) async fn admin_external_group_bindings_list(
     let group_for_store = group.clone();
     match management_store_call(&context, move |store| {
         store.group(&group_for_store)?;
-        store.list_external_group_bindings(Some(&group_for_store))
+        let metadata: std::collections::BTreeMap<_, _> = store
+            .directory_mappings(Some(&group_for_store), false)?
+            .into_iter()
+            .map(|row| (row.binding_id.clone(), row))
+            .collect();
+        let rows = store
+            .list_external_group_bindings(Some(&group_for_store))?
+            .into_iter()
+            .map(|binding| {
+                let current = metadata.get(&binding.binding_id);
+                let mut row = json!(binding);
+                row["directoryName"] = json!(current.and_then(|b| b.directory_name.as_deref()));
+                row["directoryRefreshedAt"] =
+                    json!(current.and_then(|b| b.directory_refreshed_at.as_deref()));
+                row["directoryError"] = json!(current.and_then(|b| b.directory_error.as_deref()));
+                row
+            })
+            .collect::<Vec<_>>();
+        Ok(rows)
     })
     .await
     {
@@ -1533,6 +1638,19 @@ pub(crate) async fn admin_external_group_binding_create(
     if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
         return *response;
     }
+    let checked = if context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|s| s.microsoft_directory_enabled())
+    {
+        match super::directory::verify_group(&context, operation, &body.external_group_id).await {
+            Ok(group) => Some(group),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     let target = Some(json!({
         "group": group,
         "externalGroupId": body.external_group_id,
@@ -1543,20 +1661,36 @@ pub(crate) async fn admin_external_group_binding_create(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.create_external_group_binding(ExternalGroupBindingCreateRequest {
-            external_group_id: body.external_group_id,
-            group_id: group,
-            actor,
-        })
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
+    let directory = checked.is_some();
+    committed_binding_mutation(state, context, operation, target, move |store| {
+        let link = checked
+            .map(|g| {
+                Ok::<_, ManagedStoreError>(agent_access_core::DirectoryGroupLink {
+                    display_name: g.name(),
+                    object_id: g.id,
+                    sequence: serving
+                        .directory_refresh
+                        .next_sequence(&store, generation)?,
+                })
+            })
+            .transpose()?;
+        store
+            .create_verified_external_binding(
+                ExternalGroupBindingCreateRequest {
+                    external_group_id: link
+                        .as_ref()
+                        .map(|g| g.object_id.clone())
+                        .unwrap_or(body.external_group_id),
+                    group_id: group,
+                    actor,
+                },
+                link,
+            )
+            .map(|binding| (binding, directory))
     })
     .await
-    {
-        Ok(binding) => {
-            management_pre_audited_success_response(&context, operation, target, json!(binding))
-        }
-        Err(error) => management_store_error_response(&context, operation, target, error).await,
-    }
 }
 
 pub(crate) async fn admin_external_group_binding_patch(
@@ -1611,19 +1745,81 @@ pub(crate) async fn admin_external_group_binding_patch(
     let actor = context.identity.principal.clone();
     let binding_for_store = binding.clone();
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
+    committed_binding_mutation(state, context, operation, target, move |store| {
         let record = store.external_group_binding(&binding_for_store)?;
         if record.group_id != group_for_store {
             return Err(ManagedStoreError::ExternalGroupBindingNotFound);
         }
-        store.set_external_group_binding_enabled(&binding_for_store, enabled, &actor)
+        let reenable =
+            store.microsoft_directory_enabled() && enabled && record.status == "disabled";
+        let sequence = reenable
+            .then(|| serving.directory_refresh.next_sequence(&store, generation))
+            .transpose()?;
+        Ok((
+            store.set_directory_binding_enabled(&binding_for_store, enabled, &actor, sequence)?,
+            reenable,
+        ))
     })
     .await
-    {
-        Ok(binding) => {
+}
+
+/// Keep the initial refresh attached to a committed link even if its browser disconnects.
+async fn committed_binding_mutation<F>(
+    state: AppState,
+    context: ManagementContext,
+    operation: &'static str,
+    target: Option<Value>,
+    mutate: F,
+) -> Response
+where
+    F: FnOnce(
+            agent_access_core::ManagedStore,
+        )
+            -> Result<(agent_access_core::ExternalGroupBindingRecord, bool), ManagedStoreError>
+        + Send
+        + 'static,
+{
+    let context = Arc::new(context);
+    let owner_context = context.clone();
+    let lease = state.reloadable.application_owners.register();
+    let owner = tokio::spawn(
+        async move {
+            let _lease = lease;
+            let (binding, refresh) =
+                management_token_store_call(&state, &owner_context, move |store, _, _| {
+                    mutate(store)
+                })
+                .await?;
+            if refresh {
+                super::directory::refresh_link(
+                    &state,
+                    &owner_context,
+                    binding.group_id.clone(),
+                    binding.binding_id.clone(),
+                )
+                .await;
+            }
+            Ok::<_, ManagedStoreError>(binding)
+        }
+        .in_current_span()
+        .with_current_subscriber(),
+    );
+    match owner.await {
+        Ok(Ok(binding)) => {
             management_pre_audited_success_response(&context, operation, target, json!(binding))
         }
-        Err(error) => management_store_error_response(&context, operation, target, error).await,
+        Ok(Err(error)) => management_store_error_response(&context, operation, target, error).await,
+        Err(error) => {
+            management_store_error_response(
+                &context,
+                operation,
+                target,
+                ManagedStoreError::Unavailable(error.to_string()),
+            )
+            .await
+        }
     }
 }
 
@@ -2379,7 +2575,7 @@ pub(crate) async fn admin_principal_group_add(
     let principal_for_store = principal.clone();
     let group_for_store = group.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_token_store_call(&state, &context, move |store, _, _| {
         store.add_group(&principal_for_store, &group_for_store, &actor)
     })
     .await

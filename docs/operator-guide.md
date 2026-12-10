@@ -634,7 +634,7 @@ requires that name to resolve back to the same UID. Only a human account with
 that exact stored username can receive its existing token. Check
 [username confirmation and offboarding](administrator-guide.md#local-os-account-access)
 before enabling the listener. A missing token, paused or disabled account,
-unconfirmed or reserved username, or more than 64 local groups is refused.
+unconfirmed or reserved username, or more than 64 active groups counted for keys (including linked groups while directory integration is on) is refused.
 The token’s **Broker tools** and **Read-only** settings do not affect this read.
 
 A client can use `agent-access identity-token`, or override its socket with
@@ -1929,7 +1929,13 @@ down-migration contract, and deleting migration-ledger rows or editing tables is
 not a supported rollback. Reconcile writes made after the backup and inspect
 uncertain upstream outcomes before retrying operations.
 
-### Credential connections
+#With directory integration enabled, **Refresh now** on a group's Microsoft tab
+reads its active mappings. A failing active mapping keeps its last known members
+and raises the administrator banner. Disabling the mapping removes its evidence
+and clears its contribution to the warning. A timer pass also updates account
+profiles and blocks. The configuration gate stays closed in this build.
+
+## Credential connections
 
 Personal credentials are configured as
 [credential connections](configuration.md#credential-connections), which
@@ -2479,8 +2485,9 @@ group; each Entra group Object ID may map only once. Disabling a broker group or
 binding stops that mapping from authorizing. These mappings never grant the
 managed `admin` role.
 
-The Broker does not synchronize the directory in the background or on a timer.
-Group evidence comes only from the ID token of a Microsoft sign-in or, with
+With directory integration on, the timer refreshes linked groups and accounts.
+Use **Refresh now** to update an individual group.
+With directory integration off, group evidence comes from the ID token of a Microsoft sign-in or, with
 [membership renewal](#microsoft-membership-renewal) enabled, of an on-demand
 renewal that a request from the person or their agents triggers. The last
 complete evidence is usable until `external_membership_ttl` expires. Without

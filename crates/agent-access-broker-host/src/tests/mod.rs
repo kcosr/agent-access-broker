@@ -6903,6 +6903,7 @@ async fn managed_store_admin_and_user_token_smoke() {
         .complete_oidc_login(
             &browser_token_hasher,
             agent_access_core::OidcCompleteLoginRequest {
+                directory: None,
                 flow_sequence: 1,
                 provider_generation: oidc_provider.config_generation,
                 external_subject: concat!(

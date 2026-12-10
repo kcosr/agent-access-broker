@@ -60,7 +60,8 @@ export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | nul
  * groups last.
  */
 export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, now: number = Date.now()): MicrosoftMembershipLine {
-  if (!membership.directory && membership.groupsReceived === false) return groupsNotReceived;
+  if (membership.directory) return { tone: "neutral", text: "Microsoft directory refresh updates these groups." };
+  if (membership.groupsReceived === false) return groupsNotReceived;
   const window = !membership.validUntil
     ? "no current groups"
     : new Date(membership.validUntil).getTime() <= now

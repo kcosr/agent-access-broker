@@ -453,6 +453,9 @@ export type PrincipalRecord = {
 };
 
 export type GroupRecord = {
+  linked?: boolean;
+  localMemberCount?: number;
+  failingMappingCount?: number;
   agentTokenIssuance: GroupAgentTokenIssuanceSetting;
   /** The access key types the group allows. */
   accessKeyTypes?: GroupAccessKeyTypes;
@@ -480,7 +483,13 @@ export type GroupMemberRecord = {
   membership?: GroupMembershipProvenance | null;
 };
 
+export type DirectoryMember = { objectId: string; displayName: string; mail: string | null; accountEnabled: boolean; principalId: string | null };
+export type DirectoryMemberList = { group: {objectId: string; displayName: string}; count: number; members: DirectoryMember[] };
+
 export type ExternalGroupBinding = {
+  directoryName?: string | null;
+  directoryRefreshedAt?: string | null;
+  directoryError?: string | null;
   bindingId: string;
   externalGroupId: string;
   groupId: string;
