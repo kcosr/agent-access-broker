@@ -59,6 +59,28 @@ impl ManagedStore {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct DirectoryProfileUpdate {
+    pub display_name_updated: bool,
+    pub email_updated: bool,
+    pub account_username: Option<AccountUsernameChange>,
+    pub blocked: bool,
+    pub unblocked: bool,
+    pub no_active_administrator: bool,
+    queued_revocations: usize,
+}
+
+impl DirectoryProfileUpdate {
+    fn changed(&self) -> bool {
+        self.display_name_updated || self.email_updated || self.blocked || self.unblocked
+    }
+    pub(super) fn wake_revocations(&self) {
+        if self.queued_revocations > 0 {
+            crate::oauth::revocation::wake();
+        }
+    }
+}
+
 /// Identity and method observed before the worker reads an account.
 #[derive(Clone, Debug)]
 pub struct MicrosoftDirectoryAccount {
@@ -183,7 +205,6 @@ impl ManagedStore {
         if !self.microsoft_directory {
             return Err(ManagedStoreError::VersionConflict);
         }
-        let policy = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -202,23 +223,58 @@ impl ManagedStore {
         if user.is_some_and(|u| u.id != account.object_id) {
             return Err(ManagedStoreError::VersionConflict);
         }
-        let blocked_before = blocked_at(&tx, id)?.is_some();
+        let update = self.directory_profile_tx(
+            &tx,
+            id,
+            user,
+            by_id,
+            &now_string(),
+            "system:microsoft-directory",
+        )?;
+        tx.commit().map_err(sql_unavailable)?;
+        update.wake_revocations();
+        Ok(update.changed().then(|| MicrosoftDirectoryAccountChange {
+            blocked: update.blocked,
+            block_reason: update.blocked.then_some(if user.is_some() {
+                "disabled"
+            } else {
+                "not_found"
+            }),
+            unblocked: update.unblocked,
+            display_name_updated: update.display_name_updated,
+            email_updated: update.email_updated,
+            account_username: update
+                .account_username
+                .filter(AccountUsernameChange::changed)
+                .map(|c| c.audit_details()),
+            no_active_administrator: update.no_active_administrator,
+        }))
+    }
+
+    fn directory_profile_tx(
+        &self,
+        tx: &Connection,
+        id: &str,
+        user: Option<&User>,
+        by_id: bool,
+        now: &str,
+        actor: &str,
+    ) -> Result<DirectoryProfileUpdate, ManagedStoreError> {
+        let blocked_before = blocked_at(tx, id)?.is_some();
         let enabled = user.is_some_and(|u| u.account_enabled);
-        let now = now_string();
+
         let name = user.map(User::name);
         let email = user.and_then(User::email);
         let display_name_updated =
-            microsoft_enrollments::refresh_display_name(&tx, id, name.as_deref(), &now)?;
-        let email_updated = microsoft_enrollments::refresh_email(&tx, id, email.as_deref(), &now)?;
+            microsoft_enrollments::refresh_display_name(tx, id, name.as_deref(), now)?;
+        let email_updated = microsoft_enrollments::refresh_email(tx, id, email.as_deref(), now)?;
         let account_username = if email_updated {
             account_usernames::sync_after_email_change(
-                &tx,
-                &policy,
+                tx,
+                &self.account_username_policy(),
                 id,
-                "system:microsoft-directory",
+                actor,
             )?
-            .filter(AccountUsernameChange::changed)
-            .map(|c| c.audit_details())
         } else {
             None
         };
@@ -227,11 +283,11 @@ impl ManagedStore {
         let mut kept = 0;
         let mut no_active_administrator = false;
         if blocked {
-            let principal = principal_by_id_without_groups(&tx, id)?;
+            let principal = principal_by_id_without_groups(tx, id)?;
             if principal.status == "active" {
-                kept = self.disable_principal_tx(&tx, id, &now, true)?;
+                kept = self.disable_principal_tx(tx, id, now, true)?;
                 no_active_administrator = principal.role == PrincipalRole::Admin
-                    && active_admin_principal_count(&tx)? == 0;
+                    && active_admin_principal_count(tx)? == 0;
             }
             tx.execute(
                 "UPDATE principals SET microsoft_blocked_at=?2 WHERE principal_id=?1",
@@ -243,26 +299,44 @@ impl ManagedStore {
                 disabled_at=CASE WHEN microsoft_lifts_disable THEN NULL ELSE disabled_at END, updated_at=?2,
                 microsoft_blocked_at=NULL, microsoft_lifts_disable=0 WHERE principal_id=?1",params![id,now]).map_err(sql_unavailable)?;
         }
-        tx.commit().map_err(sql_unavailable)?;
-        if kept > 0 {
-            crate::oauth::revocation::wake();
-        }
-        Ok(
-            (blocked || unblocked || display_name_updated || email_updated).then_some(
-                MicrosoftDirectoryAccountChange {
-                    blocked,
-                    block_reason: blocked.then_some(if user.is_some() {
-                        "disabled"
-                    } else {
-                        "not_found"
-                    }),
-                    unblocked,
-                    display_name_updated,
-                    email_updated,
-                    account_username,
-                    no_active_administrator,
-                },
-            ),
+        Ok(DirectoryProfileUpdate {
+            blocked,
+            unblocked,
+            no_active_administrator,
+            display_name_updated,
+            email_updated,
+            account_username,
+            queued_revocations: kept,
+        })
+    }
+
+    pub(super) fn apply_directory_person_tx(
+        &self,
+        tx: &Connection,
+        method: &LoginMethodRecord,
+        person: &DirectoryPerson,
+        matched: &[(String, String)],
+        window: &OidcEvidenceWindow<'_>,
+        actor: &str,
+    ) -> Result<DirectoryProfileUpdate, ManagedStoreError> {
+        replace_oidc_membership_evidence_tx(
+            tx,
+            &method.login_method_id,
+            if person.user.account_enabled {
+                matched
+            } else {
+                &[]
+            },
+            true,
+            window,
+        )?;
+        self.directory_profile_tx(
+            tx,
+            &method.principal_id,
+            Some(&person.user),
+            true,
+            window.observed_at,
+            actor,
         )
     }
 }
@@ -585,5 +659,98 @@ impl ManagedStore {
         }
         tx.commit().map_err(sql_unavailable)?;
         Ok(applied)
+    }
+}
+impl ManagedStore {
+    pub fn link_directory_person(
+        &self,
+        principal: &str,
+        person: &DirectoryPerson,
+        generation: u64,
+        actor: &str,
+        clock: &dyn crate::microsoft_oidc::MicrosoftOidcClock,
+    ) -> Result<(LoginMethodRecord, DirectoryProfileUpdate), ManagedStoreError> {
+        validate_principal_id(principal)?;
+        validate_actor(actor)?;
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        let now = clock.now();
+        let result =
+            self.attach_directory_person_tx(&tx, principal, person, generation, actor, now)?;
+        tx.commit().map_err(sql_unavailable)?;
+        result.1.wake_revocations();
+        Ok(result)
+    }
+
+    pub(super) fn attach_directory_person_tx(
+        &self,
+        tx: &Connection,
+        principal: &str,
+        person: &DirectoryPerson,
+        generation: u64,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(LoginMethodRecord, DirectoryProfileUpdate), ManagedStoreError> {
+        if !self.microsoft_directory {
+            return Err(ManagedStoreError::VersionConflict);
+        }
+        let account = principal_by_id_without_groups(tx, principal)?;
+        require_interactive_principal(&account)?;
+        let provider = require_oidc_provider_generation(tx, generation)?;
+        let subject = format!("entra:v1:{}:{}", provider.tenant_id, person.user.id);
+        let owned = oidc_login_method_for_subject(tx, &subject)?;
+        if let Some(owned) = &owned
+            && (owned.principal_id != principal || owned.status == "active")
+        {
+            return Err(ManagedStoreError::DirectoryPersonOwned(
+                owned.principal_id.clone(),
+            ));
+        }
+        if account.microsoft_enrollment.is_some() {
+            return Err(ManagedStoreError::DirectoryPersonOwned(
+                principal.to_owned(),
+            ));
+        }
+        if let Some(pending) = microsoft_enrollments::find_match(
+            tx,
+            &provider.tenant_id,
+            person.user.email().as_deref(),
+        )? {
+            return Err(ManagedStoreError::DirectoryPersonOwned(
+                pending.principal_id,
+            ));
+        }
+        let until = normalized_timestamp(
+            now + Duration::seconds(provider.external_membership_ttl_seconds as i64),
+        );
+        let now = normalized_timestamp(now);
+        let method = if let Some(method) = owned {
+            tx.execute("UPDATE principal_login_methods SET status='active', created_at=?2, updated_at=?2, updated_by=?3 WHERE login_method_id=?1",
+                params![method.login_method_id,now,actor]).map_err(sql_unavailable)?;
+            login_method_by_id(tx, &method.login_method_id)?
+        } else {
+            if oidc_login_method_for_principal(tx, principal)?.is_some() {
+                return Err(ManagedStoreError::DirectoryPersonOwned(
+                    principal.to_owned(),
+                ));
+            }
+            insert_microsoft_login_method_tx(tx, principal, &subject, &now, actor)?
+        };
+        let matched = matched_directory_groups(tx, person)?.groups;
+        let change = self.apply_directory_person_tx(
+            tx,
+            &method,
+            person,
+            &matched,
+            &OidcEvidenceWindow {
+                observed_at: &now,
+                evidence_at: &now,
+                valid_until: &until,
+            },
+            actor,
+        )?;
+        Ok((method, change))
     }
 }

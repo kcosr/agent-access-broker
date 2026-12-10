@@ -2324,6 +2324,9 @@ pub(super) async fn management_store_error_response_with_audit_target(
     }
     let mut details = serde_json::Map::new();
     match &error {
+        agent_access_core::ManagedStoreError::DirectoryPersonOwned(principal) => {
+            details.insert("conflict".into(), json!({"principal":principal}));
+        }
         agent_access_core::ManagedStoreError::DirectoryGroupOwned(group) => {
             details.insert("conflict".into(), json!({"group":group}));
         }

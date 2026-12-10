@@ -961,13 +961,19 @@ commands described below. All `admin` subcommands reject `--token-value`.
 - `admin store status` — `GET /v1/admin/store/status`.
 - `admin config status | reload` — `GET /v1/admin/config/status` or
   `POST /v1/admin/config/reload`.
-- `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ...] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.
-  `create --kind` defaults to `user`. For a human, `create
+- `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ... | --microsoft-user-object-id <UUID>] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.
+- With Microsoft directory integration on, `agent-access admin principals create
+  --microsoft-user-object-id <UUID>` verifies the Microsoft user and returns
+  the generated principal ID. Omit the positional ID, profile fields and enrollment
+  email. To verify and attach an identity to an existing account, use
+  `admin principals login-methods oidc link <principal> --user-object-id <UUID>`.
+
+- `create --kind` defaults to `user`. With directory integration off, `create
   --microsoft-enrollment-email morgan@example.test` creates the account and pending
   enrollment atomically without a positional principal ID. The server generates
   `usr-<UUIDv4>` and returns it in `result.principalId`; use that value in later
   commands. The positional ID conflicts with `--microsoft-enrollment-email` and
-  is required when the enrollment option is absent, including local users and
+  is required for local users and
   service accounts. Profile `--email` remains independent and optional. Existing
   IDs and the enrollment commands below are unchanged. If the response is lost,
   inspect current principals/enrollment before retrying creation. Issuance defaults

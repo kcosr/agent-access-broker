@@ -2418,9 +2418,9 @@ Create one Microsoft Entra app registration for this broker deployment:
 6. Sign-in requires no delegated Microsoft Graph data permissions. The broker requests the OpenID
    scopes `openid profile email`, plus `offline_access` when
    [membership renewal](#microsoft-membership-renewal) is enabled, and never
-   expands group claims. The staged directory client uses separate application
+   expands group claims. The optional directory client uses separate application
    permissions, `User.Read.All` and `GroupMember.Read.All`, with administrator
-   consent. This release keeps the directory switch disabled.
+   consent. After consent, set `directory_enabled = true` under `[browser_auth.oidc.microsoft]` and reload. Existing accounts sign in without a Graph request. Turning the switch off restores the membership expiry clock and configured renewal.
 
 `SecurityGroup` can include nested security-group membership. Users with enough
 directory memberships for Entra to emit an overage or distributed-claim marker

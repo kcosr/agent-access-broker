@@ -1,3 +1,4 @@
+import { ConfirmDirectoryGroup, DirectoryPicker } from "./directory-picker";
 import { brokerApi } from "../../api";
 import { canWriteAdmin } from "../../lib/capabilities";
 import type { DirectoryMemberList } from "../../types";
@@ -449,6 +450,8 @@ function MicrosoftTab(props: TabProps) {
   const runner = useActionRunner();
   const toast = useToast();
   const [objectId, setObjectId] = useState("");
+  const [directoryName, setDirectoryName] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rows: ExternalGroupBinding[] = bindings.data ?? [];
@@ -460,6 +463,7 @@ function MicrosoftTab(props: TabProps) {
           onSubmit={async (event) => {
             event.preventDefault();
             if (!objectId.trim()) return;
+            if (directory) { setConfirming(true); return; }
             setPending(true);
             setError(null);
             try {
@@ -472,7 +476,7 @@ function MicrosoftTab(props: TabProps) {
             }
           }}
         >
-          <Input
+          {directory ? admin && <DirectoryPicker kind="groups" value={objectId} disabled={!groupWritesEnabled} onChange={(id,name) => { setObjectId(id); setDirectoryName(name); }} /> : <Input
             mono
             className="w-full max-w-80"
             aria-label="Microsoft Group Object ID"
@@ -480,7 +484,7 @@ function MicrosoftTab(props: TabProps) {
             value={objectId}
             onChange={(event) => setObjectId(event.target.value)}
             disabled={!groupWritesEnabled}
-          />
+          />}
           <AdminButton type="submit" icon="plus" disabled={!groupWritesEnabled || !objectId.trim()} pending={pending}>
             Create mapping
           </AdminButton>
@@ -594,6 +598,11 @@ function MicrosoftTab(props: TabProps) {
           />
         )}
       </List>
+      {confirming && directory && admin && <ConfirmDirectoryGroup objectId={objectId} name={directoryName} members={group.members}
+        onClose={() => setConfirming(false)} onConfirm={async () => {
+          await groups.createMapping(group.groupId, objectId);
+          setConfirming(false); setObjectId(""); setLive(null);
+        }} />}
       {live && directory && admin ? <SettingsSection title={`Members in Microsoft · ${live.group.displayName} (${live.count})`}>
         <DataTable label="Members in Microsoft" rows={live.members} rowId={row=>row.objectId}
           columns={[
@@ -610,6 +619,7 @@ function MicrosoftTab(props: TabProps) {
 
 function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: GroupRecord; enabled: boolean; identityAuthority: string }) {
   const actions = useGroupActions();
+  const directory = useConfigStatus().data?.microsoftDirectory?.enabled;
   // The access key types this group allows, while a type is configured; saved with token issuance.
   // A failed read shows its error, never choices from a stale list.
   const types = useAdminAccessKeyTypes();
@@ -651,7 +661,7 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
           <ErrorState compact title="Couldn’t load access key types" error={types.error} onRetry={() => void types.refetch()} retrying={types.isFetching} />
         </SettingsRow>
       ) : keysShown && draft.value.accessKeyTypes ? (
-        <SettingsRow label="Access key types" group alignTop help="A group allows a type or says nothing about it; it cannot deny one. Only local membership, held in the broker, counts: membership that comes only from a Microsoft group mapping does not.">
+        <SettingsRow label="Access key types" group alignTop help={directory ? "A group can allow a type. Local and Microsoft-linked membership both count." : "A group allows a type or says nothing about it; it cannot deny one. Only local membership, held in the broker, counts: membership that comes only from a Microsoft group mapping does not."}>
           <div className="wb-form-stack">
             <GroupAccessKeyTypeChecks types={keyTypes} value={draft.value.accessKeyTypes as GroupAccessKeyTypes} saved={group.accessKeyTypes!} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, accessKeyTypes: value })} />
             <p className="wb-field-hint">A member may hold a type when any of their groups allows it, unless their own account says Allow or Deny. Unticking a type stops members left without permission from using it through their existing keys.</p>

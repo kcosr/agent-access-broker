@@ -11,7 +11,7 @@ import { usePortalInvalidation } from "../data/invalidation";
 import type { GroupAccessKeyTypes, GroupAgentTokenIssuanceSetting, GroupRecord } from "../types";
 
 export type GroupPatch = { displayName?: string | null; description?: string | null; status?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes };
-export type NewGroup = { groupId: string; displayName: string; description: string; autoEnrollNewMicrosoftUsers: boolean; agentTokenIssuance: GroupAgentTokenIssuanceSetting };
+export type NewGroup = { groupId: string; externalGroupId?: string; displayName: string; description: string; autoEnrollNewMicrosoftUsers: boolean; agentTokenIssuance: GroupAgentTokenIssuanceSetting };
 
 export function groupProfilePatch(group: Pick<GroupRecord, "displayName" | "description" | "autoEnrollNewMicrosoftUsers">, draft: Omit<NewGroup, "groupId" | "agentTokenIssuance">): GroupPatch {
   const patch: GroupPatch = {};
@@ -43,6 +43,7 @@ export function useGroupActions() {
       await attempt((current) =>
         brokerApi.adminCreateGroup(current, {
           groupId,
+          ...(input.externalGroupId ? { externalGroupId: input.externalGroupId } : {}),
           displayName: input.displayName.trim() || undefined,
           description: input.description.trim() || undefined,
           autoEnrollNewMicrosoftUsers: input.autoEnrollNewMicrosoftUsers,

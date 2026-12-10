@@ -113,7 +113,9 @@ state and open authorizations. It also creates
 
 Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
 Existing evidence defaults to `groups_received = 1`. The directory fields begin
-inactive. Prior username releases have no recorded name and produce no notice.
+inactive. Each verified attachment samples the Microsoft login method’s creation time
+under the mutation lock. Reactivating a disabled method records a new creation time
+so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
 
 Migration `043_application_client_ids` renames the grant's client binding
 column to `client_id` and removes four unused columns from the application

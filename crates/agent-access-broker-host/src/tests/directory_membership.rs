@@ -331,6 +331,8 @@ async fn microsoft_directory_in_flight_list_leaves_a_new_admin_link_alone() {
         release: tokio::sync::Semaphore::new(0),
     });
     *state.before_token_store_lock.lock().unwrap() = Some(waiting.clone());
+    queue(&f, 200, None, user());
+    queue(&f, 200, None, json!({"value":[]}));
     let link = admin_write(
         &f,
         &admin,
@@ -758,13 +760,11 @@ async fn microsoft_directory_rejected_activation_rolls_back_both_switch_directio
         assert!(before.iter().all(|table| !table.is_empty()));
         assert_eq!(before[0].len(), if from_on { 1 } else { 2 });
         let generation = state.current().generation;
-        state
-            .directory_candidate_enabled
-            .store(!from_on, std::sync::atomic::Ordering::Relaxed);
         // Fail the last operation of activation, after a removed registration
         // and any expired evidence would already have been deleted.
         for remove in [false, true] {
             let mut config = f.config.clone();
+            config.browser_auth.oidc.microsoft.directory_enabled = !from_on;
             if remove {
                 config.oauth.registrations.clear();
             }
@@ -804,7 +804,9 @@ async fn microsoft_directory_rejected_activation_rolls_back_both_switch_directio
                 from_on
             );
         }
-        f.broker.reload_config(&f.config).await;
+        let mut config = f.config.clone();
+        config.browser_auth.oidc.microsoft.directory_enabled = !from_on;
+        f.broker.reload_config(&config).await;
         assert_eq!(
             conn.query_row(
                 "SELECT directory_applied FROM oidc_provider_state",
@@ -1428,4 +1430,193 @@ async fn microsoft_directory_audit_caps_preserve_totals_and_every_http_outcome()
     assert_eq!(target["mappingsRead"], 11);
     assert_eq!(target["mappingsFailed"], 11);
     assert_eq!(target["failures"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_owner() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    let auditor = token(&f, "auditor", PrincipalRole::Auditor);
+    token(&f, "target", PrincipalRole::User);
+    token(&f, "reserved", PrincipalRole::User);
+    let provider = directory(&f);
+    f.store
+        .create_microsoft_enrollment(agent_access_core::MicrosoftEnrollmentCreateRequest {
+            principal_id: "reserved".into(),
+            email: "pending@example.test".into(),
+            actor: "test".into(),
+            provider_generation: provider.provider_generation(),
+        })
+        .unwrap();
+    let create = "/v1/admin/principals";
+    let link = "/v1/admin/principals/target/login-methods/oidc/microsoft";
+    let picked = json!({"microsoftUserObjectId": USER_OBJECT_ID});
+    let bind = json!({"userObjectId":USER_OBJECT_ID});
+    let (status, _) = admin_write(&f, &admin, Method::POST, create, Some(picked.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    enable_directory_with_mappings(&f);
+    list(&f, GROUP_ID, vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    let start = f.store.list_principals().unwrap().len();
+    for (method, path, payload) in [(Method::POST, create, &picked), (Method::PUT, link, &bind)] {
+        for (status, reason, reply) in [
+            (503, "directory_unavailable", json!({})),
+            (404, "directory_object_not_found", resource_not_found()),
+        ] {
+            queue(&f, status, None, reply);
+            let (http, body) =
+                admin_write(&f, &admin, method.clone(), path, Some(payload.clone())).await;
+            assert_eq!(http.as_u16(), status, "{body}");
+            assert_eq!(body["reasonCode"], reason);
+        }
+        let mut reserved = user();
+        reserved["mail"] = json!("PENDING@Example.Test");
+        queue(&f, 200, None, reserved);
+        queue(&f, 200, None, json!({"value":[]}));
+        let (http, body) = admin_write(&f, &admin, method, path, Some(payload.clone())).await;
+        assert_eq!(http, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["target"]["conflict"]["principal"], "reserved",
+            "{body}"
+        );
+    }
+    assert_eq!(f.store.list_principals().unwrap().len(), start);
+    assert!(f.store.list_login_methods("target").unwrap().is_empty());
+    assert!(f.store.microsoft_enrollment("reserved").unwrap().is_some());
+    for (method, path, body) in [
+        (
+            Method::POST,
+            create,
+            json!({"microsoftEnrollment":{"email":"person@example.test"}}),
+        ),
+        (Method::PUT, link, json!({})),
+        (
+            Method::POST,
+            "/v1/admin/principals/target/login-methods/oidc/microsoft/enrollment",
+            json!({"email":"person@example.test"}),
+        ),
+    ] {
+        let (_, reply) = admin_write(&f, &admin, method, path, Some(body)).await;
+        assert_eq!(
+            reply["reasonCode"], "microsoft_object_id_required",
+            "{reply}"
+        );
+    }
+    for path in [
+        "/v1/admin/directory/microsoft/users?q=ada".to_owned(),
+        format!("/v1/admin/directory/microsoft/groups/{GROUP_ID}/members"),
+    ] {
+        assert_eq!(get(&f, &auditor, &path).await.0, StatusCode::FORBIDDEN);
+    }
+    let mut disabled = user();
+    disabled["accountEnabled"] = json!(false);
+    queue(&f, 200, None, disabled);
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    let (http, body) = admin_write(&f, &admin, Method::POST, create, Some(picked.clone())).await;
+    assert!(http.is_success(), "{body}");
+    let owner = body["result"]["principalId"].as_str().unwrap();
+    assert!(owner.starts_with("usr-"));
+    assert_eq!(f.store.principal(owner).unwrap().status, "disabled");
+    assert!(f.store.microsoft_blocked_at(owner).unwrap().is_some());
+    assert!(evidence(&f, owner).is_empty());
+    for (method, path, payload) in [(Method::POST, create, picked), (Method::PUT, link, bind)] {
+        queue(&f, 200, None, user());
+        queue(&f, 200, None, json!({"value":[]}));
+        let (http, body) = admin_write(&f, &admin, method, path, Some(payload)).await;
+        assert_eq!(http, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["target"]["conflict"]["principal"], owner, "{body}");
+    }
+    let mut other = user();
+    other["id"] = json!(CLIENT_ID);
+    queue(&f, 200, None, other);
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    let (http, body) = admin_write(
+        &f,
+        &admin,
+        Method::PUT,
+        link,
+        Some(json!({"userObjectId":CLIENT_ID})),
+    )
+    .await;
+    assert!(http.is_success(), "{body}");
+    assert_eq!(evidence(&f, "target"), [GROUP_ID]);
+    assert_eq!(
+        f.store.principal("target").unwrap().email.as_deref(),
+        Some("person@example.test")
+    );
+    assert!(body["result"].get("accountUsernameChange").is_some());
+    let original = f.store.list_login_methods("target").unwrap().remove(0);
+    db(&f)
+        .execute(
+            "UPDATE principal_login_methods SET status='disabled' WHERE login_method_id=?1",
+            [&original.login_method_id],
+        )
+        .unwrap();
+    f.clock.advance_seconds(1);
+    let mut renamed = user();
+    renamed["id"] = json!(CLIENT_ID);
+    renamed["mail"] = Value::Null;
+    renamed["displayName"] = json!("Reactivated person");
+    queue(&f, 200, None, renamed);
+    queue(&f, 200, None, json!({"value":[]}));
+    let (http, body) = admin_write(
+        &f,
+        &admin,
+        Method::PUT,
+        link,
+        Some(json!({"userObjectId":CLIENT_ID})),
+    )
+    .await;
+    assert!(http.is_success(), "{body}");
+    let reactivated = f.store.list_login_methods("target").unwrap().remove(0);
+    assert_eq!(reactivated.login_method_id, original.login_method_id);
+    assert!(reactivated.created_at > original.created_at);
+    assert!(evidence(&f, "target").is_empty());
+    let account = f.store.principal("target").unwrap();
+    assert_eq!(account.email.as_deref(), Some("person@example.test"));
+    assert_eq!(account.display_name.as_deref(), Some("Reactivated person"));
+}
+
+#[tokio::test]
+async fn microsoft_directory_admin_person_read_times_out_without_a_write_and_rechecks_mapping_progress()
+ {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    list(&f, GROUP_ID, vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    let create = || {
+        admin_write(
+            &f,
+            &admin,
+            Method::POST,
+            "/v1/admin/principals",
+            Some(json!({"microsoftUserObjectId":USER_OBJECT_ID})),
+        )
+    };
+    let timed_out = hold_graph(&f);
+    queue(&f, 200, None, user());
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["reasonCode"], "directory_unavailable");
+    assert_eq!(f.store.list_principals().unwrap().len(), 1);
+    timed_out.add_permits(1);
+
+    let gate = hold_graph(&f);
+    queue(&f, 200, None, user());
+    let creating = create();
+    tokio::pin!(creating);
+    tokio::select! { _=wait_for_graph(&f)=>(), result=&mut creating=>panic!("premature create: {result:?}") }
+    list(&f, GROUP_ID, vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    gate.add_permits(1);
+    let (status, body) = creating.await;
+    assert!(status.is_success(), "{body}");
+    let id = body["result"]["principalId"].as_str().unwrap();
+    assert!(evidence(&f, id).is_empty());
+    assert_eq!(
+        f.store.principal(id).unwrap().display_name.as_deref(),
+        Some("Directory Person")
+    );
 }

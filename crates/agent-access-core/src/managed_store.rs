@@ -37,8 +37,8 @@ pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
 mod microsoft_directory;
 pub use microsoft_directory::{
-    DirectoryMapping, DirectoryPerson, MappingRead, MembershipDelta, MicrosoftDirectoryAccount,
-    MicrosoftDirectoryAccountChange,
+    DirectoryMapping, DirectoryPerson, DirectoryProfileUpdate, MappingRead, MembershipDelta,
+    MicrosoftDirectoryAccount, MicrosoftDirectoryAccountChange,
 };
 mod microsoft_enrollments;
 pub use microsoft_enrollments::*;
@@ -637,6 +637,8 @@ pub enum ManagedStoreError {
     OidcCallbackStale,
     #[error("OIDC login method conflicts with an existing binding")]
     OidcLoginMethodConflict,
+    #[error("Microsoft identity or pending email is already owned")]
+    DirectoryPersonOwned(String),
     #[error("Microsoft users must be picked by object ID")]
     MicrosoftObjectIdRequired,
     #[error("group membership is managed by Microsoft")]
@@ -724,7 +726,9 @@ impl ManagedStoreError {
                 ReasonCode::GroupMembershipManagedByMicrosoft
             }
             Self::PrincipalBlockedByMicrosoft => ReasonCode::PrincipalBlockedByMicrosoft,
-            Self::OidcLoginMethodConflict => ReasonCode::OidcLoginMethodConflict,
+            Self::OidcLoginMethodConflict | Self::DirectoryPersonOwned(_) => {
+                ReasonCode::OidcLoginMethodConflict
+            }
             Self::DirectoryGroupOwned(_) | Self::ExternalGroupBindingConflict => {
                 ReasonCode::ExternalGroupBindingConflict
             }
@@ -901,6 +905,22 @@ impl ManagedStore {
         mode: ManagedStoreOpenMode,
     ) -> Result<Self, ManagedStoreError> {
         Self::open_with_catalog(config, registry, mode, production_migration_catalog())
+    }
+
+    /// Create an authentic pre-directory database for Broker startup and reload tests.
+    #[cfg(feature = "test-support")]
+    pub fn create_schema_043_fixture(
+        config: &ManagedStoreConfig,
+        registry: &ConfiguredExecutionContexts,
+    ) -> Result<(), ManagedStoreError> {
+        let through_043 = MANAGED_STORE_MIGRATIONS
+            .iter()
+            .position(|m| m.version == MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
+            .expect("043 migration");
+        let catalog = ManagedStoreMigrationCatalog {
+            migrations: &MANAGED_STORE_MIGRATIONS[..=through_043],
+        };
+        Self::open_with_catalog(config, registry, ManagedStoreOpenMode::Startup, catalog).map(drop)
     }
 
     fn open_with_catalog(
@@ -2105,8 +2125,15 @@ impl ManagedStore {
         provider_generation: Option<u64>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<PrincipalRecord, ManagedStoreError> {
+        let microsoft = match enrollment {
+            Some(enrollment) => Some(PrincipalMicrosoftCreation::Enrollment(
+                enrollment,
+                provider_generation.ok_or(ManagedStoreError::OidcProviderUnavailable)?,
+            )),
+            None => None,
+        };
         Ok(self
-            .create_principal_with_effect(request, enrollment, provider_generation, registry)?
+            .create_principal_with_effect(request, microsoft, registry)?
             .principal)
     }
 
@@ -2115,11 +2142,23 @@ impl ManagedStore {
     pub fn create_principal_with_effect(
         &self,
         request: PrincipalWriteRequest,
-        enrollment: Option<MicrosoftEnrollmentCreate>,
-        provider_generation: Option<u64>,
+        microsoft: Option<PrincipalMicrosoftCreation<'_>>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<PrincipalCreation, ManagedStoreError> {
         let mut request = request;
+        if let Some(PrincipalMicrosoftCreation::Directory(person, _, _)) = &microsoft {
+            if request.kind != "user"
+                || request.display_name.is_some()
+                || request.email.is_some()
+                || request.external_subject.is_some()
+            {
+                return Err(input_invalid(
+                    "Directory creation requires a user without a supplied profile or external subject",
+                ));
+            }
+            request.display_name = Some(person.user.name());
+            request.email = person.user.email();
+        }
         request.agent_token_issuance = request.agent_token_issuance.canonicalized(registry)?;
         validate_principal_write_request(&request)?;
         let self_service_enabled = request
@@ -2177,16 +2216,30 @@ impl ManagedStore {
             &request.agent_token_issuance.allowed_execution_contexts,
         )?;
         self.initialize_identity_token(&conn, &request.principal_id, &request.kind)?;
-        if let Some(enrollment) = enrollment {
+        if let Some(PrincipalMicrosoftCreation::Enrollment(enrollment, provider_generation)) =
+            &microsoft
+        {
+            if self.microsoft_directory {
+                return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+            }
             microsoft_enrollments::create_tx(
                 &conn,
                 &MicrosoftEnrollmentCreateRequest {
                     principal_id: request.principal_id.clone(),
-                    email: enrollment.email,
-                    provider_generation: provider_generation
-                        .ok_or(ManagedStoreError::OidcProviderUnavailable)?,
+                    email: enrollment.email.clone(),
+                    provider_generation: *provider_generation,
                     actor: request.created_by.clone(),
                 },
+            )?;
+        }
+        if let Some(PrincipalMicrosoftCreation::Directory(person, generation, clock)) = microsoft {
+            self.attach_directory_person_tx(
+                &conn,
+                &request.principal_id,
+                person,
+                generation,
+                &request.created_by,
+                clock.now(),
             )?;
         }
         let derived_account_username = account_usernames::derive_on_creation(
@@ -3500,6 +3553,9 @@ impl ManagedStore {
         request: OidcLoginMethodLinkRequest,
         clock: &dyn crate::microsoft_oidc::MicrosoftOidcClock,
     ) -> Result<LoginMethodRecord, ManagedStoreError> {
+        if self.microsoft_directory {
+            return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+        }
         validate_principal_id(&request.principal_id)?;
         validate_canonical_uuid(&request.user_object_id, "userObjectId")?;
         validate_actor(&request.actor)?;
@@ -3532,23 +3588,13 @@ impl ManagedStore {
             tx.commit().map_err(sql_unavailable)?;
             return Ok(record);
         }
-        let login_method_id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO principal_login_methods
-             (login_method_id, principal_id, method, external_provider, external_subject,
-              status, password_hash_phc, password_set_at, must_change_password, created_at,
-              updated_at, created_by, updated_by)
-             VALUES (?1, ?2, 'oidc', 'microsoft', ?3, 'active', NULL, NULL, 0, ?4, ?4, ?5, ?5)",
-            params![
-                login_method_id,
-                request.principal_id,
-                external_subject,
-                now,
-                request.actor
-            ],
-        )
-        .map_err(map_oidc_method_insert_error)?;
-        let record = login_method_by_id(&tx, &login_method_id)?;
+        let record = insert_microsoft_login_method_tx(
+            &tx,
+            &request.principal_id,
+            &external_subject,
+            &now,
+            &request.actor,
+        )?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(record)
     }
@@ -3828,35 +3874,64 @@ impl ManagedStore {
                 )?;
                 request.jit_principal_id.clone()
             };
-            let login_method_id = Uuid::new_v4().to_string();
-            tx.execute(
-                "INSERT INTO principal_login_methods
-                 (login_method_id, principal_id, method, external_provider, external_subject,
-                  status, password_hash_phc, password_set_at, must_change_password, created_at,
-                  updated_at, created_by, updated_by)
-                 VALUES (?1, ?2, 'oidc', 'microsoft', ?3, 'active', NULL, NULL, 0, ?4, ?4, ?5,
-                         ?5)",
-                params![
-                    login_method_id,
-                    principal_id,
-                    request.external_subject,
-                    normalized_timestamp(request.method_created_at),
-                    request.created_by
-                ],
-            )
-            .map_err(map_oidc_method_insert_error)?;
-            method = Some(login_method_by_id(&tx, &login_method_id)?);
+            method = Some(insert_microsoft_login_method_tx(
+                &tx,
+                &principal_id,
+                &request.external_subject,
+                &normalized_timestamp(request.method_created_at),
+                &request.created_by,
+            )?);
         }
         let method = method.expect("OIDC method resolved or created");
-        let email_updated = !existing_directory_account
-            && !jit_created
-            && microsoft_enrollments::refresh_email(
-                &tx,
-                &method.principal_id,
-                email.as_deref(),
-                &callback_now,
-            )?;
-        let account_username_change = if email_updated {
+        let window = OidcEvidenceWindow {
+            observed_at: &callback_now,
+            evidence_at: &evidence_at,
+            valid_until: &valid_until,
+        };
+        let directory_update = if self.microsoft_directory && !existing_directory_account {
+            Some(
+                self.apply_directory_person_tx(
+                    &tx,
+                    &method,
+                    request
+                        .directory
+                        .as_ref()
+                        .expect("new identity has a directory read"),
+                    &matched,
+                    &window,
+                    &request.created_by,
+                )?,
+            )
+        } else {
+            None
+        };
+        let email_updated = if let Some(update) = &directory_update {
+            update.email_updated
+        } else {
+            !self.microsoft_directory
+                && !jit_created
+                && microsoft_enrollments::refresh_email(
+                    &tx,
+                    &method.principal_id,
+                    email.as_deref(),
+                    &callback_now,
+                )?
+        };
+        let display_name_updated = if let Some(update) = &directory_update {
+            update.display_name_updated
+        } else {
+            !self.microsoft_directory
+                && !jit_created
+                && microsoft_enrollments::refresh_display_name(
+                    &tx,
+                    &method.principal_id,
+                    display_name.as_deref(),
+                    &callback_now,
+                )?
+        };
+        let account_username_change = if let Some(update) = directory_update {
+            update.account_username
+        } else if email_updated {
             account_usernames::sync_after_email_change(
                 &tx,
                 &account_username_policy,
@@ -3872,14 +3947,6 @@ impl ManagedStore {
                 &account_username_policy,
                 &method.principal_id,
             )?);
-        let display_name_updated = !existing_directory_account
-            && !jit_created
-            && microsoft_enrollments::refresh_display_name(
-                &tx,
-                &method.principal_id,
-                display_name.as_deref(),
-                &callback_now,
-            )?;
         let auto_enrolled_group_ids = microsoft_enrollments::enroll_initial_groups(
             self.microsoft_directory,
             &tx,
@@ -3897,17 +3964,13 @@ impl ManagedStore {
             Some(observed) if request.issued_at <= observed => OidcMembershipEvidence::KeptNewer,
             _ => OidcMembershipEvidence::Replaced,
         };
-        if !existing_directory_account && membership_evidence != OidcMembershipEvidence::KeptNewer {
+        if !self.microsoft_directory && membership_evidence != OidcMembershipEvidence::KeptNewer {
             replace_oidc_membership_evidence_tx(
                 &tx,
                 &method.login_method_id,
                 &matched,
-                self.microsoft_directory || request.external_group_ids.is_some(),
-                &OidcEvidenceWindow {
-                    observed_at: &callback_now,
-                    evidence_at: &evidence_at,
-                    valid_until: &valid_until,
-                },
+                request.external_group_ids.is_some(),
+                &window,
             )?;
         }
         // Retiring the row also fences an in-flight renewal. A complete claim
@@ -7031,6 +7094,15 @@ pub struct LocalPasswordAttempt {
     _work: tokio::sync::OwnedSemaphorePermit,
 }
 
+pub enum PrincipalMicrosoftCreation<'a> {
+    Enrollment(MicrosoftEnrollmentCreate, u64),
+    Directory(
+        &'a DirectoryPerson,
+        u64,
+        &'a dyn crate::microsoft_oidc::MicrosoftOidcClock,
+    ),
+}
+
 /// A created principal with what its transaction did beside the row.
 #[derive(Debug, Clone)]
 pub struct PrincipalCreation {
@@ -9883,6 +9955,25 @@ fn replace_oidc_membership_evidence_tx(
     )
     .map_err(sql_unavailable)?;
     Ok(())
+}
+
+fn insert_microsoft_login_method_tx(
+    tx: &Connection,
+    principal: &str,
+    subject: &str,
+    now: &str,
+    actor: &str,
+) -> Result<LoginMethodRecord, ManagedStoreError> {
+    let id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO principal_login_methods
+        (login_method_id, principal_id, method, external_provider, external_subject,
+         status, must_change_password, created_at, updated_at, created_by, updated_by)
+        VALUES (?1, ?2, 'oidc', 'microsoft', ?3, 'active', 0, ?4, ?4, ?5, ?5)",
+        params![id, principal, subject, now, actor],
+    )
+    .map_err(map_oidc_method_insert_error)?;
+    login_method_by_id(tx, &id)
 }
 
 fn oidc_login_method_for_principal(

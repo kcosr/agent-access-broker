@@ -3073,14 +3073,10 @@ fn validate_browser_auth(config: &BrokerConfig, errors: &mut Vec<String>) {
 
 fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
     let microsoft = &config.browser_auth.oidc.microsoft;
-    if microsoft.directory_enabled {
-        if !microsoft.enabled {
-            errors.push(
-                "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in".into(),
-            );
-        }
-        errors
-            .push("browser_auth.oidc.microsoft.directory_enabled is not available yet".to_string());
+    if microsoft.directory_enabled && !microsoft.enabled {
+        errors.push(
+            "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in".into(),
+        );
     }
     if !microsoft.enabled {
         return;

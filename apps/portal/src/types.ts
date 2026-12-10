@@ -413,6 +413,7 @@ export type PrincipalCreateBody = {
   selfServiceEnabled?: boolean;
   agentTokenIssuance?: PrincipalAgentTokenIssuanceSetting;
 } & (
+  | { kind: "user"; microsoftUserObjectId: string; principalId?: never; microsoftEnrollment?: never }
   | { kind: "user"; microsoftEnrollment: { email: string }; principalId?: never }
   | { kind: "user" | "service_account"; principalId: string; microsoftEnrollment?: never }
 );
@@ -483,6 +484,14 @@ export type GroupMemberRecord = {
   membership?: GroupMembershipProvenance | null;
 };
 
+export type DirectoryChoice = {
+  objectId: string;
+  displayName: string;
+  mail?: string | null;
+  userPrincipalName?: string | null;
+  linkedPrincipalId?: string | null;
+  mappedGroupId?: string | null;
+};
 export type DirectoryMember = { objectId: string; displayName: string; mail: string | null; accountEnabled: boolean; principalId: string | null };
 export type DirectoryMemberList = { group: {objectId: string; displayName: string}; count: number; members: DirectoryMember[] };
 

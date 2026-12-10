@@ -86,8 +86,6 @@ pub(crate) struct ReloadableState {
     pub(crate) membership_renewals: Arc<crate::membership_renewal::MembershipRenewals>,
     /// Host tests' Microsoft OIDC transport and clock, which reloads keep.
     #[cfg(test)]
-    pub(crate) directory_candidate_enabled: AtomicBool,
-    #[cfg(test)]
     pub(crate) before_oauth_activation: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) microsoft_oidc_test_components: Mutex<Option<MicrosoftOidcTestComponents>>,
@@ -870,8 +868,6 @@ impl ReloadableState {
             directory_refresh: Default::default(),
             oauth_revocations: Default::default(),
             membership_renewals: Arc::new(crate::membership_renewal::MembershipRenewals::new()),
-            #[cfg(test)]
-            directory_candidate_enabled: AtomicBool::new(false),
             #[cfg(test)]
             before_oauth_activation: Mutex::new(None),
             #[cfg(test)]

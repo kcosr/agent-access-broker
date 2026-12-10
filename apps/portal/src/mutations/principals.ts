@@ -21,7 +21,7 @@ export type NewPrincipal = {
   selfServiceEnabled: boolean;
   agentTokenIssuance: PrincipalAgentTokenIssuanceSetting;
 } & (
-  | { kind: "user"; signIn: "microsoft"; principalId?: never }
+  | { kind: "user"; signIn: "microsoft"; microsoftUserObjectId?: string; principalId?: never }
   | { kind: "user"; signIn: "local"; principalId: string }
   | { kind: "service_account"; principalId: string; signIn?: never }
 );
@@ -53,10 +53,13 @@ export function usePrincipalActions() {
       const enrollLocal = input.signIn === "local";
       const created = await attempt((current) => brokerApi.adminCreatePrincipal(current, {
         ...(input.signIn === "microsoft"
-          ? { kind: input.kind, microsoftEnrollment: { email: input.email.trim() } }
+          ? input.microsoftUserObjectId
+            ? { kind: input.kind, microsoftUserObjectId: input.microsoftUserObjectId }
+            : { kind: input.kind, microsoftEnrollment: { email: input.email.trim() } }
           : { kind: input.kind, principalId: input.principalId.trim() }),
-        displayName: input.displayName.trim() || undefined,
-        email: input.email.trim() || undefined,
+        ...(input.signIn === "microsoft" && input.microsoftUserObjectId ? {} : {
+          displayName: input.displayName.trim() || undefined, email: input.email.trim() || undefined,
+        }),
         role: input.role,
         selfServiceEnabled: input.selfServiceEnabled,
         agentTokenIssuance: input.agentTokenIssuance

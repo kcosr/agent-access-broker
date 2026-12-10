@@ -1390,15 +1390,14 @@ audit failure does not undo or report failure for a committed group mutation.
 
 ### Microsoft directory account refresh
 
-The staged directory integration reads existing Microsoft accounts at startup and
+The directory integration reads existing Microsoft accounts at startup and
 once per configured interval. A generation-fenced transaction rechecks the tenant,
 object ID, method ID and creation time before applying each response. The refresh
 writes the profile, any email-derived username change, and the Microsoft block
 together. Only a definitive user-by-ID 404 or a complete user reporting disabled
 can block. Only that user read reporting enabled can lift. A failed or incomplete
 read preserves the last account state. The worker audits each change as
-`microsoft_directory.account_updated`. The directory switch remains gated by
-configuration validation during implementation.
+`microsoft_directory.account_updated`. A verified administrator add or link applies the same directory profile and membership rules in the transaction that attaches the method.
 
 #### Directory-backed group membership
 

@@ -50,11 +50,16 @@ pub(crate) struct PrincipalCreateBody {
     principal_id: Option<Option<String>>,
     #[serde(default = "default_user_kind")]
     kind: String,
-    display_name: Option<String>,
-    email: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    microsoft_user_object_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present")]
     microsoft_enrollment: Option<agent_access_core::MicrosoftEnrollmentCreate>,
-    external_subject: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    external_subject: Option<Option<String>>,
     #[serde(default)]
     role: PrincipalRole,
     self_service_enabled: Option<bool>,
@@ -2024,18 +2029,43 @@ pub(crate) async fn admin_principals_create(
         )
         .await;
     }
-    let principal_id = match (&body.principal_id, &body.microsoft_enrollment) {
-        (None, Some(_)) => Ok(format!("usr-{}", Uuid::new_v4())),
-        (Some(Some(principal_id)), None) => Ok(principal_id.clone()),
-        (Some(_), Some(_)) => Err(ManagedStoreError::InputInvalid(
-            "principalId must be omitted with microsoftEnrollment".into(),
-        )),
-        (None, None) => Err(ManagedStoreError::InputInvalid(
-            "principalId is required without microsoftEnrollment".into(),
-        )),
-        (Some(None), None) => Err(ManagedStoreError::InputInvalid(
-            "principalId must be a non-empty string".into(),
-        )),
+    let directory_on = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|s| s.microsoft_directory_enabled());
+    let principal_id = if body.microsoft_user_object_id.is_some() {
+        if !directory_on
+            || body.principal_id.is_some()
+            || body.display_name.is_some()
+            || body.email.is_some()
+            || body.external_subject.is_some()
+            || body.microsoft_enrollment.is_some()
+            || body.kind != "user"
+        {
+            Err(ManagedStoreError::InputInvalid("microsoftUserObjectId requires directory integration and a user without a supplied ID, profile or enrollment".into()))
+        } else {
+            Ok(format!("usr-{}", Uuid::new_v4()))
+        }
+    } else if directory_on
+        && (body.microsoft_enrollment.is_some()
+            || (body.principal_id.is_none() && body.email.is_some()))
+    {
+        Err(ManagedStoreError::MicrosoftObjectIdRequired)
+    } else {
+        match (&body.principal_id, &body.microsoft_enrollment) {
+            (None, Some(_)) => Ok(format!("usr-{}", Uuid::new_v4())),
+            (Some(Some(principal_id)), None) => Ok(principal_id.clone()),
+            (Some(_), Some(_)) => Err(ManagedStoreError::InputInvalid(
+                "principalId must be omitted with microsoftEnrollment".into(),
+            )),
+            (None, None) => Err(ManagedStoreError::InputInvalid(
+                "principalId is required without microsoftEnrollment".into(),
+            )),
+            (Some(None), None) => Err(ManagedStoreError::InputInvalid(
+                "principalId must be a non-empty string".into(),
+            )),
+        }
     };
     let target = principal_id
         .as_ref()
@@ -2053,6 +2083,15 @@ pub(crate) async fn admin_principals_create(
             return management_store_error_response(&context, operation, target, error).await;
         }
     };
+    let person = if let Some(id) = &body.microsoft_user_object_id {
+        match super::directory::verify_person(&context, operation, id).await {
+            Ok(person) => Some(person),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
+    let provider = context.snapshot.microsoft_oidc.clone();
     let actor = context.identity.principal.clone();
     let managed_identity = context.snapshot.runtime.config().identity.authority == "managed";
     committed_principal_mutation(
@@ -2080,16 +2119,30 @@ pub(crate) async fn admin_principals_create(
                 PrincipalWriteRequest {
                     principal_id,
                     kind: body.kind,
-                    display_name: body.display_name,
-                    email: body.email,
-                    external_subject: body.external_subject,
+                    display_name: body.display_name.flatten(),
+                    email: body.email.flatten(),
+                    external_subject: body.external_subject.flatten(),
                     role: body.role,
                     self_service_enabled: body.self_service_enabled,
                     agent_token_issuance: body.agent_token_issuance,
                     created_by: actor,
                 },
-                body.microsoft_enrollment,
-                provider_generation,
+                if let Some(person) = &person {
+                    let p = provider
+                        .as_ref()
+                        .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+                    Some(agent_access_core::PrincipalMicrosoftCreation::Directory(
+                        person,
+                        p.provider_generation(),
+                        p.clock(),
+                    ))
+                } else {
+                    body.microsoft_enrollment
+                        .zip(provider_generation)
+                        .map(|(e, g)| {
+                            agent_access_core::PrincipalMicrosoftCreation::Enrollment(e, g)
+                        })
+                },
                 environment.contexts(),
             )?;
             let principal = created.principal;
@@ -2099,6 +2152,10 @@ pub(crate) async fn admin_principals_create(
             });
             // The name derived for a new person, captured in the creation's
             // transaction.
+            if let Some(person) = &person {
+                completion["userObjectId"] = json!(person.user.id);
+                completion["microsoftBlocked"] = json!(!person.user.account_enabled);
+            }
             if let Some(name) = &created.derived_account_username {
                 completion["derivedAccountUsername"] = name.audit_details();
             }
@@ -2760,9 +2817,22 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(ObjectOnly(body)): Json<ObjectOnly<MicrosoftOidcLinkBody>>,
+    body: Result<Json<ObjectOnly<MicrosoftOidcLinkBody>>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.login_methods.oidc.microsoft.link";
+    let body = match body {
+        Err(rejection)
+            if !state
+                .reloadable
+                .current()
+                .runtime
+                .managed_store()
+                .is_some_and(|s| s.microsoft_directory_enabled()) =>
+        {
+            return rejection.into_response();
+        }
+        body => body,
+    };
     let context = match management_context(
         &state,
         remote_addr,
@@ -2778,6 +2848,28 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
         return *response;
     }
+    let directory_on = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    let body = match body {
+        Ok(Json(ObjectOnly(body))) if !directory_on || !body.user_object_id.contains('@') => body,
+        Err(rejection)
+            if !directory_on || rejection.status() != StatusCode::UNPROCESSABLE_ENTITY =>
+        {
+            return rejection.into_response();
+        }
+        _ => {
+            return management_store_error_response(
+                &context,
+                operation,
+                Some(json!({"principal":principal})),
+                ManagedStoreError::MicrosoftObjectIdRequired,
+            )
+            .await;
+        }
+    };
     let target = Some(json!({
         "principal": principal,
         "provider": "microsoft",
@@ -2790,6 +2882,58 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     }
     let actor = context.identity.principal.clone();
     let provider = context.snapshot.microsoft_oidc.clone();
+    if directory_on {
+        let person = match super::directory::verify_person(
+            &context,
+            operation,
+            &body.user_object_id,
+        )
+        .await
+        {
+            Ok(person) => person,
+            Err(response) => return *response,
+        };
+        let provider = provider.expect("verified person has an OIDC provider");
+        return super::identity_access::committed_identity_mutation(
+            state,
+            context,
+            operation,
+            target,
+            move |store| {
+                let (method, update) = store.link_directory_person(
+                    &principal,
+                    &person,
+                    provider.provider_generation(),
+                    &actor,
+                    provider.clock(),
+                )?;
+                let membership = store.microsoft_membership(&principal)?;
+                let mut result = login_method_projection(method, membership);
+                let mut completion = json!({
+                    "principal": principal,
+                    "userObjectId": person.user.id,
+                    "blocked": update.blocked,
+                    "unblocked": update.unblocked,
+                });
+                if update.no_active_administrator {
+                    completion["recovery"] = json!("Management bootstrap");
+                    tracing::warn!(
+                        principalId = %principal,
+                        "Microsoft blocked the last active administrator. See Management bootstrap in the operator guide."
+                    );
+                }
+                result["accountUsernameChange"] = update.account_username
+                    .as_ref()
+                    .map(|change| change.outcome())
+                    .unwrap_or(Value::Null);
+                if let Some(change) = update.account_username.filter(|change| change.changed()) {
+                    completion["accountUsernameChange"] = change.audit_details();
+                }
+                Ok((result, completion))
+            },
+        )
+        .await;
+    }
     match management_token_store_call(&state, &context, move |store, _, _| {
         let clock = provider
             .as_ref()

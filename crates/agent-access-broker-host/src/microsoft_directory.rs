@@ -17,13 +17,13 @@ type Result<T> = std::result::Result<T, DirectoryError>;
 
 pub(crate) struct MicrosoftDirectory {
     token: Mutex<Option<(String, Instant)>>,
-    sign_in_reads: Semaphore,
+    person_reads: Semaphore,
 }
 impl Default for MicrosoftDirectory {
     fn default() -> Self {
         Self {
             token: Mutex::new(None),
-            sign_in_reads: Semaphore::new(4),
+            person_reads: Semaphore::new(4),
         }
     }
 }
@@ -351,29 +351,27 @@ impl MicrosoftOidcProviderRuntime {
         read.finish("group_members", result)
     }
 
-    #[allow(dead_code)]
+    pub(crate) async fn verified_person(
+        &self,
+        id: &str,
+        targets: Vec<agent_access_core::DirectoryMapping>,
+    ) -> ReadResult<agent_access_core::DirectoryPerson> {
+        let ids = targets
+            .iter()
+            .map(|target| target.external_group_id.clone())
+            .collect();
+        let (user, groups) = self.person(id, &ids).await?;
+        Ok(agent_access_core::DirectoryPerson {
+            user,
+            groups,
+            targets,
+        })
+    }
+
     pub(crate) async fn person(
         &self,
         id: &str,
         mapped: &BTreeSet<String>,
-    ) -> ReadResult<(User, BTreeSet<String>)> {
-        self.read_person(id, mapped, false).await
-    }
-
-    #[allow(dead_code)]
-    pub(crate) async fn person_at_sign_in(
-        &self,
-        id: &str,
-        mapped: &BTreeSet<String>,
-    ) -> ReadResult<(User, BTreeSet<String>)> {
-        self.read_person(id, mapped, true).await
-    }
-
-    async fn read_person(
-        &self,
-        id: &str,
-        mapped: &BTreeSet<String>,
-        sign_in: bool,
     ) -> ReadResult<(User, BTreeSet<String>)> {
         let caller_error = |kind| ReadFailure {
             kind,
@@ -389,16 +387,11 @@ impl MicrosoftOidcProviderRuntime {
             .iter()
             .map(|id| normalize(id))
             .collect::<ReadResult<BTreeSet<_>>>()?;
-        let _permit = if sign_in {
-            Some(
-                self.directory
-                    .sign_in_reads
-                    .try_acquire()
-                    .map_err(|_| caller_error(DirectoryError::Unavailable))?,
-            )
-        } else {
-            None
-        };
+        let _permit = self
+            .directory
+            .person_reads
+            .try_acquire()
+            .map_err(|_| caller_error(DirectoryError::Unavailable))?;
         let mut read = Read::new(self);
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let user = read.one_user(&id).await?;

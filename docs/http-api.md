@@ -737,8 +737,19 @@ Microsoft group claims are consumed only from a validated ID token, from a
 sign-in or a [membership renewal](#microsoft-membership-renewal). The
 broker never follows distributed-claim URLs.
 The Microsoft directory feature registers three administrator-only, audited reads and one administrator-only refresh action.
-Configuration validation currently keeps the feature disabled in deployments.
+Enable the routes with `[browser_auth.oidc.microsoft].directory_enabled`.
 The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
+
+With directory integration on, `POST /v1/admin/principals` accepts
+`microsoftUserObjectId` and account settings. Omit `principalId`, `displayName`,
+`email`, `externalSubject` and `microsoftEnrollment`. The result includes the
+generated principal ID. A disabled Microsoft user is created blocked.
+`PUT /v1/admin/principals/{principal}/login-methods/oidc/microsoft` takes
+`userObjectId` and returns the method with `accountUsernameChange`. Both requests
+verify the user before writing. A conflict names the owner in `target.conflict.principal`.
+A failed read or missing person saves nothing. Cancel a pending email enrollment
+before linking its principal. Creating or editing an email reservation returns
+`microsoft_object_id_required` while this feature is on.
 
 | GET route | Result |
 | --- | --- |

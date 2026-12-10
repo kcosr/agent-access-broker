@@ -964,6 +964,19 @@ assign fresh administrative credentials after a promotion. See [roles](roles.md)
 
 ## Microsoft onboarding
 
+With directory integration on, select **Create user** and search for the Microsoft
+user by name, email or object ID. The account gets the directory name, email and
+linked groups. Microsoft-disabled users are created blocked. To link an existing
+user, select the Microsoft user on its Overview page. Cancel any pending email
+reservation first. A conflict identifies the account that already owns the object
+ID or reserved email.
+
+Select a security group when creating a group or adding a mapping on its
+Microsoft tab. The preview shows the member count and compares members against
+the local group. You can confirm a link even when the preview is unavailable or
+exceeds 10,000 members. A failing mapping grants no new membership.
+
+
 The operator configures single-tenant Microsoft sign-in and a recovery local login
 method first; see [OIDC operation](operator-guide.md#microsoft-entra-oidc-setup-and-operation).
 Prepare the normal human account with an explicit pending Microsoft email and

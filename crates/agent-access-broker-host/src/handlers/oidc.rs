@@ -857,19 +857,11 @@ pub(crate) async fn microsoft_oidc_callback(
             .await;
         match targets {
             Ok(Some(targets)) => {
-                let mapped = targets
-                    .iter()
-                    .map(|target| target.external_group_id.clone())
-                    .collect();
                 match provider
-                    .person_at_sign_in(&identity.user_object_id, &mapped)
+                    .verified_person(&identity.user_object_id, targets)
                     .await
                 {
-                    Ok((user, groups)) => Some(agent_access_core::DirectoryPerson {
-                        user,
-                        groups,
-                        targets,
-                    }),
+                    Ok(person) => Some(person),
                     Err(_) => {
                         return oidc_callback_error(
                             &snapshot,

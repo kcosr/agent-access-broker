@@ -1923,40 +1923,91 @@ async fn microsoft_oidc_browser_rejects_disallowed_algorithm_issuer_and_early_to
 }
 
 #[tokio::test]
-async fn microsoft_directory_enabled_is_rejected_by_startup_and_reload() {
+async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_directions() {
+    use agent_access_core::{PrincipalRole, PrincipalWriteRequest};
     let fixture = oidc_browser_fixture(false).await;
-    let generation = fixture.broker.state().current().generation;
     let mut config = fixture.config.clone();
-    config.browser_auth.oidc.microsoft.directory_enabled = true;
-    let message = "browser_auth.oidc.microsoft.directory_enabled is not available yet";
-    fixture
-        .broker
-        .running()
-        .rewrite_config(super::ConfigDoc::from_config(&config).render())
-        .unwrap();
-    let reload = fixture.broker.running().reload().await.unwrap();
-    assert!(!reload.is_success());
-    assert!(reload.message().unwrap().contains(message), "{reload:?}");
-    assert_eq!(fixture.broker.state().current().generation, generation);
-
-    config.limits = super::test_limits();
-    config.managed_store.as_mut().unwrap().path = temp_path("invalid-microsoft-directory-store")
-        .display()
-        .to_string();
+    let provider = fixture.provider.clone();
+    let clock = fixture.clock.clone();
+    drop(fixture.app);
+    fixture.broker.stop().await;
     config.audit = None;
-    let error = match TestBroker::try_start_with(TestBroker::config_builder(&config)).await {
-        Ok(broker) => {
-            broker.stop().await;
-            panic!("startup accepted directory_enabled");
+    for upgrade in [false, true] {
+        let store = config.managed_store.as_mut().unwrap();
+        store.path = temp_path("directory-config-store").display().to_string();
+        if upgrade {
+            ManagedStore::create_schema_043_fixture(
+                store,
+                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+            )
+            .unwrap();
+            let db = rusqlite::Connection::open(&store.path).unwrap();
+            let version: String = db
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(version.starts_with("043_"), "{version}");
         }
-        Err(error) => error,
-    };
-    let errors = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<agent_access_core::ConfigError>())
-        .unwrap_or_else(|| panic!("{error:#}"))
-        .errors();
-    assert!(errors.iter().any(|error| error == message), "{errors:?}");
+        config.browser_auth.oidc.microsoft.directory_enabled = true;
+        let broker = TestBroker::start_with(
+            TestBroker::config_builder(&config)
+                .microsoft_oidc_components(Arc::new(provider.clone()), Arc::new(clock.clone())),
+        )
+        .await;
+        let state = broker.state();
+        assert!(
+            state
+                .directory_refresh
+                .shutdown(std::time::Duration::from_secs(10))
+                .await
+        );
+        // A store mutation owns its lock even if its worker waiter has stopped.
+        drop(state.policy_mutation_lock.lock().await);
+        drop(state);
+        let store = broker.runtime().managed_store().unwrap().clone();
+        let db = rusqlite::Connection::open(&config.managed_store.as_ref().unwrap().path).unwrap();
+        let marker = || {
+            db.query_row(
+                "SELECT directory_applied FROM oidc_provider_state",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(marker() && store.microsoft_directory_enabled());
+        // The operator's local recovery account permits reload of the fresh store.
+        store
+            .create_or_update_principal(
+                PrincipalWriteRequest {
+                    principal_id: "bootstrap".into(),
+                    kind: "user".into(),
+                    role: PrincipalRole::Admin,
+                    display_name: None,
+                    email: None,
+                    external_subject: None,
+                    self_service_enabled: None,
+                    agent_token_issuance: Default::default(),
+                    created_by: "test".into(),
+                },
+                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+            )
+            .unwrap();
+        for on in [false, true, false] {
+            config.browser_auth.oidc.microsoft.directory_enabled = on;
+            broker.reload_config(&config).await;
+            assert_eq!(marker(), on);
+            assert_eq!(
+                broker
+                    .runtime()
+                    .managed_store()
+                    .unwrap()
+                    .microsoft_directory_enabled(),
+                on
+            );
+        }
+        broker.stop().await;
+    }
 }
 
 #[tokio::test]

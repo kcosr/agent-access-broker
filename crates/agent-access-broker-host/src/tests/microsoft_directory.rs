@@ -69,7 +69,7 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         None,
         json!({"value":[{"id":GROUP_ID.to_uppercase()}]}),
     );
-    let (found, matches) = p.person_at_sign_in(USER_OBJECT_ID, &groups).await.unwrap();
+    let (found, matches) = p.person(USER_OBJECT_ID, &groups).await.unwrap();
     assert_eq!(matches, groups);
     assert_eq!(found.name(), "Directory Person");
     assert_eq!(found.email().as_deref(), Some("person@example.test"));
@@ -191,7 +191,7 @@ async fn microsoft_directory_fifth_sign_in_does_not_contact_graph() {
         let provider = provider.clone();
         waiting.push(tokio::spawn(async move {
             provider
-                .person_at_sign_in(USER_OBJECT_ID, &BTreeSet::new())
+                .person(USER_OBJECT_ID, &BTreeSet::new())
                 .await
                 .err()
                 .map(|error| error.kind)
@@ -202,7 +202,7 @@ async fn microsoft_directory_fifth_sign_in_does_not_contact_graph() {
     }
     assert_eq!(
         provider
-            .person_at_sign_in(USER_OBJECT_ID, &BTreeSet::new())
+            .person(USER_OBJECT_ID, &BTreeSet::new())
             .await
             .err()
             .map(|error| error.kind),
@@ -732,7 +732,10 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
     snapshot.reconcile_microsoft_oidc_provider().unwrap();
     let snapshot = state.publish_snapshot(snapshot).await;
     let store = snapshot.runtime.managed_store().unwrap();
-    store
+    original
+        .runtime
+        .managed_store()
+        .unwrap()
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
             principal_id: principal.into(),
             user_object_id: USER_OBJECT_ID.into(),

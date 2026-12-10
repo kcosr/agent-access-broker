@@ -55,7 +55,6 @@ fn create(store: &ManagedStore, id: &str, kind: &str, email: Option<&str>) -> Pr
         .create_principal_with_effect(
             write_request(id, kind, email),
             None,
-            None,
             &test_execution_contexts(),
         )
         .unwrap()
@@ -1100,8 +1099,7 @@ fn a_person_s_name_and_a_service_account_id_never_collide_in_either_order() {
         write_request("nightly", "system", None),
     ] {
         let kind = request.kind.clone();
-        let created =
-            store.create_principal_with_effect(request, None, None, &test_execution_contexts());
+        let created = store.create_principal_with_effect(request, None, &test_execution_contexts());
         if kind == "service_account" {
             assert!(
                 matches!(created, Err(ManagedStoreError::InputInvalid(message)) if message.contains("username"))
@@ -1189,7 +1187,6 @@ fn both_reservation_lists_apply_to_service_accounts_at_creation_and_at_every_use
         assert!(matches!(
             store.create_principal_with_effect(
                 write_request(id, "service_account", None),
-                None,
                 None,
                 &test_execution_contexts()
             ),
@@ -1441,7 +1438,6 @@ fn two_connections_racing_for_one_name_give_it_to_exactly_one_holder() {
                     right.create_principal_with_effect(
                         write_request(&id, "service_account", None),
                         None,
-                        None,
                         &test_execution_contexts(),
                     )
                 },
@@ -1486,7 +1482,6 @@ fn two_connections_racing_for_one_name_give_it_to_exactly_one_holder() {
                 move || {
                     right.create_principal_with_effect(
                         write_request(&id, "service_account", None),
-                        None,
                         None,
                         &test_execution_contexts(),
                     )

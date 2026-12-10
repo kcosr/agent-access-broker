@@ -262,6 +262,44 @@ pub(crate) async fn members(
     .await
 }
 
+pub(super) async fn verify_person(
+    context: &ManagementContext,
+    operation: &str,
+    id: &str,
+) -> Result<agent_access_core::DirectoryPerson, Box<Response>> {
+    if id.trim().is_empty() || id.contains('@') {
+        return Err(Box::new(
+            management_store_error_response(
+                context,
+                operation,
+                None,
+                agent_access_core::ManagedStoreError::MicrosoftObjectIdRequired,
+            )
+            .await,
+        ));
+    }
+    let Some(provider) = &context.snapshot.microsoft_oidc else {
+        return Err(Box::new(
+            graph_error(context, operation, DirectoryError::Unavailable, None).await,
+        ));
+    };
+    let targets =
+        match management_store_call(context, |store| store.directory_mappings(None, true)).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                return Err(Box::new(
+                    management_store_error_response(context, operation, None, error).await,
+                ));
+            }
+        };
+    match provider.verified_person(id, targets).await {
+        Ok(person) => Ok(person),
+        Err(failure) => Err(Box::new(
+            graph_error(context, operation, failure.kind, None).await,
+        )),
+    }
+}
+
 pub(super) async fn verify_group(
     context: &ManagementContext,
     operation: &str,

@@ -8,14 +8,17 @@ All notable changes to this project are documented in this file.
 
 - **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
 - **Microsoft sign-in updates profile email and usernames that follow it.**
-  An administrator's profile email edit lasts until the next Microsoft sign-in
+  With directory integration off, an administrator's profile email edit lasts until the next Microsoft sign-in
   with a usable email. Use manual mode to pin or withhold the username across
   sign-ins. A username change ends keys minted under its old name. The portal shows the
   affected person how many personal keys need replacement. A group-overage
   sign-in admits existing or email-prepared accounts without Microsoft groups
   and retires membership renewal. Back up before migration `045_microsoft_directory`.
+  Rust consumers that exhaustively match `ManagedStoreError` through host
+  test support must handle the new directory errors, including
+  `DirectoryPersonOwned` for an existing identity or pending email.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#154](https://github.com/kcosr/agent-access-broker/pull/154))
+  ([#154](https://github.com/kcosr/agent-access-broker/pull/154), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**
@@ -325,23 +328,21 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- **Directory-backed membership for Microsoft-linked groups.** The startup and
-  interval worker, group linking and administrator refresh update existing
-  memberships. Access keys count linked groups while the directory switch is
-  applied. The configuration gate stays closed in this build.
-  ([#157](https://github.com/kcosr/agent-access-broker/pull/157))
+- **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
+  to pick users and security groups in the portal, verify identities before binding,
+  and preview the members of a group before linking it. The CLI accepts
+  `admin principals create --microsoft-user-object-id`. The existing sign-in
+  registration needs the `User.Read.All` and `GroupMember.Read.All` application
+  permissions with administrator consent.
+  ([#155](https://github.com/kcosr/agent-access-broker/pull/155), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
 
-- **Microsoft directory account refresh is staged behind configuration validation.**
-  A worker refreshes linked profiles and applies or lifts directory blocks using
-  the existing account disable rules. The account page identifies Microsoft blocks.
-  [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
-  ([#156](https://github.com/kcosr/agent-access-broker/pull/156))
-
-- **Microsoft directory read support is staged behind configuration validation.**
-  The administrator user and security-group searches and live nested-member list
-  use app-only Graph reads. The directory switch stays disabled in deployments.
-  [Directory API](docs/http-api.md).
-  ([#155](https://github.com/kcosr/agent-access-broker/pull/155))
+- **Linked-group access and account status follow Entra while directory integration is on.**
+  The hourly refresh reconciles membership for existing accounts and access keys,
+  updates names and emails, and blocks disabled or deleted users. Administrators
+  can refresh a group immediately. Existing local members remain, and linked
+  groups refuse new manual members. Turning the feature off restores membership
+  expiry and configured renewal. [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
+  ([#156](https://github.com/kcosr/agent-access-broker/pull/156), [#157](https://github.com/kcosr/agent-access-broker/pull/157))
 
 - **Android client with optional SOCKS5 proxy.** The Android app
   (`dev.agentaccess.broker`) opens the Broker portal (`/ui`), supports an

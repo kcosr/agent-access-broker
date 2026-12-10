@@ -384,8 +384,11 @@ export const brokerApi = {
     managementRequest<GroupDetail>(`/v1/admin/groups/${enc(groupId)}`, {}, session),
   refreshDirectoryGroup: (session: Session, groupId: string) =>
     managementRequest<ExternalGroupBinding[]>(`/v1/admin/groups/${enc(groupId)}/directory-refresh`, {method:"POST"},session),
-  directoryMembers: (session: Session, objectId: string) =>
-    managementRequest<import("./types").DirectoryMemberList>(`/v1/admin/directory/microsoft/groups/${enc(objectId)}/members`,{},session),
+  directorySearch: (session: Session, kind: "users" | "groups", query: string, signal: AbortSignal) =>
+    managementRequest<{ results: import("./types").DirectoryChoice[] }>(
+      `/v1/admin/directory/microsoft/${kind}?q=${enc(query)}`, { signal }, session),
+  directoryMembers: (session: Session, objectId: string, signal?: AbortSignal) =>
+    managementRequest<import("./types").DirectoryMemberList>(`/v1/admin/directory/microsoft/groups/${enc(objectId)}/members`, signal ? {signal} : {},session),
   adminExternalGroupBindings: (session: Session, groupId: string) =>
     managementRequest<ExternalGroupBinding[]>(
       `/v1/admin/groups/${enc(groupId)}/external-group-bindings`,
@@ -417,7 +420,7 @@ export const brokerApi = {
     ),
   adminCreateGroup: (
     session: Session,
-    body: { groupId: string; displayName?: string; description?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes }
+    body: { groupId: string; externalGroupId?: string; displayName?: string; description?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes }
   ) =>
     managementRequest<GroupRecord>(
       "/v1/admin/groups",

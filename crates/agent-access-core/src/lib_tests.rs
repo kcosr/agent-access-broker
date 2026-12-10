@@ -2676,13 +2676,14 @@ fn microsoft_oidc_requires_https_except_loopback_development_and_test() {
 }
 
 #[test]
-fn microsoft_directory_enabled_cannot_be_set_through_configuration() {
+fn microsoft_directory_enabled_requires_microsoft_sign_in() {
     let mut config = microsoft_oidc_broker();
     config.browser_auth.oidc.microsoft.directory_enabled = true;
-    let errors = validation_errors(validate_broker_config(&config));
+    assert!(validate_broker_config(&config).is_ok());
+    config.browser_auth.oidc.microsoft.enabled = false;
     assert_contains(
-        &errors,
-        "browser_auth.oidc.microsoft.directory_enabled is not available yet",
+        &validation_errors(validate_broker_config(&config)),
+        "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in",
     );
 }
 

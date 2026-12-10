@@ -90,6 +90,9 @@ impl ManagedStore {
         &self,
         request: MicrosoftEnrollmentCreateRequest,
     ) -> Result<MicrosoftEnrollmentRecord, ManagedStoreError> {
+        if self.microsoft_directory {
+            return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+        }
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -108,6 +111,9 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         let email = canonical_microsoft_enrollment_email(&request.email)
             .ok_or_else(|| input_invalid("Microsoft enrollment email is invalid"))?;
+        if self.microsoft_directory {
+            return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+        }
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)

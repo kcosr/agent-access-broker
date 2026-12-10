@@ -1710,15 +1710,6 @@ impl ReloadableState {
                         #[cfg(not(test))]
                         let (transport, clock) = (None, None);
                         let runtime = snapshot.runtime.clone();
-                        #[cfg(test)]
-                        let runtime = if self
-                            .directory_candidate_enabled
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            runtime.with_microsoft_directory_fixture()
-                        } else {
-                            runtime
-                        };
                         let prepared = tokio::time::timeout(
                             remaining,
                             RuntimeSnapshot::new_microsoft_oidc_candidate_with_components(

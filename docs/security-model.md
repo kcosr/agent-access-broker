@@ -562,13 +562,13 @@ security-relevant properties are:
   including disabled refusals; a disabled pending owner reserves its address
   and denies binding. Enrollment is consumed atomically with login. Sign-in with the directory switch off uses the validated token claims. Administrators can also
   link or unlink an Object ID; unlinking never restores email matching.
-- **Microsoft directory reads use an application token.** The staged directory
+- **Microsoft directory reads use an application token.** The directory
   client uses the configured sign-in registration's secret and the application
   permissions `User.Read.All` and `GroupMember.Read.All`. Protect that secret
   as a credential for directory reads. The token is cached in memory for one
   runtime generation. Picker and member results are restricted to administrators
-  and omitted from audit records. Configuration validation currently keeps
-  these routes disabled in deployments.
+  and omitted from audit records. The directory switch defaults to off. Add and
+  link requests verify the tenant-scoped object ID before saving any changes.
 - **OIDC flow state is bounded and single-use.** Authorization code flow uses
   PKCE and nonce validation plus encrypted, expiring state bound to a separate
   HttpOnly browser cookie. The callback claims the state once, preventing replay
@@ -1371,7 +1371,7 @@ an instruction source. See [Gmail boundaries](providers-gmail.md).
 
 ## Microsoft directory account blocks
 
-The staged directory worker treats an authoritative disabled or missing Microsoft
+The directory worker treats an authoritative disabled or missing Microsoft
 user as a local disable, including for the last administrator. Personal sessions,
 tokens and access keys are checked against account status at use. Only a positive
 user-by-ID read lifts the directory block. Independent administrator disables remain

@@ -344,13 +344,14 @@ Retain owned unselected registrations and revocation cleanup for disabled users;
 never report unavailable state as disconnected. Connect/reconnect remains the
 owner's browser-consent operation.
 
-New Microsoft-enrolled humans omit `principalId` on principal POST and the
-positional principal ID on CLI create; the server assigns `usr-<UUIDv4>` and
-returns it for subsequent operations. Reject an explicitly supplied ID with
-enrollment. Non-enrollment creation requires an explicit ID; existing identities
-and attach-enrollment routes keep their IDs. The portal defaults to Microsoft
-email enrollment, with local username/password setup only after **Create a local
-account instead** is selected; provider unavailability never selects local mode.
+For new Microsoft users, omit the principal ID. The server assigns and returns
+`usr-<UUIDv4>`. With directory integration on, accept a picked object ID and
+verify the person before adding or linking. Sign-in, add and link share the four
+one-person read permits and the same transaction rules for identity, profile,
+block and eligible mappings. A failed read saves nothing. Conflicts name the
+owner of the tenant-scoped subject or pending email. With integration off,
+prepare Microsoft users by email. Local and service creation require an explicit
+ID. In the portal, local password setup requires **Create a local account instead**.
 Keep service-account creation separate and catalog/OpenAPI/send contracts aligned.
 
 Microsoft pending enrollment explicitly reserves a canonical token email for a
@@ -360,7 +361,7 @@ disabled-account/method refusals. Bind and consume enrollment in the successful
 login transaction without JIT or mapped-group admission, preserving prepared
 access and identity inventory. Fence administrative edits/cancellation with the
 enrollment ID/revision and provider changes; include pending rows in the tenant
-change guard. Paused reconciled providers permit preparation.
+change guard. Paused reconciled providers permit email preparation while directory integration is off. With it on, existing reservations can be cancelled or completed at first sign-in.
 
 With directory integration on, the startup and interval worker reads Microsoft-linked
 accounts by tenant and object ID. Use enabled mappings' completed transitive member
@@ -1077,7 +1078,7 @@ modes on the account (`principals.account_username_mode`): `from_email`, the
 default, follows the profile email; `manual` holds what an administrator
 set, and no value means no name. The name is stored, never computed at
 lookup, and the store keeps it in step in the transaction that changes an
-input: account creation; an off-mode Microsoft sign-in, directory refresh, or administrator change of the email (a
+input: account creation, an off-mode Microsoft sign-in, a verified link or pending completion, directory refresh, or administrator change of the email (a
 `from_email` person is renamed: the old name released and the derived one
 allocated, or none) or of the mode (to manual keeps the name held; from
 manual to `from_email` derives at once, while a request for the mode the

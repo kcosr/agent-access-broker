@@ -2996,8 +2996,7 @@ impl BrokerRuntime {
         &self.config.network.trusted_proxies
     }
 
-    /// Supplies a directory-enabled store handle for host route tests while
-    /// normal configuration admission still refuses this staged feature.
+    /// Enables directory integration in an isolated host test snapshot.
     #[cfg(feature = "test-support")]
     pub fn with_microsoft_directory_fixture(mut self) -> Self {
         if let Some(config) = &mut self.microsoft_oidc {
@@ -9143,6 +9142,7 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
         }
         ManagedStoreError::PrincipalBlockedByMicrosoft => "principal is blocked by Microsoft",
         ManagedStoreError::OidcLoginMethodConflict
+        | ManagedStoreError::DirectoryPersonOwned(_)
         | ManagedStoreError::DirectoryGroupOwned(_)
         | ManagedStoreError::ExternalGroupBindingConflict => {
             "managed identity configuration conflicts with an existing record"

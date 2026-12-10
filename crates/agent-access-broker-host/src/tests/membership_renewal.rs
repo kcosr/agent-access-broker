@@ -2619,10 +2619,9 @@ async fn microsoft_directory_switch_resumes_renewal_from_the_stored_token() {
     let state = f.state();
     state.directory_refresh.stop();
     for on in [true, false, true] {
-        state
-            .directory_candidate_enabled
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-        f.broker.reload_config(&f.config).await;
+        let mut config = f.config.clone();
+        config.browser_auth.oidc.microsoft.directory_enabled = on;
+        f.broker.reload_config(&config).await;
         assert!(f.renewal(method).is_some());
         if on {
             f.expire(method);

@@ -219,7 +219,7 @@ default_context = "default"
 # jit_provisioning = true
 # external_membership_ttl = "8h"
 # membership_renewal = false
-# directory_enabled = false  # true is rejected by config validation in this release
+# directory_enabled = false  # true enables Graph-backed membership and the administrator pickers
 # directory_refresh_interval = "1h"  # 5 minutes through 24 hours
 #
 # The client-secret ref contains the nonempty value issued by Entra. The flow

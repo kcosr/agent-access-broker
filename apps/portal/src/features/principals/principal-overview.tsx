@@ -1,3 +1,4 @@
+import { DirectoryPicker } from "./directory-picker";
 import { AGENT_TOKEN_ISSUANCE_LABELS, agentTokenIssuanceDescription, issuanceSettingBlocker } from "../../lib/token-issuance-policy";
 import { AdminForm, AdminButton } from "../../components/admin-access";
 import { canWriteAdmin, ROLE_LABELS } from "../../lib/capabilities";
@@ -511,7 +512,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             >
               {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
-                <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />
+                {directoryOn ? <DirectoryPicker kind="users" value={objectId} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
                 <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
               </div>
               <Checkbox
