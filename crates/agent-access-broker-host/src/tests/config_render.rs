@@ -792,6 +792,7 @@ fn browser_auth_value(browser: &BrowserAuthConfig) -> Value {
         jit_provisioning,
         external_membership_ttl,
         directory_enabled,
+        directory_refresh_interval,
         membership_renewal,
     } = microsoft;
     Fields::default()
@@ -829,6 +830,10 @@ fn browser_auth_value(browser: &BrowserAuthConfig) -> Value {
                         .put("external_membership_ttl", external_membership_ttl.as_str())
                         .put("membership_renewal", *membership_renewal)
                         .put("directory_enabled", *directory_enabled)
+                        .put(
+                            "directory_refresh_interval",
+                            directory_refresh_interval.as_str(),
+                        )
                         .value(),
                 )
                 .value(),

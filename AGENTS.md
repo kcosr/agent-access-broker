@@ -1469,6 +1469,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   stores the encrypted pending revocations of migration `028`) and Microsoft
   membership renewal (`microsoft_oidc/renewal.rs`: the bounded token-endpoint
   request, response classification and backoff;
+  `microsoft_oidc/directory.rs` builds and validates Microsoft Graph reads. The
+  host's `microsoft_directory.rs` owns the per-generation app token and retry
+  budgets. Keep live directory reads AdminWrite and audited without queries or
+  results. `managed_store/microsoft_directory.rs` resolves existing owners.
   `managed_store/oidc_membership_renewal.rs`: the encrypted records of migration
   `031`, the renewal hint, and the attempt-start and outcome writes) and output
   schema composition (`output_schema.rs`, checked under test support by

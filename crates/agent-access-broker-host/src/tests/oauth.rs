@@ -396,6 +396,20 @@ impl crate::state::MicrosoftOidcTransport for UnreachableMicrosoft {
         Box::pin(async { Err(crate::state::MicrosoftOidcTransportError) })
     }
 
+    fn graph_request<'a>(
+        &'a self,
+        request: openidconnect::HttpRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = agent_access_core::microsoft_oidc::renewal::TokenEndpointResponse,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.token_request(request)
+    }
+
     fn token_request<'a>(
         &'a self,
         _: openidconnect::HttpRequest,

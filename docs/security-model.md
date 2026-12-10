@@ -560,9 +560,15 @@ security-relevant properties are:
   email attribute. Profile email, preferred username, UPN, aliases and display
   name never authorize matching. Existing immutable bindings always win,
   including disabled refusals; a disabled pending owner reserves its address
-  and denies binding. Enrollment is consumed atomically with login. The Broker
-  neither merges accounts nor calls Microsoft Graph. Administrators can also
+  and denies binding. Enrollment is consumed atomically with login. Sign-in with the directory switch off uses the validated token claims. Administrators can also
   link or unlink an Object ID; unlinking never restores email matching.
+- **Microsoft directory reads use an application token.** The staged directory
+  client uses the configured sign-in registration's secret and the application
+  permissions `User.Read.All` and `GroupMember.Read.All`. Protect that secret
+  as a credential for directory reads. The token is cached in memory for one
+  runtime generation. Picker and member results are restricted to administrators
+  and omitted from audit records. Configuration validation currently keeps
+  these routes disabled in deployments.
 - **OIDC flow state is bounded and single-use.** Authorization code flow uses
   PKCE and nonce validation plus encrypted, expiring state bound to a separate
   HttpOnly browser cookie. The callback claims the state once, preventing replay
@@ -1200,7 +1206,7 @@ an administrator reduces its memberships.
 | A service policy manager reads other principals' audit records for their services. | This is intended: managers need the full records to operate the service. Assign service management deliberately and revoke it when no longer needed; visibility follows current assignments on every page. Records without a service scope remain visible to administrators, auditors, and their owner with self-service enabled. |
 | Successful management reads, such as an administrator listing principals or credential metadata, or a user reading audit records, are not in the audit store, so who viewed what cannot be reconstructed from audit. | These reads return only data the caller is already authorized to see and no secret material; denials and failures are audited, and reveals, the policy export, and credential verification stay audited. Protect and monitor administrator sessions and tokens, and keep access logs at the fronting proxy where per-read records are required. |
 | A user is removed from a mapped Microsoft group after a successful login. | Microsoft-derived membership expires after the configured finite TTL (eight hours by default) and is replaced by the next login or, with membership renewal, the next renewal, which carries Microsoft's current groups; expired evidence never authorizes, so the removal applies within one TTL of Microsoft reflecting it. Local memberships remain independent. Reduce that TTL or disable the principal directly when faster revocation is required. |
-| The Broker's store or a backup is stolen together with its credential key ring and the Entra client secret while membership renewal is enabled. | The stored Microsoft refresh tokens can then obtain ID tokens, and tokens for the app's other delegated permissions, for those people until Microsoft revokes them. Protect the store, keys and secret like other credential material, keep Graph permissions absent, rotate the client secret, and use Entra **Revoke sessions** for affected users; deleting Broker rows does not revoke tokens at Microsoft. |
+| The Broker's store or a backup is stolen together with its credential key ring and the Entra client secret while membership renewal is enabled. | The stored Microsoft refresh tokens can then obtain ID tokens, and tokens for the app's other delegated permissions, for those people until Microsoft revokes them. Protect the store, keys and secret like other credential material, keep delegated Graph data permissions absent, rotate the client secret, and use Entra **Revoke sessions** for affected users; deleting Broker rows does not revoke tokens at Microsoft. |
 | A tenant relies on Conditional Access sign-in frequency to force periodic interactive sign-in. | Renewal is a non-interactive confidential-client refresh, and Microsoft defers sign-in frequency to the next interactive sign-in, so renewal does not enforce it. Leave `membership_renewal` off where periodic interactive sign-in must gate Broker group access; `external_membership_ttl` then bounds how long one sign-in lasts. |
 | Broker logout is mistaken for Microsoft account logout. | Treat logout as revocation of the broker session only; it does not end the user's Microsoft session. Use Microsoft tenant controls for federated-session revocation. |
 | Microsoft discovery, signing keys, or token exchange are unavailable. | Fail Microsoft login closed while keeping broker readiness, local login, and agent invocation available; monitor the provider-specific availability signal. |
@@ -1377,7 +1383,7 @@ for setup and outcomes.
   permissions: `openid profile email offline_access` plus any delegated
   permissions the registration holds, typically Graph `User.Read`. Such a token
   is not bound to one resource, so it can obtain tokens for any of them; keep
-  Graph permissions absent. Microsoft accepts it only with the client secret
+  delegated Graph data permissions absent. Microsoft accepts it only with the client secret
   while the registration stays a Web client with public client flows disabled.
   It is encrypted with AES-256-GCM under the credential key ring, with
   authenticated data binding the login method, its Microsoft subject, the

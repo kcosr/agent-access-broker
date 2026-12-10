@@ -1073,7 +1073,10 @@ pub(crate) async fn management_context(
 fn management_cookie_csrf_required(operation: &str) -> bool {
     !matches!(
         operation,
-        "admin.imports.list"
+        "admin.directory.microsoft.users.search"
+            | "admin.directory.microsoft.groups.search"
+            | "admin.directory.microsoft.groups.members"
+            | "admin.imports.list"
             | "admin.imports.inspect"
             | "admin.imports.preview"
             | "credentials.list"
@@ -1369,6 +1372,9 @@ pub(crate) const UNAUDITED_READ_OPERATIONS: &[&str] = &[
 /// explicit decision for every read route.
 #[cfg(test)]
 pub(crate) const AUDITED_READ_OPERATIONS: &[&str] = &[
+    "admin.directory.microsoft.users.search",
+    "admin.directory.microsoft.groups.search",
+    "admin.directory.microsoft.groups.members",
     "admin.principals.identity_token.reveal",
     "admin.policy.resources.attribute.reveal",
     "admin.policy.grants.export",

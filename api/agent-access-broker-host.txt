@@ -295,6 +295,7 @@ pub enum agent_access_core::api::RouteFeature
 pub agent_access_core::api::RouteFeature::AccessKeys
 pub agent_access_core::api::RouteFeature::Applications
 pub agent_access_core::api::RouteFeature::AuditQuery
+pub agent_access_core::api::RouteFeature::MicrosoftDirectory
 impl core::clone::Clone for agent_access_core::api::RouteFeature
 pub fn agent_access_core::api::RouteFeature::clone(&self) -> agent_access_core::api::RouteFeature
 impl core::cmp::Eq for agent_access_core::api::RouteFeature

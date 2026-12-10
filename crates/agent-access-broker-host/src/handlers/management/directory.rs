@@ -1,0 +1,262 @@
+use super::common::{
+    ManagementAccess, ManagementContext, management_context, management_context_error_response,
+    management_store_call, management_store_error_response, management_success_response,
+};
+use crate::handlers::spec::route_feature_available;
+use crate::state::{AppState, MicrosoftOidcProviderRuntime};
+use agent_access_core::{
+    RouteFeature,
+    microsoft_oidc::directory::{self, Collection, DirectoryError},
+};
+use agent_access_provider::ReasonCode;
+use axum::{
+    extract::{ConnectInfo, Path, RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+
+async fn admit(
+    state: &AppState,
+    remote: SocketAddr,
+    headers: &HeaderMap,
+    operation: &str,
+) -> Result<(ManagementContext, Arc<MicrosoftOidcProviderRuntime>), Box<Response>> {
+    let context = management_context(
+        state,
+        remote,
+        headers,
+        operation,
+        ManagementAccess::AdminWrite,
+    )
+    .await?;
+    if !route_feature_available(&context.snapshot, RouteFeature::MicrosoftDirectory) {
+        return Err(Box::new(
+            management_context_error_response(
+                &context,
+                StatusCode::SERVICE_UNAVAILABLE,
+                operation,
+                ReasonCode::DirectoryUnavailable,
+                "Microsoft directory is not enabled",
+                None,
+            )
+            .await,
+        ));
+    }
+    let Some(provider) = context.snapshot.microsoft_oidc.clone() else {
+        return Err(Box::new(
+            graph_error(&context, operation, DirectoryError::Unavailable).await,
+        ));
+    };
+    Ok((context, provider))
+}
+
+async fn graph_error(
+    context: &ManagementContext,
+    operation: &str,
+    error: DirectoryError,
+) -> Response {
+    let code = error.reason();
+    let status = StatusCode::from_u16(code.http_status()).expect("valid reason status");
+    management_context_error_response(
+        context,
+        status,
+        operation,
+        code,
+        match error {
+            DirectoryError::Unavailable => "Microsoft directory is unavailable",
+            DirectoryError::NotFound => "Microsoft directory object was not found",
+            DirectoryError::NotSecurityGroup => "Microsoft group is not a security group",
+            DirectoryError::TooLarge => "Microsoft directory list exceeds its limit",
+        },
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn users(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    search(state, remote, headers, query, Collection::Users).await
+}
+pub(crate) async fn groups(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    search(state, remote, headers, query, Collection::Groups).await
+}
+
+async fn search(
+    state: AppState,
+    remote: SocketAddr,
+    headers: HeaderMap,
+    raw: Option<String>,
+    kind: Collection,
+) -> Response {
+    let operation = match kind {
+        Collection::Users => "admin.directory.microsoft.users.search",
+        Collection::Groups => "admin.directory.microsoft.groups.search",
+    };
+    let (context, provider) = match admit(&state, remote, &headers, operation).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let mut params = url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes());
+    let query = match (params.next(), params.next()) {
+        (Some((key, value)), None)
+            if key == "q" && (2..=100).contains(&value.trim().chars().count()) =>
+        {
+            value.trim().to_owned()
+        }
+        _ => {
+            return management_context_error_response(
+                &context,
+                StatusCode::BAD_REQUEST,
+                operation,
+                ReasonCode::InputInvalid,
+                "q must be a single query of 2 to 100 characters",
+                None,
+            )
+            .await;
+        }
+    };
+    let results: Vec<Value> = match kind {
+        Collection::Users => {
+            let rows = match provider.search_users(&query).await {
+                Ok(rows) => rows,
+                Err(error) => return graph_error(&context, operation, error).await,
+            };
+            let ids = rows
+                .iter()
+                .map(|user| (user.id.clone(), user.email()))
+                .collect::<Vec<_>>();
+            let tenant = provider.config().tenant_id().to_owned();
+            let owners = match management_store_call(&context, move |store| {
+                store.directory_owners(&tenant, &ids)
+            })
+            .await
+            {
+                Ok(owners) => owners,
+                Err(error) => {
+                    return management_store_error_response(&context, operation, None, error).await;
+                }
+            };
+            rows.into_iter()
+                .map(|user| {
+                    json!({
+                        "objectId": user.id,
+                        "displayName": user.name(),
+                        "mail": user.email(),
+                        "userPrincipalName": user.user_principal_name,
+                        "linkedPrincipalId": owners.get(&user.id),
+                    })
+                })
+                .collect()
+        }
+        Collection::Groups => {
+            let rows = match provider.search_groups(&query).await {
+                Ok(rows) => rows,
+                Err(error) => return graph_error(&context, operation, error).await,
+            };
+            let ids = rows
+                .iter()
+                .map(|group| group.id.clone())
+                .collect::<Vec<_>>();
+            let owners = match management_store_call(&context, move |store| {
+                store.directory_group_owners(&ids)
+            })
+            .await
+            {
+                Ok(owners) => owners,
+                Err(error) => {
+                    return management_store_error_response(&context, operation, None, error).await;
+                }
+            };
+            rows.into_iter()
+                .map(|group| {
+                    json!({
+                        "objectId": group.id,
+                        "displayName": group.name(),
+                        "mappedGroupId": owners.get(&group.id),
+                    })
+                })
+                .collect()
+        }
+    };
+    management_success_response(&context, operation, None, json!({"results":results})).await
+}
+
+pub(crate) async fn members(
+    State(state): State<AppState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let operation = "admin.directory.microsoft.groups.members";
+    let (context, provider) = match admit(&state, remote, &headers, operation).await {
+        Ok(pair) => pair,
+        Err(response) => return *response,
+    };
+    let Ok(id) = directory::object_id(&id) else {
+        return management_context_error_response(
+            &context,
+            StatusCode::BAD_REQUEST,
+            operation,
+            ReasonCode::InputInvalid,
+            "object_id must be a GUID",
+            None,
+        )
+        .await;
+    };
+    let group = match provider.group(&id).await {
+        Ok(group) => group,
+        Err(error) => return graph_error(&context, operation, error).await,
+    };
+    let rows = match provider.group_members(&id).await {
+        Ok(rows) => rows,
+        Err(error) => return graph_error(&context, operation, error).await,
+    };
+    let ids = rows
+        .iter()
+        .map(|user| (user.id.clone(), None))
+        .collect::<Vec<_>>();
+    let tenant = provider.config().tenant_id().to_owned();
+    let owners =
+        match management_store_call(&context, move |store| store.directory_owners(&tenant, &ids))
+            .await
+        {
+            Ok(owners) => owners,
+            Err(error) => {
+                return management_store_error_response(&context, operation, None, error).await;
+            }
+        };
+    let members = rows
+        .into_iter()
+        .map(|user| {
+            json!({
+                "objectId": user.id,
+                "displayName": user.name(),
+                "mail": user.email(),
+                "accountEnabled": user.account_enabled,
+                "principalId": owners.get(&user.id),
+            })
+        })
+        .collect::<Vec<_>>();
+    management_success_response(
+        &context,
+        operation,
+        None,
+        json!({
+            "group": {"objectId": group.id, "displayName": group.name()},
+            "count": members.len(),
+            "members": members,
+        }),
+    )
+    .await
+}

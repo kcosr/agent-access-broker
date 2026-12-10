@@ -736,6 +736,20 @@ cross-origin navigation.
 Microsoft group claims are consumed only from a validated ID token, from a
 sign-in or a [membership renewal](#microsoft-membership-renewal). The
 broker never follows distributed-claim URLs and never calls Microsoft Graph.
+The Microsoft directory feature registers three administrator-only, audited reads.
+Configuration validation currently keeps the feature disabled in deployments.
+The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
+
+| GET route | Result |
+| --- | --- |
+| `/v1/admin/directory/microsoft/users?q=…` | Up to 20 results with `objectId`, `displayName`, `mail`, `userPrincipalName` and `linkedPrincipalId`. An email reservation in the configured tenant counts as linked. |
+| `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. |
+| `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and the exact identity's `principalId` if linked. |
+
+Searches accept 2–100 characters. A GUID identifies one object exactly. Successful
+searches and member reads write one audit record without the query or any results.
+A malformed page or missing enabled state fails the complete read.
+
 With an explicit group overage marker an existing or matching email-prepared
 account signs in without Microsoft groups and its renewal is retired. JIT returns
 `oidc_group_claims_incomplete`. Malformed claims, including lists with more
@@ -3513,11 +3527,11 @@ reason code in the sanitized portal error URL.
 
 | HTTP status | Reason codes |
 | --- | --- |
-| 400 | `identity_assertion_invalid`, `identity_assertion_unsupported`, `request_id_missing`, `request_id_invalid`, `input_invalid`, `oidc_flow_invalid`, `oidc_flow_expired`, `invalid_draft_handle`, `policy_authority_unavailable`, `policy_validation_failed`, `body_malformed`, `gateway_host_invalid`, `gateway_query_denied`, `gateway_header_denied`, `gateway_request_body_denied`, `git_service_denied`, `git_pkt_line_malformed`, `config_parse_failed`, `config_validation_failed` |
+| 400 | `directory_not_security_group`, `directory_too_large`, `microsoft_object_id_required`, `identity_assertion_invalid`, `identity_assertion_unsupported`, `request_id_missing`, `request_id_invalid`, `input_invalid`, `oidc_flow_invalid`, `oidc_flow_expired`, `invalid_draft_handle`, `policy_authority_unavailable`, `policy_validation_failed`, `body_malformed`, `gateway_host_invalid`, `gateway_query_denied`, `gateway_header_denied`, `gateway_request_body_denied`, `git_service_denied`, `git_pkt_line_malformed`, `config_parse_failed`, `config_validation_failed` |
 | 401 | `caller_authentication_required`, `caller_authentication_invalid`, `identity_required`, `identity_invalid`, `broker_token_not_found`, `broker_token_expired`, `broker_token_revoked`, `broker_token_paused`, `gateway_auth_required`, `gateway_auth_invalid`, `local_login_failed`, `local_login_locked`, `oidc_provider_denied`, `oidc_identity_invalid`, `oidc_sign_in_required` |
-| 404 | `identity_binding_not_found`, `application_authorization_invalid`, `application_access_not_found`, `broker_account_username_not_found`, `broker_access_key_not_found`, `principal_not_found`, `group_not_found`, `external_group_binding_not_found`, `policy_grant_not_found`, `resource_not_found`, `resource_group_not_found`, `credential_not_found`, `gateway_host_unmatched`, `gateway_rule_not_found`, `audit_query_unavailable`, `audit_request_not_found` |
+| 404 | `directory_object_not_found`, `identity_binding_not_found`, `application_authorization_invalid`, `application_access_not_found`, `broker_account_username_not_found`, `broker_access_key_not_found`, `principal_not_found`, `group_not_found`, `external_group_binding_not_found`, `policy_grant_not_found`, `resource_not_found`, `resource_group_not_found`, `credential_not_found`, `gateway_host_unmatched`, `gateway_rule_not_found`, `audit_query_unavailable`, `audit_request_not_found` |
 | 403 | `application_access_denied`, `broker_caller_access_key_resolution_denied`, `broker_account_username_denied`, `broker_access_key_denied`, `caller_user_assertion_denied`, `identity_assertion_denied`, `caller_identity_forwarding_denied`, `execution_context_required`, `execution_context_invalid`, `execution_context_denied`, `service_action_denied`, `webhook_destination_denied`, `principal_required`, `principal_disabled`, `broker_token_class_denied`, `management_denied`, `csrf_invalid`, `password_change_required`, `self_service_disabled`, `token_issuance_denied`, `oidc_group_claims_incomplete`, `oidc_admission_denied`, `right_missing`, `scope_unresolved`, `gateway_scope_unresolved`, `locator_invalid`, `lookup_failed`, `credential_not_provisioned`, `credential_invalid`, `credential_expired`, `git_ref_denied`, `git_capability_denied` |
-| 409 | `identity_binding_conflict`, `broker_account_username_conflict`, `identity_version_conflict`, `resource_in_use`, `local_password_not_enabled`, `local_password_already_enabled`, `version_conflict`, `mutation_verification_failed`, `broker_token_state_conflict`, `oidc_login_method_conflict`, `external_group_binding_conflict`, `verification_mismatch`, `reload_in_progress` |
+| 409 | `group_membership_managed_by_microsoft`, `principal_blocked_by_microsoft`, `identity_binding_conflict`, `broker_account_username_conflict`, `identity_version_conflict`, `resource_in_use`, `local_password_not_enabled`, `local_password_already_enabled`, `version_conflict`, `mutation_verification_failed`, `broker_token_state_conflict`, `oidc_login_method_conflict`, `external_group_binding_conflict`, `verification_mismatch`, `reload_in_progress` |
 | 405 | `gateway_method_denied` |
 | 408 | `operation_cancelled` |
 | 413 | `body_size_denied`, `attachment_size_denied`, `attachment_integrity_mismatch`, `gateway_request_cap_exceeded`, `git_prefix_cap_exceeded` |
@@ -3527,7 +3541,7 @@ reason code in the sanitized portal error URL.
 | 500 | `operation_failed`, `broker_provider_contract_failed` |
 | 502 | `upstream_connection_failed`, `upstream_protocol_failed`, `gateway_response_cap_exceeded`, `gateway_upstream_denied` |
 | 504 | `upstream_timeout`, `operation_timeout` |
-| 503 | `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
+| 503 | `directory_unavailable`, `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
 
 `broker_provider_contract_failed` (`decision = error`) means a provider
 reported an outcome its contract does not allow: a standard reason, decision,

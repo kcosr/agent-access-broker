@@ -2503,8 +2503,14 @@ impl BrokerRuntime {
         };
         let trusted_callers = load_trusted_callers(&config)?;
         let applications = trusted_callers::load_applications(&config, &trusted_callers)?;
-        let managed_store = managed_store
-            .map(|store| store.with_application_idle_ttls(applications.refresh_idle_ttls()));
+        let managed_store = managed_store.map(|store| {
+            store
+                .with_application_idle_ttls(applications.refresh_idle_ttls())
+                .with_microsoft_directory(
+                    config.browser_auth.oidc.microsoft.enabled
+                        && config.browser_auth.oidc.microsoft.directory_enabled,
+                )
+        });
         let local_password_hasher = config
             .browser_auth
             .local_password
@@ -2980,6 +2986,16 @@ impl BrokerRuntime {
 
     pub fn trusted_proxies(&self) -> &[String] {
         &self.config.network.trusted_proxies
+    }
+
+    /// Supplies a directory-enabled store handle for host route tests while
+    /// normal configuration admission still refuses this staged feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_microsoft_directory_fixture(mut self) -> Self {
+        self.managed_store = self
+            .managed_store
+            .map(|store| store.with_microsoft_directory(true));
+        self
     }
 
     pub fn managed_store(&self) -> Option<&ManagedStore> {
@@ -9088,6 +9104,13 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
         | ManagedStoreError::OidcFlowExpired
         | ManagedStoreError::OidcCallbackStale
         | ManagedStoreError::OidcAdmissionDenied => "managed identity authentication failed",
+        ManagedStoreError::MicrosoftObjectIdRequired => {
+            "Microsoft users must be picked by object ID"
+        }
+        ManagedStoreError::GroupMembershipManagedByMicrosoft => {
+            "group membership is managed by Microsoft"
+        }
+        ManagedStoreError::PrincipalBlockedByMicrosoft => "principal is blocked by Microsoft",
         ManagedStoreError::OidcLoginMethodConflict
         | ManagedStoreError::ExternalGroupBindingConflict => {
             "managed identity configuration conflicts with an existing record"

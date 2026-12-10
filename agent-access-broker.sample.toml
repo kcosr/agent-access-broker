@@ -205,7 +205,7 @@ default_context = "default"
 # http://localhost:8080/v1/auth/oidc/microsoft/callback
 # Use authorization code flow, leave implicit grants disabled, set
 # groupMembershipClaims = "SecurityGroup", set Assignment required = Yes, and
-# assign the intended users/groups. Do not grant Microsoft Graph permissions.
+# assign the intended users/groups. Sign-in needs no Graph data permissions.
 # Production public_origin and its exact registered callback must use HTTPS.
 #
 # [browser_auth.oidc.microsoft]
@@ -220,6 +220,7 @@ default_context = "default"
 # external_membership_ttl = "8h"
 # membership_renewal = false
 # directory_enabled = false  # true is rejected by config validation in this release
+# directory_refresh_interval = "1h"  # 5 minutes through 24 hours
 #
 # The client-secret ref contains the nonempty value issued by Entra. The flow
 # key ref contains an independent unpadded base64url value that decodes to

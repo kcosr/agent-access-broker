@@ -325,6 +325,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Microsoft directory read support is staged behind configuration validation.**
+  The administrator user and security-group searches and live nested-member list
+  use app-only Graph reads. The directory switch stays disabled in deployments.
+  [Directory API](docs/http-api.md).
+  ([#155](https://github.com/kcosr/agent-access-broker/pull/155))
+
 - **Android client with optional SOCKS5 proxy.** The Android app
   (`dev.agentaccess.broker`) opens the Broker portal (`/ui`), supports an
   optional unauthenticated SOCKS5 proxy, includes a launcher shortcut to reopen

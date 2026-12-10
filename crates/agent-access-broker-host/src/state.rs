@@ -234,6 +234,11 @@ pub(crate) trait MicrosoftOidcTransport: Send + Sync {
         >,
     >;
 
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>>;
+
     /// One membership-renewal token request. Its status and `Retry-After`
     /// survive a body that fails or exceeds its bound.
     fn token_request<'a>(
@@ -246,6 +251,10 @@ pub(crate) trait MicrosoftOidcTransport: Send + Sync {
 pub(crate) struct DynamicMicrosoftOidcTransport(Arc<dyn MicrosoftOidcTransport>);
 
 impl DynamicMicrosoftOidcTransport {
+    pub(crate) async fn graph_request(&self, request: HttpRequest) -> TokenEndpointResponse {
+        self.0.graph_request(request).await
+    }
+
     pub(crate) async fn token_request(&self, request: HttpRequest) -> TokenEndpointResponse {
         self.0.token_request(request).await
     }
@@ -270,9 +279,22 @@ impl<'a> AsyncHttpClient<'a> for DynamicMicrosoftOidcTransport {
 #[derive(Clone)]
 struct ProductionMicrosoftOidcTransport {
     client: MicrosoftOidcHttpClient,
+    graph: Option<MicrosoftOidcHttpClient>,
 }
 
 impl MicrosoftOidcTransport for ProductionMicrosoftOidcTransport {
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
+        Box::pin(async move {
+            match &self.graph {
+                Some(client) => client.send_token_request(request).await,
+                None => TokenEndpointResponse::no_response(),
+            }
+        })
+    }
+
     fn call<'a>(
         &'a self,
         request: HttpRequest,
@@ -307,6 +329,7 @@ pub(crate) struct MicrosoftOidcProviderRuntime {
     provider_generation: AtomicU64,
     metadata_available: AtomicBool,
     metadata: RwLock<Option<MicrosoftOidcProviderMetadata>>,
+    pub(crate) directory: crate::microsoft_directory::MicrosoftDirectory,
     refresh_lock: TokioMutex<()>,
     last_discovery_attempt: Mutex<Option<DateTime<Utc>>>,
     last_unknown_key_refresh: Mutex<Option<UnknownKeyRefresh>>,
@@ -340,9 +363,18 @@ impl MicrosoftOidcProviderRuntime {
                 "Microsoft OIDC HTTP client configuration failed".to_string(),
             )
         })?;
+        let graph = config
+            .directory_enabled()
+            .then(|| MicrosoftOidcHttpClient::for_graph(outbound_tls))
+            .transpose()
+            .map_err(|_| {
+                ManagedStoreError::Unavailable(
+                    "Microsoft Graph HTTP client configuration failed".into(),
+                )
+            })?;
         Ok(Self::with_components(
             config,
-            Arc::new(ProductionMicrosoftOidcTransport { client }),
+            Arc::new(ProductionMicrosoftOidcTransport { client, graph }),
             Arc::new(SystemMicrosoftOidcClock),
         ))
     }
@@ -359,6 +391,7 @@ impl MicrosoftOidcProviderRuntime {
             provider_generation: AtomicU64::new(0),
             metadata_available: AtomicBool::new(false),
             metadata: RwLock::new(None),
+            directory: Default::default(),
             refresh_lock: TokioMutex::new(()),
             last_discovery_attempt: Mutex::new(None),
             last_unknown_key_refresh: Mutex::new(None),

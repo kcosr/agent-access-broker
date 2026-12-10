@@ -157,6 +157,7 @@ async fn fixture_configured(
         jit_provisioning: true,
         external_membership_ttl: "8h".to_string(),
         directory_enabled: false,
+        directory_refresh_interval: "1h".to_owned(),
         membership_renewal: true,
     };
     // Twenty concurrent requests of one person must be admitted.

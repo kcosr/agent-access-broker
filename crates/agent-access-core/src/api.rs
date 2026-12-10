@@ -249,6 +249,8 @@ pub enum RouteFeature {
     Applications,
     /// A person's own access key routes: an access key type is configured.
     AccessKeys,
+    /// Administrator reads of the configured Microsoft directory.
+    MicrosoftDirectory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2335,6 +2337,7 @@ fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
     ];
     routes.extend(policy_admin_routes());
     routes.extend(principal_group_admin_routes());
+    routes.extend(microsoft_directory_routes());
     routes.extend(right_token_credential_admin_routes());
     set_request_body_schema(
         &mut routes,
@@ -2549,6 +2552,87 @@ fn policy_admin_routes() -> Vec<HttpRouteSpec> {
         &["expectedVersion"],
         1,
     );
+    routes
+}
+
+fn microsoft_directory_routes() -> Vec<HttpRouteSpec> {
+    let text = json!({"type":"string"});
+    let nullable = json!({"type":["string","null"]});
+    let object = |fields: &[(&str, Value)]| {
+        let props: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        json!({"type":"object","additionalProperties":false,"required":props.keys().collect::<Vec<_>>(),"properties":props})
+    };
+    let group = object(&[("objectId", text.clone()), ("displayName", text.clone())]);
+    let user_result = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text.clone()),
+        ("mail", nullable.clone()),
+        ("userPrincipalName", nullable.clone()),
+        ("linkedPrincipalId", nullable.clone()),
+    ]);
+    let group_result = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text.clone()),
+        ("mappedGroupId", nullable.clone()),
+    ]);
+    let member = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text),
+        ("mail", nullable.clone()),
+        ("accountEnabled", json!({"type":"boolean"})),
+        ("principalId", nullable),
+    ]);
+    let mut routes = Vec::new();
+    for (path, operation, search, items) in [
+        (
+            "/v1/admin/directory/microsoft/users",
+            "admin.directory.microsoft.users.search",
+            true,
+            user_result,
+        ),
+        (
+            "/v1/admin/directory/microsoft/groups",
+            "admin.directory.microsoft.groups.search",
+            true,
+            group_result,
+        ),
+        (
+            "/v1/admin/directory/microsoft/groups/{object_id}/members",
+            "admin.directory.microsoft.groups.members",
+            false,
+            member,
+        ),
+    ] {
+        let mut route = get_management_route(path, operation, RouteAccess::AdminWrite);
+        route.required_feature = Some(RouteFeature::MicrosoftDirectory);
+        if search {
+            route.query_params = vec![RouteParamSpec {
+                name: "q".into(),
+                required: true,
+                schema: json!({"type":"string","minLength":2,"maxLength":100}),
+            }];
+            route.result_schema = Some(object(&[(
+                "results",
+                json!({"type":"array","maxItems":20,"items":items}),
+            )]));
+        } else {
+            route.result_schema = Some(object(&[
+                ("group", group.clone()),
+                (
+                    "count",
+                    json!({"type":"integer","minimum":0,"maximum":10000}),
+                ),
+                (
+                    "members",
+                    json!({"type":"array","maxItems":10000,"items":items}),
+                ),
+            ]));
+        }
+        routes.push(route);
+    }
     routes
 }
 

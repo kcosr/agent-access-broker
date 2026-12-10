@@ -181,7 +181,7 @@ Before starting a managed deployment:
   self-service credential/token management unless explicitly overridden.
 - For Microsoft login, use one single-tenant Entra Web app, keep local-password
   login enabled, register the broker's exact callback URI, request Security
-  Group Object IDs in ID tokens, and keep Microsoft Graph permissions absent.
+  Group Object IDs in ID tokens, and keep delegated Graph data permissions absent.
   Store the Entra client secret and the broker's dedicated OIDC flow key in the
   configured secret manager.
 - Local and Microsoft sign-in may coexist on one user. Enable or re-enable local
@@ -2410,10 +2410,12 @@ Create one Microsoft Entra app registration for this broker deployment:
 5. On the Enterprise Application, set **Assignment required?** to **Yes**, then
    assign the intended pilot users or groups. This is an additional admission
    boundary; broker group mappings still control JIT admission and access.
-6. Do not add Microsoft Graph permissions. The broker requests only the OpenID
+6. Sign-in requires no delegated Microsoft Graph data permissions. The broker requests the OpenID
    scopes `openid profile email`, plus `offline_access` when
    [membership renewal](#microsoft-membership-renewal) is enabled, and never
-   calls Graph or expands group claims.
+   expands group claims. The staged directory client uses separate application
+   permissions, `User.Read.All` and `GroupMember.Read.All`, with administrator
+   consent. This release keeps the directory switch disabled.
 
 `SecurityGroup` can include nested security-group membership. Users with enough
 directory memberships for Entra to emit an overage or distributed-claim marker
@@ -2607,7 +2609,7 @@ To enable it:
    **API permissions** (Microsoft Graph, OpenId permissions) and selects
    **Grant admin consent** first. Otherwise every Microsoft sign-in stops at a
    consent prompt once the setting is on. `offline_access` is an OpenID scope,
-   not a Graph data permission; leave Graph permissions absent.
+   not a Graph data permission. Leave delegated Graph data permissions absent.
 3. Set `membership_renewal = true`, validate the configuration and reload. The
    provider configuration generation advances, so Microsoft sign-ins already in
    progress must start again; existing evidence is unaffected.

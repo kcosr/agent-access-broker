@@ -1161,6 +1161,8 @@ pub struct MicrosoftOidcConfig {
     pub membership_renewal: bool,
     #[serde(default)]
     pub directory_enabled: bool,
+    #[serde(default = "default_directory_refresh_interval")]
+    pub directory_refresh_interval: String,
 }
 
 impl Default for MicrosoftOidcConfig {
@@ -1177,8 +1179,13 @@ impl Default for MicrosoftOidcConfig {
             external_membership_ttl: default_oidc_external_membership_ttl(),
             membership_renewal: false,
             directory_enabled: false,
+            directory_refresh_interval: "1h".to_owned(),
         }
     }
+}
+
+fn default_directory_refresh_interval() -> String {
+    "1h".to_string()
 }
 
 fn default_oidc_flow_ttl() -> String {
@@ -3067,6 +3074,11 @@ fn validate_browser_auth(config: &BrokerConfig, errors: &mut Vec<String>) {
 fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
     let microsoft = &config.browser_auth.oidc.microsoft;
     if microsoft.directory_enabled {
+        if !microsoft.enabled {
+            errors.push(
+                "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in".into(),
+            );
+        }
         errors
             .push("browser_auth.oidc.microsoft.directory_enabled is not available yet".to_string());
     }
@@ -3099,6 +3111,13 @@ fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
         );
     }
 
+    validate_bounded_ttl(
+        "browser_auth.oidc.microsoft.directory_refresh_interval",
+        &microsoft.directory_refresh_interval,
+        300,
+        86400,
+        errors,
+    );
     validate_oidc_public_origin(config, errors);
     validate_canonical_uuid(
         "browser_auth.oidc.microsoft.tenant_id",

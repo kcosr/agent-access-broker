@@ -248,6 +248,9 @@ struct AuthorizationGrant {
 
 #[derive(Default)]
 struct FakeProviderState {
+    graph_responses: std::collections::VecDeque<TokenEndpointResponse>,
+    graph_requests: Vec<String>,
+    app_tokens: usize,
     active_key_id: String,
     next_claims: Option<FakeTokenClaims>,
     grants: HashMap<String, AuthorizationGrant>,
@@ -723,6 +726,42 @@ impl<'c> AsyncHttpClient<'c> for FakeMicrosoftOidcProvider {
 }
 
 impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(
+                request.uri().authority().unwrap().as_str(),
+                "graph.microsoft.com"
+            );
+            assert_eq!(request.method(), Method::GET);
+            assert!(request.body().is_empty());
+            assert!(
+                request
+                    .headers()
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer fixture-graph-token")
+            );
+            if request.uri().query().is_some_and(|q| {
+                url::form_urlencoded::parse(q.as_bytes())
+                    .any(|(k, _)| k == "$count" || k == "$skiptoken")
+            }) {
+                assert_eq!(
+                    request.headers().get("ConsistencyLevel").unwrap(),
+                    "eventual"
+                );
+            }
+            let mut state = self.state.lock().unwrap();
+            state.graph_requests.push(request.uri().to_string());
+            state
+                .graph_responses
+                .pop_front()
+                .expect("unscripted Graph request")
+        })
+    }
+
     fn call<'a>(
         &'a self,
         request: HttpRequest,
@@ -745,6 +784,30 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
         request: HttpRequest,
     ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
         Box::pin(async move {
+            let form = url::form_urlencoded::parse(request.body())
+                .into_owned()
+                .collect::<BTreeMap<_, _>>();
+            if form.get("grant_type").map(String::as_str) == Some("client_credentials") {
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().host(), Some("login.microsoftonline.com"));
+                assert_eq!(
+                    form.get("scope").unwrap(),
+                    "https://graph.microsoft.com/.default"
+                );
+                assert!(
+                    form.get("client_secret")
+                        .is_some_and(|v| v == CLIENT_SECRET)
+                );
+                assert_eq!(form.get("client_id").unwrap(), CLIENT_ID);
+                self.state.lock().unwrap().app_tokens += 1;
+                return fake_response(
+                    200,
+                    None,
+                    FakeBody::Json(
+                        json!({"access_token":"fixture-graph-token","token_type":"Bearer","expires_in":3600}),
+                    ),
+                );
+            }
             self.state.lock().unwrap().refresh_arrivals += 1;
             loop {
                 let scripted = self.state.lock().unwrap().refresh_responses.pop_front();
@@ -1001,6 +1064,9 @@ fn json_response(value: Value) -> Result<HttpResponse, FakeProviderError> {
         .map_err(|_| FakeProviderError::ResponseConstructionFailed)
 }
 
+#[path = "microsoft_directory.rs"]
+mod directory_tests;
+
 struct OidcBrowserFixture {
     broker: TestBroker,
     config: BrokerConfig,
@@ -1107,6 +1173,7 @@ async fn oidc_browser_fixture_custom(
         Some(format!("file:{}", password_pepper_path.display()));
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {
         directory_enabled: false,
+        directory_refresh_interval: "1h".to_owned(),
         enabled: true,
         tenant_id: Some(TENANT_ID.to_string()),
         client_id: Some(CLIENT_ID.to_string()),

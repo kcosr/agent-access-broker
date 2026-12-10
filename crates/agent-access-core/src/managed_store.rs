@@ -37,6 +37,7 @@ pub use imported_resource_types::{
 mod local_identity;
 pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
+mod microsoft_directory;
 mod microsoft_enrollments;
 pub use microsoft_enrollments::*;
 pub(crate) mod oauth;
@@ -634,6 +635,12 @@ pub enum ManagedStoreError {
     OidcCallbackStale,
     #[error("OIDC login method conflicts with an existing binding")]
     OidcLoginMethodConflict,
+    #[error("Microsoft users must be picked by object ID")]
+    MicrosoftObjectIdRequired,
+    #[error("group membership is managed by Microsoft")]
+    GroupMembershipManagedByMicrosoft,
+    #[error("principal is blocked by Microsoft")]
+    PrincipalBlockedByMicrosoft,
     #[error("external group binding was not found")]
     ExternalGroupBindingNotFound,
     #[error("external group binding conflicts with an existing mapping")]
@@ -708,6 +715,11 @@ impl ManagedStoreError {
             Self::OidcFlowInvalid | Self::OidcCallbackStale => ReasonCode::OidcFlowInvalid,
             Self::OidcFlowExpired => ReasonCode::OidcFlowExpired,
             Self::OidcFlowCapacity => ReasonCode::OidcUnavailable,
+            Self::MicrosoftObjectIdRequired => ReasonCode::MicrosoftObjectIdRequired,
+            Self::GroupMembershipManagedByMicrosoft => {
+                ReasonCode::GroupMembershipManagedByMicrosoft
+            }
+            Self::PrincipalBlockedByMicrosoft => ReasonCode::PrincipalBlockedByMicrosoft,
             Self::OidcLoginMethodConflict => ReasonCode::OidcLoginMethodConflict,
             Self::ExternalGroupBindingConflict => ReasonCode::ExternalGroupBindingConflict,
             Self::ExternalGroupBindingNotFound => ReasonCode::ExternalGroupBindingNotFound,
@@ -855,6 +867,7 @@ pub struct ManagedStore {
     account_username_policy: Arc<Mutex<Arc<crate::AccountUsernamePolicy>>>,
     /// Refresh idle limits of the runtime generation this store handle serves.
     application_idle_ttls: Arc<BTreeMap<String, u64>>,
+    microsoft_directory: bool,
     local_password_work: Arc<LocalPasswordWork>,
     credential_material_proofs: Arc<Mutex<CredentialMaterialProofs>>,
     resolution_cuts: Arc<std::sync::RwLock<()>>,
@@ -963,6 +976,7 @@ impl ManagedStore {
             oauth_revocation: Arc::new(Mutex::new(None)),
             account_username_policy: Arc::default(),
             application_idle_ttls: Arc::default(),
+            microsoft_directory: false,
             schema_version,
             schema_checksum,
             latest_migration_checksum,

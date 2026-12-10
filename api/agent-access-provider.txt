@@ -1765,6 +1765,10 @@ pub agent_access_provider::ReasonCode::CredentialNotFound
 pub agent_access_provider::ReasonCode::CredentialNotProvisioned
 pub agent_access_provider::ReasonCode::CsrfInvalid
 pub agent_access_provider::ReasonCode::CursorSigningUnavailable
+pub agent_access_provider::ReasonCode::DirectoryNotSecurityGroup
+pub agent_access_provider::ReasonCode::DirectoryObjectNotFound
+pub agent_access_provider::ReasonCode::DirectoryTooLarge
+pub agent_access_provider::ReasonCode::DirectoryUnavailable
 pub agent_access_provider::ReasonCode::EncryptionKeyInvalid
 pub agent_access_provider::ReasonCode::EncryptionKeyMissing
 pub agent_access_provider::ReasonCode::ExecutionContextDenied
@@ -1791,6 +1795,7 @@ pub agent_access_provider::ReasonCode::GitPktLineMalformed
 pub agent_access_provider::ReasonCode::GitPrefixCapExceeded
 pub agent_access_provider::ReasonCode::GitRefDenied
 pub agent_access_provider::ReasonCode::GitServiceDenied
+pub agent_access_provider::ReasonCode::GroupMembershipManagedByMicrosoft
 pub agent_access_provider::ReasonCode::GroupNotFound
 pub agent_access_provider::ReasonCode::IdentityAssertionDenied
 pub agent_access_provider::ReasonCode::IdentityAssertionInvalid
@@ -1812,6 +1817,7 @@ pub agent_access_provider::ReasonCode::LookupFailed
 pub agent_access_provider::ReasonCode::ManagedStoreMigrationRequired
 pub agent_access_provider::ReasonCode::ManagedStoreUnavailable
 pub agent_access_provider::ReasonCode::ManagementDenied
+pub agent_access_provider::ReasonCode::MicrosoftObjectIdRequired
 pub agent_access_provider::ReasonCode::MutationVerificationFailed
 pub agent_access_provider::ReasonCode::OidcAdmissionDenied
 pub agent_access_provider::ReasonCode::OidcClientRejected
@@ -1830,6 +1836,7 @@ pub agent_access_provider::ReasonCode::PasswordChangeRequired
 pub agent_access_provider::ReasonCode::PolicyAuthorityUnavailable
 pub agent_access_provider::ReasonCode::PolicyGrantNotFound
 pub agent_access_provider::ReasonCode::PolicyValidationFailed
+pub agent_access_provider::ReasonCode::PrincipalBlockedByMicrosoft
 pub agent_access_provider::ReasonCode::PrincipalDisabled
 pub agent_access_provider::ReasonCode::PrincipalNotFound
 pub agent_access_provider::ReasonCode::PrincipalRequired

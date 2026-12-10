@@ -17,6 +17,7 @@ mod listener_tls;
 mod local_socket;
 mod mcp;
 mod membership_renewal;
+mod microsoft_directory;
 mod oauth_revocations;
 mod observability;
 mod oidc_id_token;
