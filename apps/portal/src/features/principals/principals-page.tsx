@@ -291,10 +291,7 @@ const openColumn = <T,>(href: (row: T) => string, id: (row: T) => string): DataC
 
 function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>[] {
   return [
-    {
-      ...statusColumn<PrincipalRecord>(),
-      extra: principal => principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null
-    },
+    statusColumn<PrincipalRecord>(),
     {
       key: "name",
       header: "Name",
@@ -302,7 +299,10 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
       sortable: true,
       truncate: true,
       minWidth: "16ch",
-      cell: (principal) => principalName(principal)
+      cell: (principal) => principal.microsoftBlockedAt ? <>
+        {principalName(principal)}
+        <span className="mt-1 block"><Badge tone="warning">Blocked by Microsoft</Badge></span>
+      </> : principalName(principal)
     },
     {
       key: "id",

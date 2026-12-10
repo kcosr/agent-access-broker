@@ -243,8 +243,8 @@ function OverviewTab(props: TabProps) {
               <Textarea className="flex-1" rows={3} value={description} onChange={(event) => setDescription(event.target.value)} disabled={!groupWritesEnabled} />
             </SettingsRow>
             <SettingsRow label="Microsoft enrollment" group alignTop>
-              {managedMembers ? <p>Automatic local enrollment is ignored for Microsoft-linked groups.</p> : null}
-              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || (Boolean(managedMembers) && !autoEnrollNewMicrosoftUsers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
+              <GroupEnrollmentCheckbox directory={Boolean(directory)} linked={Boolean(managedMembers)} checked={autoEnrollNewMicrosoftUsers}
+                onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || (Boolean(managedMembers) && !autoEnrollNewMicrosoftUsers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
             </SettingsRow>
             <FormError error={error} />
             <div className="wb-settings-actions">
@@ -436,12 +436,24 @@ function GrantsTab(props: TabProps) {
   );
 }
 
-const mappingErrors: Record<string, string> = {
-  directory_unavailable: "Could not reach the Microsoft directory. Try refreshing again.",
-  directory_object_not_found: "Microsoft could not find this group in the directory.",
-  directory_not_security_group: "This Microsoft group is not a security group.",
-  directory_too_large: "This group exceeds the 10,000-member refresh limit."
-};
+function mappingErrorMessage(binding: ExternalGroupBinding, admin: boolean) {
+  switch (binding.directoryError) {
+    case "directory_unavailable": {
+      const retry = binding.status !== "active" ? "Refreshes resume when this mapping is enabled."
+        : admin ? "It will retry automatically, or you can press Refresh now."
+        : "It will retry automatically.";
+      return `The last refresh could not reach Microsoft. ${retry}`;
+    }
+    case "directory_object_not_found":
+      return "Microsoft could not find this group during the last refresh. Check that the object ID matches a group in Entra.";
+    case "directory_not_security_group":
+      return "Microsoft reported that this group is not a security group. Check its type in Entra and link a security group.";
+    case "directory_too_large":
+      return "The last refresh exceeded the 10,000-member limit. Reduce the group’s membership in Entra or link a smaller security group.";
+    default:
+      return "The directory refresh failed.";
+  }
+}
 
 function MicrosoftTab(props: TabProps) {
   const { group } = props;
@@ -504,7 +516,7 @@ function MicrosoftTab(props: TabProps) {
   ) : null;
   return (
     <GroupFrame {...props} toolbar={toolbar}>
-      <div className="pt-header-banners">
+      <div className={directory ? "pt-header-banners pt-mapping-banners" : "pt-header-banners"}>
         <Banner tone={directory ? "info" : "warning"} slim actions={directory && admin && rows.some(binding => binding.status === "active") ? (
           <AdminButton pending={runner.isPending("refresh")} onClick={() => void runner.run("refresh", async () => {
             await groups.refreshDirectory(group.groupId);
@@ -527,6 +539,7 @@ function MicrosoftTab(props: TabProps) {
         ) : (
           <DataTable
             label="Microsoft group mappings"
+            className={directory ? "pt-directory-mappings" : undefined}
             rows={rows}
             rowId={(binding) => binding.bindingId}
             columns={[
@@ -547,7 +560,7 @@ function MicrosoftTab(props: TabProps) {
                     ? <>Last successful refresh <Time value={binding.directoryRefreshedAt} /></>
                     : "No successful refresh yet."}</span> : null}
                   {directory && binding.directoryError ? <span className="pt-error" title={binding.directoryError}>
-                    {mappingErrors[binding.directoryError] ?? "The directory refresh failed."}
+                    {mappingErrorMessage(binding, admin)}
                   </span> : null}
                 </div>
               },

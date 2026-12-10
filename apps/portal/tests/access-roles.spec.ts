@@ -196,7 +196,19 @@ for (const role of ["admin", "auditor"] as const) {
     const mapping = page.getByRole("row").filter({hasText:"Entra Readers"});
     await expect(mapping).toContainText("Last successful refresh");
     await expect(mapping.locator('time[datetime="2026-10-20T02:04:06.000Z"]')).toBeVisible();
-    await expect(mapping.getByTitle("directory_unavailable")).toHaveText("Could not reach the Microsoft directory. Try refreshing again.");
+    await expect(mapping.getByTitle("directory_unavailable")).toHaveText(role === "admin"
+      ? "The last refresh could not reach Microsoft. It will retry automatically, or you can press Refresh now."
+      : "The last refresh could not reach Microsoft. It will retry automatically.");
+    const banner = page.locator(".wb-banner").filter({hasText:"The directory refresh updates membership for enabled mappings."});
+    const table = page.getByRole("table", {name:"Microsoft group mappings"});
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({width,height:900});
+      const bannerBox = await banner.boundingBox();
+      const tableBox = await table.boundingBox();
+      expect(Math.abs(bannerBox!.x - tableBox!.x)).toBeLessThanOrEqual(1);
+      expect(Math.abs(bannerBox!.width - tableBox!.width)).toBeLessThanOrEqual(1);
+      for (const cell of await mapping.locator("th, td").all()) await expect(cell).toHaveCSS("vertical-align","top");
+    }
     const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
     const refresh = page.getByRole("button",{name:"Refresh now",exact:true});
     if(role==="admin"){
@@ -211,6 +223,7 @@ for (const role of ["admin", "auditor"] as const) {
       await page.goto(`${baseUrl}/ui/admin/groups/onboarding`);
       const autoEnroll = page.getByRole("checkbox",{name:"Automatically add new Microsoft users"});
       await expect(autoEnroll).toBeChecked();
+      await expect(autoEnroll).toHaveAccessibleDescription("Automatic local enrollment is ignored for Microsoft-linked groups.");
       await autoEnroll.uncheck();
       await expect(autoEnroll).toBeDisabled();
     }else{
@@ -814,7 +827,9 @@ test("directory search distinguishes a failure from an empty result and clears i
   const picker = page.getByRole("combobox",{name:"Microsoft user"});
   const failure = page.getByText("Could not search the Microsoft directory. Try again.",{exact:true});
   await picker.fill("offline");
-  await expect(page.locator(".wb-listbox").getByText("Could not search the Microsoft directory. Try again.")).toBeVisible();
+  const errorRow = page.getByRole("option", {name:"Could not search the Microsoft directory. Try again."});
+  await expect(errorRow).toBeDisabled();
+  await expect(errorRow.locator("svg")).toBeVisible();
   await expect(page.getByText("No matches",{exact:true})).toHaveCount(0);
   await picker.fill("a");
   await expect(failure).toHaveCount(0);
@@ -837,10 +852,10 @@ test("disabled mappings explain their refresh errors without offering Refresh no
     agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members:[],policyReferenceSections:[]
   })}));
   const errors = [
-    ["directory_unavailable", "Could not reach the Microsoft directory. Try refreshing again."],
-    ["directory_object_not_found", "Microsoft could not find this group in the directory."],
-    ["directory_not_security_group", "This Microsoft group is not a security group."],
-    ["directory_too_large", "This group exceeds the 10,000-member refresh limit."],
+    ["directory_unavailable", "The last refresh could not reach Microsoft. Refreshes resume when this mapping is enabled."],
+    ["directory_object_not_found", "Microsoft could not find this group during the last refresh. Check that the object ID matches a group in Entra."],
+    ["directory_not_security_group", "Microsoft reported that this group is not a security group. Check its type in Entra and link a security group."],
+    ["directory_too_large", "The last refresh exceeded the 10,000-member limit. Reduce the group’s membership in Entra or link a smaller security group."],
   ] as const;
   await page.route("**/external-group-bindings", route => route.fulfill({json:envelope(errors.map(([code],i) => ({
     bindingId:`binding-${i}`,groupId:"onboarding",externalGroupId:`group-${i}`,status:"disabled",directoryName:`Directory group ${i}`,
@@ -871,6 +886,20 @@ test("a user's groups show each membership source and omit linked groups from th
   await page.getByRole("combobox",{name:"Group",exact:true}).click();
   await expect(page.getByRole("option",{name:/available-group/})).toBeVisible();
   await expect(page.getByRole("option",{name:/linked-group/})).toHaveCount(0);
+  await page.getByRole("combobox",{name:"Group",exact:true}).press("Escape");
+
+  await page.route("**/v1/admin/principals/target/groups/source-2", route => {
+    memberships[2] = {...memberships[2]!, local:null, source:"microsoft"};
+    return route.fulfill({json:envelope({removed:true,effectiveMembershipRemains:true})});
+  });
+  const both = page.getByRole("row").filter({hasText:"source-2"});
+  await both.hover();
+  await both.getByRole("button",{name:"Remove source-2"}).click();
+  const confirm = page.getByRole("alertdialog", {name:"Remove group?"});
+  await expect(confirm).toContainText("Any current Microsoft membership in this group still applies.");
+  await confirm.getByRole("button",{name:"Remove group",exact:true}).click();
+  await expect(page.getByText("Local membership removed. Microsoft membership remains effective through its group mapping.")).toBeVisible();
+  await expect(both.getByText("Entra",{exact:true})).toBeVisible();
 });
 
 test("group creation prefills the directory name and a full picker page asks for more text", async ({page}) => {
@@ -882,6 +911,8 @@ test("group creation prefills the directory name and a full picker page asks for
   await page.goto(`${baseUrl}/ui/admin/principals?kind=groups`);
   await page.getByRole("button",{name:"Create group",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Create group"});
+  const enrollment = dialog.getByRole("checkbox", {name:"Automatically add new Microsoft users"});
+  await expect(enrollment).toHaveAccessibleDescription(/Local membership lasts until removed/);
   await expect(dialog.getByLabel("Display name")).toHaveValue("");
   await dialog.getByRole("combobox",{name:"Microsoft security group"}).fill("Fi");
   const prompt = page.getByRole("listbox").getByRole("option").last();
@@ -889,6 +920,9 @@ test("group creation prefills the directory name and a full picker page asks for
   await expect(prompt).toBeDisabled();
   await page.getByRole("option",{name:/Finance 12/}).click();
   await expect(dialog.getByLabel("Display name")).toHaveValue("Finance 12");
-  await expect(dialog.getByText("00000000-0000-0000-0000-000000000012", {exact:true})).toBeVisible();
+  const id = dialog.getByText("00000000-0000-0000-0000-000000000012", {exact:true});
+  await expect(id).toBeVisible();
+  await expect(id).toHaveCSS("font-family", /mono/i);
+  await expect(enrollment).toHaveAccessibleDescription("Automatic local enrollment is ignored for Microsoft-linked groups.");
   await expect(page.getByText("Showing 20 results. Type more to narrow the search.")).toHaveCount(0);
 });

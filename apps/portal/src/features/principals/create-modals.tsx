@@ -208,7 +208,8 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
           <Textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={3} />
         </Field>
         {groupWritesEnabled ? <Field label="Agent token issuance" hint="Disabled does not override another group’s permission. An explicit account setting wins."><TokenIssuanceControls group value={agentTokenIssuance} onChange={(value) => setAgentTokenIssuance(value as GroupAgentTokenIssuanceSetting)} registry={registry} /></Field> : <p className="pt-prose">Group token issuance is unavailable under {identityAuthority} identity authority.</p>}
-        <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || Boolean(objectId)} />
+        <GroupEnrollmentCheckbox directory={config?.microsoftDirectory?.enabled === true} linked={Boolean(objectId)}
+          checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || Boolean(objectId)} />
         <FormError error={error} />
       </div>
     </Modal>

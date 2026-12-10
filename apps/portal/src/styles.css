@@ -675,6 +675,14 @@
   max-width: var(--wb-list-max);
   padding: 12px var(--wb-pane-x) 0;
 }
+.pt-mapping-banners {
+  max-width: none;
+  /* The mappings table extends 10px beyond the pane's content on each side. */
+  padding-inline: calc(var(--wb-pane-x) - 10px);
+}
+.pt-directory-mappings tbody :is(td, th) {
+  vertical-align: top;
+}
 .wb-kv + .pt-prose,
 .pt-prose + .wb-kv {
   margin-top: 10px;

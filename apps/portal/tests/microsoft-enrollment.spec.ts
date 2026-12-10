@@ -345,6 +345,7 @@ test("directory profiles show their block and protect only the fields managed by
   await expect(signIn(page).getByRole("button", {name:"Cancel Microsoft enrollment",exact:true})).toBeEnabled();
   await expect(signIn(page).getByRole("button", {name:"Edit Microsoft enrollment",exact:true})).toHaveCount(0);
   await expect(signIn(page).getByRole("combobox", {name:"Microsoft user"})).toHaveCount(0);
+  await expect(signIn(page)).toContainText("The pending email is read-only.");
   const profile = page.getByRole("region", { name: "Profile", exact: true });
   await expect(profile.getByRole("textbox")).toHaveCount(1);
   await expect(profile.getByText("profile@example.test", { exact: true })).toBeVisible();
@@ -370,5 +371,17 @@ test("directory profiles show their block and protect only the fields managed by
   await page.goto(assets.baseUrl + "/ui/admin/principals");
   const blocked = page.getByRole("row").filter({hasText: "Prepared locally"});
   await expect(blocked.getByText("Disabled", {exact: true})).toBeVisible();
-  await expect(blocked.getByText("Blocked by Microsoft", {exact: true})).toBeVisible();
+  await expect(blocked.getByRole("rowheader").getByText("Blocked by Microsoft", {exact: true})).toBeVisible();
+});
+
+test("an unlinked user's profile help follows the directory switch", async ({page}) => {
+  const model = await fixture(page, false);
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  const profile = page.getByRole("region", {name:"Profile",exact:true});
+  await expect(profile).toContainText("Successful Microsoft sign-in refreshes this name");
+  model.directoryEnabled = true;
+  await page.reload();
+  await expect(profile).toContainText("Once this account is linked to Microsoft, the directory refresh keeps its name and email up to date.");
+  await expect(profile).not.toContainText("Successful Microsoft sign-in refreshes this name");
+  await expect(profile.getByRole("textbox")).toHaveCount(2);
 });

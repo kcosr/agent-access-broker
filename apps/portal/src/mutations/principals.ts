@@ -128,7 +128,7 @@ export function usePrincipalActions() {
       const removed = await attempt((current) => brokerApi.adminRemoveGroup(current, principalId, group));
       toast(
         removed.effectiveMembershipRemains
-          ? "Local membership removed. Microsoft membership remains effective until its displayed expiry."
+          ? "Local membership removed. Microsoft membership remains effective through its group mapping."
           : "Group removed",
         { tone: "success" }
       );
@@ -136,7 +136,7 @@ export function usePrincipalActions() {
     }
 
     function confirmRemoveGroup(principalId: string, group: string) {
-      confirm({ title: "Remove group?", body: `Remove ${principalId} from ${group}? Grants reached through it stop applying.`, confirmLabel: "Remove group", onConfirm: () => removeGroup(principalId, group) });
+      confirm({ title: "Remove group?", body: `Remove ${principalId}’s local membership in ${group}? Any current Microsoft membership in this group still applies.`, confirmLabel: "Remove group", onConfirm: () => removeGroup(principalId, group) });
     }
 
     async function resetPassword(principalId: string) {

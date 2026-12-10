@@ -15,10 +15,8 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
 }) {
   const { attempt } = useSession();
   const choices = useRef(new Map<string, DirectoryChoice>());
-  const [failed, setFailed] = useState(false);
   const [picked, setPicked] = useState<DirectoryChoice | null>(null);
   const loadOptions = useCallback(async (query: string, signal: AbortSignal) => {
-    setFailed(false);
     try {
       const { results } = await attempt(session => brokerApi.directorySearch(session, kind, query, signal));
       if (signal.aborted) return [];
@@ -34,8 +32,8 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
       }
       return options;
     } catch {
-      if (!signal.aborted) setFailed(true);
-      return [];
+      if (signal.aborted) return [];
+      return [{ value: "search-failed", label: "Could not search the Microsoft directory. Try again.", icon: "alert-circle", disabled: true } satisfies ComboOption];
     }
   }, [attempt, kind, allowOwner]);
   const detail = picked?.objectId === value ? picked.mail || picked.userPrincipalName || picked.objectId : null;
@@ -47,9 +45,10 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
         setPicked(choice);
         onChange(id ?? "", choice?.displayName ?? "");
       }}
-      emptyText={failed ? "Could not search the Microsoft directory. Try again." : "No matches"}
       minQuery={2} debounceMs={300} loadOptions={loadOptions} disabled={disabled} />
-    {detail && detail !== picked?.displayName ? <div className="mt-1 break-all wb-muted">{detail}</div> : null}
+    {detail && detail !== picked?.displayName ? <div className="mt-1 break-all wb-muted">
+      {detail === picked?.objectId ? <span className="wb-num">{detail}</span> : detail}
+    </div> : null}
   </div>;
 }
 

@@ -118,6 +118,12 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
   const directoryEnabled = useConfigStatus().data?.microsoftDirectory?.enabled === true;
   const directoryName = directoryEnabled && principal.signInMethods.microsoft !== "absent";
   const directoryEmail = directoryName || (directoryEnabled && Boolean(principal.microsoftEnrollment));
+  let nameHelp: string | undefined;
+  if (principal.kind === "user") {
+    if (!directoryEnabled) nameHelp = "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits.";
+    else if (directoryName) nameHelp = "Microsoft directory refresh updates this name.";
+    else nameHelp = "Once this account is linked to Microsoft, the directory refresh keeps its name and email up to date.";
+  }
   const dirty = (!directoryName && displayName !== (principal.displayName ?? "")) ||
     (!directoryEmail && email !== (principal.email ?? ""));
   return (
@@ -161,7 +167,7 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
         <SettingsRow label="Principal ID" help="The stable identifier; it cannot change.">
           <span className="wb-num">{principal.principalId}</span>
         </SettingsRow>
-        <SettingsRow label="Display name" help={directoryName ? "Microsoft directory refresh updates this name." : principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
+        <SettingsRow label="Display name" help={nameHelp}>
           {directoryName ? <span className="break-words">{principal.displayName || "—"}</span> :
             <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />}
         </SettingsRow>

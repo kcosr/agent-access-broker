@@ -59,7 +59,9 @@ export function MicrosoftEnrollmentControls({ principal }: { principal: Principa
         { label: "Prepared", value: <><Time value={enrollment.createdAt} format="datetime" /> by {enrollment.createdBy}</> },
         { label: "Updated", value: <><Time value={enrollment.updatedAt} format="datetime" /> by {enrollment.updatedBy}</> }
       ]} />
-      <p className="pt-prose">The first matching Microsoft sign-in uses this prepared account. Profile email changes do not change this reservation. Cancel enrollment before linking an Object ID.</p>
+      <p className="pt-prose">The first matching Microsoft sign-in uses this prepared account. {directory
+        ? "The pending email is read-only. Cancel enrollment before choosing a user from the Microsoft directory."
+        : "Profile email changes do not change this reservation. Cancel enrollment before linking an Object ID."}</p>
       {principal.status !== "active" ? <Banner tone="warning" slim>This account is disabled. Its email remains reserved, and Microsoft sign-in cannot bind it until the account is enabled.</Banner> : null}
       <AdminOnly><div className="flex flex-wrap gap-2">
         {!directory && <AdminButton disabled={!available} onClick={() => open({ action: "edit", enrollment })}>Edit Microsoft enrollment</AdminButton>}
