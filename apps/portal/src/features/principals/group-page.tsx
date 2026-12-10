@@ -306,7 +306,9 @@ function MembersTab(props: TabProps) {
       cell: (item) => (item.kind === "service_account" ? "Service account" : item.kind === "system" ? "System" : "User")
     },
     { key: "email", header: "Email", priority: 4, truncate: true, minWidth: "12ch", cell: (item) => item.email ?? "" },
-    { key: "source", header: "Source", cell: (item) => <MembershipSource membership={item.membership} directory={directory} /> },
+    ...(!directory || group.linked ? [
+      { key: "source", header: "Source", cell: (item: GroupMemberRecord) => <MembershipSource membership={item.membership} directory={directory} /> }
+    ] : []),
     {
       key: "added",
       header: "Added",
@@ -639,8 +641,12 @@ function MicrosoftTab(props: TabProps) {
             {key:"name",header:"Name",cell:row=>row.displayName},
             {key:"email",header:"Email",cell:row=>row.mail},
             {key:"status",header:"Microsoft account",cell:row=>row.accountEnabled ? "Enabled" : "Disabled"},
-            {key:"source",header:"Broker membership",cell:row=>!row.principalId ? "No Broker account" : memberSources.has(row.principalId)
-              ? <MembershipSource directory membership={memberSources.get(row.principalId)}/> : "Not in group"}
+            {key:"source",header:"Membership",cell:row=>{
+              if (!row.principalId) return "No Broker account";
+              const membership = memberSources.get(row.principalId);
+              if (!membership) return "Not in group";
+              return <Badge>{membership.source === "local" || membership.source === "local_and_microsoft" ? "Both" : "Entra"}</Badge>;
+            }}
           ]}/>
       </SettingsSection></List> : null}
     </GroupFrame>

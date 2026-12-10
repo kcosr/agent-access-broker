@@ -1358,6 +1358,86 @@ async fn microsoft_directory_discards_reads_across_mapping_disable_or_reenable()
 }
 
 #[tokio::test]
+async fn microsoft_directory_refresh_now_records_token_failure_for_every_active_mapping() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    add_mapping(&f, TENANT_ID);
+    let inactive = f
+        .store
+        .create_external_group_binding(ExternalGroupBindingCreateRequest {
+            group_id: TEAM.into(),
+            external_group_id: CLIENT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    f.store
+        .set_external_group_binding_enabled(&inactive.binding_id, false, "test")
+        .unwrap();
+    enable_directory_with_mappings(&f);
+    let before = f.store.directory_mappings(Some(TEAM), false).unwrap();
+    {
+        let mut fake = f.provider.state.lock().unwrap();
+        for _ in 0..2 {
+            fake.app_token_responses
+                .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+        }
+    }
+    let (status, body) = refresh(&f, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = f.store.directory_mappings(Some(TEAM), false).unwrap();
+    assert_eq!(body["result"], json!(after));
+    let failures: Vec<_> = after
+        .iter()
+        .filter(|row| row.status == "active")
+        .map(|row| json!({"bindingId":row.binding_id,"code":"directory_unavailable"}))
+        .collect();
+    assert_eq!(failures.len(), 2);
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(new.binding_id, old.binding_id);
+        if new.status == "active" {
+            assert!(new.read_seq > old.read_seq);
+            assert_eq!(
+                new.directory_error.as_deref(),
+                Some("directory_unavailable")
+            );
+        } else {
+            assert_eq!(new.read_seq, old.read_seq);
+            assert_eq!(new.directory_error, old.directory_error);
+        }
+    }
+    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    let refresh_record = audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["action"] == "admin.groups.directory_refresh")
+        .unwrap();
+    let target = &refresh_record["providerAudit"]["management"]["target"];
+    assert_eq!(target["mappingsRead"], 2);
+    assert_eq!(target["mappingsFailed"], 2);
+    assert_eq!(target["failures"], json!(failures));
+    assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+
+    // If Microsoft starts issuing tokens during the request, the successful
+    // mapping resumes independently of the one that still failed.
+    let active = f.store.directory_mappings(Some(TEAM), true).unwrap();
+    f.provider
+        .state
+        .lock()
+        .unwrap()
+        .app_token_responses
+        .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+    list(&f, &active[1].external_group_id, vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    let updated = f.store.directory_mappings(Some(TEAM), true).unwrap();
+    assert_eq!(
+        updated[0].directory_error.as_deref(),
+        Some("directory_unavailable")
+    );
+    assert!(updated[1].directory_error.is_none());
+    assert!(updated[1].directory_refreshed_at.is_some());
+}
+
+#[tokio::test]
 async fn microsoft_directory_token_failure_stops_later_reads_and_applies_completed_lists() {
     let f = oidc_browser_fixture(false).await;
     link_test_account(&f, "covered", USER_OBJECT_ID);
@@ -2106,6 +2186,67 @@ async fn microsoft_directory_post_binding_returns_the_failed_first_refresh() {
     let (status, listed) = get(&f, &admin, &path).await;
     assert!(status.is_success());
     assert!(listed["result"].as_array().unwrap().contains(created));
+}
+
+#[tokio::test]
+async fn microsoft_directory_link_refresh_records_token_failure_only_on_the_new_mapping() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    let existing = f
+        .store
+        .directory_mappings(Some(TEAM), true)
+        .unwrap()
+        .remove(0);
+    {
+        let mut fake = f.provider.state.lock().unwrap();
+        fake.app_token_responses.push_back(fake_response(
+            200,
+            None,
+            FakeBody::Json(
+                json!({"access_token":"fixture-graph-token","token_type":"Bearer","expires_in":30}),
+            ),
+        ));
+        fake.app_token_responses
+            .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+    }
+    queue(
+        &f,
+        200,
+        None,
+        json!({"id":TENANT_ID,"displayName":"Picked group","securityEnabled":true}),
+    );
+    let path = format!("/v1/admin/groups/{TEAM}/external-group-bindings");
+    let (status, response) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        &path,
+        Some(json!({"externalGroupId":TENANT_ID})),
+    )
+    .await;
+    assert!(status.is_success(), "{response}");
+    assert_eq!(
+        response["result"]["directoryError"],
+        "directory_unavailable"
+    );
+    let mappings = f.store.directory_mappings(Some(TEAM), true).unwrap();
+    let new = mappings
+        .iter()
+        .find(|m| m.external_group_id == TENANT_ID)
+        .unwrap();
+    assert!(new.read_seq > existing.read_seq);
+    assert_eq!(
+        new.directory_error.as_deref(),
+        Some("directory_unavailable")
+    );
+    let unchanged = mappings
+        .iter()
+        .find(|m| m.binding_id == existing.binding_id)
+        .unwrap();
+    assert_eq!(unchanged.read_seq, existing.read_seq);
+    assert_eq!(unchanged.directory_error, existing.directory_error);
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 1); // link verification only
 }
 
 #[tokio::test]

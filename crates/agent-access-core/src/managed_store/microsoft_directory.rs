@@ -13,8 +13,8 @@ impl ManagedStore {
         self.microsoft_directory
     }
 
-    /// Matches exact tenant-scoped identities. Only the picker supplies email
-    /// addresses, so an email reservation never supplies a member's principal.
+    /// For directory searches and member previews, prefer a tenant-scoped object
+    /// ID match, then a pending reservation in that tenant for the canonical email.
     pub fn directory_owners(
         &self,
         tenant: &str,

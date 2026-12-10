@@ -181,6 +181,9 @@ pub(crate) async fn read_mappings(
     only_binding: Option<String>,
 ) -> Result<MappingPass, ManagedStoreError> {
     let provider = provider(snapshot).ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+    // An interactive group refresh reports every active mapping it was asked to
+    // read. Only the tenant-wide timer stops on an application-token failure.
+    let timer = group.is_none();
     let mappings = snapshot
         .managed_store_call(move |store| {
             if let Some(id) = group.as_ref() {
@@ -223,7 +226,7 @@ pub(crate) async fn read_mappings(
         let result = match provider.group_members(&mapping.external_group_id).await {
             Ok((group, users)) => Ok((group.name(), users)),
             Err(error) => {
-                token_failed = error.endpoint == Endpoint::Token;
+                token_failed |= error.endpoint == Endpoint::Token;
                 tracing::warn!(event="microsoft_directory_refresh_failed",bindingId=%mapping.binding_id,
                     reasonCode=error.kind.reason().as_str(),httpStatus=error.status,"Could not refresh Microsoft group");
                 Err(error.kind)
@@ -235,7 +238,7 @@ pub(crate) async fn read_mappings(
             started,
             result,
         });
-        if token_failed {
+        if timer && token_failed {
             break;
         }
     }

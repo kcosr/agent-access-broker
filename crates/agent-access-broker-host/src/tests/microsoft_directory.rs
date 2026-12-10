@@ -423,6 +423,13 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         assert_eq!(get(&f, &admin, &members).await.0, expected);
     }
     let db = rusqlite::Connection::open(&f.config.managed_store.as_ref().unwrap().path).unwrap();
+    f.store
+        .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
+            principal_id: "admin".into(),
+            user_object_id: CLIENT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
     // Authentication records token use; the live read must leave every directory
     // and managed membership record intact, including identities without an account.
     let directory_tables = [
@@ -449,20 +456,21 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     };
     let before = directory_tables.map(snapshot);
     queue(&f, 200, None, group());
-    queue(&f, 200, None, json!({"value":[user()]}));
-    let (_, answer) = get(&f, &admin, &members).await;
+    let mut linked = user();
+    linked["id"] = json!(CLIENT_ID);
+    let mut unowned = user();
+    unowned["id"] = json!(OTHER_TENANT_ID);
+    unowned["mail"] = Value::Null;
+    queue(&f, 200, None, json!({"value":[user(),linked,unowned]}));
+    let (status, answer) = get(&f, &admin, &members).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(directory_tables.map(snapshot), before);
-    assert_eq!(answer["result"]["count"], 1);
+    assert_eq!(answer["result"]["count"], 3);
     assert_eq!(answer["result"]["members"][0]["accountEnabled"], true);
-    assert!(answer["result"]["members"][0]["principalId"].is_null());
-    f.store
-        .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
-            principal_id: "admin".into(),
-            user_object_id: USER_OBJECT_ID.into(),
-            actor: "test".into(),
-        })
-        .unwrap();
-    let ids = [(USER_OBJECT_ID.to_string(), None)];
+    assert_eq!(answer["result"]["members"][0]["principalId"], "auditor"); // pending email
+    assert_eq!(answer["result"]["members"][1]["principalId"], "admin"); // object ID wins
+    assert!(answer["result"]["members"][2]["principalId"].is_null()); // UPN alone is insufficient
+    let ids = [(CLIENT_ID.to_string(), Some("person@example.test".into()))];
     assert!(
         f.store
             .directory_owners(OTHER_TENANT_ID, &ids)
@@ -470,7 +478,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
             .is_empty()
     );
     assert_eq!(
-        f.store.directory_owners(TENANT_ID, &ids).unwrap()[USER_OBJECT_ID],
+        f.store.directory_owners(TENANT_ID, &ids).unwrap()[CLIENT_ID],
         "admin"
     );
     let audit = std::fs::read_to_string(&f.audit_path).unwrap();

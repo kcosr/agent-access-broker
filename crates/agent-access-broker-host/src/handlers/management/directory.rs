@@ -225,7 +225,7 @@ pub(crate) async fn members(
     };
     let ids = rows
         .iter()
-        .map(|user| (user.id.clone(), None))
+        .map(|user| (user.id.clone(), user.email()))
         .collect::<Vec<_>>();
     let tenant = provider.config().tenant_id().to_owned();
     let owners =
