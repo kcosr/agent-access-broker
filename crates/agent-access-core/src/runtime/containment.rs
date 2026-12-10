@@ -966,6 +966,103 @@ impl ContainmentPlan {
             || other_band == band && other.credential_mode != candidate.credential_mode
     }
 
+    /// Project collection coverage from effective boundaries. An absorbed grant
+    /// can still name a fully covered root beneath a restricted broad selector.
+    fn collection_coverage(&self) -> Vec<LocationCoverage> {
+        enum Source {
+            EffectiveGrant,
+            Token,
+            AuthoredGrant,
+        }
+
+        let contract = &self.scope.contract;
+        let site = &self.scope.site_origin;
+        let covers = |boundary: &ContainmentBoundary, root: &ContainmentBoundary| {
+            boundary.prove_covers(root, contract, site) == OfflineContainmentProof::Covered
+        };
+        let token_covers = |root: &ContainmentBoundary| {
+            self.token.as_ref().is_none_or(|token| covers(token, root))
+        };
+        let authored = candidate_containment_boundaries(&self.candidates).collect::<Vec<_>>();
+        let effective = collection_execution_boundaries(&self.scope, &authored);
+        let viable: Vec<_> = effective
+            .iter()
+            .filter(|b| self.intersects_token(b))
+            .collect();
+        if viable.is_empty() {
+            return Vec::new();
+        }
+        if let [boundary] = viable.as_slice()
+            && boundary.is_universe(contract, site)
+            && token_covers(boundary)
+            && let [selector] = boundary.included()
+        {
+            return vec![LocationCoverage {
+                resource_type: selector.resource_type().clone(),
+                selector: selector.selector().clone(),
+                restricted: false,
+                conditional: false,
+            }];
+        }
+
+        let sources = viable
+            .iter()
+            .map(|&b| (b, Source::EffectiveGrant))
+            .chain(self.token.iter().map(|b| (b, Source::Token)))
+            .chain(authored.iter().map(|&b| (b, Source::AuthoredGrant)));
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (boundary, source) in sources {
+            for selector in boundary.included() {
+                if seen.contains(selector) {
+                    continue;
+                }
+                let selected =
+                    ContainmentBoundary::new(vec![selector.clone()], boundary.excluded().to_vec());
+                if selected.prove_nonempty(contract, site) == OfflineContainmentProof::Empty {
+                    continue;
+                }
+                let possible = match source {
+                    Source::Token => viable.iter().any(|grant| {
+                        grant.prove_intersection(&selected, contract, site)
+                            != OfflineContainmentProof::Empty
+                    }),
+                    _ => self.intersects_token(&selected),
+                };
+                if !possible {
+                    continue;
+                }
+                let root = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
+                let own_grant_covers = !matches!(source, Source::Token)
+                    && (boundary.excluded().is_empty() || covers(boundary, &root));
+                let full = token_covers(&root)
+                    && (own_grant_covers || viable.iter().any(|grant| covers(grant, &root)));
+                if full || !matches!(source, Source::AuthoredGrant) {
+                    seen.insert(selector);
+                    rows.push((selector, root, full));
+                }
+            }
+        }
+        // Only unrestricted entries can make another entry redundant. Reuse
+        // the bounded coverage proof and its deterministic representative.
+        let full: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, root, full)| full.then_some(root))
+            .collect();
+        let retained = collection_execution_boundaries(&self.scope, &full);
+        let retained: BTreeSet<_> = retained.iter().flat_map(|root| root.included()).collect();
+        rows.into_iter()
+            .filter(|(selector, _, full)| !full || retained.contains(selector))
+            .map(|(selector, _, full)| LocationCoverage {
+                resource_type: selector.resource_type().clone(),
+                selector: selector.selector().clone(),
+                restricted: !full,
+                conditional: !full
+                    || matches!(selector.selector(), ResourceSelector::Subtree { .. }),
+            })
+            .collect()
+    }
+
     fn intersects_token(&self, boundary: &ContainmentBoundary) -> bool {
         self.token.as_ref().is_none_or(|token| {
             boundary.prove_intersection(token, &self.scope.contract, &self.scope.site_origin)
@@ -1183,43 +1280,36 @@ impl BrokerRuntime {
         else {
             return Vec::new();
         };
-        let available = |mode: &str| {
-            mode_available(mode) && self.containment_mode_available(identity, service, action, mode)
-        };
-        let effective;
-        let boundaries: Vec<_> = if plan.collection {
-            // The collection plan has already selected a single credential mode.
-            if !plan
-                .candidates
-                .first()
-                .is_some_and(|c| available(&c.credential_mode))
-            {
-                return Vec::new();
-            }
-            let authored = candidate_containment_boundaries(&plan.candidates).collect::<Vec<_>>();
-            effective = collection_execution_boundaries(&plan.scope, &authored);
-            effective
-                .iter()
-                .filter(|boundary| plan.intersects_token(boundary))
-                .map(|boundary| (boundary, false))
-                .collect()
-        } else {
-            plan.candidates
-                .iter()
-                .enumerate()
-                .filter(|(index, candidate)| {
-                    available(&candidate.credential_mode) && plan.possible(*index)
-                })
-                .map(|(index, _)| {
-                    let competitors =
-                        (0..plan.candidates.len()).any(|other| plan.competing(index, other));
-                    (plan.boundary(index), competitors)
-                })
-                .collect()
-        };
-
+        if plan.collection {
+            return if plan.candidates.first().is_some_and(|candidate| {
+                mode_available(&candidate.credential_mode)
+                    && self.containment_mode_available(
+                        identity,
+                        service,
+                        action,
+                        &candidate.credential_mode,
+                    )
+            }) {
+                plan.collection_coverage()
+            } else {
+                Vec::new()
+            };
+        }
         let mut result: Vec<LocationCoverage> = Vec::new();
-        for &(boundary, competitors) in &boundaries {
+        for (index, candidate) in plan.candidates.iter().enumerate() {
+            if !mode_available(&candidate.credential_mode)
+                || !self.containment_mode_available(
+                    identity,
+                    service,
+                    action,
+                    &candidate.credential_mode,
+                )
+                || !plan.possible(index)
+            {
+                continue;
+            }
+            let boundary = plan.boundary(index);
+            let competitors = (0..plan.candidates.len()).any(|other| plan.competing(index, other));
             for selector in boundary.included() {
                 let singleton = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
                 let selected_root =
@@ -1253,18 +1343,7 @@ impl BrokerRuntime {
                     restricted,
                     conditional,
                 };
-                if plan.collection {
-                    // Any viable grant can cover the selector. Each already carries
-                    // the independent token restriction in its flags.
-                    if let Some(existing) = result.iter_mut().find(|item| {
-                        item.resource_type == coverage.resource_type
-                            && item.selector == coverage.selector
-                    }) {
-                        existing.restricted &= restricted;
-                        existing.conditional &= conditional;
-                        continue;
-                    }
-                } else if result.contains(&coverage) {
+                if result.contains(&coverage) {
                     continue;
                 }
                 result.push(coverage);
@@ -1272,14 +1351,10 @@ impl BrokerRuntime {
         }
         if let Some(token) = &plan.token {
             for selector in token.included() {
-                let existing = result.iter_mut().find(|coverage| {
+                if result.iter().any(|coverage| {
                     coverage.resource_type == *selector.resource_type()
                         && coverage.selector == *selector.selector()
-                });
-                if existing
-                    .as_ref()
-                    .is_some_and(|coverage| !plan.collection || !coverage.restricted)
-                {
+                }) {
                     continue;
                 }
                 // This positive root is already known to the caller through
@@ -1293,41 +1368,31 @@ impl BrokerRuntime {
                 {
                     continue;
                 }
-                // A collection can report this whole root only if both the token
-                // and a contributing grant cover it, including their exclusions.
-                let covered = plan.collection && {
-                    let root = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
-                    token.prove_covers(&root, &plan.scope.contract, &plan.scope.site_origin)
-                        == OfflineContainmentProof::Covered
-                        && boundaries.iter().any(|(boundary, _)| {
-                            boundary.prove_covers(
-                                &root,
+                let possible = plan
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .any(|(index, candidate)| {
+                        mode_available(&candidate.credential_mode)
+                            && self.containment_mode_available(
+                                identity,
+                                service,
+                                action,
+                                &candidate.credential_mode,
+                            )
+                            && plan.possible(index)
+                            && plan.boundary(index).prove_intersection(
+                                &selected_root,
                                 &plan.scope.contract,
                                 &plan.scope.site_origin,
-                            ) == OfflineContainmentProof::Covered
-                        })
-                };
-                let conditional =
-                    !covered || matches!(selector.selector(), ResourceSelector::Subtree { .. });
-                if let Some(entry) = existing {
-                    entry.restricted = !covered;
-                    entry.conditional = conditional;
-                    continue;
-                }
-                if covered
-                    || boundaries.iter().any(|(boundary, _)| {
-                        boundary.prove_intersection(
-                            &selected_root,
-                            &plan.scope.contract,
-                            &plan.scope.site_origin,
-                        ) != OfflineContainmentProof::Empty
-                    })
-                {
+                            ) != OfflineContainmentProof::Empty
+                    });
+                if possible {
                     result.push(LocationCoverage {
                         resource_type: selector.resource_type().clone(),
                         selector: selector.selector().clone(),
-                        restricted: !covered,
-                        conditional,
+                        restricted: true,
+                        conditional: true,
                     });
                 }
             }

@@ -1432,6 +1432,68 @@ fn collection_discovery_reports_one_all_selector_with_effective_token_restrictio
 }
 
 #[test]
+fn collection_discovery_keeps_full_narrow_coverage_under_restricted_broad_roots() {
+    let eng = ResourceSelector::Exact {
+        value: "ENG".into(),
+    };
+    for (narrow, broad, excluded, kind, narrow_selector, broad_selector) in [
+        (
+            "eng",
+            "all",
+            "other-area",
+            area_type(),
+            eng,
+            ResourceSelector::All,
+        ),
+        (
+            "document-one",
+            "document-subtree",
+            "document-two",
+            content_type(),
+            exact("document", 1),
+            subtree("document", 1),
+        ),
+    ] {
+        let (mut config, _) = fixture();
+        config.policy.resource_groups.push(ResourceGroupDefinition {
+            id: "broad".into(),
+            name: "Broad grant with an exclusion".into(),
+            included_resource_ids: vec![broad.into()],
+            excluded_resource_ids: vec![excluded.into()],
+        });
+        let mut broad_grant = grant("group:agents", "search", "per_user", 0, &[]);
+        broad_grant.resources = selection(&[], &["broad"]);
+        config.policy.grants = vec![
+            grant("user:person", "search", "per_user", 0, &[narrow]),
+            broad_grant,
+        ];
+        let runtime = BrokerRuntime::new(config).unwrap();
+        let coverage = runtime.containment_coverage(
+            &runtime.policy_snapshot(),
+            &identity(),
+            &context(),
+            SERVICE,
+            "search",
+            None,
+            |_| true,
+        );
+        assert_eq!(coverage.len(), 2, "broad root {broad}");
+        assert!(coverage.contains(&LocationCoverage {
+            resource_type: kind.clone(),
+            selector: broad_selector,
+            restricted: true,
+            conditional: true,
+        }));
+        assert!(coverage.contains(&LocationCoverage {
+            resource_type: kind,
+            selector: narrow_selector,
+            restricted: false,
+            conditional: false,
+        }));
+    }
+}
+
+#[test]
 fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {
