@@ -79,6 +79,7 @@ pub(crate) struct ReloadableState {
     pub(crate) audit_registry: Arc<AuditRuntimeRegistry>,
     pub(crate) last_reload_attempt: Mutex<Option<ReloadAttemptSummary>>,
     /// The OAuth revocation worker, while serving.
+    pub(crate) directory_refresh: crate::directory_refresh::DirectoryWorker,
     pub(crate) oauth_revocations: crate::oauth_revocations::RevocationWorkerSlot,
     /// Microsoft membership renewal flights, the provider throttle and their
     /// tracked tasks; every generation shares them.
@@ -860,6 +861,7 @@ impl ReloadableState {
             shutdown_timeout,
             audit_registry,
             last_reload_attempt: Mutex::new(None),
+            directory_refresh: Default::default(),
             oauth_revocations: Default::default(),
             membership_renewals: Arc::new(crate::membership_renewal::MembershipRenewals::new()),
             #[cfg(test)]

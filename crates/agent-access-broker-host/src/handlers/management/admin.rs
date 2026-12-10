@@ -887,10 +887,22 @@ pub(crate) async fn admin_principals_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| store.list_principals()).await {
-        Ok(principals) => {
-            management_success_response(&context, operation, None, json!(principals)).await
-        }
+    match management_store_call(&context, |store| {
+        let blocked = store.microsoft_blocked_principals()?;
+        let rows = store
+            .list_principals()?
+            .into_iter()
+            .map(|principal| {
+                let mut row = json!(principal);
+                row["microsoftBlockedAt"] = json!(blocked.get(&principal.principal_id));
+                row
+            })
+            .collect::<Vec<_>>();
+        Ok(rows)
+    })
+    .await
+    {
+        Ok(rows) => management_success_response(&context, operation, None, rows).await,
         Err(error) => management_store_error_response(&context, operation, None, error).await,
     }
 }
@@ -1913,6 +1925,7 @@ pub(crate) async fn admin_principals_get(
             store.access_key_account_problem(&principal_for_store)?,
         );
         Ok((
+            store.microsoft_blocked_at(&principal_for_store)?,
             principal,
             membership,
             policy_grants,
@@ -1922,7 +1935,14 @@ pub(crate) async fn admin_principals_get(
     })
     .await
     {
-        Ok((principal, membership, policy_grants, issuance_policy, access_key_facts)) => {
+        Ok((
+            blocked_at,
+            principal,
+            membership,
+            policy_grants,
+            issuance_policy,
+            access_key_facts,
+        )) => {
             let subject = principal_subject(&principal.principal_id);
             let active_policy_group_subjects = membership
                 .policy_groups
@@ -1964,6 +1984,7 @@ pub(crate) async fn admin_principals_get(
                 sections,
             );
             let mut detail = json!(detail);
+            detail["microsoftBlockedAt"] = json!(blocked_at);
             detail["agentTokenIssuancePolicy"] = json!(issuance_policy);
             detail["accessKeyTypes"] = json!(access_key_facts.0);
             detail["accessKeyTypePolicy"] = json!(access_key_facts.1);

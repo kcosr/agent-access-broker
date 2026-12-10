@@ -746,6 +746,12 @@ The caller catalog, OpenAPI and send schema omit the routes while it is disabled
 | `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. |
 | `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and the exact identity's `principalId` if linked. |
 
+The administrator principal list and detail include `microsoftBlockedAt`, a timestamp
+or null. While directory integration is enabled, a profile PATCH returns
+`input_invalid` for a linked account’s display name or email or a pending
+account’s email. Enabling a blocked account returns HTTP 409
+`principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of mappings reporting a directory error in `microsoftDirectory.failingMappings`.
+
 Searches accept 2–100 characters. A GUID identifies one object exactly. Successful
 searches and member reads write one audit record without the query or any results.
 A malformed page or missing enabled state fails the complete read.

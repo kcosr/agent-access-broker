@@ -1061,6 +1061,20 @@ a username, set its mode to manual. Microsoft sign-in preserves that setting. Th
 the person how many personal keys need replacement. Failed or superseded
 callbacks and membership renewal preserve the profile.
 
+With directory integration enabled, the timer updates linked accounts’ names and
+email from Microsoft. Name and email are read-only on a linked account, and a
+pending account’s profile email is read-only. An existing account’s sign-in
+preserves both fields. A usable changed directory email renames a username that
+follows email and ends its old keys. Manual usernames stay as assigned.
+
+**Blocked by Microsoft** marks a disabled or missing directory user. This has the
+same effect as disabling the account locally. An enabled response to a later
+user-by-ID read lifts Microsoft's block. A separate administrator disable still
+holds. Enabling a blocked account while the switch is on returns
+`principal_blocked_by_microsoft`. With the switch off, an administrator may enable
+it and clear the block. Unlinking clears the Microsoft markers and keeps the
+current account status.
+
 To give newly created Microsoft users a local baseline membership, enable
 **Automatically add new Microsoft users** on each desired group's **Overview**
 or when creating the group. Any number of groups can be selected. The CLI

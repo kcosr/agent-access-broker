@@ -7,6 +7,7 @@ mod application;
 mod bounded_json;
 mod build_status;
 mod composition;
+mod directory_refresh;
 mod handlers;
 mod http_server;
 mod identity;

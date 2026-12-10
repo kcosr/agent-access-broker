@@ -38,6 +38,7 @@ mod local_identity;
 pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
 mod microsoft_directory;
+pub use microsoft_directory::{MicrosoftDirectoryAccount, MicrosoftDirectoryAccountChange};
 mod microsoft_enrollments;
 pub use microsoft_enrollments::*;
 pub(crate) mod oauth;
@@ -2202,57 +2203,29 @@ impl ManagedStore {
         principal_id: &str,
         enabled: bool,
     ) -> Result<PrincipalRecord, ManagedStoreError> {
-        validate_principal_id(principal_id)?;
-        let now = now_string();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        principal_by_id(&tx, principal_id)?;
-        if !enabled
-            && principal_is_active_admin(&tx, principal_id)?
-            && active_admin_principal_count(&tx)? <= 1
-        {
-            return Err(input_invalid("last active admin cannot be disabled"));
-        }
-        let changed = if enabled {
-            tx.execute(
-                "UPDATE principals
-                 SET status = 'active', updated_at = ?2, disabled_at = NULL
-                 WHERE principal_id = ?1",
-                params![principal_id, now],
-            )
-        } else {
-            tx.execute(
-                "UPDATE principals
-                 SET status = 'disabled', updated_at = ?2, disabled_at = ?2
-                 WHERE principal_id = ?1",
-                params![principal_id, now],
-            )
-        }
+        self.patch_principal(PrincipalPatchRequest {
+            principal_id: principal_id.into(),
+            display_name: None,
+            email: None,
+            status: Some(if enabled { "active" } else { "disabled" }.into()),
+        })
+    }
+
+    fn disable_principal_tx(
+        &self,
+        tx: &Connection,
+        id: &str,
+        now: &str,
+        microsoft: bool,
+    ) -> Result<usize, ManagedStoreError> {
+        tx.execute(
+            "UPDATE principals SET status='disabled', disabled_at=?2, updated_at=?2,
+                   microsoft_lifts_disable=?3 WHERE principal_id=?1",
+            params![id, now, microsoft],
+        )
         .map_err(sql_unavailable)?;
-        if changed == 0 {
-            return Err(ManagedStoreError::PrincipalNotFound);
-        }
-        // Disablement ends the owner's OAuth connections and keeps their
-        // families for remote revocation in this transaction. It also deletes
-        // the stored Microsoft refresh tokens; re-enabling needs a sign-in.
-        let kept = if enabled {
-            0
-        } else {
-            oidc_membership_renewal::delete_for_principal(&tx, principal_id)?;
-            oauth_revocation::end_owner_slots(
-                &tx,
-                self.oauth_revocation_capture().as_ref(),
-                principal_id,
-            )?
-        };
-        let principal = principal_by_id(&tx, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        if kept > 0 {
-            crate::oauth::revocation::wake();
-        }
-        Ok(principal)
+        oidc_membership_renewal::delete_for_principal(tx, id)?;
+        oauth_revocation::end_owner_slots(tx, self.oauth_revocation_capture().as_ref(), id)
     }
 
     pub fn patch_principal(
@@ -2289,6 +2262,14 @@ impl ManagedStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
         let before = principal_by_id(&tx, &request.principal_id)?;
+        if self.microsoft_directory {
+            let linked = before.sign_in_methods.microsoft != SignInMethodStatus::Absent;
+            if (linked && request.display_name.is_some())
+                || ((linked || before.microsoft_enrollment.is_some()) && request.email.is_some())
+            {
+                return Err(input_invalid("Microsoft manages this profile field"));
+            }
+        }
         let mut account_username_change = None;
         if request.status.as_deref() == Some("disabled")
             && principal_is_active_admin(&tx, &request.principal_id)?
@@ -2322,36 +2303,25 @@ impl ManagedStore {
                 )?;
             }
         }
-        if let Some(status) = &request.status {
-            if status == "active" {
+        let kept = match request.status.as_deref() {
+            Some("active") => {
+                if self.microsoft_directory
+                    && microsoft_directory::blocked_at(&tx, &request.principal_id)?.is_some()
+                {
+                    return Err(ManagedStoreError::PrincipalBlockedByMicrosoft);
+                }
                 tx.execute(
-                    "UPDATE principals
-                     SET status = 'active', updated_at = ?2, disabled_at = NULL
-                     WHERE principal_id = ?1",
+                    "UPDATE principals SET status='active', updated_at=?2, disabled_at=NULL,
+                    microsoft_blocked_at=NULL, microsoft_lifts_disable=0 WHERE principal_id=?1",
                     params![request.principal_id, now_string()],
                 )
-            } else {
-                tx.execute(
-                    "UPDATE principals
-                     SET status = 'disabled', updated_at = ?2, disabled_at = ?2
-                     WHERE principal_id = ?1",
-                    params![request.principal_id, now_string()],
-                )
+                .map_err(sql_unavailable)?;
+                0
             }
-            .map_err(sql_unavailable)?;
-        }
-        // Disablement ends the owner's OAuth connections and keeps their
-        // families for remote revocation in this transaction. It also deletes
-        // the stored Microsoft refresh tokens; re-enabling needs a sign-in.
-        let kept = if request.status.as_deref() == Some("disabled") {
-            oidc_membership_renewal::delete_for_principal(&tx, &request.principal_id)?;
-            oauth_revocation::end_owner_slots(
-                &tx,
-                self.oauth_revocation_capture().as_ref(),
-                &request.principal_id,
-            )?
-        } else {
-            0
+            Some("disabled") => {
+                self.disable_principal_tx(&tx, &request.principal_id, &now_string(), false)?
+            }
+            _ => 0,
         };
         let principal = principal_by_id(&tx, &request.principal_id)?;
         tx.commit().map_err(sql_unavailable)?;
@@ -3515,6 +3485,12 @@ impl ManagedStore {
             params![method.login_method_id],
         )
         .map_err(sql_unavailable)?;
+        tx.execute(
+            "UPDATE principals SET microsoft_blocked_at=NULL, microsoft_lifts_disable=0
+            WHERE principal_id=?1 AND microsoft_blocked_at IS NOT NULL",
+            [principal_id],
+        )
+        .map_err(sql_unavailable)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(())
     }
@@ -3617,6 +3593,7 @@ impl ManagedStore {
             });
         }
         let mut method = oidc_login_method_for_subject(&tx, &request.external_subject)?;
+        let existing_directory_account = self.microsoft_directory && method.is_some();
         if let Some(existing) = method.as_ref() {
             let principal = principal_by_id_without_groups(&tx, &existing.principal_id)?;
             if principal.kind != "user" {
@@ -3734,7 +3711,8 @@ impl ManagedStore {
             method = Some(login_method_by_id(&tx, &login_method_id)?);
         }
         let method = method.expect("OIDC method resolved or created");
-        let email_updated = !jit_created
+        let email_updated = !existing_directory_account
+            && !jit_created
             && microsoft_enrollments::refresh_email(
                 &tx,
                 &method.principal_id,
@@ -3757,7 +3735,8 @@ impl ManagedStore {
                 &account_username_policy,
                 &method.principal_id,
             )?);
-        let display_name_updated = !jit_created
+        let display_name_updated = !existing_directory_account
+            && !jit_created
             && microsoft_enrollments::refresh_display_name(
                 &tx,
                 &method.principal_id,

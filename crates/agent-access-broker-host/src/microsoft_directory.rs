@@ -285,6 +285,12 @@ fn found<T>(result: Result<T>) -> Result<Vec<T>> {
 }
 
 impl MicrosoftOidcProviderRuntime {
+    pub(crate) async fn directory_user(&self, id: &str) -> ReadResult<User> {
+        let mut read = Read::new(self);
+        let result = read.one_user(id).await;
+        read.finish("user_by_id", result)
+    }
+
     pub(crate) async fn search_users(&self, q: &str) -> ReadResult<Vec<User>> {
         let mut read = Read::new(self);
         let result = async {

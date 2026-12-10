@@ -163,6 +163,7 @@ function PrincipalFrame({
           <Badge tone={active ? "success" : "muted"} variant="dot">
             {principal.status}
           </Badge>
+          {principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           <span className="wb-num">{principal.principalId}</span>
           {principal.email ? (

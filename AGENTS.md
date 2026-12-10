@@ -362,7 +362,15 @@ access and identity inventory. Fence administrative edits/cancellation with the
 enrollment ID/revision and provider changes; include pending rows in the tenant
 change guard. Paused reconciled providers permit preparation.
 
-Microsoft sign-in refreshes the sanitized display name and token email, keeping each
+With directory integration on, the startup and interval worker reads Microsoft-linked
+accounts by tenant and object ID. Snapshot, provider generation, login method and
+method creation time fence every write. Only an authoritative by-ID response
+updates the profile or blocks and lifts an account. Use the administrator’s disable
+transaction and preserve an independent local disable. A block can disable the
+last administrator. Startup and reload accept that state and identify Management
+bootstrap for recovery. Existing-account sign-in preserves name and email.
+
+With the directory switch off, Microsoft sign-in refreshes the sanitized display name and token email, keeping each
 when its claim is unusable. On group overage, admit established or email-prepared
 users with zero Microsoft contributions, delete their renewal row, and refuse JIT.
 Malformed claims still refuse sign-in. Add missing active auto-enrollment groups once while the
@@ -1067,7 +1075,7 @@ modes on the account (`principals.account_username_mode`): `from_email`, the
 default, follows the profile email; `manual` holds what an administrator
 set, and no value means no name. The name is stored, never computed at
 lookup, and the store keeps it in step in the transaction that changes an
-input: account creation; a Microsoft sign-in or administrator change of the email (a
+input: account creation; an off-mode Microsoft sign-in, directory refresh, or administrator change of the email (a
 `from_email` person is renamed: the old name released and the derived one
 allocated, or none) or of the mode (to manual keeps the name held; from
 manual to `from_email` derives at once, while a request for the mode the

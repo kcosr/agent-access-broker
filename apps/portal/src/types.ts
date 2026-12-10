@@ -430,6 +430,8 @@ export type MicrosoftEnrollment = {
 };
 
 export type PrincipalRecord = {
+  /** Present on administration list and detail responses. */
+  microsoftBlockedAt?: string | null;
   microsoftEnrollment: MicrosoftEnrollment | null;
   signInMethods: SignInMethods;
   principalId: string;
@@ -667,6 +669,7 @@ export type ConfigReloadAttempt = {
 };
 
 export type ConfigStatusResult = {
+  microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
   generation: number;
   configHash: string;

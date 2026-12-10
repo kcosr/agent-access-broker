@@ -113,7 +113,11 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
     setDisplayName(principal.displayName ?? "");
     setEmail(principal.email ?? "");
   }, [principal.principalId, principal.displayName, principal.email]);
-  const dirty = displayName !== (principal.displayName ?? "") || email !== (principal.email ?? "");
+  const directoryEnabled = useConfigStatus().data?.microsoftDirectory?.enabled === true;
+  const directoryName = directoryEnabled && principal.signInMethods.microsoft !== "absent";
+  const directoryEmail = directoryName || (directoryEnabled && Boolean(principal.microsoftEnrollment));
+  const dirty = (!directoryName && displayName !== (principal.displayName ?? "")) ||
+    (!directoryEmail && email !== (principal.email ?? ""));
   return (
     <SettingsSection title="Profile">
       <AdminForm
@@ -124,7 +128,7 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
             setPending(true);
             setError(null);
             try {
-              const saved = await principals.patch(principal.principalId, { displayName: displayName || null, email: email || null });
+              const saved = await principals.patch(principal.principalId, { ...(directoryName ? {} : { displayName: displayName || null }), ...(directoryEmail ? {} : { email: email || null }) });
               // Every save replaces the notice: what the server says this save did to the
               // username when a name was involved, and no notice when there is nothing to report.
               const change = saved.accountUsernameChange;
@@ -155,11 +159,11 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
         <SettingsRow label="Principal ID" help="The stable identifier; it cannot change.">
           <span className="wb-num">{principal.principalId}</span>
         </SettingsRow>
-        <SettingsRow label="Display name" help={principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
-          <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />
+        <SettingsRow label="Display name" help={directoryName ? "Microsoft directory refresh updates this name." : principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
+          <Input readOnly={directoryName} value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />
         </SettingsRow>
-        <SettingsRow label="Email" help={principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
-          <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />
+        <SettingsRow label="Email" help={directoryEmail ? "Microsoft manages this account’s email." : principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
+          <Input readOnly={directoryEmail} type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />
         </SettingsRow>
         <SettingsRow label="History">
           <KeyValue

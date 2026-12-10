@@ -20,7 +20,7 @@ async function fixture(page: Page, pending = true) {
     groups: [], groupMemberships: [], activePolicyGroupSubjects: [], policyReferenceSections: [], signInMethods: { localPassword: "absent", microsoft: "absent" }, ...stamp
   };
   const model = {
-    principal, role: "admin", available: true, microsoftEnabled: false, linked: false, conflict: false, rejectCreate: false, rejectGroup: false, retryGroup: false,
+    principal, role: "admin", available: true, directoryEnabled: false, microsoftEnabled: false, linked: false, conflict: false, rejectCreate: false, rejectGroup: false, retryGroup: false,
     writes: [] as { path: string; method: string; body: Record<string, unknown>; query?: Record<string, string> }[], errors: [] as string[]
   };
   page.on("pageerror", (error) => model.errors.push(error.message));
@@ -55,7 +55,7 @@ async function fixture(page: Page, pending = true) {
       authenticated: true, principal: "admin", role: model.role, selfServiceEnabled: false, csrfHeader: "x-csrf-token", csrfToken: "fixture",
       loginOptions: { localPassword: { enabled: true }, microsoft: { enabled: model.microsoftEnabled, available: model.microsoftEnabled } }
     };
-    else if (path === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture", microsoftEnrollment: { available: model.available, tenantId: reservation().tenantId } };
+    else if (path === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture", microsoftDirectory: { enabled: model.directoryEnabled }, microsoftEnrollment: { available: model.available, tenantId: reservation().tenantId } };
     else if (path === "/v1/admin/principals") {
       if (write) {
         principal.principalId = body.microsoftEnrollment ? returnedId : body.principalId as string;
@@ -336,4 +336,25 @@ test("portal entry shows a released username until the caller's affected keys ar
   notice = null;
   await page.reload();
   await expect(page.getByText("Your account username changed")).toHaveCount(0);
+});
+
+test("directory profiles show their block and protect only the fields managed by Microsoft", async ({ page }) => {
+  const model = await fixture(page);
+  model.directoryEnabled = true;
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  const profile = page.getByRole("region", { name: "Profile", exact: true });
+  const [name, email] = [profile.getByRole("textbox").nth(0), profile.getByRole("textbox").nth(1)];
+  await expect(email).not.toBeEditable();
+  await name.fill("Prepared locally");
+  await profile.getByRole("button", { name: "Save profile" }).click();
+  await expect.poll(() => model.writes.map(w => w.body)).toContainEqual({displayName: "Prepared locally"});
+  model.principal.microsoftEnrollment = null;
+  model.linked = true;
+  model.principal.signInMethods.microsoft = "active";
+  model.principal.microsoftBlockedAt = stamp.updatedAt;
+  model.principal.status = "disabled";
+  await page.reload();
+  await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
+  await expect(name).not.toBeEditable();
+  await expect(email).not.toBeEditable();
 });

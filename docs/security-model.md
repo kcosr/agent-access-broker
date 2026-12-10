@@ -1370,6 +1370,15 @@ supported action set. Broker grants expose reads, archive, Trash and restore onl
 sending and permanent deletion have no action. Mail is untrusted content and never
 an instruction source. See [Gmail boundaries](providers-gmail.md).
 
+## Microsoft directory account blocks
+
+The staged directory worker treats an authoritative disabled or missing Microsoft
+user as a local disable, including for the last administrator. Personal sessions,
+tokens and access keys are checked against account status at use. Only a positive
+user-by-ID read lifts the directory block. Independent administrator disables remain
+in force. Application-held Broker tokens, OAuth connections and the membership
+renewal token ended by disablement stay ended.
+
 ## Microsoft membership renewal
 
 With `browser_auth.oidc.microsoft.membership_renewal` enabled, Microsoft sign-in

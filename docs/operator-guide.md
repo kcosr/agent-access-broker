@@ -1424,6 +1424,11 @@ Microsoft-membership expiry checks still apply.
 
 ## Management bootstrap
 
+If the Microsoft directory worker disables the last active administrator, the Broker
+continues serving. The warning and account-update audit identify this recovery
+procedure. Use the temporary classless identity below to create a local administrator.
+A linked account remains blocked while the directory reports it disabled or missing.
+
 Initial managed administration should normally use
 `[management.initial_admin].mode = "create_if_empty"` and the browser portal.
 When using classless static TOML recovery instead, bootstrap is a bounded

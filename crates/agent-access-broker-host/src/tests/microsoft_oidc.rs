@@ -1083,6 +1083,7 @@ fn json_response(value: Value) -> Result<HttpResponse, FakeProviderError> {
 
 #[path = "microsoft_directory.rs"]
 mod directory_tests;
+pub(super) use directory_tests::block_and_lift_directory_owner;
 
 struct OidcBrowserFixture {
     broker: TestBroker,

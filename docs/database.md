@@ -607,6 +607,11 @@ is evaluated from the current email, mode and configuration when the
 account is read. The profile email only names the account it is stored
 on; no lookup by email finds or merges accounts.
 
+`principals.microsoft_blocked_at` records when a directory read blocked a linked
+account. `microsoft_lifts_disable` records that this block disabled an active
+account. An administrator's disable clears this flag. A lift only reactivates
+the account when the flag is still set.
+
 Since migration 045, releasing an account username writes the released name to
 `principals.previous_account_username`. It is null until the first release
 after upgrade. `/v1/me` reads it for `accountUsernameNotice` when the person

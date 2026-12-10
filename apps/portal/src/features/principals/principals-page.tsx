@@ -423,6 +423,7 @@ function PrincipalDrawer({ principal, onClose, returnFocus }: { principal: Princ
         <>
           <StatePill tone={principal.status === "active" ? "success" : "neutral"}>{principal.status}</StatePill>
           {<Badge tone={principal.role === "admin" ? "info" : "neutral"}>{ROLE_LABELS[principal.role]}</Badge>}
+          {principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           {principal.email ? <span>{principal.email}</span> : null}
         </>

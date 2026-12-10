@@ -325,6 +325,12 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Microsoft directory account refresh is staged behind configuration validation.**
+  A worker refreshes linked profiles and applies or lifts directory blocks using
+  the existing account disable rules. The account page identifies Microsoft blocks.
+  [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
+  ([#156](https://github.com/kcosr/agent-access-broker/pull/156))
+
 - **Microsoft directory read support is staged behind configuration validation.**
   The administrator user and security-group searches and live nested-member list
   use app-only Graph reads. The directory switch stays disabled in deployments.

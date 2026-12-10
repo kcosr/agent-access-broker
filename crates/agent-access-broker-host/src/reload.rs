@@ -522,20 +522,32 @@ pub(crate) async fn admin_config_status(
         Err(response) => return *response,
     };
     let mut result = state.reloadable.status_result(&context.snapshot);
-    let provider = if context.snapshot.runtime.config().identity.authority == "managed"
+    let (provider, failing_mappings) = if context.snapshot.runtime.config().identity.authority
+        == "managed"
         && context.snapshot.runtime.managed_store().is_some()
     {
         // Enrollment preparation is optional status metadata. A failed read must
         // not hide the active configuration or its reload/health diagnostics.
         context
             .snapshot
-            .managed_store_call(|store| store.oidc_provider_state())
+            .managed_store_call(|store| {
+                Ok((
+                    store.oidc_provider_state()?,
+                    store.microsoft_directory_failing_mappings()?,
+                ))
+            })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     } else {
-        None
+        (None, 0)
     };
+    let directory_enabled = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    result["microsoftDirectory"] =
+        json!({"enabled": directory_enabled, "failingMappings": failing_mappings});
     result["microsoftEnrollment"] = json!({
         "available": provider.is_some(),
         "tenantId": provider.map(|provider| provider.tenant_id),
@@ -1451,6 +1463,7 @@ impl ReloadableState {
                     .runtime
                     .retire_superseded_import_dispatch(&new_snapshot.runtime);
                 let new_snapshot = self.publish_snapshot_locked(new_snapshot, publication);
+                self.directory_refresh.reloaded(&active, &new_snapshot);
                 new_snapshot.runtime.warn_aggregate_mcp_names();
                 self.active_lock_set
                     .store(Arc::clone(&new_snapshot.state_locks));
