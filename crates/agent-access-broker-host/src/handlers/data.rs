@@ -163,6 +163,8 @@ struct MeResponse {
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_attention: Option<bool>,
     account_username_notice: Option<agent_access_core::AccountUsernameNotice>,
     /// Present for a caller whose principal has a Microsoft login method.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,12 +188,16 @@ async fn me_account(
     snapshot: &RuntimeSnapshot,
     identity: &IdentityContext,
 ) -> Result<MeAccount, agent_access_core::ManagedStoreError> {
-    let Some(store) = snapshot.runtime.managed_store().cloned() else {
-        return Ok(MeAccount::default());
-    };
     if !identity.authenticated {
         return Ok(MeAccount::default());
     }
+    let system_attention = Some(snapshot.system_attention().await?);
+    let Some(store) = snapshot.runtime.managed_store().cloned() else {
+        return Ok(MeAccount {
+            system_attention,
+            ..MeAccount::default()
+        });
+    };
     let principal = identity.principal.clone();
     tokio::task::spawn_blocking(move || {
         let microsoft_membership =
@@ -207,6 +213,7 @@ async fn me_account(
                         .map(agent_access_core::OidcMembershipRenewalRecord::status),
                 });
         Ok(MeAccount {
+            system_attention,
             microsoft_membership,
             account_username_notice: store.account_username_notice(&principal)?,
         })

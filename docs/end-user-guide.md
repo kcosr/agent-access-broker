@@ -28,6 +28,10 @@ can differ from your sign-in name. Contact your administrator if sign-in opens
 an unexpected account. Successful Microsoft sign-in refreshes your display name
 and updates your Broker profile email when Microsoft supplies a usable email address.
 
+If the portal shows “This system needs attention. Please report it to an
+operator with audit access.”, pass that message to an operator with audit
+access. A person who must change their password sees the notice after doing so.
+
 In **My access > Access**, review your services, actions, resources, and contexts.
 Select an action for its complete resource alternatives and exclusions. Filters
 only change this view. Account roles do not create invocation grants, and an

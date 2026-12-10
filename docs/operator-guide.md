@@ -1427,9 +1427,11 @@ Microsoft-membership expiry checks still apply.
 **Before turning on directory integration, verify that an active administrator
 can sign in with a local password and has no Microsoft login method.** Sign in
 as that administrator and open an admin page. The directory never reads or
-blocks a local-only account. Without one, a deployment with saved access-key
-type settings has no supported way to bootstrap a new administrator if Microsoft
-disables or deletes its last administrator.
+blocks a local-only account. When no administrator is active, signed-in users
+see “This system needs attention. Please report it to an operator with audit
+access.” Check the Broker log for `microsoft_directory_no_active_administrator`
+at startup, reload and after directory refreshes. The audit entry for the
+original Microsoft block identifies the account and the recovery procedure.
 
 **If the Entra account can be recovered**, re-enable or restore the same object
 in the configured tenant. Keep managed identity and Microsoft sign-in enabled.
@@ -1439,8 +1441,57 @@ that could not reach Microsoft. Restarting Broker starts a pass immediately.
 The administrator can then sign in again. An administrator-imposed disable
 stays in effect.
 
-**Temporary TOML bootstrap** is available when no principal or group has a saved
-access-key type setting. Disabling Microsoft sign-in revokes every Microsoft
+**Temporarily promote an existing user in the managed database.** Use this
+route when another active user can still sign in. It works with saved access-key
+types. The blocked administrator remains disabled and directory integration
+stays on.
+
+1. Confirm the user's principal ID and that their sign-in method works.
+   Stop the Broker and [back up the managed store](#backup-and-restore).
+2. Open the configured managed database with `sqlite3`. Run `.parameter init`
+   and `.parameter set :principal_id "'<PRINCIPAL_ID>'"`, replacing the placeholder
+   with the chosen ID and keeping both pairs of quotes to bind it as text. Run the following SQL as one batch with `.bail on`.
+   If any statement fails, close the connection to roll back. The output shows
+   the previous role and any service-policy assignments to restore later.
+   The final update must return exactly one principal ID. An empty result
+   means no eligible user was promoted.
+
+```sql
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE recovery_user AS
+SELECT principal_id, role, strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS changed_at
+FROM principals
+WHERE principal_id = :principal_id AND kind = 'user' AND status = 'active'
+  AND role <> 'admin'
+  AND NOT EXISTS (SELECT 1 FROM principals WHERE kind = 'user'
+                  AND status = 'active' AND role = 'admin');
+SELECT principal_id, role FROM recovery_user;
+SELECT service FROM service_policy_management_assignments
+WHERE principal_id IN (SELECT principal_id FROM recovery_user);
+DELETE FROM service_policy_management_assignments
+WHERE principal_id IN (SELECT principal_id FROM recovery_user);
+UPDATE broker_tokens
+SET revoked_at = (SELECT changed_at FROM recovery_user), revoked_by = 'operator-database-recovery'
+WHERE principal_id IN (SELECT principal_id FROM recovery_user)
+  AND token_class = 'admin' AND revoked_at IS NULL;
+UPDATE principals SET role = 'admin', updated_at = (SELECT changed_at FROM recovery_user)
+WHERE principal_id IN (SELECT principal_id FROM recovery_user)
+RETURNING principal_id;
+DROP TABLE recovery_user;
+COMMIT;
+```
+
+3. Record the principal ID, previous role and assignments, operator, time and
+   reason in your incident log. Direct SQL produces no Broker audit record.
+   The promotion revokes this person's outstanding admin-class tokens. Restart
+   with the same managed configuration, sign in as that user and open an admin
+   page. Repair or appoint a permanent administrator and verify their sign-in.
+4. In the portal, have that administrator return the temporary administrator
+   to their previous role and restore any recorded service-policy assignments.
+   Issue replacement management tokens only if needed.
+
+**Temporary TOML bootstrap** is the alternative when no usable account remains
+and no principal or group has a saved access-key type setting. Disabling Microsoft sign-in revokes every Microsoft
 browser session, deletes stored Microsoft membership renewal tokens, and clears
 Microsoft-derived group evidence. After recovery, the first successful directory
 refresh repopulates membership. People must sign in again for a new session
@@ -1484,8 +1535,8 @@ setting, keeping the type produces the validation error
 `access_key_types requires identity.authority = "managed"`. Removing it produces
 the startup error `access key type <type> is not in [access_key_types] and is
 still named by …`. The options after losing the last administrator in this case
-are restoring the same Entra account or restoring a backup that contains a
-usable administrator. See [restore verification](#restore-verification).
+are restoring the same Entra account, promoting an existing user who can sign
+in as described above, or restoring a backup that contains a usable administrator. See [restore verification](#restore-verification).
 
 For an initial deployment with an empty store, use
 `[management.initial_admin].mode = "create_if_empty"` and the browser portal.

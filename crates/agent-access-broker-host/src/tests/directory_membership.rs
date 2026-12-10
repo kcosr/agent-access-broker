@@ -356,8 +356,38 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
 
 #[tokio::test]
 async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
-    let f = oidc_browser_fixture(false).await;
-    token(&f, "sole-admin", PrincipalRole::Admin);
+    use tracing::instrument::WithSubscriber;
+    let _guard = crate::observability::tracing_capture_test_lock()
+        .lock()
+        .await;
+    let _registration = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.as_file().try_clone().unwrap())
+            .finish(),
+    );
+    tracing_core::callsite::rebuild_interest_cache();
+    let mut f = oidc_browser_fixture_custom(
+        false,
+        false,
+        temp_path("administrator-notice.audit.jsonl"),
+        |config| {
+            config.identity.mode = "optional".into();
+        },
+    )
+    .with_subscriber(dispatch.clone())
+    .await;
+    let admin = token(&f, "sole-admin", PrincipalRole::Admin);
+    let ordinary = token(&f, "ordinary", PrincipalRole::User);
+    let auditor = token(&f, "auditor", PrincipalRole::Auditor);
+    assert_eq!(
+        get(&f, &ordinary, "/v1/me").await.1["systemAttention"],
+        false
+    );
+    enable_test_password(&f, &admin, "ordinary", true).await;
     f.store
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
             principal_id: "sole-admin".into(),
@@ -379,6 +409,59 @@ async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
             .is_some()
     );
 
+    for bearer in [&ordinary, &auditor] {
+        let (status, me) = get(&f, bearer, "/v1/me").await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert_eq!(me["systemAttention"], true);
+    }
+    let (status, anonymous) = cookie_read(&f, "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{anonymous}");
+    assert_eq!(anonymous["authenticated"], false);
+    assert!(anonymous.get("systemAttention").is_none());
+    let cookie = local_login_cookie(&f, "ordinary").await;
+    let (status, me) = cookie_read(&f, "/v1/me", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(me["reasonCode"], "password_change_required");
+    assert!(me.get("systemAttention").is_none());
+    for session_cookie in [None, Some(cookie.as_str())] {
+        let (status, session) = cookie_read(&f, "/v1/auth/session", session_cookie).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["result"]["authenticated"], session_cookie.is_some());
+        assert!(session["result"].get("systemAttention").is_none());
+    }
+
+    // Persist the block across both switch states and restart in it. The startup
+    // warning and the warning after the first pass are separate from the block event.
+    let offset = log.as_file().metadata().unwrap().len() as usize;
+    f.broker.reload_config(&f.config).await;
+    assert_eq!(
+        get(&f, &ordinary, "/v1/me").await.1["systemAttention"],
+        true
+    );
+    list(&f, GROUP_ID, vec![]);
+    queue(&f, 404, None, resource_not_found());
+    drop(f.app);
+    f.broker.stop().await;
+    f.broker = TestBroker::start_with(
+        TestBroker::config_builder(&config)
+            .microsoft_oidc_components(Arc::new(f.provider.clone()), Arc::new(f.clock.clone())),
+    )
+    .with_subscriber(dispatch)
+    .await;
+    f.app = f.broker.app();
+    wait_for_directory_pass(&f).await;
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    let warnings: Vec<_> = text[offset..]
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| {
+            event["level"] == "WARN"
+                && event["fields"]["event"] == "microsoft_directory_no_active_administrator"
+        })
+        .map(|event| event["fields"]["trigger"].clone())
+        .collect();
+    assert_eq!(warnings, ["reload", "startup", "refresh"]);
+
     // A blocked principal needs a by-ID read even when an enabled entry appears in a list.
     list(&f, GROUP_ID, vec![user()]);
     queue(&f, 200, None, user());
@@ -395,6 +478,9 @@ async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
     );
     assert_eq!(f.store.active_admin_principal_count().unwrap(), 1);
     assert_eq!(f.store.microsoft_blocked_at("sole-admin").unwrap(), None);
+    for bearer in [&ordinary, &auditor] {
+        assert_eq!(get(&f, bearer, "/v1/me").await.1["systemAttention"], false);
+    }
     let (_, login) = sign_in(
         &f,
         None,
@@ -403,6 +489,231 @@ async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
     )
     .await;
     assert_signed_in(&login);
+}
+
+async fn enable_test_password(f: &OidcBrowserFixture, admin: &str, id: &str, must_change: bool) {
+    let (status, result) = admin_write(f, admin, Method::POST,
+        &format!("/v1/admin/principals/{id}/login-methods/local-password/enable"),
+        Some(json!({"password":"temporary-fixture-passphrase", "acknowledgeSeparateSignIn":true, "mustChangePassword":must_change}))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+
+async fn local_login_cookie(f: &OidcBrowserFixture, id: &str) -> String {
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/auth/local/login")
+                .extension(ConnectInfo(
+                    "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(
+                    agent_access_provider::REQUEST_ID_HEADER,
+                    "local-recovery-login",
+                )
+                .header("Host", "broker.example.test")
+                .header("Origin", "https://broker.example.test")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"principalId":id,"password":"temporary-fixture-passphrase"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    session_cookie(&response).unwrap()
+}
+
+async fn cookie_read(
+    f: &OidcBrowserFixture,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::get(uri)
+        .extension(ConnectInfo(
+            "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
+        ))
+        .header(agent_access_provider::REQUEST_ID_HEADER, "recovery-read");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    let response = f
+        .app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    (
+        response.status(),
+        super::super::super::response_json(response).await,
+    )
+}
+
+/// Execute the operator guide's exact batch, binding the ID as the sqlite3 shell does.
+fn run_documented_promotion(connection: &rusqlite::Connection, id: &str) {
+    use rusqlite::fallible_iterator::FallibleIterator;
+    let recovery = include_str!("../../../../docs/operator-guide.md")
+        .split_once("**Temporarily promote an existing user")
+        .unwrap()
+        .1;
+    let sql = recovery
+        .split_once("```sql\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let mut batch = rusqlite::Batch::new(connection, sql);
+    while let Some(mut statement) = batch.next().unwrap() {
+        if let Some(index) = statement.parameter_index(":principal_id").unwrap() {
+            statement.raw_bind_parameter(index, id).unwrap();
+        }
+        let mut rows = statement.raw_query();
+        while rows.next().unwrap().is_some() {}
+    }
+}
+
+#[tokio::test]
+async fn documented_database_recovery_promotes_one_user_while_the_last_admin_stays_blocked() {
+    use agent_access_core::{
+        AccessKeyTypesWrite, PrincipalAccessKeyTypes, PrincipalAccessPatchRequest,
+    };
+    let mut f = oidc_browser_fixture_custom(
+        false,
+        true,
+        temp_path("database-recovery.audit.jsonl"),
+        |c| {
+            c.access_key_types.insert(
+                "personal".into(),
+                agent_access_core::AccessKeyTypeConfig {
+                    display_name: "Personal".into(),
+                    description: None,
+                    lifetime_options: vec!["1h".into()],
+                    default_lifetime: "1h".into(),
+                    self_service: true,
+                },
+            );
+        },
+    )
+    .await;
+    let admin = token(&f, "sole-admin", PrincipalRole::Admin);
+    let auditor = token(&f, "temporary-admin", PrincipalRole::Auditor);
+    let observer = token(&f, "observer", PrincipalRole::User);
+    enable_test_password(&f, &admin, "temporary-admin", false).await;
+    f.store
+        .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
+            principal_id: "sole-admin".into(),
+            user_object_id: USER_OBJECT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    {
+        let runtime = f.broker.runtime();
+        f.store
+            .patch_principal_access_with_access_key_types(
+                PrincipalAccessPatchRequest {
+                    principal_id: "temporary-admin".into(),
+                    role: None,
+                    self_service_enabled: None,
+                    agent_token_issuance: None,
+                    actor: "test".into(),
+                },
+                Some(AccessKeyTypesWrite {
+                    setting: &PrincipalAccessKeyTypes::new(vec!["personal".into()], vec![])
+                        .unwrap(),
+                    configured: runtime.access_key_types(),
+                }),
+                runtime.execution_context_registry(),
+            )
+            .unwrap();
+    }
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    list(&f, GROUP_ID, vec![]);
+    queue(&f, 404, None, resource_not_found());
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+    let before = f.store.microsoft_blocked_at("sole-admin").unwrap().unwrap();
+    assert_eq!(
+        get(&f, &observer, "/v1/me").await.1["systemAttention"],
+        true
+    );
+
+    list(&f, GROUP_ID, vec![]);
+    queue(&f, 404, None, resource_not_found());
+    drop(f.app);
+    f.broker.stop().await;
+    {
+        let conn =
+            rusqlite::Connection::open(&config.managed_store.as_ref().unwrap().path).unwrap();
+        for ineligible in ["does-not-exist", "sole-admin"] {
+            run_documented_promotion(&conn, ineligible);
+            assert_eq!(f.store.active_admin_principal_count().unwrap(), 0);
+        }
+        run_documented_promotion(&conn, "temporary-admin");
+        run_documented_promotion(&conn, "observer"); // The first promotion ended the emergency.
+        assert_eq!(f.store.active_admin_principal_count().unwrap(), 1);
+        let retained: String = conn.query_row("SELECT access_key_type FROM principal_access_key_types WHERE principal_id='temporary-admin'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retained, "personal");
+        let revoked_by: String = conn.query_row("SELECT revoked_by FROM broker_tokens WHERE principal_id='temporary-admin' AND token_class='admin' AND revoked_at IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(revoked_by, "operator-database-recovery");
+    }
+    f.broker = TestBroker::start_with(
+        TestBroker::config_builder(&config)
+            .microsoft_oidc_components(Arc::new(f.provider.clone()), Arc::new(f.clock.clone())),
+    )
+    .await;
+    f.app = f.broker.app();
+    wait_for_directory_pass(&f).await;
+    assert_eq!(
+        f.store.microsoft_blocked_at("sole-admin").unwrap(),
+        Some(before)
+    );
+    assert_ne!(
+        get(&f, &auditor, "/v1/admin/principals").await.0,
+        StatusCode::OK
+    );
+    let cookie = local_login_cookie(&f, "temporary-admin").await;
+    let (status, session) = cookie_read(&f, "/v1/auth/session", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &session["result"];
+    assert_eq!(session["role"], "admin");
+    let write = f
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/admin/groups")
+                .extension(ConnectInfo(
+                    "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(
+                    agent_access_provider::REQUEST_ID_HEADER,
+                    "recovered-admin-write",
+                )
+                .header("cookie", &cookie)
+                .header(
+                    session["csrfHeader"].as_str().unwrap(),
+                    session["csrfToken"].as_str().unwrap(),
+                )
+                .header("Host", "broker.example.test")
+                .header("Origin", "https://broker.example.test")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"groupId":"recovered"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::OK);
+    assert!(f.store.group("recovered").is_ok());
+    assert_eq!(
+        cookie_read(&f, "/v1/me", Some(&cookie)).await.1["systemAttention"],
+        false
+    );
+    assert_eq!(
+        get(&f, &observer, "/v1/me").await.1["systemAttention"],
+        false
+    );
 }
 
 #[tokio::test]

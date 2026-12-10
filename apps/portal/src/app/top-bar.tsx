@@ -55,7 +55,7 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
   const { session } = useSession();
   const admin = !nav.locked && canWriteAdmin(session);
   const directory = useConfigStatus(admin).data?.microsoftDirectory;
-  const { notice } = useOwnAccountDetails(!nav.locked);
+  const { notice, systemAttention } = useOwnAccountDetails(!nav.locked);
   return (
     <AppShell
       topBar={<PortalTopBar nav={nav} />}
@@ -67,6 +67,9 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       narrowBar={<PortalNarrowBar nav={nav} />}
       narrowNav={<PortalNarrowNav nav={nav} />}
     >
+      {!nav.locked && systemAttention ? (
+        <Banner tone="warning" title="This system needs attention. Please report it to an operator with audit access." />
+      ) : null}
       {admin && directory?.enabled && directory.failingMappings > 0 ? (
         <Banner tone="warning" title="Microsoft directory refresh failed">
           {directory.failingMappings} {directory.failingMappings === 1 ? "mapping needs" : "mappings need"} attention. See the Microsoft tab on the affected groups.

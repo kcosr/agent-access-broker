@@ -374,6 +374,7 @@ configured allowances remain available even though ordinary discovery omits them
   "principal": "alice",
   "groups": ["agent-users"],
   "authenticated": true,
+  "systemAttention": false,
   "serviceLimits": [
     {"service": "jira", "requests": 20, "windowSeconds": 60}
   ]
@@ -384,6 +385,12 @@ It does not say whether a value comes from a principal override or a default.
 It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
+
+Every authenticated `/v1/me` response includes the boolean `systemAttention`.
+It is true when management is enabled and the managed store has no active
+administrator. Anonymous responses omit it. A person who must change their
+password sees the notice after doing so, because `/v1/me` returns
+`403 password_change_required` until then.
 
 `accountUsernameNotice` is null unless the caller has a recorded released username
 and unrevoked, unexpired personal keys from an older username allocation. The
@@ -407,6 +414,7 @@ expired evidence and report the renewed window. This example shows integration o
   "groups": ["agent-users"],
   "authenticated": true,
   "serviceLimits": [],
+  "systemAttention": false,
   "accountUsernameNotice": null,
   "microsoftMembership": {
     "groupsReceived": true,

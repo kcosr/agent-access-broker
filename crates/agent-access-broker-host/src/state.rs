@@ -684,6 +684,31 @@ impl RuntimeSnapshot {
         })?
     }
 
+    /// A managed administrator is an active human principal with the admin role.
+    pub(crate) async fn system_attention(&self) -> Result<bool, ManagedStoreError> {
+        if !self.runtime.config().management.enabled || self.runtime.managed_store().is_none() {
+            return Ok(false);
+        }
+        self.managed_store_call(|store| Ok(store.active_admin_principal_count()? == 0))
+            .await
+    }
+
+    pub(crate) async fn warn_if_no_active_administrator(&self, trigger: &'static str) {
+        match self.system_attention().await {
+            Ok(true) => tracing::warn!(
+                event = "microsoft_directory_no_active_administrator",
+                trigger,
+                "No active administrator. See Management bootstrap in the operator guide."
+            ),
+            Ok(false) => (),
+            Err(error) => tracing::warn!(
+                trigger,
+                reasonCode = error.reason_code().as_str(),
+                "Could not check for an active administrator"
+            ),
+        }
+    }
+
     pub(crate) async fn new_microsoft_oidc_candidate(
         generation: u64,
         config_hash: String,

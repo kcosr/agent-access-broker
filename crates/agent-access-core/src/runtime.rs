@@ -7689,15 +7689,11 @@ fn prepare_managed_admin_roles(
             .active_admin_principal_count()
             .map_err(runtime_managed_store_error)?
             == 0
-    {
-        if store
+        && !store
             .has_microsoft_blocked_admin()
             .map_err(runtime_managed_store_error)?
-        {
-            tracing::warn!(
-                "No active DB administrator; Microsoft blocked an administrator. See Management bootstrap in the operator guide."
-            );
-        } else if classless_admin_bootstrap_available(config) {
+    {
+        if classless_admin_bootstrap_available(config) {
             tracing::warn!(
                 "managed store has principals but no active DB admin; classless configured admin bootstrap remains enabled"
             );

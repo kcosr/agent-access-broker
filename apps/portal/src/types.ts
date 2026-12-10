@@ -628,6 +628,8 @@ export type SelfServiceLimit = {
 
 /** `GET /v1/me`: the caller's identity summary plus their per-service invocation limits. */
 export type MeResult = IdentitySummary & {
+  /** Present only for an authenticated caller. */
+  systemAttention?: boolean;
   serviceLimits: SelfServiceLimit[];
   /** Present when the caller's principal has a Microsoft login method. */
   microsoftMembership?: MicrosoftMembership;

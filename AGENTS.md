@@ -371,7 +371,9 @@ Only a by-ID read can lift a block. Snapshot, provider generation, mapping seque
 login method and method creation time fence writes. Use the administrator’s disable
 transaction and preserve an independent local disable. A block can disable the
 last administrator. Startup and reload accept that state and identify Management
-bootstrap for recovery. Existing-account sign-in preserves name and email.
+bootstrap for recovery. Every authenticated `/v1/me` response carries `systemAttention`
+from the current active administrator count. Keep the sign-in and session responses free
+of that signal and preserve the required-password-change guard. Existing-account sign-in preserves name and email.
 
 With the directory switch off, Microsoft sign-in refreshes the sanitized display name and token email, keeping each
 when its claim is unusable. On group overage, admit established or email-prepared

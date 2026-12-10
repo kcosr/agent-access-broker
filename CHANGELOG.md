@@ -339,7 +339,10 @@ All notable changes to this project are documented in this file.
   can refresh a group immediately. A pass that cannot reach Microsoft retries
   after five minutes or the configured interval if shorter. Existing local members remain, and linked
   groups refuse new manual members. Turning the feature off restores membership
-  expiry and configured renewal. [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
+  expiry and configured renewal. When the last administrator is blocked,
+  signed-in users see a general notice. Operators can temporarily promote an
+  existing active user in the managed store. [Recovery procedure](docs/operator-guide.md#management-bootstrap).
+  [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
   ([#156](https://github.com/kcosr/agent-access-broker/pull/156), [#157](https://github.com/kcosr/agent-access-broker/pull/157), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
 
 - **Android client with optional SOCKS5 proxy.** The Android app

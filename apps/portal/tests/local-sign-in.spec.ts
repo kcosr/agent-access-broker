@@ -46,6 +46,30 @@ async function mockSession(page: Page, localPassword: string, loginMethod = "oid
   return session;
 }
 
+test("system attention appears for an ordinary user, clears on refresh and stays off the sign-in page", async ({ page }) => {
+  const session = await mockSession(page, "active", "local_password");
+  const message = "This system needs attention. Please report it to an operator with audit access.";
+  let attention = true;
+  let reads = 0;
+  await page.route("**/v1/me", route => {
+    reads++;
+    return route.fulfill({ json: { authenticated: true, systemAttention: attention, serviceLimits: [] } });
+  });
+  await page.clock.install();
+  await page.goto(`${baseUrl}/ui/account`);
+  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  attention = false;
+  await page.clock.fastForward(5_001);
+  await expect(page.getByText(message, { exact: true })).toHaveCount(0);
+  session.authenticated = false;
+  attention = true;
+  const signedInReads = reads;
+  await page.goto(`${baseUrl}/ui/login`);
+  await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toBeVisible();
+  await expect(page.getByText(message, { exact: true })).toHaveCount(0);
+  expect(reads).toBe(signedInReads);
+});
+
 for (const localPassword of ["absent", "disabled", "active"]) {
   test(`OIDC settings use ${localPassword} local enrollment despite globally enabled passwords`, async ({ page }) => {
     const session = await mockSession(page, localPassword);

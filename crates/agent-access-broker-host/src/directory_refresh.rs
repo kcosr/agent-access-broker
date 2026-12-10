@@ -276,7 +276,12 @@ pub(crate) async fn apply_mappings(
     actor: String,
 ) -> Result<CoveredAccounts, ManagedStoreError> {
     let disputed = pass.disputes();
-    commit_mappings(state, snapshot, pass, disputed, actor).await
+    let result = commit_mappings(state, snapshot, pass, disputed, actor).await;
+    state
+        .current()
+        .warn_if_no_active_administrator("refresh")
+        .await;
+    result
 }
 async fn commit_mappings(
     state: &Arc<ReloadableState>,
@@ -350,7 +355,21 @@ pub(crate) async fn refresh_accounts(
     state: &Arc<ReloadableState>,
     snapshot: Arc<RuntimeSnapshot>,
 ) -> RefreshOutcome {
-    let Some(provider) = provider(&snapshot) else {
+    let outcome = refresh_accounts_inner(state, &snapshot).await;
+    if outcome != RefreshOutcome::SnapshotChanged {
+        state
+            .current()
+            .warn_if_no_active_administrator("refresh")
+            .await;
+    }
+    outcome
+}
+
+async fn refresh_accounts_inner(
+    state: &Arc<ReloadableState>,
+    snapshot: &Arc<RuntimeSnapshot>,
+) -> RefreshOutcome {
+    let Some(provider) = provider(snapshot) else {
         return RefreshOutcome::Normal;
     };
     let generation = provider.provider_generation();
@@ -379,7 +398,7 @@ pub(crate) async fn refresh_accounts(
             return RefreshOutcome::Normal;
         }
     };
-    let pass = match read_mappings(state, &snapshot, None, None).await {
+    let pass = match read_mappings(state, snapshot, None, None).await {
         Ok(pass) => pass,
         Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
             return RefreshOutcome::SnapshotChanged;
@@ -431,7 +450,7 @@ pub(crate) async fn refresh_accounts(
     let disputed_ids: BTreeSet<_> = disputed.keys().cloned().collect();
     let covered = match commit_mappings(
         state,
-        &snapshot,
+        snapshot,
         pass,
         disputed,
         "system:microsoft-directory".into(),
@@ -477,7 +496,7 @@ pub(crate) async fn refresh_accounts(
         .buffer_unordered(4);
     tokio::pin!(reads);
     while let Some((account, read, by_id)) = reads.next().await {
-        if !Arc::ptr_eq(&state.current(), &snapshot) {
+        if !Arc::ptr_eq(&state.current(), snapshot) {
             return RefreshOutcome::SnapshotChanged;
         }
         let user = match read {

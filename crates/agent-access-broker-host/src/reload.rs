@@ -138,6 +138,7 @@ pub(crate) async fn start_reloadable_state(
     if let Some(store) = snapshot.runtime.managed_store() {
         store.apply_directory_switch()?;
     }
+    snapshot.warn_if_no_active_administrator("startup").await;
     let mut state = ReloadableState::from_snapshot(
         config_path,
         backends,
@@ -1197,6 +1198,29 @@ impl ReloadableState {
     }
 
     pub(crate) async fn reload(
+        self: &Arc<Self>,
+        trigger: ReloadTrigger,
+        agent_request_id: String,
+        broker_request_id: String,
+        source: SourceContext,
+        identity: Option<agent_access_core::IdentityContext>,
+    ) -> ConfigOperationResponse {
+        let result = self
+            .reload_and_publish(
+                trigger,
+                agent_request_id,
+                broker_request_id,
+                source,
+                identity,
+            )
+            .await;
+        self.current()
+            .warn_if_no_active_administrator("reload")
+            .await;
+        result
+    }
+
+    async fn reload_and_publish(
         self: &Arc<Self>,
         trigger: ReloadTrigger,
         agent_request_id: String,
