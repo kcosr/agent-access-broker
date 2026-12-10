@@ -26,6 +26,8 @@ pub(crate) struct DirectoryWorker {
     stop: CancellationToken,
     wake: Arc<Notify>,
     restart: AtomicBool,
+    #[cfg(test)]
+    pub(crate) pass_finished: Notify,
     sequence: Mutex<(u64, i64)>,
 }
 
@@ -89,6 +91,13 @@ impl DirectoryWorker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshOutcome {
+    Normal,
+    MicrosoftUnavailable,
+    SnapshotChanged,
+}
+
 async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: CancellationToken) {
     let mut last = None;
     loop {
@@ -106,15 +115,29 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
         let idle = if let Some(p) = provider(&snapshot) {
             let interval = Duration::from_secs(p.config().directory_refresh_interval_seconds());
             let now = Instant::now();
-            let due = last.map_or(now, |start: Instant| start + interval);
-            if due <= now {
-                last = Some(now);
-                tokio::select! {
-                    () = stop.cancelled() => return,
-                    completed = refresh_accounts(&active, snapshot.clone()) => {
-                        if !completed && !Arc::ptr_eq(&active.current(), &snapshot) { last = None; }
-                    }
+            let due = last.map_or(now, |(at, outcome)| {
+                if outcome == RefreshOutcome::MicrosoftUnavailable {
+                    at + interval.min(Duration::from_secs(300))
+                } else {
+                    at + interval
                 }
+            });
+            if due <= now {
+                let outcome = tokio::select! {
+                    () = stop.cancelled() => return,
+                    outcome = refresh_accounts(&active, snapshot.clone()) => outcome,
+                };
+                last = match outcome {
+                    RefreshOutcome::SnapshotChanged
+                        if !Arc::ptr_eq(&active.current(), &snapshot) =>
+                    {
+                        None
+                    }
+                    RefreshOutcome::MicrosoftUnavailable => Some((Instant::now(), outcome)),
+                    _ => Some((now, outcome)),
+                };
+                #[cfg(test)]
+                active.directory_refresh.pass_finished.notify_one();
                 continue;
             }
             due - now
@@ -323,13 +346,12 @@ async fn commit_mappings(
     .map_err(|error| ManagedStoreError::Unavailable(error.to_string()))?
 }
 
-// False asks the timer to repeat on a superseding snapshot.
 pub(crate) async fn refresh_accounts(
     state: &Arc<ReloadableState>,
     snapshot: Arc<RuntimeSnapshot>,
-) -> bool {
+) -> RefreshOutcome {
     let Some(provider) = provider(&snapshot) else {
-        return true;
+        return RefreshOutcome::Normal;
     };
     let generation = provider.provider_generation();
     let clock = provider.clock_arc();
@@ -346,7 +368,7 @@ pub(crate) async fn refresh_accounts(
     {
         Ok(pass) => pass,
         Err(ManagedStoreError::OidcProviderUnavailable | ManagedStoreError::VersionConflict) => {
-            return false;
+            return RefreshOutcome::SnapshotChanged;
         }
         Err(error) => {
             tracing::warn!(
@@ -354,13 +376,13 @@ pub(crate) async fn refresh_accounts(
                 reasonCode = error.reason_code().as_str(),
                 "Could not list Microsoft accounts"
             );
-            return true;
+            return RefreshOutcome::Normal;
         }
     };
     let pass = match read_mappings(state, &snapshot, None, None).await {
         Ok(pass) => pass,
         Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
-            return false;
+            return RefreshOutcome::SnapshotChanged;
         }
         Err(error) => {
             tracing::warn!(
@@ -368,7 +390,20 @@ pub(crate) async fn refresh_accounts(
                 reasonCode = error.reason_code().as_str(),
                 "Could not read mappings"
             );
-            return true;
+            return RefreshOutcome::Normal;
+        }
+    };
+    let any_mapping_succeeded = pass.reads.iter().any(|read| read.result.is_ok());
+    let all_mappings_unavailable = !pass.reads.is_empty()
+        && pass
+            .reads
+            .iter()
+            .all(|read| matches!(read.result, Err(DirectoryError::Unavailable)));
+    let outcome = |token_failed| {
+        if !any_mapping_succeeded && (token_failed || all_mappings_unavailable) {
+            RefreshOutcome::MicrosoftUnavailable
+        } else {
+            RefreshOutcome::Normal
         }
     };
     let mut token_failed = pass.token_failed;
@@ -405,7 +440,7 @@ pub(crate) async fn refresh_accounts(
     {
         Ok(covered) => covered,
         Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
-            return false;
+            return RefreshOutcome::SnapshotChanged;
         }
         Err(error) => {
             tracing::warn!(
@@ -413,9 +448,10 @@ pub(crate) async fn refresh_accounts(
                 reasonCode = error.reason_code().as_str(),
                 "Could not apply mappings"
             );
-            return true;
+            return outcome(token_failed);
         }
     };
+    let read_uncovered = !token_failed;
     let reads = stream::iter(accounts)
         .filter_map(|account| {
             let from_list = (!account.blocked)
@@ -426,7 +462,7 @@ pub(crate) async fn refresh_accounts(
             let decision = decisions.remove(&account.object_id);
             let available = decision.is_some()
                 || (!disputed_ids.contains(&account.object_id)
-                    && (from_list.is_some() || !token_failed));
+                    && (from_list.is_some() || read_uncovered));
             std::future::ready(available.then_some((account, from_list, decision)))
         })
         .map(|(account, from_list, decision)| async move {
@@ -442,7 +478,7 @@ pub(crate) async fn refresh_accounts(
     tokio::pin!(reads);
     while let Some((account, read, by_id)) = reads.next().await {
         if !Arc::ptr_eq(&state.current(), &snapshot) {
-            return false;
+            return RefreshOutcome::SnapshotChanged;
         }
         let user = match read {
             Ok(user) => Some(user),
@@ -456,6 +492,7 @@ pub(crate) async fn refresh_accounts(
                 tracing::warn!(event="microsoft_directory_account_read_failed",principalId=%account.principal_id,
                     reasonCode=failure.kind.reason().as_str(),httpStatus=failure.status,"Could not read Microsoft account");
                 if failure.endpoint == Endpoint::Token {
+                    token_failed = true;
                     break;
                 }
                 continue;
@@ -465,7 +502,7 @@ pub(crate) async fn refresh_accounts(
             continue;
         }
         if state.application_owners.is_shutting_down() {
-            return true;
+            return RefreshOutcome::Normal;
         }
         let lease = state.application_owners.register();
         let state = state.clone();
@@ -484,7 +521,7 @@ pub(crate) async fn refresh_accounts(
             Ok(Ok(())) => (),
             Ok(Err(
                 ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable,
-            )) => return false,
+            )) => return RefreshOutcome::SnapshotChanged,
             Ok(Err(error)) => tracing::warn!(
                 event = "microsoft_directory_refresh_failed",
                 principalId=%principal_id, reasonCode = error.reason_code().as_str(),
@@ -493,7 +530,7 @@ pub(crate) async fn refresh_accounts(
             Err(error) => tracing::error!(%error, "Microsoft directory account owner failed"),
         }
     }
-    true
+    outcome(token_failed)
 }
 
 async fn apply_and_audit(

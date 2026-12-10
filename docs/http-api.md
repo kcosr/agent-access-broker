@@ -397,8 +397,9 @@ carries `microsoftMembership`: `validUntil`, when the method's current
 Microsoft group evidence expires (`null` when it has none), and `renewal`, its
 [renewal status](#microsoft-membership-renewal) or `null` when the method has no
 renewal record. `groupsReceived` is true for a complete list, false after
-overage, and null before any evidence. `directory` is false. `/v1/me` itself passes renewal admission, so after expired
-evidence it reports the window of the renewal it waited for:
+overage, and null before any evidence. `directory` is true while directory
+integration is on. Only when it is false does `/v1/me` wait for renewal of
+expired evidence and report the renewed window. This example shows integration off.
 
 ```json
 {
@@ -733,9 +734,10 @@ runtime action catalog. The callback does not use the ordinary same-origin CSRF
 header; the single-use state and browser-binding cookie protect that
 cross-origin navigation.
 
-Microsoft group claims are consumed only from a validated ID token, from a
-sign-in or a [membership renewal](#microsoft-membership-renewal). The
-broker never follows distributed-claim URLs.
+With directory integration off, Broker consumes group claims only from the
+validated ID token of a sign-in or [membership renewal](#microsoft-membership-renewal).
+With integration on, Graph decides linked-group membership and Broker ignores
+token group claims. Broker never follows distributed-claim URLs.
 The Microsoft directory feature registers three administrator-only, audited reads and one administrator-only refresh action.
 Enable the routes with `[browser_auth.oidc.microsoft].directory_enabled`.
 The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
@@ -780,7 +782,7 @@ PUT and enabling auto-enrollment on a linked group return HTTP 409
 switch on, combining it with `autoEnrollNewMicrosoftUsers: true` returns HTTP
 409 `group_membership_managed_by_microsoft`.
 
-The administrator principal list and detail include `microsoftBlockedAt`, a timestamp
+The administrator principal list, detail and create responses include `microsoftBlockedAt`, a timestamp
 or null. While directory integration is enabled, a profile PATCH returns
 `input_invalid` for a linked account’s display name or email or a pending
 account’s email. Enabling a blocked account returns HTTP 409
@@ -790,10 +792,10 @@ Searches accept 2–100 characters. A GUID identifies one object exactly. Succes
 searches and member reads write one audit record without the query or any results.
 A malformed page or missing enabled state fails the complete read.
 
-With an explicit group overage marker an existing or matching email-prepared
+With directory integration off and an explicit group overage marker, an existing or matching email-prepared
 account signs in without Microsoft groups and its renewal is retired. JIT returns
-`oidc_group_claims_incomplete`. Malformed claims, including lists with more
-than 200 entries, return that error for every account. An absent groups claim with no overage marker
+`oidc_group_claims_incomplete`. In both switch states, malformed claims, including
+lists with more than 200 entries, return that error for every account. An absent groups claim with no overage marker
 is a valid, authoritative empty set.
 For an already-bound or matching email-prepared principal, a complete empty or
 unmapped set still permits login and removes prior Microsoft-derived
@@ -804,17 +806,23 @@ For an unknown subject, a matching pending tenant/email enrollment binds and
 consumes the reservation on the existing principal without JIT or mapped-group
 admission. A disabled pending owner refuses login. Missing, unusable or unmatched
 token email leaves pending accounts unchanged. An unmatched subject can be
-JIT-created only when JIT is enabled and at least one claimed Microsoft group has
-an active binding to an active broker group.
+JIT-created only when JIT is enabled and at least one Microsoft group has an
+eligible active mapping to an active Broker group. With integration off the group
+comes from the token. With integration on it comes from the one-person directory
+read, and overage affects neither membership nor renewal.
 
-Every successful Microsoft sign-in refreshes the display name from sanitized
+With directory integration off, every successful Microsoft sign-in refreshes the display name from sanitized
 `name`, `preferred_username`, then token `email`; no usable value leaves it
 unchanged. A usable token email updates the profile and synchronizes a username
 in `from_email` mode. The login audit includes `emailUpdated` and the username
-change details in `accountUsername` when applicable. When the durable initial-assignment
+change details in `accountUsername` when applicable. With integration on, an
+existing linked account's sign-in leaves its name and email alone. The timer,
+and the directory read when creating or first linking an account, supply its
+profile. When the durable initial-assignment
 marker is false, login inserts missing memberships in active groups with
 `autoEnrollNewMicrosoftUsers = true` and sets the marker true, even for zero
-groups. This covers prepared, Object-ID-linked and JIT principals created after
+groups. With integration on, groups with a Microsoft mapping are excluded from
+auto-enrollment. This covers prepared, Object-ID-linked and JIT principals created after
 migration `036_microsoft_enrollments`; all pre-existing principals are marked
 processed at migration without backfill. Existing memberships retain their attribution.
 Later sign-ins, unlink/relink and replacement enrollment never restore removed

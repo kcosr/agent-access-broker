@@ -2198,9 +2198,7 @@ pub(crate) async fn admin_principals_create(
             }
             // Creation starts active. Only the picked person's directory block can disable it here.
             let mut result = json!(principal);
-            if directory_on {
-                result["microsoftBlockedAt"] = json!(principal.disabled_at);
-            }
+            result["microsoftBlockedAt"] = json!(principal.disabled_at);
             Ok((result, completion))
         },
     )

@@ -1424,28 +1424,71 @@ Microsoft-membership expiry checks still apply.
 
 ## Management bootstrap
 
-If the Microsoft directory worker disables the last active administrator, the Broker
-continues serving. The warning and account-update audit identify this recovery
-procedure. Use the temporary classless identity below to create a local administrator.
-A linked account remains blocked while the directory reports it disabled or missing.
+**Before turning on directory integration, verify that an active administrator
+can sign in with a local password and has no Microsoft login method.** Sign in
+as that administrator and open an admin page. The directory never reads or
+blocks a local-only account. Without one, a deployment with saved access-key
+type settings has no supported way to bootstrap a new administrator if Microsoft
+disables or deletes its last administrator.
 
-Initial managed administration should normally use
+**If the Entra account can be recovered**, re-enable or restore the same object
+in the configured tenant. Keep managed identity and Microsoft sign-in enabled.
+The next successful timer read of that object by ID lifts Microsoft's block.
+Allow one refresh interval (one hour by default), or five minutes after a pass
+that could not reach Microsoft. Restarting Broker starts a pass immediately.
+The administrator can then sign in again. An administrator-imposed disable
+stays in effect.
+
+**Temporary TOML bootstrap** is available when no principal or group has a saved
+access-key type setting. Disabling Microsoft sign-in revokes every Microsoft
+browser session, deletes stored Microsoft membership renewal tokens, and clears
+Microsoft-derived group evidence. After recovery, the first successful directory
+refresh repopulates membership. People must sign in again for a new session
+and renewal token.
+
+1. Save the working managed configuration and restrict access to the recovery
+   listener. In a temporary copy, keep the same managed database, broker token
+   hash key, credential encryption, audit, and local browser-password settings.
+   Set both `directory_enabled` and `enabled` to `false` under
+   `[browser_auth.oidc.microsoft]`.
+2. Set `identity.authority = "toml"`. Replace the `broker_tokens` identity
+   source with a `static_principals` source using a fresh protected token
+   reference. Keep the separate `[broker_tokens]` table. Under `[management]`,
+   set `enabled = true`, `allow_classless_admin_identities = true`, and
+   `admin_principals` to a one-element array containing the static principal's name.
+3. In that copy, omit `[usernames]`, `[access_key_types.*]`, `[applications.*]`,
+   `[unlisted_applications]`, managed-only trusted callers and `[local_socket]`.
+   Set `[imports].enabled = false` and omit its gateway bindings. If an
+   OAuth registration requires Microsoft login binding, take that registration
+   and its dependent connection configuration out of service for recovery.
+   Removing the registration ends its connections and users must
+   reconnect after restoration. Removing application registrations also ends
+   their application-issued access keys. Validate with
+   `agent-access-broker --config <recovery-config> config validate`, then start
+   a single Broker on the existing store with that configuration.
+4. Authenticate to the management API with the temporary static token. Create
+   a new local user with DB role `admin` using `POST /v1/admin/principals`.
+   Enable its local password using
+   `POST /v1/admin/principals/{principal}/login-methods/local-password/enable`
+   with a temporary password, `mustChangePassword: true` and
+   `acknowledgeSeparateSignIn: true`. Leave this account without a Microsoft method.
+5. Restore and validate the saved configuration with managed identity, the
+   `broker_tokens` source, Microsoft sign-in and directory integration on,
+   classless administration off, and no static source or static admin list.
+   Restart the Broker, retire the temporary static token, and verify the new
+   administrator can sign in locally, change the password, and open an admin
+   page. Verify linked membership after the startup refresh.
+
+**Bootstrap limitation.** If any principal or group has a saved access-key type
+setting, keeping the type produces the validation error
+`access_key_types requires identity.authority = "managed"`. Removing it produces
+the startup error `access key type <type> is not in [access_key_types] and is
+still named by …`. The options after losing the last administrator in this case
+are restoring the same Entra account or restoring a backup that contains a
+usable administrator. See [restore verification](#restore-verification).
+
+For an initial deployment with an empty store, use
 `[management.initial_admin].mode = "create_if_empty"` and the browser portal.
-When using classless static TOML recovery instead, bootstrap is a bounded
-operator window:
-
-1. Start from a temporary TOML-authority config:
-   `identity.authority = "toml"`, a `static_principals` source, and
-   `[management].allow_classless_admin_identities = true`.
-2. Create the first managed admin principal.
-3. Grant that principal DB role `admin`.
-4. Issue a managed broker token with class `admin` for that principal, if an
-   operator token is still needed.
-5. Verify the managed browser session or managed admin token can call an admin
-   route.
-6. Restart or reload with `identity.authority = "managed"`,
-   `allow_classless_admin_identities = false`, no static-principal source, and
-   no `[[identity.groups]]` declarations.
 
 After browser admin access is available, operators can issue short-lived setup
 and admin management tokens from the portal in the **Management tokens** group
@@ -2384,7 +2427,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `oidc_flow_invalid` or `oidc_flow_expired` | Start a new Microsoft login. The flow may have expired, already been consumed, lost its binding cookie, or been invalidated by reload/config generation change. |
 | `oidc_provider_denied` | Review the Entra sign-in result, user/application assignment, consent, and tenant policy. Provider error details are intentionally not echoed as identity data. In an `oidc.membership.renewal_failed` record it means Microsoft rejected the renewal request itself (`request_rejected`); the service log's `error` and `errorCodes` identify the rejection. |
 | `oidc_identity_invalid` | Check the configured tenant/client IDs, exact redirect URI, app registration, and Entra signing-key availability. A token with the wrong issuer, tenant, audience, nonce, subject, signature, or time window is rejected. |
-| `oidc_group_claims_incomplete` | The ID token contained malformed group claims, or a new unprepared user had group overage. Reduce the user's app-visible security-group memberships or adjust Entra assignment/claim configuration; the broker does not query Graph. |
+| `oidc_group_claims_incomplete` | Malformed group claims are refused in both states. With directory integration off, an unprepared user with group overage is also refused. Check app-visible security-group memberships and claim configuration. With integration on, overage is allowed and Broker reads the directory for membership. |
 | `oidc_admission_denied` | Check whether a matching pending enrollment belongs to a disabled account; its diagnostic outcome is `pending_enrollment_owner_disabled`, and group mappings cannot bypass it. For unmatched `jit_disabled`/`no_mapped_group` denials, review JIT configuration and active Entra-to-Broker group mapping, or explicitly prepare/link an existing principal. With directory integration on, a new user whose only mapping has never refreshed successfully or whose latest refresh failed can sign in once that mapping refreshes successfully. The administrator banner flags failed mappings. Use **Refresh now** on the affected group's Microsoft tab, then retry sign-in. An enabled matching pending owner or existing link permits complete empty/unmapped groups. |
 | `oidc_login_method_conflict` | A Microsoft object or pending tenant/email is reserved elsewhere, the principal has a conflicting method/enrollment, the enrollment ID/revision is stale, or a tenant change conflicts with durable pending enrollments, bindings or methods. Inspect current state and deliberately edit, cancel, unlink or remove the conflicting object. |
 | `oidc.membership.renewal_failed` audit records | A [membership renewal](#microsoft-membership-renewal) failed; `providerAudit.oidc.classification` says why. `oidc_sign_in_required` means Microsoft no longer honours the person's refresh token (inactivity, revoked sessions, a disabled account, removed consent): renewal ended and the person signs in again. `oidc_client_rejected` means Microsoft rejected the client ID or secret: correct `client_secret_ref` and reload; a blocked renewal is eligible again at least one hour after its failure (later for a longer `Retry-After` or a provider-wide 429 pause), when a request next needs it, so recovery can take longer than an hour. `oidc_unavailable`, `oidc_identity_invalid` and `oidc_group_claims_incomplete` keep renewal and retry as described there. |
@@ -2410,8 +2453,8 @@ Create one Microsoft Entra app registration for this broker deployment:
    the Broker stores, only together with the client secret.
 3. Create a client secret and store its value behind `client_secret_ref`.
 4. In the app manifest set `groupMembershipClaims` to `SecurityGroup`. The
-   broker consumes immutable group Object IDs from the ID token. It does not
-   consume group names.
+   broker consumes immutable group Object IDs from the ID token with directory
+   integration off. With integration on it reads Graph membership.
 5. On the Enterprise Application, set **Assignment required?** to **Yes**, then
    assign the intended pilot users or groups. This is an additional admission
    boundary; broker group mappings still control JIT admission and access.
@@ -2420,16 +2463,50 @@ Create one Microsoft Entra app registration for this broker deployment:
    [membership renewal](#microsoft-membership-renewal) is enabled, and never
    expands group claims. The optional directory client uses separate application
    permissions, `User.Read.All` and `GroupMember.Read.All`, with administrator
-   consent. After consent, set `directory_enabled = true` under `[browser_auth.oidc.microsoft]` and reload. Existing accounts sign in without a Graph request. Turning the switch off restores the membership expiry clock and configured renewal.
+   consent. See the turn-on procedure below.
 
-`SecurityGroup` can include nested security-group membership. Users with enough
+With directory integration off, `SecurityGroup` can include nested security-group
+membership. Users with enough
 directory memberships for Entra to emit an overage or distributed-claim marker
 can sign in to an existing or matching email-prepared account with no Microsoft
 groups. This retires renewal until a complete sign-in. An unprepared user cannot
 be provisioned on overage. The broker also rejects a complete claim containing more than 200 group
 entries. A complete empty group list remains valid for an already linked or
 matching email-prepared user and simply removes any prior Microsoft-derived
-Broker-group contribution.
+Broker-group contribution. With integration on, token groups and overage do
+not change membership or retire renewal. Existing linked accounts sign in without
+a Graph read. New and pending accounts are checked against the directory.
+
+### Turn on directory integration
+
+1. Verify an active administrator can sign in locally, reach an admin page,
+   and has no Microsoft login method. The directory never blocks that account.
+   Saved access-key type settings can prevent temporary TOML recovery if the
+   last Microsoft-linked administrator is blocked. See
+   [Management bootstrap](#management-bootstrap).
+2. On the existing sign-in app registration, grant Microsoft Graph
+   `User.Read.All` and `GroupMember.Read.All` as **application permissions** and
+   grant tenant-wide admin consent. Confirm the Broker host can reach
+   `graph.microsoft.com` over HTTPS with its configured outbound TLS roots.
+3. Check the tenant and Microsoft user object ID on each linked Broker account
+   against the directory. IDs typed before turn-on were never verified. A
+   confirmed missing object or disabled account at refresh blocks the whole
+   principal, including local-password sign-in, and ends its OAuth connections
+   and application tokens. Correct mistaken links before turn-on.
+4. Set `[browser_auth.oidc.microsoft].directory_enabled = true`, validate the
+   config, and reload. Check `microsoftDirectory.failingMappings` in config
+   status, the administrator banner, and the service log for
+   `microsoft_directory_read_failed`. Turn-on removes lapsed evidence and
+   pauses renewal. If Microsoft cannot be reached, the remaining evidence
+   holds and nobody is blocked by that failure.
+5. Correct consent or connectivity. When no mapping succeeded, an app-token
+   failure or an unavailable response from every mapping schedules another pass
+   in five minutes (or the configured interval if shorter). A partial success
+   or permanent mapping errors alone keep the normal interval. Use **Refresh now** on the group's Microsoft tab to
+   retry its mappings, or restart to run a full pass immediately. To return
+   to token-based membership, turn off only `directory_enabled` and reload.
+   The expiry clock and configured renewal resume. A new sign-in can supply
+   fresh evidence.
 
 ### Enable the broker
 
@@ -2498,7 +2575,7 @@ to publish fresh group evidence immediately; otherwise the change reaches the
 Broker at the person's next renewal or sign-in. Disabling a mapping takes effect
 immediately.
 
-Administrators can prepare an ordinary user and its groups/grants before first
+With directory integration off, administrators can prepare an ordinary user and its groups/grants before first
 sign-in with explicit pending email enrollment, without directory lookup or an
 Object ID. New-account enrollment requires the client to omit the principal ID;
 the Broker generates `usr-<UUIDv4>` and returns it for later operations. Existing
@@ -2514,12 +2591,15 @@ only when at least one active mapping reaches an active Broker group. See
 [Microsoft onboarding](administrator-guide.md#microsoft-onboarding) for creation,
 edit/cancel, disabled reservations and duplicate-account recovery.
 
-Every successful Microsoft sign-in refreshes display name from the first usable
+With directory integration off, every successful Microsoft sign-in refreshes display name from the first usable
 bounded `name`, `preferred_username`, then token `email`; no usable value keeps
 the current name. This can replace administrator name edits. A usable token email updates the
 profile at creation and subsequent sign-ins. A change in casing alone preserves
 the username and its keys. Failed or
-superseded callbacks and membership renewal never update names.
+superseded callbacks and membership renewal never update names. With directory
+integration on, the timer updates linked accounts from Graph. Adding or linking
+an account, JIT creation and pending completion also read its directory profile.
+An existing linked account's sign-in leaves its name and email alone.
 
 Administrators may enable **Automatically add new Microsoft users** on one or
 more managed groups, or use
@@ -2527,7 +2607,8 @@ more managed groups, or use
 This database setting takes effect without reload and does not change sign-in
 eligibility. For principals created after migration `036`, the first successful
 Microsoft sign-in adds missing persistent local memberships in selected active
-groups, including prepared and Object-ID-linked users. A durable marker is set
+groups, including prepared and Object-ID-linked users. With directory integration
+on, only Broker groups without a Microsoft mapping qualify for auto-enrollment. A durable marker is set
 even when no groups qualify. Existing memberships retain attribution; principals
 present at migration receive no backfill. Later sign-ins, unlink/relink and new
 enrollment never restore removed memberships or repeat assignment. Disabled

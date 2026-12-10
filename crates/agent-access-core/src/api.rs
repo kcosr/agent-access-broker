@@ -3236,7 +3236,7 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
             "role":role_schema, "selfServiceEnabled":{"type":"boolean"},
             "agentTokenIssuance":principal_agent_token_issuance_schema(),
             "microsoftEnrollment":microsoft_enrollment_body_schema("POST"),
-            "microsoftUserObjectId":{"type":"string","format":"uuid"}
+            "microsoftUserObjectId":{"type":"string","format":"uuid","description":"Microsoft user object ID. Requires directory integration."}
         },
         "if":{"required":["microsoftUserObjectId"]},
         "then":{"properties":{"kind":{"const":"user"},"principalId":false,"displayName":false,
@@ -3525,7 +3525,8 @@ fn microsoft_enrollment_body_schema(method: &str) -> Value {
         "description":"Pending Microsoft token email to match. Surrounding whitespace is trimmed and ASCII letters are lowercased. Must be email-shaped with a dotted domain, contain no control characters, and fit 320 UTF-8 bytes. Independent of profile email; no UPN fallback."
     }));
     required.push("email");
-    json!({"type":"object", "additionalProperties":false, "required":required, "properties":properties})
+    json!({"type":"object", "description":"Pending Microsoft email enrollment. Refused while directory integration is on.",
+           "additionalProperties":false, "required":required, "properties":properties})
 }
 
 fn microsoft_enrollment_record_schema() -> Value {

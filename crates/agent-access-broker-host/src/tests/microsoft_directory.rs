@@ -1,4 +1,5 @@
 use super::*;
+use crate::directory_refresh::RefreshOutcome;
 use agent_access_core::microsoft_oidc::directory::{
     Collection, DirectoryError, group_members, next_page,
 };
@@ -747,7 +748,10 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
         person["mail"] = Value::Null;
         person["accountEnabled"] = json!(enabled);
         queue(&fake, 200, None, person);
-        assert!(crate::directory_refresh::refresh_accounts(&state, snapshot.clone()).await);
+        assert_eq!(
+            crate::directory_refresh::refresh_accounts(&state, snapshot.clone()).await,
+            RefreshOutcome::Normal
+        );
         assert_eq!(
             store.principal(principal).unwrap().status,
             if enabled { "active" } else { "disabled" }
@@ -788,7 +792,10 @@ fn enable_directory_with_mappings(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot
 
 async fn pass(f: &OidcBrowserFixture) {
     let state = f.broker.state();
-    assert!(crate::directory_refresh::refresh_accounts(&state, state.current()).await);
+    assert_ne!(
+        crate::directory_refresh::refresh_accounts(&state, state.current()).await,
+        RefreshOutcome::SnapshotChanged
+    );
 }
 
 #[tokio::test]
@@ -1240,7 +1247,14 @@ async fn microsoft_directory_refresh_discards_a_result_after_relink_or_reload() 
                 .unwrap();
         }
         gate.add_permits(1);
-        assert_eq!(running.await.unwrap(), !reload);
+        assert_eq!(
+            running.await.unwrap(),
+            if reload {
+                RefreshOutcome::SnapshotChanged
+            } else {
+                RefreshOutcome::Normal
+            }
+        );
         assert_eq!(f.store.microsoft_blocked_at(&id).unwrap(), None);
         assert_eq!(f.store.principal(&id).unwrap().status, "active");
     }
@@ -1297,7 +1311,10 @@ async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapsh
     let next = state.publish_snapshot(Arc::new((*on).clone())).await;
     state.directory_refresh.reloaded(&on, &next);
     // A listing fenced out by publication asks for an immediate repeat, without I/O.
-    assert!(!crate::directory_refresh::refresh_accounts(&state, on).await);
+    assert_eq!(
+        crate::directory_refresh::refresh_accounts(&state, on).await,
+        RefreshOutcome::SnapshotChanged
+    );
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 1);
     gate.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1342,7 +1359,11 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
                 None,
                 FakeBody::Json(resource_not_found()),
             ));
-        pass(&f).await;
+        let state = f.broker.state();
+        assert_eq!(
+            crate::directory_refresh::refresh_accounts(&state, state.current()).await,
+            RefreshOutcome::MicrosoftUnavailable
+        );
         unchanged();
         let fake = f.provider.state.lock().unwrap();
         assert_eq!(fake.app_tokens, attempt + 1);
@@ -1424,7 +1445,7 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
     )
     .unwrap();
     gate.add_permits(1);
-    assert!(running.await.unwrap());
+    assert_eq!(running.await.unwrap(), RefreshOutcome::Normal);
     pass(&f).await;
     assert!(f.store.microsoft_blocked_at("a").unwrap().is_none());
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);

@@ -1103,7 +1103,9 @@ secret references are not resolved.
 - `directory_enabled` defaults to false and requires Microsoft sign-in. Set it to true after granting the sign-in registration the `User.Read.All` and `GroupMember.Read.All` application permissions with administrator consent.
 - `directory_refresh_interval` defaults to `1h`. With Microsoft sign-in enabled, the accepted range is `5m` through `24h`. Directory settings do not invalidate pending sign-ins.
   While directory integration is on, the timer and mapping refreshes decide
-  Microsoft group membership. Sign-in still captures the renewal token when
+  Microsoft group membership. If no mapping succeeded, an app-token failure or
+  unavailable responses from every mapping trigger another pass after five
+  minutes or the configured interval if shorter. Sign-in still captures the renewal token when
   configured. Turning the switch off resumes renewal from the retained tokens.
 - With directory integration off, an explicit overage or distributed marker lets an existing or email-prepared
   user sign in with no Microsoft groups and retires their membership renewal. JIT

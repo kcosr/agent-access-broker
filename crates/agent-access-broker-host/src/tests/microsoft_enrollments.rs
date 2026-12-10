@@ -265,10 +265,9 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
         "ada@example.test"
     );
     assert_eq!(created["result"]["kind"], "user");
-    assert_eq!(
-        created["result"],
-        serde_json::to_value(store.principal(principal_id).unwrap()).unwrap()
-    );
+    let mut expected = json!(store.principal(principal_id).unwrap());
+    expected["microsoftBlockedAt"] = Value::Null;
+    assert_eq!(created["result"], expected);
     assert!(store.list_login_methods(principal_id).unwrap().is_empty());
     assert!(store.identity_access(principal_id).is_ok());
     assert!(store.identity_token_metadata(principal_id).is_ok());

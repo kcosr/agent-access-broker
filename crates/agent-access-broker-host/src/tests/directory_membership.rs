@@ -273,6 +273,285 @@ fn hold_graph(f: &OidcBrowserFixture) -> Arc<tokio::sync::Semaphore> {
     gate
 }
 
+async fn wait_for_directory_pass(f: &OidcBrowserFixture) {
+    let state = f.broker.state();
+    let finished = state.directory_refresh.pass_finished.notified();
+    tokio::pin!(finished);
+    // Keep the virtual clock stationary while blocking SQLite work finishes.
+    let timeout = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut finished => return,
+            () = tokio::task::yield_now() => assert!(std::time::Instant::now() < timeout, "directory pass did not finish"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_microsoft() {
+    use std::time::Duration;
+    let f = oidc_browser_fixture(false).await;
+    f.store
+        .create_external_group_binding(ExternalGroupBindingCreateRequest {
+            external_group_id: TENANT_ID.into(),
+            group_id: TEAM.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    let ids: Vec<_> = f
+        .store
+        .directory_mappings(None, true)
+        .unwrap()
+        .into_iter()
+        .map(|mapping| mapping.external_group_id)
+        .collect();
+    f.provider
+        .state
+        .lock()
+        .unwrap()
+        .app_token_responses
+        .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    tokio::time::pause();
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+    assert_eq!(f.provider.state.lock().unwrap().app_tokens, 1);
+    assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+
+    // Each delay is determined by the previous pass. The first ended at the token endpoint.
+    for (delay, responses) in [
+        (300, [503, 503]),
+        (300, [200, 200]),
+        (3600, [200, 503]),
+        (3600, [404, 404]),
+        (3600, [200, 200]),
+    ] {
+        for (id, status) in ids.iter().zip(responses) {
+            if status == 200 {
+                list(&f, id, vec![]);
+            } else if status == 404 {
+                queue(&f, status, None, resource_not_found());
+            } else {
+                queue(&f, status, None, json!({}));
+            }
+        }
+        // Under paused time the timeout ends one second before the expected due time.
+        let state = f.broker.state();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(delay - 1),
+                state.directory_refresh.pass_finished.notified()
+            )
+            .await
+            .is_err(),
+            "pass finished before {delay}s"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wait_for_directory_pass(&f).await;
+        assert!(f.provider.state.lock().unwrap().graph_responses.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "sole-admin", PrincipalRole::Admin);
+    f.store
+        .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
+            principal_id: "sole-admin".into(),
+            user_object_id: USER_OBJECT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    list(&f, GROUP_ID, vec![]);
+    queue(&f, 404, None, resource_not_found());
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+    assert_eq!(f.store.active_admin_principal_count().unwrap(), 0);
+    assert!(
+        f.store
+            .microsoft_blocked_at("sole-admin")
+            .unwrap()
+            .is_some()
+    );
+
+    // A blocked principal needs a by-ID read even when an enabled entry appears in a list.
+    list(&f, GROUP_ID, vec![user()]);
+    queue(&f, 200, None, user());
+    pass(&f).await;
+    assert!(
+        f.provider
+            .state
+            .lock()
+            .unwrap()
+            .graph_requests
+            .last()
+            .unwrap()
+            .contains(&format!("/users/{USER_OBJECT_ID}?"))
+    );
+    assert_eq!(f.store.active_admin_principal_count().unwrap(), 1);
+    assert_eq!(f.store.microsoft_blocked_at("sole-admin").unwrap(), None);
+    let (_, login) = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "restored-admin",
+    )
+    .await;
+    assert_signed_in(&login);
+}
+
+#[tokio::test]
+async fn management_bootstrap_creates_a_local_admin_and_managed_startup_repopulates_membership() {
+    // Referenced access-key types are deliberately outside this recovery path. See
+    // access_key_types_and_account_usernames_validate_their_settings_and_prerequisites,
+    // a_start_is_refused_while_a_saved_setting_names_an_access_key_type_the_configuration_lacks
+    // and a_reload_is_refused_while_a_saved_setting_names_an_access_key_type_it_removes.
+    let mut f = oidc_browser_fixture_with(false, true).await;
+    let (_, login) = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "before-bootstrap",
+    )
+    .await;
+    assert_signed_in(&login);
+    let cookie = session_cookie(&login).unwrap();
+    let method = microsoft_method_id(&f);
+    let person = f.store.list_principals().unwrap().remove(0).principal_id;
+    token(&f, "sole-admin", PrincipalRole::Admin);
+    f.store
+        .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
+            principal_id: "sole-admin".into(),
+            user_object_id: TENANT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    let mut managed = f.config.clone();
+    managed.browser_auth.oidc.microsoft.directory_enabled = true;
+    managed.usernames.email_domains = vec!["example.test".into()];
+    managed.access_key_types.insert(
+        "unused".into(),
+        agent_access_core::AccessKeyTypeConfig {
+            display_name: "Unused".into(),
+            description: None,
+            lifetime_options: vec!["1h".into()],
+            default_lifetime: "1h".into(),
+            self_service: false,
+        },
+    );
+    f.clock.advance_seconds(1);
+    list(&f, GROUP_ID, vec![user()]);
+    queue(&f, 404, None, resource_not_found());
+    f.broker.reload_config(&managed).await;
+    wait_for_directory_pass(&f).await;
+    assert_eq!(f.store.active_admin_principal_count().unwrap(), 0);
+    assert_eq!(evidence(&f, &person), [GROUP_ID]);
+    assert!(f.store.oidc_membership_renewal(&method).unwrap().is_some());
+
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    let bearer = "fixture-classless-recovery-credential";
+    std::fs::write(secret.path(), bearer).unwrap();
+    let mut recovery = managed.clone();
+    recovery.browser_auth.oidc.microsoft.directory_enabled = false;
+    recovery.browser_auth.oidc.microsoft.enabled = false;
+    recovery.usernames = Default::default();
+    recovery.access_key_types.clear();
+    recovery.identity.authority = "toml".into();
+    recovery.identity.sources = vec![IdentitySourceConfig {
+        name: "bootstrap".into(),
+        kind: "static_principals".into(),
+        header: "Authorization".into(),
+        scheme: "Bearer".into(),
+        principals: vec![agent_access_core::StaticPrincipalConfig {
+            principal: "bootstrap".into(),
+            token_refs: vec![format!("file:{}", secret.path().display())],
+        }],
+    }];
+    recovery.management.allow_classless_admin_identities = true;
+    recovery.management.admin_principals = vec!["bootstrap".into()];
+    agent_access_core::validate_broker_config(&recovery).unwrap();
+    drop(f.app);
+    f.broker.stop().await;
+    f.broker = TestBroker::start_config(&recovery).await;
+    f.app = f.broker.app();
+    assert!(evidence(&f, &person).is_empty());
+    assert!(f.store.oidc_membership_renewal(&method).unwrap().is_none());
+    assert!(
+        f.store
+            .resolve_browser_session(
+                f.broker.runtime().broker_token_hasher().unwrap(),
+                cookie.strip_prefix("aab_session=").unwrap()
+            )
+            .is_err()
+    );
+    let (status, result) = admin_write(
+        &f,
+        bearer,
+        Method::POST,
+        "/v1/admin/principals",
+        Some(json!({"principalId":"local-admin","kind":"user","role":"admin"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["result"].get("microsoftBlockedAt"),
+        Some(&Value::Null)
+    );
+    let (status, result) = admin_write(&f, bearer, Method::POST, "/v1/admin/principals/local-admin/login-methods/local-password/enable", Some(json!({"password":"temporary-fixture-passphrase","acknowledgeSeparateSignIn":true,"mustChangePassword":true}))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    list(&f, GROUP_ID, vec![user()]);
+    queue(&f, 404, None, resource_not_found());
+    drop(f.app);
+    f.broker.stop().await;
+    f.broker = TestBroker::start_with(
+        TestBroker::config_builder(&managed)
+            .microsoft_oidc_components(Arc::new(f.provider.clone()), Arc::new(f.clock.clone())),
+    )
+    .await;
+    f.app = f.broker.app();
+    wait_for_directory_pass(&f).await;
+    assert_eq!(evidence(&f, &person), [GROUP_ID]);
+    assert_eq!(f.store.active_admin_principal_count().unwrap(), 1);
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/auth/local/login")
+                .extension(ConnectInfo(
+                    "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(
+                    agent_access_provider::REQUEST_ID_HEADER,
+                    "recovered-local-admin",
+                )
+                .header("Host", "broker.example.test")
+                .header("Origin", "https://broker.example.test")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"principalId":"local-admin","password":"temporary-fixture-passphrase"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(session_cookie(&response).is_some());
+    let body = super::super::super::response_json(response).await;
+    let session = &body["result"];
+    assert_eq!(session["role"], "admin");
+    assert_eq!(
+        session["signInMethods"],
+        json!({"localPassword":"active","microsoft":"absent"})
+    );
+}
+
 #[tokio::test]
 async fn microsoft_directory_new_method_waiting_to_commit_survives_older_refresh() {
     let f = oidc_browser_fixture(false).await;
@@ -308,7 +587,7 @@ async fn microsoft_directory_new_method_waiting_to_commit_survives_older_refresh
     let (_, response) = sign.await;
     assert_signed_in(&response);
     gate.add_permits(1);
-    assert!(refresh.await.unwrap());
+    assert_eq!(refresh.await.unwrap(), RefreshOutcome::Normal);
     let person = f
         .store
         .list_principals()
@@ -363,7 +642,7 @@ async fn microsoft_directory_in_flight_list_leaves_a_new_admin_link_alone() {
     let (status, body) = link.await;
     assert_eq!(status, StatusCode::OK, "{body}");
     gate.add_permits(1);
-    assert!(pending.await.unwrap());
+    assert_eq!(pending.await.unwrap(), RefreshOutcome::Normal);
     let method = f.store.list_login_methods("target").unwrap().remove(0);
     assert_eq!(
         chrono::DateTime::parse_from_rfc3339(&method.created_at)

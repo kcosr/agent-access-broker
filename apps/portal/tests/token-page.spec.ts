@@ -1054,6 +1054,7 @@ for (const first of ["session", "options"] as const) {
       await expect(contexts.getByRole("checkbox")).toHaveCount(0);
       await expect(readOnlyCheckbox(page)).toHaveCount(0);
       await issueButton(page).click();
+      await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
       expect(model.issued[0].body).toMatchObject({ readOnly: true, allowedExecutionContexts: ["external"] });
       expect(model.errors).toEqual([]);
     } finally { releaseSession(); releaseOptions(); }
@@ -1069,6 +1070,7 @@ for (const invalid of [undefined, { mode: "write_capable", source: "user", group
     await expect(editor(page)).toContainText("Owner issuance policy unavailable");
     await readOnlyCheckbox(page).uncheck();
     await issueButton(page).click();
+    await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
     expect(model.issued[0].body).toMatchObject({ readOnly: false, allowedExecutionContexts: ["internal", "external"] });
   });
 }
