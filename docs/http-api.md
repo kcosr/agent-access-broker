@@ -769,7 +769,7 @@ before linking its principal. Creating or editing an email reservation returns
 | GET route | Result |
 | --- | --- |
 | `/v1/admin/directory/microsoft/users?q=…` | Up to 20 results with `objectId`, `displayName`, `mail`, `userPrincipalName` and `linkedPrincipalId`. An email reservation in the configured tenant counts as linked. |
-| `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. |
+| `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. Text search omits groups that Microsoft reports as non-security groups. A response from Microsoft with more than 20 rows fails the search before filtering. |
 | `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and the exact identity's `principalId` if linked. |
 
 `POST /v1/admin/groups/{group}/directory-refresh` accepts no body. It returns

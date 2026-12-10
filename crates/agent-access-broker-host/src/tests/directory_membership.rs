@@ -2840,6 +2840,64 @@ async fn directory_concurrent_creation_keeps_existing_person_and_evidence_at_cal
 }
 
 #[tokio::test]
+async fn directory_group_picker_omits_non_security_groups_and_link_verifies_them_by_id() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    let search = "/v1/admin/directory/microsoft/groups?q=Directory";
+    let distribution =
+        json!({"id":TENANT_ID,"displayName":"Directory Mail","securityEnabled":false});
+    let second = json!({"id":CLIENT_ID,"displayName":"Directory Readers","securityEnabled":true});
+    queue(
+        &f,
+        200,
+        None,
+        json!({"value":[group(), distribution, second]}),
+    );
+    let (status, reply) = get(&f, &admin, search).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let ids: Vec<_> = reply["result"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["objectId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [GROUP_ID, CLIENT_ID]);
+
+    queue(&f, 200, None, distribution.clone());
+    let (status, reply) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        &format!("/v1/admin/groups/{TEAM}/external-group-bindings"),
+        Some(json!({"externalGroupId":TENANT_ID})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(reply["reasonCode"], "directory_not_security_group");
+    assert!(
+        f.store
+            .list_external_group_bindings(Some(TEAM))
+            .unwrap()
+            .iter()
+            .all(|binding| binding.external_group_id != TENANT_ID)
+    );
+
+    let mut oversized: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "id": format!("00000000-0000-0000-0000-{i:012}"), "securityEnabled": true
+            })
+        })
+        .collect();
+    oversized.push(distribution);
+    queue(&f, 200, None, json!({"value":oversized}));
+    let (status, reply) = get(&f, &admin, search).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["reasonCode"], "directory_unavailable");
+}
+
+#[tokio::test]
 async fn directory_link_preserves_manual_members_and_reports_the_owner_on_conflict() {
     let f = oidc_browser_fixture(false).await;
     let admin = token(&f, "admin", PrincipalRole::Admin);

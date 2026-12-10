@@ -322,10 +322,11 @@ impl MicrosoftOidcProviderRuntime {
             if let Ok(id) = directory::object_id(q) {
                 return found(read.one_group(&id).await);
             }
-            let (rows, _) = read.page::<Group>(&Collection::Groups.search(q)).await?;
-            if rows.len() > 20 || rows.iter().any(|g| !g.security_enabled) {
+            let (mut rows, _) = read.page::<Group>(&Collection::Groups.search(q)).await?;
+            if rows.len() > 20 {
                 return Err(DirectoryError::Unavailable);
             }
+            rows.retain(|group| group.security_enabled);
             Ok(rows)
         }
         .await;
