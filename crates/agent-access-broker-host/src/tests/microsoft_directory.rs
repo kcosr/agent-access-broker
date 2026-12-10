@@ -336,6 +336,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         assert!(!body.to_string().contains("admin.directory.microsoft"));
     }
     let state = f.broker.state();
+    state.directory_refresh.stop();
     let snapshot = state.current();
     state
         .publish_snapshot(Arc::new(RuntimeSnapshot {
@@ -1228,12 +1229,70 @@ fn link_test_account(f: &OidcBrowserFixture, principal: &str, object: &str) {
 }
 
 #[tokio::test]
+async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapshot() {
+    let f = oidc_browser_fixture(false).await;
+    let state = f.broker.state();
+    link_test_account(&f, "person", USER_OBJECT_ID);
+    for binding in f.store.list_external_group_bindings(None).unwrap() {
+        f.store
+            .set_external_group_binding_enabled(&binding.binding_id, false, "test")
+            .unwrap();
+    }
+
+    let off = state.current();
+    state.directory_refresh.reloaded(&off, &off);
+    tokio::task::yield_now().await;
+    assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    f.provider.state.lock().unwrap().next_graph_gate = Some(gate.clone());
+    queue(&f, 200, None, user());
+    queue(&f, 404, None, resource_not_found());
+    let on = state.publish_snapshot(Arc::new(RuntimeSnapshot {
+        runtime: off.runtime.clone().with_microsoft_directory_fixture(),
+        ..(*off).clone()
+    }));
+    state.directory_refresh.reloaded(&off, &on);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.provider.state.lock().unwrap().next_graph_gate.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A same-provider publication does not reset the worker's interval. Only
+    // repeating the interrupted pass on this snapshot can consume the second answer.
+    let next = state.publish_snapshot(Arc::new((*on).clone()));
+    state.directory_refresh.reloaded(&on, &next);
+    // A listing fenced out by publication asks for an immediate repeat, without I/O.
+    assert!(!crate::directory_refresh::refresh_accounts(&state, on).await);
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 1);
+    gate.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.store.microsoft_blocked_at("person").unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 2);
+    assert!(
+        state
+            .directory_refresh
+            .shutdown(std::time::Duration::from_secs(10))
+            .await
+    );
+}
+
+#[tokio::test]
 async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
     let f = oidc_browser_fixture(false).await;
     link_test_account(&f, "person", USER_OBJECT_ID);
     // An off pass neither contacts Graph nor writes anything.
     pass(&f).await;
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
+    link_test_account(&f, "second", CLIENT_ID);
     enable_directory(&f);
     let before = std::fs::read(&f.audit_path).unwrap_or_default();
     let unchanged = || {
@@ -1241,7 +1300,7 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
         assert!(f.store.microsoft_blocked_at("person").unwrap().is_none());
         assert_eq!(std::fs::read(&f.audit_path).unwrap_or_default(), before);
     };
-    for status in [500, 404] {
+    for (attempt, status) in [500, 404].into_iter().enumerate() {
         f.provider
             .state
             .lock()
@@ -1254,8 +1313,12 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
             ));
         pass(&f).await;
         unchanged();
-        assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+        let fake = f.provider.state.lock().unwrap();
+        assert_eq!(fake.app_tokens, attempt + 1);
+        assert!(fake.graph_requests.is_empty());
+        assert!(f.store.microsoft_blocked_at("second").unwrap().is_none());
     }
+    f.store.unlink_oidc_login_method("second", "test").unwrap();
     for _ in 0..4 {
         queue(&f, 429, Some("0"), json!({}));
     }

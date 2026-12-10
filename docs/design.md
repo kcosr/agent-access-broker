@@ -2636,9 +2636,10 @@ pending enrollment permits a one-time token-email match; ordinary profile email,
 preferred username, UPN and aliases never match or merge accounts. The shared
 email canonicalizer trims whitespace, lowercases ASCII letters and accepts only
 an email-shaped value with a dotted domain, no control characters and at most
-320 UTF-8 bytes. It never truncates into a match. Every successful Microsoft
+320 UTF-8 bytes. It never truncates into a match. With directory integration off, a successful Microsoft
 sign-in refreshes the name from sanitized `name`, `preferred_username`, then
 token `email`, keeping the current name when none is usable. A usable token email updates the profile email and any username that follows it.
+With directory integration on, the directory refresh writes the existing account’s name and email.
 Failed or superseded callbacks and renewal preserve the profile. The
 Broker does not query Microsoft Graph at sign-in while directory integration is off.
 

@@ -1114,12 +1114,12 @@ existing name change,
 and `autoEnrolledGroupIds` for actual inserts. No name or raw claim is recorded.
 Enrollment changes and group setting changes have supplemental success records.
 
-Group evidence comes from a successful Microsoft login and expires at the
+With directory integration off, group evidence comes from a successful Microsoft login and expires at the
 configured TTL. When the operator enables
 [membership renewal](operator-guide.md#microsoft-membership-renewal), the
 Broker also renews it on demand while the person or their agents use the
 Broker, from the refresh token stored at their last Microsoft sign-in. There is
-no background directory sync or Graph expansion. On overage, existing or
+no background directory sync or Graph expansion while directory integration is off. On overage, existing or
 email-prepared users sign in without Microsoft groups and their renewal ends.
 A later complete sign-in can restore group access and renewal. JIT still requires a mapped group.
 Local groups, roles, direct grants, and tokens are independent of the directory
