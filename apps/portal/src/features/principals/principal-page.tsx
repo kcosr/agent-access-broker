@@ -178,7 +178,7 @@ function PrincipalFrame({
       }
       actions={
         <>
-          {blocked ? <span>Microsoft’s block lifts when Entra enables the account.</span> : <AdminButton
+          {blocked ? <span className="self-center">Microsoft’s block lifts when Entra enables the account.</span> : <AdminButton
             variant={active ? "danger-ghost" : "default"}
             icon={active ? "pause" : "play"}
             disabled={self && active}

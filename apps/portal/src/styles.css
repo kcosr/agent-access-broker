@@ -257,6 +257,11 @@
 }
 
 /* ---------- forms */
+.wb-modal.pt-directory-confirm {
+  width: min(56rem, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+}
+
 /* Field spacing comes from the kit's wb-form-stack and wb-form-row. This row
    keeps two equal columns where wb-form-row would wrap: in narrow modals
    (under its 2 × 200px) and around bare inputs (no Field). Narrower than

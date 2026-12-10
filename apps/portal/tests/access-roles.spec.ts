@@ -194,9 +194,9 @@ for (const role of ["admin", "auditor"] as const) {
     await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
     await expect(page.getByText("Entra Readers",{exact:true})).toBeVisible();
     const mapping = page.getByRole("row").filter({hasText:"Entra Readers"});
-    await expect(mapping).toContainText("Last refreshed");
+    await expect(mapping).toContainText("Last successful refresh");
     await expect(mapping.locator('time[datetime="2026-10-20T02:04:06.000Z"]')).toBeVisible();
-    await expect(mapping).toContainText("directory_unavailable");
+    await expect(mapping.getByTitle("directory_unavailable")).toHaveText("Could not reach the Microsoft directory. Try refreshing again.");
     const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
     const refresh = page.getByRole("button",{name:"Refresh now",exact:true});
     if(role==="admin"){
@@ -204,6 +204,8 @@ for (const role of ["admin", "auditor"] as const) {
       await live.click();
       await expect(page.getByRole("table",{name:"Members in Microsoft"})).toContainText("Entra");
       await expect(page.getByRole("row").filter({hasText:"Other"})).toContainText("Not in group");
+      await page.getByRole("button", {name:"Close Members in Microsoft"}).click();
+      await expect(page.getByRole("table", {name:"Members in Microsoft"})).toHaveCount(0);
       await refresh.click();
       await expect.poll(()=>refreshes).toBe(1);
       await page.goto(`${baseUrl}/ui/admin/groups/onboarding`);
@@ -214,6 +216,7 @@ for (const role of ["admin", "auditor"] as const) {
     }else{
       await expect(live).toHaveCount(0);
       await expect(refresh).toHaveCount(0);
+      await expect(page.locator("main .wb-toolbar")).toHaveCount(0);
       await expect(page.getByText("Microsoft directory refresh failed",{exact:true})).toHaveCount(0);
     }
     await page.goto(`${baseUrl}/ui/admin/groups/onboarding/members`);
@@ -223,8 +226,8 @@ for (const role of ["admin", "auditor"] as const) {
 
 test("the group list hides zero local members and live Microsoft membership belongs to its group", async ({ page }) => {
   const model = await fixture(page, "admin", false);
-  const groups = ["previous", "current"].map((groupId, count) => ({
-    groupId, displayName: groupId, status: "active", linked: true, memberCount: 3,
+  const groups = ["previous", "current", "manual"].map((groupId, count) => ({
+    groupId, displayName: groupId, status: "active", linked: groupId !== "manual", memberCount: 3,
     localMemberCount: count, failingMappingCount: count, members: [], policyReferenceSections: [],
     autoEnrollNewMicrosoftUsers: false, agentTokenIssuance: { mode: "disabled", allowedExecutionContexts: [] }
   }));
@@ -247,6 +250,8 @@ test("the group list hides zero local members and live Microsoft membership belo
   })}));
   await page.goto(`${baseUrl}/ui/admin/principals?kind=groups`);
   const table = page.getByRole("table",{name:"Groups",exact:true});
+  await expect(table.getByRole("row").filter({hasText:"previous"}).getByText("Linked", {exact:true})).toBeVisible();
+  await expect(table.getByRole("row").filter({hasText:"manual"}).getByText("Linked", {exact:true})).toHaveCount(0);
   await expect(table.getByRole("row").filter({hasText:"previous"})).not.toContainText("0 local members");
   await expect(table.getByRole("row").filter({hasText:"current"})).toContainText("1 local member");
 
@@ -657,6 +662,7 @@ test("Microsoft group picker previews current membership and permits linking a g
   await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}})}));
   await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
   const members = ["local","microsoft","local_and_microsoft","local"].map((source,i)=>({principalId:`person-${i}`,membership:{source,microsoft:[],local:null}}));
+  members[0]!.principalId = "person-0-e436541c-3824-4240-94c7-c7ed54bdd70f";
   await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
     groupId:"onboarding",displayName:"Onboarding",status:"active",linked:false,memberCount:members.length,
     agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members,policyReferenceSections:[],
@@ -679,14 +685,21 @@ test("Microsoft group picker previews current membership and permits linking a g
   await page.route(`**/microsoft/groups/${objectId}/members`, route => tooLarge
     ? route.fulfill({status:400,json:{ok:false,reasonCode:"directory_too_large",message:"too large"}})
     : route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:4,
-      members:[...members.slice(0,3).map((m,i)=>({principalId:m.principalId,objectId:`o${i}`,displayName:m.principalId,mail:null,accountEnabled:i!==1})),
+      members:[...members.slice(0,3).map((m,i)=>({principalId:m.principalId,objectId:`o${i}`,displayName:`person-${i}`,mail:`person${i}.directory-user@engineering.example.test`,accountEnabled:i!==1})),
         {principalId:null,objectId:"unowned",displayName:"Guest",mail:null,accountEnabled:true}]})}));
   await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
   const search = page.getByRole("combobox",{name:"Microsoft security group"});
+  const create = page.getByRole("button",{name:"Create mapping"});
+  await expect(page.getByText("Pick a Microsoft security group to create a mapping.")).toBeVisible();
+  await expect(page.getByRole("button",{name:"Refresh now"})).toHaveCount(0);
   await search.fill("Fi");
   await expect(page.getByRole("option",{name:/Already mapped/})).toBeDisabled();
   await page.getByRole("option",{name:/Finance/}).click();
-  await page.getByRole("button",{name:"Create mapping"}).click();
+  await expect(page.getByText(objectId,{exact:true})).toBeVisible();
+  const pickerBox = await search.boundingBox();
+  const createBox = await create.boundingBox();
+  expect(Math.abs(pickerBox!.y - createBox!.y)).toBeLessThan(5);
+  await create.click();
   const preview=page.getByRole("dialog",{name:"Confirm Microsoft group"});
   for (const [person, source] of [["person-0","Both"],["person-1","Entra"],["person-2","Both"],["person-3","Local"],["Guest","Entra"]]) {
     await expect(preview.getByRole("row").filter({hasText:person}).getByText(source!,{exact:true})).toBeVisible();
@@ -694,6 +707,23 @@ test("Microsoft group picker previews current membership and permits linking a g
   await expect(preview.getByRole("row").filter({hasText:"person-1"})).toContainText("Disabled");
   await expect(preview.getByRole("row").filter({hasText:"Guest"})).toContainText("No Broker account");
   await expect(preview.getByText("4 members in Microsoft")).toBeVisible();
+  const table = preview.getByRole("table", {name:"Microsoft group preview"});
+  for (const width of [1440, 1024, 901]) {
+    await page.setViewportSize({width, height:900});
+    await expect(table.getByRole("columnheader")).toHaveText(["Name", "Email", "Microsoft account", "Broker account", "Membership"]);
+    const markers = table.getByRole("cell", {name:/^(Local|Entra|Both)$/});
+    await expect(markers).toHaveCount(5);
+    for (const marker of await markers.all()) {
+      await expect(marker).toBeInViewport({ratio:1});
+    }
+    expect(await table.evaluate(node => {
+      for (let container = node.parentElement; container; container = container.parentElement) {
+        if (container.scrollWidth > container.clientWidth + 1) return false;
+        if (container.getAttribute("role") === "dialog") break;
+      }
+      return true;
+    }), `confirmation table fits at ${width}px`).toBe(true);
+  }
   expect(writes).toEqual([]);
   await preview.getByRole("button",{name:"Back"}).click();
   tooLarge=true;
@@ -718,7 +748,7 @@ for (const role of ["admin","auditor"] as const) {
       {method:"oidc",status:"disabled",oidc:{provider:"microsoft",tenantId:"tenant",userObjectId:id}},
     ])}));
     await page.route("**/directory/microsoft/users?q=*",route=>route.fulfill({json:envelope({results:[
-      {objectId:id,displayName:"Ada Directory",linkedPrincipalId:"target"},
+      {objectId:id,displayName:"Ada Directory",userPrincipalName:"ada@tenant.example",linkedPrincipalId:"target"},
       {objectId:"other",displayName:"Ada Other",linkedPrincipalId:"another-user"},
     ]})}));
     await page.goto(`${baseUrl}/ui/admin/principals/target`);
@@ -731,6 +761,10 @@ for (const role of ["admin","auditor"] as const) {
     await picker.fill("Ada");
     await expect(page.getByRole("option",{name:/Ada Other/})).toBeDisabled();
     await page.getByRole("option",{name:/Ada Directory/}).click();
+    await expect(page.getByText("Microsoft user",{exact:true})).toBeVisible();
+    await expect(page.getByText("ada@tenant.example",{exact:true})).toBeVisible();
+    await expect(page.getByText("Confirm Principal ID",{exact:true})).toBeVisible();
+    await expect(page.getByLabel("Confirm Principal ID")).toHaveAttribute("placeholder","Type the principal ID");
     await page.getByLabel("Confirm Principal ID").fill("target");
     await page.getByRole("checkbox",{name:/I understand this Microsoft account/}).check();
     const linking = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/target/login-methods/oidc/microsoft"));
@@ -759,9 +793,64 @@ test("Create user sends only the picked Microsoft identity and account settings"
   await expect(dialog.getByLabel("Display name")).toHaveCount(0);
   await dialog.getByRole("combobox",{name:"Microsoft user"}).fill("Ada");
   await page.getByRole("option",{name:/Ada Directory/}).click();
+  await expect(dialog.getByText("ada@example.test",{exact:true})).toBeVisible();
   await dialog.getByRole("button",{name:"Create user"}).click();
   await expect.poll(()=>body?.microsoftUserObjectId).toBe(objectId);
   for (const field of ["principalId","displayName","email","externalSubject","microsoftEnrollment"]) expect(body).not.toHaveProperty(field);
+});
+
+test("directory search distinguishes a failure from an empty result and clears it on the next input", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route => route.fulfill({
+    json:envelope({...config,microsoftDirectory:{enabled:true},microsoftEnrollment:{available:true}})
+  }));
+  await page.route("**/directory/microsoft/users?q=*", route => {
+    const query = new URL(route.request().url()).searchParams.get("q");
+    return query === "offline" ? route.fulfill({status:503,json:{ok:false,reasonCode:"directory_unavailable"}}) :
+      route.fulfill({json:envelope({results:[]})});
+  });
+  await page.goto(`${baseUrl}/ui/admin/principals`);
+  await page.getByRole("button",{name:"Create user",exact:true}).click();
+  const picker = page.getByRole("combobox",{name:"Microsoft user"});
+  const failure = page.getByText("Could not search the Microsoft directory. Try again.",{exact:true});
+  await picker.fill("offline");
+  await expect(page.locator(".wb-listbox").getByText("Could not search the Microsoft directory. Try again.")).toBeVisible();
+  await expect(page.getByText("No matches",{exact:true})).toHaveCount(0);
+  await picker.fill("a");
+  await expect(failure).toHaveCount(0);
+  await picker.fill("absent");
+  await expect(page.locator(".wb-listbox").getByText("No matches",{exact:true})).toBeVisible();
+  await picker.fill("offline");
+  await expect(failure).toBeVisible();
+  await picker.press("Escape");
+  await expect(failure).toHaveCount(0);
+});
+
+test("disabled mappings explain their refresh errors without offering Refresh now", async ({page}) => {
+  const model = await fixture(page,"admin",false);
+  await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({
+    ...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}
+  })}));
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true}})}));
+  await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
+    groupId:"onboarding",displayName:"Onboarding",status:"active",linked:true,memberCount:0,
+    agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members:[],policyReferenceSections:[]
+  })}));
+  const errors = [
+    ["directory_unavailable", "Could not reach the Microsoft directory. Try refreshing again."],
+    ["directory_object_not_found", "Microsoft could not find this group in the directory."],
+    ["directory_not_security_group", "This Microsoft group is not a security group."],
+    ["directory_too_large", "This group exceeds the 10,000-member refresh limit."],
+  ] as const;
+  await page.route("**/external-group-bindings", route => route.fulfill({json:envelope(errors.map(([code],i) => ({
+    bindingId:`binding-${i}`,groupId:"onboarding",externalGroupId:`group-${i}`,status:"disabled",directoryName:`Directory group ${i}`,
+    directoryError:code,directoryRefreshedAt:null
+  })))}));
+  await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
+  const table = page.getByRole("table",{name:"Microsoft group mappings"});
+  for (const [code, message] of errors) await expect(table.getByTitle(code)).toHaveText(message);
+  await expect(table.getByText("No successful refresh yet.")).toHaveCount(4);
+  await expect(page.getByRole("button",{name:"Refresh now"})).toHaveCount(0);
 });
 
 test("a user's groups show each membership source and omit linked groups from the add picker", async ({page}) => {
@@ -795,7 +884,11 @@ test("group creation prefills the directory name and a full picker page asks for
   const dialog=page.getByRole("dialog",{name:"Create group"});
   await expect(dialog.getByLabel("Display name")).toHaveValue("");
   await dialog.getByRole("combobox",{name:"Microsoft security group"}).fill("Fi");
-  await expect(dialog.getByText("Showing 20 results. Type more to narrow the search.")).toBeVisible();
+  const prompt = page.getByRole("listbox").getByRole("option").last();
+  await expect(prompt).toHaveText("Showing 20 results. Type more to narrow the search.");
+  await expect(prompt).toBeDisabled();
   await page.getByRole("option",{name:/Finance 12/}).click();
   await expect(dialog.getByLabel("Display name")).toHaveValue("Finance 12");
+  await expect(dialog.getByText("00000000-0000-0000-0000-000000000012", {exact:true})).toBeVisible();
+  await expect(page.getByText("Showing 20 results. Type more to narrow the search.")).toHaveCount(0);
 });

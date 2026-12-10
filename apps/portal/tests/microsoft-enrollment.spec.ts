@@ -346,9 +346,9 @@ test("directory profiles show their block and protect only the fields managed by
   await expect(signIn(page).getByRole("button", {name:"Edit Microsoft enrollment",exact:true})).toHaveCount(0);
   await expect(signIn(page).getByRole("combobox", {name:"Microsoft user"})).toHaveCount(0);
   const profile = page.getByRole("region", { name: "Profile", exact: true });
-  const [name, email] = [profile.getByRole("textbox").nth(0), profile.getByRole("textbox").nth(1)];
-  await expect(email).not.toBeEditable();
-  await name.fill("Prepared locally");
+  await expect(profile.getByRole("textbox")).toHaveCount(1);
+  await expect(profile.getByText("profile@example.test", { exact: true })).toBeVisible();
+  await profile.getByRole("textbox").fill("Prepared locally");
   await profile.getByRole("button", { name: "Save profile" }).click();
   await expect.poll(() => model.writes.map(w => w.body)).toContainEqual({displayName: "Prepared locally"});
   model.principal.microsoftEnrollment = null;
@@ -360,6 +360,15 @@ test("directory profiles show their block and protect only the fields managed by
   await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
   await expect(page.getByRole("button", {name:"Enable user"})).toHaveCount(0);
   await expect(page.getByText("Microsoft’s block lifts when Entra enables the account.")).toBeVisible();
-  await expect(name).not.toBeEditable();
-  await expect(email).not.toBeEditable();
+  await expect(profile.getByRole("textbox")).toHaveCount(0);
+  await expect(profile.getByRole("button", { name: "Save profile" })).toHaveCount(0);
+  await expect(profile.getByText("Prepared locally", { exact: true })).toBeVisible();
+  await expect(profile.getByText("profile@example.test", { exact: true })).toBeVisible();
+  await expect(profile.getByText("Microsoft directory refresh updates this name.")).toBeVisible();
+  await expect(profile.getByText("Microsoft manages this account’s email.")).toBeVisible();
+
+  await page.goto(assets.baseUrl + "/ui/admin/principals");
+  const blocked = page.getByRole("row").filter({hasText: "Prepared locally"});
+  await expect(blocked.getByText("Disabled", {exact: true})).toBeVisible();
+  await expect(blocked.getByText("Blocked by Microsoft", {exact: true})).toBeVisible();
 });

@@ -291,7 +291,10 @@ const openColumn = <T,>(href: (row: T) => string, id: (row: T) => string): DataC
 
 function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>[] {
   return [
-    statusColumn<PrincipalRecord>(),
+    {
+      ...statusColumn<PrincipalRecord>(),
+      extra: principal => principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null
+    },
     {
       key: "name",
       header: "Name",
@@ -364,7 +367,8 @@ const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
     sortable: true,
     truncate: true,
     minWidth: "16ch",
-    cell: (group) => groupName(group)
+    cell: (group) => groupName(group),
+    extra: group => directory && group.linked ? <Badge variant="outline">Linked</Badge> : null
   },
   {
     key: "id",
@@ -382,13 +386,12 @@ const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
     sortable: true,
     firstSortDir: "desc",
     align: "end",
-    cell: (group) => <>
-      {group.memberCount}
-      {directory && group.linked && group.localMemberCount !== undefined && group.localMemberCount > 0
+    cell: (group) => <span className="inline-flex flex-wrap items-center justify-end gap-2">
+      <span>{group.memberCount}{directory && group.linked && group.localMemberCount !== undefined && group.localMemberCount > 0
         ? ` · ${group.localMemberCount} local ${plural(group.localMemberCount, "member")}`
-        : null}
+        : null}</span>
       {directory && Boolean(group.failingMappingCount) ? <Badge tone="warning">Refresh failed</Badge> : null}
-    </>
+    </span>
   },
   {
     key: "description",

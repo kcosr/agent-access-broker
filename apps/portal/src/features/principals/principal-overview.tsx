@@ -24,6 +24,7 @@ import {
   Button,
   Checkbox,
   ErrorState,
+  Field,
   IconButton,
   Input,
   Modal,
@@ -161,10 +162,12 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
           <span className="wb-num">{principal.principalId}</span>
         </SettingsRow>
         <SettingsRow label="Display name" help={directoryName ? "Microsoft directory refresh updates this name." : principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
-          <Input readOnly={directoryName} value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />
+          {directoryName ? <span className="break-words">{principal.displayName || "—"}</span> :
+            <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />}
         </SettingsRow>
         <SettingsRow label="Email" help={directoryEmail ? "Microsoft manages this account’s email." : principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
-          <Input readOnly={directoryEmail} type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />
+          {directoryEmail ? <span className="break-words">{principal.email || "—"}</span> :
+            <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />}
         </SettingsRow>
         <SettingsRow label="History">
           <KeyValue
@@ -176,11 +179,11 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
         </SettingsRow>
         <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="profile" onDismiss={() => onUsernameChange(null)} />
         <FormError error={error} />
-        <div className="wb-settings-actions">
+        {!directoryName || !directoryEmail ? <div className="wb-settings-actions">
           <AdminButton type="submit" variant="primary" disabled={!dirty} pending={pending}>
             Save profile
           </AdminButton>
-        </div>
+        </div> : null}
       </AdminForm>
     </SettingsSection>
   );
@@ -512,8 +515,12 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             >
               {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
-                {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
-                <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
+                <Field label={directoryOn ? "Microsoft user" : "Microsoft User Object ID"}>
+                  {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
+                </Field>
+                <Field label="Confirm Principal ID">
+                  <Input mono placeholder="Type the principal ID" value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
+                </Field>
               </div>
               <Checkbox
                 label={<>I understand this Microsoft account will be able to authenticate as {principal.principalId}.</>}
