@@ -583,6 +583,96 @@ async fn microsoft_directory_failed_reads_keep_the_endpoint_status_and_one_retry
     );
 }
 
+#[tokio::test]
+async fn microsoft_directory_person_validates_inputs_and_bounds_the_group_read() {
+    use crate::microsoft_directory::Endpoint;
+    let f = oidc_browser_fixture(false).await;
+    let p = directory(&f);
+    for (id, groups) in [
+        ("broken", BTreeSet::new()),
+        (USER_OBJECT_ID, BTreeSet::from(["broken".into()])),
+    ] {
+        let captured = super::super::install_trace_capture().start();
+        let error = captured.run(p.person(id, &groups)).await.err().unwrap();
+        assert_eq!(
+            (error.kind, error.endpoint),
+            (DirectoryError::InvalidInput, Endpoint::Caller)
+        );
+        assert!(
+            !captured
+                .take_events()
+                .iter()
+                .any(|event| event["event"] == "microsoft_directory_read_failed")
+        );
+    }
+    assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
+    assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+    let groups = BTreeSet::from([GROUP_ID.to_uppercase()]);
+    queue(&f, 200, None, user());
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    let (_, matched) = p
+        .person(&USER_OBJECT_ID.to_uppercase(), &groups)
+        .await
+        .unwrap();
+    assert_eq!(matched, BTreeSet::from([GROUP_ID.into()]));
+    let next = format!(
+        "https://graph.microsoft.com/v1.0/users/{USER_OBJECT_ID}/transitiveMemberOf/microsoft.graph.group?$skiptoken=2"
+    );
+    queue(&f, 200, None, user());
+    for _ in 0..100 {
+        queue(&f, 200, None, json!({"value":[],"@odata.nextLink":next}));
+    }
+    assert_eq!(
+        p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
+        DirectoryError::Unavailable
+    );
+
+    let next = format!(
+        "https://graph.microsoft.com/v1.0/groups/{GROUP_ID}/transitiveMembers/microsoft.graph.user?$skiptoken=2"
+    );
+    queue(&f, 200, None, group());
+    queue(
+        &f,
+        200,
+        None,
+        json!({"value":[user()],"@odata.nextLink":next}),
+    );
+    queue(&f, 404, None, json!({}));
+    assert_eq!(
+        p.group_members(GROUP_ID).await.err().unwrap().kind,
+        DirectoryError::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn microsoft_directory_late_rejection_preserves_the_replacement_token() {
+    let f = oidc_browser_fixture(false).await;
+    let p = directory(&f);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    f.provider.state.lock().unwrap().next_graph_gate = Some(gate.clone());
+    queue(&f, 401, None, json!({}));
+    let old = p.clone();
+    let late = tokio::spawn(async move { old.search_users("late").await.err().unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.provider.state.lock().unwrap().next_graph_gate.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    queue(&f, 401, None, json!({}));
+    assert!(p.search_users("other").await.is_err());
+    f.provider.state.lock().unwrap().app_token_responses.push_back(fake_response(200,None,
+        FakeBody::Json(json!({"access_token":"rotated-graph-token","token_type":"Bearer","expires_in":3600}))));
+    queue(&f, 200, None, json!({"value":[]}));
+    p.search_users("rotate").await.unwrap();
+    gate.add_permits(1);
+    assert_eq!(late.await.unwrap().status, Some(401));
+    queue(&f, 200, None, json!({"value":[]}));
+    p.search_users("after").await.unwrap();
+    assert_eq!(f.provider.state.lock().unwrap().app_tokens, 2);
+}
+
 #[test]
 fn microsoft_directory_trims_names_before_bounding_and_skips_control_characters() {
     use agent_access_core::microsoft_oidc::directory::User;
@@ -590,14 +680,19 @@ fn microsoft_directory_trims_names_before_bounding_and_skips_control_characters(
     raw["displayName"] = json!(format!("{}Ada{}", " ".repeat(300), "é".repeat(200)));
     let name = serde_json::from_value::<User>(raw.clone()).unwrap().name();
     assert!(name.starts_with("Ada") && name.len() == 255);
-    for value in [" ", "Ada\n", "bad\u{7}name"] {
+    raw["displayName"] = json!("Ada\n");
+    assert_eq!(
+        serde_json::from_value::<User>(raw.clone()).unwrap().name(),
+        "Ada"
+    );
+    for value in [" ", "bad\u{7}name"] {
         raw["displayName"] = json!(value);
         assert_eq!(
             serde_json::from_value::<User>(raw.clone()).unwrap().name(),
             "person@example.test"
         );
     }
-    raw["userPrincipalName"] = json!("\tbroken");
+    raw["userPrincipalName"] = json!("bro\tken");
     assert_eq!(
         serde_json::from_value::<User>(raw).unwrap().name(),
         USER_OBJECT_ID

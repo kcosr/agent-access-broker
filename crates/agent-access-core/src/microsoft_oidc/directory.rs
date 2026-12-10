@@ -11,6 +11,7 @@ const GROUP_FIELDS: &str = "id,displayName,securityEnabled";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectoryError {
+    InvalidInput,
     Unavailable,
     NotFound,
     NotSecurityGroup,
@@ -20,6 +21,7 @@ pub enum DirectoryError {
 impl DirectoryError {
     pub fn reason(self) -> ReasonCode {
         match self {
+            Self::InvalidInput => ReasonCode::InputInvalid,
             Self::Unavailable => ReasonCode::DirectoryUnavailable,
             Self::NotFound => ReasonCode::DirectoryObjectNotFound,
             Self::NotSecurityGroup => ReasonCode::DirectoryNotSecurityGroup,
@@ -176,11 +178,8 @@ impl User {
 
 /// Clean a name from a Microsoft token or Graph before applying its byte limit.
 pub fn display_name(value: &str) -> Option<String> {
-    if value.chars().any(char::is_control) {
-        return None;
-    }
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
     let mut end = value.len().min(256);

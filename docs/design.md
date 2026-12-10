@@ -2628,7 +2628,7 @@ an email-shaped value with a dotted domain, no control characters and at most
 sign-in refreshes the name from sanitized `name`, `preferred_username`, then
 token `email`, keeping the current name when none is usable. A usable token email updates the profile email and any username that follows it.
 Failed or superseded callbacks and renewal preserve the profile. The
-Broker does not query Microsoft Graph.
+Broker does not query Microsoft Graph at sign-in while directory integration is off.
 
 An administrator can link a principal directly to a Microsoft user object ID or
 unlink that method, or prepare an account through pending email enrollment.

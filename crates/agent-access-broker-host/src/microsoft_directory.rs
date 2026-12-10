@@ -30,6 +30,7 @@ impl Default for MicrosoftDirectory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
+    Caller,
     Token,
     Graph,
 }
@@ -235,6 +236,7 @@ impl<'a> Read<'a> {
     async fn pages<T: DeserializeOwned>(
         &mut self,
         first: Url,
+        page_limit_error: DirectoryError,
         mut collect: impl FnMut(Vec<T>) -> Result<()>,
     ) -> Result<()> {
         let mut url = first;
@@ -246,7 +248,7 @@ impl<'a> Read<'a> {
                 None => return Ok(()),
             }
         }
-        Err(DirectoryError::TooLarge)
+        Err(page_limit_error)
     }
 }
 
@@ -314,13 +316,17 @@ impl MicrosoftOidcProviderRuntime {
         let result = async {
             let group = read.one_group(id).await?;
             let mut users = Vec::new();
-            read.pages(directory::group_members(id)?, |entries| {
-                if users.len() + entries.len() > 10_000 {
-                    return Err(DirectoryError::TooLarge);
-                }
-                users.extend(entries);
-                Ok(())
-            })
+            read.pages(
+                directory::group_members(id)?,
+                DirectoryError::TooLarge,
+                |entries| {
+                    if users.len() + entries.len() > 10_000 {
+                        return Err(DirectoryError::TooLarge);
+                    }
+                    users.extend(entries);
+                    Ok(())
+                },
+            )
             .await?;
             Ok((group, users))
         }
@@ -334,27 +340,7 @@ impl MicrosoftOidcProviderRuntime {
         id: &str,
         mapped: &BTreeSet<String>,
     ) -> ReadResult<(User, BTreeSet<String>)> {
-        let mut read = Read::new(self);
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
-            let user = read.one_user(id).await?;
-            let mut matched = BTreeSet::new();
-            if !mapped.is_empty() {
-                read.pages(directory::member_of(id)?, |entries: Vec<GroupId>| {
-                    matched.extend(
-                        entries
-                            .into_iter()
-                            .map(|g| g.id)
-                            .filter(|id| mapped.contains(id)),
-                    );
-                    Ok(())
-                })
-                .await?;
-            }
-            Ok((user, matched))
-        })
-        .await
-        .unwrap_or(Err(DirectoryError::Unavailable));
-        read.finish("person", result)
+        self.read_person(id, mapped, false).await
     }
 
     #[allow(dead_code)]
@@ -363,16 +349,63 @@ impl MicrosoftOidcProviderRuntime {
         id: &str,
         mapped: &BTreeSet<String>,
     ) -> ReadResult<(User, BTreeSet<String>)> {
-        let _permit = self
-            .directory
-            .sign_in_reads
-            .try_acquire()
-            .map_err(|_| ReadFailure {
-                kind: DirectoryError::Unavailable,
-                endpoint: Endpoint::Token,
-                status: None,
-                retries: 0,
-            })?;
-        self.person(id, mapped).await
+        self.read_person(id, mapped, true).await
+    }
+
+    async fn read_person(
+        &self,
+        id: &str,
+        mapped: &BTreeSet<String>,
+        sign_in: bool,
+    ) -> ReadResult<(User, BTreeSet<String>)> {
+        let caller_error = |kind| ReadFailure {
+            kind,
+            endpoint: Endpoint::Caller,
+            status: None,
+            retries: 0,
+        };
+        let normalize = |id: &str| {
+            directory::object_id(id).map_err(|_| caller_error(DirectoryError::InvalidInput))
+        };
+        let id = normalize(id)?;
+        let mapped = mapped
+            .iter()
+            .map(|id| normalize(id))
+            .collect::<ReadResult<BTreeSet<_>>>()?;
+        let _permit = if sign_in {
+            Some(
+                self.directory
+                    .sign_in_reads
+                    .try_acquire()
+                    .map_err(|_| caller_error(DirectoryError::Unavailable))?,
+            )
+        } else {
+            None
+        };
+        let mut read = Read::new(self);
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let user = read.one_user(&id).await?;
+            let mut matched = BTreeSet::new();
+            if !mapped.is_empty() {
+                read.pages(
+                    directory::member_of(&id)?,
+                    DirectoryError::Unavailable,
+                    |entries: Vec<GroupId>| {
+                        matched.extend(
+                            entries
+                                .into_iter()
+                                .map(|g| g.id)
+                                .filter(|id| mapped.contains(id)),
+                        );
+                        Ok(())
+                    },
+                )
+                .await?;
+            }
+            Ok((user, matched))
+        })
+        .await
+        .unwrap_or(Err(DirectoryError::Unavailable));
+        read.finish("person", result)
     }
 }

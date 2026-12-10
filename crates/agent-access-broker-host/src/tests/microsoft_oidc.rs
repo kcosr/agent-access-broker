@@ -250,6 +250,7 @@ struct AuthorizationGrant {
 struct FakeProviderState {
     app_token_responses: std::collections::VecDeque<TokenEndpointResponse>,
     graph_responses: std::collections::VecDeque<TokenEndpointResponse>,
+    next_graph_gate: Option<Arc<tokio::sync::Semaphore>>,
     graph_requests: Vec<String>,
     app_tokens: usize,
     active_key_id: String,
@@ -739,12 +740,9 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
             );
             assert_eq!(request.method(), Method::GET);
             assert!(request.body().is_empty());
-            assert!(
-                request
-                    .headers()
-                    .get("authorization")
-                    .is_some_and(|v| v == "Bearer fixture-graph-token")
-            );
+            assert!(request.headers().get("authorization").is_some_and(|v| v
+                == "Bearer fixture-graph-token"
+                || v == "Bearer rotated-graph-token"));
             let path = request.uri().path();
             if matches!(path, "/v1.0/users" | "/v1.0/groups") || path.contains("/transitive") {
                 let counts: Vec<_> = url::form_urlencoded::parse(
@@ -759,12 +757,21 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
                     "eventual"
                 );
             }
-            let mut state = self.state.lock().unwrap();
-            state.graph_requests.push(request.uri().to_string());
-            state
-                .graph_responses
-                .pop_front()
-                .expect("unscripted Graph request")
+            let (response, gate) = {
+                let mut state = self.state.lock().unwrap();
+                state.graph_requests.push(request.uri().to_string());
+                (
+                    state
+                        .graph_responses
+                        .pop_front()
+                        .expect("unscripted Graph request"),
+                    state.next_graph_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            response
         })
     }
 

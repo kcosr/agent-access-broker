@@ -66,6 +66,7 @@ async fn graph_error(
         operation,
         code,
         match error {
+            DirectoryError::InvalidInput => "Invalid Microsoft directory object ID",
             DirectoryError::Unavailable => "Microsoft directory is unavailable",
             DirectoryError::NotFound => "Microsoft directory object was not found",
             DirectoryError::NotSecurityGroup => "Microsoft group is not a security group",

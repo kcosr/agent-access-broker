@@ -172,23 +172,24 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
 async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
     let fixture = fixture_without_jit().await;
     prepare(&fixture, "prepared", Some("ada@example.test"));
+    let long_name = "a".repeat(257);
     let cases = [
         (
-            Some(" First name "),
+            Some(" First name \n"),
             Some("username@example.test"),
             Some("ada@example.test"),
             "First name",
             true,
         ),
         (
-            None,
+            Some(long_name.as_str()),
             Some(" Fallback username "),
             Some("changed@example.test"),
             "Fallback username",
             true,
         ),
         (
-            Some("bad name\n"),
+            Some("bad\nname"),
             Some("\t"),
             Some(" Capital@Example.Test "),
             "Capital@Example.Test",
