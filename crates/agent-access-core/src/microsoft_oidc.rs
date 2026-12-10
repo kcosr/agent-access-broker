@@ -1445,7 +1445,7 @@ mod tests {
         );
         let server = std::thread::spawn(move || {
             let mut accepted_requests = 0;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1466,11 +1466,12 @@ mod tests {
                 }
                 if request.ends_with(b"\r\n\r\n") {
                     accepted_requests += 1;
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                        )
-                        .unwrap();
+                    let response: &[u8] = if request.starts_with(b"GET /redirect ") {
+                        b"HTTP/1.1 302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    };
+                    stream.write_all(response).unwrap();
                     stream.flush().unwrap();
                 }
             }
@@ -1498,7 +1499,15 @@ mod tests {
             trusted.call(request).await,
             Err(MicrosoftOidcHttpError::RequestRejected)
         ));
-        assert_eq!(server.join().unwrap(), 1);
+        let graph = MicrosoftOidcHttpClient::for_graph(&snapshot).unwrap();
+        let redirect = graph
+            .client
+            .get(format!("https://{address}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]

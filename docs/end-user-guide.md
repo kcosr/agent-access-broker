@@ -25,8 +25,9 @@ temporary local password before continuing. An administrator may prepare your
 account by the email carried in your validated Microsoft token; the first match
 binds your immutable directory identity and keeps prepared access. That email
 can differ from your sign-in name. Contact your administrator if sign-in opens
-an unexpected account. Successful Microsoft sign-in refreshes your display name
-and updates your Broker profile email when Microsoft supplies a usable email address.
+an unexpected account. With directory integration off, Microsoft sign-in updates your name and usable
+email. With it on, Broker reads your profile when it first links or creates your
+account and updates it during directory refreshes.
 
 If the portal shows “This system needs attention. Please report it to an
 operator with audit access.”, pass that message to an operator with audit

@@ -408,6 +408,7 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
         (300, [200, 200]),
         (3600, [200, 503]),
         (3600, [404, 404]),
+        (3600, [404, 503]),
         (3600, [200, 200]),
     ] {
         for (id, status) in ids.iter().zip(responses) {
@@ -434,6 +435,29 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
         wait_for_directory_pass(&f).await;
         assert!(f.provider.state.lock().unwrap().graph_responses.is_empty());
     }
+    for mapping in f.store.directory_mappings(None, true).unwrap() {
+        f.store
+            .set_directory_binding_enabled(&mapping.binding_id, false, "test", None)
+            .unwrap();
+    }
+    let before = f.provider.state.lock().unwrap().graph_requests.len();
+    for _ in 0..2 {
+        let state = f.broker.state();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3599),
+                state.directory_refresh.pass_finished.notified()
+            )
+            .await
+            .is_err()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wait_for_directory_pass(&f).await;
+    }
+    assert_eq!(
+        f.provider.state.lock().unwrap().graph_requests.len(),
+        before
+    );
 }
 
 #[tokio::test]
@@ -632,8 +656,8 @@ async fn cookie_read(
     )
 }
 
-/// Execute the operator guide's exact batch, binding the ID as the sqlite3 shell does.
-fn run_documented_promotion(connection: &rusqlite::Connection, id: &str) {
+/// Execute the guide's batch in its own connection, then follow its final-row check.
+fn run_documented_promotion(path: &std::path::Path, id: &str) -> rusqlite::Result<bool> {
     use rusqlite::fallible_iterator::FallibleIterator;
     let recovery = include_str!("../../../../docs/operator-guide.md")
         .split_once("**Temporarily promote an existing user")
@@ -645,15 +669,23 @@ fn run_documented_promotion(connection: &rusqlite::Connection, id: &str) {
         .1
         .split_once("\n```")
         .unwrap()
-        .0;
-    let mut batch = rusqlite::Batch::new(connection, sql);
-    while let Some(mut statement) = batch.next().unwrap() {
-        if let Some(index) = statement.parameter_index(":principal_id").unwrap() {
-            statement.raw_bind_parameter(index, id).unwrap();
+        .0
+        .replace("<PRINCIPAL_ID>", &id.replace('\'', "''"));
+    let conn = rusqlite::Connection::open(path)?;
+    let mut promoted = Vec::new();
+    let mut batch = rusqlite::Batch::new(&conn, &sql);
+    while let Some(mut statement) = batch.next()? {
+        let is_result = statement.column_names().next() == Some("promoted_principal_id");
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if is_result {
+                promoted.push(row.get::<_, String>(0)?);
+            }
         }
-        let mut rows = statement.raw_query();
-        while rows.next().unwrap().is_some() {}
     }
+    let success = promoted == [id];
+    conn.execute_batch(if success { "COMMIT" } else { "ROLLBACK" })?;
+    Ok(success)
 }
 
 #[tokio::test]
@@ -682,6 +714,31 @@ async fn documented_database_recovery_promotes_one_user_while_the_last_admin_sta
     let admin = token(&f, "sole-admin", PrincipalRole::Admin);
     let auditor = token(&f, "temporary-admin", PrincipalRole::Auditor);
     let observer = token(&f, "observer", PrincipalRole::User);
+    token(&f, "disabled-user", PrincipalRole::User);
+    assert!(
+        admin_write(
+            &f,
+            &admin,
+            Method::PATCH,
+            "/v1/admin/principals/disabled-user",
+            Some(json!({"status":"disabled"}))
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert!(
+        admin_write(
+            &f,
+            &admin,
+            Method::POST,
+            "/v1/admin/principals",
+            Some(json!({"principalId":"robot","kind":"service_account"}))
+        )
+        .await
+        .0
+        .is_success()
+    );
     enable_test_password(&f, &admin, "temporary-admin", false).await;
     f.store
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
@@ -727,14 +784,27 @@ async fn documented_database_recovery_promotes_one_user_while_the_last_admin_sta
     drop(f.app);
     f.broker.stop().await;
     {
-        let conn =
-            rusqlite::Connection::open(&config.managed_store.as_ref().unwrap().path).unwrap();
-        for ineligible in ["does-not-exist", "sole-admin"] {
-            run_documented_promotion(&conn, ineligible);
+        let path = &config.managed_store.as_ref().unwrap().path;
+        let conn = rusqlite::Connection::open(path).unwrap();
+        for ineligible in ["does-not-exist", "sole-admin", "disabled-user", "robot"] {
+            assert!(
+                !run_documented_promotion(path.as_ref(), ineligible).unwrap(),
+                "{ineligible}"
+            );
             assert_eq!(f.store.active_admin_principal_count().unwrap(), 0);
         }
-        run_documented_promotion(&conn, "temporary-admin");
-        run_documented_promotion(&conn, "observer"); // The first promotion ended the emergency.
+        // A failure after promotion closes the batch connection and rolls back the role.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_test_recovery BEFORE UPDATE OF revoked_at ON broker_tokens
+            BEGIN SELECT RAISE(ABORT, 'test recovery rollback'); END;",
+        )
+        .unwrap();
+        assert!(run_documented_promotion(path.as_ref(), "temporary-admin").is_err());
+        assert_eq!(f.store.active_admin_principal_count().unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_test_recovery")
+            .unwrap();
+        assert!(run_documented_promotion(path.as_ref(), "temporary-admin").unwrap());
+        assert!(!run_documented_promotion(path.as_ref(), "observer").unwrap());
         assert_eq!(f.store.active_admin_principal_count().unwrap(), 1);
         let retained: String = conn.query_row("SELECT access_key_type FROM principal_access_key_types WHERE principal_id='temporary-admin'", [], |r| r.get(0)).unwrap();
         assert_eq!(retained, "personal");
@@ -1074,9 +1144,26 @@ async fn microsoft_directory_newer_failed_read_fences_older_success() {
 
 #[tokio::test]
 async fn microsoft_directory_jit_retries_when_its_only_verified_mapping_changes() {
-    for change in ["refresh", "failure", "reenable", "disable"] {
+    for (change, pending) in [
+        ("refresh", false),
+        ("failure", false),
+        ("reenable", false),
+        ("disable", false),
+        ("refresh", true),
+    ] {
         let f = oidc_browser_fixture(false).await;
         let admin = token(&f, "admin", PrincipalRole::Admin);
+        if pending {
+            token(&f, "pending", PrincipalRole::User);
+            f.store
+                .create_microsoft_enrollment(agent_access_core::MicrosoftEnrollmentCreateRequest {
+                    principal_id: "pending".into(),
+                    email: "ada@example.test".into(),
+                    actor: "test".into(),
+                    provider_generation: directory(&f).provider_generation(),
+                })
+                .unwrap();
+        }
         let snapshot = enable_directory_with_mappings(&f);
         let store = snapshot.runtime.managed_store().unwrap();
         list(&f, GROUP_ID, vec![]);
@@ -1125,7 +1212,15 @@ async fn microsoft_directory_jit_retries_when_its_only_verified_mapping_changes(
         barrier.release();
         let (_, response) = login.await;
         assert_callback_error(&response, "directory_unavailable", "jit-recheck");
-        assert_eq!(store.list_principals().unwrap().len(), 1, "{change}");
+        assert_eq!(
+            store.list_principals().unwrap().len(),
+            1 + usize::from(pending),
+            "{change}"
+        );
+        if pending {
+            assert!(store.microsoft_enrollment("pending").unwrap().is_some());
+            assert!(store.list_login_methods("pending").unwrap().is_empty());
+        }
         assert_eq!(
             db(&f)
                 .query_row(
@@ -1138,6 +1233,33 @@ async fn microsoft_directory_jit_retries_when_its_only_verified_mapping_changes(
             "{change}"
         );
     }
+}
+
+#[tokio::test]
+async fn directory_first_refresh_during_jit_does_not_turn_an_ineligible_match_into_a_retry() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    let gate = hold_graph(&f);
+    queue(&f, 200, None, user());
+    let login = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "first-refresh-race",
+    );
+    tokio::pin!(login);
+    tokio::select! { _=wait_for_graph(&f)=>(), _=&mut login=>panic!("callback finished before refresh") }
+    list(&f, GROUP_ID, vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    gate.add_permits(1);
+    assert_callback_error(
+        &login.await.1,
+        "oidc_admission_denied",
+        "first-refresh-race",
+    );
+    assert_eq!(f.store.list_principals().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2528,22 +2650,279 @@ async fn microsoft_directory_admin_person_read_times_out_without_a_write_and_rec
     assert_eq!(f.store.list_principals().unwrap().len(), 1);
     timed_out.add_permits(1);
 
+    token(&f, "target", PrincipalRole::User);
+    let before = f.store.principal("target").unwrap();
+    for (method, route, payload) in [
+        (
+            Method::POST,
+            "/v1/admin/principals",
+            json!({"microsoftUserObjectId":USER_OBJECT_ID}),
+        ),
+        (
+            Method::PUT,
+            "/v1/admin/principals/target/login-methods/oidc/microsoft",
+            json!({"userObjectId":USER_OBJECT_ID}),
+        ),
+    ] {
+        let gate = hold_graph(&f);
+        queue(&f, 200, None, user());
+        let write = admin_write(&f, &admin, method, route, Some(payload));
+        tokio::pin!(write);
+        tokio::select! { _=wait_for_graph(&f)=>(), result=&mut write=>panic!("premature write: {result:?}") }
+        list(&f, GROUP_ID, vec![]);
+        assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+        queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+        gate.add_permits(1);
+        let (status, body) = write.await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["reasonCode"], "directory_unavailable");
+        assert_eq!(f.store.list_principals().unwrap().len(), 2);
+        assert!(f.store.list_login_methods("target").unwrap().is_empty());
+        let after = f.store.principal("target").unwrap();
+        assert_eq!(
+            (&after.display_name, &after.email),
+            (&before.display_name, &before.email)
+        );
+    }
+    // One unchanged eligible match is sufficient, even if another was disabled.
+    let mappings = add_mapping(&f, TENANT_ID);
+    for id in &mappings {
+        list(&f, id, vec![]);
+    }
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
     let gate = hold_graph(&f);
     queue(&f, 200, None, user());
-    let creating = create();
-    tokio::pin!(creating);
-    tokio::select! { _=wait_for_graph(&f)=>(), result=&mut creating=>panic!("premature create: {result:?}") }
+    let write = create();
+    tokio::pin!(write);
+    tokio::select! { _=wait_for_graph(&f)=>(), result=&mut write=>panic!("premature write: {result:?}") }
+    let binding = f
+        .store
+        .directory_mappings(Some(TEAM), true)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.external_group_id == TENANT_ID)
+        .unwrap();
+    f.store
+        .set_directory_binding_enabled(&binding.binding_id, false, "test", None)
+        .unwrap();
+    queue(
+        &f,
+        200,
+        None,
+        json!({"value":[{"id":GROUP_ID},{"id":TENANT_ID}]}),
+    );
+    gate.add_permits(1);
+    let (status, reply) = write.await;
+    assert!(status.is_success(), "{reply}");
+    assert_eq!(
+        evidence(&f, reply["result"]["principalId"].as_str().unwrap()),
+        [GROUP_ID]
+    );
+}
+
+#[tokio::test]
+async fn directory_existing_sign_in_ignores_expired_evidence_but_rejects_malformed_claims() {
+    let f = oidc_browser_fixture(false).await;
+    link_test_account(&f, "existing", USER_OBJECT_ID);
+    enable_directory_with_mappings(&f);
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW);
+    claims.issued_at -= 86401;
+    let (_, accepted) = sign_in(&f, None, claims.clone(), "expired-evidence").await;
+    assert_signed_in(&accepted);
+    claims.groups = FakeGroupClaims::Malformed;
+    let (_, refused) = sign_in(&f, None, claims, "malformed-directory-claims").await;
+    assert_callback_error(
+        &refused,
+        "oidc_group_claims_incomplete",
+        "malformed-directory-claims",
+    );
+    assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+}
+
+#[tokio::test]
+async fn directory_new_sign_in_timeout_saves_nothing() {
+    let f = oidc_browser_fixture(false).await;
+    enable_directory_with_mappings(&f);
+    let _gate = hold_graph(&f);
+    queue(&f, 200, None, user());
+    let (_, response) = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "directory-callback-timeout",
+    )
+    .await;
+    assert_callback_error(
+        &response,
+        "directory_unavailable",
+        "directory-callback-timeout",
+    );
+    assert!(f.store.list_principals().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn directory_pending_browser_flow_uses_published_mode_after_toggle() {
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "admin", PrincipalRole::Admin);
+    link_test_account(&f, "existing", USER_OBJECT_ID);
+    f.broker.state().directory_refresh.stop();
+    let mut config = f.config.clone();
+    for enabled in [true, false] {
+        let mut claims = FakeTokenClaims::valid(FIXED_NOW);
+        claims.name = Some("Token Name".into());
+        f.provider.set_next_claims(claims);
+        let pending = start_browser_login(&f, None).await;
+        config.browser_auth.oidc.microsoft.directory_enabled = enabled;
+        f.broker.reload_config(&config).await;
+        assert_eq!(
+            f.broker
+                .runtime()
+                .managed_store()
+                .unwrap()
+                .microsoft_directory_enabled(),
+            enabled
+        );
+        let response = finish_browser_login(&f, &pending, "toggle-during-flow").await;
+        assert_signed_in(&response);
+        assert_eq!(
+            f.store
+                .principal("existing")
+                .unwrap()
+                .display_name
+                .as_deref()
+                == Some("Token Name"),
+            !enabled
+        );
+        assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn directory_concurrent_creation_keeps_existing_person_and_evidence_at_callback() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
     list(&f, GROUP_ID, vec![]);
     assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    let gate = hold_graph(&f);
+    let mut old = user();
+    old["displayName"] = json!("Stale Name");
+    queue(&f, 200, None, old);
+    let login = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "concurrent-create",
+    );
+    tokio::pin!(login);
+    tokio::select! { _=wait_for_graph(&f)=>(), _=&mut login=>panic!("callback finished before create") }
+    queue(&f, 200, None, user());
     queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    let (status, reply) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/principals",
+        Some(json!({"microsoftUserObjectId":USER_OBJECT_ID})),
+    )
+    .await;
+    assert!(status.is_success(), "{reply}");
+    let id = reply["result"]["principalId"].as_str().unwrap();
+    queue(&f, 200, None, json!({"value":[]}));
     gate.add_permits(1);
-    let (status, body) = creating.await;
-    assert!(status.is_success(), "{body}");
-    let id = body["result"]["principalId"].as_str().unwrap();
-    assert_eq!(body["result"].get("microsoftBlockedAt"), Some(&Value::Null));
-    assert!(evidence(&f, id).is_empty());
+    assert_signed_in(&login.await.1);
+    assert_eq!(f.store.list_principals().unwrap().len(), 2);
     assert_eq!(
         f.store.principal(id).unwrap().display_name.as_deref(),
         Some("Directory Person")
     );
+    assert_eq!(evidence(&f, id), [GROUP_ID]);
+}
+
+#[tokio::test]
+async fn directory_link_preserves_manual_members_and_reports_the_owner_on_conflict() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    let object = TENANT_ID;
+    let create_body = json!({"groupId":"manual","externalGroupId":object});
+    let (status, reply) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/groups",
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(f.store.group("manual").is_err());
+    enable_directory_with_mappings(&f);
+    for id in ["manual", "other"] {
+        assert!(
+            admin_write(
+                &f,
+                &admin,
+                Method::POST,
+                "/v1/admin/groups",
+                Some(json!({"groupId":id}))
+            )
+            .await
+            .0
+            .is_success()
+        );
+    }
+    let member = "/v1/admin/groups/manual/members/admin";
+    assert!(
+        admin_write(&f, &admin, Method::PUT, member, None)
+            .await
+            .0
+            .is_success()
+    );
+    let group = json!({"id":object,"displayName":"Directory Group","securityEnabled":true});
+    queue(&f, 200, None, group.clone());
+    list(&f, object, vec![]);
+    let (status, reply) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/groups/manual/external-group-bindings",
+        Some(json!({"externalGroupId":object})),
+    )
+    .await;
+    assert!(status.is_success(), "{reply}");
+    let local = || {
+        db(&f).query_row("SELECT COUNT(*) FROM principal_groups WHERE group_id='manual' AND principal_id='admin'", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    assert_eq!(local(), 1);
+    list(&f, object, vec![]);
+    assert!(
+        admin_write(
+            &f,
+            &admin,
+            Method::POST,
+            "/v1/admin/groups/manual/directory-refresh",
+            None
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert_eq!(local(), 1);
+    queue(&f, 200, None, group);
+    let (status, reply) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/groups/other/external-group-bindings",
+        Some(json!({"externalGroupId":object})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["target"]["conflict"]["group"], "manual");
+    assert!(
+        admin_write(&f, &admin, Method::DELETE, member, None)
+            .await
+            .0
+            .is_success()
+    );
+    assert_eq!(local(), 0);
 }

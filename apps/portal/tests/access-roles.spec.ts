@@ -183,7 +183,7 @@ for (const role of ["admin", "auditor"] as const) {
     })}));
     await page.route("**/external-group-bindings",route=>route.fulfill({json:envelope([{
       bindingId:"mapping",externalGroupId:group,groupId:"onboarding",status:"active",directoryName:"Entra Readers",
-      directoryRefreshedAt:null,directoryError:"directory_unavailable"
+      directoryRefreshedAt:"2026-10-20T02:04:06Z",directoryError:"directory_unavailable"
     }])}));
     await page.route("**/directory-refresh",route=>{refreshes++;return route.fulfill({json:envelope([])});});
     await page.route(`**/microsoft/groups/${group}/members`,route=>route.fulfill({json:envelope({
@@ -193,6 +193,10 @@ for (const role of ["admin", "auditor"] as const) {
     })}));
     await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
     await expect(page.getByText("Entra Readers",{exact:true})).toBeVisible();
+    const mapping = page.getByRole("row").filter({hasText:"Entra Readers"});
+    await expect(mapping).toContainText("Last refreshed");
+    await expect(mapping.locator('time[datetime="2026-10-20T02:04:06.000Z"]')).toBeVisible();
+    await expect(mapping).toContainText("directory_unavailable");
     const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
     const refresh = page.getByRole("button",{name:"Refresh now",exact:true});
     if(role==="admin"){
@@ -221,7 +225,7 @@ test("the group list hides zero local members and live Microsoft membership belo
   const model = await fixture(page, "admin", false);
   const groups = ["previous", "current"].map((groupId, count) => ({
     groupId, displayName: groupId, status: "active", linked: true, memberCount: 3,
-    localMemberCount: count, members: [], policyReferenceSections: [],
+    localMemberCount: count, failingMappingCount: count, members: [], policyReferenceSections: [],
     autoEnrollNewMicrosoftUsers: false, agentTokenIssuance: { mode: "disabled", allowedExecutionContexts: [] }
   }));
   await page.route("**/v1/auth/session", route => route.fulfill({json: envelope({
@@ -245,6 +249,9 @@ test("the group list hides zero local members and live Microsoft membership belo
   const table = page.getByRole("table",{name:"Groups",exact:true});
   await expect(table.getByRole("row").filter({hasText:"previous"})).not.toContainText("0 local members");
   await expect(table.getByRole("row").filter({hasText:"current"})).toContainText("1 local member");
+
+  await expect(table.getByRole("row").filter({hasText:"current"})).toContainText("Refresh failed");
+  await expect(table.getByRole("row").filter({hasText:"previous"})).not.toContainText("Refresh failed");
 
   await page.goto(`${baseUrl}/ui/admin/groups/previous/microsoft`);
   const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
@@ -755,4 +762,40 @@ test("Create user sends only the picked Microsoft identity and account settings"
   await dialog.getByRole("button",{name:"Create user"}).click();
   await expect.poll(()=>body?.microsoftUserObjectId).toBe(objectId);
   for (const field of ["principalId","displayName","email","externalSubject","microsoftEnrollment"]) expect(body).not.toHaveProperty(field);
+});
+
+test("a user's groups show each membership source and omit linked groups from the add picker", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
+  const memberships = ["local","microsoft","local_and_microsoft"].map((source,i) => ({
+    groupId:`source-${i}`, effective:true, source, microsoft:[], local:source==="microsoft" ? null : {createdBy:"admin",createdAt:"2026-10-20T00:00:00Z"}
+  }));
+  const groups = [...memberships.map(m=>m.groupId), "available-group", "linked-group"].map(groupId=>({
+    groupId, displayName:groupId, status:"active", linked:groupId!=="available-group", memberCount:0
+  }));
+  await page.route("**/v1/admin/principals/target", route=>route.fulfill({json:envelope({...principal(), groupMemberships:memberships})}));
+  await page.route("**/v1/admin/groups", route=>route.fulfill({json:envelope(groups)}));
+  await page.goto(`${baseUrl}/ui/admin/principals/target/groups`);
+  for (const [i, label] of ["Local","Entra","Both"].entries()) {
+    await expect(page.getByRole("row").filter({hasText:`source-${i}`}).getByText(label,{exact:true})).toBeVisible();
+  }
+  await page.getByRole("combobox",{name:"Group",exact:true}).click();
+  await expect(page.getByRole("option",{name:/available-group/})).toBeVisible();
+  await expect(page.getByRole("option",{name:/linked-group/})).toHaveCount(0);
+});
+
+test("group creation prefills the directory name and a full picker page asks for more text", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route=>route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
+  await page.route("**/directory/microsoft/groups?q=*", route=>route.fulfill({json:envelope({
+    results:Array.from({length:20},(_,i)=>({objectId:`00000000-0000-0000-0000-${String(i+1).padStart(12,"0")}`,displayName:`Finance ${i+1}`,mappedGroupId:null}))
+  })}));
+  await page.goto(`${baseUrl}/ui/admin/principals?kind=groups`);
+  await page.getByRole("button",{name:"Create group",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Create group"});
+  await expect(dialog.getByLabel("Display name")).toHaveValue("");
+  await dialog.getByRole("combobox",{name:"Microsoft security group"}).fill("Fi");
+  await expect(dialog.getByText("Showing 20 results. Type more to narrow the search.")).toBeVisible();
+  await page.getByRole("option",{name:/Finance 12/}).click();
+  await expect(dialog.getByLabel("Display name")).toHaveValue("Finance 12");
 });

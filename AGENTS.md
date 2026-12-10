@@ -374,7 +374,11 @@ transaction and preserve an independent local disable. A block can disable the
 last administrator. Startup and reload accept that state and identify Management
 bootstrap for recovery. Every authenticated `/v1/me` response carries `systemAttention`
 from the current active administrator count. Keep the sign-in and session responses free
-of that signal and preserve the required-password-change guard. Existing-account sign-in preserves name and email.
+of that signal and preserve the required-password-change guard. The portal reads
+the signal on its existing account fetches. Existing-account sign-in preserves name
+and email. For JIT, pending completion, administrator add and link, roll back with
+`directory_unavailable` only when every initially eligible group match is lost
+during the person read. Apply any surviving matches.
 
 With the directory switch off, Microsoft sign-in refreshes the sanitized display name and token email, keeping each
 when its claim is unusable. On group overage, admit established or email-prepared

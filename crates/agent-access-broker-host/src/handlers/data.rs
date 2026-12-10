@@ -191,10 +191,10 @@ async fn me_account(
     if !identity.authenticated {
         return Ok(MeAccount::default());
     }
-    let system_attention = Some(snapshot.system_attention().await?);
+    let management_enabled = snapshot.runtime.config().management.enabled;
     let Some(store) = snapshot.runtime.managed_store().cloned() else {
         return Ok(MeAccount {
-            system_attention,
+            system_attention: Some(false),
             ..MeAccount::default()
         });
     };
@@ -213,7 +213,9 @@ async fn me_account(
                         .map(agent_access_core::OidcMembershipRenewalRecord::status),
                 });
         Ok(MeAccount {
-            system_attention,
+            system_attention: Some(
+                management_enabled && store.active_admin_principal_count()? == 0,
+            ),
             microsoft_membership,
             account_username_notice: store.account_username_notice(&principal)?,
         })

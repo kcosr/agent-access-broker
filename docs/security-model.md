@@ -1383,8 +1383,9 @@ renewal token ended by disablement stay ended.
 With `browser_auth.oidc.microsoft.membership_renewal` enabled, Microsoft sign-in
 also requests `offline_access`, and the Broker keeps the Microsoft refresh token
 of each Microsoft login method so that requests from the person or their agents
-can renew expired or expiring group evidence on demand. Nothing renews on a
-timer. See the [operator guide](operator-guide.md#microsoft-membership-renewal)
+can renew expired or expiring group evidence on demand with directory
+integration off. With it on, redemption pauses and Broker keeps the tokens
+for renewal when integration is turned off again. See the [operator guide](operator-guide.md#microsoft-membership-renewal)
 for setup and outcomes.
 
 - **What is stored.** The refresh token covers the app registration's delegated
@@ -1400,8 +1401,8 @@ for setup and outcomes.
   in logs, audit records, errors or API responses.
 - **Compromise.** An attacker with the store (or a backup), the key ring and the
   client secret can mint ID tokens for the stored users until Microsoft revokes
-  them. The client secret already lets its holder act as the application; the
-  added exposure is per-user tokens. Rotate the client secret, then use Entra
+  them. The client secret also lets its holder read the tenant directory under the
+  application permissions granted for directory integration. Rotate the client secret, then use Entra
   **Revoke sessions** for the affected users (or remove their consent to the
   application). Deleting the Broker's records stops renewal but does not revoke
   tokens at Microsoft.

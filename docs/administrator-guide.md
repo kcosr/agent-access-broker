@@ -705,7 +705,8 @@ The Broker does not issue a key that could not work. The account must be
 one whose keys resolve: enabled, for a person with identity access that is
 not paused, with a usable name (a person's username, and for a service
 account an ID that is not a reserved or listed username), and in at most
-64 local groups. Otherwise the command is refused with the reason, the
+64 groups. The limit counts local groups with directory integration off and
+local plus Microsoft-linked groups with it on. Otherwise the command is refused with the reason, the
 same code the account's page shows as its access key problem and every key
 the account already holds lists as its status: `principal_disabled`,
 `identity_access_paused`, `no_account_username`,
@@ -1091,7 +1092,15 @@ current account status.
 
 A group with any Microsoft mapping, including a disabled mapping, takes no new
 manual or automatic local members while directory integration is on. Existing local
-members stay until removed. The Members tab distinguishes Local, Entra and Both.
+members stay until removed. For a linked group the groups list shows the
+local member count when positive and displays **Refresh failed** for a failing
+active mapping. On the Members tab, **Both** means the person is in the
+Microsoft group and their manual entry can be removed. **Entra** means the
+directory grants membership. For **Local**, add the person to the group in
+Entra or move them to an unlinked group. Manage local and service accounts
+in unlinked groups. Removing every mapping restores manual management. After
+changing membership in Entra, press **Refresh now** on the group's Microsoft
+tab to apply it before the next scheduled refresh.
 
 To give newly created Microsoft users a local baseline membership, enable
 **Automatically add new Microsoft users** on each desired group's **Overview**

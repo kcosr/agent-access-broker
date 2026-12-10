@@ -9138,6 +9138,7 @@ fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
         }
         ManagedStoreError::PrincipalBlockedByMicrosoft => "principal is blocked by Microsoft",
         ManagedStoreError::OidcLoginMethodConflict
+        | ManagedStoreError::DirectoryMembershipChanged
         | ManagedStoreError::DirectoryPersonOwned(_)
         | ManagedStoreError::DirectoryGroupOwned(_)
         | ManagedStoreError::ExternalGroupBindingConflict => {

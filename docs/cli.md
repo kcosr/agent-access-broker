@@ -942,7 +942,7 @@ and return `input_invalid`, with no supplied value in the message. A
 well-formed but unoffered value is refused with `lifetime_not_offered` and
 the first type in request order that does not offer it. The key belongs to that
 account, which must be one whose keys can work: an account that is disabled, paused, without a usable username or in more
-than 64 local groups is refused with that reason in `details.refusal`. It is
+than 64 groups (local groups with directory integration off, local plus linked groups with it on) is refused with that reason in `details.refusal`. It is
 printed once, in `result.key`; the command's output is the only copy. `list` shows each key's `status`:
 `active` or why it does not resolve now. `list` and `inspect` commands and
 `access-key-types list` permit auditors; every change requires the administrator

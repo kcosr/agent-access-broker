@@ -639,6 +639,8 @@ pub enum ManagedStoreError {
     OidcLoginMethodConflict,
     #[error("Microsoft identity or pending email is already owned")]
     DirectoryPersonOwned(String),
+    #[error("the matched Microsoft group mappings changed during the directory read; retry")]
+    DirectoryMembershipChanged,
     #[error("Microsoft users must be picked by object ID")]
     MicrosoftObjectIdRequired,
     #[error("group membership is managed by Microsoft")]
@@ -721,6 +723,7 @@ impl ManagedStoreError {
             Self::OidcFlowInvalid | Self::OidcCallbackStale => ReasonCode::OidcFlowInvalid,
             Self::OidcFlowExpired => ReasonCode::OidcFlowExpired,
             Self::OidcFlowCapacity => ReasonCode::OidcUnavailable,
+            Self::DirectoryMembershipChanged => ReasonCode::DirectoryUnavailable,
             Self::MicrosoftObjectIdRequired => ReasonCode::MicrosoftObjectIdRequired,
             Self::GroupMembershipManagedByMicrosoft => {
                 ReasonCode::GroupMembershipManagedByMicrosoft
@@ -3803,13 +3806,14 @@ impl ManagedStore {
                 }
                 display_name = Some(person.user.name());
                 email = person.user.email();
-                let matched = microsoft_directory::matched_directory_groups(&tx, person)?;
-                if jit_created && matched.groups.is_empty() && matched.mapping_changed {
-                    return Ok(OidcCompletionOutcome::Denied {
-                        reason: "directory_read_required".into(),
-                    });
+                match microsoft_directory::matched_directory_groups(&tx, person) {
+                    Err(ManagedStoreError::DirectoryMembershipChanged) => {
+                        return Ok(OidcCompletionOutcome::Denied {
+                            reason: "directory_read_required".into(),
+                        });
+                    }
+                    result => result?,
                 }
-                matched.groups
             }
         } else {
             match &request.external_group_ids {

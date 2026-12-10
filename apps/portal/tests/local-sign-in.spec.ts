@@ -59,8 +59,15 @@ test("system attention appears for an ordinary user, clears on refresh and stays
   await page.goto(`${baseUrl}/ui/account`);
   await expect(page.getByText(message, { exact: true })).toBeVisible();
   attention = false;
-  await page.clock.fastForward(5_001);
+  const initialReads = reads;
+  await page.clock.fastForward(65_000);
+  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  expect(reads).toBe(initialReads);
+  await page.reload();
   await expect(page.getByText(message, { exact: true })).toHaveCount(0);
+  const refreshedReads = reads;
+  await page.clock.fastForward(65_000);
+  expect(reads).toBe(refreshedReads);
   session.authenticated = false;
   attention = true;
   const signedInReads = reads;

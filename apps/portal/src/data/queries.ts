@@ -211,7 +211,6 @@ export function useOwnAccountDetails(enabled: boolean) {
     queryKey: portalQueryKeys.me(viewer),
     enabled: signedIn && enabled,
     staleTime: 60_000,
-    refetchInterval: q => q.state.data?.systemAttention ? 5_000 : 60_000,
     queryFn: () => runQuery(() => brokerApi.me())
   });
   return { query, systemAttention: query.data?.systemAttention === true, membership: query.data?.microsoftMembership ?? null, notice: query.data?.accountUsernameNotice ?? null };

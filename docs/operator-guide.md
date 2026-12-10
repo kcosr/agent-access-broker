@@ -1448,45 +1448,63 @@ stays on.
 
 1. Confirm the user's principal ID and that their sign-in method works.
    Stop the Broker and [back up the managed store](#backup-and-restore).
-2. Open the configured managed database with `sqlite3`. Run `.parameter init`
-   and `.parameter set :principal_id "'<PRINCIPAL_ID>'"`, replacing the placeholder
-   with the chosen ID and keeping both pairs of quotes to bind it as text. Run the following SQL as one batch with `.bail on`.
-   If any statement fails, close the connection to roll back. The output shows
-   the previous role and any service-policy assignments to restore later.
-   The final update must return exactly one principal ID. An empty result
-   means no eligible user was promoted.
+2. Save the SQL below in `promotion.sql`. Replace `<PRINCIPAL_ID>` with the
+   verified Broker ID, keeping the single quotes. The managed schema uses partial
+   indexes and requires SQLite 3.8.0 or later to open. See
+   [SQLite partial index support](https://www.sqlite.org/partialindex.html#supported_versions). Check `sqlite3 -version`.
+   SQLite 3.26 can run these statements. For an older shell, use a current
+   SQLite command-line shell or Python's `sqlite3` module linked to SQLite
+   3.8.0 or later. Keep one connection open for the entire transaction.
 
 ```sql
 BEGIN IMMEDIATE;
 CREATE TEMP TABLE recovery_user AS
-SELECT principal_id, role, strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS changed_at
+SELECT principal_id, role AS previous_role,
+       strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS changed_at
 FROM principals
-WHERE principal_id = :principal_id AND kind = 'user' AND status = 'active'
+WHERE principal_id = '<PRINCIPAL_ID>' AND kind = 'user' AND status = 'active'
   AND role <> 'admin'
   AND NOT EXISTS (SELECT 1 FROM principals WHERE kind = 'user'
                   AND status = 'active' AND role = 'admin');
-SELECT principal_id, role FROM recovery_user;
-SELECT service FROM service_policy_management_assignments
-WHERE principal_id IN (SELECT principal_id FROM recovery_user);
-DELETE FROM service_policy_management_assignments
-WHERE principal_id IN (SELECT principal_id FROM recovery_user);
-UPDATE broker_tokens
-SET revoked_at = (SELECT changed_at FROM recovery_user), revoked_by = 'operator-database-recovery'
-WHERE principal_id IN (SELECT principal_id FROM recovery_user)
-  AND token_class = 'admin' AND revoked_at IS NULL;
 UPDATE principals SET role = 'admin', updated_at = (SELECT changed_at FROM recovery_user)
-WHERE principal_id IN (SELECT principal_id FROM recovery_user)
-RETURNING principal_id;
-DROP TABLE recovery_user;
-COMMIT;
+WHERE principal_id IN (SELECT principal_id FROM recovery_user);
+CREATE TEMP VIEW promoted_user AS
+SELECT r.principal_id, r.previous_role, r.changed_at
+FROM recovery_user r JOIN main.principals p ON p.principal_id = r.principal_id
+WHERE p.role = 'admin' AND p.updated_at = r.changed_at;
+SELECT service FROM service_policy_management_assignments
+WHERE principal_id IN (SELECT principal_id FROM promoted_user);
+DELETE FROM service_policy_management_assignments
+WHERE principal_id IN (SELECT principal_id FROM promoted_user);
+UPDATE broker_tokens
+SET revoked_at = (SELECT changed_at FROM promoted_user), revoked_by = 'operator-database-recovery'
+WHERE principal_id IN (SELECT principal_id FROM promoted_user)
+  AND token_class = 'admin' AND revoked_at IS NULL;
+SELECT principal_id AS promoted_principal_id, previous_role, changed_at FROM promoted_user;
 ```
 
-3. Record the principal ID, previous role and assignments, operator, time and
+3. Run the file in batch mode with `-bail`. From a terminal, run the command
+   below with the configured managed database path. It reads the SQL file first
+   and then waits for your final statement on the same connection. Batch mode
+   stops at the first SQL error and closing that connection rolls back the open
+   transaction. An interactive shell can continue after errors.
+
+   ```sh
+   { cat promotion.sql && cat; } | stdbuf -oL sqlite3 -batch -bail /path/to/managed.sqlite
+   ```
+
+   Record any service names printed first. The final query must print exactly
+   one row with the chosen ID, previous role and timestamp. Only after verifying
+   that row and seeing no errors, type `COMMIT;`, press Enter, then Ctrl-D.
+   For an empty or unexpected result, or any failed statement, type `ROLLBACK;`
+   if the connection is still open, then Ctrl-D. Resolve the cause before retrying.
+
+4. Record the principal ID, previous role and assignments, operator, time and
    reason in your incident log. Direct SQL produces no Broker audit record.
    The promotion revokes this person's outstanding admin-class tokens. Restart
    with the same managed configuration, sign in as that user and open an admin
    page. Repair or appoint a permanent administrator and verify their sign-in.
-4. In the portal, have that administrator return the temporary administrator
+5. In the portal, have that administrator return the temporary administrator
    to their previous role and restore any recorded service-policy assignments.
    Issue replacement management tokens only if needed.
 
@@ -2559,6 +2577,21 @@ a Graph read. New and pending accounts are checked against the directory.
    The expiry clock and configured renewal resume. A new sign-in can supply
    fresh evidence.
 
+A newly created Entra account can briefly return `Request_ResourceNotFound`
+while Microsoft replicates it. A single such by-ID answer blocks the account.
+The next by-ID read that reports it enabled lifts the block. A first sign-in
+checks the mappings that existed when its person read began. If a new mapping
+is linked during that read and another match survives, sign-in proceeds and
+the next refresh adds the new membership. If the new mapping was the only
+qualifying group, JIT returns `oidc_admission_denied`. Sign in again once that
+mapping shows a successful refresh.
+
+Large tenants can have long passes. The timer reads accounts outside every
+successful mapping individually. Each picker search writes an audit record,
+and a members response can contain 10,000 entries. On 2026-12-10 the export
+script verified the directory queries in the owner's tenant, including
+Microsoft's `Request_ResourceNotFound` response.
+
 ### Enable the broker
 
 Configure the existing managed browser-auth foundation, then add:
@@ -2729,7 +2762,9 @@ never retargeted automatically to another tenant.
 With `browser_auth.oidc.microsoft.membership_renewal = true`, Microsoft sign-in
 also requests `offline_access` and the Broker stores the refresh token Microsoft
 returns, encrypted under the credential key ring, for that person's Microsoft
-login method. When a later request from the person or their agents finds the
+login method. Directory integration pauses renewal while preserving these tokens.
+Turning integration off resumes renewal. With integration off, when a later
+request from the person or their agents finds the
 Microsoft group evidence expired or about to expire, the Broker redeems that
 token for a new ID token, validates it like a sign-in, and replaces the
 evidence with its groups. After one sign-in, people normally keep their

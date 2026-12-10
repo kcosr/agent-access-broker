@@ -872,7 +872,7 @@ tokens and deletes every membership-renewal record. Reducing the configured
 membership TTL clamps existing evidence to the shorter window; other
 fingerprint-only changes preserve existing membership.
 
-Each accepted complete group claim replaces that login method's current rows in
+With directory integration off, each accepted complete group claim replaces that login method's current rows in
 `external_principal_groups` and refreshes the corresponding completeness window
 in `oidc_membership_refresh_state`. A complete empty group claim is
 authoritative: an already linked user may sign in and the replacement removes
@@ -883,7 +883,8 @@ refuse sign-in and preserve earlier evidence until its original `valid_until`. T
 configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
 
 With directory integration on and `oidc_provider_state.directory_applied = 1`,
-the same evidence rows count without either expiration check. Switch-on removes
+the same evidence rows count without either expiration check. Token overage does
+not clear contributions or retire renewal in this mode. Switch-on removes
 already lapsed rows before setting the marker. Switch-off clears the marker and
 keeps rows and renewal tokens. Each active mapping's `directory_read_seq` fences
 both successes and failures. `directory_refreshed_at` records the last successful
@@ -947,9 +948,10 @@ revokes browser sessions backed by that OIDC login method and deletes its
 refresh-state, Microsoft-group and membership-renewal rows, while leaving local
 group membership, the role, direct grants, and unrelated broker tokens intact.
 
-Every successful Microsoft sign-in refreshes the display name from the existing
-sanitized claim projection, keeping it when no usable value exists; profile email
-is unchanged. Initial local-group assignment then selects all active groups
+With directory integration off, Microsoft sign-in refreshes the display name and
+profile email from usable claims. With integration on, a first attachment or JIT
+creation uses the directory profile. The timer then updates the profile and
+existing-account sign-in leaves it alone. Initial local-group assignment then selects all active groups
 whose `auto_enroll_new_microsoft_users` flag is set when the principal's durable
 processed marker is false. New principals start false; migration marks all
 existing principals true. This includes post-migration email-prepared,

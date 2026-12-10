@@ -342,6 +342,9 @@ test("directory profiles show their block and protect only the fields managed by
   const model = await fixture(page);
   model.directoryEnabled = true;
   await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  await expect(signIn(page).getByRole("button", {name:"Cancel Microsoft enrollment",exact:true})).toBeEnabled();
+  await expect(signIn(page).getByRole("button", {name:"Edit Microsoft enrollment",exact:true})).toHaveCount(0);
+  await expect(signIn(page).getByRole("combobox", {name:"Microsoft user"})).toHaveCount(0);
   const profile = page.getByRole("region", { name: "Profile", exact: true });
   const [name, email] = [profile.getByRole("textbox").nth(0), profile.getByRole("textbox").nth(1)];
   await expect(email).not.toBeEditable();

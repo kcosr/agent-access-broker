@@ -327,7 +327,9 @@ All notable changes to this project are documented in this file.
 
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,
-  and preview the members of a group before linking it. The CLI accepts
+  and preview the members of a group before linking it. If every qualifying mapping
+  changes during a first sign-in, add or link, retry the operation. Broker saves the
+  account change only when its membership check completes. The CLI accepts
   `admin principals create --microsoft-user-object-id`. The existing sign-in
   registration needs the `User.Read.All` and `GroupMember.Read.All` application
   permissions with administrator consent.

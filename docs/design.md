@@ -1420,9 +1420,12 @@ differences. Only an authoritative by-ID read can lift a block.
 Existing-account sign-in makes no directory request. JIT and pending completion
 use a bounded person read before the store transaction. Only mappings whose latest
 attempt succeeded and whose identity and sequence still match may grant access.
-If a change to a mapping invalidates the last match during JIT sign-in, Broker
-returns `directory_unavailable` so the person can retry. An account with no
-matching group is denied admission. The store also fences renewal starts and
+If JIT, pending completion, administrator add or link loses every initially
+eligible match during the read, Broker returns `directory_unavailable` and
+rolls back the write. If some matches survive, they grant membership. A mapping
+already failing or awaiting its first successful refresh at read start is
+ineligible. Without an eligible match JIT denies admission, and a pending
+account can complete without the group. The store also fences renewal starts and
 commits with the applied directory marker.
 Access keys and identity tokens use the same active groups. The key resolution
 limit of 64 covers local and Microsoft-linked groups together.

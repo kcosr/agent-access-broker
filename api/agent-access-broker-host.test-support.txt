@@ -1532,6 +1532,7 @@ pub agent_access_core::managed_store::ManagedStoreError::CredentialExpired
 pub agent_access_core::managed_store::ManagedStoreError::CredentialInvalid(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::CredentialNotFound
 pub agent_access_core::managed_store::ManagedStoreError::DirectoryGroupOwned(alloc::string::String)
+pub agent_access_core::managed_store::ManagedStoreError::DirectoryMembershipChanged
 pub agent_access_core::managed_store::ManagedStoreError::DirectoryPersonOwned(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyInvalid(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyMissing(alloc::string::String)

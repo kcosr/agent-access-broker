@@ -387,8 +387,7 @@ sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
 
 Every authenticated `/v1/me` response includes the boolean `systemAttention`.
-It is true when management is enabled and the managed store has no active
-administrator. Anonymous responses omit it. A person who must change their
+A true value means the system needs an operator’s attention. Anonymous responses omit it. A person who must change their
 password sees the notice after doing so, because `/v1/me` returns
 `403 password_change_required` until then.
 

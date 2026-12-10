@@ -394,6 +394,9 @@ pub struct DirectoryMapping {
     pub directory_error: Option<String>,
     #[serde(skip)]
     pub read_seq: i64,
+    /// Whether this mapping could grant membership when the person read began.
+    #[serde(skip)]
+    pub eligible_for_membership: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -426,8 +429,10 @@ fn directory_mappings(
     group: Option<&str>,
     active: bool,
 ) -> Result<Vec<DirectoryMapping>, ManagedStoreError> {
-    let mut stmt=conn.prepare("SELECT binding_id, external_group_id, group_id, directory_name, directory_refreshed_at, directory_error, directory_read_seq, status
-        FROM external_group_bindings WHERE (?1 IS NULL OR group_id=?1) AND (NOT ?2 OR status='active') ORDER BY group_id, binding_id").map_err(sql_unavailable)?;
+    let mut stmt=conn.prepare("SELECT b.binding_id, b.external_group_id, b.group_id, b.directory_name, b.directory_refreshed_at, b.directory_error, b.directory_read_seq, b.status,
+            b.status='active' AND g.status='active' AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL
+        FROM external_group_bindings b JOIN groups g USING(group_id)
+        WHERE (?1 IS NULL OR b.group_id=?1) AND (NOT ?2 OR b.status='active') ORDER BY b.group_id, b.binding_id").map_err(sql_unavailable)?;
     collect_rows(
         stmt.query_map(params![group, active], |r| {
             Ok(DirectoryMapping {
@@ -439,51 +444,52 @@ fn directory_mappings(
                 directory_error: r.get(5)?,
                 read_seq: r.get(6)?,
                 status: r.get(7)?,
+                eligible_for_membership: r.get(8)?,
             })
         })
         .map_err(sql_unavailable)?,
     )
 }
 
-#[derive(Default)]
-pub(super) struct DirectoryGroupMatch {
-    pub(super) groups: Vec<(String, String)>,
-    pub(super) mapping_changed: bool,
-}
-
 pub(super) fn matched_directory_groups(
     tx: &Connection,
     person: &DirectoryPerson,
-) -> Result<DirectoryGroupMatch, ManagedStoreError> {
-    let targets = serde_json::json!(
-        person
-            .targets
-            .iter()
-            .filter(|target| person.groups.contains(&target.external_group_id))
-            .map(|target| (&target.binding_id, target.read_seq))
-            .collect::<Vec<_>>()
-    )
-    .to_string();
-    // Keep disappeared and superseded targets visible to the admission decision.
-    let mut stmt = tx.prepare(
-        "SELECT b.binding_id, b.external_group_id,
-            b.binding_id IS NULL OR b.status != 'active' OR b.directory_read_seq != target.value->>1,
-            g.status='active' AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL
-         FROM json_each(?1) target
-         LEFT JOIN external_group_bindings b ON b.binding_id=target.value->>0
-         LEFT JOIN groups g USING(group_id)"
-    ).map_err(sql_unavailable)?;
-    let mut rows = stmt.query([targets]).map_err(sql_unavailable)?;
-    let mut matched = DirectoryGroupMatch::default();
-    while let Some(row) = rows.next().map_err(sql_unavailable)? {
-        if row.get(2).map_err(sql_unavailable)? {
-            matched.mapping_changed = true;
-        } else if row.get(3).map_err(sql_unavailable)? {
-            matched.groups.push((
-                row.get(0).map_err(sql_unavailable)?,
-                row.get(1).map_err(sql_unavailable)?,
-            ));
-        }
+) -> Result<Vec<(String, String)>, ManagedStoreError> {
+    let targets: Vec<_> = person
+        .targets
+        .iter()
+        .filter(|target| {
+            target.eligible_for_membership && person.groups.contains(&target.external_group_id)
+        })
+        .map(|target| {
+            (
+                &target.binding_id,
+                &target.external_group_id,
+                target.read_seq,
+            )
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = tx
+        .prepare(
+            "SELECT b.binding_id, b.external_group_id FROM json_each(?1) target
+         JOIN external_group_bindings b ON b.binding_id=target.value->>0
+            AND b.external_group_id=target.value->>1 AND b.directory_read_seq=target.value->>2
+         JOIN groups g USING(group_id)
+         WHERE b.status='active' AND g.status='active'
+           AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL",
+        )
+        .map_err(sql_unavailable)?;
+    let matched = collect_rows(
+        stmt.query_map([serde_json::json!(targets).to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(sql_unavailable)?,
+    )?;
+    if matched.is_empty() {
+        return Err(ManagedStoreError::DirectoryMembershipChanged);
     }
     Ok(matched)
 }
@@ -741,7 +747,7 @@ impl ManagedStore {
             }
             insert_microsoft_login_method_tx(tx, principal, &subject, &now, actor)?
         };
-        let matched = matched_directory_groups(tx, person)?.groups;
+        let matched = matched_directory_groups(tx, person)?;
         let change = self.apply_directory_person_tx(
             tx,
             &method,

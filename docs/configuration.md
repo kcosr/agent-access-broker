@@ -992,6 +992,8 @@ max_pending_flows = 10000                # default; 100..100000
 jit_provisioning = true                  # default
 external_membership_ttl = "8h"          # default; 15m..24h
 membership_renewal = false               # default
+directory_enabled = false                # default
+directory_refresh_interval = "1h"        # default, 5m..24h
 ```
 
 - `public_origin`, when set, must be an `http` or `https` origin with no path,
@@ -1064,17 +1066,21 @@ secret references are not resolved.
   through 15 minutes. `max_pending_flows` is a global durable-flow cap from 100
   through 100,000.
 - `external_membership_ttl` uses the same duration syntax and must resolve to 15
-  minutes through 24 hours. Microsoft-derived group access is valid only until
+  minutes through 24 hours. With directory integration on, directory evidence
+  counts until refreshed. With it off, Microsoft-derived group access is valid only until
   this TTL expires unless the user completes another Microsoft login or, with
   `membership_renewal`, the broker renews it. Local group memberships, roles,
   and direct grants are independent.
 - `jit_provisioning = true` permits a new Microsoft user only when at least one
-  group Object ID in the complete ID-token claim maps to an active broker group.
-  An explicitly linked or matching email-prepared user may log in with a complete
-  empty or unmapped group set; that authoritative set removes prior Microsoft-derived
-  contributions without affecting local access. Set `jit_provisioning = false`
-  to require administrators to prepare every Microsoft user by explicit email
-  enrollment or Object-ID linking first. Profile email alone is not enrollment.
+  eligible mapped group matches. With directory integration on, Broker checks
+  the person’s groups in Graph. With it off, Broker checks the complete ID-token
+  group claim. With integration off, a linked or email-prepared user can log
+  in with a complete empty or unmapped group set. This clears Microsoft-derived
+  contributions and preserves local access. Set `jit_provisioning = false`
+  to require administrators to prepare each Microsoft user before sign-in.
+  With integration off they can reserve an email or link an object ID. With
+  integration on they pick the person by object ID, and automatic enrollment
+  applies only to unlinked groups. Profile email alone is not enrollment.
   Administrators can separately select managed groups with **Automatically add
   new Microsoft users** in the portal. This database setting adds persistent
   local membership once at the first successful Microsoft sign-in of a principal
@@ -1093,7 +1099,8 @@ secret references are not resolved.
   token; turning it on stores nothing until each person's next sign-in. In a
   tenant that restricts user consent, an administrator must grant
   `offline_access` before enabling it, or Microsoft sign-in asks for consent.
-  With it enabled, a request authenticated as a person whose Microsoft group
+  Directory integration pauses redemption and retains the tokens for switch-off.
+  With renewal enabled and directory integration off, a request from a person whose Microsoft group
   evidence has expired, or expires within a quarter of
   `external_membership_ttl`, redeems that token on demand for a new ID token
   and replaces the evidence with its groups. Nothing renews on a timer, and the
