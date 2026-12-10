@@ -355,6 +355,8 @@ test("directory profiles show their block and protect only the fields managed by
   model.principal.status = "disabled";
   await page.reload();
   await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
+  await expect(page.getByRole("button", {name:"Enable user"})).toHaveCount(0);
+  await expect(page.getByText("Microsoft’s block lifts when Entra enables the account.")).toBeVisible();
   await expect(name).not.toBeEditable();
   await expect(email).not.toBeEditable();
 });

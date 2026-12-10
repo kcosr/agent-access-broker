@@ -136,6 +136,8 @@ function PrincipalFrame({
   const name = identityDisplayName(principal.displayName);
   const admin = principal.role === "admin";
   const active = principal.status === "active";
+  const directoryEnabled = useConfigStatus().data?.microsoftDirectory?.enabled;
+  const blocked = Boolean(principal.microsoftBlockedAt) && directoryEnabled;
   const self = principal.principalId === session.principal;
   // Each grant once, whether it names the user, reaches them through groups, or both.
   const grantCount = referenceRows(principal.policyReferenceSections).length;
@@ -176,14 +178,14 @@ function PrincipalFrame({
       }
       actions={
         <>
-          <AdminButton
+          {blocked ? <span>Microsoft’s block lifts when Entra enables the account.</span> : <AdminButton
             variant={active ? "danger-ghost" : "default"}
             icon={active ? "pause" : "play"}
             disabled={self && active}
             onClick={() => (active ? confirmDisable() : void principals.patch(principal.principalId, { status: "active" }))}
           >
             {`${active ? "Disable" : "Enable"} ${serviceAccount ? "service account" : "user"}`}
-          </AdminButton>
+          </AdminButton>}
           <Menu
             label="More actions"
             items={[

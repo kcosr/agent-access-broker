@@ -65,12 +65,33 @@ pub struct MicrosoftDirectoryAccount {
     pub principal_id: String,
     pub method_id: String,
     pub object_id: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub blocked: bool,
+}
+
+impl MicrosoftDirectoryAccount {
+    pub fn changed(&self, user: Option<&User>) -> bool {
+        self.blocked == user.is_some_and(|u| u.account_enabled)
+            || user.is_some_and(|u| {
+                self.display_name.as_ref() != Some(&u.name())
+                    || u.email().is_some_and(|email| {
+                        self.email
+                            .as_deref()
+                            .and_then(canonical_microsoft_enrollment_email)
+                            .as_ref()
+                            != Some(&email)
+                    })
+            })
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicrosoftDirectoryAccountChange {
     pub blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<&'static str>,
     pub unblocked: bool,
     pub display_name_updated: bool,
     pub email_updated: bool,
@@ -130,9 +151,10 @@ impl ManagedStore {
         let conn = self.connection.lock().unwrap();
         let provider = require_oidc_provider_generation(&conn, generation)?;
         let prefix = format!("entra:v1:{}:", provider.tenant_id);
-        let mut stmt = conn.prepare("SELECT m.principal_id, m.login_method_id, substr(m.external_subject,length(?1)+1)
+        let mut stmt = conn.prepare("SELECT m.principal_id, m.login_method_id, substr(m.external_subject,length(?1)+1),
+            p.display_name,p.email,p.microsoft_blocked_at IS NOT NULL
             FROM principal_login_methods m JOIN principals p USING(principal_id)
-            WHERE m.method='oidc' AND m.external_provider='microsoft' AND p.kind='user'
+            WHERE m.status='active' AND m.method='oidc' AND m.external_provider='microsoft' AND p.kind='user'
             AND substr(m.external_subject,1,length(?1))=?1 AND m.created_at < ?2 ORDER BY m.principal_id").map_err(sql_unavailable)?;
         collect_rows(
             stmt.query_map(params![prefix, start], |r| {
@@ -140,6 +162,9 @@ impl ManagedStore {
                     principal_id: r.get(0)?,
                     method_id: r.get(1)?,
                     object_id: r.get(2)?,
+                    display_name: r.get(3)?,
+                    email: r.get(4)?,
+                    blocked: r.get(5)?,
                 })
             })
             .map_err(sql_unavailable)?,
@@ -168,7 +193,7 @@ impl ManagedStore {
         // Unlinking and linking the same subject creates a different method.
         // Recheck its identity and age in the transaction that will use the read.
         let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM principal_login_methods
-            WHERE principal_id=?1 AND login_method_id=?2 AND method='oidc' AND external_provider='microsoft'
+            WHERE principal_id=?1 AND login_method_id=?2 AND status='active' AND method='oidc' AND external_provider='microsoft'
             AND external_subject=?3 AND created_at < ?4)",params![id,account.method_id,subject,start],|r|r.get(0)).map_err(sql_unavailable)?;
         if !current {
             return Ok(None);
@@ -225,6 +250,11 @@ impl ManagedStore {
             (blocked || unblocked || display_name_updated || email_updated).then_some(
                 MicrosoftDirectoryAccountChange {
                     blocked,
+                    block_reason: blocked.then_some(if user.is_some() {
+                        "disabled"
+                    } else {
+                        "not_found"
+                    }),
                     unblocked,
                     display_name_updated,
                     email_updated,

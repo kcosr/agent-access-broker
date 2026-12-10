@@ -1866,7 +1866,7 @@ modes on the account: `from_email`, the default, is the lower-cased local
 part of the profile email while the email's domain is listed in
 `[usernames]`; `manual` is what an administrator set. The name is stored,
 never computed at lookup, and the store keeps it in step in the transaction
-that changes an input: account creation, a Microsoft sign-in or administrator change of email,
+that changes an input: account creation, an email change by an administrator, by Microsoft sign-in while directory integration is off, or by the directory refresh while it is on,
 an administrator change of mode, a sign-in of a person who holds none, and a bounded fill
 after startup and reload that names the accounts a newly listed domain
 covers. The fill runs in its own owner, one bounded batch per transaction

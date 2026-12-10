@@ -122,16 +122,22 @@ pub(crate) async fn refresh_accounts(
         return true;
     };
     let generation = provider.provider_generation();
-    let start = provider
-        .clock()
-        .now()
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
-    let cutoff = start.clone();
-    let accounts = match snapshot
-        .managed_store_call(move |store| store.microsoft_directory_accounts(generation, &cutoff))
+    let clock = provider.clock_arc();
+    let (start, accounts) = match state
+        .token_store_call_from_snapshot(snapshot.clone(), move |runtime| {
+            let start = clock.now().to_rfc3339_opts(SecondsFormat::Secs, true);
+            let accounts = runtime
+                .managed_store()
+                .ok_or(ManagedStoreError::VersionConflict)?
+                .microsoft_directory_accounts(generation, &start)?;
+            Ok((start, accounts))
+        })
         .await
     {
-        Ok(accounts) => accounts,
+        Ok(pass) => pass,
+        Err(ManagedStoreError::OidcProviderUnavailable | ManagedStoreError::VersionConflict) => {
+            return false;
+        }
         Err(error) => {
             tracing::warn!(
                 event = "microsoft_directory_refresh_failed",
@@ -160,9 +166,18 @@ pub(crate) async fn refresh_accounts(
             {
                 None
             }
-            Err(failure) if failure.endpoint == Endpoint::Token => break,
-            Err(_) => continue,
+            Err(failure) => {
+                tracing::warn!(event="microsoft_directory_account_read_failed",principalId=%account.principal_id,
+                    reasonCode=failure.kind.reason().as_str(),httpStatus=failure.status,"Could not read Microsoft account");
+                if failure.endpoint == Endpoint::Token {
+                    break;
+                }
+                continue;
+            }
         };
+        if !account.changed(user.as_ref()) {
+            continue;
+        }
         if state.application_owners.is_shutting_down() {
             return true;
         }
@@ -170,6 +185,7 @@ pub(crate) async fn refresh_accounts(
         let state = state.clone();
         let snapshot = snapshot.clone();
         let start = start.clone();
+        let principal_id = account.principal_id.clone();
         let owner = tokio::spawn(
             async move {
                 let _lease = lease;
@@ -185,7 +201,7 @@ pub(crate) async fn refresh_accounts(
             )) => return false,
             Ok(Err(error)) => tracing::warn!(
                 event = "microsoft_directory_refresh_failed",
-                reasonCode = error.reason_code().as_str(),
+                principalId=%principal_id, reasonCode = error.reason_code().as_str(),
                 "Could not apply account changes"
             ),
             Err(error) => tracing::error!(%error, "Microsoft directory account owner failed"),

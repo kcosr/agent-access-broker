@@ -532,8 +532,10 @@ pub(crate) async fn admin_config_status(
             .snapshot
             .managed_store_call(|store| {
                 Ok((
-                    store.oidc_provider_state()?,
-                    store.microsoft_directory_failing_mappings()?,
+                    store.oidc_provider_state().ok().flatten(),
+                    store
+                        .microsoft_directory_failing_mappings()
+                        .unwrap_or_default(),
                 ))
             })
             .await

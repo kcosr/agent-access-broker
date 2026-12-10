@@ -1966,6 +1966,7 @@ impl ManagedStore {
         Ok(principal)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_or_update_principal(
         &self,
         request: PrincipalWriteRequest,
