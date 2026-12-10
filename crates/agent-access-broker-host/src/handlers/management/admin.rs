@@ -1211,36 +1211,23 @@ where
                         )
                         .await;
                     }
-                    let id = result.group.group_id;
-                    match management_store_call(&context, move |store| {
+                    let id = result.group.group_id.clone();
+                    let row = management_store_call(&context, move |store| {
                         let group = store.group(&id)?;
                         let summary = store
                             .group_directory_summaries(Some(&id))?
                             .remove(&id)
-                            .unwrap_or_default();
-                        Ok(group_projection(
-                            with_access_key_types(json!(group), &access.current),
-                            summary,
-                        ))
+                            .ok_or(ManagedStoreError::GroupNotFound)?;
+                        Ok(group_projection(json!(group), summary))
                     })
                     .await
-                    {
-                        Ok(row) => management_pre_audited_success_response(
-                            &context,
-                            operation,
-                            owner_target,
-                            row,
-                        ),
-                        Err(error) => {
-                            management_store_error_response(
-                                &context,
-                                operation,
-                                owner_target,
-                                error,
-                            )
-                            .await
-                        }
-                    }
+                    .unwrap_or_else(|_| json!(result.group));
+                    management_pre_audited_success_response(
+                        &context,
+                        operation,
+                        owner_target,
+                        with_access_key_types(row, &access.current),
+                    )
                 }
                 Err(error) => {
                     management_store_error_response(&context, operation, owner_target, error).await
@@ -1849,15 +1836,19 @@ where
                 )
                 .await;
             }
-            management_store_call(&owner_context, move |store| {
-                let binding = store.external_group_binding(&binding.binding_id)?;
+            let id = binding.binding_id.clone();
+            let row = management_store_call(&owner_context, move |store| {
+                let binding = store.external_group_binding(&id)?;
                 let metadata = store.directory_mappings(Some(&binding.group_id), false)?;
-                Ok(binding_projection(
-                    &binding,
-                    metadata.iter().find(|m| m.binding_id == binding.binding_id),
-                ))
+                let current = metadata
+                    .iter()
+                    .find(|m| m.binding_id == id)
+                    .ok_or(ManagedStoreError::ExternalGroupBindingNotFound)?;
+                Ok(binding_projection(&binding, Some(current)))
             })
             .await
+            .unwrap_or_else(|_| binding_projection(&binding, None));
+            Ok(row)
         }
         .in_current_span()
         .with_current_subscriber(),

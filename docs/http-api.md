@@ -753,11 +753,15 @@ mappings are read. One preflight audit records the number read, the number
 failed, and the first ten failures. Each changed mapping separately records
 counts and up to 20 principal IDs added and 20 removed.
 
-The groups list and detail include `linked`, `localMemberCount` and
-`failingMappingCount`. With the switch on, either manual membership PUT and
-enabling auto-enrollment on a linked group return HTTP 409
+Group list, detail, create and update responses include `linked`,
+`localMemberCount` and `failingMappingCount`. If the post-write read fails or
+the row disappears, group and mapping writes return the committed record with
+directory fields absent or null. With the switch on, either manual membership
+PUT and enabling auto-enrollment on a linked group return HTTP 409
 `group_membership_managed_by_microsoft`. A group create may include
-`externalGroupId` to create the group and verified mapping together.
+`externalGroupId` to create the group and verified mapping together. With the
+switch on, combining it with `autoEnrollNewMicrosoftUsers: true` returns HTTP
+409 `group_membership_managed_by_microsoft`.
 
 The administrator principal list and detail include `microsoftBlockedAt`, a timestamp
 or null. While directory integration is enabled, a profile PATCH returns
@@ -1666,9 +1670,7 @@ Microsoft mapping and established-method operations are:
   `directory_not_security_group` or `directory_unavailable`. If another group
   owns the ID, the 409 response names it in `target.conflict.group`. The first
   membership refresh runs immediately. A failed refresh leaves the binding in
-  place and returns its `directoryError`. Creating a group with `externalGroupId`
-  and `autoEnrollNewMicrosoftUsers: true` returns 409
-  `group_membership_managed_by_microsoft`.
+  place and returns its `directoryError`.
 - `PATCH /v1/admin/groups/{group}/external-group-bindings/{binding}` accepts
   exactly `{"status":"active"}` or `{"status":"disabled"}` and returns the
   updated record. Group and external IDs are immutable. Disabling a binding

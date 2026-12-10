@@ -1167,6 +1167,116 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
     assert!(evidence(&f, "person").is_empty());
 }
 
+async fn post_during_initial_refresh(
+    f: &OidcBrowserFixture,
+    path: &str,
+    body: Value,
+    action: &str,
+    after_commit: impl FnOnce() -> Value,
+) {
+    let admin = token(f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(f);
+    queue(
+        f,
+        200,
+        None,
+        json!({"id":TENANT_ID,"displayName":"Picked group","securityEnabled":true}),
+    );
+    queue(f, 503, None, json!({}));
+    let verification = hold_graph(f);
+    let write = admin_write(f, &admin, Method::POST, path, Some(body));
+    tokio::pin!(write);
+    tokio::select! {
+        _ = wait_for_graph(f) => (),
+        result = &mut write => panic!("write completed before verification: {result:?}"),
+    }
+    let refresh = hold_graph(f);
+    verification.add_permits(1);
+    tokio::select! {
+        _ = wait_for_graph(f) => (),
+        result = &mut write => panic!("write completed before initial refresh: {result:?}"),
+    }
+    let committed = after_commit();
+    refresh.add_permits(1);
+    let (status, response) = write.await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    for (field, value) in committed.as_object().unwrap() {
+        assert_eq!(
+            response["result"].get(field),
+            Some(value),
+            "{field} in {response}"
+        );
+    }
+    let decisions: Vec<_> = std::fs::read_to_string(&f.audit_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["action"] == action)
+        .map(|row| row["decision"].clone())
+        .collect();
+    assert!(!decisions.is_empty());
+    assert!(
+        decisions.iter().all(|decision| decision == "allow"),
+        "{decisions:?}"
+    );
+}
+
+#[tokio::test]
+async fn group_post_returns_committed_record_when_response_read_fails() {
+    let f = oidc_browser_fixture(false).await;
+    let group_id = "committed-group";
+    post_during_initial_refresh(
+        &f,
+        "/v1/admin/groups",
+        json!({"groupId":group_id,"displayName":"Committed name","externalGroupId":TENANT_ID}),
+        "admin.groups.create",
+        || {
+            let mut committed = json!(f.store.group(group_id).unwrap());
+            committed["accessKeyTypes"] = json!(agent_access_core::GroupAccessKeyTypes::default());
+            // Make the later read fail to decode the display name.
+            assert_eq!(
+                db(&f)
+                    .execute(
+                        "UPDATE groups SET display_name=x'ff' WHERE group_id=?1",
+                        [group_id]
+                    )
+                    .unwrap(),
+                1
+            );
+            committed
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn binding_post_returns_committed_record_when_mapping_is_deleted() {
+    let f = oidc_browser_fixture(false).await;
+    post_during_initial_refresh(
+        &f,
+        &format!("/v1/admin/groups/{TEAM}/external-group-bindings"),
+        json!({"externalGroupId":TENANT_ID}),
+        "admin.groups.external_group_bindings.create",
+        || {
+            let committed = f
+                .store
+                .list_external_group_bindings(Some(TEAM))
+                .unwrap()
+                .into_iter()
+                .find(|binding| binding.external_group_id == TENANT_ID)
+                .unwrap();
+            f.store
+                .set_external_group_binding_enabled(&committed.binding_id, false, "test")
+                .unwrap();
+            f.store
+                .delete_external_group_binding(&committed.binding_id)
+                .unwrap();
+            json!(committed)
+        },
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn microsoft_directory_post_binding_returns_the_failed_first_refresh() {
     let f = oidc_browser_fixture(false).await;
