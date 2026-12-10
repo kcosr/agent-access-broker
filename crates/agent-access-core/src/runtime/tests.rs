@@ -3736,12 +3736,12 @@ fn search_token_options_preserve_authored_contexts_and_report_effective_preceden
         let context = ExecutionContext::new(context).unwrap();
         let clauses = &action.scalar_access().unwrap()[&context];
         assert!(clauses.iter().any(|boundary| boundary.matches("ENG")));
-        assert!(clauses.iter().all(|boundary| !boundary.matches("OPS")));
+        assert!(clauses.iter().any(|boundary| boundary.matches("OPS")));
         let authorization = runtime
             .plan_search_authorization(&snapshot, &identity, &context, "jira", "search")
             .unwrap();
         assert!(authorization.scope.matches("ENG"));
-        assert!(!authorization.scope.matches("OPS"));
+        assert!(authorization.scope.matches("OPS"));
     }
     let missing_scope = ExecutionContext::new("missing-scope").unwrap();
     let clauses = &action.scalar_access().unwrap()[&missing_scope];

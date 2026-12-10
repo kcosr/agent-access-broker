@@ -2088,10 +2088,9 @@ candidate per subject. Disabled managed grants
 may be temporarily subjectless, but subjectless grants never enter runtime
 candidate evaluation. A candidate is a grant subject that matches the identity
 (`subject_rank` 2 for a user match, 1 for a group match), whose `service` and
-`action` and execution context match, and whose
-`resources` selection authorizes **every** resolved target. Grants are not
-stitched: a single authored grant and concrete subject candidate must authorize
-the service, the action, and the entire resolved scope set on its own.
+`action` and execution context match. For ordinary operations a single grant's
+`resources` selection must authorize **every** resolved target. Native search
+plans coverage for the collection before resolving individual results.
 
 **Resource matching.** Resources declare supported exact, namespace, all or
 subtree selectors; each type validates its own canonical grammar.
@@ -2123,7 +2122,7 @@ alone must not shadow a lower grant for A and B on a request that targets both.
 Search retains its action-specific planning rules. See the
 [preview response contract](http-api.md) for the wire shape.
 
-**Precedence** (`top_policy_band`). Candidates are sorted by `subject_rank`
+**Ordinary operation precedence.** Matching candidates are sorted by `subject_rank`
 descending, then `priority` descending (default 0), then authored grant order
 ascending, then subject order within that grant ascending; only candidates at
 the best `subject_rank` **and** best `priority` survive. User grants always beat
@@ -2156,13 +2155,14 @@ entries, and context-ineligible entries never create unrestricted access.
 
 ### Search authorization planning
 
-Jira and Confluence search planning compiles each eligible grant's inclusion
-minus exclusion boundary before combining grants under the existing precedence
-and credential rules. Scalar project/space scopes can be finite values or all
-except finite exclusions. Confluence content search additionally retains exact
-page/blog and subtree predicates across the winning boundary union. Token restrictions intersect the result. This is not
-a global subtraction across grants: another eligible grant can restore access
-excluded by the first grant.
+Native search combines consecutive precedence bands from the highest while
+every grant selects the same credential mode. The first band containing another
+mode ends selection. Each contributing grant keeps its own exclusions, so
+another grant in the union can restore an excluded region. Token restrictions
+intersect the result. Scalar project and space scopes can be finite values or
+all except finite exclusions. Confluence content search also supports exact
+page/blog and page/folder subtree predicates. See
+[resource selection](resources.md#runtime-consistency-and-search).
 
 The provider constrains JQL/CQL before upstream pagination and counts and checks
 returned project/space containment against the same boundary. Missing or
@@ -2725,8 +2725,7 @@ authentication records), `decision`, `reasonCode`, `upstreamStatus`,
 grant metadata. TOML-backed grants include `configIndex`; managed-store grants
 include `grantId` and `grantVersion`; all runtime-selected grants include the
 `policyGeneration` for the snapshot used by the authorization decision. Search
-records carry every grant of the matched band in
-`searchAuthorization.matchedGrants`.
+records carry every contributing grant in `searchAuthorization.matchedGrants`.
 
 `callerId`, when present, names the authenticated trusted caller. It is separate
 from the end principal and `identitySource`; an ordinary Broker token retains its

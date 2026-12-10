@@ -524,19 +524,29 @@ all for lookup or audit purposes. Search audit records include
 `searchAuthorization` with the complete normalized clause authority, including
 credential failures after authorization and before provider dispatch.
 
-Native search chooses the global highest subject-rank and priority band from
-nonempty, context-eligible grant candidates, requires one usable credential mode,
-then unions its resource clauses and intersects the token boundary. An empty
-token intersection or unavailable selected credential never exposes a lower band.
-Disabled or context-ineligible positive entries contribute no authority, while
-exclusions remain effective. Each clause is included selectors minus exclusions;
-union keeps exclusions local so an independent grant may restore an exception.
-Namespace selectors match descendants, including nested namespaces, but neither
-the namespace itself nor similarly named siblings. Effective-access previews,
-caller discovery and token pickers use these same clauses and coverage proofs.
+A native search or listing requires a grant that names that action. Broker orders
+the nonempty grants for the caller, action and execution context by subject rank
+(direct user before group), then by descending priority (default 0). Grants
+tied on both form a band. The highest band must select one usable credential
+mode. Broker combines that band with each successive band in which every grant
+uses that mode. The first band containing a different mode ends selection,
+even if that credential is unavailable. The search never switches credentials.
 
-Jira issue search and Confluence page/blog search derive exact-only finite/cofinite
-query constraints from the clauses; namespace authority is a contract error. Jira
+For example, a direct `per_user` grant on a subtree and a group `per_user`
+grant on all spaces together allow all spaces. A `service` band ranked below
+both contributes nothing. A `service` band ranked *between* them stops
+selection at the subtree.
+
+Each contributing grant keeps its own inclusions and exclusions, so another
+grant may restore an excluded region. Disabled or context-ineligible positive
+entries contribute no authority, while exclusions remain effective. The token
+restriction intersects the combined coverage. An empty intersection denies
+the search. Caller filters only narrow the results. Namespace selectors match
+descendants only. Effective-access previews, caller discovery and token pickers
+use these same selection rules.
+
+Jira issue search and Confluence page/blog search constrain the upstream query
+with their admitted project, space or content predicates. Jira
 `project.list` and Confluence `space.list` instead filter live canonical keys inside
 the trusted provider through those clauses. CloudBees CI `job.list` similarly
 filters canonical job paths and intersects each container namespace with those

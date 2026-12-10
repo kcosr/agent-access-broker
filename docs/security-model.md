@@ -213,17 +213,17 @@ before resource-type-specific query validation, preventing locator errors from
 revealing hidden service types. Cursors bind current policy and caller state
 and never carry authority independently of renewed checks.
 
-Native search plans one normalized clause authority before obtaining execution
-access. It selects the globally highest subject-rank and priority band among
-nonempty grant candidates, requires one eligible credential mode, unions the
-selected grant clauses, then intersects token restrictions. Missing selected
-credentials, mixed modes, and empty token intersections deny without trying a
-lower grant band. Each clause keeps its own exclusions, so an independent grant
-can restore a specific exception. Namespace selectors match descendants only.
+Native search builds one authority before obtaining execution access. The
+highest subject-rank and priority band must select one usable credential mode.
+Broker combines grants from that band and successive bands until a band
+contains any other mode, even an unavailable one. A mixed highest band denies
+the search. Each contributing grant keeps its own exclusions, so another can
+restore an exception. Token restrictions intersect the union and an empty
+intersection denies the search. See [native search selection](resources.md#runtime-consistency-and-search).
 
 Jira issue search and Confluence page/blog search declare `UpstreamConstrained`
-enforcement: they derive strict exact-only boundaries, inject them into canonical
-JQL/CQL queries before upstream pagination, and validate every returned result.
+enforcement. They inject the admitted project, space or content predicates into
+canonical JQL/CQL before upstream pagination and validate the returned results.
 Jira `project.list`, Confluence `space.list`, CloudBees CI `job.list`, and GitLab
 repository discovery and full-text searches declare `ResultFiltered`: policy authorizes bounded candidate
 retrieval with the selected execution credential, then the trusted provider

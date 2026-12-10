@@ -325,13 +325,13 @@ Location search records use `scope: "location"`, `scopeType`, `resourceTypes`,
 `domain`, `evidenceLevel`, `credentialMode`, `matchedGrants`, `authorityDigest`,
 `grantBoundaries`, and `tokenBoundary` (null when unrestricted).
 Each boundary has `included` and `excluded` arrays of
-`{resourceType, selector}`. Grant boundaries form the winning band's union;
-the token boundary independently intersects that union. The protected audit
-retains complete authored boundaries, including exclusions. The digest binds
-canonical current authority, not an unrelated policy generation. Evidence level
-is `container_only` or `complete_lineage`; these fields describe authorization
-and never grant it independently. Ordinary agent discovery does not expose this
-protected audit shape.
+`{resourceType, selector}`. `matchedGrants` and `grantBoundaries` retain all
+grants from the consecutive bands selected for the collection, including the
+authored exclusions and any boundary already covered by another grant. The
+token boundary independently intersects the union. The digest binds the
+effective authority. The evidence level (`container_only` or `complete_lineage`)
+describes the checks required by that authority. Ordinary agent discovery omits
+this protected audit shape.
 
 For scalar searches, the envelope's descriptive `resourceScopes` summary is
 `["*"]` if any normalized clause has an all or namespace positive selector.

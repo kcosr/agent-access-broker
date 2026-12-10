@@ -224,25 +224,33 @@ resolution before staging again.
 
 ## Search and discovery
 
-Page and blog search select one winning grant band and credential mode for the
-whole collection. Same-mode ties form a union; a higher band's empty result does
-not fall back to a lower band. This can differ from individual point reads.
+Page search requires `search` on a grant, and blog search requires `blog.search`.
+For the whole collection, Broker combines the highest-ranked grants and
+successive lower bands using
+the same credential mode. Selection stops before the first band containing
+another mode. For example, a personal page-subtree grant and an all-spaces
+group grant both granting `search` with `per_user` cover all spaces when
+these are the only eligible grants. A point read ranks grants covering that
+specific target. See [native search selection](resources.md#runtime-consistency-and-search).
 
-Before dispatch, Broker compiles every selected inclusion and exclusion plus
-the independent token restriction into CQL, then adds the caller's filter and
+Before dispatch, Broker compiles the grant union and independent token
+restriction into CQL, then adds the caller's filter and
 requested spaces as further constraints. Exact content uses its ID; page subtree
 uses self-or-ancestor, and folder subtree uses ancestor for page search. These
 content predicates carry no inferred space. Space resources and explicit space
 filters keep their own predicates. Too-large or unrepresentable authority fails
 with `scope_unresolved`; no constraint is dropped or broadened.
 
-A collection whose complete winning grant and token boundaries contain only
-scalar space selectors retains the indexed-row path: one search request per page,
-without per-candidate metadata reads. Its space/lifecycle observation is indexed
+When one complete grant boundary provably covers another, Broker can omit the
+redundant boundary from execution. For example, an unrestricted all-spaces
+grant covers a page subtree. If the resulting grant boundaries and the full
+token restriction contain only space selectors, Broker uses the indexed-row
+path with one search request per page and no per-candidate metadata reads.
+Its space/lifecycle observation is indexed
 and can lag upstream changes. It checks requested-space admission, constrains CQL,
 and checks canonical indexed-row authority; upstream CQL may resolve a browser
-alias. Any content selector, including an exclusion or
-token restriction, requires fresh candidate metadata. Container-only proof reads
+alias. Any remaining content selector, including an exclusion or token
+restriction, requires fresh candidate metadata. Container-only proof reads
 the content and its actual space; hierarchy-dependent proof also walks current
 ancestry. Broker checks current authority and requested spaces, rejects stale
 indexed space, and repeats the required proof before release. Stable identity

@@ -902,7 +902,7 @@ fn restricted_broad_coverage_keeps_useful_narrow_authority() {
 }
 
 #[test]
-fn listing_top_band_and_request_fallback_have_distinct_coverage_and_enforcement() {
+fn same_mode_grants_show_full_coverage_for_listing_and_point_actions() {
     let mut config = config(&[]);
     config
         .policy
@@ -923,7 +923,7 @@ fn listing_top_band_and_request_fallback_have_distinct_coverage_and_enforcement(
     );
     assert_eq!(
         action_coverage(&page, "enumerate"),
-        [entry(exact("team-ci/payments/build-api"), false)]
+        [entry(ResourceSelector::All, false)]
     );
     assert!(matches!(
         page.access

@@ -1160,51 +1160,165 @@ fn lookup_planning_uses_viable_domains_and_never_a_conditional_universe() {
 }
 
 #[test]
-fn collections_select_global_band_before_token_and_keep_a_complete_protected_plan() {
-    let (mut config, fixture) = fixture();
-    fixture.state.lock().unwrap().candidates = vec![
-        location("document", 1, vec![content("directory", 10)]),
-        location("document", 2, vec![content("directory", 20)]),
-    ];
+fn collection_combines_direct_subtree_and_group_all_and_retains_the_authored_audit() {
+    let (mut config, _) = fixture();
     config.policy.grants = vec![
-        grant("group:agents", "search", "service", 0, &["eng"]),
-        grant("group:agents", "search", "service", 5, &["folder-a"]),
+        grant("group:agents", "search", "per_user", 0, &["all"]),
+        grant("user:person", "search", "per_user", 0, &["folder-a"]),
     ];
     let runtime = BrokerRuntime::new(config).unwrap();
     let snapshot = runtime.policy_snapshot();
     let narrowed = token(selection(&["folder-b"], &[]), "search");
+    for ceiling in [None, Some(&narrowed)] {
+        let admitted = runtime
+            .admit_containment_collection(
+                &snapshot,
+                &identity(),
+                &context(),
+                SERVICE,
+                "search",
+                ceiling,
+            )
+            .unwrap();
+        assert_eq!(admitted.policy.matched_grant.subject, "user:person");
+        let InvocationAuthority::ContainmentCollection(authority) = admitted.authority else {
+            panic!("collection authority");
+        };
+        let expected_level = if ceiling.is_some() {
+            ContainmentEvidenceLevel::CompleteLineage
+        } else {
+            ContainmentEvidenceLevel::ContainerOnly
+        };
+        assert_eq!(authority.evidence_level(), expected_level);
+        assert_eq!(
+            authority.uses_only_scalar_container_selectors(),
+            ceiling.is_none()
+        );
+        assert!(
+            authority
+                .matches_candidate(&location("document", 2, vec![content("directory", 20)]))
+                .unwrap()
+        );
+        assert_eq!(
+            authority
+                .matches_candidate(&location("document", 1, vec![content("directory", 10)]))
+                .unwrap(),
+            ceiling.is_none()
+        );
+        let SearchAuthorizationAudit::Location(audit) = admitted.search_audit.unwrap() else {
+            panic!("location audit");
+        };
+        assert_eq!(audit.evidence_level, expected_level);
+        assert_eq!(
+            audit
+                .matched_grants
+                .iter()
+                .map(|grant| grant.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["user:person", "group:agents"]
+        );
+        assert_eq!(audit.grant_boundaries.len(), 2);
+        assert_eq!(
+            audit.grant_boundaries[0].included[0].selector,
+            subtree("directory", 10)
+        );
+        assert_eq!(
+            audit.grant_boundaries[1].included[0].selector,
+            ResourceSelector::All
+        );
+        assert_eq!(audit.token_boundary.is_some(), ceiling.is_some());
+    }
+}
+
+#[test]
+fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap() {
+    let (mut config, _) = fixture();
+    config.policy.grants = vec![
+        grant("user:person", "search", "per_user", 0, &["document-one"]),
+        grant(
+            "group:agents",
+            "search",
+            "per_user",
+            0,
+            &["document-subtree"],
+        ),
+        grant("group:agents", "search", "per_user", 0, &["folder-a"]),
+    ];
+    let runtime = BrokerRuntime::new(config).unwrap();
     let admitted = runtime
         .admit_containment_collection(
-            &snapshot,
+            &runtime.policy_snapshot(),
             &identity(),
             &context(),
             SERVICE,
             "search",
-            Some(&narrowed),
+            None,
         )
-        .unwrap_or_else(|error| panic!("{error:?}"));
-    assert_eq!(admitted.policy.matched_grant.priority, Some(5));
+        .unwrap();
     let InvocationAuthority::ContainmentCollection(authority) = admitted.authority else {
         panic!("collection authority");
     };
+    let roots: BTreeSet<_> = authority
+        .grant_boundaries()
+        .iter()
+        .map(|boundary| {
+            let [root] = boundary.included() else {
+                panic!("one included root per subtree")
+            };
+            root.selector().clone()
+        })
+        .collect();
+    assert_eq!(authority.grant_boundaries().len(), 2);
     assert_eq!(
-        authority.evidence_level(),
-        ContainmentEvidenceLevel::CompleteLineage
+        roots,
+        BTreeSet::from([subtree("document", 1), subtree("directory", 10)])
     );
-    assert!(
-        !authority
-            .matches_candidate(&fixture.state.lock().unwrap().candidates[1])
-            .unwrap()
-    );
-    let SearchAuthorizationAudit::Location(audit) = admitted.search_audit.unwrap() else {
-        panic!("location audit");
-    };
-    assert_eq!(audit.grant_boundaries.len(), 1);
-    assert_eq!(
-        audit.grant_boundaries[0].included[0].selector,
-        subtree("directory", 10)
-    );
-    assert!(audit.token_boundary.is_some());
+}
+
+#[test]
+fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
+    let (mut config, _) = fixture();
+    config.policy.resource_groups.push(ResourceGroupDefinition {
+        id: "except-b".into(),
+        name: "Without folder B".into(),
+        included_resource_ids: vec!["all".into()],
+        excluded_resource_ids: vec!["folder-b".into()],
+    });
+    let mut direct = grant("user:person", "search", "service", 0, &[]);
+    direct.resources = selection(&[], &["except-b"]);
+    config.policy.grants = vec![
+        direct,
+        grant("group:agents", "search", "service", 0, &["document-two"]),
+    ];
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let ceiling = token(selection(&[], &["except-b"]), "search");
+    for token in [None, Some(&ceiling)] {
+        let admitted = runtime
+            .admit_containment_collection(
+                &runtime.policy_snapshot(),
+                &identity(),
+                &context(),
+                SERVICE,
+                "search",
+                token,
+            )
+            .unwrap();
+        let InvocationAuthority::ContainmentCollection(authority) = admitted.authority else {
+            panic!("collection authority");
+        };
+        assert_eq!(
+            authority.evidence_level(),
+            ContainmentEvidenceLevel::CompleteLineage
+        );
+        for (id, expected) in [(2, token.is_none()), (3, false)] {
+            assert_eq!(
+                authority
+                    .matches_candidate(&location("document", id, vec![content("directory", 20)]))
+                    .unwrap(),
+                expected
+            );
+        }
+    }
 }
 
 #[test]
@@ -1600,26 +1714,49 @@ async fn unavailable_winning_personal_material_does_not_expose_the_shadowed_serv
 }
 
 #[test]
-fn token_intersection_never_rescues_a_lower_collection_band_and_foreign_roots_stay_dormant() {
+fn token_intersection_uses_lower_collection_grants_only_above_the_mode_cutoff() {
     let (mut config, _) = fixture();
     config.policy.grants = vec![
-        grant("group:agents", "search", "service", 0, &["eng"]),
-        grant("group:agents", "search", "service", 5, &["document-one"]),
+        grant("user:person", "search", "per_user", 0, &["document-one"]),
+        grant("group:agents", "search", "per_user", 0, &["document-two"]),
     ];
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
     let ceiling = token(selection(&["document-two"], &[]), "search");
-    assert!(
-        runtime
-            .admit_containment_collection(
-                &runtime.policy_snapshot(),
+    for with_barrier in [false, true] {
+        if with_barrier {
+            config
+                .policy
+                .grants
+                .push(grant("group:agents", "search", "service", 5, &["eng"]));
+        }
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let snapshot = runtime.policy_snapshot();
+        let admitted = runtime.admit_containment_collection(
+            &snapshot,
+            &identity(),
+            &context(),
+            SERVICE,
+            "search",
+            Some(&ceiling),
+        );
+        assert_eq!(admitted.is_ok(), !with_barrier);
+        assert_eq!(
+            runtime.containment_has_access(
+                &snapshot,
                 &identity(),
                 &context(),
                 SERVICE,
                 "search",
-                Some(&ceiling)
-            )
-            .is_err()
-    );
+                Some(&ceiling),
+                |_| true
+            ),
+            !with_barrier
+        );
+    }
+}
+
+#[test]
+fn foreign_roots_stay_dormant() {
+    let (mut config, _) = fixture();
     let mut foreign = resource("foreign", content_type(), subtree("directory", 10));
     foreign.selector = ResourceSelector::Subtree {
         value: "https://other.example.test/content/directory/10".into(),
@@ -2756,7 +2893,7 @@ fn collection_digest_tracks_canonical_authority_and_survives_unrelated_publicati
     let (mut config, _) = fixture();
     config.policy.grants = vec![
         grant("group:agents", "search", "service", 0, &["folder-a"]),
-        grant("group:agents", "search", "service", 0, &["folder-b"]),
+        grant("user:person", "search", "service", 0, &["folder-b"]),
     ];
     let runtime = BrokerRuntime::new(config.clone()).unwrap();
     let snapshot = runtime.policy_snapshot();
@@ -2795,6 +2932,27 @@ fn collection_digest_tracks_canonical_authority_and_survives_unrelated_publicati
         .grants
         .retain(|grant| grant.resources.resource_ids != ["folder-a"]);
     assert_ne!(digest(&republished, None), original);
+    config
+        .policy
+        .grants
+        .push(grant("group:agents", "search", "service", 0, &["all"]));
+    let absorbed = PolicySnapshot::from_config(&config, snapshot.generation() + 3);
+    config
+        .policy
+        .grants
+        .retain(|grant| grant.resources.resource_ids == ["all"]);
+    let all_only = PolicySnapshot::from_config(&config, snapshot.generation() + 4);
+    assert_eq!(digest(&absorbed, None), digest(&all_only, None));
+    config.policy.grants[0]
+        .resources
+        .resource_ids
+        .push("folder-a".into());
+    let all_with_redundant_subtree =
+        PolicySnapshot::from_config(&config, snapshot.generation() + 5);
+    assert_eq!(
+        digest(&all_with_redundant_subtree, None),
+        digest(&all_only, None)
+    );
 }
 
 #[test]

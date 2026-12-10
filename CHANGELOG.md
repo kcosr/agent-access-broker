@@ -855,6 +855,11 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Native searches and listings now combine consecutive grant bands using the
+  selected credential mode. A narrower direct grant can therefore retain a
+  group's broader search access. Token restrictions apply to the union.
+  [Native search selection](docs/resources.md#runtime-consistency-and-search)
+
 - **Portal Bastion emblem and platform Back dismissal.** The portal adds the
   Bastion SVG favicon and replaces the blue shield brand mark across the top
   bar, sign-in, and authorization pages. Android Back and supported browser
