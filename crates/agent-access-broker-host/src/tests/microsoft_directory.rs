@@ -113,6 +113,16 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         p.search_users(USER_OBJECT_ID).await.err(),
         Some(DirectoryError::Unavailable)
     );
+    queue(
+        &f,
+        200,
+        None,
+        json!({"value":[user()],"@odata.nextLink": "https://graph.microsoft.com/v1.0/groups"}),
+    );
+    assert_eq!(
+        p.search_users("Di").await.err(),
+        Some(DirectoryError::Unavailable)
+    );
     queue(&f, 404, None, json!({}));
     assert!(p.search_users(USER_OBJECT_ID).await.unwrap().is_empty());
 }

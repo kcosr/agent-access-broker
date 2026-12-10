@@ -171,14 +171,18 @@ impl<'a> Read<'a> {
         Ok(group)
     }
 
-    async fn page<T: DeserializeOwned>(&mut self, url: &Url) -> Result<(Vec<T>, Option<String>)> {
+    async fn page<T: DeserializeOwned>(&mut self, url: &Url) -> Result<(Vec<T>, Option<Url>)> {
         let page: Page<Value> = decode(self.get(url, true).await?)?;
         let entries = page
             .value
             .into_iter()
             .map(decode)
             .collect::<Result<Vec<T>>>()?;
-        Ok((entries, page.next))
+        let next = page
+            .next
+            .map(|link| directory::next_page(url, &link))
+            .transpose()?;
+        Ok((entries, next))
     }
 
     async fn pages<T: DeserializeOwned>(
@@ -186,10 +190,10 @@ impl<'a> Read<'a> {
         first: Url,
         mut collect: impl FnMut(Vec<T>) -> Result<()>,
     ) -> Result<()> {
-        let mut url = first.clone();
-        for _ in 0..100 {
+        let mut url = first;
+        for page_index in 0..100 {
             let (entries, next) = self.page(&url).await.map_err(|e| {
-                if url != first && e == DirectoryError::NotFound {
+                if page_index > 0 && e == DirectoryError::NotFound {
                     DirectoryError::Unavailable
                 } else {
                     e
@@ -197,7 +201,7 @@ impl<'a> Read<'a> {
             })?;
             collect(entries)?;
             match next {
-                Some(link) => url = directory::next_page(&first, &link)?,
+                Some(next) => url = next,
                 None => return Ok(()),
             }
         }
