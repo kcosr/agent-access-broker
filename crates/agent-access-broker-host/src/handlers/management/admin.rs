@@ -2742,12 +2742,20 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        let method = store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-            principal_id: principal,
-            user_object_id: body.user_object_id,
-            actor,
-        })?;
+    let provider = context.snapshot.microsoft_oidc.clone();
+    match management_token_store_call(&state, &context, move |store, _, _| {
+        let clock = provider
+            .as_ref()
+            .map(|p| p.clock())
+            .unwrap_or(&agent_access_core::microsoft_oidc::SystemMicrosoftOidcClock);
+        let method = store.link_oidc_login_method_with_clock(
+            OidcLoginMethodLinkRequest {
+                principal_id: principal,
+                user_object_id: body.user_object_id,
+                actor,
+            },
+            clock,
+        )?;
         // Linking an identity that is already linked keeps its membership row.
         let membership = store.microsoft_membership(&method.principal_id)?;
         Ok((method, membership))

@@ -983,7 +983,8 @@ pub(crate) async fn microsoft_oidc_callback(
                             .transpose()?;
                         // First attachment and the refresh start use the same mutation fence.
                         // The Graph read and token validation run outside it.
-                        let callback_now = if directory_on { method_clock.now().to_rfc3339_opts(SecondsFormat::Secs,true) } else {callback_now};
+                        let method_created_at = method_clock.now();
+                        let callback_now = if directory_on { method_created_at.to_rfc3339_opts(SecondsFormat::Secs,true) } else {callback_now};
                         store.complete_oidc_login(
                             &token_hasher,
                             OidcCompleteLoginRequest {
@@ -998,6 +999,7 @@ pub(crate) async fn microsoft_oidc_callback(
                                 email,
                                 evidence_at,
                                 callback_now,
+                                method_created_at,
                                 session_ttl_seconds,
                                 created_by: "oidc-microsoft".to_string(),
                                 issued_at,

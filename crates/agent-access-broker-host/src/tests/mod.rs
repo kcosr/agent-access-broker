@@ -6919,6 +6919,7 @@ async fn managed_store_admin_and_user_token_smoke() {
                 display_name: None,
                 email: None,
                 evidence_at: observed_at.clone(),
+                method_created_at: observed_at.parse().unwrap(),
                 callback_now: observed_at,
                 session_ttl_seconds: 60 * 60,
                 created_by: "admin".to_string(),

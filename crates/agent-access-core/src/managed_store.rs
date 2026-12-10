@@ -3489,14 +3489,25 @@ impl ManagedStore {
         &self,
         request: OidcLoginMethodLinkRequest,
     ) -> Result<LoginMethodRecord, ManagedStoreError> {
+        self.link_oidc_login_method_with_clock(
+            request,
+            &crate::microsoft_oidc::SystemMicrosoftOidcClock,
+        )
+    }
+
+    pub fn link_oidc_login_method_with_clock(
+        &self,
+        request: OidcLoginMethodLinkRequest,
+        clock: &dyn crate::microsoft_oidc::MicrosoftOidcClock,
+    ) -> Result<LoginMethodRecord, ManagedStoreError> {
         validate_principal_id(&request.principal_id)?;
         validate_canonical_uuid(&request.user_object_id, "userObjectId")?;
         validate_actor(&request.actor)?;
-        let now = normalized_now_string();
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
+        let now = normalized_timestamp(clock.now());
         let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
         require_interactive_principal(&principal)?;
         if principal.microsoft_enrollment.is_some() {
@@ -3823,7 +3834,7 @@ impl ManagedStore {
                     login_method_id,
                     principal_id,
                     request.external_subject,
-                    callback_now,
+                    normalized_timestamp(request.method_created_at),
                     request.created_by
                 ],
             )
@@ -7227,6 +7238,7 @@ pub struct OidcCompleteLoginRequest {
     pub email: Option<String>,
     pub evidence_at: String,
     pub callback_now: String,
+    pub method_created_at: DateTime<Utc>,
     pub session_ttl_seconds: u64,
     pub created_by: String,
     /// The validated ID token's raw `iat` in seconds: Microsoft's own clock,
@@ -10979,6 +10991,7 @@ mod tests {
             email: Some("oidc@example.com".to_string()),
             evidence_at: callback_now.to_string(),
             callback_now: callback_now.to_string(),
+            method_created_at: callback_now.parse().unwrap(),
             session_ttl_seconds: 3_600,
             created_by: "oidc-microsoft".to_string(),
             issued_at: DateTime::parse_from_rfc3339(callback_now)

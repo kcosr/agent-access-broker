@@ -281,6 +281,35 @@ async fn microsoft_directory_new_method_waiting_to_commit_survives_older_refresh
 }
 
 #[tokio::test]
+async fn microsoft_directory_in_flight_list_leaves_a_new_admin_link_alone() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    token(&f, "target", PrincipalRole::User);
+    let snapshot = enable_directory_with_mappings(&f);
+    let state = f.broker.state();
+    let gate = hold_graph(&f);
+    list(&f, GROUP_ID, vec![user()]);
+    let pending =
+        tokio::spawn(
+            async move { crate::directory_refresh::refresh_accounts(&state, snapshot).await },
+        );
+    wait_for_graph(&f).await;
+    f.clock.advance_seconds(1);
+    let (status, body) = admin_write(
+        &f,
+        &admin,
+        Method::PUT,
+        "/v1/admin/principals/target/login-methods/oidc/microsoft",
+        Some(json!({"userObjectId": USER_OBJECT_ID})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    gate.add_permits(1);
+    assert!(pending.await.unwrap());
+    assert!(evidence(&f, "target").is_empty());
+}
+
+#[tokio::test]
 async fn microsoft_directory_newer_failed_read_fences_older_success() {
     let f = oidc_browser_fixture(false).await;
     let admin = token(&f, "admin", PrincipalRole::Admin);
