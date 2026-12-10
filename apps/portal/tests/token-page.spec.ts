@@ -795,9 +795,9 @@ test("read-only issuers keep Follow current grants and issue an explicit durable
   await expect(editor(page).getByRole("button", { name: "Follow current grants", exact: true })).toBeEnabled();
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("future-reads");
   await issueButton(page).click();
-  expect(model.issued[0].body).toEqual({ name: "future-reads", ttl: "1h", readOnly: true, allowedExecutionContexts: ["internal", "external"] });
   const reveal = page.getByRole("dialog", { name: "Token created", exact: true });
   await expect(reveal.getByText("Read-only", { exact: true })).toBeVisible();
+  expect(model.issued[0].body).toEqual({ name: "future-reads", ttl: "1h", readOnly: true, allowedExecutionContexts: ["internal", "external"] });
   await expect(reveal.getByText("Write-capable", { exact: true })).toHaveCount(0);
 });
 
