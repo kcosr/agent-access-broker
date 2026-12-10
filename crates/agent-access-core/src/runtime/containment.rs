@@ -966,12 +966,16 @@ impl ContainmentPlan {
             || other_band == band && other.credential_mode != candidate.credential_mode
     }
 
+    fn intersects_token(&self, boundary: &ContainmentBoundary) -> bool {
+        self.token.as_ref().is_none_or(|token| {
+            boundary.prove_intersection(token, &self.scope.contract, &self.scope.site_origin)
+                != OfflineContainmentProof::Empty
+        })
+    }
+
     fn possible(&self, index: usize) -> bool {
         let boundary = self.boundary(index);
-        if self.token.as_ref().is_some_and(|token| {
-            boundary.prove_intersection(token, &self.scope.contract, &self.scope.site_origin)
-                == OfflineContainmentProof::Empty
-        }) {
+        if !self.intersects_token(boundary) {
             return false;
         }
         // Keep conditional relationships. Proven whole-boundary shadowing is
@@ -1179,21 +1183,43 @@ impl BrokerRuntime {
         else {
             return Vec::new();
         };
-        let mut result: Vec<LocationCoverage> = Vec::new();
-        for (index, candidate) in plan.candidates.iter().enumerate() {
-            if !mode_available(&candidate.credential_mode)
-                || !self.containment_mode_available(
-                    identity,
-                    service,
-                    action,
-                    &candidate.credential_mode,
-                )
-                || !plan.possible(index)
+        let available = |mode: &str| {
+            mode_available(mode) && self.containment_mode_available(identity, service, action, mode)
+        };
+        let effective;
+        let boundaries: Vec<_> = if plan.collection {
+            // The collection plan has already selected a single credential mode.
+            if !plan
+                .candidates
+                .first()
+                .is_some_and(|c| available(&c.credential_mode))
             {
-                continue;
+                return Vec::new();
             }
-            let boundary = plan.boundary(index);
-            let competitors = (0..plan.candidates.len()).any(|other| plan.competing(index, other));
+            let authored = candidate_containment_boundaries(&plan.candidates).collect::<Vec<_>>();
+            effective = collection_execution_boundaries(&plan.scope, &authored);
+            effective
+                .iter()
+                .filter(|boundary| plan.intersects_token(boundary))
+                .map(|boundary| (boundary, false))
+                .collect()
+        } else {
+            plan.candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, candidate)| {
+                    available(&candidate.credential_mode) && plan.possible(*index)
+                })
+                .map(|(index, _)| {
+                    let competitors =
+                        (0..plan.candidates.len()).any(|other| plan.competing(index, other));
+                    (plan.boundary(index), competitors)
+                })
+                .collect()
+        };
+
+        let mut result: Vec<LocationCoverage> = Vec::new();
+        for &(boundary, competitors) in &boundaries {
             for selector in boundary.included() {
                 let singleton = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
                 let selected_root =
@@ -1263,25 +1289,13 @@ impl BrokerRuntime {
                 {
                     continue;
                 }
-                let possible = plan
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .any(|(index, candidate)| {
-                        mode_available(&candidate.credential_mode)
-                            && self.containment_mode_available(
-                                identity,
-                                service,
-                                action,
-                                &candidate.credential_mode,
-                            )
-                            && plan.possible(index)
-                            && plan.boundary(index).prove_intersection(
-                                &selected_root,
-                                &plan.scope.contract,
-                                &plan.scope.site_origin,
-                            ) != OfflineContainmentProof::Empty
-                    });
+                let possible = boundaries.iter().any(|(boundary, _)| {
+                    boundary.prove_intersection(
+                        &selected_root,
+                        &plan.scope.contract,
+                        &plan.scope.site_origin,
+                    ) != OfflineContainmentProof::Empty
+                });
                 if possible {
                     result.push(LocationCoverage {
                         resource_type: selector.resource_type().clone(),

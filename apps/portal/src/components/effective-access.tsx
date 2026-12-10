@@ -37,7 +37,7 @@ export function AccessClauses({ type, clauses }: { type: ResourceType | null; cl
   if (type === null) return <span>{ACTION_GRANT_LABEL}</span>;
   return (
     <>
-      {clauses.length > 1 ? <div className="pt-clause-note">Every resource in a request must fit the same alternative.</div> : null}
+      {clauses.length > 1 ? <div className="pt-clause-note">For actions on specific resources, all targets must fit one alternative. Collection results can match any alternative.</div> : null}
       <ul className="pt-clauses">
         {clauses.map((clause, index) => (
           <AccessClause type={type} clause={clause} alternative={index > 0} key={index} />

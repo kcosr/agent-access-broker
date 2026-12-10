@@ -1352,37 +1352,41 @@ fn collection_discovery_reports_one_all_selector_with_effective_token_restrictio
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {
         id: "except-b".into(),
-        name: "Without folder B".into(),
-        included_resource_ids: vec!["all".into()],
+        name: "Exclude folder B".into(),
+        included_resource_ids: vec![],
         excluded_resource_ids: vec!["folder-b".into()],
     });
-    let mut direct = grant("user:person", "search", "per_user", 0, &[]);
-    direct.resources = selection(&[], &["except-b"]);
-    config.policy.grants = vec![
-        direct,
-        grant("group:agents", "search", "per_user", 0, &["all"]),
-    ];
-    let runtime = BrokerRuntime::new(config).unwrap();
-    let ceiling = token(selection(&[], &["except-b"]), "search");
-    for token in [None, Some(&ceiling)] {
-        let coverage = runtime.containment_coverage(
-            &runtime.policy_snapshot(),
-            &identity(),
-            &context(),
-            SERVICE,
-            "search",
-            token,
-            |_| true,
-        );
-        assert_eq!(
-            coverage,
-            [LocationCoverage {
-                resource_type: area_type(),
-                selector: ResourceSelector::All,
-                restricted: token.is_some(),
-                conditional: token.is_some(),
-            }]
-        );
+    let ceiling = token(selection(&["all"], &["except-b"]), "search");
+    for direct_root in ["all", "eng"] {
+        let mut direct = grant("user:person", "search", "per_user", 0, &[]);
+        direct.resources = selection(&[direct_root], &["except-b"]);
+        config.policy.grants = vec![
+            direct,
+            grant("group:agents", "search", "per_user", 0, &["all"]),
+        ];
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        for token in [None, Some(&ceiling)] {
+            let coverage = runtime.containment_coverage(
+                &runtime.policy_snapshot(),
+                &identity(),
+                &context(),
+                SERVICE,
+                "search",
+                token,
+                |_| true,
+            );
+            assert_eq!(
+                coverage,
+                [LocationCoverage {
+                    resource_type: area_type(),
+                    selector: ResourceSelector::All,
+                    restricted: token.is_some(),
+                    conditional: token.is_some(),
+                }],
+                "direct grant on {direct_root}, token restricted: {}",
+                token.is_some()
+            );
+        }
     }
 }
 

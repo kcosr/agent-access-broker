@@ -2882,7 +2882,7 @@ test("access resource details disclose exclusions with their own alternative", a
   await row.getByRole("link", { name: "issue.view", exact: true }).click();
   // Services are named from the token options.
   const details = page.getByRole("complementary", { name: "issue.view on Jira", exact: true });
-  await expect(details.getByText("Every resource in a request must fit the same alternative.", { exact: true })).toBeVisible();
+  await expect(details.getByText("For actions on specific resources, all targets must fit one alternative. Collection results can match any alternative.", { exact: true })).toBeVisible();
   await expect(details.getByRole("listitem")).toHaveText([
     "All Jira projectsDoes not apply when every requested resource is within: SECRET.",
     "Or: ENG"
