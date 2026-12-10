@@ -1196,9 +1196,10 @@ test.describe("usernames", () => {
   });
 
   test("an email change asks first, says the username may change, and then reports what happened", async ({ page }) => {
-    const model = await routeAccessKeyApi(page, ADMIN(), (model) => {
+    const model = await routeAccessKeyApi(page, { ...ADMIN(), principal: ALICE }, (model) => {
       model.nextChange = { previousMode: "from_email", mode: "from_email", before: allocation(ALICE, "alice"), after: allocation(ALICE, "alice.example", { incarnation: "alice.example-1" }), renamed: true, endedKeys: 3, reason: null, conflict: null };
     });
+    await page.route("**/v1/me", route => route.fulfill({ json: { serviceLimits: [], accountUsernameNotice: model.profilePatches.length ? { previousName: "alice", currentName: "alice.example", endedKeys: 1 } : null } }));
     await page.goto(`${baseUrl}/ui/admin/principals/${ALICE}`);
     await page.getByRole("textbox", { name: "Email" }).fill("alice.example@example.com");
     await page.getByRole("button", { name: "Save profile", exact: true }).click();
@@ -1209,6 +1210,7 @@ test.describe("usernames", () => {
     await dialog.getByRole("button", { name: "Save email", exact: true }).click();
     await expect.poll(() => model.profilePatches.length).toBe(1);
     await expect(page.getByRole("region", { name: "Profile", exact: true })).toContainText("The username changed from alice to alice.example. 3 access keys ended.");
+    await expect(page.getByText("Your account username changed")).toBeVisible();
   });
 
   test("the email warning and its result come from the account even when the type list fails to load", async ({ page }) => {
@@ -1296,9 +1298,10 @@ test.describe("usernames", () => {
   });
 
   test("Set by hand: an administrator types the name, is told the change may end keys, and sees the result", async ({ page }) => {
-    const model = await routeAccessKeyApi(page, ADMIN(), (model) => {
+    const model = await routeAccessKeyApi(page, { ...ADMIN(), principal: DANA }, (model) => {
       model.nextChange = { previousMode: "manual", mode: "manual", before: allocation(DANA, "dana", { origin: "administrator" }), after: allocation(DANA, "dana.e", { origin: "administrator" }), renamed: true, endedKeys: 1, reason: null, conflict: null };
     });
+    await page.route("**/v1/me", route => route.fulfill({ json: { serviceLimits: [], accountUsernameNotice: model.usernameSets.length ? { previousName: "dana", currentName: "dana.e", endedKeys: 1 } : null } }));
     await page.goto(`${baseUrl}/ui/admin/principals/${DANA}`);
     const name = section(page).getByRole("textbox", { name: "Username set by hand" });
     await expect(name).toHaveValue("dana");
@@ -1310,6 +1313,7 @@ test.describe("usernames", () => {
     await dialog.getByRole("button", { name: "Save username", exact: true }).click();
     await expect.poll(() => model.usernameSets).toEqual([{ principalId: DANA, body: { mode: "manual", accountUsername: "dana.e" } }]);
     await expect(section(page)).toContainText("The username changed from dana to dana.e. 1 access key ended.");
+    await expect(page.getByText("Your account username changed")).toBeVisible();
   });
 
   test("switching to From email sends the mode alone", async ({ page }) => {

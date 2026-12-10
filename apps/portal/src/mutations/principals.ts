@@ -99,6 +99,7 @@ export function usePrincipalActions() {
     async function patch(principalId: string, change: PrincipalPatch) {
       const saved = await attempt((current) => brokerApi.adminPatchPrincipal(current, principalId, change));
       toast(change.status === "disabled" ? "Principal disabled" : change.status === "active" ? "Principal enabled" : "Profile saved", { tone: "success" });
+      if (principalId === session.principal) invalidate.ownAccount();
       refreshMembership();
       return saved;
     }
