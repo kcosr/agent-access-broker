@@ -17,7 +17,7 @@ const ACTIONS: &[&str] = &[
 ];
 
 async fn start(server: &MockServer, grant_folder: bool) -> (RunningBroker, Tokens) {
-    start_with_content_resource(server, grant_folder, "subtree", FOLDER).await
+    start_with_content_resource(server, grant_folder, "subtree", FOLDER, |_| {}).await
 }
 
 async fn start_with_content_resource(
@@ -25,6 +25,7 @@ async fn start_with_content_resource(
     grant_content: bool,
     selector_kind: &str,
     selector_value: &str,
+    configure_grants: impl FnOnce(&mut Vec<toml::Value>),
 ) -> (RunningBroker, Tokens) {
     let application = IsolatedBroker::new(
         agent_access_broker::composition().unwrap(),
@@ -54,6 +55,7 @@ async fn start_with_content_resource(
         json!({"resource_ids":[if grant_content { "first" } else { "second" }]}),
     )
     .unwrap();
+    configure_grants(document["policy"]["grants"].as_array_mut().unwrap());
     document["credentials"]
         .as_table_mut()
         .unwrap()
@@ -444,6 +446,56 @@ async fn rpc_body(response: reqwest::Response) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subtree_and_lower_all_spaces_search_release_siblings_without_lineage_reads() {
+    let server = MockServer::start().await;
+    mount(&server).await;
+    let (broker, tokens) =
+        start_with_content_resource(&server, true, "subtree", FOLDER, |grants| {
+            let mut all = grants[0].clone();
+            all.as_table_mut()
+                .unwrap()
+                .insert("priority".into(), (-1).into());
+            all["actions"] = toml::Value::try_from(["search"]).unwrap();
+            all["resources"] = toml::Value::try_from(json!({"resource_ids":["all"]})).unwrap();
+            grants.push(all);
+        })
+        .await;
+
+    let value = access::http(
+        &broker,
+        &tokens.unrestricted,
+        "confluence",
+        "search",
+        &json!({"query":{"type":"text","value":"Runbook"}}),
+    )
+    .await;
+    assert_eq!(value["decision"], "allow", "{value}");
+    let pages = value["result"]["pages"].as_array().unwrap();
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["101", "102"]
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the all-spaces grant makes ancestry irrelevant"
+    );
+    assert!(requests[0].url.path().ends_with("/rest/api/content/search"));
+    let cql = requests[0]
+        .url
+        .query_pairs()
+        .find(|(key, _)| key == "cql")
+        .unwrap()
+        .1;
+    assert!(!cql.contains("ancestor"), "{cql}");
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovered_content_identity_invokes_by_id_and_is_rejected_as_a_browser_url() {
     let server = MockServer::start().await;
     mount(&server).await;
@@ -452,6 +504,7 @@ async fn discovered_content_identity_invokes_by_id_and_is_rejected_as_a_browser_
         true,
         "exact",
         "https://example.atlassian.net/wiki/content/page/101",
+        |_| {},
     )
     .await;
     let token = &tokens.unrestricted;

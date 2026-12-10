@@ -174,8 +174,12 @@ actions and exposes typed wrappers for supported services.
   fallback to lower grants, and before acquiring or looking up with the
   caller's OAuth access.
 - Native searches declare `native_search` as `UpstreamConstrained` or
-  `ResultFiltered` and receive normalized clause authority. Reuse SDK selector
-  matching, union/intersection and coverage; never flatten grant exclusions.
+  `ResultFiltered` and receive normalized clause authority. Combine consecutive
+  precedence bands starting at the highest while every grant selects the same
+  credential mode. Deny if the highest band mixes modes or the selected
+  credential is unusable. Stop before any lower band containing another mode, even an unusable
+  one. Intersect the union with the token boundary. Reuse SDK selector
+  matching and coverage proofs, preserving grant-local exclusions.
   Query-constrained exact-only providers use strict `exact_projection()` and
   treat namespaces as contract errors. Result-filtered providers discard denied
   candidates before any release. Imports always declare no native search mode;
@@ -1545,10 +1549,12 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   and response validator aligned. Never normalize keys for authorization.
   Content policy identities bind site/kind/ID in `/wiki/content/{kind}/{ID}`;
   current space and ancestor containers are observed evidence. Keep action browser
-  URL key-or-alias consistency separate from offline resource normalization. Pure
-  scalar-container search may retain indexed rows only after checking every
-  winning-grant/token inclusion and exclusion; content participation requires
-  fresh candidate proof. Preserve exact failed-root audit provenance without
+  URL key-or-alias consistency separate from offline resource normalization.
+  Confluence collection execution may omit complete grant boundaries provably
+  covered by other contributors. Keep all contributing boundaries in protected
+  audit. Inspect every remaining grant selector and the full token boundary
+  before using indexed scalar-space rows. Content participation requires fresh
+  candidate proof. Preserve exact failed-root audit provenance without
   exposing upstream root values or substituting unrelated configured IDs.
 - `crates/agent-access-gitlab`: the GitLab backend (`backend.rs` wire seam,
   pagination headers, and HTTP client, `access.rs` the credential each request

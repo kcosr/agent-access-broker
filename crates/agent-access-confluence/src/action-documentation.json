@@ -518,7 +518,7 @@
       }
     ],
     "typedCommand": "Typed CLI wrapper: agent-access confluence blog search [OPTIONS]; run agent-access confluence blog search --help for flags and input alternatives.",
-    "scope": "Search selects one global winning grant band and credential mode. Broker compiles every winning inclusion/exclusion and the independent token boundary into CQL before adding caller filters, then validates every released result. Counts describe released results, not upstream totals; bounded scans can return an empty page with confidential continuation.",
+    "scope": "Search combines grant bands in precedence order until a band contains a different credential mode. Broker applies each grant's exclusions, intersects the union with the token boundary, and adds caller filters to the resulting CQL. Broker checks every released result. Counts cover released results only. Bounded scans can return an empty page with confidential continuation.",
     "resourceIdentities": "Disclosed confluence_content selectors use stable https://<site>/wiki/content/{page|folder|blog}/<ID> identities. They are not browser URLs or search text. Search current authorized content normally; explicit spaces narrow current placement."
   },
   "blog.update": {
@@ -1077,7 +1077,7 @@
       }
     ],
     "typedCommand": "Typed CLI wrapper: agent-access confluence page search [OPTIONS]; run agent-access confluence page search --help for flags and input alternatives.",
-    "scope": "Search selects one global winning grant band and credential mode. Broker compiles every winning inclusion/exclusion and the independent token boundary into CQL before adding caller filters, then validates every released result. Counts describe released results, not upstream totals; bounded scans can return an empty page with confidential continuation.",
+    "scope": "Search combines grant bands in precedence order until a band contains a different credential mode. Broker applies each grant's exclusions, intersects the union with the token boundary, and adds caller filters to the resulting CQL. Broker checks every released result. Counts cover released results only. Bounded scans can return an empty page with confidential continuation.",
     "resourceIdentities": "Disclosed confluence_content selectors use stable https://<site>/wiki/content/{page|folder|blog}/<ID> identities. They are not browser URLs or search text. Search current authorized content normally; explicit spaces narrow current placement."
   },
   "space.list": {

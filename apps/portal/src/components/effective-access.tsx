@@ -37,7 +37,7 @@ export function AccessClauses({ type, clauses }: { type: ResourceType | null; cl
   if (type === null) return <span>{ACTION_GRANT_LABEL}</span>;
   return (
     <>
-      {clauses.length > 1 ? <div className="pt-clause-note">Every resource in a request must fit the same alternative.</div> : null}
+      {clauses.length > 1 ? <div className="pt-clause-note">For actions on specific resources, all targets must fit one alternative. Collection results can match any alternative.</div> : null}
       <ul className="pt-clauses">
         {clauses.map((clause, index) => (
           <AccessClause type={type} clause={clause} alternative={index > 0} key={index} />
@@ -62,8 +62,8 @@ export function AccessCoverage({ coverage }: { coverage: EffectiveAccessScope })
   if (coverage.projectionStatus === "too_complex") return <div className="flex flex-col gap-2"><p className="pt-prose">Coverage preview unavailable. Existing selections still apply; current policy is checked at invocation.</p>{rootVisibilityWarning}</div>;
   return <div className="flex flex-col gap-2">
     <p className="pt-clause-note">{coverage.enforcement === "results"
-      ? "Search uses the global highest grant rank and priority. Its boundaries are unioned, then restricted by the token. Query filters never select a lower grant."
-      : "One grant must cover the whole operation. Subject rank and priority choose the winner; a narrower location does not take precedence."} Current location is checked at invocation.</p>
+      ? "Search combines grants in precedence order. It stops before the first band containing a different credential mode. The token limits the combined scope."
+      : "One grant must cover the whole operation. Subject rank and priority choose the winner; a narrower location does not take precedence. Current location is checked at invocation."}</p>
     <ul className="pt-clauses">{coverageLabels(types, coverage).map((label, index) => <li key={index}>{label}</li>)}</ul>
     {coverage.domain === "page_destination" ? <p className="pt-clause-note">Creating a child requires space or subtree coverage. An exact parent does not grant child creation.</p> : null}
     {coverage.domain === "page_move" ? <p className="pt-clause-note">A move must cover the entire current and proposed subtree, destination and anchor. Unreadable or hidden excluded roots can prevent the move.</p> : null}

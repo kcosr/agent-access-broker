@@ -362,8 +362,7 @@ discovery uses the same planner:
 1. Take the grants for the caller, action and execution context, with group
    memberships expanded and [exclusions](resources.md#groups-and-exclusions)
    applied.
-2. Keep the top precedence band only, as native searches do; a lower band is
-   never consulted.
+2. Keep only the grants tied at the highest subject rank and priority.
 3. Express each grant's boundary as finite values or as all values except
    some, intersected with the agent token's resource restriction.
 4. Omit grants whose boundary ends up empty, whose credential mode the

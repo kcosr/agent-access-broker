@@ -741,13 +741,15 @@ until policy authorizes them.
 Core owns grant candidacy, precedence, token intersection and authority digests.
 `InvocationAuthority::Containment` carries validated operation evidence and
 `check_same_location` for the final fence. `ContainmentCollection` carries the
-winning-boundary union, independent token boundary, evidence level and digest;
-`matches_candidate` is checked and treats unknown evidence as an error. Providers
-must not rerank grants or select a lower credential during filtering.
-`uses_only_scalar_container_selectors()` inspects every winning grant and token
-inclusion/exclusion against the declared container types. Confluence uses it with
-ContainerOnly to retain its indexed scalar-space path; any content selector
-requires fresh initial/final candidate evidence. Confluence also compiles complete
+effective grant union, independent token boundary, evidence level and digest.
+Core can omit a complete grant boundary when another contributor provably
+covers it. `matches_candidate` treats unknown evidence as an error. The host
+owns precedence, and providers use the selected credential throughout filtering.
+`uses_only_scalar_container_selectors()` checks all inclusions and exclusions
+in the supplied grant and token boundaries against the declared container
+types. Confluence uses this with `ContainerOnly` for indexed scalar-space
+search. Any remaining content selector requires fresh initial and final
+candidate evidence. Confluence also compiles complete
 authority upstream to prevent caller filters from probing unrelated content. Keep private graph facts for kinds/edges omitted from public
 selectable ancestry and compare those at the final check.
 

@@ -190,8 +190,8 @@ fn write_boundary(
     out.push(")")
 }
 
-/// Every winning boundary is preserved before union; the token stays a separate
-/// conjunction. No DNF expansion, lower-band selection or space-only fallback.
+/// Each effective grant boundary keeps its exclusions before the union, and the
+/// independent token stays a separate conjunction.
 pub(crate) fn compile_content_authority(
     authorization: &ContainmentCollectionAuthorization,
     site_origin: &str,

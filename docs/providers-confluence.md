@@ -859,7 +859,7 @@ upstream error for `parent IN (...)`; the conformance smoke records that as an
 expected upstream incompatibility when present.
 
 Scope composition emits the fixed positive content-type predicate first, then
-the complete winning-grant union and independent token boundary, then requested
+the effective grant union and independent token boundary, then requested
 spaces and the grouped caller filter. Each grant keeps its own exclusions.
 Content roots use ID/ancestor predicates without an authored space pin; explicit
 space resources and requested-space filters remain independent constraints.
@@ -875,9 +875,11 @@ empty requested space denies the request. A conditional intersection can return
 an exhausted empty result. Caller aliases do not change the canonical space key
 used for authorization.
 
-Only complete scalar-space authority (all winning-grant and token inclusions
-and exclusions) validates indexed rows without per-candidate metadata requests.
-That path retains index-lag behavior. Any content selector requires fresh bounded
+Broker can omit a grant boundary from execution when another contributing
+grant proves complete coverage of it. When the resulting grant boundaries and
+the full token boundary contain only space selectors, Broker validates indexed
+rows without per-candidate metadata requests. That path retains index-lag
+behavior. Any remaining content selector requires fresh bounded
 content/space proof initially and before release; hierarchy-dependent authority
 also proves current ancestry. Stale indexed space, a valid boundary mismatch or
 changed final placement filters the row. A failed proof, including an unreadable

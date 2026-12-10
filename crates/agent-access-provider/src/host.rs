@@ -340,8 +340,8 @@ pub fn containment_authorization(
     )
 }
 
-/// Seals a selected collection band's complete boundaries and independent token
-/// ceiling. Providers never select or rerank the supplied boundaries.
+/// Seals the effective collection boundaries and independent token ceiling.
+/// Providers never select or rerank the supplied boundaries.
 #[allow(clippy::too_many_arguments)]
 pub fn containment_collection_authorization(
     site_origin: &str,

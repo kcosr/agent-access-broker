@@ -897,7 +897,8 @@ fn same_location(
     Ok(())
 }
 
-/// One immutable collection band and mode, with its independent token ceiling.
+/// The effective grant boundaries selected for a collection under one credential
+/// mode, with its independent token ceiling.
 #[derive(Clone)]
 pub struct ContainmentCollectionAuthorization {
     site_origin: String,

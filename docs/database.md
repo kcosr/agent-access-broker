@@ -1555,7 +1555,7 @@ contains `001_audit_baseline`.
 | `scope_service` | The configured service the record is about: `service`, except that `broker` records use `providerAudit.management.targetService` (set on policy management and on `admin.*` operations whose target names a service or a credential connection with a single consuming service; otherwise NULL). Management admission rejections use `broker` without a target service. |
 | `phase` | The first present of `providerAudit.streamPhase`, `gateway.phase`, `gatewayPhase`, `management.phase`, and `auth.phase`. Password change and authenticated logout use `preflight` before mutation and `success` for completion. |
 | `token_id`, `token_class` | `identitySource.tokenId`, `identitySource.tokenClass`. |
-| `grant_id` | `matchedGrant.grantId`; for search records, the first grant of the matched band. |
+| `grant_id` | `matchedGrant.grantId`. For native searches this is the first grant in the highest precedence band. `searchAuthorization.matchedGrants` lists all contributing grants. |
 | `upstream_status`, `upstream_duration_ms` | `upstreamStatus`, `upstreamDurationMs`. |
 | `remote` | `source.remote`. |
 | `record_bytes`, `record_json` | The serialized record, exactly as the JSONL backend would write it, and its length. |
@@ -1582,8 +1582,8 @@ The full-text text is built by the broker rather than taken from the raw JSON,
 so JSON keys do not become search terms. It holds the principal, subject,
 groups, identity source name and token ID, source addresses and proxy chain,
 service, action, reason code, execution context, resource-scope keys and
-values, object IDs, matched grant IDs and subjects (every grant of a search
-band), search scope values, the labels and string values of `auditInputs`, and
+values, object IDs, matched grant IDs and subjects (every contributing search
+grant), search scope values, the labels and string values of `auditInputs`, and
 the string values of `providerAudit` except fields ending in `Sha256`, capped at
 32 KiB per record at a token boundary; `providerAudit` comes last, so the cap
 shortens it first. It

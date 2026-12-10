@@ -574,8 +574,12 @@ pub enum LocationSearchScope {
     Location,
 }
 
+fn search_clause_from_boundary(boundary: &ResourceBoundary) -> SearchAuthorizationClause {
+    SearchAuthorizationClause::new(boundary.included.clone(), boundary.excluded.clone())
+}
+
 fn search_scope_from_boundary(boundary: &ResourceBoundary) -> SearchAuthorizationScope {
-    SearchAuthorizationScope::from_selectors(boundary.included.clone(), boundary.excluded.clone())
+    SearchAuthorizationScope::new(vec![search_clause_from_boundary(boundary)])
 }
 
 fn search_clause_boundary(clause: &SearchAuthorizationClause) -> ResourceBoundary {
@@ -6303,8 +6307,8 @@ impl BrokerRuntime {
                 "policy denied search action",
             ));
         }
-        let top_band = top_policy_band(candidates);
-        let credential_mode = single_policy_credential_mode(&top_band)?;
+        let selected = collection_policy_candidates(candidates);
+        let credential_mode = single_policy_credential_mode(&selected)?;
         if !self.action_supports_mode(service, action, &credential_mode) {
             return Err(ProviderError::deny(
                 ReasonCode::CredentialNotProvisioned,
@@ -6326,11 +6330,12 @@ impl BrokerRuntime {
             ));
         }
 
-        let scope = top_band
-            .iter()
-            .fold(SearchAuthorizationScope::empty(), |scope, candidate| {
-                scope.union(&search_scope_from_boundary(&candidate.boundary))
-            });
+        let scope = SearchAuthorizationScope::new(
+            selected
+                .iter()
+                .map(|candidate| search_clause_from_boundary(&candidate.boundary))
+                .collect(),
+        );
         if scope.is_empty() {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
@@ -6338,7 +6343,7 @@ impl BrokerRuntime {
             ));
         }
 
-        let matched_grants = top_band
+        let matched_grants = selected
             .iter()
             .map(|candidate| matched_grant_audit(policy_snapshot, candidate))
             .collect::<Vec<_>>();
@@ -8469,7 +8474,7 @@ fn policy_planning_drift_error() -> ProviderError {
     )
 }
 
-fn top_policy_band(mut candidates: Vec<PolicyCandidate>) -> Vec<PolicyCandidate> {
+fn sort_policy_candidates(candidates: &mut [PolicyCandidate]) {
     candidates.sort_by(|left, right| {
         right
             .subject_rank
@@ -8478,14 +8483,42 @@ fn top_policy_band(mut candidates: Vec<PolicyCandidate>) -> Vec<PolicyCandidate>
             .then_with(|| left.order.cmp(&right.order))
             .then_with(|| left.subject_order.cmp(&right.subject_order))
     });
-    let best_rank = candidates[0].subject_rank;
-    let best_priority = candidates[0].priority;
+}
+
+fn same_policy_band(left: &PolicyCandidate, right: &PolicyCandidate) -> bool {
+    left.subject_rank == right.subject_rank && left.priority == right.priority
+}
+
+fn top_policy_band(mut candidates: Vec<PolicyCandidate>) -> Vec<PolicyCandidate> {
+    sort_policy_candidates(&mut candidates);
+    let top_count = candidates
+        .chunk_by(same_policy_band)
+        .next()
+        .map_or(0, |band| band.len());
+    candidates.truncate(top_count);
     candidates
-        .into_iter()
-        .filter(|candidate| {
-            candidate.subject_rank == best_rank && candidate.priority == best_priority
-        })
-        .collect()
+}
+
+/// A native collection uses one credential for the entire operation. A differing
+/// mode stops selection at the start of its band, even if that mode is unavailable.
+fn collection_policy_candidates(mut candidates: Vec<PolicyCandidate>) -> Vec<PolicyCandidate> {
+    sort_policy_candidates(&mut candidates);
+    let mut count = 0;
+    for band in candidates.chunk_by(same_policy_band) {
+        if band
+            .iter()
+            .any(|candidate| candidate.credential_mode != candidates[0].credential_mode)
+        {
+            // Preserve a mixed top band for the ordinary ambiguity denial.
+            if count == 0 {
+                count = band.len();
+            }
+            break;
+        }
+        count += band.len();
+    }
+    candidates.truncate(count);
+    candidates
 }
 
 /// The typed credential mode of an admitted policy decision. Policy only

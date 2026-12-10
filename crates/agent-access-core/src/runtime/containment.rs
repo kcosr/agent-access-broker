@@ -297,7 +297,7 @@ impl BrokerRuntime {
             service,
             action,
             &policy.credential_mode,
-            &band,
+            candidate_containment_boundaries(&band).collect(),
             token_boundary.as_ref(),
             Some(&evidence),
         );
@@ -347,22 +347,18 @@ impl BrokerRuntime {
                 "policy denied content collection",
             ));
         }
-        // Native collections select the global winning band before the token
-        // conjunction, with no per-target fallback to a lower grant.
-        let band = top_policy_band(candidates);
+        let contributors = collection_policy_candidates(candidates);
         let policy =
-            self.containment_policy_decision(snapshot, identity, service, action, &band)?;
+            self.containment_policy_decision(snapshot, identity, service, action, &contributors)?;
         let token_boundary =
             self.token_containment_boundary(snapshot, context, &scope, token, service);
+        let authored: Vec<_> = candidate_containment_boundaries(&contributors).collect();
+        let boundaries = collection_execution_boundaries(&scope, &authored);
         if let Some(boundary) = &token_boundary
             && (boundary.prove_nonempty(&scope.contract, &scope.site_origin)
                 == OfflineContainmentProof::Empty
-                || band.iter().all(|candidate| {
-                    candidate
-                        .containment
-                        .as_ref()
-                        .expect("containment candidate")
-                        .prove_intersection(boundary, &scope.contract, &scope.site_origin)
+                || boundaries.iter().all(|grant| {
+                    grant.prove_intersection(boundary, &scope.contract, &scope.site_origin)
                         == OfflineContainmentProof::Empty
                 }))
         {
@@ -373,15 +369,6 @@ impl BrokerRuntime {
                 "broker token content boundary has no currently authorized resources",
             ));
         }
-        let boundaries: Vec<_> = band
-            .iter()
-            .map(|candidate| {
-                candidate
-                    .containment
-                    .clone()
-                    .expect("containment candidate")
-            })
-            .collect();
         let required_level = if boundaries
             .iter()
             .chain(token_boundary.iter())
@@ -402,7 +389,7 @@ impl BrokerRuntime {
             service,
             action,
             &policy.credential_mode,
-            &band,
+            boundaries.iter().collect(),
             token_boundary.as_ref(),
             None,
         );
@@ -414,11 +401,11 @@ impl BrokerRuntime {
                 resource_types: scope.contract.selectors_by_type.keys().cloned().collect(),
                 domain: scope.contract.domain.clone(),
                 evidence_level: required_level,
-                grant_boundaries: boundaries.iter().map(LocationBoundary::from).collect(),
+                grant_boundaries: authored.into_iter().map(LocationBoundary::from).collect(),
                 token_boundary: token_boundary.as_ref().map(LocationBoundary::from),
                 authority_digest: digest.clone(),
                 credential_mode: policy.credential_mode.clone(),
-                matched_grants: band
+                matched_grants: contributors
                     .iter()
                     .map(|candidate| matched_grant_audit(snapshot, candidate))
                     .collect(),
@@ -681,6 +668,87 @@ pub(super) fn attach_containment_audit(
     Some(provider)
 }
 
+fn candidate_containment_boundaries(
+    candidates: &[PolicyCandidate],
+) -> impl Iterator<Item = &ContainmentBoundary> {
+    candidates.iter().map(|candidate| {
+        candidate
+            .containment
+            .as_ref()
+            .expect("containment candidate")
+    })
+}
+
+fn canonicalize_boundaries(boundaries: &mut Vec<&ContainmentBoundary>) {
+    boundaries.sort_unstable_by(|left, right| {
+        left.included()
+            .cmp(right.included())
+            .then_with(|| left.excluded().cmp(right.excluded()))
+    });
+    boundaries.dedup();
+}
+
+/// Simplify the grant union before selecting the provider's evidence level. Never
+/// simplify the independent token or transfer one grant's exclusions to another.
+fn collection_execution_boundaries(
+    scope: &ActionContainmentScope,
+    authored: &[&ContainmentBoundary],
+) -> Vec<ContainmentBoundary> {
+    // Resolution has already filtered the selectors for this site and domain.
+    // An exclusion-free whole container covers the entire union, including any
+    // narrower selectors in the same grant. Choose a stable representative.
+    if let Some(all) = authored
+        .iter()
+        .filter(|boundary| boundary.excluded().is_empty())
+        .flat_map(|boundary| boundary.included())
+        .filter(|selector| {
+            selector.projection().is_none()
+                && matches!(selector.selector(), ResourceSelector::All)
+                && scope
+                    .contract
+                    .container_types
+                    .contains(selector.resource_type())
+        })
+        .min()
+    {
+        return vec![ContainmentBoundary::new(vec![all.clone()], vec![])];
+    }
+
+    let mut boundaries = authored.to_vec();
+    canonicalize_boundaries(&mut boundaries);
+    // Whole-boundary coverage is a pairwise optimization. Bound the total
+    // selector input to that pass; keeping full clauses always preserves authority.
+    const MAX_PAIRWISE_SELECTORS: usize = 64;
+    let size: usize = boundaries
+        .iter()
+        .map(|b| b.included().len() + b.excluded().len())
+        .sum();
+    if size <= MAX_PAIRWISE_SELECTORS && boundaries.len() > 1 {
+        // For equivalent clauses retain the least expensive proof (scalar, then
+        // fresh container, then lineage). Stable order resolves remaining ties.
+        boundaries.sort_by_key(|b| {
+            let terms = b.included().iter().chain(b.excluded());
+            (
+                terms
+                    .clone()
+                    .any(|s| matches!(s.selector(), ResourceSelector::Subtree { .. })),
+                terms.clone().any(|s| s.projection().is_some()),
+                terms.count(),
+            )
+        });
+        for index in (0..boundaries.len()).rev() {
+            if boundaries.iter().enumerate().any(|(other, boundary)| {
+                other != index
+                    && boundary.prove_covers(boundaries[index], &scope.contract, &scope.site_origin)
+                        == OfflineContainmentProof::Covered
+            }) {
+                boundaries.remove(index);
+            }
+        }
+    }
+    boundaries.into_iter().cloned().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn containment_digest(
     identity: &IdentityContext,
@@ -688,22 +756,13 @@ fn containment_digest(
     service: &str,
     action: &str,
     mode: &str,
-    candidates: &[PolicyCandidate],
+    mut boundaries: Vec<&ContainmentBoundary>,
     token: Option<&ContainmentBoundary>,
     evidence: Option<&ContainmentEvidence>,
 ) -> String {
-    let mut boundaries: Vec<_> = candidates
-        .iter()
-        .filter_map(|candidate| candidate.containment.as_ref())
-        .collect();
     // The union is independent of policy publication, grant order and duplicate
     // same-mode grants. The actual selected boundaries and token are the fence.
-    boundaries.sort_by(|left, right| {
-        left.included()
-            .cmp(right.included())
-            .then_with(|| left.excluded().cmp(right.excluded()))
-    });
-    boundaries.dedup();
+    canonicalize_boundaries(&mut boundaries);
     let binding = serde_json::to_vec(&json!({
         "principal": identity.principal,
         "context": context, "service": service, "action": action,
@@ -907,12 +966,113 @@ impl ContainmentPlan {
             || other_band == band && other.credential_mode != candidate.credential_mode
     }
 
+    /// Project collection coverage from effective boundaries. An absorbed grant
+    /// can still name a fully covered root beneath a restricted broad selector.
+    fn collection_coverage(&self) -> Vec<LocationCoverage> {
+        enum Source {
+            EffectiveGrant,
+            Token,
+            AuthoredGrant,
+        }
+
+        let contract = &self.scope.contract;
+        let site = &self.scope.site_origin;
+        let covers = |boundary: &ContainmentBoundary, root: &ContainmentBoundary| {
+            boundary.prove_covers(root, contract, site) == OfflineContainmentProof::Covered
+        };
+        let token_covers = |root: &ContainmentBoundary| {
+            self.token.as_ref().is_none_or(|token| covers(token, root))
+        };
+        let authored = candidate_containment_boundaries(&self.candidates).collect::<Vec<_>>();
+        let effective = collection_execution_boundaries(&self.scope, &authored);
+        let viable: Vec<_> = effective
+            .iter()
+            .filter(|b| self.intersects_token(b))
+            .collect();
+        if viable.is_empty() {
+            return Vec::new();
+        }
+        if let [boundary] = viable.as_slice()
+            && boundary.is_universe(contract, site)
+            && token_covers(boundary)
+            && let [selector] = boundary.included()
+        {
+            return vec![LocationCoverage {
+                resource_type: selector.resource_type().clone(),
+                selector: selector.selector().clone(),
+                restricted: false,
+                conditional: false,
+            }];
+        }
+
+        let sources = viable
+            .iter()
+            .map(|&b| (b, Source::EffectiveGrant))
+            .chain(self.token.iter().map(|b| (b, Source::Token)))
+            .chain(authored.iter().map(|&b| (b, Source::AuthoredGrant)));
+        let mut seen = BTreeSet::new();
+        let mut rows = Vec::new();
+        for (boundary, source) in sources {
+            for selector in boundary.included() {
+                if seen.contains(selector) {
+                    continue;
+                }
+                let selected =
+                    ContainmentBoundary::new(vec![selector.clone()], boundary.excluded().to_vec());
+                if selected.prove_nonempty(contract, site) == OfflineContainmentProof::Empty {
+                    continue;
+                }
+                let possible = match source {
+                    Source::Token => viable.iter().any(|grant| {
+                        grant.prove_intersection(&selected, contract, site)
+                            != OfflineContainmentProof::Empty
+                    }),
+                    _ => self.intersects_token(&selected),
+                };
+                if !possible {
+                    continue;
+                }
+                let root = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
+                let own_grant_covers = !matches!(source, Source::Token)
+                    && (boundary.excluded().is_empty() || covers(boundary, &root));
+                let full = token_covers(&root)
+                    && (own_grant_covers || viable.iter().any(|grant| covers(grant, &root)));
+                if full || !matches!(source, Source::AuthoredGrant) {
+                    seen.insert(selector);
+                    rows.push((selector, root, full));
+                }
+            }
+        }
+        // Only unrestricted entries can make another entry redundant. Reuse
+        // the bounded coverage proof and its deterministic representative.
+        let full: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, root, full)| full.then_some(root))
+            .collect();
+        let retained = collection_execution_boundaries(&self.scope, &full);
+        let retained: BTreeSet<_> = retained.iter().flat_map(|root| root.included()).collect();
+        rows.into_iter()
+            .filter(|(selector, _, full)| !full || retained.contains(selector))
+            .map(|(selector, _, full)| LocationCoverage {
+                resource_type: selector.resource_type().clone(),
+                selector: selector.selector().clone(),
+                restricted: !full,
+                conditional: !full
+                    || matches!(selector.selector(), ResourceSelector::Subtree { .. }),
+            })
+            .collect()
+    }
+
+    fn intersects_token(&self, boundary: &ContainmentBoundary) -> bool {
+        self.token.as_ref().is_none_or(|token| {
+            boundary.prove_intersection(token, &self.scope.contract, &self.scope.site_origin)
+                != OfflineContainmentProof::Empty
+        })
+    }
+
     fn possible(&self, index: usize) -> bool {
         let boundary = self.boundary(index);
-        if self.token.as_ref().is_some_and(|token| {
-            boundary.prove_intersection(token, &self.scope.contract, &self.scope.site_origin)
-                == OfflineContainmentProof::Empty
-        }) {
+        if !self.intersects_token(boundary) {
             return false;
         }
         // Keep conditional relationships. Proven whole-boundary shadowing is
@@ -952,7 +1112,7 @@ impl BrokerRuntime {
             self.policy_candidates_for_action(snapshot, identity, context, service, action)
         };
         if collection && !candidates.is_empty() {
-            candidates = top_policy_band(candidates);
+            candidates = collection_policy_candidates(candidates);
             if single_policy_credential_mode(&candidates).is_err() {
                 candidates.clear();
             }
@@ -1120,7 +1280,22 @@ impl BrokerRuntime {
         else {
             return Vec::new();
         };
-        let mut result = Vec::new();
+        if plan.collection {
+            return if plan.candidates.first().is_some_and(|candidate| {
+                mode_available(&candidate.credential_mode)
+                    && self.containment_mode_available(
+                        identity,
+                        service,
+                        action,
+                        &candidate.credential_mode,
+                    )
+            }) {
+                plan.collection_coverage()
+            } else {
+                Vec::new()
+            };
+        }
+        let mut result: Vec<LocationCoverage> = Vec::new();
         for (index, candidate) in plan.candidates.iter().enumerate() {
             if !mode_available(&candidate.credential_mode)
                 || !self.containment_mode_available(
@@ -1168,9 +1343,10 @@ impl BrokerRuntime {
                     restricted,
                     conditional,
                 };
-                if !result.contains(&coverage) {
-                    result.push(coverage);
+                if result.contains(&coverage) {
+                    continue;
                 }
+                result.push(coverage);
             }
         }
         if let Some(token) = &plan.token {

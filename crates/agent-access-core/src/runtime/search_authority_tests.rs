@@ -1,4 +1,4 @@
-//! Namespace search uses one global grant band across invocation and discovery.
+//! Namespace search uses the same credential-mode boundaries for invocation and discovery.
 use super::*;
 use crate::{BackendRegistry, ProvidersConfig};
 use async_trait::async_trait;
@@ -254,32 +254,33 @@ fn returned_scope(envelope: &Value) -> SearchAuthorizationScope {
 }
 
 #[tokio::test]
-async fn namespace_search_selects_the_global_subject_rank_then_priority_band() {
-    for (winner_subject, winner_priority, loser_priority) in
+async fn namespace_search_combines_consecutive_ranks_and_orders_matched_grants_by_precedence() {
+    for (first_subject, first_priority, second_priority) in
         [("user:anonymous", 0, 100), ("group:anonymous", 10, 0)]
     {
         let (mut config, calls) = config();
         config.policy.grants = vec![
             grant(
                 "group:anonymous",
-                loser_priority,
+                second_priority,
                 "service",
                 selection(&["labs"], &[]),
             ),
             grant(
-                winner_subject,
-                winner_priority,
+                first_subject,
+                first_priority,
                 "service",
                 selection(&["engineering"], &[]),
             ),
         ];
         let runtime = BrokerRuntime::new(config).unwrap();
         let selected = plan(&runtime).unwrap();
-        assert_eq!(selected.matched_grants.len(), 1);
-        assert_eq!(selected.matched_grants[0].subject, winner_subject);
-        assert_eq!(selected.matched_grants[0].priority, Some(winner_priority));
+        assert_eq!(selected.matched_grants.len(), 2);
+        assert_eq!(selected.matched_grants[0].subject, first_subject);
+        assert_eq!(selected.matched_grants[0].priority, Some(first_priority));
+        assert_eq!(selected.matched_grants[1].priority, Some(second_priority));
         assert!(selected.scope.matches("engineering/new/tool"));
-        assert!(!selected.scope.matches("labs/tool"));
+        assert!(selected.scope.matches("labs/tool"));
         let response = runtime
             .invoke(
                 operation(IdentityContext::anonymous()),
@@ -397,6 +398,59 @@ async fn mixed_modes_in_disjoint_top_namespace_grants_deny_the_whole_search() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn incompatible_band_blocks_itself_and_every_band_below_it() {
+    for mixed_barrier in [false, true] {
+        let (mut config, _) = config();
+        config.policy.grants = vec![
+            grant(
+                "user:anonymous",
+                0,
+                "service",
+                selection(&["engineering"], &[]),
+            ),
+            grant("group:anonymous", 20, "service", selection(&["labs"], &[])),
+            grant("group:anonymous", 0, "service", selection(&["all"], &[])),
+        ];
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        if mixed_barrier {
+            // The compatible grant sorts first within the barrier's tied band.
+            config.policy.grants.push(grant(
+                "group:anonymous",
+                10,
+                "service",
+                selection(&["sibling-tool"], &[]),
+            ));
+        }
+        // Even an unavailable personal credential stops the service-mode union.
+        config.policy.grants.push(grant(
+            "group:anonymous",
+            10,
+            "per_user",
+            selection(&["secret"], &[]),
+        ));
+        runtime
+            .policy_snapshot
+            .store(Arc::new(PolicySnapshot::from_config(&config, 1)));
+        let selected = plan(&runtime).unwrap();
+        assert_eq!(selected.matched_grants.len(), 2);
+        assert_eq!(selected.matched_grants[0].subject, "user:anonymous");
+        assert_eq!(selected.matched_grants[1].priority, Some(20));
+        let blocked = caveats(selection(&["sibling-tool"], &[]));
+        assert!(effective(&runtime, Some(&blocked)).is_empty());
+        let clauses = effective(&runtime, None);
+        for (path, allowed) in [
+            ("engineering/tool", true),
+            ("labs/tool", true),
+            ("engineering2/tool", false),
+            ("unrelated/tool", false),
+        ] {
+            assert_eq!(selected.scope.matches(path), allowed);
+            assert_eq!(clauses.iter().any(|clause| clause.matches(path)), allowed);
+        }
+    }
+}
+
 #[tokio::test]
 async fn selected_unsupported_or_unconfigured_mode_never_reveals_a_lower_band() {
     for unsupported in [false, true] {
@@ -499,7 +553,7 @@ fn credential_availability_filters_the_selected_band_without_selecting_a_lower_m
 }
 
 #[tokio::test]
-async fn token_empties_the_selected_namespace_band_without_falling_back() {
+async fn token_reaches_a_lower_same_mode_search_grant_across_discovery_preview_and_invocation() {
     let (mut config, calls) = config();
     config.policy.grants = vec![
         grant("group:anonymous", 0, "service", selection(&["all"], &[])),
@@ -514,36 +568,43 @@ async fn token_empties_the_selected_namespace_band_without_falling_back() {
     let caveats = caveats(selection(&["labs"], &[]));
     let identity = token(&caveats);
     let mut selected = plan(&runtime).unwrap();
-    assert!(selected.scope.matches("engineering/tool"));
-    assert_eq!(
-        runtime
-            .intersect_agent_invoke_token_search_authorization(
-                &identity,
-                SERVICE,
-                ACTION,
-                &mut selected
-            )
-            .unwrap_err()
-            .reason_code(),
-        ReasonCode::ServiceActionDenied
-    );
-    assert!(effective(&runtime, Some(&caveats)).is_empty());
-    assert!(
-        runtime
-            .preview_agent_token_access(&IdentityContext::anonymous(), &caveats)
-            .unwrap()
-            .access
-            .is_empty()
-    );
-    assert!(runtime.visible_services(&identity, &context()).is_empty());
+    assert!(selected.scope.is_universe());
+    runtime
+        .intersect_agent_invoke_token_search_authorization(
+            &identity,
+            SERVICE,
+            ACTION,
+            &mut selected,
+        )
+        .unwrap();
+    assert!(selected.scope.matches("labs/tool"));
+    assert!(!selected.scope.matches("engineering/tool"));
+    let preview = runtime
+        .preview_agent_token_access(&IdentityContext::anonymous(), &caveats)
+        .unwrap();
+    assert_eq!(preview.access.len(), 1);
+    let effective = effective(&runtime, Some(&caveats));
+    for (path, allowed) in [("labs/tool", true), ("engineering/tool", false)] {
+        assert_eq!(effective.iter().any(|clause| clause.matches(path)), allowed);
+        assert_eq!(
+            preview.access[0]
+                .clauses()
+                .unwrap()
+                .iter()
+                .any(|clause| clause.matches(path)),
+            allowed
+        );
+    }
+    assert!(!runtime.visible_services(&identity, &context()).is_empty());
     let response = runtime
         .invoke(operation(identity), InvokeRequest::new(json!({})))
         .await;
+    assert_eq!(response.status, 200);
     assert_eq!(
-        response.envelope.reason_code,
-        Some(ReasonCode::ServiceActionDenied.into())
+        returned_scope(&serde_json::to_value(response.envelope).unwrap()),
+        selected.scope
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -563,7 +624,7 @@ async fn inactive_exclusions_persist_and_an_independent_exact_grant_restores_one
         }
         config.policy.resource_groups = vec![group("public", &["engineering"], &["private"])];
         config.policy.grants = vec![
-            grant("group:anonymous", 0, "service", selection(&[], &["public"])),
+            grant("user:anonymous", 0, "service", selection(&[], &["public"])),
             grant(
                 "group:anonymous",
                 0,

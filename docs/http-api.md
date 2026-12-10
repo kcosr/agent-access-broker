@@ -325,13 +325,13 @@ Location search records use `scope: "location"`, `scopeType`, `resourceTypes`,
 `domain`, `evidenceLevel`, `credentialMode`, `matchedGrants`, `authorityDigest`,
 `grantBoundaries`, and `tokenBoundary` (null when unrestricted).
 Each boundary has `included` and `excluded` arrays of
-`{resourceType, selector}`. Grant boundaries form the winning band's union;
-the token boundary independently intersects that union. The protected audit
-retains complete authored boundaries, including exclusions. The digest binds
-canonical current authority, not an unrelated policy generation. Evidence level
-is `container_only` or `complete_lineage`; these fields describe authorization
-and never grant it independently. Ordinary agent discovery does not expose this
-protected audit shape.
+`{resourceType, selector}`. `matchedGrants` and `grantBoundaries` retain all
+grants from the consecutive bands selected for the collection, including the
+authored exclusions and any boundary already covered by another grant. The
+token boundary independently intersects the union. The digest binds the
+effective authority. The evidence level (`container_only` or `complete_lineage`)
+describes the checks required by that authority. Ordinary agent discovery omits
+this protected audit shape.
 
 For scalar searches, the envelope's descriptive `resourceScopes` summary is
 `["*"]` if any normalized clause has an all or namespace positive selector.
@@ -2293,7 +2293,7 @@ AND. Unknown, empty, or repeated parameters return 400 `input_invalid`.
 | `reasonCode` | Exact snake_case reason code. |
 | `phase` | `started`, `completed`, `failed`, `canceled`, `preflight`, `upstream_verification`, or `success`. |
 | `tokenId` | Exact `identitySource.tokenId`. |
-| `grantId` | Exact primary `matchedGrant.grantId` (the first grant of a search band); does not match `requiredActions[].matchedGrant`. Use `q` to search supplemental grant IDs. |
+| `grantId` | Exact primary `matchedGrant.grantId`. For native search this is the first grant of the highest contributing band. Use `q` to find other grant IDs from `searchAuthorization.matchedGrants` or `requiredActions[].matchedGrant`. |
 | `node` | Exact node ID. |
 | `requestId` | Matches `brokerRequestId` or `agentRequestId`. |
 | `q` | Full-text search, at most 256 characters, split on whitespace into at most 16 terms; a double-quoted segment is one phrase (an unmatched quote runs to the end). Every term or phrase must match; a trailing `*` makes a term a prefix. Text is matched literally: full-text operators (`AND`, `OR`, `NOT`, `NEAR`, `^`) and column syntax are never interpreted. |
