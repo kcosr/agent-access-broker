@@ -26,7 +26,7 @@ account by the email carried in your validated Microsoft token; the first match
 binds your immutable directory identity and keeps prepared access. That email
 can differ from your sign-in name. Contact your administrator if sign-in opens
 an unexpected account. Successful Microsoft sign-in refreshes your display name
-from Microsoft without changing your Broker profile email.
+and updates your Broker profile email when Microsoft supplies a usable email address.
 
 In **My access > Access**, review your services, actions, resources, and contexts.
 Select an action for its complete resource alternatives and exclusions. Filters
@@ -595,7 +595,8 @@ What you can do, from a signed-in browser session:
   with the Broker.
 
 Services know you by the **username** on your account. It normally comes
-from your email address and only an administrator can change it. A key
+from your profile email and follows changes to that email, including at Microsoft
+sign-in. An administrator can also assign or withhold your username manually. A key
 works only while your account has a usable username, and a change of your
 username ends the keys you created before it; create new ones afterwards.
 

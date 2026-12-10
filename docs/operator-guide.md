@@ -2505,8 +2505,9 @@ edit/cancel, disabled reservations and duplicate-account recovery.
 
 Every successful Microsoft sign-in refreshes display name from the first usable
 bounded `name`, `preferred_username`, then token `email`; no usable value keeps
-the current name. This can replace administrator name edits. Profile email stays
-unchanged for existing accounts; JIT initializes it when present. Failed or
+the current name. This can replace administrator name edits. A usable token email updates the
+profile at creation and subsequent sign-ins. A change in casing alone preserves
+the username and its keys. Failed or
 superseded callbacks and membership renewal never update names.
 
 Administrators may enable **Automatically add new Microsoft users** on one or
@@ -2722,8 +2723,8 @@ A person signs in with Microsoft again when:
 - Microsoft returned a token for another identity (`identity_mismatch`);
 - the Broker deleted the stored token: the Microsoft method was unlinked, the
   principal was disabled (re-enabling does not restore renewal), Microsoft
-  sign-in was disabled, its `client_id` changed, or `membership_renewal` was
-  turned off.
+  sign-in was disabled, its `client_id` changed, `membership_renewal` was
+  turned off, or a successful sign-in received no group list.
 
 Guests who sign in with email one-time passcodes receive 24-hour refresh tokens
 and sign in daily. Signing out of the portal ends only that browser session;

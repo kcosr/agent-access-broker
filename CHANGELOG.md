@@ -8,11 +8,14 @@ All notable changes to this project are documented in this file.
 
 - **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
 - **Microsoft sign-in updates profile email and usernames that follow it.**
-  A username change ends keys minted under its old name. The portal shows the
+  An administrator's profile email edit lasts until the next Microsoft sign-in
+  with a usable email. Use manual mode to pin or withhold the username across
+  sign-ins. A username change ends keys minted under its old name. The portal shows the
   affected person how many personal keys need replacement. A group-overage
   sign-in admits existing or email-prepared accounts without Microsoft groups
   and retires membership renewal. Back up before migration `045_microsoft_directory`.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#154](https://github.com/kcosr/agent-access-broker/pull/154))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**

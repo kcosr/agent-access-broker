@@ -344,14 +344,32 @@ pub(super) fn refresh_email(
     value: Option<&str>,
     now: &str,
 ) -> Result<bool, ManagedStoreError> {
-    let Some(email) = value.filter(|email| canonical_microsoft_enrollment_email(email).is_some())
-    else {
+    let Some(email) = value.map(str::trim) else {
         return Ok(false);
     };
-    Ok(conn.execute(
-        "UPDATE principals SET email = ?2, updated_at = ?3 WHERE principal_id = ?1 AND email IS NOT ?2",
-        params![principal_id, email.trim(), now],
-    ).map_err(sql_unavailable)? != 0)
+    let Some(canonical) = canonical_microsoft_enrollment_email(email) else {
+        return Ok(false);
+    };
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT email FROM principals WHERE principal_id = ?1",
+            [principal_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_unavailable)?;
+    if stored
+        .as_deref()
+        .and_then(canonical_microsoft_enrollment_email)
+        == Some(canonical)
+    {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE principals SET email = ?2, updated_at = ?3 WHERE principal_id = ?1",
+        params![principal_id, email, now],
+    )
+    .map_err(sql_unavailable)?;
+    Ok(true)
 }
 
 pub(super) fn refresh_display_name(

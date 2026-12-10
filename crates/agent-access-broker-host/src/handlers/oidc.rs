@@ -1087,6 +1087,17 @@ pub(crate) async fn microsoft_oidc_callback(
                 )
                 .await;
                 if audit.is_err() {
+                    if let Some(change) = &result.account_username_change
+                        && change.changed()
+                    {
+                        tracing::error!(
+                            event = "oidc_account_username_audit_failed",
+                            agentRequestId = %request_id,
+                            brokerRequestId = %broker_request_id,
+                            accountUsername = %change.audit_details(),
+                            "Microsoft sign-in committed a username change and its audit write failed"
+                        );
+                    }
                     claims_debug.observed(
                         &request_id,
                         &broker_request_id,

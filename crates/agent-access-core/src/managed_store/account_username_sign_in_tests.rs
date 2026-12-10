@@ -113,6 +113,150 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
     assert_eq!(store.principal_count().unwrap(), 2);
 }
 
+#[test]
+fn microsoft_email_changes_at_sign_in_respect_username_controls_and_existing_keys() {
+    #[derive(Debug, PartialEq)]
+    enum Allocation {
+        Preserved,
+        Released,
+        AwaitingConfirmation,
+    }
+    use Allocation::*;
+
+    for (case, email, email_updated, allocation) in [
+        ("held", "claimed@example.test", true, Released),
+        ("reserved", "root@example.test", true, Released),
+        (
+            "confirmation",
+            "existing@example.test",
+            true,
+            AwaitingConfirmation,
+        ),
+        ("unlisted", "ada@elsewhere.test", true, Released),
+        ("manual", "changed@example.test", true, Preserved),
+        ("unusable", "not-an-email", false, Preserved),
+        ("unchanged", "ada@example.test", false, Preserved),
+        ("delisted", "Ada@Example.Test", false, Preserved),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let store = ManagedStore::open(
+            &store_config(&temp.path().join("store.sqlite")),
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup,
+        )
+        .unwrap();
+        store.configure_account_usernames(crate::AccountUsernamePolicy::for_test(
+            &["example.test"],
+            &["root"],
+            &["existing"],
+        ));
+        let provider = enrollment_fixture(&store);
+        let hasher = broker_token_hasher_for_test(75);
+        let sign_in = |flow, user, principal, email: &str| {
+            let mut request = test_oidc_completion_request(
+                flow,
+                provider.config_generation,
+                user,
+                principal,
+                &[TEST_EXTERNAL_GROUP_A],
+                &normalized_now_string(),
+            );
+            request.email = Some(email.to_owned());
+            let OidcCompletionOutcome::Succeeded { result, .. } =
+                store.complete_oidc_login(&hasher, request).unwrap()
+            else {
+                panic!("{case}: sign-in failed")
+            };
+            result
+        };
+        let signer = sign_in(1, TEST_OIDC_USER, "signer", "ada@example.test");
+        let holder = sign_in(2, TEST_OIDC_USER_TWO, "holder", "claimed@example.test");
+        let before = signer.derived_account_username.unwrap();
+        let types = crate::AccessKeyTypes::for_test([crate::AccessKeyType {
+            id: "own".into(),
+            display_name: "Own".into(),
+            description: None,
+            lifetime_options: vec!["1h".into()],
+            default_lifetime: "1h".into(),
+            self_service: true,
+        }]);
+        store.set_principal_access_key_types_for_test("signer", &["own"], &[], &types);
+        let key = store
+            .mint_portal_access_key(
+                &hasher,
+                &types,
+                &PortalAccessKeyRequest {
+                    principal_id: "signer".into(),
+                    session_token_id: signer.session.record.token_id,
+                    name: "personal".into(),
+                    access_key_types: vec!["own".into()],
+                    lifetime: "1h".into(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        if case == "manual" {
+            store
+                .set_account_username_setting("signer", &AccountUsernameSetting::Manual, "admin")
+                .unwrap()
+                .unwrap();
+        } else if case == "delisted" {
+            store.configure_account_usernames(crate::AccountUsernamePolicy::default());
+        }
+
+        let signed_in = sign_in(3, TEST_OIDC_USER, "unused", email);
+        assert_eq!(signed_in.email_updated, email_updated, "{case}");
+        let expected_email = if email_updated {
+            email
+        } else {
+            "ada@example.test"
+        };
+        assert_eq!(
+            signed_in.principal.email.as_deref(),
+            Some(expected_email),
+            "{case}"
+        );
+        assert_eq!(
+            store.principal_account_username("holder").unwrap().name,
+            holder.derived_account_username,
+            "{case}"
+        );
+        let view = store.principal_account_username("signer").unwrap();
+        let active = matches!(
+            store
+                .resolve_access_key(&hasher, &types, &|_| None, &key.key)
+                .unwrap(),
+            AccessKeyResolution::Active(_)
+        );
+        assert_eq!(active, allocation == Preserved, "{case}");
+        if allocation == Preserved {
+            assert_eq!(view.name.as_ref(), Some(&before), "{case}");
+            assert!(
+                !signed_in
+                    .account_username_change
+                    .is_some_and(|change| change.changed()),
+                "{case}"
+            );
+            continue;
+        }
+        let audit = signed_in.account_username_change.unwrap().audit_details();
+        assert_eq!(
+            audit["before"]["usernameIncarnation"], before.incarnation,
+            "{case}"
+        );
+        assert_eq!(audit["endedKeys"], 1, "{case}");
+        if allocation == AwaitingConfirmation {
+            let pending = view.name.unwrap();
+            assert_eq!(pending.account_username, "existing");
+            assert_eq!(pending.state, AccountUsernameState::AwaitingConfirmation);
+            assert_eq!(audit["after"]["state"], "awaiting_confirmation");
+        } else {
+            assert_eq!(view.name, None, "{case}");
+            assert!(audit["after"].is_null(), "{case}");
+        }
+    }
+}
+
 /// A group a person holds only by Microsoft group evidence is not a group of
 /// their access keys: it is not returned by a resolution and what the
 /// group allows is not allowed to them. The same group held by local

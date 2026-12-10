@@ -1838,6 +1838,43 @@ async fn microsoft_oidc_browser_rejects_disallowed_algorithm_issuer_and_early_to
 }
 
 #[tokio::test]
+async fn microsoft_directory_enabled_is_rejected_by_startup_and_reload() {
+    let fixture = oidc_browser_fixture(false).await;
+    let generation = fixture.broker.state().current().generation;
+    let mut config = fixture.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    let message = "browser_auth.oidc.microsoft.directory_enabled is not available yet";
+    fixture
+        .broker
+        .running()
+        .rewrite_config(super::ConfigDoc::from_config(&config).render())
+        .unwrap();
+    let reload = fixture.broker.running().reload().await.unwrap();
+    assert!(!reload.is_success());
+    assert!(reload.message().unwrap().contains(message), "{reload:?}");
+    assert_eq!(fixture.broker.state().current().generation, generation);
+
+    config.limits = super::test_limits();
+    config.managed_store.as_mut().unwrap().path = temp_path("invalid-microsoft-directory-store")
+        .display()
+        .to_string();
+    config.audit = None;
+    let error = match TestBroker::try_start_with(TestBroker::config_builder(&config)).await {
+        Ok(broker) => {
+            broker.stop().await;
+            panic!("startup accepted directory_enabled");
+        }
+        Err(error) => error,
+    };
+    let errors = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<agent_access_core::ConfigError>())
+        .unwrap_or_else(|| panic!("{error:#}"))
+        .errors();
+    assert!(errors.iter().any(|error| error == message), "{errors:?}");
+}
+
+#[tokio::test]
 async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_membership() {
     let fixture = oidc_browser_fixture_with(false, true).await;
     let initial = start_browser_login(&fixture, None).await;
@@ -1846,6 +1883,24 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
     let principal_id = fixture.store.list_principals().unwrap()[0]
         .principal_id
         .clone();
+
+    fixture
+        .store
+        .add_group(&principal_id, "microsoft-users", "test")
+        .unwrap();
+    fixture
+        .store
+        .patch_principal_access(
+            agent_access_core::PrincipalAccessPatchRequest {
+                principal_id: principal_id.clone(),
+                role: Some(agent_access_core::PrincipalRole::Auditor),
+                self_service_enabled: None,
+                agent_token_issuance: None,
+                actor: "test".into(),
+            },
+            fixture.broker.runtime().execution_context_registry(),
+        )
+        .unwrap();
 
     let state = || {
         fixture
@@ -1861,6 +1916,34 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
     let overage = start_browser_login(&fixture, Some(&initial.binding_cookie)).await;
     let response = finish_browser_login(&fixture, &overage, "oidc-overage").await;
     assert_signed_in(&response);
+    let cookie = session_cookie(&response).unwrap();
+    let get = |path: String, request_id| {
+        super::authed_json_request(
+            fixture.app.clone(),
+            Method::GET,
+            path,
+            request_id,
+            "Cookie",
+            cookie.clone(),
+            None,
+        )
+    };
+    let me = get("/v1/me".into(), "overage-me").await;
+    assert_eq!(me.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(me).await["microsoftMembership"]["groupsReceived"],
+        false
+    );
+    let methods = get(
+        format!("/v1/admin/principals/{principal_id}/login-methods"),
+        "overage-admin-methods",
+    )
+    .await;
+    assert_eq!(methods.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(methods).await["result"][0]["oidc"]["groupsReceived"],
+        false
+    );
     assert_eq!(state().groups_received, Some(false));
     assert!(state().renewal.is_none());
     assert_eq!(
@@ -1871,7 +1954,9 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
-    assert!(membership.groups.is_empty());
+    assert_eq!(membership.groups, ["microsoft-users"]);
+    assert!(membership.details[0].local.is_some());
+    assert!(membership.details[0].microsoft.is_empty());
 
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 2);
     claims.groups = FakeGroupClaims::Empty;
@@ -1884,7 +1969,9 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
-    assert!(membership.groups.is_empty());
+    assert_eq!(membership.groups, ["microsoft-users"]);
+    assert!(membership.details[0].local.is_some());
+    assert!(membership.details[0].microsoft.is_empty());
     assert_eq!(state().groups_received, Some(true));
     assert!(state().renewal.is_some());
 }

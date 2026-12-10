@@ -2613,6 +2613,17 @@ fn microsoft_oidc_requires_https_except_loopback_development_and_test() {
 }
 
 #[test]
+fn microsoft_directory_enabled_cannot_be_set_through_configuration() {
+    let mut config = microsoft_oidc_broker();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(
+        &errors,
+        "browser_auth.oidc.microsoft.directory_enabled is not available yet",
+    );
+}
+
+#[test]
 fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
     let mut config = sample_broker();
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {

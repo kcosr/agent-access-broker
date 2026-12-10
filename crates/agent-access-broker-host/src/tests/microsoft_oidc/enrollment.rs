@@ -736,6 +736,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     assert!(session_cookie(&response).is_some());
     let audit = login_success_audit(&fixture, "account-username-second-microsoft");
     assert!(audit.get("derivedAccountUsername").is_none());
+    assert_eq!(audit["emailUpdated"], false);
 
     let conn =
         rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
@@ -783,6 +784,92 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
         response_json(response).await["accountUsernameNotice"],
         json!({"previousName": "ada", "currentName": "renamed", "endedKeys": 1})
     );
+
+    let holder = prepare(&fixture, "other", None);
+    let held = fixture
+        .store
+        .set_account_username(&holder.principal_id, "profile", "administrator")
+        .unwrap()
+        .unwrap()
+        .after
+        .unwrap();
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW + 2);
+    claims.email = holder.email;
+    fixture.provider.set_next_claims(claims);
+    let flow = start_browser_login(&fixture, None).await;
+    let response = finish_browser_login(&fixture, &flow, "account-username-collision").await;
+    assert_signed_in(&response);
+    let audit = login_success_audit(&fixture, "account-username-collision");
+    assert_eq!(
+        audit["accountUsername"]["before"]["accountUsername"],
+        "renamed"
+    );
+    assert_eq!(audit["accountUsername"]["after"], Value::Null);
+    assert_eq!(
+        fixture
+            .store
+            .principal_account_username(&holder.principal_id)
+            .unwrap()
+            .name,
+        Some(held)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() {
+    let fixture = oidc_browser_fixture_custom(
+        false,
+        false,
+        temp_path("microsoft-rename-audit-failure.audit.sqlite"),
+        |config| config.usernames.email_domains = vec!["example.test".into()],
+    )
+    .await;
+    let first = start_browser_login(&fixture, None).await;
+    assert_signed_in(&finish_browser_login(&fixture, &first, "before-rename").await);
+    let principal = fixture.store.list_principals().unwrap().remove(0);
+    let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
+    connection.execute_batch(&format!(
+        "CREATE TRIGGER refuse_login_audit BEFORE INSERT ON audit_events WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        crate::handlers::management::audit_actions::OIDC_LOGIN_SUCCEEDED,
+    )).unwrap();
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
+    claims.email = Some("new@example.test".into());
+    fixture.provider.set_next_claims(claims);
+    let flow = start_browser_login(&fixture, None).await;
+    let captured = super::super::install_trace_capture().start();
+    let response = captured
+        .run(finish_browser_login(
+            &fixture,
+            &flow,
+            "rename-audit-failure",
+        ))
+        .await;
+    assert_callback_error(&response, "audit_unavailable", "rename-audit-failure");
+    let events = captured.take_events();
+    let callback = events
+        .iter()
+        .find(|event| {
+            event["event"] == "oidc_claims_observed"
+                && event["agentRequestId"] == "rename-audit-failure"
+        })
+        .unwrap();
+    let event = events
+        .iter()
+        .find(|event| event["event"] == "oidc_account_username_audit_failed")
+        .unwrap();
+    assert_eq!(event["level"], "ERROR");
+    assert_eq!(event["agentRequestId"], "rename-audit-failure");
+    assert!(
+        callback["brokerRequestId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(event["brokerRequestId"], callback["brokerRequestId"]);
+    let change: Value = serde_json::from_str(event["accountUsername"].as_str().unwrap()).unwrap();
+    assert_eq!(change["principal"], principal.principal_id);
+    assert_eq!(change["before"]["accountUsername"], "ada");
+    assert_eq!(change["after"]["accountUsername"], "new");
+    assert_eq!(change["endedKeys"], 0);
 }
 
 #[tokio::test]

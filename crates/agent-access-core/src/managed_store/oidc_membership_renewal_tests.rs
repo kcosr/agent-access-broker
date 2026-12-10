@@ -426,6 +426,12 @@ fn assert_directory_upgrade_preserves_evidence(previous: &str) {
         Some(true)
     );
     assert_eq!(store.account_username_notice("alice").unwrap(), None);
+    sql(&store, &format!(
+        "INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+         SELECT 'ak_app','{}',principal_id,'Application key','application',username_incarnation,created_at,created_by
+         FROM access_keys WHERE key_id='ak_old';
+         INSERT INTO access_key_type_links VALUES ('ak_app','inference',0);", "b".repeat(43)
+    ));
     store
         .set_account_username("alice", "third", "admin")
         .unwrap()

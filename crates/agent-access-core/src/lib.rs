@@ -3066,7 +3066,7 @@ fn validate_browser_auth(config: &BrokerConfig, errors: &mut Vec<String>) {
 
 fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
     let microsoft = &config.browser_auth.oidc.microsoft;
-    if microsoft.directory_enabled && !cfg!(test) {
+    if microsoft.directory_enabled {
         errors
             .push("browser_auth.oidc.microsoft.directory_enabled is not available yet".to_string());
     }

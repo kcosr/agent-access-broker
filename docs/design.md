@@ -1466,7 +1466,8 @@ difference is an invalid response. Classification follows the precedence in
 the operator guide's outcome table.
 
 **Ordering and fences.** The record's `observation_iat` is the highest raw `iat`
-of any trusted observation by either writer. Complete groups replace the
+of any trusted observation by either writer. A successful sign-in with no group
+list deletes the renewal record and its issue-time watermark. Complete groups replace the
 evidence only from a strictly newer token, every trusted observation raises the
 watermark, and the TTL still counts from `min(iat, now)`, so a Microsoft clock
 ahead of the Broker's can neither reorder observations nor lengthen evidence.

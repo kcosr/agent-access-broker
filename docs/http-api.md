@@ -388,7 +388,9 @@ is not counted as an invocation.
 `accountUsernameNotice` is null unless the caller has a recorded released username
 and unrevoked, unexpired personal keys from an older username allocation. The
 notice gives `previousName`, `currentName` (null if no name is held) and `endedKeys`.
-Names released before migration 045 were never recorded.
+`previousName` is the most recently recorded release. `endedKeys` counts
+unrevoked, unexpired personal keys from **all** earlier username allocations.
+Application-origin keys are excluded. Names released before migration 045 were never recorded.
 
 When the caller's principal has a Microsoft login method, the response also
 carries `microsoftMembership`: `validUntil`, when the method's current

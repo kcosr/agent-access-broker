@@ -607,6 +607,11 @@ is evaluated from the current email, mode and configuration when the
 account is read. The profile email only names the account it is stored
 on; no lookup by email finds or merges accounts.
 
+Since migration 045, releasing an account username writes the released name to
+`principals.previous_account_username`. It is null until the first release
+after upgrade. `/v1/me` reads it for `accountUsernameNotice` when the person
+still has affected personal keys.
+
 ### Access keys
 
 `access_keys` stores a keyed HMAC-SHA-256 of the raw key, computed as

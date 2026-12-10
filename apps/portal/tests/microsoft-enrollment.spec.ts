@@ -328,9 +328,11 @@ test("portal entry shows a released username until the caller's affected keys ar
   await page.goto(assets.baseUrl + "/ui/admin/principals");
   await expect(page.getByText("Your account username changed")).toBeVisible();
   await expect(page.getByText("2 access keys no longer work.", { exact: false })).toContainText("second");
+  await expect(page.getByText("Revoke the affected keys and create replacements.", { exact: false })).toContainText("have been revoked or have expired");
   notice = { previousName: "second", currentName: null, endedKeys: 1 };
   await page.reload();
   await expect(page.getByText("You currently have no username.", { exact: false })).toContainText("1 access key no longer works.");
+  await expect(page.getByText("You currently have no username.", { exact: false })).toContainText("contact an administrator");
   notice = null;
   await page.reload();
   await expect(page.getByText("Your account username changed")).toHaveCount(0);

@@ -210,7 +210,7 @@ export function useOwnAccountDetails(enabled: boolean) {
   const query = useQuery<MeResult>({
     queryKey: portalQueryKeys.me(viewer),
     enabled: signedIn && enabled,
-    staleTime: 0,
+    staleTime: 60_000,
     queryFn: () => runQuery(() => brokerApi.me())
   });
   return { query, membership: query.data?.microsoftMembership ?? null, notice: query.data?.accountUsernameNotice ?? null };

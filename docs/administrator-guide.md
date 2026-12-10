@@ -1054,8 +1054,10 @@ no account data or independently issued tokens.
 Every successful Microsoft sign-in refreshes the display name from the first
 usable sanitized `name`, `preferred_username`, or token `email`; with none it
 keeps the current name. An administrator's name edit may be replaced at the next
-sign-in. A usable token email also updates the profile. If the username follows
-email, the change can release the old name and end its keys. The portal tells
+sign-in. A sign-in that carries a usable token email restores that email on the
+profile, replacing an administrator's email edit. If the username follows
+email, the change can release the old name and end its keys. To pin or withhold
+a username, set its mode to manual. Microsoft sign-in preserves that setting. The portal tells
 the person how many personal keys need replacement. Failed or superseded
 callbacks and membership renewal preserve the profile.
 

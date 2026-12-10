@@ -69,7 +69,11 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
           {notice.currentName
             ? <>Your username changed from <strong>{notice.previousName}</strong> to <strong>{notice.currentName}</strong>. </>
             : <>Your previous username was <strong>{notice.previousName}</strong>. You currently have no username. </>}
-          {notice.endedKeys} {notice.endedKeys === 1 ? "access key no longer works." : "access keys no longer work."}
+          {notice.endedKeys} {notice.endedKeys === 1 ? "access key no longer works." : "access keys no longer work."}{" "}
+          {notice.currentName
+            ? "Revoke the affected keys and create replacements."
+            : "Revoke the affected keys and contact an administrator for a username before creating replacements."}{" "}
+          This notice clears when all affected keys have been revoked or have expired.
         </Banner>
       ) : null}
       {children}
