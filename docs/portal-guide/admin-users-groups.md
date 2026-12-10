@@ -13,6 +13,14 @@ an administrator. See [account roles](../roles.md).
 
 ## Onboard a human user
 
+With Microsoft directory integration enabled, search for the person in **Create
+user** or in an existing account’s **Sign-in methods**, then select their
+Microsoft identity. Broker verifies the selection and uses the directory name,
+email and enabled status. When linking a group, preview its Microsoft members
+and confirm the mapping. See [Microsoft onboarding](../administrator-guide.md#microsoft-onboarding).
+
+The email-enrollment walkthrough below applies with directory integration off.
+
 1. Select **Admin > Principals > Users**, then **Create user**. Microsoft
    enrollment is selected by default; leave **Create a local account instead**
    unchecked.
@@ -226,9 +234,8 @@ administrator allows it.
 
 1. On a group's **Overview > Token issuance**, check each type under **Access
    key types this group allows** and choose **Save token issuance**. A group
-   allows a type or says nothing about it; it cannot deny one. Only local
-   membership counts, not membership that comes only from a Microsoft group
-   mapping.
+   allows a type or says nothing about it; it cannot deny one. Local membership always counts. With Microsoft directory integration
+   enabled, membership through a Microsoft mapping also counts.
 
 ![Group access key types with two types allowed](../images/portal/guide/admin-group-access-key-types-light.png)
 

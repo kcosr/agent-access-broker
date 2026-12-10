@@ -14,11 +14,8 @@ All notable changes to this project are documented in this file.
   affected person how many personal keys need replacement. A group-overage
   sign-in admits existing or email-prepared accounts without Microsoft groups
   and retires membership renewal. Back up before migration `045_microsoft_directory`.
-  Rust consumers that exhaustively match `ManagedStoreError` through host
-  test support must handle the new directory errors, including
-  `DirectoryPersonOwned` for an existing identity or pending email.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#154](https://github.com/kcosr/agent-access-broker/pull/154), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
+  ([#154](https://github.com/kcosr/agent-access-broker/pull/154))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**

@@ -459,7 +459,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
         </> : <AdminButton icon="key" onClick={() => { setEnableAcknowledged(false); setEnableError(null); setEnableOpen(true); }}>{enableLabel}</AdminButton>}
 
       </SettingsRow>
-      <SettingsRow label="Microsoft" alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
+      <SettingsRow label="Microsoft" group={directoryOn} alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>{enrollment ? "Awaiting first Microsoft sign-in" : microsoft?.status ?? "not linked"}</Badge>
@@ -490,7 +490,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
           </div>
           {renewal ? <StateCell label={renewal.text} tone={renewal.tone} /> : null}
           {!microsoft && principal.kind === "user" ? <MicrosoftEnrollmentControls principal={principal} /> : null}
-          {control === "link" && !enrollment ? (
+          {control === "link" && !enrollment && (!directoryOn || canWriteAdmin(session)) ? (
             <AdminForm
               className="wb-form-stack"
               onSubmit={async (event) => {
@@ -512,7 +512,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             >
               {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
-                {directoryOn ? <DirectoryPicker kind="users" value={objectId} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
+                {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
                 <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
               </div>
               <Checkbox

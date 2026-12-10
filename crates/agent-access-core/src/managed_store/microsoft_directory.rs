@@ -701,12 +701,15 @@ impl ManagedStore {
         let provider = require_oidc_provider_generation(tx, generation)?;
         let subject = format!("entra:v1:{}:{}", provider.tenant_id, person.user.id);
         let owned = oidc_login_method_for_subject(tx, &subject)?;
-        if let Some(owned) = &owned
-            && (owned.principal_id != principal || owned.status == "active")
-        {
-            return Err(ManagedStoreError::DirectoryPersonOwned(
-                owned.principal_id.clone(),
-            ));
+        if let Some(method) = &owned {
+            if method.principal_id != principal {
+                return Err(ManagedStoreError::DirectoryPersonOwned(
+                    method.principal_id.clone(),
+                ));
+            }
+            if method.status == "active" {
+                return Ok((method.clone(), DirectoryProfileUpdate::default()));
+            }
         }
         if account.microsoft_enrollment.is_some() {
             return Err(ManagedStoreError::DirectoryPersonOwned(

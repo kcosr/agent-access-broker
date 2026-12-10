@@ -649,14 +649,20 @@ test("Microsoft group picker previews current membership and permits linking a g
   const objectId = "00000000-0000-0000-0000-000000000123";
   await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}})}));
   await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
-  const members = ["local","microsoft","local_and_microsoft"].map((source,i)=>({principalId:`person-${i}`,membership:{source,microsoft:[],local:null}}));
+  const members = ["local","microsoft","local_and_microsoft","local"].map((source,i)=>({principalId:`person-${i}`,membership:{source,microsoft:[],local:null}}));
   await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
     groupId:"onboarding",displayName:"Onboarding",status:"active",linked:false,memberCount:members.length,
     agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members,policyReferenceSections:[],
   })}));
   const writes: unknown[] = [];
-  await page.route("**/external-group-bindings", route => {
-    if (route.request().method() === "POST") writes.push(route.request().postDataJSON());
+  let finishRetry!: () => void;
+  const retry = new Promise<void>(resolve => { finishRetry = resolve; });
+  await page.route("**/external-group-bindings", async route => {
+    if (route.request().method() === "POST") {
+      writes.push(route.request().postDataJSON());
+      if (writes.length === 1) return route.fulfill({status:503,json:{ok:false,error:{message:"Link unavailable"}}});
+      await retry;
+    }
     return route.fulfill({json:envelope([])});
   });
   await page.route("**/directory/microsoft/groups?q=*", route => route.fulfill({json:envelope({results:[
@@ -665,8 +671,9 @@ test("Microsoft group picker previews current membership and permits linking a g
   let tooLarge = false;
   await page.route(`**/microsoft/groups/${objectId}/members`, route => tooLarge
     ? route.fulfill({status:400,json:{ok:false,reasonCode:"directory_too_large",message:"too large"}})
-    : route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:3,
-      members:members.map((m,i)=>({principalId:m.principalId,objectId:`o${i}`,displayName:m.principalId,mail:null,accountEnabled:true}))})}));
+    : route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:4,
+      members:[...members.slice(0,3).map((m,i)=>({principalId:m.principalId,objectId:`o${i}`,displayName:m.principalId,mail:null,accountEnabled:i!==1})),
+        {principalId:null,objectId:"unowned",displayName:"Guest",mail:null,accountEnabled:true}]})}));
   await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
   const search = page.getByRole("combobox",{name:"Microsoft security group"});
   await search.fill("Fi");
@@ -674,16 +681,56 @@ test("Microsoft group picker previews current membership and permits linking a g
   await page.getByRole("option",{name:/Finance/}).click();
   await page.getByRole("button",{name:"Create mapping"}).click();
   const preview=page.getByRole("dialog",{name:"Confirm Microsoft group"});
-  for(const source of ["Local","Entra","Both"]) await expect(preview.getByText(source,{exact:true})).toBeVisible();
-  await expect(preview.getByText("3 members in Microsoft")).toBeVisible();
+  for (const [person, source] of [["person-0","Both"],["person-1","Entra"],["person-2","Both"],["person-3","Local"],["Guest","Entra"]]) {
+    await expect(preview.getByRole("row").filter({hasText:person}).getByText(source!,{exact:true})).toBeVisible();
+  }
+  await expect(preview.getByRole("row").filter({hasText:"person-1"})).toContainText("Disabled");
+  await expect(preview.getByRole("row").filter({hasText:"Guest"})).toContainText("No Broker account");
+  await expect(preview.getByText("4 members in Microsoft")).toBeVisible();
   expect(writes).toEqual([]);
   await preview.getByRole("button",{name:"Back"}).click();
   tooLarge=true;
   await page.getByRole("button",{name:"Create mapping"}).click();
   await expect(preview.getByText(/exceeds the 10,000-member limit/)).toBeVisible();
   await preview.getByRole("button",{name:"Link group"}).click();
-  await expect.poll(()=>writes).toEqual([{externalGroupId:objectId}]);
+  await expect(preview.getByText("Link unavailable")).toBeVisible();
+  await preview.getByRole("button",{name:"Link group"}).click();
+  await expect.poll(()=>writes).toEqual([{externalGroupId:objectId},{externalGroupId:objectId}]);
+  await expect(preview.getByText("Link unavailable")).toHaveCount(0);
+  finishRetry();
+  await expect(preview).toHaveCount(0);
 });
+
+for (const role of ["admin","auditor"] as const) {
+  test(`${role} viewing a disabled Microsoft login gets the permitted picker controls`, async ({page}) => {
+    const model = await fixture(page, role, false);
+    const id = "00000000-0000-0000-0000-000000000099";
+    await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{microsoft:{enabled:true}}})}));
+    await page.route("**/v1/admin/config/status",route=>route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true}})}));
+    await page.route("**/target/login-methods",route=>route.fulfill({json:envelope([
+      {method:"oidc",status:"disabled",oidc:{provider:"microsoft",tenantId:"tenant",userObjectId:id}},
+    ])}));
+    await page.route("**/directory/microsoft/users?q=*",route=>route.fulfill({json:envelope({results:[
+      {objectId:id,displayName:"Ada Directory",linkedPrincipalId:"target"},
+      {objectId:"other",displayName:"Ada Other",linkedPrincipalId:"another-user"},
+    ]})}));
+    await page.goto(`${baseUrl}/ui/admin/principals/target`);
+    await expect(page.getByText(id,{exact:true})).toBeVisible();
+    const picker = page.getByRole("combobox",{name:"Microsoft user"});
+    if (role === "auditor") {
+      await expect(picker).toHaveCount(0);
+      return;
+    }
+    await picker.fill("Ada");
+    await expect(page.getByRole("option",{name:/Ada Other/})).toBeDisabled();
+    await page.getByRole("option",{name:/Ada Directory/}).click();
+    await page.getByLabel("Confirm Principal ID").fill("target");
+    await page.getByRole("checkbox",{name:/I understand this Microsoft account/}).check();
+    const linking = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/target/login-methods/oidc/microsoft"));
+    await page.getByRole("button",{name:"Link Microsoft login"}).click();
+    expect((await linking).postDataJSON()).toEqual({userObjectId:id});
+  });
+}
 
 test("Create user sends only the picked Microsoft identity and account settings", async ({page}) => {
   await fixture(page,"admin",false);

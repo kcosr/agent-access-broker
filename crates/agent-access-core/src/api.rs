@@ -3227,19 +3227,23 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
         "POST",
         "/v1/admin/principals",
         json!({"type":"object", "additionalProperties":false,
-        "description":"Create a principal. Microsoft enrollment creates a human user with a Broker-generated usr-UUIDv4 principalId, returned in the created principal record. Other accounts require an explicit principalId.",
+        "description":"Create a principal. A Microsoft directory pick or email enrollment creates a user with a Broker-generated usr-UUIDv4 principalId. Other accounts require an explicit principalId.",
         "properties":{
-            "principalId":{"type":"string","minLength":1,"description":"Required without microsoftEnrollment; must be omitted with microsoftEnrollment."},
+            "principalId":{"type":"string","minLength":1,"description":"Required for accounts created without microsoftEnrollment or microsoftUserObjectId."},
             "kind":{"type":"string","enum":["user","system","service_account"],"default":"user"},
             "displayName":{"type":["string","null"]}, "email":{"type":["string","null"]},
             "externalSubject":{"type":["string","null"]},
             "role":role_schema, "selfServiceEnabled":{"type":"boolean"},
             "agentTokenIssuance":principal_agent_token_issuance_schema(),
-            "microsoftEnrollment":microsoft_enrollment_body_schema("POST")
+            "microsoftEnrollment":microsoft_enrollment_body_schema("POST"),
+            "microsoftUserObjectId":{"type":"string","format":"uuid"}
         },
-        "if":{"required":["microsoftEnrollment"]},
-        "then":{"not":{"required":["principalId"]},"properties":{"kind":{"const":"user"}}},
-        "else":{"required":["principalId"]}}),
+        "if":{"required":["microsoftUserObjectId"]},
+        "then":{"properties":{"kind":{"const":"user"},"principalId":false,"displayName":false,
+            "email":false,"externalSubject":false,"microsoftEnrollment":false}},
+        "else":{"if":{"required":["microsoftEnrollment"]},
+            "then":{"properties":{"kind":{"const":"user"},"principalId":false}},
+            "else":{"required":["principalId"]}}}),
     );
     routes
 }
@@ -5053,9 +5057,43 @@ mod managed_identity_contract_tests {
             })
             .unwrap();
         assert_eq!(&variant["properties"]["body"], schema);
-        let validator = jsonschema::validator_for(schema).unwrap();
-        let send_validator = jsonschema::validator_for(variant).unwrap();
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(schema)
+            .unwrap();
+        let send_validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(variant)
+            .unwrap();
+        let id = "00000000-aaaa-4444-8888-123456789abc";
         for (body, valid) in [
+            (json!({"microsoftUserObjectId":id}), true),
+            (
+                json!({"microsoftUserObjectId":id,"kind":"user","role":"auditor"}),
+                true,
+            ),
+            (json!({"microsoftUserObjectId":"invalid"}), false),
+            (
+                json!({"microsoftUserObjectId":id,"kind":"service_account"}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"principalId":"someone"}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"displayName":null}),
+                false,
+            ),
+            (json!({"microsoftUserObjectId":id,"email":null}), false),
+            (
+                json!({"microsoftUserObjectId":id,"externalSubject":null}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"microsoftEnrollment":{"email":"ada@example.test"}}),
+                false,
+            ),
             (
                 json!({"microsoftEnrollment":{"email":"ada@example.test"}}),
                 true,

@@ -819,27 +819,30 @@ async fn microsoft_directory_rejected_activation_rolls_back_both_switch_directio
     }
 }
 
+async fn directory_keys_fixture() -> OidcBrowserFixture {
+    use agent_access_core::AccessKeyTypeConfig;
+    oidc_browser_fixture_custom(false, false, temp_path("directory-keys.audit"), |config| {
+        config.usernames.email_domains = vec!["example.test".into()];
+        config.access_key_types.insert(
+            "own".into(),
+            AccessKeyTypeConfig {
+                display_name: "Own".into(),
+                description: None,
+                lifetime_options: vec!["1h".into()],
+                default_lifetime: "1h".into(),
+                self_service: true,
+            },
+        );
+    })
+    .await
+}
+
 #[tokio::test]
 async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys() {
     use agent_access_core::{
-        AccessKeyTypeConfig, AccessKeyTypesWrite, AdministratorAccessKeyRequest,
-        GroupAccessKeyTypes, GroupPatchRequest,
+        AccessKeyTypesWrite, AdministratorAccessKeyRequest, GroupAccessKeyTypes, GroupPatchRequest,
     };
-    let f =
-        oidc_browser_fixture_custom(false, false, temp_path("directory-keys.audit"), |config| {
-            config.usernames.email_domains = vec!["example.test".into()];
-            config.access_key_types.insert(
-                "own".into(),
-                AccessKeyTypeConfig {
-                    display_name: "Own".into(),
-                    description: None,
-                    lifetime_options: vec!["1h".into()],
-                    default_lifetime: "1h".into(),
-                    self_service: true,
-                },
-            );
-        })
-        .await;
+    let f = directory_keys_fixture().await;
     let (_, login) = sign_in(
         &f,
         None,
@@ -1434,10 +1437,62 @@ async fn microsoft_directory_audit_caps_preserve_totals_and_every_http_outcome()
 
 #[tokio::test]
 async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_owner() {
-    let f = oidc_browser_fixture(false).await;
+    use agent_access_core::{
+        AccessKeyTypesWrite, AdministratorAccessKeyRequest, PrincipalAccessKeyTypes,
+        PrincipalAccessPatchRequest,
+    };
+    let f = directory_keys_fixture().await;
     let admin = token(&f, "admin", PrincipalRole::Admin);
     let auditor = token(&f, "auditor", PrincipalRole::Auditor);
-    token(&f, "target", PrincipalRole::User);
+    let (status, _) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/principals",
+        Some(json!({"principalId":"target","email":"original@example.test"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let runtime = f.broker.runtime();
+    let hasher = runtime.broker_token_hasher().unwrap();
+    f.store
+        .patch_principal_access_with_access_key_types(
+            PrincipalAccessPatchRequest {
+                principal_id: "target".into(),
+                role: None,
+                self_service_enabled: None,
+                agent_token_issuance: None,
+                actor: "test".into(),
+            },
+            Some(AccessKeyTypesWrite {
+                setting: &PrincipalAccessKeyTypes::new(vec!["own".into()], vec![]).unwrap(),
+                configured: runtime.access_key_types(),
+            }),
+            runtime.execution_context_registry(),
+        )
+        .unwrap();
+    let key = f
+        .store
+        .mint_administrator_access_key(
+            hasher,
+            runtime.access_key_types(),
+            &AdministratorAccessKeyRequest {
+                principal_id: "target".into(),
+                name: "before link".into(),
+                access_key_types: vec!["own".into()],
+                lifetime: "1h".into(),
+                created_by: "test".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let key_active = || {
+        f.store
+            .resolve_access_key(hasher, runtime.access_key_types(), &|_| None, &key.key)
+            .unwrap()
+            .is_active()
+    };
+    assert!(key_active());
     token(&f, "reserved", PrincipalRole::User);
     let provider = directory(&f);
     f.store
@@ -1458,6 +1513,15 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     list(&f, GROUP_ID, vec![]);
     assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
     let start = f.store.list_principals().unwrap().len();
+    let audit = |body: &Value| {
+        let broker_id = body["brokerRequestId"].as_str().unwrap();
+        std::fs::read_to_string(&f.audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["brokerRequestId"] == broker_id)
+            .collect::<Vec<_>>()
+    };
     for (method, path, payload) in [(Method::POST, create, &picked), (Method::PUT, link, &bind)] {
         for (status, reason, reply) in [
             (503, "directory_unavailable", json!({})),
@@ -1468,6 +1532,17 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
                 admin_write(&f, &admin, method.clone(), path, Some(payload.clone())).await;
             assert_eq!(http.as_u16(), status, "{body}");
             assert_eq!(body["reasonCode"], reason);
+            let records = audit(&body);
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["decision"], "deny");
+            let target = &records[0]["providerAudit"]["management"]["target"];
+            assert_eq!(target["userObjectId"], USER_OBJECT_ID);
+            if method == Method::POST {
+                assert!(target["principal"].as_str().unwrap().starts_with("usr-"));
+            } else {
+                assert_eq!(target["principal"], "target");
+            }
+            assert!(target.get("directoryRead").is_none());
         }
         let mut reserved = user();
         reserved["mail"] = json!("PENDING@Example.Test");
@@ -1482,8 +1557,14 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     }
     assert_eq!(f.store.list_principals().unwrap().len(), start);
     assert!(f.store.list_login_methods("target").unwrap().is_empty());
-    assert!(f.store.microsoft_enrollment("reserved").unwrap().is_some());
+    let pending = f.store.microsoft_enrollment("reserved").unwrap().unwrap();
     for (method, path, body) in [
+        (Method::POST, create, json!({"email":"person@example.test"})),
+        (
+            Method::PATCH,
+            "/v1/admin/principals/reserved/login-methods/oidc/microsoft/enrollment",
+            json!({"email":"another@example.test","enrollmentId":pending.enrollment_id,"expectedRevision":pending.revision}),
+        ),
         (
             Method::POST,
             create,
@@ -1517,8 +1598,27 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     let owner = body["result"]["principalId"].as_str().unwrap();
     assert!(owner.starts_with("usr-"));
     assert_eq!(f.store.principal(owner).unwrap().status, "disabled");
-    assert!(f.store.microsoft_blocked_at(owner).unwrap().is_some());
+    let blocked = f.store.microsoft_blocked_at(owner).unwrap().unwrap();
+    assert_eq!(body["result"]["microsoftBlockedAt"], blocked);
+    let records = audit(&body);
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(
+            record["providerAudit"]["management"]["target"]["userObjectId"],
+            USER_OBJECT_ID
+        );
+    }
+    assert_eq!(
+        records[1]["providerAudit"]["management"]["target"]["microsoftBlocked"],
+        true
+    );
     assert!(evidence(&f, owner).is_empty());
+    f.clock.advance_seconds(1);
+    list(&f, GROUP_ID, vec![]);
+    queue(&f, 200, None, user());
+    pass(&f).await;
+    assert_eq!(f.store.principal(owner).unwrap().status, "active");
+    assert!(f.store.microsoft_blocked_at(owner).unwrap().is_none());
     for (method, path, payload) in [(Method::POST, create, picked), (Method::PUT, link, bind)] {
         queue(&f, 200, None, user());
         queue(&f, 200, None, json!({"value":[]}));
@@ -1528,6 +1628,7 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     }
     let mut other = user();
     other["id"] = json!(CLIENT_ID);
+    other["mail"] = json!("linked@example.test");
     queue(&f, 200, None, other);
     queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
     let (http, body) = admin_write(
@@ -1542,10 +1643,47 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     assert_eq!(evidence(&f, "target"), [GROUP_ID]);
     assert_eq!(
         f.store.principal("target").unwrap().email.as_deref(),
-        Some("person@example.test")
+        Some("linked@example.test")
     );
-    assert!(body["result"].get("accountUsernameChange").is_some());
+    assert!(!key_active());
+    let records = audit(&body);
+    assert_eq!(records.len(), 2);
+    let completion = &records[1]["providerAudit"]["management"]["target"];
+    assert_eq!(completion["userObjectId"], CLIENT_ID);
+    assert_eq!(completion["blocked"], false);
+    assert_eq!(body["result"]["accountUsernameChange"]["renamed"], true);
+    for change in [
+        &body["result"]["accountUsernameChange"],
+        &completion["accountUsernameChange"],
+    ] {
+        assert_eq!(change["before"]["accountUsername"], "original");
+        assert_eq!(change["after"]["accountUsername"], "linked");
+        assert_eq!(change["endedKeys"], 1);
+    }
     let original = f.store.list_login_methods("target").unwrap().remove(0);
+    let before = saved_rows(&f);
+    let requests = f.provider.state.lock().unwrap().graph_requests.len();
+    f.clock.advance_seconds(1);
+    let (status, repeated) = admin_write(
+        &f,
+        &admin,
+        Method::PUT,
+        link,
+        Some(json!({"userObjectId":CLIENT_ID.to_uppercase()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(
+        repeated["result"]["loginMethodId"],
+        original.login_method_id
+    );
+    assert_eq!(repeated["result"]["updatedAt"], original.updated_at);
+    assert_eq!(repeated["result"]["accountUsernameChange"], Value::Null);
+    assert_eq!(saved_rows(&f), before);
+    assert_eq!(
+        f.provider.state.lock().unwrap().graph_requests.len(),
+        requests
+    );
     db(&f)
         .execute(
             "UPDATE principal_login_methods SET status='disabled' WHERE login_method_id=?1",
@@ -1556,6 +1694,7 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     let mut renamed = user();
     renamed["id"] = json!(CLIENT_ID);
     renamed["mail"] = Value::Null;
+    renamed["accountEnabled"] = json!(false);
     renamed["displayName"] = json!("Reactivated person");
     queue(&f, 200, None, renamed);
     queue(&f, 200, None, json!({"value":[]}));
@@ -1568,13 +1707,128 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
     )
     .await;
     assert!(http.is_success(), "{body}");
+    let records = audit(&body);
+    let completion = &records[1]["providerAudit"]["management"]["target"];
+    assert_eq!(completion["userObjectId"], CLIENT_ID);
+    assert_eq!(completion["blocked"], true);
+    assert_eq!(f.store.principal("target").unwrap().status, "disabled");
+    assert!(f.store.microsoft_blocked_at("target").unwrap().is_some());
     let reactivated = f.store.list_login_methods("target").unwrap().remove(0);
     assert_eq!(reactivated.login_method_id, original.login_method_id);
     assert!(reactivated.created_at > original.created_at);
     assert!(evidence(&f, "target").is_empty());
     let account = f.store.principal("target").unwrap();
-    assert_eq!(account.email.as_deref(), Some("person@example.test"));
+    assert_eq!(account.email.as_deref(), Some("linked@example.test"));
     assert_eq!(account.display_name.as_deref(), Some("Reactivated person"));
+}
+
+#[tokio::test]
+async fn microsoft_directory_repeated_link_does_not_apply_a_person_read_after_another_link_won() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    token(&f, "target", PrincipalRole::User);
+    enable_directory(&f);
+    let link = || {
+        admin_write(
+            &f,
+            &admin,
+            Method::PUT,
+            "/v1/admin/principals/target/login-methods/oidc/microsoft",
+            Some(json!({"userObjectId":USER_OBJECT_ID})),
+        )
+    };
+    let gate = hold_graph(&f);
+    queue(&f, 200, None, member(USER_OBJECT_ID, false));
+    let older = link();
+    tokio::pin!(older);
+    tokio::select! { _=wait_for_graph(&f)=>(), result=&mut older=>panic!("premature link: {result:?}") }
+    queue(&f, 200, None, user());
+    let (status, first) = link().await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    f.clock.advance_seconds(1);
+    gate.add_permits(1);
+    let (status, repeated) = older.await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(
+        first["result"]["loginMethodId"],
+        repeated["result"]["loginMethodId"]
+    );
+    assert_eq!(
+        first["result"]["updatedAt"],
+        repeated["result"]["updatedAt"]
+    );
+    assert_eq!(repeated["result"]["accountUsernameChange"], Value::Null);
+    assert_eq!(f.store.principal("target").unwrap().status, "active");
+    assert!(f.store.microsoft_blocked_at("target").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn microsoft_directory_busy_sign_in_add_and_link_audit_the_validated_person() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    token(&f, "target", PrincipalRole::User);
+    enable_directory_with_mappings(&f);
+    let pending = start_browser_login(&f, None).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let provider = directory(&f);
+        let gate = hold_graph(&f);
+        queue(&f, 200, None, user());
+        let task = tokio::spawn(async move {
+            provider
+                .person(USER_OBJECT_ID, &Default::default())
+                .await
+                .is_ok()
+        });
+        wait_for_graph(&f).await;
+        held.push((gate, task));
+    }
+    let audit_records = || {
+        std::fs::read_to_string(&f.audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            "/v1/admin/principals",
+            json!({"microsoftUserObjectId":USER_OBJECT_ID.to_uppercase()}),
+        ),
+        (
+            Method::PUT,
+            "/v1/admin/principals/target/login-methods/oidc/microsoft",
+            json!({"userObjectId":USER_OBJECT_ID}),
+        ),
+    ] {
+        let (status, reply) = admin_write(&f, &admin, method, path, Some(payload)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert_eq!(reply["reasonCode"], "directory_unavailable");
+        let records: Vec<_> = audit_records()
+            .into_iter()
+            .filter(|r| r["brokerRequestId"] == reply["brokerRequestId"])
+            .collect();
+        assert_eq!(records.len(), 1);
+        let target = &records[0]["providerAudit"]["management"]["target"];
+        assert_eq!(target["directoryRead"], "busy");
+        assert_eq!(target["userObjectId"], USER_OBJECT_ID);
+    }
+    let response = finish_browser_login(&f, &pending, "directory-busy-signin").await;
+    assert_callback_error(&response, "directory_unavailable", "directory-busy-signin");
+    let records: Vec<_> = audit_records()
+        .into_iter()
+        .filter(|r| r["agentRequestId"] == "directory-busy-signin")
+        .collect();
+    assert_eq!(records.len(), 1);
+    let details = &records[0]["providerAudit"]["oidc"];
+    assert_eq!(details["directoryRead"], "busy");
+    assert_eq!(details["userObjectId"], USER_OBJECT_ID);
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);
+    for (gate, task) in held {
+        gate.add_permits(1);
+        assert!(task.await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -1614,6 +1868,7 @@ async fn microsoft_directory_admin_person_read_times_out_without_a_write_and_rec
     let (status, body) = creating.await;
     assert!(status.is_success(), "{body}");
     let id = body["result"]["principalId"].as_str().unwrap();
+    assert_eq!(body["result"].get("microsoftBlockedAt"), Some(&Value::Null));
     assert!(evidence(&f, id).is_empty());
     assert_eq!(
         f.store.principal(id).unwrap().display_name.as_deref(),

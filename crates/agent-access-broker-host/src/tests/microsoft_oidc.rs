@@ -1948,6 +1948,59 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                 })
                 .unwrap();
             assert!(version.starts_with("043_"), "{version}");
+            let state = fixture.store.oidc_provider_state().unwrap().unwrap();
+            db.execute("INSERT INTO oidc_provider_state
+                        (provider_id,tenant_id,client_id,enabled,config_generation,config_fingerprint,external_membership_ttl_s,updated_at)
+                        VALUES ('microsoft',?1,?2,?3,?4,?5,?6,?7)",
+                       rusqlite::params![
+                           state.tenant_id,
+                           state.client_id,
+                           state.enabled,
+                           i64::try_from(state.config_generation).unwrap(),
+                           state.config_fingerprint,
+                           i64::try_from(state.external_membership_ttl_seconds).unwrap(),
+                           state.updated_at
+                       ]).unwrap();
+            let observed = "2000-01-01T00:00:00.000000000Z";
+            db.execute(
+                "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+                        VALUES ('legacy','active',?1,'test',?1,'test')",
+                [observed],
+            )
+            .unwrap();
+            db.execute("INSERT INTO external_group_bindings(binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by)
+                        VALUES (?1,?1,'legacy','active',?2,'test',?2,'test')", [GROUP_ID, observed]).unwrap();
+            let now = Utc::now();
+            for (id, object, age_minutes) in [
+                ("current", USER_OBJECT_ID, 5),
+                ("lapsed", OTHER_TENANT_ID, 65),
+            ] {
+                let start = now - chrono::Duration::minutes(age_minutes);
+                let observed = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let until = (start + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let (observed, until) = (observed.as_str(), until.as_str());
+                db.execute("INSERT INTO principals(principal_id,kind,status,role,created_at,updated_at,created_by)
+                            VALUES (?1,'user','active','admin',?2,?2,'test')", [id, observed]).unwrap();
+                let subject = format!("entra:v1:{TENANT_ID}:{object}");
+                db.execute("INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,
+                          external_subject,status,created_at,updated_at,created_by,updated_by)
+                          VALUES (?1,?2,'oidc','microsoft',?3,'active',?4,?4,'test','test')",
+                          [object, id, &subject, observed]).unwrap();
+                db.execute("INSERT INTO oidc_membership_refresh_state
+                            (login_method_id,observed_at,evidence_at,valid_until,updated_at) VALUES (?1,?2,?2,?3,?2)",
+                            [object, observed, until]).unwrap();
+                db.execute("INSERT INTO external_principal_groups
+                            (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at)
+                            VALUES (?1,?2,?3,?3,?4,?3)", [object, GROUP_ID, observed, until]).unwrap();
+            }
+            // Startup clean-up, independent of the first Graph pass.
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .app_token_responses
+                .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
         }
         config.browser_auth.oidc.microsoft.directory_enabled = true;
         let broker = TestBroker::start_with(
@@ -1993,6 +2046,34 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
             .unwrap();
+        if upgrade {
+            let rows: Vec<String> = db
+                .prepare("SELECT login_method_id FROM external_principal_groups")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows, [USER_OBJECT_ID]);
+            config
+                .browser_auth
+                .oidc
+                .microsoft
+                .directory_refresh_interval = "15m".into();
+            broker.reload_config(&config).await;
+            assert!(marker());
+            assert_eq!(
+                broker
+                    .state()
+                    .current()
+                    .microsoft_oidc
+                    .as_ref()
+                    .unwrap()
+                    .config()
+                    .directory_refresh_interval_seconds(),
+                900
+            );
+        }
         for on in [false, true, false] {
             config.browser_auth.oidc.microsoft.directory_enabled = on;
             broker.reload_config(&config).await;

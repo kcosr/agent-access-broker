@@ -549,7 +549,7 @@ pub(crate) async fn microsoft_oidc_callback(
             operation,
             &source,
             ReasonCode::OidcProviderDenied,
-            Some(flow.return_path.as_str()),
+            None,
         )
         .await;
     }
@@ -566,7 +566,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcFlowInvalid,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -581,7 +581,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcUnavailable,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -611,7 +611,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcUnavailable,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -623,7 +623,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcIdentityInvalid,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -636,7 +636,7 @@ pub(crate) async fn microsoft_oidc_callback(
             operation,
             &source,
             ReasonCode::OidcIdentityInvalid,
-            Some(flow.return_path.as_str()),
+            None,
         )
         .await;
     };
@@ -660,7 +660,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcUnavailable,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -672,7 +672,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcIdentityInvalid,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -713,7 +713,7 @@ pub(crate) async fn microsoft_oidc_callback(
                     operation,
                     &source,
                     ReasonCode::OidcIdentityInvalid,
-                    Some(flow.return_path.as_str()),
+                    None,
                 )
                 .await;
             };
@@ -792,7 +792,7 @@ pub(crate) async fn microsoft_oidc_callback(
                         operation,
                         &source,
                         ReasonCode::OidcFlowInvalid,
-                        Some(flow.return_path.as_str()),
+                        None,
                     )
                     .await;
                 }
@@ -812,7 +812,7 @@ pub(crate) async fn microsoft_oidc_callback(
                         operation,
                         &source,
                         ReasonCode::OidcUnavailable,
-                        Some(flow.return_path.as_str()),
+                        None,
                     )
                     .await;
                 }
@@ -832,7 +832,7 @@ pub(crate) async fn microsoft_oidc_callback(
                 operation,
                 &source,
                 ReasonCode::OidcGroupClaimsIncomplete,
-                Some(flow.return_path.as_str()),
+                None,
             )
             .await;
         }
@@ -862,7 +862,7 @@ pub(crate) async fn microsoft_oidc_callback(
                     .await
                 {
                     Ok(person) => Some(person),
-                    Err(_) => {
+                    Err(failure) => {
                         return oidc_callback_error(
                             &snapshot,
                             &request_id,
@@ -870,7 +870,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             operation,
                             &source,
                             ReasonCode::DirectoryUnavailable,
-                            Some(flow.return_path.as_str()),
+                            Some((&identity.user_object_id, failure)),
                         )
                         .await;
                     }
@@ -885,7 +885,7 @@ pub(crate) async fn microsoft_oidc_callback(
                     operation,
                     &source,
                     ReasonCode::OidcUnavailable,
-                    Some(flow.return_path.as_str()),
+                    None,
                 )
                 .await;
             }
@@ -912,7 +912,7 @@ pub(crate) async fn microsoft_oidc_callback(
             operation,
             &source,
             ReasonCode::OidcUnavailable,
-            Some(flow.return_path.as_str()),
+            None,
         )
         .await;
     };
@@ -1027,7 +1027,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             } else {
                                 ReasonCode::OidcAdmissionDenied
                             },
-                            Some(flow.return_path.as_str()),
+                            None,
                         )
                         .await;
                     }
@@ -1047,7 +1047,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             operation,
                             &source,
                             ReasonCode::OidcFlowInvalid,
-                            Some(flow.return_path.as_str()),
+                            None,
                         )
                         .await;
                     }
@@ -1067,7 +1067,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             operation,
                             &source,
                             ReasonCode::OidcLoginMethodConflict,
-                            Some(flow.return_path.as_str()),
+                            None,
                         )
                         .await;
                     }
@@ -1087,7 +1087,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             operation,
                             &source,
                             ReasonCode::OidcUnavailable,
-                            Some(flow.return_path.as_str()),
+                            None,
                         )
                         .await;
                     }
@@ -1563,8 +1563,13 @@ async fn oidc_callback_error(
     operation: &str,
     source: &SourceContext,
     reason_code: ReasonCode,
-    _return_path: Option<&str>,
+    directory_failure: Option<(&str, crate::microsoft_directory::ReadFailure)>,
 ) -> Response {
+    let mut details = json!({"provider": "microsoft", "reasonCode": reason_code});
+    if let Some((id, failure)) = directory_failure {
+        details["userObjectId"] = json!(id);
+        failure.mark_capacity_refusal(&mut details);
+    }
     let _ = append_oidc_audit(
         snapshot,
         request_id,
@@ -1574,7 +1579,7 @@ async fn oidc_callback_error(
         &IdentityContext::anonymous(),
         Decision::Deny,
         Some(reason_code),
-        json!({"provider": "microsoft", "reasonCode": reason_code}),
+        details,
     )
     .await;
     observability::record_request_ids(request_id, broker_request_id);

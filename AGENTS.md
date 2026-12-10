@@ -1667,7 +1667,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   identities; `src/oauth_revocations.rs` the OAuth revocation worker the
   lifecycle starts and drains; `src/membership_renewal.rs` the Microsoft
   membership renewal admission, flights and drain, sharing ID-token validation
-  with sign-in through `src/oidc_id_token.rs`), HTTP routers and handlers,
+  with sign-in through `src/oidc_id_token.rs`; `src/directory_refresh.rs` refreshes
+  Microsoft-linked memberships and account profiles), HTTP routers and handlers,
   management, HTTP MCP serving, portal serving, the Git smart HTTP gateway,
   reload, and runtime state, plus the broker unit-test tree (`src/tests/`). Its
   production code depends on no backend or import adapter; tests link the real

@@ -262,41 +262,54 @@ pub(crate) async fn members(
     .await
 }
 
+pub(super) fn person_id(id: &str) -> Result<String, agent_access_core::ManagedStoreError> {
+    if id.trim().is_empty() || id.contains('@') {
+        return Err(agent_access_core::ManagedStoreError::MicrosoftObjectIdRequired);
+    }
+    directory::object_id(id).map_err(|_| {
+        agent_access_core::ManagedStoreError::InputInvalid(
+            "Invalid Microsoft directory object ID".into(),
+        )
+    })
+}
+
 pub(super) async fn verify_person(
     context: &ManagementContext,
     operation: &str,
     id: &str,
+    target: &Value,
 ) -> Result<agent_access_core::DirectoryPerson, Box<Response>> {
-    if id.trim().is_empty() || id.contains('@') {
+    let Some(provider) = &context.snapshot.microsoft_oidc else {
         return Err(Box::new(
-            management_store_error_response(
+            graph_error(
                 context,
                 operation,
-                None,
-                agent_access_core::ManagedStoreError::MicrosoftObjectIdRequired,
+                DirectoryError::Unavailable,
+                Some(target.clone()),
             )
             .await,
         ));
-    }
-    let Some(provider) = &context.snapshot.microsoft_oidc else {
-        return Err(Box::new(
-            graph_error(context, operation, DirectoryError::Unavailable, None).await,
-        ));
     };
-    let targets =
-        match management_store_call(context, |store| store.directory_mappings(None, true)).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                return Err(Box::new(
-                    management_store_error_response(context, operation, None, error).await,
-                ));
-            }
-        };
+    let targets = match management_store_call(context, |store| store.directory_mappings(None, true))
+        .await
+    {
+        Ok(targets) => targets,
+        Err(error) => {
+            return Err(Box::new(
+                management_store_error_response(context, operation, Some(target.clone()), error)
+                    .await,
+            ));
+        }
+    };
     match provider.verified_person(id, targets).await {
         Ok(person) => Ok(person),
-        Err(failure) => Err(Box::new(
-            graph_error(context, operation, failure.kind, None).await,
-        )),
+        Err(failure) => {
+            let mut target = target.clone();
+            failure.mark_capacity_refusal(&mut target);
+            Err(Box::new(
+                graph_error(context, operation, failure.kind, Some(target)).await,
+            ))
+        }
     }
 }
 

@@ -2067,30 +2067,59 @@ pub(crate) async fn admin_principals_create(
             )),
         }
     };
-    let target = principal_id
+    let picked = body
+        .microsoft_user_object_id
+        .as_deref()
+        .map(super::directory::person_id);
+    let mut target = principal_id
         .as_ref()
         .ok()
         .or_else(|| body.principal_id.as_ref().and_then(Option::as_ref))
         .map(|principal_id| json!({"principal": principal_id}));
+    if let Some(Ok(id)) = &picked {
+        target.get_or_insert_with(|| json!({}))["userObjectId"] = json!(id);
+    }
+    let principal_id = match principal_id {
+        Ok(principal_id) => principal_id,
+        Err(error) => {
+            // Ordinary creation retains its existing audit of attempted writes.
+            if picked.is_none()
+                && !matches!(error, ManagedStoreError::MicrosoftObjectIdRequired)
+                && let Err(response) =
+                    management_write_audit_preflight(&context, operation, target.clone()).await
+            {
+                return *response;
+            }
+            return management_store_error_response(&context, operation, target, error).await;
+        }
+    };
+    let person = if let Some(id) = picked {
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
+        let person = match super::directory::verify_person(
+            &context,
+            operation,
+            &id,
+            target.as_ref().expect("picked principal target"),
+        )
+        .await
+        {
+            Ok(person) => person,
+            Err(response) => return *response,
+        };
+        Some(person)
+    } else {
+        None
+    };
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
     {
         return *response;
     }
-    let principal_id = match principal_id {
-        Ok(principal_id) => principal_id,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
-    let person = if let Some(id) = &body.microsoft_user_object_id {
-        match super::directory::verify_person(&context, operation, id).await {
-            Ok(person) => Some(person),
-            Err(response) => return *response,
-        }
-    } else {
-        None
-    };
     let provider = context.snapshot.microsoft_oidc.clone();
     let actor = context.identity.principal.clone();
     let managed_identity = context.snapshot.runtime.config().identity.authority == "managed";
@@ -2167,7 +2196,12 @@ pub(crate) async fn admin_principals_create(
                         .clone(),
                 );
             }
-            Ok((principal, completion))
+            // Creation starts active. Only the picked person's directory block can disable it here.
+            let mut result = json!(principal);
+            if directory_on {
+                result["microsoftBlockedAt"] = json!(principal.disabled_at);
+            }
+            Ok((result, completion))
         },
     )
     .await
@@ -2870,30 +2904,68 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
             .await;
         }
     };
-    let target = Some(json!({
-        "principal": principal,
-        "provider": "microsoft",
-        "userObjectId": body.user_object_id,
-    }));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
-    {
-        return *response;
-    }
+    let mut target = json!({"principal": principal, "provider": "microsoft"});
     let actor = context.identity.principal.clone();
     let provider = context.snapshot.microsoft_oidc.clone();
     if directory_on {
-        let person = match super::directory::verify_person(
-            &context,
-            operation,
-            &body.user_object_id,
-        )
-        .await
+        let id = match super::directory::person_id(&body.user_object_id) {
+            Ok(id) => id,
+            Err(error) => {
+                return management_store_error_response(&context, operation, Some(target), error)
+                    .await;
+            }
+        };
+        target["userObjectId"] = json!(id);
+        let Some(provider) = provider else {
+            return super::directory::graph_error(
+                &context,
+                operation,
+                agent_access_core::microsoft_oidc::directory::DirectoryError::Unavailable,
+                Some(target),
+            )
+            .await;
+        };
+        let subject = format!("entra:v1:{}:{}", provider.config().tenant_id(), id);
+        let owner = principal.clone();
+        let existing = management_store_call(&context, move |store| {
+            let method = store.list_login_methods(&owner)?.into_iter().find(|m| {
+                m.method == "oidc"
+                    && m.external_provider.as_deref() == Some("microsoft")
+                    && m.status == "active"
+                    && m.external_subject.as_deref() == Some(&subject)
+            });
+            method
+                .map(|method| {
+                    let mut result =
+                        login_method_projection(method, store.microsoft_membership(&owner)?);
+                    result["accountUsernameChange"] = Value::Null;
+                    Ok(result)
+                })
+                .transpose()
+        })
+        .await;
+        match existing {
+            Ok(Some(result)) => {
+                return management_success_response(&context, operation, Some(target), result)
+                    .await;
+            }
+            Err(error) => {
+                return management_store_error_response(&context, operation, Some(target), error)
+                    .await;
+            }
+            Ok(None) => {}
+        }
+        let person = match super::directory::verify_person(&context, operation, &id, &target).await
         {
             Ok(person) => person,
             Err(response) => return *response,
         };
-        let provider = provider.expect("verified person has an OIDC provider");
+        let target = Some(target);
+        if let Err(response) =
+            management_write_audit_preflight(&context, operation, target.clone()).await
+        {
+            return *response;
+        }
         return super::identity_access::committed_identity_mutation(
             state,
             context,
@@ -2933,6 +3005,13 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
             },
         )
         .await;
+    }
+    target["userObjectId"] = json!(body.user_object_id);
+    let target = Some(target);
+    if let Err(response) =
+        management_write_audit_preflight(&context, operation, target.clone()).await
+    {
+        return *response;
     }
     match management_token_store_call(&state, &context, move |store, _, _| {
         let clock = provider

@@ -31,6 +31,7 @@ impl Default for MicrosoftDirectory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     Caller,
+    Capacity,
     Token,
     Graph,
 }
@@ -42,6 +43,14 @@ pub(crate) struct ReadFailure {
     pub(crate) status: Option<u16>,
     pub(crate) retries: u8,
 }
+impl ReadFailure {
+    pub(crate) fn mark_capacity_refusal(&self, details: &mut Value) {
+        if self.endpoint == Endpoint::Capacity {
+            details["directoryRead"] = Value::from("busy");
+        }
+    }
+}
+
 type ReadResult<T> = std::result::Result<T, ReadFailure>;
 
 struct Read<'a> {
@@ -391,7 +400,10 @@ impl MicrosoftOidcProviderRuntime {
             .directory
             .person_reads
             .try_acquire()
-            .map_err(|_| caller_error(DirectoryError::Unavailable))?;
+            .map_err(|_| ReadFailure {
+                endpoint: Endpoint::Capacity,
+                ..caller_error(DirectoryError::Unavailable)
+            })?;
         let mut read = Read::new(self);
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let user = read.one_user(&id).await?;

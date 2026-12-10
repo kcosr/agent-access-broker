@@ -743,10 +743,16 @@ The caller catalog, OpenAPI and send schema omit the routes while it is disabled
 With directory integration on, `POST /v1/admin/principals` accepts
 `microsoftUserObjectId` and account settings. Omit `principalId`, `displayName`,
 `email`, `externalSubject` and `microsoftEnrollment`. The result includes the
-generated principal ID. A disabled Microsoft user is created blocked.
+generated principal ID and `microsoftBlockedAt`. A disabled Microsoft user is
+created blocked, with the timestamp of that block.
 `PUT /v1/admin/principals/{principal}/login-methods/oidc/microsoft` takes
 `userObjectId` and returns the method with `accountUsernameChange`. Both requests
-verify the user before writing. A conflict names the owner in `target.conflict.principal`.
+verify the user before writing. Repeating a link to the same active Microsoft
+identity returns 200 without reading Graph or changing the account. A conflict
+names the owner in `target.conflict.principal`.
+If all four person reads are in use, sign-in, add and link return
+`directory_unavailable`. Their failure audits include `userObjectId` and
+`directoryRead: "busy"`. Graph read failures also include the validated ID.
 A failed read or missing person saves nothing. Cancel a pending email enrollment
 before linking its principal. Creating or editing an email reservation returns
 `microsoft_object_id_required` while this feature is on.

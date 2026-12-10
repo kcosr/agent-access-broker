@@ -1081,6 +1081,7 @@ test("a service-prefilled personal draft selects reads only in its eligible cont
   await expect(service(page, "Jira").getByLabel("issue.internal", { exact: true })).toHaveCount(0);
   await expect(service(page, "Jira").getByLabel("issue.view", { exact: true })).toBeChecked();
   await issueButton(page).click();
+  await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
   expect(model.issued[0].body).toMatchObject({ allowedExecutionContexts: ["external"], serviceRestrictions: { jira: { actions: ["comment.view", "issue.view"] } } });
 });
 
