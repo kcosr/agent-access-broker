@@ -136,6 +136,7 @@ impl OidcMembershipRenewalFailureCode {
 pub enum OidcMembershipEvidence {
     Replaced,
     KeptNewer,
+    GroupsNotReceived,
 }
 
 impl OidcMembershipEvidence {
@@ -143,6 +144,7 @@ impl OidcMembershipEvidence {
         match self {
             Self::Replaced => "replaced",
             Self::KeptNewer => "kept_newer",
+            Self::GroupsNotReceived => "groups_not_received",
         }
     }
 }
@@ -234,6 +236,7 @@ pub struct OidcMembershipRenewalLastFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicrosoftMembershipRecord {
     pub login_method_id: String,
+    pub groups_received: Option<bool>,
     pub valid_until: Option<String>,
     pub renewal: Option<OidcMembershipRenewalRecord>,
 }
@@ -1514,6 +1517,7 @@ impl ManagedStore {
                         &tx,
                         login_method_id,
                         &matched,
+                        true,
                         &OidcEvidenceWindow {
                             observed_at: &now,
                             evidence_at: &normalized_timestamp(evidence_at),
@@ -1625,12 +1629,20 @@ impl ManagedStore {
         let Some(method) = oidc_login_method_for_principal(&conn, principal_id)? else {
             return Ok(None);
         };
-        let valid_until = evidence_valid_until(&conn, &method.login_method_id)?;
+        let evidence = conn.query_row(
+            "SELECT valid_until, groups_received FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
+            [&method.login_method_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(sql_unavailable)?;
+        let (valid_until, groups_received) = evidence.unzip();
         let renewal = row(&conn, &method.login_method_id)?
             .map(|row| row.record())
             .transpose()?;
         Ok(Some(MicrosoftMembershipRecord {
             login_method_id: method.login_method_id,
+            groups_received,
             valid_until,
             renewal,
         }))

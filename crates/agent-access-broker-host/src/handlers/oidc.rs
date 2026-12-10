@@ -749,15 +749,15 @@ pub(crate) async fn microsoft_oidc_callback(
     let group_claims = claims.additional_claims().classify_groups();
     let claims_debug = OidcClaimsDebugContext::new(
         &identity,
-        name.clone(),
-        preferred_username.clone(),
+        name,
+        preferred_username,
         email.clone(),
         &group_claims,
     );
-    let groups = match group_claims {
-        MicrosoftGroupClaimClassification::Complete(groups) => groups,
-        MicrosoftGroupClaimClassification::Overage
-        | MicrosoftGroupClaimClassification::Malformed(_) => {
+    let external_group_ids = match group_claims {
+        MicrosoftGroupClaimClassification::Complete(groups) => Some(groups),
+        MicrosoftGroupClaimClassification::Overage => None,
+        MicrosoftGroupClaimClassification::Malformed(_) => {
             let external_subject = identity.external_subject.clone();
             let observed_at = provider
                 .clock()
@@ -857,9 +857,6 @@ pub(crate) async fn microsoft_oidc_callback(
     };
     let jit_provisioning = provider.config().jit_provisioning();
     let external_subject = identity.external_subject.clone();
-    let completion_groups = groups.clone();
-    let completion_display_name = display_name.clone();
-    let completion_email = email.clone();
     // The owner keeps the request's permit and a drain lease from the store
     // completion to the audit record, whatever happens to the response
     // waiter: a first sign-in can allocate a username, and that allocation
@@ -896,6 +893,7 @@ pub(crate) async fn microsoft_oidc_callback(
                             ManagedStoreError::Unavailable("managed store is unavailable".into())
                         })?;
                         let membership_renewal = renewal
+                            .filter(|_| external_group_ids.is_some())
                             .map(|(refresh_token, reference)| {
                                 let ring =
                                     runtime.credential_key_ring().cloned().ok_or_else(|| {
@@ -919,11 +917,11 @@ pub(crate) async fn microsoft_oidc_callback(
                                 flow_sequence: flow.flow_sequence,
                                 provider_generation,
                                 external_subject,
-                                external_group_ids: completion_groups,
+                                external_group_ids,
                                 jit_provisioning,
                                 jit_principal_id: format!("usr-{}", Uuid::new_v4()),
-                                display_name: completion_display_name,
-                                email: completion_email,
+                                display_name,
+                                email,
                                 evidence_at,
                                 callback_now,
                                 session_ttl_seconds,
@@ -954,7 +952,11 @@ pub(crate) async fn microsoft_oidc_callback(
                             &broker_request_id,
                             operation,
                             &source,
-                            ReasonCode::OidcAdmissionDenied,
+                            if reason == "group_claims_incomplete" {
+                                ReasonCode::OidcGroupClaimsIncomplete
+                            } else {
+                                ReasonCode::OidcAdmissionDenied
+                            },
                             Some(flow.return_path.as_str()),
                         )
                         .await;
@@ -1055,9 +1057,15 @@ pub(crate) async fn microsoft_oidc_callback(
                     "jitCreated": jit_created,
                     "autoEnrolledGroupIds": result.auto_enrolled_group_ids,
                     "displayNameUpdated": result.display_name_updated,
+                    "emailUpdated": result.email_updated,
                     "effectiveGroupCount": result.membership.groups.len(),
                     "membershipEvidence": result.membership_evidence.as_str(),
                 });
+                if let Some(change) = &result.account_username_change
+                    && change.changed()
+                {
+                    login_details["accountUsername"] = change.audit_details();
+                }
                 if let Some(enrollment_id) = &result.enrollment_id {
                     login_details["enrollmentId"] = json!(enrollment_id);
                     login_details["tenantId"] = json!(identity.tenant_id);

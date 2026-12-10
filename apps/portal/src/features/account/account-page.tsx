@@ -31,7 +31,7 @@ import { FormError } from "../../components/form";
 import { PortalPage } from "../../app/top-bar";
 import { useSession } from "../../app/session";
 import { usePortalTheme } from "../../app/theme";
-import { useOwnMicrosoftMembership, useOwnServiceLimits } from "../../data/queries";
+import { useOwnAccountDetails, useOwnServiceLimits } from "../../data/queries";
 import { useAuthActions } from "../../mutations/auth";
 import { ApplicationsSection } from "./applications-section";
 
@@ -44,7 +44,7 @@ export function AccountPage() {
   const locked = Boolean(session.authenticated && session.passwordChangeRequired);
   const passwordLogin = session.signInMethods?.localPassword === "active";
   const localSignInDisabled = session.loginOptions?.localPassword?.enabled === false;
-  const { membership } = useOwnMicrosoftMembership(!locked && session.signInMethods?.microsoft === "active");
+  const { membership } = useOwnAccountDetails(!locked && session.signInMethods?.microsoft === "active");
   const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership) : null;
   return (
     <PortalPage>

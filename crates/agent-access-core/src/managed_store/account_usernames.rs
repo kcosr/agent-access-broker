@@ -129,6 +129,15 @@ impl AccountUsernameRecord {
     }
 }
 
+/// Released username and still-live personal keys that no longer resolve.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsernameNotice {
+    pub previous_name: String,
+    pub current_name: Option<String>,
+    pub ended_keys: u64,
+}
+
 /// How a person's name is decided.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -669,6 +678,11 @@ fn remove_name(
 ) -> Result<u64, ManagedStoreError> {
     let ended = live_tokens_of_incarnation(conn, &before.principal_id, &before.incarnation, now)?;
     conn.execute(
+        "UPDATE principals SET previous_account_username = ?2 WHERE principal_id = ?1",
+        params![before.principal_id, before.account_username],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
         "DELETE FROM account_usernames WHERE principal_id = ?1",
         [&before.principal_id],
     )
@@ -980,6 +994,34 @@ fn set_mode(
 }
 
 impl ManagedStore {
+    /// The caller-visible notice while keys from an earlier username allocation remain live.
+    pub fn account_username_notice(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<AccountUsernameNotice>, ManagedStoreError> {
+        let conn = self.connection.lock().unwrap();
+        let notice = conn.query_row(
+            "SELECT p.previous_account_username, n.account_username,
+                    (SELECT count(*) FROM access_keys k
+                      WHERE k.principal_id = p.principal_id AND k.origin <> 'application'
+                        AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)
+                        AND k.username_incarnation IS NOT n.incarnation)
+               FROM principals p LEFT JOIN account_usernames n ON n.principal_id = p.principal_id
+              WHERE p.principal_id = ?1 AND p.kind = 'user' AND p.previous_account_username IS NOT NULL",
+            params![principal_id, normalized_now_string()],
+            |row| {
+                Ok(AccountUsernameNotice {
+                    previous_name: row.get(0)?,
+                    current_name: row.get(1)?,
+                    ended_keys: row.get::<_, i64>(2)? as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_unavailable)?;
+        Ok(notice.filter(|notice| notice.ended_keys != 0))
+    }
+
     /// Installs the username settings of the configuration this store
     /// serves. Without them no email derives a name and no name is reserved
     /// or awaits confirmation.

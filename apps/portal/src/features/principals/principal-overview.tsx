@@ -17,7 +17,7 @@ import { LOCAL_SIGN_IN_EXPLANATION, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-
 import { useEffect, useState } from "react";
 import type { LoginMethodRecord, PrincipalDetail } from "../../types";
 import { errorMessage, identityDisplayName, microsoftLoginControl } from "../../lib/helpers";
-import { microsoftRenewalStatus } from "../../lib/microsoft-membership";
+import { groupsNotReceived, microsoftRenewalStatus } from "../../lib/microsoft-membership";
 import {
   Badge,
   Button,
@@ -373,7 +373,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   const microsoft = loginMethods.find((method) => method.method === "oidc" && method.oidc?.provider === "microsoft");
   const enrollment = principal.microsoftEnrollment;
   const control = microsoftLoginControl(microsoft?.status, Boolean(session.loginOptions?.microsoft?.enabled));
-  const renewal = microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
+  const renewal = microsoft?.oidc?.groupsReceived === false ? groupsNotReceived : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
   const [objectId, setObjectId] = useState("");
   const [confirmId, setConfirmId] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);

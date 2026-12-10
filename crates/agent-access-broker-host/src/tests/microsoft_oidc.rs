@@ -1106,6 +1106,7 @@ async fn oidc_browser_fixture_custom(
     config.browser_auth.local_password.pepper_ref =
         Some(format!("file:{}", password_pepper_path.display()));
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {
+        directory_enabled: false,
         enabled: true,
         tenant_id: Some(TENANT_ID.to_string()),
         client_id: Some(CLIENT_ID.to_string()),
@@ -1634,6 +1635,7 @@ async fn microsoft_oidc_debug_tracing_reports_validated_claims_without_protocol_
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
     let mut overage_claims = FakeTokenClaims::valid(FIXED_NOW + 1);
+    overage_claims.user_object_id = "cccccccc-3333-4444-8555-666666666666".into();
     overage_claims.groups = FakeGroupClaims::Overage;
     fixture.provider.set_next_claims(overage_claims);
     let overage = start_browser_login(&fixture, Some(&pending.binding_cookie)).await;
@@ -1837,7 +1839,7 @@ async fn microsoft_oidc_browser_rejects_disallowed_algorithm_issuer_and_early_to
 
 #[tokio::test]
 async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_membership() {
-    let fixture = oidc_browser_fixture(false).await;
+    let fixture = oidc_browser_fixture_with(false, true).await;
     let initial = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &initial, "oidc-complete-groups").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -1845,17 +1847,31 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .principal_id
         .clone();
 
+    let state = || {
+        fixture
+            .store
+            .microsoft_membership(&principal_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(state().renewal.is_some());
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
     claims.groups = FakeGroupClaims::Overage;
     fixture.provider.set_next_claims(claims);
     let overage = start_browser_login(&fixture, Some(&initial.binding_cookie)).await;
     let response = finish_browser_login(&fixture, &overage, "oidc-overage").await;
-    assert_callback_error(&response, "oidc_group_claims_incomplete", "oidc-overage");
+    assert_signed_in(&response);
+    assert_eq!(state().groups_received, Some(false));
+    assert!(state().renewal.is_none());
+    assert_eq!(
+        login_success_audit(&fixture, "oidc-overage")["membershipEvidence"],
+        "groups_not_received"
+    );
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
-    assert_eq!(membership.groups, ["microsoft-users"]);
+    assert!(membership.groups.is_empty());
 
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 2);
     claims.groups = FakeGroupClaims::Empty;
@@ -1869,6 +1885,8 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
     assert!(membership.groups.is_empty());
+    assert_eq!(state().groups_received, Some(true));
+    assert!(state().renewal.is_some());
 }
 
 #[tokio::test]
@@ -2314,20 +2332,20 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
         .unwrap()
         .unwrap();
 
-    // A trusted overage sign-in raises the watermark only.
-    let mut overage = FakeTokenClaims::valid(FIXED_NOW + 20);
-    overage.groups = FakeGroupClaims::Overage;
+    // A trusted malformed sign-in raises the watermark only.
+    let mut malformed = FakeTokenClaims::valid(FIXED_NOW + 20);
+    malformed.groups = FakeGroupClaims::Malformed;
     let (_, response) = sign_in(
         &fixture,
         Some(&first.binding_cookie),
-        overage,
-        "oidc-order-overage",
+        malformed,
+        "oidc-order-malformed",
     )
     .await;
     assert_callback_error(
         &response,
         "oidc_group_claims_incomplete",
-        "oidc-order-overage",
+        "oidc-order-malformed",
     );
     let raised = fixture
         .store

@@ -1054,8 +1054,10 @@ no account data or independently issued tokens.
 Every successful Microsoft sign-in refreshes the display name from the first
 usable sanitized `name`, `preferred_username`, or token `email`; with none it
 keeps the current name. An administrator's name edit may be replaced at the next
-sign-in. Profile email remains unchanged. Failed or superseded callbacks and
-membership renewal do not refresh the name.
+sign-in. A usable token email also updates the profile. If the username follows
+email, the change can release the old name and end its keys. The portal tells
+the person how many personal keys need replacement. Failed or superseded
+callbacks and membership renewal preserve the profile.
 
 To give newly created Microsoft users a local baseline membership, enable
 **Automatically add new Microsoft users** on each desired group's **Overview**
@@ -1101,7 +1103,9 @@ configured TTL. When the operator enables
 [membership renewal](operator-guide.md#microsoft-membership-renewal), the
 Broker also renews it on demand while the person or their agents use the
 Broker, from the refresh token stored at their last Microsoft sign-in. There is
-no background directory sync or Graph expansion; group overage denies login.
+no background directory sync or Graph expansion. On overage, existing or
+email-prepared users sign in without Microsoft groups and their renewal ends.
+A later complete sign-in can restore group access and renewal. JIT still requires a mapped group.
 Local groups, roles, direct grants, and tokens are independent of the directory
 account. Removing local membership may leave an active Microsoft contribution.
 Broker logout does not end Microsoft SSO, and does not stop renewal for the

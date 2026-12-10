@@ -563,6 +563,7 @@ export type LoginMethodRecord = {
     userObjectId: string;
     /** Group renewal of this Microsoft method; null when it has no renewal record. */
     membershipRenewal: MicrosoftMembershipRenewal | null;
+    groupsReceived: boolean | null;
   };
   status: string;
   passwordSetAt?: string | null;
@@ -610,6 +611,7 @@ export type MeResult = IdentitySummary & {
   serviceLimits: SelfServiceLimit[];
   /** Present when the caller's principal has a Microsoft login method. */
   microsoftMembership?: MicrosoftMembership;
+  accountUsernameNotice: { previousName: string; currentName: string | null; endedKeys: number } | null;
 };
 
 /** A renewal record's state; an ended renewal reports why it ended. */
@@ -634,6 +636,8 @@ export type MicrosoftMembershipRenewal = {
 
 /** `/v1/me` `microsoftMembership`: the caller's Microsoft group evidence window and its renewal. */
 export type MicrosoftMembership = {
+  directory: boolean;
+  groupsReceived: boolean | null;
   /** When the current Microsoft group evidence expires; null when there is none. */
   validUntil: string | null;
   renewal: MicrosoftMembershipRenewal | null;

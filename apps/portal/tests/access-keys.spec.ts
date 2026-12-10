@@ -168,7 +168,13 @@ test.describe("a person's access keys", () => {
 
   test("revoking asks first and sends the key's DELETE", async ({ page }) => {
     const model = await routeAccessKeyApi(page, PERSON());
+    await page.route("**/v1/me", route => route.fulfill({ json: {
+      serviceLimits: [],
+      accountUsernameNotice: model.revoked.length ? null : { previousName: "old", currentName: "alice", endedKeys: 1 }
+    } }));
+    const notice = page.getByText("Your account username changed");
     await page.goto(`${baseUrl}/ui/keys`);
+    await expect(notice).toBeVisible();
     await row(page, "laptop-models").getByRole("button", { name: "Revoke laptop-models", exact: true }).click();
     const dialog = page.getByRole("alertdialog").or(page.getByRole("dialog"));
     await expect(dialog).toContainText("Revoke laptop-models? Tools using this access key lose access immediately. This cannot be undone.");
@@ -177,6 +183,7 @@ test.describe("a person's access keys", () => {
     await expect.poll(() => model.revoked).toEqual([`/v1/access-keys/${model.keys.find((key) => key.name === "laptop-models")!.keyId}`]);
     await expect(row(page, "laptop-models")).toContainText("Revoked");
     await expect(row(page, "laptop-models").getByRole("button", { name: "Revoke laptop-models" })).toHaveCount(0);
+    await expect(notice).toHaveCount(0);
   });
 
   test("the page and its navigation item are hidden from a person with no available type and no keys", async ({ page }) => {

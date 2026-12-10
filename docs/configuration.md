@@ -1100,8 +1100,10 @@ secret references are not resolved.
   renewal limits are fixed: an expired request waits at most 15 seconds, and
   attempts for one person are at least 60 seconds apart. See
   [Microsoft membership renewal](operator-guide.md#microsoft-membership-renewal).
-- Microsoft group claims that explicitly indicate overage, are distributed,
-  contain more than 200 entries, or are malformed reject that login. The broker
+- `directory_enabled` defaults to false. Configuration validation rejects true in this release.
+- An explicit overage or distributed marker lets an existing or email-prepared
+  user sign in with no Microsoft groups and retires their membership renewal. JIT
+  refuses that sign-in. Malformed claims and lists over 200 entries refuse every login. The broker
   does not call Microsoft Graph to expand them. Microsoft groups can contribute
   ordinary broker-group membership, but cannot grant the broker `admin` role.
 

@@ -45,6 +45,7 @@ export function useAccessKeyActions(subject: AccountSubject) {
 
     async function revoke(key: Pick<AccessKeyView, "keyId" | "name">) {
       await attempt((current) => (administered ? brokerApi.adminRevokeAccessKey(current, key.keyId) : brokerApi.revokeAccessKey(current, key.keyId)));
+      if (getSession().principal === principalId) invalidate.ownAccount();
       toast("Access key revoked", { tone: "success" });
       refresh();
     }

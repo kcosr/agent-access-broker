@@ -1826,6 +1826,10 @@ refresh on the isolated restored copy. For rollback, restore the pre-042
 database with its matching executable, configuration and keys. See
 [application access storage](database.md#application-access).
 
+Migration `045_microsoft_directory` preserves mappings and evidence. Back up
+before upgrading with `auto_migrate = true`. For rollback, restore the matching
+pre-045 database, configuration, keys and executable together.
+
 Migration `043_application_client_ids` preserves existing sign-ins,
 credentials and pending authorizations. It renames the grant's client
 binding to `client_id` and removes unused columns. Back up before startup
@@ -2375,7 +2379,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `oidc_flow_invalid` or `oidc_flow_expired` | Start a new Microsoft login. The flow may have expired, already been consumed, lost its binding cookie, or been invalidated by reload/config generation change. |
 | `oidc_provider_denied` | Review the Entra sign-in result, user/application assignment, consent, and tenant policy. Provider error details are intentionally not echoed as identity data. In an `oidc.membership.renewal_failed` record it means Microsoft rejected the renewal request itself (`request_rejected`); the service log's `error` and `errorCodes` identify the rejection. |
 | `oidc_identity_invalid` | Check the configured tenant/client IDs, exact redirect URI, app registration, and Entra signing-key availability. A token with the wrong issuer, tenant, audience, nonce, subject, signature, or time window is rejected. |
-| `oidc_group_claims_incomplete` | The ID token indicated group overage/distributed claims or contained malformed group IDs. Reduce the user's app-visible security-group memberships or adjust Entra assignment/claim configuration; the broker does not query Graph. |
+| `oidc_group_claims_incomplete` | The ID token contained malformed group claims, or a new unprepared user had group overage. Reduce the user's app-visible security-group memberships or adjust Entra assignment/claim configuration; the broker does not query Graph. |
 | `oidc_admission_denied` | Check whether a matching pending enrollment belongs to a disabled account; its diagnostic outcome is `pending_enrollment_owner_disabled`, and group mappings cannot bypass it. For unmatched `jit_disabled`/`no_mapped_group` denials, review JIT configuration and active Entra-to-Broker group mapping, or explicitly prepare/link an existing principal. An enabled matching pending owner or existing link permits complete empty/unmapped groups. |
 | `oidc_login_method_conflict` | A Microsoft object or pending tenant/email is reserved elsewhere, the principal has a conflicting method/enrollment, the enrollment ID/revision is stale, or a tenant change conflicts with durable pending enrollments, bindings or methods. Inspect current state and deliberately edit, cancel, unlink or remove the conflicting object. |
 | `oidc.membership.renewal_failed` audit records | A [membership renewal](#microsoft-membership-renewal) failed; `providerAudit.oidc.classification` says why. `oidc_sign_in_required` means Microsoft no longer honours the person's refresh token (inactivity, revoked sessions, a disabled account, removed consent): renewal ended and the person signs in again. `oidc_client_rejected` means Microsoft rejected the client ID or secret: correct `client_secret_ref` and reload; a blocked renewal is eligible again at least one hour after its failure (later for a longer `Retry-After` or a provider-wide 429 pause), when a request next needs it, so recovery can take longer than an hour. `oidc_unavailable`, `oidc_identity_invalid` and `oidc_group_claims_incomplete` keep renewal and retry as described there. |
@@ -2413,8 +2417,9 @@ Create one Microsoft Entra app registration for this broker deployment:
 
 `SecurityGroup` can include nested security-group membership. Users with enough
 directory memberships for Entra to emit an overage or distributed-claim marker
-cannot complete broker login, because the broker intentionally does not query
-Graph. The broker also rejects a complete claim containing more than 200 group
+can sign in to an existing or matching email-prepared account with no Microsoft
+groups. This retires renewal until a complete sign-in. An unprepared user cannot
+be provisioned on overage. The broker also rejects a complete claim containing more than 200 group
 entries. A complete empty group list remains valid for an already linked or
 matching email-prepared user and simply removes any prior Microsoft-derived
 Broker-group contribution.

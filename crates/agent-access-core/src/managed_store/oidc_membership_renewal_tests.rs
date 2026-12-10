@@ -369,6 +369,86 @@ fn golden_renewal_record_still_decrypts_and_binds_every_column() {
     }
 }
 
+#[test]
+fn schema_045_keeps_evidence_and_starts_notices_with_the_first_recorded_release() {
+    for previous in [
+        MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION,
+        MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION,
+    ] {
+        assert_directory_upgrade_preserves_evidence(previous);
+    }
+}
+
+fn assert_directory_upgrade_preserves_evidence(previous: &str) {
+    let temp = private_dir();
+    let path = temp.path().join("store.sqlite");
+    let old = store_at(&path, Some(previous));
+    reconcile(&old, true, false, CLIENT, "old", 3600);
+    sql(&old, &microsoft_user_sql("alice", "alice-method", USER));
+    let stamp = "2026-01-01T00:00:00Z";
+    let until = "2099-01-01T00:00:00Z";
+    let first = old
+        .set_account_username("alice", "first", "admin")
+        .unwrap()
+        .unwrap()
+        .after
+        .unwrap();
+    sql(&old, &format!(
+        "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+           VALUES ('team','active','{stamp}','admin','{stamp}','admin');
+         INSERT INTO external_group_bindings VALUES ('mapping','{GROUP_A}','team','active','{stamp}','admin','{stamp}','admin');
+         INSERT INTO oidc_membership_refresh_state VALUES ('alice-method','{stamp}','{stamp}','{until}','{stamp}');
+         INSERT INTO external_principal_groups VALUES ('alice-method','mapping','{stamp}','{stamp}','{until}','{stamp}');
+         INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+           VALUES ('ak_old','{}','alice','Old key','portal','{}','{stamp}','alice');
+         INSERT INTO access_key_type_links VALUES ('ak_old','inference',0);
+         DELETE FROM account_usernames WHERE principal_id='alice';", "a".repeat(43), first.incarnation));
+    old.set_account_username("alice", "second", "admin")
+        .unwrap()
+        .unwrap();
+    drop(old);
+
+    let store = store_at(&path, None);
+    assert!(store.migration_applied_this_open(MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION));
+    assert_eq!(
+        store
+            .effective_membership_at("alice", stamp)
+            .unwrap()
+            .groups,
+        ["team"]
+    );
+    assert_eq!(
+        store
+            .microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .groups_received,
+        Some(true)
+    );
+    assert_eq!(store.account_username_notice("alice").unwrap(), None);
+    store
+        .set_account_username("alice", "third", "admin")
+        .unwrap()
+        .unwrap();
+    let notice = store.account_username_notice("alice").unwrap().unwrap();
+    assert_eq!(notice.previous_name, "second");
+    assert_eq!(notice.current_name.as_deref(), Some("third"));
+    assert_eq!(notice.ended_keys, 1);
+    store
+        .set_account_username_setting("alice", &AccountUsernameSetting::ManualNone, "admin")
+        .unwrap()
+        .unwrap();
+    let notice = store.account_username_notice("alice").unwrap().unwrap();
+    assert_eq!(notice.previous_name, "third");
+    assert_eq!(notice.current_name, None);
+    assert_eq!(notice.ended_keys, 1);
+    sql(
+        &store,
+        "UPDATE access_keys SET revoked_at='2026-06-01T00:00:00Z', revoked_by='alice' WHERE key_id='ak_old'",
+    );
+    assert_eq!(store.account_username_notice("alice").unwrap(), None);
+}
+
 /// A store at schema 030 with Microsoft sign-in state and a group that
 /// enrolls new Microsoft users upgrades through 031 to the current schema with
 /// every prior column unchanged. Later permission columns get their explicit
@@ -792,7 +872,7 @@ impl Fixture {
             self.flow.get(),
             user,
             principal,
-            groups,
+            Some(groups),
             iat_offset,
             membership_renewal,
         )
@@ -803,7 +883,7 @@ impl Fixture {
         flow: u64,
         user: &str,
         principal: &str,
-        groups: &[&str],
+        groups: Option<&[&str]>,
         iat_offset: i64,
         membership_renewal: Option<OidcMembershipRenewalSignIn>,
     ) -> OidcCompletionOutcome {
@@ -818,7 +898,8 @@ impl Fixture {
                     flow_sequence: flow,
                     provider_generation: self.generation,
                     external_subject: subject(user),
-                    external_group_ids: groups.iter().map(|group| group.to_string()).collect(),
+                    external_group_ids: groups
+                        .map(|groups| groups.iter().map(|group| group.to_string()).collect()),
                     jit_provisioning: true,
                     jit_principal_id: principal.into(),
                     display_name: None,
@@ -1030,7 +1111,7 @@ fn jit_sign_in_records_the_renewal_row_with_group_enrollment_in_one_transaction(
                 flow_sequence: fixture.flow.get(),
                 provider_generation: fixture.generation,
                 external_subject: subject(USER),
-                external_group_ids: [GROUP_A.to_string()].into(),
+                external_group_ids: Some([GROUP_A.to_string()].into()),
                 jit_provisioning: true,
                 jit_principal_id: "alice".into(),
                 display_name: None,
@@ -1279,7 +1360,7 @@ fn incomplete_observations_raise_only_an_existing_row_and_denials_never_touch_it
             1,
             USER,
             "alice",
-            &[GROUP_A],
+            Some(&[GROUP_A]),
             110,
             issued(&fixture.ring, "stale")
         ),
@@ -1335,7 +1416,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         2,
         USER,
         "alice",
-        &[GROUP_A],
+        Some(&[GROUP_A]),
         -30,
         issued(&fixture.ring, "refresh-2"),
     ));
@@ -1352,7 +1433,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         3,
         USER,
         "alice",
-        &[GROUP_B],
+        Some(&[GROUP_B]),
         -20,
         issued(&fixture.ring, "refresh-3"),
     ));
@@ -1381,7 +1462,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         5,
         USER,
         "alice",
-        &[GROUP_B],
+        Some(&[GROUP_B]),
         0,
         issued(&fixture.ring, "refresh-5"),
     ));
@@ -1392,7 +1473,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
             4,
             USER,
             "alice",
-            &[GROUP_A],
+            Some(&[GROUP_A]),
             20,
             issued(&fixture.ring, "refresh-4")
         ),
@@ -1410,7 +1491,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         6,
         USER,
         "alice",
-        &[GROUP_A],
+        Some(&[GROUP_A]),
         10,
         issued(&fixture.ring, "refresh-6"),
     ));
@@ -1847,6 +1928,37 @@ impl Fixture {
             .unwrap()
             .groups
     }
+}
+
+#[test]
+fn overage_sign_in_retires_even_an_in_flight_renewal() {
+    let fixture = fixture(true);
+    let first = succeeded(fixture.sign_in(
+        USER,
+        "alice",
+        &[GROUP_A],
+        -10,
+        issued(&fixture.ring, "first"),
+    ));
+    let method = first.login_method.login_method_id;
+    let attempt = fixture.start(&method, 3600);
+    let result =
+        succeeded(fixture.sign_in_at(2, USER, "alice", None, -20, issued(&fixture.ring, "second")));
+    assert_eq!(
+        result.membership_evidence,
+        OidcMembershipEvidence::GroupsNotReceived
+    );
+    assert!(matches!(
+        fixture.commit(
+            &attempt.fence,
+            3601,
+            renewed(fixture.now + 3600, &[GROUP_A]),
+            Some("rotated")
+        ),
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert!(fixture.material(&method).is_none());
+    assert!(fixture.groups("alice").is_empty());
 }
 
 fn committed(commit: OidcMembershipRenewalCommit) -> OidcMembershipRenewalCommitted {
@@ -2723,6 +2835,7 @@ fn renewal_status_and_microsoft_membership_report_each_state() {
         fixture.store.microsoft_membership("bob").unwrap(),
         Some(MicrosoftMembershipRecord {
             login_method_id: bob.clone(),
+            groups_received: None,
             valid_until: None,
             renewal: None,
         })

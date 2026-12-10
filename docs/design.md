@@ -1335,8 +1335,8 @@ an empty complete snapshot is valid and removes earlier Microsoft contributions.
 With [membership renewal](#microsoft-membership-renewal) enabled, a refreshed ID
 token can replace it too, and both writers order their evidence by Microsoft's
 `iat`.
-Claim overage or malformed group claims deny login rather than treating the list
-as empty. A just-in-time principal is created only when at least one claimed
+Overage admits an existing or email-prepared principal with no Microsoft groups
+and retires renewal, including any pending attempt. Malformed group claims deny login. A just-in-time principal is created only when at least one claimed
 group maps to an active managed group.
 Existing explicitly linked principals may sign in with no mapped groups and keep
 any independent local membership. Microsoft group mappings never assign the
@@ -1853,8 +1853,8 @@ modes on the account: `from_email`, the default, is the lower-cased local
 part of the profile email while the email's domain is listed in
 `[usernames]`; `manual` is what an administrator set. The name is stored,
 never computed at lookup, and the store keeps it in step in the transaction
-that changes an input: account creation, an administrator's change of the
-email or the mode, a sign-in of a person who holds none, and a bounded fill
+that changes an input: account creation, a Microsoft sign-in or administrator change of email,
+an administrator change of mode, a sign-in of a person who holds none, and a bounded fill
 after startup and reload that names the accounts a newly listed domain
 covers. The fill runs in its own owner, one bounded batch per transaction
 under the reload fence. The first holder keeps a name: a later account
@@ -2625,8 +2625,8 @@ email canonicalizer trims whitespace, lowercases ASCII letters and accepts only
 an email-shaped value with a dotted domain, no control characters and at most
 320 UTF-8 bytes. It never truncates into a match. Every successful Microsoft
 sign-in refreshes the name from sanitized `name`, `preferred_username`, then
-token `email`, keeping the current name when none is usable. Profile email is
-unchanged; failed/superseded callbacks and renewal never update the name. The
+token `email`, keeping the current name when none is usable. A usable token email updates the profile email and any username that follows it.
+Failed or superseded callbacks and renewal preserve the profile. The
 Broker does not query Microsoft Graph.
 
 An administrator can link a principal directly to a Microsoft user object ID or

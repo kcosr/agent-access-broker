@@ -75,7 +75,7 @@ Groups accept the three modes without `inherit`. Within each context, only group
 that list that context contribute. Their modes combine as Disabled < Read-only <
 Write-capable; Disabled does not veto another group's permission. An explicit
 account setting replaces group permission completely, including outside its
-selected contexts. Disabled groups and expired Microsoft membership evidence do
+selected contexts. A Microsoft group-overage sign-in clears Microsoft-derived membership while preserving local roles. Disabled groups and expired Microsoft membership evidence do
 not contribute; a current local membership can still contribute. Under TOML
 identity authority, managed groups contribute nothing and `inherit` resolves to
 Disabled. Explicit account overrides still work under either identity or policy

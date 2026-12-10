@@ -6867,6 +6867,7 @@ async fn managed_store_admin_and_user_token_smoke() {
             "tenantId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "userObjectId": "12345678-1234-1234-1234-123456789abc",
             "membershipRenewal": null,
+            "groupsReceived": null,
         })
     );
     assert!(link_oidc_body["result"].get("externalSubject").is_none());
@@ -6909,9 +6910,9 @@ async fn managed_store_admin_and_user_token_smoke() {
                     "12345678-1234-1234-1234-123456789abc"
                 )
                 .to_string(),
-                external_group_ids: std::collections::BTreeSet::from([
+                external_group_ids: Some(std::collections::BTreeSet::from([
                     "99999999-8888-7777-6666-555555555555".to_string(),
-                ]),
+                ])),
                 jit_provisioning: false,
                 jit_principal_id: "unused-jit-principal".to_string(),
                 display_name: None,

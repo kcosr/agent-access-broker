@@ -319,3 +319,19 @@ test("established Microsoft methods offer no pending-enrollment creation", async
   await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft login", exact: true })).toBeVisible();
   await expect(signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true })).toHaveCount(0);
 });
+
+test("portal entry shows a released username until the caller's affected keys are gone", async ({ page }) => {
+  await fixture(page);
+  let notice: { previousName: string; currentName: string | null; endedKeys: number } | null =
+    { previousName: "first", currentName: "second", endedKeys: 2 };
+  await page.route("**/v1/me", route => route.fulfill({ json: { authenticated: true, serviceLimits: [], accountUsernameNotice: notice } }));
+  await page.goto(assets.baseUrl + "/ui/admin/principals");
+  await expect(page.getByText("Your account username changed")).toBeVisible();
+  await expect(page.getByText("2 access keys no longer work.", { exact: false })).toContainText("second");
+  notice = { previousName: "second", currentName: null, endedKeys: 1 };
+  await page.reload();
+  await expect(page.getByText("You currently have no username.", { exact: false })).toContainText("1 access key no longer works.");
+  notice = null;
+  await page.reload();
+  await expect(page.getByText("Your account username changed")).toHaveCount(0);
+});

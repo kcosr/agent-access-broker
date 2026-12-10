@@ -8,6 +8,7 @@ import { useNavigate } from "react-router";
 import {
   AppShell,
   Badge,
+  Banner,
   IconButton,
   Menu,
   NavTab,
@@ -31,7 +32,7 @@ import {
 import { BrokerBrand } from "../components/broker-brand";
 import { credentialNeedsAttention } from "../lib/credentials";
 import { identityDisplayName } from "../lib/helpers";
-import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, usePolicyStatus } from "../data/queries";
+import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, useOwnAccountDetails, usePolicyStatus } from "../data/queries";
 import { useAuthActions } from "../mutations/auth";
 import { useActiveRoute, useSelfSubject } from "./active-route";
 import { usePalette } from "./palette";
@@ -51,6 +52,7 @@ const NARROW = "(max-width: 900px)";
  */
 export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode; drawer?: ReactNode; children: ReactNode }) {
   const nav = usePortalNav();
+  const { notice } = useOwnAccountDetails(!nav.locked);
   return (
     <AppShell
       topBar={<PortalTopBar nav={nav} />}
@@ -62,6 +64,14 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       narrowBar={<PortalNarrowBar nav={nav} />}
       narrowNav={<PortalNarrowNav nav={nav} />}
     >
+      {notice ? (
+        <Banner tone="warning" title="Your account username changed">
+          {notice.currentName
+            ? <>Your username changed from <strong>{notice.previousName}</strong> to <strong>{notice.currentName}</strong>. </>
+            : <>Your previous username was <strong>{notice.previousName}</strong>. You currently have no username. </>}
+          {notice.endedKeys} {notice.endedKeys === 1 ? "access key no longer works." : "access keys no longer work."}
+        </Banner>
+      ) : null}
       {children}
     </AppShell>
   );

@@ -62,7 +62,7 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
 
     // An account that follows its email and holds no name, here because it
     // was created before the domain was listed, is named at its Microsoft
-    // sign-in, from its profile email and not the token's.
+    // sign-in, from the email refreshed from the validated token.
     store.configure_account_usernames(crate::AccountUsernamePolicy::default());
     store
         .create_principal(
@@ -101,9 +101,9 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
     store.configure_account_usernames(crate::AccountUsernamePolicy::for_test(&["example.com"], &[], &[]));
     let first = sign_in(3, TEST_OIDC_USER_TWO, "unused", "someone.else@example.com");
     assert_eq!(first.principal.principal_id, "usr-erin");
-    let derived = first.derived_account_username.unwrap();
-    assert_eq!(derived.account_username, "erin");
-    assert_eq!(derived.assigned_by, "system:sign_in");
+    let derived = first.account_username_change.unwrap().after.unwrap();
+    assert_eq!(derived.account_username, "someone.else");
+    assert_eq!(derived.assigned_by, "oidc-microsoft");
     assert!(
         sign_in(4, TEST_OIDC_USER_TWO, "unused", "someone.else@example.com")
             .derived_account_username

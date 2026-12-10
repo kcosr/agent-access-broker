@@ -697,7 +697,7 @@ fn principal_subject(principal_id: &str) -> String {
 /// renewal status, `null` when it has no renewal row.
 fn login_method_projection(
     method: LoginMethodRecord,
-    renewal: Option<OidcMembershipRenewalRecord>,
+    membership: Option<agent_access_core::MicrosoftMembershipRecord>,
 ) -> Value {
     let mut projection = serde_json::to_value(&method).unwrap_or(Value::Null);
     if method.method != "oidc" || method.external_provider.as_deref() != Some("microsoft") {
@@ -715,6 +715,7 @@ fn login_method_projection(
     else {
         return projection;
     };
+    let membership = membership.filter(|m| m.login_method_id == method.login_method_id);
     if let Some(object) = projection.as_object_mut() {
         object.insert(
             "oidc".to_string(),
@@ -722,7 +723,8 @@ fn login_method_projection(
                 "provider": "microsoft",
                 "tenantId": tenant_id,
                 "userObjectId": user_object_id,
-                "membershipRenewal": renewal.as_ref().map(OidcMembershipRenewalRecord::status),
+                "groupsReceived": membership.as_ref().and_then(|m| m.groups_received),
+                "membershipRenewal": membership.and_then(|m| m.renewal).as_ref().map(OidcMembershipRenewalRecord::status),
             }),
         );
     }
@@ -2465,14 +2467,14 @@ pub(crate) async fn admin_principal_login_methods_list(
             .list_login_methods(&principal_for_store)?
             .into_iter()
             .map(|method| {
-                let renewal = if method.method == "oidc"
+                let membership = if method.method == "oidc"
                     && method.external_provider.as_deref() == Some("microsoft")
                 {
-                    store.oidc_membership_renewal(&method.login_method_id)?
+                    store.microsoft_membership(&method.principal_id)?
                 } else {
                     None
                 };
-                Ok((method, renewal))
+                Ok((method, membership))
             })
             .collect::<Result<Vec<_>, ManagedStoreError>>()
     })
@@ -2481,7 +2483,7 @@ pub(crate) async fn admin_principal_login_methods_list(
         Ok(methods) => {
             let methods = methods
                 .into_iter()
-                .map(|(method, renewal)| login_method_projection(method, renewal))
+                .map(|(method, membership)| login_method_projection(method, membership))
                 .collect::<Vec<_>>();
             management_success_response(&context, operation, target, json!(methods)).await
         }
@@ -2529,17 +2531,17 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
             user_object_id: body.user_object_id,
             actor,
         })?;
-        // Linking an identity that is already linked keeps its renewal row.
-        let renewal = store.oidc_membership_renewal(&method.login_method_id)?;
-        Ok((method, renewal))
+        // Linking an identity that is already linked keeps its membership row.
+        let membership = store.microsoft_membership(&method.principal_id)?;
+        Ok((method, membership))
     })
     .await
     {
-        Ok((method, renewal)) => management_pre_audited_success_response(
+        Ok((method, membership)) => management_pre_audited_success_response(
             &context,
             operation,
             target,
-            login_method_projection(method, renewal),
+            login_method_projection(method, membership),
         ),
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }

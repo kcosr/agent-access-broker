@@ -7,6 +7,8 @@ import type { MicrosoftMembership, MicrosoftMembershipRenewal, MicrosoftMembersh
 
 export type MicrosoftMembershipLine = { tone: BadgeTone; text: string };
 
+export const groupsNotReceived: MicrosoftMembershipLine = { tone: "warning", text: "Microsoft groups not received at last sign-in" };
+
 const FAILURE_REASONS: Record<MicrosoftMembershipRenewalFailureCode, string> = {
   groups_incomplete: "Microsoft reported an incomplete group list",
   client_rejected: "Microsoft rejected the Broker's client credentials",
@@ -58,6 +60,7 @@ export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | nul
  * groups last.
  */
 export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, now: number = Date.now()): MicrosoftMembershipLine {
+  if (!membership.directory && membership.groupsReceived === false) return groupsNotReceived;
   const window = !membership.validUntil
     ? "no current groups"
     : new Date(membership.validUntil).getTime() <= now

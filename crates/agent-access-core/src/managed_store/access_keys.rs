@@ -2079,6 +2079,12 @@ pub(super) fn validate_application_client_ids_structure(
     validate_structure_at(conn, MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
 }
 
+pub(super) fn validate_directory_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION)?;
+    snapshots::read_stamp(conn)?;
+    Ok(())
+}
+
 fn validate_structure_at(conn: &Connection, version: &str) -> Result<(), ManagedStoreError> {
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction().map_err(sql_unavailable)?;

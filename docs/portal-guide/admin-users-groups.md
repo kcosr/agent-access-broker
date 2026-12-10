@@ -79,7 +79,7 @@ requires it enabled. Cancel pending enrollment before linking by Object ID.
 Profile email alone does not authorize a Microsoft match. Matching uses the
 validated token's `email`, which may differ from the sign-in name, with no UPN
 or preferred-username fallback. Microsoft sign-in also refreshes the display
-name and may replace an administrator's name edit; profile email stays unchanged.
+name and updates the profile email when Microsoft supplies one.
 Follow [Microsoft onboarding](../administrator-guide.md#microsoft-onboarding)
 for matching, recovery, group assignment and evidence rules. When the operator
 has enabled Microsoft membership renewal, the **Microsoft** row under

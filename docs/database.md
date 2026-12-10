@@ -67,7 +67,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `037_application_access`, `038_confluence_content_resources`,
 `039_resource_browser_urls`, `040_access_keys`,
 `041_application_access_keys`, `042_application_grants`,
-`043_application_client_ids`, and `044_access_key_snapshots` in order. The
+`043_application_client_ids`, `044_access_key_snapshots`, then
+`045_microsoft_directory` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -109,6 +110,10 @@ state and open authorizations. It also creates
 `application_grant_retired_tokens` for the rotation retry window. See
 [application access storage](#application-access) and the
 [upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
+
+Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
+Existing evidence defaults to `groups_received = 1`. The directory fields begin
+inactive. Prior username releases have no recorded name and produce no notice.
 
 Migration `043_application_client_ids` renames the grant's client binding
 column to `client_id` and removes four unused columns from the application
@@ -594,7 +599,7 @@ confirmed.
 with) or `manual`. The name itself is stored in `account_usernames`, never
 computed when it is read, and is written in the transaction that changes
 an input: the creation of a person; an administrator's change of the
-person's email or mode; a successful sign-in, local or Microsoft, of a
+person's email or mode; a Microsoft sign-in that changes the email; a successful sign-in, local or Microsoft, of a
 `from_email` person who holds no name; and the fill after startup and
 reload, which walks the `from_email` people who hold none in bounded
 batches, one transaction each. Why a person holds no name is not stored: it
@@ -859,13 +864,13 @@ Each accepted complete group claim replaces that login method's current rows in
 `external_principal_groups` and refreshes the corresponding completeness window
 in `oidc_membership_refresh_state`. A complete empty group claim is
 authoritative: an already linked user may sign in and the replacement removes
-all Microsoft-derived contributions. An explicit Microsoft overage marker or a
-malformed/incomplete groups claim denies login and does not replace the last
-complete evidence; that older evidence remains effective only until its
-original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
+all Microsoft-derived contributions. At sign-in an explicit overage marker
+clears the contributions and renewal row for an existing or email-prepared user
+and sets `groups_received = 0`. A complete list sets it to 1. Malformed claims
+refuse sign-in and preserve earlier evidence until its original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
 configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
 
-With `membership_renewal` enabled, a successful sign-in also upserts the login
+With `membership_renewal` enabled, a successful sign-in with a complete list also upserts the login
 method's `oidc_membership_renewals` row: a new `token_version` holding the
 returned refresh token in state `active`, or state `ended` with
 `ended_reason = 'not_issued'` when Microsoft returned none (or one over 16 KiB).
@@ -1081,7 +1086,7 @@ The managed store is stateful rather than append-only:
   portal and administrator keys are not pruned, while application keys are
   deleted after 7 days;
 - a username is replaced or deleted when an administrator changes or
-  releases it, and a service account's is created and removed with its kind;
+  releases it or when a Microsoft sign-in changes its source email, and a service account's is created and removed with its kind;
 - expired tokens, paused tokens, revoked tokens, expired rights, disabled
   principals, and expired credentials are not automatically pruned, except
   that tokens an [application](#application-access) minted are deleted once

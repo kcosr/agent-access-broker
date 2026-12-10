@@ -338,6 +338,22 @@ pub(super) fn enroll_initial_groups(
     Ok(inserted)
 }
 
+pub(super) fn refresh_email(
+    conn: &Connection,
+    principal_id: &str,
+    value: Option<&str>,
+    now: &str,
+) -> Result<bool, ManagedStoreError> {
+    let Some(email) = value.filter(|email| canonical_microsoft_enrollment_email(email).is_some())
+    else {
+        return Ok(false);
+    };
+    Ok(conn.execute(
+        "UPDATE principals SET email = ?2, updated_at = ?3 WHERE principal_id = ?1 AND email IS NOT ?2",
+        params![principal_id, email.trim(), now],
+    ).map_err(sql_unavailable)? != 0)
+}
+
 pub(super) fn refresh_display_name(
     conn: &Connection,
     principal_id: &str,

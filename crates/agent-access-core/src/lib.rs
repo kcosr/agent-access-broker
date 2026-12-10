@@ -1159,6 +1159,8 @@ pub struct MicrosoftOidcConfig {
     /// returned Microsoft refresh token, encrypted, per login method.
     #[serde(default)]
     pub membership_renewal: bool,
+    #[serde(default)]
+    pub directory_enabled: bool,
 }
 
 impl Default for MicrosoftOidcConfig {
@@ -1174,6 +1176,7 @@ impl Default for MicrosoftOidcConfig {
             jit_provisioning: default_oidc_jit_provisioning(),
             external_membership_ttl: default_oidc_external_membership_ttl(),
             membership_renewal: false,
+            directory_enabled: false,
         }
     }
 }
@@ -3063,6 +3066,10 @@ fn validate_browser_auth(config: &BrokerConfig, errors: &mut Vec<String>) {
 
 fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
     let microsoft = &config.browser_auth.oidc.microsoft;
+    if microsoft.directory_enabled && !cfg!(test) {
+        errors
+            .push("browser_auth.oidc.microsoft.directory_enabled is not available yet".to_string());
+    }
     if !microsoft.enabled {
         return;
     }

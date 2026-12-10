@@ -916,6 +916,7 @@ For the next page, pass `--cursor` and optionally `--limit`; do not repeat
 `--principal`, `--include-revoked` or `--include-expired`.
 
 Each command is one request and prints the management envelope. A person's
+Microsoft sign-in updates their profile email when the token supplies one. Their
 name follows their profile email (`from_email`, the default) or is set by
 hand (`manual`). `mode` switches between them: `from_email` derives at once
 for a person whose name was set by hand, and only fills in a missing name

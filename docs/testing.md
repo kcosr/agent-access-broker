@@ -1592,6 +1592,9 @@ Broker tests use a local fake Microsoft provider with real discovery, token,
 JWKS, RSA signature, nonce, and PKCE processing. They cover the browser start
 and callback happy path; state, binding-cookie, replay, signature, duplicate
 claim, and malformed claim failures; group overage versus complete empty groups;
+admission of linked and pending accounts on overage, retirement of in-flight
+renewal, and refusal to create an unprepared account without a list;
+profile email changes, username reallocation, login audit and the caller's key notice;
 unknown-key refresh; and provider-scoped discovery, token, and JWKS outages.
 Management tests cover the mapping and direct-link routes, authorization, CSRF,
 auditing, runtime catalog/OpenAPI/send parity, and membership provenance.
@@ -1601,6 +1604,10 @@ canonical routes and JSON bodies and reject malformed UUIDs before making a
 request. Portal Vitest tests cover the Microsoft login/link-control helper, and
 the Playwright suite covers Microsoft login availability, provider-outage
 presentation, sanitized return paths, and start redirects.
+
+The upgrade test from 043 and 044 to 045 preserves existing group evidence and checks that a
+username notice starts with the first recorded release. The Microsoft enrollment
+Playwright fixture covers the notice on portal entry and after affected keys are gone.
 
 Microsoft precreation tests use these same deterministic fixtures. Core
 `managed_store/microsoft_enrollment_tests.rs` covers the `035` to `036` upgrade

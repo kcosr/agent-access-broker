@@ -296,7 +296,7 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
     assert_eq!(bound.principal.principal_id, "prepared");
     assert_eq!(
         bound.principal.email.as_deref(),
-        Some("profile@example.com")
+        Some("Person@Example.COM")
     );
     assert_eq!(bound.principal.role, PrincipalRole::Auditor);
     assert!(!bound.principal.self_service_enabled);

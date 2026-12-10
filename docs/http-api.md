@@ -385,11 +385,17 @@ It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
 
+`accountUsernameNotice` is null unless the caller has a recorded released username
+and unrevoked, unexpired personal keys from an older username allocation. The
+notice gives `previousName`, `currentName` (null if no name is held) and `endedKeys`.
+Names released before migration 045 were never recorded.
+
 When the caller's principal has a Microsoft login method, the response also
 carries `microsoftMembership`: `validUntil`, when the method's current
 Microsoft group evidence expires (`null` when it has none), and `renewal`, its
 [renewal status](#microsoft-membership-renewal) or `null` when the method has no
-renewal record. `/v1/me` itself passes renewal admission, so after expired
+renewal record. `groupsReceived` is true for a complete list, false after
+overage, and null before any evidence. `directory` is false. `/v1/me` itself passes renewal admission, so after expired
 evidence it reports the window of the renewal it waited for:
 
 ```json
@@ -398,7 +404,10 @@ evidence it reports the window of the renewal it waited for:
   "groups": ["agent-users"],
   "authenticated": true,
   "serviceLimits": [],
+  "accountUsernameNotice": null,
   "microsoftMembership": {
+    "groupsReceived": true,
+    "directory": false,
     "validUntil": "2026-10-21T18:00:00Z",
     "renewal": {
       "state": "active",
@@ -725,9 +734,10 @@ cross-origin navigation.
 Microsoft group claims are consumed only from a validated ID token, from a
 sign-in or a [membership renewal](#microsoft-membership-renewal). The
 broker never follows distributed-claim URLs and never calls Microsoft Graph.
-An explicit group overage marker, a claim with more than 200 group entries, or a
-malformed group claim returns `oidc_group_claims_incomplete`; it is not
-interpreted as an empty group set. An absent groups claim with no overage marker
+With an explicit group overage marker an existing or matching email-prepared
+account signs in without Microsoft groups and its renewal is retired. JIT returns
+`oidc_group_claims_incomplete`. Malformed claims, including lists with more
+than 200 entries, return that error for every account. An absent groups claim with no overage marker
 is a valid, authoritative empty set.
 For an already-bound or matching email-prepared principal, a complete empty or
 unmapped set still permits login and removes prior Microsoft-derived
@@ -743,7 +753,9 @@ an active binding to an active broker group.
 
 Every successful Microsoft sign-in refreshes the display name from sanitized
 `name`, `preferred_username`, then token `email`; no usable value leaves it
-unchanged. Profile email is never refreshed. When the durable initial-assignment
+unchanged. A usable token email updates the profile and synchronizes a username
+in `from_email` mode. The login audit includes `emailUpdated` and the username
+change details in `accountUsername` when applicable. When the durable initial-assignment
 marker is false, login inserts missing memberships in active groups with
 `autoEnrollNewMicrosoftUsers = true` and sets the marker true, even for zero
 groups. This covers prepared, Object-ID-linked and JIT principals created after
@@ -3299,7 +3311,9 @@ shape describes a login method's renewal everywhere it appears (`/v1/me`
 | `lastFailure` | `{code, at}` for a `retrying` or `blocked` renewal, `null` otherwise. `code` is `throttled` or `unavailable` (`retrying`), or `groups_incomplete`, `client_rejected`, `request_rejected` or `invalid_response` (`blocked`). |
 
 There are no renewal routes: unlinking the Microsoft method, disabling the
-principal or turning the setting off stops renewal.
+principal, a group-overage sign-in or turning the setting off stops renewal. The
+login-method listing also reports `oidc.groupsReceived` with the same meaning
+as the caller's `microsoftMembership.groupsReceived`.
 
 Each renewal attempt that reaches its outcome appends one audit record with
 `service = "broker"`, the person as `principal`, their effective `groups` after
@@ -4896,7 +4910,7 @@ transaction that changes an input:
 
 - **Account creation** names a person whose email derives a free name.
 - **A change of the profile email**
-  (`PATCH /v1/admin/principals/{principal}`) renames a person in
+  (a Microsoft sign-in or `PATCH /v1/admin/principals/{principal}`) renames a person in
   `from_email` mode: the old name is released and the name the new email
   derives is allocated, or none when it derives none. An email that derives
   the name already held changes nothing, and a person in `manual` mode

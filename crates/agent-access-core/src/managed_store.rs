@@ -108,7 +108,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION;
+const MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION: &str = "045_microsoft_directory";
 const MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION: &str = "044_access_key_snapshots";
 const MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION: &str = "043_application_client_ids";
 const MANAGED_STORE_APPLICATION_GRANTS_VERSION: &str = "042_application_grants";
@@ -398,6 +399,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/access_key_snapshots.sql"),
         seed: None,
         structural_validation: access_keys::validate_snapshot_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION,
+        checksum: "75e489379af0458a6e7f4cc2cc7cccbed545e97b5bcb9b01e9a1ed543847b9be",
+        sql: include_str!("managed_store/microsoft_directory.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_directory_structure,
     },
 ];
 
@@ -3543,7 +3551,7 @@ impl ManagedStore {
         let callback_now =
             normalize_optional_timestamp(Some(&request.callback_now), "callbackNow")?
                 .expect("present timestamp normalizes to a value");
-        for group_id in &request.external_group_ids {
+        for group_id in request.external_group_ids.iter().flatten() {
             validate_external_group_id(group_id)?;
         }
         let mut conn = self.connection.lock().unwrap();
@@ -3630,8 +3638,17 @@ impl ManagedStore {
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
         }
-        let matched = matched_external_group_bindings(&tx, &request.external_group_ids)?;
         let jit_created = method.is_none() && pending.is_none();
+        let matched = match &request.external_group_ids {
+            Some(ids) => matched_external_group_bindings(&tx, ids)?,
+            None if jit_created => {
+                tx.commit().map_err(sql_unavailable)?;
+                return Ok(OidcCompletionOutcome::Denied {
+                    reason: "group_claims_incomplete".into(),
+                });
+            }
+            None => Vec::new(),
+        };
         if jit_created && (!request.jit_provisioning || matched.is_empty()) {
             tx.commit().map_err(sql_unavailable)?;
             return Ok(OidcCompletionOutcome::Denied {
@@ -3703,7 +3720,23 @@ impl ManagedStore {
             method = Some(login_method_by_id(&tx, &login_method_id)?);
         }
         let method = method.expect("OIDC method resolved or created");
-        // A sign-in names a person who follows their email and holds none.
+        let email_updated = !jit_created
+            && microsoft_enrollments::refresh_email(
+                &tx,
+                &method.principal_id,
+                request.email.as_deref(),
+                &callback_now,
+            )?;
+        let account_username_change = if email_updated {
+            account_usernames::sync_after_email_change(
+                &tx,
+                &account_username_policy,
+                &method.principal_id,
+                "oidc-microsoft",
+            )?
+        } else {
+            None
+        };
         let derived_account_username =
             created_account_username.or(account_usernames::derive_on_sign_in(
                 &tx,
@@ -3728,14 +3761,16 @@ impl ManagedStore {
         // trusted observation replaces it. Without one, sign-in replaces it.
         let observation = oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
         let membership_evidence = match observation {
+            _ if request.external_group_ids.is_none() => OidcMembershipEvidence::GroupsNotReceived,
             Some(observed) if request.issued_at <= observed => OidcMembershipEvidence::KeptNewer,
             _ => OidcMembershipEvidence::Replaced,
         };
-        if membership_evidence == OidcMembershipEvidence::Replaced {
+        if membership_evidence != OidcMembershipEvidence::KeptNewer {
             replace_oidc_membership_evidence_tx(
                 &tx,
                 &method.login_method_id,
                 &matched,
+                request.external_group_ids.is_some(),
                 &OidcEvidenceWindow {
                     observed_at: &callback_now,
                     evidence_at: &evidence_at,
@@ -3743,9 +3778,12 @@ impl ManagedStore {
                 },
             )?;
         }
-        // The session and the refresh token are recorded whether or not the
-        // groups replaced the evidence.
+        // Retiring the row also fences an in-flight renewal. A complete claim
+        // can record its token even if a newer group observation was retained.
         match request.membership_renewal.as_ref() {
+            _ if request.external_group_ids.is_none() => {
+                oidc_membership_renewal::delete_for_method(&tx, &method.login_method_id)?
+            }
             Some(sign_in) => oidc_membership_renewal::record_sign_in(
                 &tx,
                 &method,
@@ -3782,6 +3820,8 @@ impl ManagedStore {
             auto_enrolled_group_ids,
             enrollment_id,
             display_name_updated,
+            email_updated,
+            account_username_change,
             membership_evidence,
             derived_account_username,
         };
@@ -7042,7 +7082,8 @@ pub struct OidcCompleteLoginRequest {
     pub flow_sequence: u64,
     pub provider_generation: u64,
     pub external_subject: String,
-    pub external_group_ids: BTreeSet<String>,
+    /// A complete claim (including empty), or None for a Microsoft group overage marker.
+    pub external_group_ids: Option<BTreeSet<String>>,
     pub jit_provisioning: bool,
     pub jit_principal_id: String,
     pub display_name: Option<String>,
@@ -7069,6 +7110,8 @@ pub struct OidcCompleteLoginResult {
     pub auto_enrolled_group_ids: Vec<String>,
     pub enrollment_id: Option<String>,
     pub display_name_updated: bool,
+    pub email_updated: bool,
+    pub account_username_change: Option<AccountUsernameChange>,
     pub membership_evidence: OidcMembershipEvidence,
     /// The username this sign-in derived for the account.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9609,6 +9652,7 @@ fn replace_oidc_membership_evidence_tx(
     conn: &Connection,
     login_method_id: &str,
     matched: &[(String, String)],
+    groups_received: bool,
     window: &OidcEvidenceWindow<'_>,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
@@ -9633,16 +9677,18 @@ fn replace_oidc_membership_evidence_tx(
     }
     conn.execute(
         "INSERT INTO oidc_membership_refresh_state
-         (login_method_id, observed_at, evidence_at, valid_until, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?2)
+         (login_method_id, observed_at, evidence_at, valid_until, updated_at, groups_received)
+         VALUES (?1, ?2, ?3, ?4, ?2, ?5)
          ON CONFLICT(login_method_id) DO UPDATE SET
+           groups_received = excluded.groups_received,
            observed_at = excluded.observed_at, evidence_at = excluded.evidence_at,
            valid_until = excluded.valid_until, updated_at = excluded.updated_at",
         params![
             login_method_id,
             window.observed_at,
             window.evidence_at,
-            window.valid_until
+            window.valid_until,
+            groups_received
         ],
     )
     .map_err(sql_unavailable)?;
@@ -10711,10 +10757,12 @@ mod tests {
             flow_sequence,
             provider_generation,
             external_subject: test_oidc_subject(user_object_id),
-            external_group_ids: external_group_ids
-                .iter()
-                .map(|value| (*value).to_string())
-                .collect(),
+            external_group_ids: Some(
+                external_group_ids
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .collect(),
+            ),
             jit_provisioning: true,
             jit_principal_id: principal_id.to_string(),
             display_name: Some("OIDC User".to_string()),

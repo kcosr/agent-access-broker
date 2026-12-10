@@ -74,6 +74,8 @@ describe("administrator renewal status", () => {
 describe("own Microsoft groups", () => {
   const membership = (state: MicrosoftMembershipRenewal["state"] | null, validUntil: string | null = VALID_UNTIL): MicrosoftMembership => ({
     validUntil,
+    directory: false,
+    groupsReceived: true,
     renewal: state === null ? null : renewal({ state })
   });
   const until = `valid until ${formatDateTime(VALID_UNTIL)}`;
@@ -110,6 +112,10 @@ describe("own Microsoft groups", () => {
         text: `Sign in with Microsoft again when they expire; ${until}`
       });
     }
+  });
+
+  test("report a missing list separately from an empty list", () => {
+    expect(ownMicrosoftMembershipStatus({ ...membership(null), groupsReceived: false }, NOW).text).toBe("Microsoft groups not received at last sign-in");
   });
 
   test("report expired and absent group evidence", () => {

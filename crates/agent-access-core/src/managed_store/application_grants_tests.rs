@@ -408,7 +408,7 @@ fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
     };
     drop(old);
 
-    let store = store_at(&path, None);
+    let store = store_at(&path, Some(MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION));
     assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION));
     {
         let conn = store.connection.lock().unwrap();

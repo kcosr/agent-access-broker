@@ -1132,9 +1132,9 @@ with 400. Once the caller's unknown-key rate is spent, unknown keys are refused
 with 429 while stored keys can still be resolved. The route works from a
 presented 256-bit key value and offers no key listing.
 
-**The username is administrator-controlled evidence.** By default it comes
-from the profile email, which only an administrator edits and which is not
-unique. Only listed domains give a name; the first holder keeps it and a
+**The username follows the configured naming policy.** By default it comes
+from the profile email, which can be shared by accounts. An administrator or
+a validated Microsoft sign-in can update that email. Only listed domains give a name; the first holder keeps it and a
 later account is shown the conflict; reserved names are never given; a name
 on the operator's list of IDs already in use works only after an
 administrator confirms that the account is that person; every change of

@@ -156,6 +156,7 @@ async fn fixture_configured(
         max_pending_flows: 100,
         jit_provisioning: true,
         external_membership_ttl: "8h".to_string(),
+        directory_enabled: false,
         membership_renewal: true,
     };
     // Twenty concurrent requests of one person must be admitted.
@@ -2293,13 +2294,14 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
         assert_eq!(me["principal"], f.person.principal.as_str(), "{state}");
         assert_eq!(
             me["microsoftMembership"],
-            json!({"validUntil": valid_until, "renewal": expected}),
+            json!({"validUntil": valid_until, "renewal": expected, "directory": false, "groupsReceived": true}),
             "{state}"
         );
         let oidc = f
             .admin_oidc(&admin, &format!("renewal-admin-{state}"))
             .await;
         assert_eq!(oidc["membershipRenewal"], expected, "{state}");
+        assert_eq!(oidc["groupsReceived"], true);
     }
     let me = f
         .get_json("/v1/me", &f.person.agent_token, "renewal-me-shape")
@@ -2327,7 +2329,7 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
         .await;
     assert_eq!(
         me["microsoftMembership"],
-        json!({"validUntil": null, "renewal": null})
+        json!({"validUntil": null, "renewal": null, "directory": false, "groupsReceived": null})
     );
     let oidc = f.admin_oidc(&admin, "renewal-admin-none").await;
     assert_eq!(oidc["membershipRenewal"], Value::Null);
