@@ -1322,7 +1322,7 @@ mutations, logins, reloads, and invocations are audited as before. Ordinary logg
 session probes with no session cookie also write no audit record; invalid or
 expired presented cookies and admission rejections remain audited. Secret
 reveals, the policy export (`admin.policy.grants.export`), credential
-verification, and OAuth callbacks stay audited when they succeed. See
+verification, live Microsoft directory searches and group member reads, and OAuth callbacks stay audited when they succeed. See
 [http-api.md](http-api.md#management-audit) for the operations that are not
 audited. Where per-read access records are required, keep access logs at the
 fronting proxy.

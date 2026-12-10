@@ -735,7 +735,7 @@ cross-origin navigation.
 
 Microsoft group claims are consumed only from a validated ID token, from a
 sign-in or a [membership renewal](#microsoft-membership-renewal). The
-broker never follows distributed-claim URLs and never calls Microsoft Graph.
+broker never follows distributed-claim URLs.
 The Microsoft directory feature registers three administrator-only, audited reads.
 Configuration validation currently keeps the feature disabled in deployments.
 The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
@@ -1334,6 +1334,9 @@ Admin management (also on the public listener):
 | `GET` `PATCH` | `/v1/admin/groups/{group}` |
 | `GET` | `/v1/admin/groups/{group}/members` |
 | `PUT` `DELETE` | `/v1/admin/groups/{group}/members/{principal}` |
+| `GET` | `/v1/admin/directory/microsoft/users?q=…` |
+| `GET` | `/v1/admin/directory/microsoft/groups?q=…` |
+| `GET` | `/v1/admin/directory/microsoft/groups/{object_id}/members` |
 | `GET` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `POST` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `PATCH` | `/v1/admin/groups/{group}/external-group-bindings/{binding}` |
@@ -3299,7 +3302,9 @@ Some reads stay audited when they succeed:
 `admin.policy.resources.attribute.reveal` return plaintext secrets and are
 audited before decryption; `admin.policy.grants.export` returns the whole
 policy; `credentials.verify` and `admin.credentials.verify` send stored secrets
-upstream; and `oauth.connections.callback` completes a connection.
+upstream; and `oauth.connections.callback` completes a connection. The Microsoft
+directory user and group searches and live group-members read are also audited.
+The members read records the Microsoft group object ID as its target.
 
 Denied and failed attempts of every read (authorization and token-class
 denials, CSRF failures, invalid input, not found, store errors, and so on) are

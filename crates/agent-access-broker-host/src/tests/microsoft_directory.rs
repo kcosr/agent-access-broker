@@ -87,7 +87,10 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         );
         queue(&f, 200, None, bad);
         assert_eq!(
-            p.person(USER_OBJECT_ID, &groups).await.err(),
+            p.person(USER_OBJECT_ID, &groups)
+                .await
+                .err()
+                .map(|error| error.kind),
             Some(DirectoryError::Unavailable)
         );
     }
@@ -97,9 +100,13 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         if let Some(v) = enabled {
             bad["accountEnabled"] = v;
         }
+        queue(&f, 200, None, group());
         queue(&f, 200, None, json!({"value":[bad]}));
         assert_eq!(
-            p.group_members(GROUP_ID).await.err(),
+            p.group_members(GROUP_ID)
+                .await
+                .err()
+                .map(|error| error.kind),
             Some(DirectoryError::Unavailable)
         );
     }
@@ -110,7 +117,10 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         json!({"id":CLIENT_ID,"displayName":"other","accountEnabled":true}),
     );
     assert_eq!(
-        p.search_users(USER_OBJECT_ID).await.err(),
+        p.search_users(USER_OBJECT_ID)
+            .await
+            .err()
+            .map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     queue(
@@ -120,7 +130,7 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         json!({"value":[user()],"@odata.nextLink": "https://graph.microsoft.com/v1.0/groups"}),
     );
     assert_eq!(
-        p.search_users("Di").await.err(),
+        p.search_users("Di").await.err().map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     queue(&f, 404, None, json!({}));
@@ -143,13 +153,13 @@ async fn microsoft_directory_deadline_retries_and_app_token_cache() {
         queue(&f, 429, Some("1"), json!({}));
     }
     assert_eq!(
-        p.search_groups("Di").await.err(),
+        p.search_groups("Di").await.err().map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 2);
     queue(&f, 429, Some("11"), json!({}));
     assert_eq!(
-        p.search_groups("Di").await.err(),
+        p.search_groups("Di").await.err().map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     queue(&f, 200, None, user());
@@ -159,7 +169,8 @@ async fn microsoft_directory_deadline_retries_and_app_token_cache() {
     assert_eq!(
         p.person(USER_OBJECT_ID, &BTreeSet::from([GROUP_ID.into()]))
             .await
-            .err(),
+            .err()
+            .map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     // Tokio rounds wakeups to its millisecond timer tick.
@@ -180,6 +191,7 @@ async fn microsoft_directory_fifth_sign_in_does_not_contact_graph() {
                 .person_at_sign_in(USER_OBJECT_ID, &BTreeSet::new())
                 .await
                 .err()
+                .map(|error| error.kind)
         }));
     }
     while f.provider.state.lock().unwrap().graph_requests.len() < 4 {
@@ -189,7 +201,8 @@ async fn microsoft_directory_fifth_sign_in_does_not_contact_graph() {
         provider
             .person_at_sign_in(USER_OBJECT_ID, &BTreeSet::new())
             .await
-            .err(),
+            .err()
+            .map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);
@@ -208,13 +221,18 @@ async fn microsoft_directory_member_limits_reject_partial_reads() {
     let next = format!(
         "https://graph.microsoft.com/v1.0/groups/{GROUP_ID}/transitiveMembers/microsoft.graph.user?$skiptoken=2"
     );
+    queue(&f, 200, None, group());
     for _ in 0..100 {
         queue(&f, 200, None, json!({"value":[],"@odata.nextLink":next}));
     }
     assert_eq!(
-        p.group_members(GROUP_ID).await.err(),
+        p.group_members(GROUP_ID)
+            .await
+            .err()
+            .map(|error| error.kind),
         Some(DirectoryError::TooLarge)
     );
+    queue(&f, 200, None, group());
     for _ in 0..50 {
         queue(
             &f,
@@ -225,7 +243,10 @@ async fn microsoft_directory_member_limits_reject_partial_reads() {
     }
     queue(&f, 200, None, json!({"value":[user()]}));
     assert_eq!(
-        p.group_members(GROUP_ID).await.err(),
+        p.group_members(GROUP_ID)
+            .await
+            .err()
+            .map(|error| error.kind),
         Some(DirectoryError::TooLarge)
     );
 }
@@ -254,7 +275,11 @@ fn token(f: &OidcBrowserFixture, id: &str, role: PrincipalRole) -> String {
             BrokerTokenIssueRequest {
                 principal_id: id.into(),
                 name: "test".into(),
-                token_class: BrokerTokenClass::Admin,
+                token_class: if role == PrincipalRole::User {
+                    BrokerTokenClass::UserManage
+                } else {
+                    BrokerTokenClass::Admin
+                },
                 scopes: json!({}),
                 expires_at: None,
                 created_by: "test".into(),
@@ -291,14 +316,12 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     let f = oidc_browser_fixture(false).await;
     let admin = token(&f, "admin", PrincipalRole::Admin);
     let auditor = token(&f, "auditor", PrincipalRole::Auditor);
+    let ordinary = token(&f, "ordinary", PrincipalRole::User);
     let users = "/v1/admin/directory/microsoft/users?q=needle";
     let groups = "/v1/admin/directory/microsoft/groups?q=Di";
     let members = format!("/v1/admin/directory/microsoft/groups/{GROUP_ID}/members");
     for path in [users, groups, &members] {
-        assert_eq!(
-            get(&f, &admin, path).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(get(&f, &admin, path).await.0, StatusCode::NOT_FOUND);
     }
     for path in [
         "/v1/spec/catalog",
@@ -317,11 +340,34 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     }));
     for path in [users, groups, &members] {
         assert_eq!(get(&f, &auditor, path).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(get(&f, &ordinary, path).await.0, StatusCode::FORBIDDEN);
     }
     assert_eq!(
         get(&f, &admin, "/v1/admin/directory/microsoft/users?q=a")
             .await
             .0,
+        StatusCode::BAD_REQUEST
+    );
+    for q in ["abc%0A", "ab%00c"] {
+        assert_eq!(
+            get(
+                &f,
+                &admin,
+                &format!("/v1/admin/directory/microsoft/users?q={q}")
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        get(
+            &f,
+            &admin,
+            "/v1/admin/directory/microsoft/groups/no-guid/members"
+        )
+        .await
+        .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
@@ -347,9 +393,52 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         get(&f, &admin, groups).await.1["result"]["results"][0]["mappedGroupId"],
         "microsoft-users"
     );
+    for (status, body, expected) in [
+        (404, json!({}), StatusCode::NOT_FOUND),
+        (
+            200,
+            json!({"id":GROUP_ID,"securityEnabled":false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            200,
+            json!({"id":CLIENT_ID,"securityEnabled":true}),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        queue(&f, status, None, body);
+        assert_eq!(get(&f, &admin, &members).await.0, expected);
+    }
+    let db = rusqlite::Connection::open(&f.config.managed_store.as_ref().unwrap().path).unwrap();
+    // Authentication records token use; the live read must leave every directory
+    // and managed membership record intact, including identities without an account.
+    let directory_tables = [
+        "principals",
+        "principal_login_methods",
+        "groups",
+        "principal_groups",
+        "external_group_bindings",
+        "external_principal_groups",
+        "oidc_membership_refresh_state",
+        "oidc_membership_renewals",
+        "pending_microsoft_enrollments",
+    ];
+    let snapshot = |table: &str| -> Vec<Vec<rusqlite::types::Value>> {
+        let mut statement = db
+            .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2"))
+            .unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let before = directory_tables.map(snapshot);
     queue(&f, 200, None, group());
     queue(&f, 200, None, json!({"value":[user()]}));
     let (_, answer) = get(&f, &admin, &members).await;
+    assert_eq!(directory_tables.map(snapshot), before);
     assert_eq!(answer["result"]["count"], 1);
     assert_eq!(answer["result"]["members"][0]["accountEnabled"], true);
     assert!(answer["result"]["members"][0]["principalId"].is_null());
@@ -382,6 +471,11 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
             .count();
         assert_eq!(entries, 1, "{op}");
     }
+    assert!(
+        audit
+            .lines()
+            .any(|line| line.contains("groups.members") && line.contains(GROUP_ID))
+    );
     for private in [
         "needle",
         "Directory Person",
@@ -391,4 +485,121 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     ] {
         assert!(!audit.contains(private));
     }
+}
+
+#[tokio::test]
+async fn microsoft_directory_failed_reads_keep_the_endpoint_status_and_one_retry_budget() {
+    use crate::microsoft_directory::Endpoint;
+    let f = oidc_browser_fixture(false).await;
+    let p = directory(&f);
+    tokio::time::pause();
+    let groups = BTreeSet::from([GROUP_ID.into()]);
+    f.provider
+        .state
+        .lock()
+        .unwrap()
+        .app_token_responses
+        .push_back(fake_response(429, None, FakeBody::Json(json!({}))));
+    let error = p.person(USER_OBJECT_ID, &groups).await.err().unwrap();
+    assert_eq!(
+        (error.endpoint, error.status, error.retries),
+        (Endpoint::Token, Some(429), 0)
+    );
+    assert_eq!(error.kind, DirectoryError::Unavailable);
+    for status in [401, 403] {
+        let before = f.provider.state.lock().unwrap().app_tokens;
+        queue(&f, status, None, json!({}));
+        let captured = super::super::install_trace_capture().start();
+        let error = captured
+            .run(p.search_users("private needle"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.endpoint, error.status),
+            (Endpoint::Graph, Some(status))
+        );
+        let events: Vec<_> = captured
+            .take_events()
+            .into_iter()
+            .filter(|e| e["event"] == "microsoft_directory_read_failed")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["httpStatus"], status);
+        assert_eq!(events[0]["retries"], 0);
+        assert_eq!(events[0]["read"], "search_users");
+        for secret in ["private needle", "fixture-graph-token", CLIENT_SECRET] {
+            assert!(!events[0].to_string().contains(secret));
+        }
+        queue(&f, 200, None, json!({"value":[]}));
+        p.search_users("again").await.unwrap();
+        assert!(f.provider.state.lock().unwrap().app_tokens > before);
+    }
+    queue(&f, 404, None, json!({}));
+    assert_eq!(
+        p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
+        DirectoryError::NotFound
+    );
+    queue(&f, 200, None, user());
+    queue(&f, 404, None, json!({}));
+    assert_eq!(
+        p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
+        DirectoryError::Unavailable
+    );
+    queue(&f, 404, None, json!({}));
+    assert_eq!(
+        p.search_groups("di").await.err().unwrap().kind,
+        DirectoryError::Unavailable
+    );
+    queue(
+        &f,
+        200,
+        None,
+        json!({"id":GROUP_ID, "securityEnabled":false}),
+    );
+    assert!(p.search_groups(GROUP_ID).await.unwrap().is_empty());
+    for _ in 0..2 {
+        queue(&f, 429, Some("1"), json!({}));
+    }
+    queue(&f, 200, None, group());
+    for _ in 0..2 {
+        queue(&f, 429, Some("1"), json!({}));
+    }
+    let error = p.group_members(GROUP_ID).await.err().unwrap();
+    assert_eq!(
+        (error.endpoint, error.status, error.retries),
+        (Endpoint::Graph, Some(429), 3)
+    );
+    queue(&f, 200, None, group());
+    queue(
+        &f,
+        200,
+        None,
+        json!({"value":[user()],"@odata.nextLink":"https://graph.microsoft.com/v1.0/users"}),
+    );
+    assert_eq!(
+        p.group_members(GROUP_ID).await.err().unwrap().kind,
+        DirectoryError::Unavailable
+    );
+}
+
+#[test]
+fn microsoft_directory_trims_names_before_bounding_and_skips_control_characters() {
+    use agent_access_core::microsoft_oidc::directory::User;
+    let mut raw = user();
+    raw["displayName"] = json!(format!("{}Ada{}", " ".repeat(300), "é".repeat(200)));
+    let name = serde_json::from_value::<User>(raw.clone()).unwrap().name();
+    assert!(name.starts_with("Ada") && name.len() == 255);
+    for value in [" ", "Ada\n", "bad\u{7}name"] {
+        raw["displayName"] = json!(value);
+        assert_eq!(
+            serde_json::from_value::<User>(raw.clone()).unwrap().name(),
+            "person@example.test"
+        );
+    }
+    raw["userPrincipalName"] = json!("\tbroken");
+    assert_eq!(
+        serde_json::from_value::<User>(raw).unwrap().name(),
+        USER_OBJECT_ID
+    );
 }

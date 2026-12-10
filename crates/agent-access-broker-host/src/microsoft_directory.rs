@@ -28,9 +28,26 @@ impl Default for MicrosoftDirectory {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Token,
+    Graph,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadFailure {
+    pub(crate) kind: DirectoryError,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) status: Option<u16>,
+    pub(crate) retries: u8,
+}
+type ReadResult<T> = std::result::Result<T, ReadFailure>;
+
 struct Read<'a> {
     provider: &'a MicrosoftOidcProviderRuntime,
     retries: u8,
+    endpoint: Endpoint,
+    status: Option<u16>,
 }
 
 impl<'a> Read<'a> {
@@ -38,7 +55,25 @@ impl<'a> Read<'a> {
         Self {
             provider,
             retries: 0,
+            endpoint: Endpoint::Token,
+            status: None,
         }
+    }
+
+    fn finish<T>(&self, operation: &str, result: Result<T>) -> ReadResult<T> {
+        result.map_err(|kind| {
+            let failure = ReadFailure {
+                kind,
+                endpoint: self.endpoint,
+                status: self.status,
+                retries: self.retries,
+            };
+            tracing::warn!(event = "microsoft_directory_read_failed", read = operation,
+                endpoint = ?failure.endpoint, httpStatus = failure.status,
+                retries = failure.retries, reasonCode = failure.kind.reason().as_str(),
+                "Microsoft directory read failed");
+            failure
+        })
     }
 
     async fn retry(&mut self, response: &TokenEndpointResponse) -> Result<bool> {
@@ -62,6 +97,8 @@ impl<'a> Read<'a> {
     }
 
     async fn token(&mut self) -> Result<String> {
+        self.endpoint = Endpoint::Token;
+        self.status = None;
         let mut cache = self.provider.directory.token.lock().await;
         if let Some((token, until)) = cache.as_ref()
             && *until > Instant::now() + Duration::from_secs(300)
@@ -92,6 +129,7 @@ impl<'a> Read<'a> {
                 .body(form.as_bytes().to_vec())
                 .map_err(|_| DirectoryError::Unavailable)?;
             let response = self.provider.http_client().token_request(request).await;
+            self.status = response.status();
             if self.retry(&response).await? {
                 continue;
             }
@@ -132,6 +170,8 @@ impl<'a> Read<'a> {
             if list {
                 request = request.header("ConsistencyLevel", "eventual");
             }
+            self.endpoint = Endpoint::Graph;
+            self.status = None;
             let response = self
                 .provider
                 .http_client()
@@ -141,12 +181,19 @@ impl<'a> Read<'a> {
                         .map_err(|_| DirectoryError::Unavailable)?,
                 )
                 .await;
+            self.status = response.status();
+            if matches!(self.status, Some(401 | 403)) {
+                let mut cache = self.provider.directory.token.lock().await;
+                if cache.as_ref().is_some_and(|(current, _)| current == &token) {
+                    *cache = None;
+                }
+            }
             if self.retry(&response).await? {
                 continue;
             }
             return match response.status() {
                 Some(200) => object_body(response),
-                Some(404) => Err(DirectoryError::NotFound),
+                Some(404) if !list => Err(DirectoryError::NotFound),
                 _ => Err(DirectoryError::Unavailable),
             };
         }
@@ -191,14 +238,8 @@ impl<'a> Read<'a> {
         mut collect: impl FnMut(Vec<T>) -> Result<()>,
     ) -> Result<()> {
         let mut url = first;
-        for page_index in 0..100 {
-            let (entries, next) = self.page(&url).await.map_err(|e| {
-                if page_index > 0 && e == DirectoryError::NotFound {
-                    DirectoryError::Unavailable
-                } else {
-                    e
-                }
-            })?;
+        for _ in 0..100 {
+            let (entries, next) = self.page(&url).await?;
             collect(entries)?;
             match next {
                 Some(next) => url = next,
@@ -230,41 +271,50 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
 fn found<T>(result: Result<T>) -> Result<Vec<T>> {
     match result {
         Ok(v) => Ok(vec![v]),
-        Err(DirectoryError::NotFound) => Ok(vec![]),
+        Err(DirectoryError::NotFound | DirectoryError::NotSecurityGroup) => Ok(vec![]),
         Err(e) => Err(e),
     }
 }
 
 impl MicrosoftOidcProviderRuntime {
-    pub(crate) async fn search_users(&self, q: &str) -> Result<Vec<User>> {
+    pub(crate) async fn search_users(&self, q: &str) -> ReadResult<Vec<User>> {
         let mut read = Read::new(self);
-        if let Ok(id) = directory::object_id(q) {
-            return found(read.one_user(&id).await);
+        let result = async {
+            if let Ok(id) = directory::object_id(q) {
+                return found(read.one_user(&id).await);
+            }
+            let (rows, _) = read.page(&Collection::Users.search(q)).await?;
+            if rows.len() > 20 {
+                return Err(DirectoryError::Unavailable);
+            }
+            Ok(rows)
         }
-        let (rows, _) = read.page(&Collection::Users.search(q)).await?;
-        if rows.len() > 20 {
-            return Err(DirectoryError::Unavailable);
-        }
-        Ok(rows)
+        .await;
+        read.finish("search_users", result)
     }
-    pub(crate) async fn search_groups(&self, q: &str) -> Result<Vec<Group>> {
+
+    pub(crate) async fn search_groups(&self, q: &str) -> ReadResult<Vec<Group>> {
         let mut read = Read::new(self);
-        if let Ok(id) = directory::object_id(q) {
-            return found(read.one_group(&id).await);
+        let result = async {
+            if let Ok(id) = directory::object_id(q) {
+                return found(read.one_group(&id).await);
+            }
+            let (rows, _) = read.page::<Group>(&Collection::Groups.search(q)).await?;
+            if rows.len() > 20 || rows.iter().any(|g| !g.security_enabled) {
+                return Err(DirectoryError::Unavailable);
+            }
+            Ok(rows)
         }
-        let (rows, _) = read.page::<Group>(&Collection::Groups.search(q)).await?;
-        if rows.len() > 20 || rows.iter().any(|g| !g.security_enabled) {
-            return Err(DirectoryError::Unavailable);
-        }
-        Ok(rows)
+        .await;
+        read.finish("search_groups", result)
     }
-    pub(crate) async fn group(&self, id: &str) -> Result<Group> {
-        Read::new(self).one_group(id).await
-    }
-    pub(crate) async fn group_members(&self, id: &str) -> Result<Vec<User>> {
-        let mut users = Vec::new();
-        Read::new(self)
-            .pages(directory::group_members(id)?, |entries| {
+
+    pub(crate) async fn group_members(&self, id: &str) -> ReadResult<(Group, Vec<User>)> {
+        let mut read = Read::new(self);
+        let result = async {
+            let group = read.one_group(id).await?;
+            let mut users = Vec::new();
+            read.pages(directory::group_members(id)?, |entries| {
                 if users.len() + entries.len() > 10_000 {
                     return Err(DirectoryError::TooLarge);
                 }
@@ -272,18 +322,20 @@ impl MicrosoftOidcProviderRuntime {
                 Ok(())
             })
             .await?;
-        Ok(users)
+            Ok((group, users))
+        }
+        .await;
+        read.finish("group_members", result)
     }
 
-    /// Shared by account creation and identity linking when those writers are enabled.
     #[allow(dead_code)]
     pub(crate) async fn person(
         &self,
         id: &str,
         mapped: &BTreeSet<String>,
-    ) -> Result<(User, BTreeSet<String>)> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let mut read = Read::new(self);
+    ) -> ReadResult<(User, BTreeSet<String>)> {
+        let mut read = Read::new(self);
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
             let user = read.one_user(id).await?;
             let mut matched = BTreeSet::new();
             if !mapped.is_empty() {
@@ -301,7 +353,8 @@ impl MicrosoftOidcProviderRuntime {
             Ok((user, matched))
         })
         .await
-        .map_err(|_| DirectoryError::Unavailable)?
+        .unwrap_or(Err(DirectoryError::Unavailable));
+        read.finish("person", result)
     }
 
     #[allow(dead_code)]
@@ -309,12 +362,17 @@ impl MicrosoftOidcProviderRuntime {
         &self,
         id: &str,
         mapped: &BTreeSet<String>,
-    ) -> Result<(User, BTreeSet<String>)> {
+    ) -> ReadResult<(User, BTreeSet<String>)> {
         let _permit = self
             .directory
             .sign_in_reads
             .try_acquire()
-            .map_err(|_| DirectoryError::Unavailable)?;
+            .map_err(|_| ReadFailure {
+                kind: DirectoryError::Unavailable,
+                endpoint: Endpoint::Token,
+                status: None,
+                retries: 0,
+            })?;
         self.person(id, mapped).await
     }
 }

@@ -188,7 +188,7 @@ async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
             true,
         ),
         (
-            Some("bad\nname"),
+            Some("bad name\n"),
             Some("\t"),
             Some(" Capital@Example.Test "),
             "Capital@Example.Test",

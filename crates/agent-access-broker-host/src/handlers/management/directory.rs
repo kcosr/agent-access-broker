@@ -35,9 +35,9 @@ async fn admit(
         return Err(Box::new(
             management_context_error_response(
                 &context,
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::NOT_FOUND,
                 operation,
-                ReasonCode::DirectoryUnavailable,
+                ReasonCode::ManagementDenied,
                 "Microsoft directory is not enabled",
                 None,
             )
@@ -46,7 +46,7 @@ async fn admit(
     }
     let Some(provider) = context.snapshot.microsoft_oidc.clone() else {
         return Err(Box::new(
-            graph_error(&context, operation, DirectoryError::Unavailable).await,
+            graph_error(&context, operation, DirectoryError::Unavailable, None).await,
         ));
     };
     Ok((context, provider))
@@ -56,6 +56,7 @@ async fn graph_error(
     context: &ManagementContext,
     operation: &str,
     error: DirectoryError,
+    target: Option<Value>,
 ) -> Response {
     let code = error.reason();
     let status = StatusCode::from_u16(code.http_status()).expect("valid reason status");
@@ -70,7 +71,7 @@ async fn graph_error(
             DirectoryError::NotSecurityGroup => "Microsoft group is not a security group",
             DirectoryError::TooLarge => "Microsoft directory list exceeds its limit",
         },
-        None,
+        target,
     )
     .await
 }
@@ -110,7 +111,9 @@ async fn search(
     let mut params = url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes());
     let query = match (params.next(), params.next()) {
         (Some((key, value)), None)
-            if key == "q" && (2..=100).contains(&value.trim().chars().count()) =>
+            if key == "q"
+                && !value.chars().any(char::is_control)
+                && (2..=100).contains(&value.trim().chars().count()) =>
         {
             value.trim().to_owned()
         }
@@ -130,7 +133,7 @@ async fn search(
         Collection::Users => {
             let rows = match provider.search_users(&query).await {
                 Ok(rows) => rows,
-                Err(error) => return graph_error(&context, operation, error).await,
+                Err(error) => return graph_error(&context, operation, error.kind, None).await,
             };
             let ids = rows
                 .iter()
@@ -153,7 +156,7 @@ async fn search(
                         "objectId": user.id,
                         "displayName": user.name(),
                         "mail": user.email(),
-                        "userPrincipalName": user.user_principal_name,
+                        "userPrincipalName": user.user_principal_name.as_deref().and_then(directory::display_name),
                         "linkedPrincipalId": owners.get(&user.id),
                     })
                 })
@@ -162,7 +165,7 @@ async fn search(
         Collection::Groups => {
             let rows = match provider.search_groups(&query).await {
                 Ok(rows) => rows,
-                Err(error) => return graph_error(&context, operation, error).await,
+                Err(error) => return graph_error(&context, operation, error.kind, None).await,
             };
             let ids = rows
                 .iter()
@@ -214,13 +217,10 @@ pub(crate) async fn members(
         )
         .await;
     };
-    let group = match provider.group(&id).await {
-        Ok(group) => group,
-        Err(error) => return graph_error(&context, operation, error).await,
-    };
-    let rows = match provider.group_members(&id).await {
-        Ok(rows) => rows,
-        Err(error) => return graph_error(&context, operation, error).await,
+    let target = Some(json!({"objectId": id}));
+    let (group, rows) = match provider.group_members(&id).await {
+        Ok(result) => result,
+        Err(error) => return graph_error(&context, operation, error.kind, target).await,
     };
     let ids = rows
         .iter()
@@ -233,7 +233,7 @@ pub(crate) async fn members(
         {
             Ok(owners) => owners,
             Err(error) => {
-                return management_store_error_response(&context, operation, None, error).await;
+                return management_store_error_response(&context, operation, target, error).await;
             }
         };
     let members = rows
@@ -251,7 +251,7 @@ pub(crate) async fn members(
     management_success_response(
         &context,
         operation,
-        None,
+        target,
         json!({
             "group": {"objectId": group.id, "displayName": group.name()},
             "count": members.len(),

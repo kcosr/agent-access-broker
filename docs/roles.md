@@ -19,6 +19,8 @@ verification, import discovery, and every administrative mutation require an
 administrator. Metadata never includes stored plaintext secrets. Read access
 and write access use distinct authorization scopes throughout the control plane.
 
+Only administrators may search the Microsoft directory for users or security groups or read a group's live Microsoft members.
+
 Administrators and auditors can inspect a person's OAuth connection status and
 nonsecret upstream account metadata, including its display name or email when
 the provider supplies one. Only administrators can disconnect it, including when

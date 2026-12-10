@@ -731,10 +731,12 @@ pub(crate) async fn microsoft_oidc_callback(
     let name = claims
         .name()
         .and_then(|value| value.get(None))
-        .and_then(|value| sanitized_profile_value(value.as_str(), 256));
-    let preferred_username = claims
-        .preferred_username()
-        .and_then(|value| sanitized_profile_value(value.as_str(), 256));
+        .and_then(|value| {
+            agent_access_core::microsoft_oidc::directory::display_name(value.as_str())
+        });
+    let preferred_username = claims.preferred_username().and_then(|value| {
+        agent_access_core::microsoft_oidc::directory::display_name(value.as_str())
+    });
     let email = claims
         .email()
         .and_then(|value| sanitized_email_claim(value.as_str()));
@@ -742,9 +744,12 @@ pub(crate) async fn microsoft_oidc_callback(
         .clone()
         .or_else(|| preferred_username.clone())
         .or_else(|| {
-            email
-                .as_deref()
-                .and_then(|value| sanitized_profile_value(value, 256))
+            claims
+                .email()
+                .filter(|_| email.is_some())
+                .and_then(|value| {
+                    agent_access_core::microsoft_oidc::directory::display_name(value.as_str())
+                })
         });
     let group_claims = claims.additional_claims().classify_groups();
     let claims_debug = OidcClaimsDebugContext::new(
@@ -1365,12 +1370,6 @@ fn usable_refresh_token(
         return None;
     }
     Some(refresh_token.clone())
-}
-
-fn sanitized_profile_value(value: &str, max_bytes: usize) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control))
-        .then(|| value.to_string())
 }
 
 fn sanitized_email_claim(value: &str) -> Option<String> {

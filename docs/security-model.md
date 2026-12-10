@@ -948,7 +948,7 @@ Agent Access Broker applies these controls in the request path:
   it, including a new route, is audited. Reads that disclose or move secrets,
   or complete a connection, stay audited on success: identity-token and
   private-attribute reveals (audited before decryption), the whole-policy
-  export, credential verification, and the OAuth callback. Denied and failed
+  export, credential verification, and the OAuth callback. The live Microsoft directory searches and members read are also audited. Denied and failed
   reads are audited like other management errors, so probing for data the
   caller may not see remains visible. Cursors carry the caller's own filters
   (including any search text) and a position, and no scope or secrets; they

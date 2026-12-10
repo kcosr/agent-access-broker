@@ -2811,7 +2811,7 @@ Some reads stay audited when they succeed: secret reveals
 `admin.policy.resources.attribute.reveal`), the whole-policy export
 (`admin.policy.grants.export`), credential verification, which sends stored
 secrets upstream (`credentials.verify`, `admin.credentials.verify`), and the
-OAuth callback, which completes a connection. Denied and failed reads are
+OAuth callback, which completes a connection. Microsoft directory searches and live member reads also contact an upstream and are audited. Denied and failed reads are
 audited like other management errors, and mutations, logins, logouts, password
 changes, OIDC, configuration reloads, and invocations are audited as before.
 [http-api.md](http-api.md#management-audit) lists the unaudited operations.

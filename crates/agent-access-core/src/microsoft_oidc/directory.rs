@@ -160,16 +160,11 @@ fn deserialize_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 
 impl User {
     pub fn name(&self) -> String {
-        limited_name(
-            self.display_name
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-                .or(self
-                    .user_principal_name
-                    .as_deref()
-                    .filter(|v| !v.trim().is_empty()))
-                .unwrap_or(&self.id),
-        )
+        self.display_name
+            .as_deref()
+            .and_then(display_name)
+            .or_else(|| self.user_principal_name.as_deref().and_then(display_name))
+            .unwrap_or_else(|| self.id.clone())
     }
 
     pub fn email(&self) -> Option<String> {
@@ -179,12 +174,20 @@ impl User {
     }
 }
 
-fn limited_name(value: &str) -> String {
+/// Clean a name from a Microsoft token or Graph before applying its byte limit.
+pub fn display_name(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
     let mut end = value.len().min(256);
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    value[..end].to_owned()
+    Some(value[..end].trim_end().to_owned())
 }
 
 #[derive(Deserialize)]
@@ -198,12 +201,10 @@ pub struct Group {
 
 impl Group {
     pub fn name(&self) -> String {
-        limited_name(
-            self.display_name
-                .as_deref()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or(&self.id),
-        )
+        self.display_name
+            .as_deref()
+            .and_then(display_name)
+            .unwrap_or_else(|| self.id.clone())
     }
 }
 

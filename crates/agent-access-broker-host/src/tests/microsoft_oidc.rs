@@ -248,6 +248,7 @@ struct AuthorizationGrant {
 
 #[derive(Default)]
 struct FakeProviderState {
+    app_token_responses: std::collections::VecDeque<TokenEndpointResponse>,
     graph_responses: std::collections::VecDeque<TokenEndpointResponse>,
     graph_requests: Vec<String>,
     app_tokens: usize,
@@ -744,10 +745,15 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
                     .get("authorization")
                     .is_some_and(|v| v == "Bearer fixture-graph-token")
             );
-            if request.uri().query().is_some_and(|q| {
-                url::form_urlencoded::parse(q.as_bytes())
-                    .any(|(k, _)| k == "$count" || k == "$skiptoken")
-            }) {
+            let path = request.uri().path();
+            if matches!(path, "/v1.0/users" | "/v1.0/groups") || path.contains("/transitive") {
+                let counts: Vec<_> = url::form_urlencoded::parse(
+                    request.uri().query().unwrap_or_default().as_bytes(),
+                )
+                .filter(|(name, _)| name == "$count")
+                .map(|(_, value)| value)
+                .collect();
+                assert_eq!(counts, ["true"]);
                 assert_eq!(
                     request.headers().get("ConsistencyLevel").unwrap(),
                     "eventual"
@@ -799,7 +805,11 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
                         .is_some_and(|v| v == CLIENT_SECRET)
                 );
                 assert_eq!(form.get("client_id").unwrap(), CLIENT_ID);
-                self.state.lock().unwrap().app_tokens += 1;
+                let mut state = self.state.lock().unwrap();
+                state.app_tokens += 1;
+                if let Some(response) = state.app_token_responses.pop_front() {
+                    return response;
+                }
                 return fake_response(
                     200,
                     None,
