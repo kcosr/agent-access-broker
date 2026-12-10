@@ -307,7 +307,7 @@ impl AccessKeyRefused {
                 "the account's username is reserved by the operator and cannot be used"
             }
             AccessKeyRefusal::GroupLimitExceeded => {
-                "the account is in more than 64 local groups; an access key would not work until it is in fewer"
+                "the account exceeds the access-key limit of 64 active groups. Local memberships count, and Microsoft-linked memberships also count while directory integration is on"
             }
             AccessKeyRefusal::AccessKeyTypeUnknown => {
                 "a requested access key type is not configured"

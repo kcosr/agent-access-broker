@@ -1925,9 +1925,9 @@ A type names no execution contexts and says nothing about where it works:
 the resolving service decides that. Who may hold a type is managed state
 (`managed_store/access_key_types.rs`), decided one type at a time: the
 account's `deny` refuses, its `allow` permits, and otherwise at least one
-active managed group the account belongs to by current local membership
-must allow it. Group membership that comes only from directory evidence
-does not count. New accounts and groups allow nothing, so a configured type
+active managed group the account belongs to must allow it. Local membership
+counts in both switch states. Microsoft-linked membership also counts while
+directory integration is on. New accounts and groups allow nothing, so a configured type
 is on for nobody until an administrator allows it. The decision is made in
 the mint transaction and again at every evaluation, for people and service
 accounts alike, so withdrawing a type stops existing keys. Startup and
@@ -1936,11 +1936,13 @@ names.
 
 **Issuance.** A person creates a key from their own signed-in browser
 session, for types they may hold that are open to self-service. No key is
-issued that could not work: both ways of issuing first require an account
-whose keys resolve (`account_standing`: enabled, identity access neither
-paused nor missing, a usable username, at most 64 local groups), refuse
-with the reason a resolution would record, and only then judge the
-requested types and finally whether the required `lifetime` is offered.
+issued that could not work. Both ways of issuing first check `account_standing`.
+The account must be enabled, have a usable username and hold at most 64
+distinct active groups. A person's identity access must also be present and
+unpaused. Local memberships count in both switch states and Microsoft-linked
+memberships count while directory integration is on. A refusal gives the same
+reason as resolution. Once the account passes these checks, Broker checks the
+requested types and then the offered `lifetime`.
 Malformed lifetime strings, including zero and durations over `3650d`, have
 already been rejected with `input_invalid` during request-body validation,
 with no supplied value in the message. A well-formed lifetime must match an
@@ -1994,7 +1996,8 @@ answer is 429, as is a request the pool turns away.
 
 An active key answers with its subject (the person's username or the
 service account's ID), the username incarnation, the groups the subject
-holds by active local membership, the types it may use now with the moment
+holds by active local membership or, while directory integration is on,
+Microsoft-linked membership, the types it may use now with the moment
 each stops, how it was issued, its ID and its expiry. `expiresAt` is null for
 a key with no expiry. Each type's `validUntil` is the earlier of the key's
 expiry and mint time plus the type's current maximum, or null when both are
@@ -2031,9 +2034,9 @@ capacity, size limits, discovery exclusion and unaudited outcomes.
 | Owner disabled, or a person's identity access paused | Not active until re-enabled or resumed |
 | Username changed or released | Not active: its incarnation is no longer current |
 | Username reserved, or awaiting confirmation | Not active until usable again |
-| More than 64 local groups | Not active until the owner is in fewer |
+| More than 64 distinct active groups (local memberships always count, Microsoft-linked memberships count while directory integration is on) | Inactive until the count falls to 64 or fewer |
 | A type removed, withdrawn or outlived | The key works with the types that remain, or is not active with none |
-| Local group membership changed | The answer carries the groups held now |
+| Local membership changes, or Microsoft-linked membership changes while directory integration is on | The answer carries the groups held now |
 
 **Management surface.** The routes for names, keys and types
 (`handlers/management/account_usernames.rs`,

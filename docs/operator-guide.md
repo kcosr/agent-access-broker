@@ -1446,15 +1446,20 @@ route when another active user can still sign in. It works with saved access-key
 types. The blocked administrator remains disabled and directory integration
 stays on.
 
+Before you need recovery, rehearse the SQL steps once on a disposable copy
+restored from a managed-store backup, using the recovery host’s own `sqlite3`.
+Use the copy’s path in the command below. If the copy has an active
+administrator, the final query should return no row. End the rehearsal with
+`ROLLBACK;`.
+
 1. Confirm the user's principal ID and that their sign-in method works.
    Stop the Broker and [back up the managed store](#backup-and-restore).
 2. Save the SQL below in `promotion.sql`. Replace `<PRINCIPAL_ID>` with the
-   verified Broker ID, keeping the single quotes. The managed schema uses partial
-   indexes and requires SQLite 3.8.0 or later to open. See
-   [SQLite partial index support](https://www.sqlite.org/partialindex.html#supported_versions). Check `sqlite3 -version`.
-   SQLite 3.26 can run these statements. For an older shell, use a current
-   SQLite command-line shell or Python's `sqlite3` module linked to SQLite
-   3.8.0 or later. Keep one connection open for the entire transaction.
+   verified Broker ID, keeping the single quotes. Check `sqlite3 -version`.
+   The managed store uses partial indexes and requires SQLite 3.8.0 or later.
+   If the system shell is older, use the path to a newer `sqlite3` executable
+   in step 3. Keep one connection open for the entire transaction.
+   [SQLite partial index support](https://www.sqlite.org/partialindex.html#supported_versions).
 
 ```sql
 BEGIN IMMEDIATE;
@@ -2557,6 +2562,8 @@ a Graph read. New and pending accounts are checked against the directory.
    `User.Read.All` and `GroupMember.Read.All` as **application permissions** and
    grant tenant-wide admin consent. Confirm the Broker host can reach
    `graph.microsoft.com` over HTTPS with its configured outbound TLS roots.
+   Before turn-on, confirm that the directory queries succeed against your own
+   tenant using the app registration with those permissions.
 3. Check the tenant and Microsoft user object ID on each linked Broker account
    against the directory. IDs typed before turn-on were never verified. A
    confirmed missing object or disabled account at refresh blocks the whole
@@ -2588,9 +2595,7 @@ mapping shows a successful refresh.
 
 Large tenants can have long passes. The timer reads accounts outside every
 successful mapping individually. Each picker search writes an audit record,
-and a members response can contain 10,000 entries. On 2026-12-10 the export
-script verified the directory queries in the owner's tenant, including
-Microsoft's `Request_ResourceNotFound` response.
+and a members response can contain 10,000 entries.
 
 ### Enable the broker
 

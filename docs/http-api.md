@@ -759,10 +759,15 @@ created blocked, with the timestamp of that block.
 verify the user before writing. Repeating a link to the same active Microsoft
 identity returns 200 without reading Graph or changing the account. A conflict
 names the owner in `target.conflict.principal`.
-If all four person reads are in use, sign-in, add and link return
-`directory_unavailable`. Their failure audits include `userObjectId` and
-`directoryRead: "busy"`. Graph read failures also include the validated ID.
-A failed read or missing person saves nothing. Cancel a pending email enrollment
+A sign-in that needs a person read, an add or a link returns
+`directory_unavailable` if Microsoft cannot be reached, the read times out,
+or all four person reads are in use. The busy failure audit includes
+`userObjectId` and `directoryRead: "busy"`. Graph read failures also include
+the validated ID. If the person matched mappings that were eligible when the
+read began and none still qualifies at the write, Broker returns
+`directory_unavailable` so the caller can retry. If some eligible matches
+survive, Broker applies those memberships.
+A failed read, missing person or retry response saves nothing. Cancel a pending email enrollment
 before linking its principal. Creating or editing an email reservation returns
 `microsoft_object_id_required` while this feature is on.
 
@@ -4654,7 +4659,7 @@ An active key answers 200 with its facts, at most 16 KiB:
 | --- | --- |
 | `subject.kind`, `subject.id` | `user` with the person's username, or `service_account` with the account's principal ID. |
 | `usernameIncarnation` | 1 to 64 characters of letters, digits, `_` and `-`; a new value whenever the subject's name is allocated again. |
-| `groups` | At most 64 groups the subject holds by active local membership. Membership that comes only from Microsoft group evidence is not returned. |
+| `groups` | Up to 64 distinct active groups the subject holds. Local memberships count in both switch states. With directory integration on, Microsoft-linked memberships also count and appear in this list. |
 | `types` | 1 to 16 entries the key may currently use, each exactly `{name, validUntil}`. `name` is the access key type ID, distinct within the list. `validUntil` is the earlier of the key's expiry and its mint time plus the type's current maximum, as an RFC 3339 UTC string; it is null only when the key has no expiry and that maximum is unlimited. A finite `expiresAt` requires every `validUntil` to be finite and no later. The answer carries no contexts: the resolving service decides where a type works. |
 | `origin` | `portal`, `administrator` or `application`: how the key was issued. |
 | `application` | The registration ID for an application key; `null` for other origins. |
@@ -4700,7 +4705,7 @@ is disabled, or identity access is paused or missing.
 | `account_username_awaiting_confirmation` | The username needs administrator confirmation. |
 | `account_username_reserved` | The current configuration reserves the username. |
 | `username_incarnation_changed` | The name was changed or allocated again after the key was issued. |
-| `group_limit_exceeded` | The owner holds more than 64 active local groups. |
+| `group_limit_exceeded` | The owner holds more than 64 distinct active groups counted for keys. Local memberships count in both switch states and Microsoft-linked memberships count while directory integration is on. |
 | `no_access_key_type` | No carried type remains configured, within its lifetime and allowed by the owner's [access key types](roles.md#access-key-types), or the application's registration is absent or does not allow connecting. |
 
 These informational members identify the inactive key for the trusted resolving
@@ -4847,11 +4852,12 @@ An active stored token returns exactly:
 ```
 
 The subject is always a human user’s current stored username. The same username
-incarnation and complete local group bounds apply as for keys. There are no
+incarnation and group limit apply as for access keys. There are no
 key-only members: no `keyId`, `types`, `origin`, `application` or `expiresAt`.
 The Broker checks account standing in the same order as for access keys:
 enabled human, present and unpaused identity access, usable confirmed username,
-and at most 64 active local groups. The identity token’s **Broker tools**
+and at most 64 distinct active groups. The count includes local memberships
+and, while directory integration is on, Microsoft-linked memberships. The identity token’s **Broker tools**
 (`enabled`) and **Read-only** settings do not affect this lookup.
 
 A stored token whose owner fails those checks returns exactly `active`, `owner`
@@ -5137,7 +5143,9 @@ theirs can work now when only an administrator can remove the cause. It
 carries exactly these codes: `no_account_username`,
 `account_username_awaiting_confirmation` or `account_username_reserved`,
 which an administrator sets or confirms, or `group_limit_exceeded`, more
-than 64 local groups. The value is the `status`
+than 64 distinct active groups counted for keys. Local memberships count in
+both switch states and Microsoft-linked memberships count while directory
+integration is on. The value is the `status`
 every key of theirs lists. It is null for a person who can create no key
 and owns none (`hasSelfServiceType` and `hasKeys` both false), whatever
 their name and groups: nothing of theirs is stopped. It is also null when
@@ -5252,7 +5260,8 @@ Revocation is final. Revoking a revoked key changes nothing and answers
 No key is issued that could not work. Before any requested type is judged,
 a mint requires an account whose keys resolve: enabled, for a person with
 identity access that is neither paused nor missing, with a usable username
-and in at most 64 local groups. These are the states a
+and in at most 64 distinct active groups. This includes local memberships and,
+while directory integration is on, Microsoft-linked memberships. These are the states a
 [resolution](#access-key-resolution) answers inactive for whatever the key,
 found in the same order and refused with the same codes that `problem`,
 `accessKeyProblem` and a key's `status` report. Because they come first, a

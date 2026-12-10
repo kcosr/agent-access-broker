@@ -2979,6 +2979,7 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
             }),
             "{cause}"
         );
+        envelope
     };
     // Her own request, while her session is one she can use: the same
     // code, which her options give beforehand, for a type she may create,
@@ -3067,7 +3068,11 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
             .unwrap();
         m.store.add_group("alice", &group_id, "admin").unwrap();
     }
-    refused_for_her("group_limit_exceeded").await;
+    let denied = refused_for_her("group_limit_exceeded").await;
+    assert_eq!(
+        denied["error"]["message"],
+        "the account exceeds the access-key limit of 64 active groups. Local memberships count, and Microsoft-linked memberships also count while directory integration is on"
+    );
     refused_to_her("group_limit_exceeded").await;
     m.store.remove_group("alice", "team-64").unwrap();
     issues("issues-64-groups").await;
