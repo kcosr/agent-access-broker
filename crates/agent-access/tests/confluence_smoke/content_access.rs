@@ -452,7 +452,9 @@ async fn subtree_and_lower_all_spaces_search_release_siblings_without_lineage_re
     let (broker, tokens) =
         start_with_content_resource(&server, true, "subtree", FOLDER, |grants| {
             let mut all = grants[0].clone();
-            all["priority"] = (-1).into();
+            all.as_table_mut()
+                .unwrap()
+                .insert("priority".into(), (-1).into());
             all["actions"] = toml::Value::try_from(["search"]).unwrap();
             all["resources"] = toml::Value::try_from(json!({"resource_ids":["all"]})).unwrap();
             grants.push(all);
