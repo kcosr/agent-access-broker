@@ -194,7 +194,13 @@ impl<'a> Read<'a> {
             }
             return match response.status() {
                 Some(200) => object_body(response),
-                Some(404) if !list => Err(DirectoryError::NotFound),
+                Some(404) if !list => {
+                    let body = object_body(response)?;
+                    match body.pointer("/error/code").and_then(Value::as_str) {
+                        Some("Request_ResourceNotFound") => Err(DirectoryError::NotFound),
+                        _ => Err(DirectoryError::Unavailable),
+                    }
+                }
                 _ => Err(DirectoryError::Unavailable),
             };
         }

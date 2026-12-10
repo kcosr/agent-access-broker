@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 fn user() -> Value {
     json!({"id":USER_OBJECT_ID,"displayName":"Directory Person","mail":"Person@example.test","userPrincipalName":"person@example.test","accountEnabled":true})
 }
+fn resource_not_found() -> Value {
+    json!({"error": {"code": "Request_ResourceNotFound"}})
+}
 fn group() -> Value {
     json!({"id":GROUP_ID,"displayName":"Directory Group","securityEnabled":true})
 }
@@ -133,7 +136,7 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
         p.search_users("Di").await.err().map(|error| error.kind),
         Some(DirectoryError::Unavailable)
     );
-    queue(&f, 404, None, json!({}));
+    queue(&f, 404, None, resource_not_found());
     assert!(p.search_users(USER_OBJECT_ID).await.unwrap().is_empty());
 }
 
@@ -394,7 +397,8 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         "microsoft-users"
     );
     for (status, body, expected) in [
-        (404, json!({}), StatusCode::NOT_FOUND),
+        (404, resource_not_found(), StatusCode::NOT_FOUND),
+        (404, json!({}), StatusCode::SERVICE_UNAVAILABLE),
         (
             200,
             json!({"id":GROUP_ID,"securityEnabled":false}),
@@ -535,7 +539,14 @@ async fn microsoft_directory_failed_reads_keep_the_endpoint_status_and_one_retry
         p.search_users("again").await.unwrap();
         assert!(f.provider.state.lock().unwrap().app_tokens > before);
     }
-    queue(&f, 404, None, json!({}));
+    for body in [json!({}), json!({"error":{"code":"other"}}), Value::Null] {
+        queue(&f, 404, None, body);
+        assert_eq!(
+            p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
+            DirectoryError::Unavailable
+        );
+    }
+    queue(&f, 404, None, resource_not_found());
     assert_eq!(
         p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
         DirectoryError::NotFound

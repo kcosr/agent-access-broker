@@ -3548,6 +3548,10 @@ reason code in the sanitized portal error URL.
 | 504 | `upstream_timeout`, `operation_timeout` |
 | 503 | `directory_unavailable`, `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
 
+A Microsoft directory object is missing only when Graph returns HTTP 404 on the
+object request with error code `Request_ResourceNotFound`. Other 404 responses
+and collection-page failures mean the directory is unavailable.
+
 `broker_provider_contract_failed` (`decision = error`) means a provider
 reported an outcome its contract does not allow: a standard reason, decision,
 or hook outside the [provider-reported subset](#provider-reported-standard-reasons),
