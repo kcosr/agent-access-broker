@@ -1272,10 +1272,14 @@ impl BrokerRuntime {
         }
         if let Some(token) = &plan.token {
             for selector in token.included() {
-                if result.iter().any(|coverage| {
+                let existing = result.iter_mut().find(|coverage| {
                     coverage.resource_type == *selector.resource_type()
                         && coverage.selector == *selector.selector()
-                }) {
+                });
+                if existing
+                    .as_ref()
+                    .is_some_and(|coverage| !plan.collection || !coverage.restricted)
+                {
                     continue;
                 }
                 // This positive root is already known to the caller through
@@ -1289,19 +1293,41 @@ impl BrokerRuntime {
                 {
                     continue;
                 }
-                let possible = boundaries.iter().any(|(boundary, _)| {
-                    boundary.prove_intersection(
-                        &selected_root,
-                        &plan.scope.contract,
-                        &plan.scope.site_origin,
-                    ) != OfflineContainmentProof::Empty
-                });
-                if possible {
+                // A collection can report this whole root only if both the token
+                // and a contributing grant cover it, including their exclusions.
+                let covered = plan.collection && {
+                    let root = ContainmentBoundary::new(vec![selector.clone()], Vec::new());
+                    token.prove_covers(&root, &plan.scope.contract, &plan.scope.site_origin)
+                        == OfflineContainmentProof::Covered
+                        && boundaries.iter().any(|(boundary, _)| {
+                            boundary.prove_covers(
+                                &root,
+                                &plan.scope.contract,
+                                &plan.scope.site_origin,
+                            ) == OfflineContainmentProof::Covered
+                        })
+                };
+                let conditional =
+                    !covered || matches!(selector.selector(), ResourceSelector::Subtree { .. });
+                if let Some(entry) = existing {
+                    entry.restricted = !covered;
+                    entry.conditional = conditional;
+                    continue;
+                }
+                if covered
+                    || boundaries.iter().any(|(boundary, _)| {
+                        boundary.prove_intersection(
+                            &selected_root,
+                            &plan.scope.contract,
+                            &plan.scope.site_origin,
+                        ) != OfflineContainmentProof::Empty
+                    })
+                {
                     result.push(LocationCoverage {
                         resource_type: selector.resource_type().clone(),
                         selector: selector.selector().clone(),
-                        restricted: true,
-                        conditional: true,
+                        restricted: !covered,
+                        conditional,
                     });
                 }
             }

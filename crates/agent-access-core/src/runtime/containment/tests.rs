@@ -1387,6 +1387,47 @@ fn collection_discovery_reports_one_all_selector_with_effective_token_restrictio
                 token.is_some()
             );
         }
+        let eng = ResourceSelector::Exact {
+            value: "ENG".into(),
+        };
+        for (root, group, selector, restricted, conditional) in [
+            ("eng", None, eng.clone(), false, false),
+            ("eng", Some("except-b"), eng, true, true),
+            ("folder-a", None, subtree("directory", 10), false, true),
+        ] {
+            let ceiling = token(selection(&[root], group.as_slice()), "search");
+            let coverage = runtime.containment_coverage(
+                &runtime.policy_snapshot(),
+                &identity(),
+                &context(),
+                SERVICE,
+                "search",
+                Some(&ceiling),
+                |_| true,
+            );
+            assert_eq!(
+                coverage,
+                [
+                    LocationCoverage {
+                        resource_type: area_type(),
+                        selector: ResourceSelector::All,
+                        restricted: true,
+                        conditional: true,
+                    },
+                    LocationCoverage {
+                        resource_type: if root == "folder-a" {
+                            content_type()
+                        } else {
+                            area_type()
+                        },
+                        selector,
+                        restricted,
+                        conditional,
+                    },
+                ],
+                "direct grant on {direct_root}, token root {root}, exclusion {group:?}"
+            );
+        }
     }
 }
 
