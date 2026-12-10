@@ -158,6 +158,7 @@ async fn run(state: Weak<ReloadableState>, wake: Arc<Notify>, stop: Cancellation
 pub(crate) struct MappingPass {
     reads: Vec<MappingRead>,
     token_failed: bool,
+    graph_refused: bool,
 }
 
 impl MappingPass {
@@ -194,6 +195,7 @@ pub(crate) async fn read_mappings(
         .await?;
     let mut reads = Vec::new();
     let mut token_failed = false;
+    let mut graph_refused = false;
     for mapping in mappings
         .into_iter()
         .filter(|m| only_binding.as_ref().is_none_or(|id| id == &m.binding_id))
@@ -227,6 +229,7 @@ pub(crate) async fn read_mappings(
             Ok((group, users)) => Ok((group.name(), users)),
             Err(error) => {
                 token_failed |= error.endpoint == Endpoint::Token;
+                graph_refused |= error.graph_access_refused();
                 tracing::warn!(event="microsoft_directory_refresh_failed",bindingId=%mapping.binding_id,
                     reasonCode=error.kind.reason().as_str(),httpStatus=error.status,"Could not refresh Microsoft group");
                 Err(error.kind)
@@ -245,6 +248,7 @@ pub(crate) async fn read_mappings(
     Ok(MappingPass {
         reads,
         token_failed,
+        graph_refused,
     })
 }
 
@@ -429,10 +433,11 @@ async fn refresh_accounts_inner(
         }
     };
     let mut token_failed = pass.token_failed;
+    let mut graph_refused = pass.graph_refused;
     let mut disputed = pass.disputes();
     let mut decisions = BTreeMap::new();
     for account in &accounts {
-        if token_failed {
+        if token_failed || graph_refused {
             break;
         }
         if let Some(enabled) = disputed.get_mut(&account.object_id) {
@@ -445,7 +450,10 @@ async fn refresh_accounts_inner(
                 {
                     *enabled = Some(false)
                 }
-                Err(failure) => token_failed = failure.endpoint == Endpoint::Token,
+                Err(failure) => {
+                    token_failed = failure.endpoint == Endpoint::Token;
+                    graph_refused = failure.graph_access_refused();
+                }
             }
             decisions.insert(account.object_id.clone(), answer);
         }
@@ -473,30 +481,34 @@ async fn refresh_accounts_inner(
             return outcome(token_failed);
         }
     };
-    let read_uncovered = !token_failed;
+    // Check just before starting each request, including futures already buffered.
+    // Completed member lists and by-ID answers can still be applied after a refusal.
+    let allow_by_id = AtomicBool::new(!token_failed && !graph_refused);
     let reads = stream::iter(accounts)
-        .filter_map(|account| {
+        .map(|account| {
             let from_list = (!account.blocked)
                 .then(|| covered.get(&account.object_id))
                 .flatten()
                 .and_then(Option::as_ref)
                 .cloned();
             let decision = decisions.remove(&account.object_id);
-            let available = decision.is_some()
-                || (!disputed_ids.contains(&account.object_id)
-                    && (from_list.is_some() || read_uncovered));
-            std::future::ready(available.then_some((account, from_list, decision)))
+            let disputed = disputed_ids.contains(&account.object_id);
+            let allow_by_id = &allow_by_id;
+            async move {
+                let by_id = decision.is_some() || from_list.is_none();
+                let result = match (decision, from_list) {
+                    (Some(read), _) => read,
+                    (_, Some(user)) if !disputed => Ok(user),
+                    _ if !disputed && allow_by_id.load(Ordering::Relaxed) => {
+                        provider.directory_user(&account.object_id).await
+                    }
+                    _ => return None,
+                };
+                Some((account, result, by_id))
+            }
         })
-        .map(|(account, from_list, decision)| async move {
-            let by_id = decision.is_some() || from_list.is_none();
-            let result = match (decision, from_list) {
-                (Some(read), _) => read,
-                (_, Some(user)) => Ok(user),
-                _ => provider.directory_user(&account.object_id).await,
-            };
-            (account, result, by_id)
-        })
-        .buffer_unordered(4);
+        .buffer_unordered(4)
+        .filter_map(std::future::ready);
     tokio::pin!(reads);
     while let Some((account, read, by_id)) = reads.next().await {
         if !Arc::ptr_eq(&state.current(), snapshot) {
@@ -513,6 +525,9 @@ async fn refresh_accounts_inner(
             Err(failure) => {
                 tracing::warn!(event="microsoft_directory_account_read_failed",principalId=%account.principal_id,
                     reasonCode=failure.kind.reason().as_str(),httpStatus=failure.status,"Could not read Microsoft account");
+                if failure.graph_access_refused() {
+                    allow_by_id.store(false, Ordering::Relaxed);
+                }
                 if failure.endpoint == Endpoint::Token {
                     token_failed = true;
                     break;

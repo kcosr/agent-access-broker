@@ -44,6 +44,10 @@ pub(crate) struct ReadFailure {
     pub(crate) retries: u8,
 }
 impl ReadFailure {
+    pub(crate) fn graph_access_refused(&self) -> bool {
+        self.endpoint == Endpoint::Graph && matches!(self.status, Some(401 | 403))
+    }
+
     pub(crate) fn mark_capacity_refusal(&self, details: &mut Value) {
         if self.endpoint == Endpoint::Capacity {
             details["directoryRead"] = Value::from("busy");

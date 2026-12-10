@@ -2575,7 +2575,9 @@ a Graph read. New and pending accounts are checked against the directory.
    `microsoft_directory_read_failed`. Turn-on removes lapsed evidence and
    pauses renewal. If Microsoft cannot be reached, the remaining evidence
    holds and nobody is blocked by that failure.
-5. Correct consent or connectivity. When no mapping succeeded, an app-token
+5. Correct consent or connectivity. If Graph refuses a timer read with HTTP
+   401 or 403, the timer finishes checking the mappings and starts no more
+   by-ID account reads in that pass. When no mapping succeeded, an app-token
    failure or an unavailable response from every mapping schedules another pass
    in five minutes (or the configured interval if shorter). A partial success
    or permanent mapping errors alone keep the normal interval. Use **Refresh now** on the group's Microsoft tab to

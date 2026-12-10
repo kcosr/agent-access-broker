@@ -461,6 +461,137 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
 }
 
 #[tokio::test]
+async fn microsoft_directory_worker_bounds_graph_refusals_and_retries_in_five_minutes() {
+    use std::time::Duration;
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "local-admin", PrincipalRole::Admin);
+    let mappings = add_mapping(&f, TENANT_ID);
+    let mut members = vec![];
+    for n in 0..10 {
+        let id = format!("11111111-1111-4111-8111-{n:012}");
+        link_test_account(&f, &format!("person-{n}"), &id);
+        let mut person = member(&id, true);
+        person["mail"] = json!(format!("person-{n}@example.test"));
+        members.push(person);
+    }
+    for id in &mappings {
+        list(&f, id, members.clone());
+    }
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    tokio::time::pause();
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+    let principals = f.store.list_principals().unwrap();
+    let mut expected = mappings;
+    expected.sort();
+    let requests = || {
+        let fake = f.provider.state.lock().unwrap();
+        (fake.app_tokens, fake.graph_requests.len())
+    };
+    for n in 0..10 {
+        assert_eq!(evidence(&f, &format!("person-{n}")), expected);
+    }
+    // Script enough refusals to measure an unbounded pass as well.
+    for _ in 0..24 {
+        queue(&f, 403, None, json!({}));
+    }
+    for delay in [3600, 300] {
+        let before = requests();
+        let prior_mappings = f.store.directory_mappings(None, true).unwrap();
+        let state = f.broker.state();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(delay - 1),
+                state.directory_refresh.pass_finished.notified()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(requests(), before);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wait_for_directory_pass(&f).await;
+        let after = requests();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2));
+        assert_eq!(f.store.list_principals().unwrap(), principals);
+        for n in 0..10 {
+            let id = format!("person-{n}");
+            assert_eq!(f.store.microsoft_blocked_at(&id).unwrap(), None);
+            assert_eq!(evidence(&f, &id), expected);
+        }
+        for (old, new) in prior_mappings
+            .iter()
+            .zip(f.store.directory_mappings(None, true).unwrap())
+        {
+            assert!(new.read_seq > old.read_seq);
+            assert_eq!(
+                new.directory_error.as_deref(),
+                Some("directory_unavailable")
+            );
+            assert_eq!(new.directory_refreshed_at, old.directory_refreshed_at);
+        }
+    }
+}
+
+#[tokio::test]
+async fn microsoft_directory_timer_bounds_refusals_during_by_id_reads() {
+    for disputed in [true, false] {
+        let f = oidc_browser_fixture(false).await;
+        let mappings = add_mapping(&f, TENANT_ID);
+        let mut people = vec![];
+        for n in 0..10 {
+            let id = format!("11111111-1111-4111-8111-{n:012}");
+            link_test_account(&f, &format!("person-{n}"), &id);
+            people.push(id);
+        }
+        enable_directory_with_mappings(&f);
+        for (i, id) in mappings.iter().enumerate() {
+            // Two disputed accounts require sequential deciding reads before
+            // the commit. The remaining accounts use the concurrent by-ID pass.
+            let mut members = vec![member(&people[9], true)];
+            if disputed {
+                members.extend(people[..2].iter().map(|id| member(id, i == 0)));
+            }
+            list(&f, id, members);
+        }
+        for _ in &people {
+            queue(&f, 401, None, json!({}));
+        }
+        pass(&f).await;
+        let fake = f.provider.state.lock().unwrap();
+        let attempted = fake
+            .graph_requests
+            .iter()
+            .filter(|url| url.contains("/users/"))
+            .count();
+        let bound = if disputed { 1 } else { 4 };
+        assert!(
+            (1..=bound).contains(&attempted),
+            "{attempted} by-ID reads, bound {bound}"
+        );
+        assert!(fake.app_tokens <= bound);
+        drop(fake);
+        for n in 0..9 {
+            let id = format!("person-{n}");
+            assert_eq!(f.store.microsoft_blocked_at(&id).unwrap(), None);
+            assert!(evidence(&f, &id).is_empty());
+        }
+        // A refusal must not discard the successful list result for this account.
+        let mut expected = mappings;
+        expected.sort();
+        assert_eq!(evidence(&f, "person-9"), expected);
+        assert_eq!(
+            f.store
+                .principal("person-9")
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("Directory Person")
+        );
+    }
+}
+
+#[tokio::test]
 async fn last_administrator_signs_in_after_entra_restores_the_same_object() {
     use tracing::instrument::WithSubscriber;
     let _guard = crate::observability::tracing_capture_test_lock()
