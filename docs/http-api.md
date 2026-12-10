@@ -1661,11 +1661,20 @@ Microsoft mapping and established-method operations are:
   `{"externalGroupId":"<Microsoft-group-object-UUID>"}` and returns the new
   binding record. The broker group must already exist. An external group Object
   ID can have only one binding, while several external groups may target the
-  same broker group.
+  same broker group. With directory integration on, Broker verifies the security
+  group by ID. Verification can return `directory_object_not_found`,
+  `directory_not_security_group` or `directory_unavailable`. If another group
+  owns the ID, the 409 response names it in `target.conflict.group`. The first
+  membership refresh runs immediately. A failed refresh leaves the binding in
+  place and returns its `directoryError`. Creating a group with `externalGroupId`
+  and `autoEnrollNewMicrosoftUsers: true` returns 409
+  `group_membership_managed_by_microsoft`.
 - `PATCH /v1/admin/groups/{group}/external-group-bindings/{binding}` accepts
   exactly `{"status":"active"}` or `{"status":"disabled"}` and returns the
   updated record. Group and external IDs are immutable. Disabling a binding
   immediately removes its Microsoft contribution from effective membership.
+  With directory integration on, re-enabling clears prior evidence and refreshes
+  immediately. The binding stays active if this read fails and returns the error.
 - `DELETE /v1/admin/groups/{group}/external-group-bindings/{binding}` accepts no
   body and returns `{"deleted":true}`. The binding must first be disabled;
   deletion removes its cached Microsoft contributions. It never changes local

@@ -384,7 +384,7 @@ const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
     align: "end",
     cell: (group) => <>
       {group.memberCount}
-      {directory && group.linked && group.localMemberCount !== undefined
+      {directory && group.linked && group.localMemberCount !== undefined && group.localMemberCount > 0
         ? ` · ${group.localMemberCount} local ${plural(group.localMemberCount, "member")}`
         : null}
       {directory && Boolean(group.failingMappingCount) ? <Badge tone="warning">Refresh failed</Badge> : null}

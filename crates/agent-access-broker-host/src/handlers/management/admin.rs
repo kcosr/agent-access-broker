@@ -1211,12 +1211,36 @@ where
                         )
                         .await;
                     }
-                    management_pre_audited_success_response(
-                        &context,
-                        operation,
-                        owner_target,
-                        with_access_key_types(json!(result.group), &access.current),
-                    )
+                    let id = result.group.group_id;
+                    match management_store_call(&context, move |store| {
+                        let group = store.group(&id)?;
+                        let summary = store
+                            .group_directory_summaries(Some(&id))?
+                            .remove(&id)
+                            .unwrap_or_default();
+                        Ok(group_projection(
+                            with_access_key_types(json!(group), &access.current),
+                            summary,
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(row) => management_pre_audited_success_response(
+                            &context,
+                            operation,
+                            owner_target,
+                            row,
+                        ),
+                        Err(error) => {
+                            management_store_error_response(
+                                &context,
+                                operation,
+                                owner_target,
+                                error,
+                            )
+                            .await
+                        }
+                    }
                 }
                 Err(error) => {
                     management_store_error_response(&context, operation, owner_target, error).await
@@ -1268,16 +1292,23 @@ pub(crate) async fn admin_groups_create(
         )
         .await;
     }
-    let target = Some(group_write_audit_target(
-        &body.group_id,
-        body.auto_enroll_new_microsoft_users,
-    ));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
+    let mut target = group_write_audit_target(&body.group_id, body.auto_enroll_new_microsoft_users);
+    if let Some(id) = body
+        .external_group_id
+        .as_deref()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
     {
-        return *response;
+        target["externalGroupId"] = json!(id);
     }
+    let target = Some(target);
     if context.snapshot.runtime.config().identity.authority != "managed" {
+        // Plain group writes retain the audit preflight for attempted TOML changes.
+        if body.external_group_id.is_none()
+            && let Err(response) =
+                management_write_audit_preflight(&context, operation, target.clone()).await
+        {
+            return *response;
+        }
         return management_context_error_response(
             &context,
             StatusCode::BAD_REQUEST,
@@ -1303,6 +1334,15 @@ pub(crate) async fn admin_groups_create(
             )
             .await;
         }
+        if body.auto_enroll_new_microsoft_users == Some(true) {
+            return management_store_error_response(
+                &context,
+                operation,
+                target,
+                ManagedStoreError::GroupMembershipManagedByMicrosoft,
+            )
+            .await;
+        }
         match super::directory::verify_group(&context, operation, id).await {
             Ok(group) => Some(group),
             Err(response) => return *response,
@@ -1310,6 +1350,11 @@ pub(crate) async fn admin_groups_create(
     } else {
         None
     };
+    if let Err(response) =
+        management_write_audit_preflight(&context, operation, target.clone()).await
+    {
+        return *response;
+    }
     let serving = state.reloadable.clone();
     let generation = context.snapshot.generation;
     let actor = context.identity.principal.clone();
@@ -1594,15 +1639,7 @@ pub(crate) async fn admin_external_group_bindings_list(
         let rows = store
             .list_external_group_bindings(Some(&group_for_store))?
             .into_iter()
-            .map(|binding| {
-                let current = metadata.get(&binding.binding_id);
-                let mut row = json!(binding);
-                row["directoryName"] = json!(current.and_then(|b| b.directory_name.as_deref()));
-                row["directoryRefreshedAt"] =
-                    json!(current.and_then(|b| b.directory_refreshed_at.as_deref()));
-                row["directoryError"] = json!(current.and_then(|b| b.directory_error.as_deref()));
-                row
-            })
+            .map(|binding| binding_projection(&binding, metadata.get(&binding.binding_id)))
             .collect::<Vec<_>>();
         Ok(rows)
     })
@@ -1613,6 +1650,17 @@ pub(crate) async fn admin_external_group_bindings_list(
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
+}
+
+fn binding_projection(
+    binding: &agent_access_core::ExternalGroupBindingRecord,
+    current: Option<&agent_access_core::DirectoryMapping>,
+) -> Value {
+    let mut row = json!(binding);
+    row["directoryName"] = json!(current.and_then(|b| b.directory_name.as_deref()));
+    row["directoryRefreshedAt"] = json!(current.and_then(|b| b.directory_refreshed_at.as_deref()));
+    row["directoryError"] = json!(current.and_then(|b| b.directory_error.as_deref()));
+    row
 }
 
 pub(crate) async fn admin_external_group_binding_create(
@@ -1801,14 +1849,22 @@ where
                 )
                 .await;
             }
-            Ok::<_, ManagedStoreError>(binding)
+            management_store_call(&owner_context, move |store| {
+                let binding = store.external_group_binding(&binding.binding_id)?;
+                let metadata = store.directory_mappings(Some(&binding.group_id), false)?;
+                Ok(binding_projection(
+                    &binding,
+                    metadata.iter().find(|m| m.binding_id == binding.binding_id),
+                ))
+            })
+            .await
         }
         .in_current_span()
         .with_current_subscriber(),
     );
     match owner.await {
         Ok(Ok(binding)) => {
-            management_pre_audited_success_response(&context, operation, target, json!(binding))
+            management_pre_audited_success_response(&context, operation, target, binding)
         }
         Ok(Err(error)) => management_store_error_response(&context, operation, target, error).await,
         Err(error) => {

@@ -133,25 +133,31 @@ async fn microsoft_directory_refresh_now_preserves_disputed_people_and_applies_o
     list(&f, &ids[0], vec![member(USER_OBJECT_ID, true)]);
     list(&f, &ids[1], vec![]);
     assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
-    for duplicates in [false, true] {
-        list(
-            &f,
-            &ids[0],
-            if duplicates {
-                vec![member(USER_OBJECT_ID, false), member(USER_OBJECT_ID, true)]
-            } else {
-                vec![member(USER_OBJECT_ID, false)]
-            },
-        );
-        let mut people = vec![member(CLIENT_ID, true)];
-        if !duplicates {
-            people.push(member(USER_OBJECT_ID, true));
-        }
-        list(&f, &ids[1], people);
-        assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
-        assert_eq!(evidence(&f, "person"), [ids[0].clone()]);
-        assert_eq!(evidence(&f, "other"), [ids[1].clone()]);
-    }
+    list(&f, &ids[0], vec![member(USER_OBJECT_ID, false)]);
+    list(
+        &f,
+        &ids[1],
+        vec![member(USER_OBJECT_ID, true), member(CLIENT_ID, true)],
+    );
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    assert_eq!(evidence(&f, "person"), [ids[0].clone()]);
+    assert_eq!(evidence(&f, "other"), [ids[1].clone()]);
+
+    // "other" only holds the second mapping. Contradictory entries in the
+    // first must neither grant it nor remove their existing evidence.
+    list(
+        &f,
+        &ids[0],
+        vec![
+            member(USER_OBJECT_ID, true),
+            member(CLIENT_ID, false),
+            member(CLIENT_ID, true),
+        ],
+    );
+    list(&f, &ids[1], vec![]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    assert_eq!(evidence(&f, "person"), [ids[0].clone()]);
+    assert_eq!(evidence(&f, "other"), [ids[1].clone()]);
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 12);
 }
 
@@ -182,7 +188,13 @@ async fn microsoft_directory_disabled_failed_mapping_clears_warning_and_is_never
 
 #[tokio::test]
 async fn microsoft_directory_jit_uses_graph_and_existing_login_leaves_evidence_and_profile_alone() {
-    let f = oidc_browser_fixture(false).await;
+    let f = oidc_browser_fixture_with(false, true).await;
+    db(&f)
+        .execute(
+            "UPDATE groups SET auto_enroll_new_microsoft_users=1 WHERE group_id=?1",
+            [TEAM],
+        )
+        .unwrap();
     let admin = token(&f, "admin", PrincipalRole::Admin);
     enable_directory_with_mappings(&f);
     list(&f, GROUP_ID, vec![]);
@@ -205,11 +217,38 @@ async fn microsoft_directory_jit_uses_graph_and_existing_login_leaves_evidence_a
         .unwrap()
         .principal_id;
     assert_eq!(evidence(&f, &id), [GROUP_ID]);
+    let method = f.store.list_login_methods(&id).unwrap().remove(0);
+    let token = || {
+        f.store
+            .oidc_membership_renewal_material(&credential_key_ring(&f), &method.login_method_id)
+            .unwrap()
+            .unwrap()
+            .refresh_token()
+            .to_string()
+    };
+    let first_token = token();
+    assert_eq!(
+        Some(&first_token),
+        f.provider.issued_refresh_tokens().last()
+    );
+    assert_eq!(
+        db(&f)
+            .query_row(
+                "SELECT count(*) FROM principal_groups WHERE principal_id=?1 AND group_id=?2",
+                [&id, &TEAM.to_string()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
     let before = f.store.principal(&id).unwrap();
     assert_eq!(before.display_name.as_deref(), Some("Directory Person"));
     let n = f.provider.state.lock().unwrap().graph_requests.len();
     let (_, existing) = sign_in(&f, None, claims, "existing-directory").await;
     assert_signed_in(&existing);
+    let next_token = token();
+    assert_ne!(first_token, next_token);
+    assert_eq!(Some(&next_token), f.provider.issued_refresh_tokens().last());
     assert_eq!(evidence(&f, &id), [GROUP_ID]);
     let after = f.store.principal(&id).unwrap();
     assert_eq!(
@@ -287,25 +326,49 @@ async fn microsoft_directory_in_flight_list_leaves_a_new_admin_link_alone() {
     token(&f, "target", PrincipalRole::User);
     let snapshot = enable_directory_with_mappings(&f);
     let state = f.broker.state();
-    let gate = hold_graph(&f);
-    list(&f, GROUP_ID, vec![user()]);
-    let pending =
-        tokio::spawn(
-            async move { crate::directory_refresh::refresh_accounts(&state, snapshot).await },
-        );
-    wait_for_graph(&f).await;
-    f.clock.advance_seconds(1);
-    let (status, body) = admin_write(
+    let waiting = Arc::new(crate::state::McpAdmissionBarrier {
+        reached: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *state.before_token_store_lock.lock().unwrap() = Some(waiting.clone());
+    let link = admin_write(
         &f,
         &admin,
         Method::PUT,
         "/v1/admin/principals/target/login-methods/oidc/microsoft",
         Some(json!({"userObjectId": USER_OBJECT_ID})),
-    )
-    .await;
+    );
+    tokio::pin!(link);
+    tokio::select! {
+        () = waiting.reached.notified() => (),
+        result = &mut link => panic!("link completed before the mutation lock: {result:?}"),
+    }
+    f.clock.advance_seconds(10);
+    let gate = hold_graph(&f);
+    list(&f, GROUP_ID, vec![user()]);
+    let worker = state.clone();
+    let pending =
+        tokio::spawn(
+            async move { crate::directory_refresh::refresh_accounts(&worker, snapshot).await },
+        );
+    wait_for_graph(&f).await;
+    // Release the link up to the actual lock, then change the clock before it can write.
+    let lock = state.policy_mutation_lock.lock().await;
+    waiting.release.add_permits(1);
+    tokio::task::yield_now().await;
+    f.clock.advance_seconds(10);
+    drop(lock);
+    let (status, body) = link.await;
     assert_eq!(status, StatusCode::OK, "{body}");
     gate.add_permits(1);
     assert!(pending.await.unwrap());
+    let method = f.store.list_login_methods("target").unwrap().remove(0);
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(&method.created_at)
+            .unwrap()
+            .timestamp(),
+        f.clock.now_timestamp()
+    );
     assert!(evidence(&f, "target").is_empty());
 }
 
@@ -333,6 +396,268 @@ async fn microsoft_directory_newer_failed_read_fences_older_success() {
     let (_, after) = older.await;
     assert_eq!(after["result"], later["result"]);
     assert_eq!(evidence(&f, "person"), [GROUP_ID]);
+}
+
+#[tokio::test]
+async fn microsoft_directory_jit_retries_when_its_only_verified_mapping_changes() {
+    for change in ["refresh", "failure", "reenable", "disable"] {
+        let f = oidc_browser_fixture(false).await;
+        let admin = token(&f, "admin", PrincipalRole::Admin);
+        let snapshot = enable_directory_with_mappings(&f);
+        let store = snapshot.runtime.managed_store().unwrap();
+        list(&f, GROUP_ID, vec![]);
+        assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+        let mapping = store
+            .directory_mappings(Some(TEAM), true)
+            .unwrap()
+            .remove(0);
+        let state = f.broker.state();
+        let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
+        *state.sign_in_completion_barrier.lock().unwrap() = Some(barrier.clone());
+        queue(&f, 200, None, user());
+        queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+        let login = sign_in(&f, None, FakeTokenClaims::valid(FIXED_NOW), "jit-recheck");
+        tokio::pin!(login);
+        tokio::select! {
+            ()=barrier.reached.notified()=>(),
+            _=&mut login=>panic!("completed before recheck"),
+        }
+        match change {
+            "disable" | "reenable" => {
+                store
+                    .set_directory_binding_enabled(&mapping.binding_id, false, "test", None)
+                    .unwrap();
+                if change == "reenable" {
+                    let seq = state
+                        .directory_refresh
+                        .next_sequence(store, snapshot.generation)
+                        .unwrap();
+                    store
+                        .set_directory_binding_enabled(&mapping.binding_id, true, "test", Some(seq))
+                        .unwrap();
+                    list(&f, GROUP_ID, vec![]);
+                    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+                }
+            }
+            _ => {
+                if change == "failure" {
+                    queue(&f, 503, None, json!({}));
+                } else {
+                    list(&f, GROUP_ID, vec![]);
+                }
+                assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+            }
+        }
+        barrier.release();
+        let (_, response) = login.await;
+        assert_callback_error(&response, "directory_unavailable", "jit-recheck");
+        assert_eq!(store.list_principals().unwrap().len(), 1, "{change}");
+        assert_eq!(
+            db(&f)
+                .query_row(
+                    "SELECT count(*) FROM oidc_subject_flow_watermarks",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0,
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn microsoft_directory_timer_checks_contradictory_duplicates_and_excludes_disabled_members() {
+    let f = oidc_browser_fixture(false).await;
+    link_test_account(&f, "disputed", USER_OBJECT_ID);
+    link_test_account(&f, "disabled", CLIENT_ID);
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    list(&f, GROUP_ID, vec![member(CLIENT_ID, true)]);
+    assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
+    assert!(evidence(&f, "disputed").is_empty());
+    assert_eq!(evidence(&f, "disabled"), [GROUP_ID]);
+    list(
+        &f,
+        GROUP_ID,
+        vec![
+            member(USER_OBJECT_ID, false),
+            member(USER_OBJECT_ID, true),
+            member(CLIENT_ID, false),
+        ],
+    );
+    queue(&f, 503, None, json!({}));
+    pass(&f).await;
+    assert!(evidence(&f, "disputed").is_empty());
+    assert!(evidence(&f, "disabled").is_empty());
+    assert!(f.store.microsoft_blocked_at("disputed").unwrap().is_none());
+    assert!(f.store.microsoft_blocked_at("disabled").unwrap().is_some());
+    let requests = &f.provider.state.lock().unwrap().graph_requests;
+    assert_eq!(requests.len(), 5);
+    assert!(requests.last().unwrap().contains(USER_OBJECT_ID));
+}
+
+#[tokio::test]
+async fn microsoft_directory_discards_reads_across_mapping_disable_or_reenable() {
+    for (reenable, fail) in [(false, false), (false, true), (true, false)] {
+        let f = oidc_browser_fixture(false).await;
+        link_test_account(&f, "person", USER_OBJECT_ID);
+        let admin = token(&f, "admin", PrincipalRole::Admin);
+        let snapshot = enable_directory_with_mappings(&f);
+        let store = snapshot.runtime.managed_store().unwrap();
+        let binding = store
+            .directory_mappings(Some(TEAM), true)
+            .unwrap()
+            .remove(0)
+            .binding_id;
+        let pending = refresh(&f, &admin);
+        let gate = hold_graph(&f);
+        if fail {
+            queue(&f, 503, None, json!({}));
+        } else {
+            list(&f, GROUP_ID, vec![user()]);
+        }
+        tokio::pin!(pending);
+        tokio::select! { _=wait_for_graph(&f)=>(), result=&mut pending=>panic!("premature read: {result:?}") }
+        store
+            .set_directory_binding_enabled(&binding, false, "test", None)
+            .unwrap();
+        if reenable {
+            let seq = f
+                .broker
+                .state()
+                .directory_refresh
+                .next_sequence(store, snapshot.generation)
+                .unwrap();
+            store
+                .set_directory_binding_enabled(&binding, true, "test", Some(seq))
+                .unwrap();
+        }
+        let before = store
+            .directory_mappings(Some(TEAM), false)
+            .unwrap()
+            .remove(0);
+        gate.add_permits(1);
+        assert_eq!(pending.await.0, StatusCode::OK);
+        let after = store
+            .directory_mappings(Some(TEAM), false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(before.read_seq, after.read_seq);
+        assert!(after.directory_error.is_none() && after.directory_refreshed_at.is_none());
+        assert!(evidence(&f, "person").is_empty());
+        if reenable {
+            store
+                .set_directory_binding_enabled(&binding, false, "test", None)
+                .unwrap();
+            store
+                .set_directory_binding_enabled(&binding, true, "test", Some(1))
+                .unwrap();
+            assert_eq!(
+                store.directory_mappings(Some(TEAM), false).unwrap()[0].read_seq,
+                before.read_seq
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn microsoft_directory_token_failure_stops_later_reads_and_applies_completed_lists() {
+    let f = oidc_browser_fixture(false).await;
+    link_test_account(&f, "covered", USER_OBJECT_ID);
+    link_test_account(&f, "uncovered", CLIENT_ID);
+    second_mapping(&f);
+    f.store
+        .create_external_group_binding(ExternalGroupBindingCreateRequest {
+            group_id: TEAM.into(),
+            external_group_id: CLIENT_ID.into(),
+            actor: "test".into(),
+        })
+        .unwrap();
+    let snapshot = enable_directory_with_mappings(&f);
+    let store = snapshot.runtime.managed_store().unwrap();
+    let before = store.directory_mappings(Some(TEAM), true).unwrap();
+    {
+        let mut fake = f.provider.state.lock().unwrap();
+        // Two short-lived tokens serve the first mapping's object and member reads.
+        for _ in 0..2 {
+            fake.app_token_responses.push_back(fake_response(200,None,FakeBody::Json(json!({"access_token":"fixture-graph-token","token_type":"Bearer","expires_in":30}))));
+        }
+        fake.app_token_responses
+            .push_back(fake_response(500, None, FakeBody::Json(json!({}))));
+    }
+    list(&f, &before[0].external_group_id, vec![user()]);
+    pass(&f).await;
+    let after = store.directory_mappings(Some(TEAM), true).unwrap();
+    assert_eq!(
+        evidence(&f, "covered"),
+        [before[0].external_group_id.clone()]
+    );
+    assert_eq!(
+        store.principal("covered").unwrap().display_name.as_deref(),
+        Some("Directory Person")
+    );
+    assert!(after[0].directory_refreshed_at.is_some());
+    assert_eq!(
+        after[1].directory_error.as_deref(),
+        Some("directory_unavailable")
+    );
+    assert_eq!(after[2].read_seq, before[2].read_seq);
+    let fake = f.provider.state.lock().unwrap();
+    assert_eq!(fake.app_tokens, 3);
+    assert_eq!(fake.graph_requests.len(), 2);
+}
+
+#[tokio::test]
+async fn microsoft_directory_superseded_snapshot_cannot_commit_its_mapping_reads() {
+    let f = oidc_browser_fixture(false).await;
+    link_test_account(&f, "person", USER_OBJECT_ID);
+    let snapshot = enable_directory_with_mappings(&f);
+    let state = f.broker.state();
+    list(&f, GROUP_ID, vec![user()]);
+    let pass = crate::directory_refresh::read_mappings(&state, &snapshot, None, None)
+        .await
+        .unwrap();
+    state.publish_snapshot(Arc::new((*snapshot).clone()));
+    assert!(matches!(
+        crate::directory_refresh::apply_mappings(&state, &snapshot, pass, "test".into()).await,
+        Err(agent_access_core::ManagedStoreError::VersionConflict)
+    ));
+    assert!(evidence(&f, "person").is_empty());
+    assert!(
+        f.store.directory_mappings(Some(TEAM), true).unwrap()[0]
+            .directory_refreshed_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn microsoft_directory_startup_reconciles_a_marker_left_by_the_previous_process() {
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "admin", PrincipalRole::Admin);
+    let db = db(&f);
+    db.execute("UPDATE oidc_provider_state SET directory_applied=1", [])
+        .unwrap();
+    let mut config = f.config.clone();
+    config.audit = None;
+    let provider = f.provider.clone();
+    let clock = f.clock.clone();
+    drop(f.app);
+    f.broker.stop().await;
+    let restarted = TestBroker::start_with(
+        TestBroker::config_builder(&config)
+            .microsoft_oidc_components(Arc::new(provider), Arc::new(clock)),
+    )
+    .await;
+    assert!(
+        !db.query_row(
+            "SELECT directory_applied FROM oidc_provider_state",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    restarted.stop().await;
 }
 
 fn saved_rows(f: &OidcBrowserFixture) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
@@ -592,6 +917,30 @@ async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys()
         )
     };
     assert_eq!(identity()["groups"], json!([TEAM]));
+    // A stale on handle after switch-off must honor expiry. Even current token
+    // evidence never gives a key its linked group while the marker is clear.
+    f.store.apply_directory_switch().unwrap();
+    conn.execute(
+        "UPDATE external_principal_groups SET evidence_at='1999-12-31T00:00:00Z',valid_until='2000-01-01T00:00:00Z'",
+        [],
+    )
+    .unwrap();
+    assert!(store.group_members(TEAM).unwrap().is_empty());
+    conn.execute(
+        "UPDATE external_principal_groups SET valid_until='2099-01-01T00:00:00Z'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE oidc_membership_refresh_state SET valid_until='2099-01-01T00:00:00Z'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(store.group_members(TEAM).unwrap().len(), 1);
+    assert!(!active());
+    assert_eq!(identity()["groups"], json!([]));
+    store.apply_directory_switch().unwrap();
+    assert!(active());
     // The cap applies to the union even when neither source alone exceeds it.
     for i in 0..64 {
         let local = format!("local-{i}");
@@ -681,6 +1030,37 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
     enable_directory_with_mappings(&f);
     let object = TENANT_ID;
     let body = json!({"groupId":"verified","externalGroupId":object});
+    let mut conflicting = body.clone();
+    conflicting["autoEnrollNewMicrosoftUsers"] = json!(true);
+    let (status, refused) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        "/v1/admin/groups",
+        Some(conflicting),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["reasonCode"],
+        "group_membership_managed_by_microsoft"
+    );
+    assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
+    let create_audits = || {
+        std::fs::read_to_string(&f.audit_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["action"] == "admin.groups.create")
+            .collect::<Vec<_>>()
+    };
+    let records = create_audits();
+    assert_eq!(records.len(), 1);
+    assert_ne!(records[0]["decision"], "allow");
+    assert_eq!(
+        records[0]["providerAudit"]["management"]["target"]["externalGroupId"],
+        object
+    );
     queue(&f, 503, None, json!({}));
     assert_eq!(
         admin_write(
@@ -695,6 +1075,7 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(f.store.group("verified").is_err());
+    assert_eq!(create_audits().len(), 2);
     let ms_group = json!({"id":object,"displayName":"Verified","securityEnabled":true});
     queue(&f, 200, None, ms_group.clone());
     list(&f, object, vec![user()]);
@@ -702,6 +1083,15 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
         admin_write(&f, &admin, Method::POST, "/v1/admin/groups", Some(body)).await;
     assert!(status.is_success(), "{answer}");
     assert_eq!(evidence(&f, "person"), [object]);
+    let records = create_audits();
+    assert_eq!(
+        records.last().unwrap()["providerAudit"]["management"]["target"]["externalGroupId"],
+        object
+    );
+    assert_eq!(answer["result"]["memberCount"], 1, "{answer}");
+    assert_eq!(answer["result"]["linked"], true);
+    assert_eq!(answer["result"]["localMemberCount"], 0);
+    assert_eq!(answer["result"]["failingMappingCount"], 0);
     let binding = f
         .store
         .list_external_group_bindings(Some("verified"))
@@ -746,6 +1136,24 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
     )
     .await;
     assert!(status.is_success(), "{answer}");
+    assert_eq!(answer["result"]["directoryName"], "Directory Group");
+    assert_eq!(answer["result"]["directoryError"], "directory_unavailable");
+    assert_eq!(
+        answer["result"].get("directoryRefreshedAt"),
+        Some(&Value::Null)
+    );
+    let (status, group) = admin_write(
+        &f,
+        &admin,
+        Method::PATCH,
+        "/v1/admin/groups/verified",
+        Some(json!({"displayName":"Changed"})),
+    )
+    .await;
+    assert!(status.is_success(), "{group}");
+    assert_eq!(group["result"]["linked"], true);
+    assert_eq!(group["result"]["localMemberCount"], 0);
+    assert_eq!(group["result"]["failingMappingCount"], 1);
     let mapping = f
         .store
         .directory_mappings(Some("verified"), true)
@@ -757,6 +1165,38 @@ async fn microsoft_directory_verified_group_creation_and_reenable_refresh_immedi
         Some("directory_unavailable")
     );
     assert!(evidence(&f, "person").is_empty());
+}
+
+#[tokio::test]
+async fn microsoft_directory_post_binding_returns_the_failed_first_refresh() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    enable_directory_with_mappings(&f);
+    let path = format!("/v1/admin/groups/{TEAM}/external-group-bindings");
+    queue(
+        &f,
+        200,
+        None,
+        json!({"id":TENANT_ID,"displayName":"Picked group","securityEnabled":true}),
+    );
+    queue(&f, 503, None, json!({}));
+    let (status, response) = admin_write(
+        &f,
+        &admin,
+        Method::POST,
+        &path,
+        Some(json!({"externalGroupId":TENANT_ID})),
+    )
+    .await;
+    assert!(status.is_success(), "{response}");
+    let created = &response["result"];
+    assert_eq!(created["status"], "active");
+    assert_eq!(created["directoryName"], "Picked group");
+    assert_eq!(created.get("directoryRefreshedAt"), Some(&Value::Null));
+    assert_eq!(created["directoryError"], "directory_unavailable");
+    let (status, listed) = get(&f, &admin, &path).await;
+    assert!(status.is_success());
+    assert!(listed["result"].as_array().unwrap().contains(created));
 }
 
 #[tokio::test]
@@ -793,6 +1233,19 @@ async fn microsoft_directory_pending_completion_uses_token_email_to_match_and_gr
         "directory_unavailable",
         "directory-pending-failed",
     );
+    queue(&f, 200, None, member(USER_OBJECT_ID, false));
+    queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
+    let (_, denied) = sign_in(
+        &f,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "disabled-pending",
+    )
+    .await;
+    assert_callback_error(&denied, "oidc_admission_denied", "disabled-pending");
+    assert!(f.store.microsoft_enrollment("pending").unwrap().is_some());
+    assert!(f.store.list_login_methods("pending").unwrap().is_empty());
+    assert!(evidence(&f, "pending").is_empty());
     queue(&f, 200, None, user());
     queue(&f, 200, None, json!({"value":[{"id":GROUP_ID}]}));
     let (_, signed) = sign_in(

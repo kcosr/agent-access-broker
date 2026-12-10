@@ -700,6 +700,31 @@ async fn group_enrollment_toml_projection_is_false_and_flag_writes_are_rejected(
                 .all(|record| { record["providerAudit"]["management"]["phase"] != "success" })
         );
     }
+    let external_id = "3ac3958c-08ef-4264-90e8-b6dd3367005d";
+    let body = json!({"groupId":"new-linked","externalGroupId":external_id}).to_string();
+    let response = authed_json_request(
+        broker.app(),
+        Method::POST,
+        "/v1/admin/groups",
+        "enrollment-toml-linked-create",
+        "Authorization",
+        "Bearer synthetic-admin-token",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response_json(response).await["reasonCode"], "input_invalid");
+    let records: Vec<_> = read_audit_records(&audit_path)
+        .into_iter()
+        .filter(|r| r["agentRequestId"] == "enrollment-toml-linked-create")
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_ne!(records[0]["decision"], "allow");
+    assert_eq!(
+        records[0]["providerAudit"]["management"]["target"]["externalGroupId"],
+        external_id
+    );
+    assert!(store.group("new-linked").is_err());
     assert!(store.group("new-default").is_err());
     assert!(
         !store

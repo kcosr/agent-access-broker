@@ -1297,6 +1297,7 @@ fn fence_holds(
         return Ok(None);
     };
     if !provider.enabled
+        || super::microsoft_directory::directory_applied(conn)? == Some(true)
         || provider.config_generation != fence.config_generation
         || provider.tenant_id != fence.tenant_id
         || provider.client_id != fence.client_id
@@ -1388,7 +1389,9 @@ impl ManagedStore {
         };
         let provider = match oidc_provider_state(&tx)? {
             Some(provider)
-                if provider.enabled && provider.config_generation == request.config_generation =>
+                if provider.enabled
+                    && provider.config_generation == request.config_generation
+                    && super::microsoft_directory::directory_applied(&tx)? != Some(true) =>
             {
                 provider
             }

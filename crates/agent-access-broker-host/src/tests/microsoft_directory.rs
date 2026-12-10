@@ -333,7 +333,12 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     ] {
         let (status, body) = get(&f, &admin, path).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!body.to_string().contains("admin.directory.microsoft"));
+        let spec = body.to_string();
+        assert!(!spec.contains("admin.directory.microsoft"));
+        assert!(
+            !spec.contains("admin.groups.directory_refresh") && !spec.contains("directory-refresh"),
+            "{path}"
+        );
     }
     let state = f.broker.state();
     state.directory_refresh.stop();

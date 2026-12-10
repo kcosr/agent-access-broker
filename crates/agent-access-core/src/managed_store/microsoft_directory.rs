@@ -279,18 +279,20 @@ impl ManagedStore {
     }
 }
 
+pub(super) fn directory_applied(tx: &Connection) -> Result<Option<bool>, ManagedStoreError> {
+    tx.query_row(
+        "SELECT directory_applied FROM oidc_provider_state WHERE provider_id='microsoft'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_unavailable)
+}
+
 /// Final SQL operations of OAuth activation at reload; startup reconciles
 /// the OIDC provider before calling this on its own transaction.
 pub(super) fn apply_switch_tx(tx: &Connection, enabled: bool) -> Result<(), ManagedStoreError> {
-    let applied: Option<bool> = tx
-        .query_row(
-            "SELECT directory_applied FROM oidc_provider_state WHERE provider_id='microsoft'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_unavailable)?;
-    if applied.is_some_and(|old| old != enabled) {
+    if directory_applied(tx)?.is_some_and(|old| old != enabled) {
         if enabled {
             tx.execute("DELETE FROM external_principal_groups AS epg
                     WHERE epg.valid_until <= ?1 OR NOT EXISTS (
@@ -369,31 +371,47 @@ fn directory_mappings(
     )
 }
 
+#[derive(Default)]
+pub(super) struct DirectoryGroupMatch {
+    pub(super) groups: Vec<(String, String)>,
+    pub(super) mapping_changed: bool,
+}
+
 pub(super) fn matched_directory_groups(
     tx: &Connection,
     person: &DirectoryPerson,
-) -> Result<Vec<(String, String)>, ManagedStoreError> {
+) -> Result<DirectoryGroupMatch, ManagedStoreError> {
     let targets = serde_json::json!(
         person
             .targets
             .iter()
-            .filter(|t| person.groups.contains(&t.external_group_id))
-            .map(|t| (&t.binding_id, t.read_seq))
+            .filter(|target| person.groups.contains(&target.external_group_id))
+            .map(|target| (&target.binding_id, target.read_seq))
             .collect::<Vec<_>>()
     )
     .to_string();
-    let mut stmt = tx
-        .prepare(
-            "SELECT b.binding_id,b.external_group_id FROM external_group_bindings b
-        JOIN groups g USING(group_id) JOIN json_each(?1) target ON b.binding_id=target.value->>0
-        WHERE b.directory_read_seq=target.value->>1 AND b.status='active' AND g.status='active'
-          AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL",
-        )
-        .map_err(sql_unavailable)?;
-    collect_rows(
-        stmt.query_map([targets], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_unavailable)?,
-    )
+    // Keep disappeared and superseded targets visible to the admission decision.
+    let mut stmt = tx.prepare(
+        "SELECT b.binding_id, b.external_group_id,
+            b.binding_id IS NULL OR b.status != 'active' OR b.directory_read_seq != target.value->>1,
+            g.status='active' AND b.directory_refreshed_at IS NOT NULL AND b.directory_error IS NULL
+         FROM json_each(?1) target
+         LEFT JOIN external_group_bindings b ON b.binding_id=target.value->>0
+         LEFT JOIN groups g USING(group_id)"
+    ).map_err(sql_unavailable)?;
+    let mut rows = stmt.query([targets]).map_err(sql_unavailable)?;
+    let mut matched = DirectoryGroupMatch::default();
+    while let Some(row) = rows.next().map_err(sql_unavailable)? {
+        if row.get(2).map_err(sql_unavailable)? {
+            matched.mapping_changed = true;
+        } else if row.get(3).map_err(sql_unavailable)? {
+            matched.groups.push((
+                row.get(0).map_err(sql_unavailable)?,
+                row.get(1).map_err(sql_unavailable)?,
+            ));
+        }
+    }
+    Ok(matched)
 }
 
 impl ManagedStore {

@@ -3435,7 +3435,7 @@ impl ManagedStore {
             if self.microsoft_directory && sequence.is_none() {
                 return Err(input_invalid("directory read sequence required"));
             }
-            tx.execute("UPDATE external_group_bindings SET directory_read_seq=COALESCE(?2,directory_read_seq),
+            tx.execute("UPDATE external_group_bindings SET directory_read_seq=MAX(directory_read_seq,COALESCE(?2,directory_read_seq)),
                 directory_refreshed_at=NULL,directory_error=NULL WHERE binding_id=?1",params![binding_id,sequence]).map_err(sql_unavailable)?;
         }
         if !enabled || reenable {
@@ -3757,7 +3757,13 @@ impl ManagedStore {
                 }
                 display_name = Some(person.user.name());
                 email = person.user.email();
-                microsoft_directory::matched_directory_groups(&tx, person)?
+                let matched = microsoft_directory::matched_directory_groups(&tx, person)?;
+                if jit_created && matched.groups.is_empty() && matched.mapping_changed {
+                    return Ok(OidcCompletionOutcome::Denied {
+                        reason: "directory_read_required".into(),
+                    });
+                }
+                matched.groups
             }
         } else {
             match &request.external_group_ids {
@@ -16814,6 +16820,42 @@ PRAGMA foreign_keys = ON;
     }
 
     #[test]
+    fn directory_jit_refuses_the_person_reported_disabled_without_writing() {
+        let temp = TempDir::new().unwrap();
+        let store = ManagedStore::open(
+            &store_config(&temp.path().join("store.sqlite")),
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup,
+        )
+        .unwrap()
+        .with_microsoft_directory(true);
+        let provider = reconcile_test_oidc_provider(&store, true, 7200, "directory");
+        let mut request = test_oidc_completion_request(
+            1,
+            provider.config_generation,
+            TEST_OIDC_USER,
+            "new-user",
+            &[],
+            &normalized_now_string(),
+        );
+        request.directory = Some(DirectoryPerson {
+            user: serde_json::from_value(
+                serde_json::json!({"id":TEST_OIDC_USER,"accountEnabled":false}),
+            )
+            .unwrap(),
+            groups: Default::default(),
+            targets: Vec::new(),
+        });
+        let outcome = store
+            .complete_oidc_login(&broker_token_hasher_for_test(42), request)
+            .unwrap();
+        assert!(
+            matches!(outcome, OidcCompletionOutcome::Denied { reason } if reason=="microsoft_account_disabled")
+        );
+        assert!(store.list_principals().unwrap().is_empty());
+    }
+
+    #[test]
     fn oidc_jit_completion_is_atomic_and_effective_membership_dedupes_and_expires() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("store.sqlite");
@@ -17100,12 +17142,25 @@ PRAGMA foreign_keys = ON;
             }),
             Err(ManagedStoreError::InputInvalid(_))
         ));
+        struct MethodClock<'a>(&'a ManagedStore);
+        impl crate::microsoft_oidc::MicrosoftOidcClock for MethodClock<'_> {
+            fn now(&self) -> DateTime<Utc> {
+                assert!(
+                    self.0.connection.try_lock().is_err(),
+                    "method timestamp sampled before acquiring the store connection"
+                );
+                Utc::now()
+            }
+        }
         let method = store
-            .link_oidc_login_method(OidcLoginMethodLinkRequest {
-                principal_id: "alice".to_string(),
-                user_object_id: TEST_OIDC_USER.to_string(),
-                actor: "admin".to_string(),
-            })
+            .link_oidc_login_method_with_clock(
+                OidcLoginMethodLinkRequest {
+                    principal_id: "alice".to_string(),
+                    user_object_id: TEST_OIDC_USER.to_string(),
+                    actor: "admin".to_string(),
+                },
+                &MethodClock(&store),
+            )
             .unwrap();
         store
             .connection

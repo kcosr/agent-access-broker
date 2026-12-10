@@ -1929,13 +1929,7 @@ down-migration contract, and deleting migration-ledger rows or editing tables is
 not a supported rollback. Reconcile writes made after the backup and inspect
 uncertain upstream outcomes before retrying operations.
 
-#With directory integration enabled, **Refresh now** on a group's Microsoft tab
-reads its active mappings. A failing active mapping keeps its last known members
-and raises the administrator banner. Disabling the mapping removes its evidence
-and clears its contribution to the warning. A timer pass also updates account
-profiles and blocks. The configuration gate stays closed in this build.
-
-## Credential connections
+### Credential connections
 
 Personal credentials are configured as
 [credential connections](configuration.md#credential-connections), which
@@ -2486,7 +2480,10 @@ binding stops that mapping from authorizing. These mappings never grant the
 managed `admin` role.
 
 With directory integration on, the timer refreshes linked groups and accounts.
-Use **Refresh now** to update an individual group.
+Use **Refresh now** on a group's Microsoft tab to read its active mappings.
+A failed read keeps the mapping's last known members and raises the administrator
+banner. Disabling the mapping removes its evidence and clears its contribution
+to the warning.
 With directory integration off, group evidence comes from the ID token of a Microsoft sign-in or, with
 [membership renewal](#microsoft-membership-renewal) enabled, of an on-demand
 renewal that a request from the person or their agents triggers. The last

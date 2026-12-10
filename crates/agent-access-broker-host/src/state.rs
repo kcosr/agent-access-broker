@@ -101,6 +101,8 @@ pub(crate) struct ReloadableState {
     /// before its fenced store completion.
     #[cfg(test)]
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Blocks an access key resolution's store lookup inside its blocking
     /// task, and reports when that task has released the route's capacity.
     #[cfg(test)]
@@ -881,6 +883,8 @@ impl ReloadableState {
             #[cfg(test)]
             sign_in_completion_barrier: Mutex::new(None),
             #[cfg(test)]
+            before_token_store_lock: Mutex::new(None),
+            #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_answer_cap: Mutex::new(None),
@@ -1149,6 +1153,14 @@ impl ReloadableState {
         // The owner survives cancellation of the HTTP response waiter. Never
         // release the reload fence while its blocking database write still runs.
         tokio::spawn(async move {
+            #[cfg(test)]
+            {
+                let waiting = state.before_token_store_lock.lock().unwrap().take();
+                if let Some(waiting) = waiting {
+                    waiting.reached.notify_one();
+                    waiting.release.acquire().await.unwrap().forget();
+                }
+            }
             let _guard = state.policy_mutation_lock.lock().await;
             if !Arc::ptr_eq(&state.current(), &snapshot) {
                 return Err(ManagedStoreError::VersionConflict);

@@ -2120,6 +2120,18 @@ fn attempt_start_rechecks_eligibility_and_records_the_interval() {
     // Evidence until +3600-2800 = +800, inside the 900 s window now.
     let method = renewable_alice(&fixture, -2800);
     let before = fixture.renewal(&method).unwrap();
+    fixture
+        .store
+        .clone()
+        .with_microsoft_directory(true)
+        .apply_directory_switch()
+        .unwrap();
+    assert!(matches!(
+        fixture.attempt(&method, 0),
+        OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::ProviderChanged)
+    ));
+    assert_eq!(fixture.renewal(&method).unwrap(), before);
+    fixture.store.apply_directory_switch().unwrap();
     // Outside the window (at -200 the evidence has 1000 s left): nothing.
     assert!(matches!(
         fixture.attempt(&method, -200),
@@ -2571,6 +2583,15 @@ fn outcome_writes_are_discarded_when_the_fence_fails() {
     // The row still holds the attempt's start only.
     assert_eq!(fixture.renewal(&method).unwrap(), attempted);
 
+    fixture
+        .store
+        .clone()
+        .with_microsoft_directory(true)
+        .apply_directory_switch()
+        .unwrap();
+    superseded(&start.fence, "directory switch applied");
+    fixture.store.apply_directory_switch().unwrap();
+
     // A disabled method or provider discards it too.
     sql(
         &fixture.store,
@@ -2872,4 +2893,43 @@ fn renewal_status_and_microsoft_membership_report_each_state() {
         )
         .unwrap();
     assert_eq!(fixture.store.microsoft_membership("carol").unwrap(), None);
+}
+
+#[test]
+fn directory_switch_cleanup_requires_current_evidence_and_refresh_state() {
+    let f = fixture(false);
+    for (user, principal) in [
+        (USER, "current"),
+        (OTHER_USER, "expired-state"),
+        (THIRD_USER, "missing-state"),
+    ] {
+        assert!(matches!(
+            f.sign_in(user, principal, &[GROUP_A], 0, None),
+            OidcCompletionOutcome::Succeeded { .. }
+        ));
+    }
+    sql(&f.store, "UPDATE oidc_membership_refresh_state SET evidence_at='1999-12-31T00:00:00Z',valid_until='2000-01-01T00:00:00Z'
+        WHERE login_method_id=(SELECT login_method_id FROM principal_login_methods WHERE principal_id='expired-state');
+        DELETE FROM oidc_membership_refresh_state WHERE login_method_id=(SELECT login_method_id FROM principal_login_methods WHERE principal_id='missing-state')");
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    let members = on.group_members("team-a").unwrap();
+    assert_eq!(
+        members
+            .into_iter()
+            .map(|m| m.principal_id)
+            .collect::<Vec<_>>(),
+        ["current"]
+    );
+}
+
+#[test]
+fn directory_jit_requires_a_person_read_even_if_token_groups_would_grant() {
+    let mut f = fixture(false);
+    f.store = f.store.with_microsoft_directory(true);
+    let outcome = f.sign_in(USER, "new-person", &[GROUP_A], 0, None);
+    assert!(
+        matches!(outcome, OidcCompletionOutcome::Denied { reason } if reason=="directory_read_required")
+    );
+    assert!(f.store.list_principals().unwrap().is_empty());
 }

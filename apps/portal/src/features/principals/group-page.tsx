@@ -110,7 +110,7 @@ export function GroupPage() {
   const props = { group: query.data, tab: tab as GroupTab, tabs };
   if (tab === "members") return <MembersTab {...props} />;
   if (tab === "grants") return <GrantsTab {...props} />;
-  if (tab === "microsoft") return <MicrosoftTab {...props} />;
+  if (tab === "microsoft") return <MicrosoftTab key={groupId} {...props} />;
   return <OverviewTab {...props} />;
 }
 
@@ -243,7 +243,7 @@ function OverviewTab(props: TabProps) {
             </SettingsRow>
             <SettingsRow label="Microsoft enrollment" group alignTop>
               {managedMembers ? <p>Automatic local enrollment is ignored for Microsoft-linked groups.</p> : null}
-              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || Boolean(managedMembers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
+              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || (Boolean(managedMembers) && !autoEnrollNewMicrosoftUsers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
             </SettingsRow>
             <FormError error={error} />
             <div className="wb-settings-actions">
@@ -600,7 +600,8 @@ function MicrosoftTab(props: TabProps) {
             {key:"name",header:"Name",cell:row=>row.displayName},
             {key:"email",header:"Email",cell:row=>row.mail},
             {key:"status",header:"Microsoft account",cell:row=>row.accountEnabled ? "Enabled" : "Disabled"},
-            {key:"source",header:"Broker membership",cell:row=>row.principalId ? <MembershipSource directory membership={memberSources.get(row.principalId)}/> : "No Broker account"}
+            {key:"source",header:"Broker membership",cell:row=>!row.principalId ? "No Broker account" : memberSources.has(row.principalId)
+              ? <MembershipSource directory membership={memberSources.get(row.principalId)}/> : "Not in group"}
           ]}/>
       </SettingsSection> : null}
     </GroupFrame>
