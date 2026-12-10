@@ -461,6 +461,100 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
 }
 
 #[tokio::test]
+async fn microsoft_directory_worker_checks_accounts_when_all_mappings_are_refused() {
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "local-admin", PrincipalRole::Admin);
+    link_test_account(&f, "disable", USER_OBJECT_ID);
+    link_test_account(&f, "restore", CLIENT_ID);
+    let mappings = add_mapping(&f, TENANT_ID);
+    let mut disabled = member(USER_OBJECT_ID, true);
+    disabled["mail"] = json!("disable@example.test");
+    let mut restored = member(CLIENT_ID, false);
+    restored["mail"] = json!("restore@example.test");
+    for id in &mappings {
+        list(&f, id, vec![disabled.clone(), restored.clone()]);
+    }
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    tokio::time::pause();
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+    assert_eq!(f.store.principal("disable").unwrap().status, "active");
+    assert!(f.store.microsoft_blocked_at("restore").unwrap().is_some());
+
+    for _ in &mappings {
+        queue(&f, 403, None, json!({}));
+    }
+    disabled["accountEnabled"] = json!(false);
+    restored["accountEnabled"] = json!(true);
+    restored["displayName"] = json!("Restored Person");
+    restored["mail"] = json!("restored@example.test");
+    queue(&f, 200, None, disabled);
+    queue(&f, 200, None, restored);
+    // Step past the hourly deadline, including the timer's millisecond rounding.
+    tokio::time::advance(std::time::Duration::from_secs(3601)).await;
+    wait_for_directory_pass(&f).await;
+
+    assert_eq!(f.store.principal("disable").unwrap().status, "disabled");
+    assert!(f.store.microsoft_blocked_at("disable").unwrap().is_some());
+    let principal = f.store.principal("restore").unwrap();
+    assert_eq!(principal.status, "active");
+    assert_eq!(f.store.microsoft_blocked_at("restore").unwrap(), None);
+    assert_eq!(principal.display_name.as_deref(), Some("Restored Person"));
+    assert_eq!(principal.email.as_deref(), Some("restored@example.test"));
+    let outcomes = f.store.directory_mappings(Some(TEAM), true).unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|m| m.directory_error.as_deref() == Some("directory_unavailable"))
+    );
+    assert!(f.provider.state.lock().unwrap().graph_responses.is_empty());
+}
+
+#[tokio::test]
+async fn microsoft_directory_worker_checks_accounts_when_one_mapping_is_refused() {
+    let f = oidc_browser_fixture(false).await;
+    token(&f, "local-admin", PrincipalRole::Admin);
+    link_test_account(&f, "disputed", USER_OBJECT_ID);
+    link_test_account(&f, "outside", CLIENT_ID);
+    add_mapping(&f, TENANT_ID);
+    let mappings = add_mapping(&f, CLIENT_ID);
+    list(&f, &mappings[0], vec![member(USER_OBJECT_ID, true)]);
+    list(&f, &mappings[1], vec![member(USER_OBJECT_ID, false)]);
+    queue(&f, 403, None, json!({}));
+    // The deciding by-ID read runs before the membership commit. The uncovered
+    // account then gets its own by-ID read during the account pass.
+    queue(&f, 200, None, member(USER_OBJECT_ID, true));
+    let mut outside = member(CLIENT_ID, true);
+    outside["mail"] = json!("outside@example.test");
+    queue(&f, 200, None, outside);
+    let mut config = f.config.clone();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    f.broker.reload_config(&config).await;
+    wait_for_directory_pass(&f).await;
+
+    let mut expected = mappings[..2].to_vec();
+    expected.sort();
+    assert_eq!(evidence(&f, "disputed"), expected);
+    assert_eq!(
+        f.store.principal("outside").unwrap().email.as_deref(),
+        Some("outside@example.test")
+    );
+    let outcomes = f.store.directory_mappings(Some(TEAM), true).unwrap();
+    assert!(
+        outcomes[..2]
+            .iter()
+            .all(|m| m.directory_error.is_none() && m.directory_refreshed_at.is_some())
+    );
+    assert_eq!(
+        outcomes[2].directory_error.as_deref(),
+        Some("directory_unavailable")
+    );
+    assert!(f.provider.state.lock().unwrap().graph_responses.is_empty());
+}
+
+#[tokio::test]
 async fn microsoft_directory_worker_bounds_graph_refusals_and_retries_in_five_minutes() {
     use std::time::Duration;
     let f = oidc_browser_fixture(false).await;
@@ -511,8 +605,21 @@ async fn microsoft_directory_worker_bounds_graph_refusals_and_retries_in_five_mi
         assert_eq!(requests(), before);
         tokio::time::advance(Duration::from_secs(1)).await;
         wait_for_directory_pass(&f).await;
-        let after = requests();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2));
+        {
+            let fake = f.provider.state.lock().unwrap();
+            let attempted = &fake.graph_requests[before.1..];
+            let accounts = attempted
+                .iter()
+                .filter(|url| url.contains("/users/"))
+                .count();
+            assert!((1..=4).contains(&accounts), "{accounts} by-ID reads");
+            assert_eq!(attempted.len(), prior_mappings.len() + accounts);
+            let tokens = fake.app_tokens - before.0;
+            assert!(
+                (1..=attempted.len()).contains(&tokens),
+                "{tokens} token requests"
+            );
+        }
         assert_eq!(f.store.list_principals().unwrap(), principals);
         for n in 0..10 {
             let id = format!("person-{n}");

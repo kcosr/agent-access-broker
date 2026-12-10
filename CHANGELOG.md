@@ -340,8 +340,9 @@ All notable changes to this project are documented in this file.
   updates names and emails, and blocks disabled or deleted users. Administrators
   can refresh a group immediately. When lists disagree about whether a person is enabled,
   a successful list that omits them still removes its membership. A pass that cannot reach Microsoft retries
-  after five minutes or the configured interval if shorter. If Graph refuses access,
-  the timer stops starting individual account reads for that pass. Existing local members remain, and linked
+  after five minutes or the configured interval if shorter. Account checks continue when Graph
+  refuses a group read. If Graph refuses an individual account read, the timer stops starting
+  further account reads for that pass. Existing local members remain, and linked
   groups refuse new manual members. Turning the feature off restores membership
   expiry and configured renewal. When the last administrator is blocked,
   signed-in users see a general notice. Operators can temporarily promote an
