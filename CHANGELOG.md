@@ -859,6 +859,7 @@ All notable changes to this project are documented in this file.
   selected credential mode. A narrower direct grant can therefore retain a
   group's broader search access. Token restrictions apply to the union.
   [Native search selection](docs/resources.md#runtime-consistency-and-search)
+  ([#153](https://github.com/kcosr/agent-access-broker/pull/153))
 
 - **Portal Bastion emblem and platform Back dismissal.** The portal adds the
   Bastion SVG favicon and replaces the blue shield brand mark across the top
