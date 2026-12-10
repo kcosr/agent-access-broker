@@ -552,12 +552,12 @@ async fn microsoft_directory_failed_reads_keep_the_endpoint_status_and_one_retry
         DirectoryError::NotFound
     );
     queue(&f, 200, None, user());
-    queue(&f, 404, None, json!({}));
+    queue(&f, 404, None, resource_not_found());
     assert_eq!(
         p.person(USER_OBJECT_ID, &groups).await.err().unwrap().kind,
         DirectoryError::Unavailable
     );
-    queue(&f, 404, None, json!({}));
+    queue(&f, 404, None, resource_not_found());
     assert_eq!(
         p.search_groups("di").await.err().unwrap().kind,
         DirectoryError::Unavailable
@@ -648,7 +648,7 @@ async fn microsoft_directory_person_validates_inputs_and_bounds_the_group_read()
         None,
         json!({"value":[user()],"@odata.nextLink":next}),
     );
-    queue(&f, 404, None, json!({}));
+    queue(&f, 404, None, resource_not_found());
     assert_eq!(
         p.group_members(GROUP_ID).await.err().unwrap().kind,
         DirectoryError::Unavailable
