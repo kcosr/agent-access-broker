@@ -366,7 +366,8 @@ change guard. Paused reconciled providers permit email preparation while directo
 With directory integration on, the startup and interval worker reads Microsoft-linked
 accounts by tenant and object ID. Use enabled mappings' completed transitive member
 lists as the bulk read. Resolve conflicting enabled states by ID before committing
-the timer's mappings together. Manual refresh preserves disputed evidence.
+the timer's mappings together. An unresolved enabled-state conflict preserves evidence
+only in mappings that list the person. Name and email differences affect profile reads only.
 Only a by-ID read can lift a block. Snapshot, provider generation, mapping sequence,
 login method and method creation time fence writes. Use the administrator’s disable
 transaction and preserve an independent local disable. A block can disable the

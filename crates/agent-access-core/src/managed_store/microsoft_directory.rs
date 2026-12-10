@@ -589,16 +589,15 @@ impl ManagedStore {
                 }
             };
             let prefix = format!("entra:v1:{}:", provider.tenant_id);
-            let ids: BTreeSet<_> = users
+            let listed: BTreeMap<_, _> = users
                 .iter()
-                .filter(|u| {
-                    disputed
-                        .get(&u.id)
+                .map(|user| {
+                    let enabled = disputed
+                        .get(&user.id)
                         .copied()
-                        .flatten()
-                        .unwrap_or(u.account_enabled)
+                        .unwrap_or(Some(user.account_enabled));
+                    (user.id.as_str(), enabled)
                 })
-                .map(|u| u.id.as_str())
                 .collect();
             let started = DateTime::parse_from_rfc3339(&read.started)
                 .map_err(|_| input_invalid("directory read time is invalid"))?
@@ -630,10 +629,11 @@ impl ManagedStore {
             let observed = observed.max(&read.started);
             for (method, principal, subject, status, held) in methods {
                 let object = subject.strip_prefix(&prefix);
-                if object.is_some_and(|id| disputed.get(id) == Some(&None)) {
-                    continue;
-                }
-                let wanted = status == "active" && object.is_some_and(|id| ids.contains(id));
+                let wanted = match object.and_then(|id| listed.get(id)) {
+                    Some(None) => continue, // This list named the person and the conflict is unresolved.
+                    Some(Some(enabled)) => status == "active" && *enabled,
+                    None => false,
+                };
                 if wanted == held {
                     continue;
                 }

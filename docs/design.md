@@ -1409,10 +1409,13 @@ at or after their start. Mapping failures keep the last successful evidence.
 Local membership survives. Any mapping, including a disabled one, prevents
 new local memberships and automatic enrollment for that group.
 
-A contradictory enabled state across lists or within one list preserves the
-person's prior evidence across the pass. The timer first resolves that person
-by ID and reuses the answer for the account update. Manual refresh defers
-the decision. Only an authoritative by-ID read can lift a block.
+When member lists disagree about a person's enabled state, even within one
+list, the timer reads that person by ID before applying membership. If the read
+fails, or the trigger only reads groups, each mapping that listed the person
+keeps its prior evidence for them. A successful list that omitted the person
+removes its evidence. Differences in name or email alone leave membership
+decisions to the lists. The timer reads the profile by ID to resolve those
+differences. Only an authoritative by-ID read can lift a block.
 
 Existing-account sign-in makes no directory request. JIT and pending completion
 use a bounded person read before the store transaction. Only mappings whose latest

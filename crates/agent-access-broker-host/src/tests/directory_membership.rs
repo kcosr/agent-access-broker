@@ -61,11 +61,11 @@ async fn refresh(f: &OidcBrowserFixture, token: &str) -> (StatusCode, Value) {
     )
 }
 
-fn second_mapping(f: &OidcBrowserFixture) -> Vec<String> {
+fn add_mapping(f: &OidcBrowserFixture, external_id: &str) -> Vec<String> {
     f.store
         .create_external_group_binding(ExternalGroupBindingCreateRequest {
             group_id: TEAM.into(),
-            external_group_id: TENANT_ID.into(),
+            external_group_id: external_id.into(),
             actor: "test".into(),
         })
         .unwrap();
@@ -81,7 +81,7 @@ fn second_mapping(f: &OidcBrowserFixture) -> Vec<String> {
 async fn microsoft_directory_timer_resolves_enabled_disagreements_before_committing_evidence() {
     for decision in [None, Some(true), Some(false)] {
         let f = oidc_browser_fixture(false).await;
-        let ids = second_mapping(&f);
+        let ids = add_mapping(&f, TENANT_ID);
         link_test_account(&f, "person", USER_OBJECT_ID);
         let admin = token(&f, "admin", PrincipalRole::Admin);
         enable_directory_with_mappings(&f);
@@ -120,9 +120,91 @@ async fn microsoft_directory_timer_resolves_enabled_disagreements_before_committ
 }
 
 #[tokio::test]
+async fn microsoft_directory_timer_preserves_an_unresolved_member_only_where_listed() {
+    let f = oidc_browser_fixture(false).await;
+    add_mapping(&f, TENANT_ID);
+    let mappings = add_mapping(&f, CLIENT_ID);
+    link_test_account(&f, "person", USER_OBJECT_ID);
+    enable_directory_with_mappings(&f);
+
+    for id in &mappings {
+        list(&f, id, vec![member(USER_OBJECT_ID, true)]);
+    }
+    pass(&f).await;
+    let mut initial = mappings.clone();
+    initial.sort();
+    assert_eq!(evidence(&f, "person"), initial);
+
+    list(&f, &mappings[0], vec![member(USER_OBJECT_ID, true)]);
+    list(&f, &mappings[1], vec![member(USER_OBJECT_ID, false)]);
+    list(&f, &mappings[2], vec![]);
+    queue(&f, 503, None, json!({}));
+    pass(&f).await;
+
+    let mut expected = mappings[..2].to_vec();
+    expected.sort();
+    assert_eq!(evidence(&f, "person"), expected);
+    assert_eq!(f.store.microsoft_blocked_at("person").unwrap(), None);
+    let graph = f.provider.state.lock().unwrap();
+    assert_eq!(graph.graph_requests.len(), 13);
+    assert!(
+        graph
+            .graph_requests
+            .last()
+            .unwrap()
+            .contains(&format!("/users/{USER_OBJECT_ID}?"))
+    );
+}
+
+#[tokio::test]
+async fn microsoft_directory_timer_applies_membership_when_only_profile_fields_disagree() {
+    for (field, alternate) in [
+        ("displayName", "Another Name"),
+        ("mail", "other@example.test"),
+    ] {
+        let f = oidc_browser_fixture(false).await;
+        let mappings = add_mapping(&f, TENANT_ID);
+        link_test_account(&f, "person", USER_OBJECT_ID);
+        enable_directory_with_mappings(&f);
+        let first = member(USER_OBJECT_ID, true);
+        list(&f, &mappings[0], vec![first.clone()]);
+        list(&f, &mappings[1], vec![]);
+        pass(&f).await;
+        assert_eq!(evidence(&f, "person"), [mappings[0].clone()]);
+        let before = f.store.principal("person").unwrap();
+
+        let mut second = first.clone();
+        second[field] = json!(alternate);
+        list(&f, &mappings[0], vec![first]);
+        list(&f, &mappings[1], vec![second]);
+        queue(&f, 503, None, json!({}));
+        pass(&f).await;
+
+        let mut expected = mappings;
+        expected.sort();
+        assert_eq!(evidence(&f, "person"), expected, "{field}");
+        let after = f.store.principal("person").unwrap();
+        assert_eq!(
+            (after.display_name, after.email),
+            (before.display_name, before.email)
+        );
+        assert_eq!(after.status, "active");
+        let graph = f.provider.state.lock().unwrap();
+        assert_eq!(graph.graph_requests.len(), 9);
+        assert!(
+            graph
+                .graph_requests
+                .last()
+                .unwrap()
+                .contains(&format!("/users/{USER_OBJECT_ID}?"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn microsoft_directory_refresh_now_preserves_disputed_people_and_applies_other_changes() {
     let f = oidc_browser_fixture(false).await;
-    let ids = second_mapping(&f);
+    let ids = add_mapping(&f, TENANT_ID);
     link_test_account(&f, "person", USER_OBJECT_ID);
     link_test_account(&f, "other", CLIENT_ID);
     let admin = token(&f, "admin", PrincipalRole::Admin);
@@ -143,8 +225,8 @@ async fn microsoft_directory_refresh_now_preserves_disputed_people_and_applies_o
     assert_eq!(evidence(&f, "person"), [ids[0].clone()]);
     assert_eq!(evidence(&f, "other"), [ids[1].clone()]);
 
-    // "other" only holds the second mapping. Contradictory entries in the
-    // first must neither grant it nor remove their existing evidence.
+    // "other" holds only the second mapping. The contradiction in the first
+    // cannot grant it, and the second mapping's complete empty list removes it.
     list(
         &f,
         &ids[0],
@@ -157,7 +239,7 @@ async fn microsoft_directory_refresh_now_preserves_disputed_people_and_applies_o
     list(&f, &ids[1], vec![]);
     assert_eq!(refresh(&f, &admin).await.0, StatusCode::OK);
     assert_eq!(evidence(&f, "person"), [ids[0].clone()]);
-    assert_eq!(evidence(&f, "other"), [ids[1].clone()]);
+    assert!(evidence(&f, "other").is_empty());
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 12);
 }
 
@@ -1158,7 +1240,7 @@ async fn microsoft_directory_token_failure_stops_later_reads_and_applies_complet
     let f = oidc_browser_fixture(false).await;
     link_test_account(&f, "covered", USER_OBJECT_ID);
     link_test_account(&f, "uncovered", CLIENT_ID);
-    second_mapping(&f);
+    add_mapping(&f, TENANT_ID);
     f.store
         .create_external_group_binding(ExternalGroupBindingCreateRequest {
             group_id: TEAM.into(),
@@ -1442,7 +1524,7 @@ async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys()
     .await;
     assert_signed_in(&login);
     let id = f.store.list_principals().unwrap().remove(0).principal_id;
-    let ids = second_mapping(&f);
+    let ids = add_mapping(&f, TENANT_ID);
     let admin = token(&f, "admin", PrincipalRole::Admin);
     let snap = enable_directory_with_mappings(&f);
     let runtime = &snap.runtime;

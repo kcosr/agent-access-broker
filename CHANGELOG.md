@@ -336,7 +336,8 @@ All notable changes to this project are documented in this file.
 - **Linked-group access and account status follow Entra while directory integration is on.**
   The hourly refresh reconciles membership for existing accounts and access keys,
   updates names and emails, and blocks disabled or deleted users. Administrators
-  can refresh a group immediately. A pass that cannot reach Microsoft retries
+  can refresh a group immediately. When lists disagree about whether a person is enabled,
+  a successful list that omits them still removes its membership. A pass that cannot reach Microsoft retries
   after five minutes or the configured interval if shorter. Existing local members remain, and linked
   groups refuse new manual members. Turning the feature off restores membership
   expiry and configured renewal. When the last administrator is blocked,
