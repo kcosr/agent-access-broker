@@ -1179,7 +1179,7 @@ impl BrokerRuntime {
         else {
             return Vec::new();
         };
-        let mut result = Vec::new();
+        let mut result: Vec<LocationCoverage> = Vec::new();
         for (index, candidate) in plan.candidates.iter().enumerate() {
             if !mode_available(&candidate.credential_mode)
                 || !self.containment_mode_available(
@@ -1227,9 +1227,21 @@ impl BrokerRuntime {
                     restricted,
                     conditional,
                 };
-                if !result.contains(&coverage) {
-                    result.push(coverage);
+                if plan.collection {
+                    // Any viable grant can cover the selector. Each already carries
+                    // the independent token restriction in its flags.
+                    if let Some(existing) = result.iter_mut().find(|item| {
+                        item.resource_type == coverage.resource_type
+                            && item.selector == coverage.selector
+                    }) {
+                        existing.restricted &= restricted;
+                        existing.conditional &= conditional;
+                        continue;
+                    }
+                } else if result.contains(&coverage) {
+                    continue;
                 }
+                result.push(coverage);
             }
         }
         if let Some(token) = &plan.token {

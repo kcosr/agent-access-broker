@@ -1276,6 +1276,117 @@ fn collection_removes_covered_exact_page_and_keeps_subtrees_with_unknown_overlap
 }
 
 #[test]
+fn collection_retains_large_grant_clauses_unless_all_spaces_covers_them() {
+    let (mut config, _) = fixture();
+    let (mut many, _) = large_disjoint_exact_selections(&mut config, true);
+    many.resource_ids.truncate(63);
+    let covered = many.resource_ids[0].clone();
+    many.resource_ids.push("folder-a".into());
+    let mut direct = grant("user:person", "search", "per_user", 0, &[]);
+    direct.resources = many;
+    // A single exact grant is wholly covered, but there are 65 selectors in
+    // the two clauses. Pairwise absorption must stop at the selector limit.
+    config.policy.grants = vec![
+        direct,
+        grant("group:agents", "search", "per_user", 0, &[&covered]),
+    ];
+
+    for with_all in [false, true] {
+        if with_all {
+            config
+                .policy
+                .grants
+                .push(grant("group:agents", "search", "per_user", 0, &["all"]));
+        }
+        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let admitted = runtime
+            .admit_containment_collection(
+                &runtime.policy_snapshot(),
+                &identity(),
+                &context(),
+                SERVICE,
+                "search",
+                None,
+            )
+            .unwrap();
+        let InvocationAuthority::ContainmentCollection(authority) = admitted.authority else {
+            panic!("collection authority");
+        };
+        if with_all {
+            assert_eq!(authority.grant_boundaries().len(), 1);
+            assert_eq!(
+                authority.evidence_level(),
+                ContainmentEvidenceLevel::ContainerOnly
+            );
+            assert!(authority.uses_only_scalar_container_selectors());
+        } else {
+            assert_eq!(authority.grant_boundaries().len(), 2);
+            assert_eq!(
+                authority.evidence_level(),
+                ContainmentEvidenceLevel::CompleteLineage
+            );
+        }
+        for id in 10_000..10_063 {
+            assert!(
+                authority
+                    .matches_candidate(&location("document", id, vec![]))
+                    .unwrap()
+            );
+        }
+        assert!(
+            authority
+                .matches_candidate(&location("document", 1, vec![content("directory", 10)]))
+                .unwrap()
+        );
+        assert_eq!(
+            authority
+                .matches_candidate(&location("document", 1, vec![]))
+                .unwrap(),
+            with_all
+        );
+    }
+}
+
+#[test]
+fn collection_discovery_reports_one_all_selector_with_effective_token_restrictions() {
+    let (mut config, _) = fixture();
+    config.policy.resource_groups.push(ResourceGroupDefinition {
+        id: "except-b".into(),
+        name: "Without folder B".into(),
+        included_resource_ids: vec!["all".into()],
+        excluded_resource_ids: vec!["folder-b".into()],
+    });
+    let mut direct = grant("user:person", "search", "per_user", 0, &[]);
+    direct.resources = selection(&[], &["except-b"]);
+    config.policy.grants = vec![
+        direct,
+        grant("group:agents", "search", "per_user", 0, &["all"]),
+    ];
+    let runtime = BrokerRuntime::new(config).unwrap();
+    let ceiling = token(selection(&[], &["except-b"]), "search");
+    for token in [None, Some(&ceiling)] {
+        let coverage = runtime.containment_coverage(
+            &runtime.policy_snapshot(),
+            &identity(),
+            &context(),
+            SERVICE,
+            "search",
+            token,
+            |_| true,
+        );
+        assert_eq!(
+            coverage,
+            [LocationCoverage {
+                resource_type: area_type(),
+                selector: ResourceSelector::All,
+                restricted: token.is_some(),
+                conditional: token.is_some(),
+            }]
+        );
+    }
+}
+
+#[test]
 fn collection_keeps_grant_exclusions_local_and_token_exclusions_binding() {
     let (mut config, _) = fixture();
     config.policy.resource_groups.push(ResourceGroupDefinition {

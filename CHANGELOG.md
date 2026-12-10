@@ -856,8 +856,9 @@ All notable changes to this project are documented in this file.
 ### Changed
 
 - Native searches and listings now combine consecutive grant bands using the
-  selected credential mode. A narrower direct grant can therefore retain a
-  group's broader search access. Token restrictions apply to the union.
+  selected credential mode. Existing policies can now return results that only
+  a lower-ranked grant covers. Review any direct or higher-priority grant used
+  to narrow a collection. Token restrictions apply to the combined scope.
   [Native search selection](docs/resources.md#runtime-consistency-and-search)
   ([#153](https://github.com/kcosr/agent-access-broker/pull/153))
 

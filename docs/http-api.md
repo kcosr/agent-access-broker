@@ -2293,7 +2293,7 @@ AND. Unknown, empty, or repeated parameters return 400 `input_invalid`.
 | `reasonCode` | Exact snake_case reason code. |
 | `phase` | `started`, `completed`, `failed`, `canceled`, `preflight`, `upstream_verification`, or `success`. |
 | `tokenId` | Exact `identitySource.tokenId`. |
-| `grantId` | Exact primary `matchedGrant.grantId` (the first grant of a search band); does not match `requiredActions[].matchedGrant`. Use `q` to search supplemental grant IDs. |
+| `grantId` | Exact primary `matchedGrant.grantId`. For native search this is the first grant of the highest contributing band. Use `q` to find other grant IDs from `searchAuthorization.matchedGrants` or `requiredActions[].matchedGrant`. |
 | `node` | Exact node ID. |
 | `requestId` | Matches `brokerRequestId` or `agentRequestId`. |
 | `q` | Full-text search, at most 256 characters, split on whitespace into at most 16 terms; a double-quoted segment is one phrase (an unmatched quote runs to the end). Every term or phrase must match; a trailing `*` makes a term a prefix. Text is matched literally: full-text operators (`AND`, `OR`, `NOT`, `NEAR`, `^`) and column syntax are never interpreted. |
