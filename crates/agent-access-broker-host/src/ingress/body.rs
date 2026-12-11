@@ -72,7 +72,7 @@ pub(crate) async fn admit_public_body(
     // nothing from the shared, anonymous-body or per-source capacity. Only a
     // POST is one: any other method on the path was refused before this.
     let access_key_resolution =
-        *request.method() == Method::POST && path == crate::handlers::access_keys::RESOLVE_PATH;
+        *request.method() == Method::POST && crate::handlers::access_keys::is_resolution_path(path);
     if probe || static_asset || access_key_resolution || path == "/mcp" || path.starts_with("/mcp/")
     {
         return next.run(request).await;

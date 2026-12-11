@@ -43,6 +43,7 @@ fn trusted_caller_credentials_cannot_use_the_access_key_prefix_on_either_transpo
                     allowed_execution_contexts: None,
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: false,
+                    access_key_snapshot_types: Vec::new(),
                     allow_identity_token_resolution: false,
                 },
             );
@@ -128,6 +129,7 @@ fn the_resolution_capability_is_part_of_the_caller_contract_and_admits_only_its_
                     allowed_execution_contexts: None,
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: capable,
+                    access_key_snapshot_types: Vec::new(),
                     allow_identity_token_resolution: name == "proxy"
                         && allow_identity_token_resolution,
                 },

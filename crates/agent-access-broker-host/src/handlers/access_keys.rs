@@ -18,6 +18,8 @@
 //! and a lookup that failed. Beyond the rate the answer is 429.
 //! The resolving service logs its own decisions.
 //! This route writes no audit records, including on refusal or failure.
+mod snapshot;
+
 use crate::handlers::auth::valid_request_id;
 use crate::handlers::common::{emit_request_limited, envelope_response};
 use crate::ingress::guards::{IngressGuards, IngressLimitError, IngressPermit};
@@ -25,9 +27,9 @@ use crate::ingress::source::auth_source_key;
 use crate::state::{AppState, RuntimeSnapshot};
 use agent_access_core::{
     ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES, AccessKeyResolution, BrokerResponse, BrokerRuntime,
-    IdentityContext, IdentityTokenResolution, LimitsConfig, ManagedStoreError, OperationContext,
-    ResolutionKind, SourceContext, is_access_key, is_identity_token_fingerprint,
-    new_broker_request_id,
+    IdentityContext, IdentityFailure, IdentityTokenResolution, LimitsConfig, ManagedStoreError,
+    OperationContext, ResolutionCaller, ResolutionKind, ResolutionStamp, SourceContext,
+    is_access_key, is_identity_token_fingerprint, new_broker_request_id,
 };
 use agent_access_provider::{ProviderError, REQUEST_ID_HEADER, ReasonCode};
 use axum::extract::{ConnectInfo, Request, State};
@@ -43,6 +45,35 @@ use std::time::Duration;
 const ACCESS_KEY_RESOLVE: &str = "access_keys.resolve";
 
 pub(crate) const RESOLVE_PATH: &str = "/v1/access-keys/resolve";
+pub(crate) const SNAPSHOT_PATH: &str = "/v1/access-keys/resolution-snapshot";
+
+pub(crate) fn is_resolution_path(path: &str) -> bool {
+    matches!(path, RESOLVE_PATH | SNAPSHOT_PATH)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Point,
+    Snapshot,
+}
+
+impl Route {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Point => ACCESS_KEY_RESOLVE,
+            Self::Snapshot => "access_keys.resolution_snapshot",
+        }
+    }
+
+    fn authorize(self, caller: &ResolutionCaller) -> Result<(), IdentityFailure> {
+        match self {
+            Self::Point if caller.has_any_capability() => Ok(()),
+            Self::Point => Err(IdentityFailure::CallerAccessKeyResolutionDenied),
+            Self::Snapshot => caller.snapshot_types().map(|_| ()),
+        }
+    }
+}
+
 /// The largest request body.
 const REQUEST_BODY_CAP: usize = 4 * 1024;
 /// The longest a request has from the start of its body, unless
@@ -162,13 +193,25 @@ struct Charge {
 }
 
 impl Charge {
-    fn new(state: &AppState, limits: &LimitsConfig, payer: Payer) -> Self {
+    fn new(state: &AppState, limits: &LimitsConfig, payer: Payer, route: Route) -> Self {
+        let (guards, per_caller, share) = match route {
+            Route::Point => (
+                &state.reloadable.access_key_resolution_ingress,
+                limits.access_key_resolutions_per_caller_per_minute,
+                limits.max_concurrent_access_key_resolutions_per_caller,
+            ),
+            Route::Snapshot => (
+                &state.reloadable.access_key_snapshot_ingress,
+                limits.access_key_snapshots.per_caller_per_minute,
+                limits.access_key_snapshots.max_concurrent_per_caller,
+            ),
+        };
         Self {
-            guards: state.reloadable.access_key_resolution_ingress.clone(),
+            guards: guards.clone(),
             payer,
-            per_caller: limits.access_key_resolutions_per_caller_per_minute,
+            per_caller,
             unauthenticated: limits.auth_requests_per_source_per_minute,
-            share: limits.max_concurrent_access_key_resolutions_per_caller,
+            share,
         }
     }
 
@@ -235,6 +278,7 @@ impl Drop for ChargeIfAbandoned {
 
 /// One request to the route.
 struct Resolution {
+    route: Route,
     snapshot: Arc<RuntimeSnapshot>,
     request_id: String,
     broker_request_id: String,
@@ -255,7 +299,7 @@ impl Resolution {
                 ..IdentityContext::anonymous()
             },
             service: "broker".to_string(),
-            action: ACCESS_KEY_RESOLVE.to_string(),
+            action: self.route.action().into(),
             source: self.source.clone(),
         }
     }
@@ -265,12 +309,14 @@ impl Resolution {
     /// the payer's share of that pool. Nothing is awaited to take it.
     fn slot(&self) -> Result<Slot, IngressLimitError> {
         let place = self.charge.place()?;
-        let pool = self.charge.guards.try_global_concurrency(
-            self.snapshot
-                .runtime
-                .limits()
-                .max_concurrent_access_key_resolutions,
-        )?;
+        let limits = self.snapshot.runtime.limits();
+        let pool = self
+            .charge
+            .guards
+            .try_global_concurrency(match self.route {
+                Route::Point => limits.max_concurrent_access_key_resolutions,
+                Route::Snapshot => limits.access_key_snapshots.max_concurrent,
+            })?;
         Ok(Slot {
             _place: place,
             _pool: pool,
@@ -280,10 +326,20 @@ impl Resolution {
     /// A refusal of a request that names no stored key. Count it against
     /// its payer's rate first, then return the reason's status or 429.
     fn refuse(&self, reason: ReasonCode, message: &str) -> Response {
+        if self.route == Route::Snapshot {
+            // All authenticated exports were charged before reading the body.
+            return self.failed(ProviderError::deny(reason, message));
+        }
         match self.charge.apply() {
             Ok(()) => self.failed(ProviderError::deny(reason, message)),
             Err(error) => self.limited(error),
         }
+    }
+
+    fn caller_failure(&self, failure: IdentityFailure) -> Response {
+        crate::router::admission_response_headers(failure_response(
+            BrokerRuntime::access_key_resolution_caller_error_response(self.operation(), failure),
+        ))
     }
 
     fn unavailable(&self, reason: ReasonCode, message: &str) -> Response {
@@ -354,15 +410,72 @@ pub(crate) fn method_not_allowed() -> Response {
     )
 }
 
-fn answer(body: Vec<u8>) -> Response {
+fn answer(body: impl Into<axum::body::Bytes>) -> Response {
     no_store(
         (
             StatusCode::OK,
             [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-            body,
+            body.into(),
         )
             .into_response(),
     )
+}
+
+/// Negotiation is a singleton end-to-end header. A hop or trailer cannot
+/// nominate it, even if no value survived to this request.
+fn ordered_request(headers: &HeaderMap) -> Result<bool, ()> {
+    for header in ["connection", "trailer"] {
+        for value in headers.get_all(header) {
+            if value
+                .to_str()
+                .map_err(|_| ())?
+                .split(',')
+                .any(|name| name.trim().eq_ignore_ascii_case("resolution-ordering"))
+            {
+                return Err(());
+            }
+        }
+    }
+    let mut values = headers.get_all("resolution-ordering").iter();
+    match (values.next(), values.next()) {
+        (None, None) => Ok(false),
+        (Some(value), None) if value.as_bytes() == b"1" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+fn reauthenticate(
+    current: &RuntimeSnapshot,
+    headers: &HeaderMap,
+    admitted_caller: &str,
+) -> Result<ResolutionCaller, IdentityFailure> {
+    let caller = current.runtime.authenticate_resolution_caller(headers)?;
+    if caller.name() != admitted_caller {
+        // The same secret was reassigned while this caller occupied its share.
+        return Err(IdentityFailure::CallerAuthenticationInvalid);
+    }
+    if current
+        .runtime
+        .access_key_resolution_forbidden_header(headers)
+        .is_some()
+    {
+        return Err(IdentityFailure::AssertionInvalid);
+    }
+    Ok(caller)
+}
+
+fn ordered_answer(body: Vec<u8>, stamp: Option<ResolutionStamp>) -> Response {
+    let mut response = answer(body);
+    if let Some(stamp) = stamp {
+        response.headers_mut().insert(
+            "resolution-stream",
+            HeaderValue::from_str(&stamp.stream_id).expect("validated stream identifier"),
+        );
+        response
+            .headers_mut()
+            .insert("resolution-generation", stamp.generation.into());
+    }
+    response
 }
 
 /// Keep ordinary failure telemetry without coupling a lookup to the audit store.
@@ -398,17 +511,22 @@ pub(crate) async fn resolve(
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
+    let route = if parts.uri.path() == SNAPSHOT_PATH {
+        Route::Snapshot
+    } else {
+        Route::Point
+    };
     let headers = parts.headers;
     let snapshot = state.reloadable.current();
     let limits = snapshot.runtime.limits().clone();
     // The caller's credential, before any of the body is read.
     let caller = match snapshot.runtime.authenticate_resolution_caller(&headers) {
-        Ok(caller) if caller.has_any_capability() => caller,
+        Ok(caller) if route.authorize(&caller).is_ok() => caller,
         result => {
             let (failure, caller_name) = match result {
                 Ok(caller) => (
-                    caller
-                        .authorize(ResolutionKind::AccessKey)
+                    route
+                        .authorize(&caller)
                         .expect_err("caller has no resolution capability"),
                     Some(caller.name().to_owned()),
                 ),
@@ -429,7 +547,8 @@ pub(crate) async fn resolve(
                 |name| Payer::WithoutCapability(name.clone()),
             );
             let refused = Resolution {
-                charge: Charge::new(&state, &limits, payer),
+                route,
+                charge: Charge::new(&state, &limits, payer, route),
                 snapshot,
                 request_id,
                 broker_request_id: new_broker_request_id(),
@@ -451,7 +570,7 @@ pub(crate) async fn resolve(
             ));
         }
     };
-    crate::observability::record_operation(ACCESS_KEY_RESOLVE);
+    crate::observability::record_operation(route.action());
     let broker_request_id = new_broker_request_id();
     crate::observability::record_broker_request_id(&broker_request_id);
     // A request need carry no ID. One that carries an invalid one is
@@ -466,7 +585,8 @@ pub(crate) async fn resolve(
     source.agent_request_id_generated = Some(!matches!(supplied, Ok(Some(_))));
     let payer = Payer::Resolver(caller.name().to_string());
     let mut resolution = Resolution {
-        charge: Charge::new(&state, &limits, payer),
+        route,
+        charge: Charge::new(&state, &limits, payer, route),
         source,
         snapshot,
         request_id,
@@ -478,6 +598,20 @@ pub(crate) async fn resolve(
     let permit = match resolution.slot() {
         Ok(permit) => permit,
         Err(error) => return resolution.limited(error),
+    };
+    if route == Route::Snapshot
+        && let Err(error) = resolution.charge.apply()
+    {
+        return resolution.limited(error);
+    }
+    let ordered = match ordered_request(&headers) {
+        Ok(ordered) if !ordered || route == Route::Point => ordered,
+        _ => {
+            return resolution.refuse(
+                ReasonCode::InputInvalid,
+                "invalid Resolution-Ordering header",
+            );
+        }
     };
     if supplied.is_err() {
         return resolution.refuse(ReasonCode::RequestIdInvalid, "request id is invalid");
@@ -498,16 +632,37 @@ pub(crate) async fn resolve(
     let deadline = tokio::time::Instant::now()
         + REQUEST_DEADLINE.min(Duration::from_millis(limits.request_body_timeout_ms.max(1)));
     // A request that goes away during the read is counted as it goes.
-    let abandoned = ChargeIfAbandoned(Some(resolution.charge.clone()));
-    let read =
-        tokio::time::timeout_at(deadline, Limited::new(body, REQUEST_BODY_CAP).collect()).await;
+    let abandoned = ChargeIfAbandoned((route == Route::Point).then(|| resolution.charge.clone()));
+    let body_cap = if route == Route::Snapshot {
+        snapshot::REQUEST_BODY_CAP
+    } else {
+        REQUEST_BODY_CAP
+    };
+    let read = tokio::time::timeout_at(deadline, Limited::new(body, body_cap).collect()).await;
     abandoned.body_read();
     let body = match read {
+        Ok(Ok(body))
+            if body.trailers().is_some_and(|trailers| {
+                trailers.contains_key("resolution-ordering")
+                    || ((ordered || route == Route::Snapshot)
+                        && (trailers.contains_key(agent_access_core::CALLER_AUTHORIZATION_HEADER)
+                            || resolution
+                                .snapshot
+                                .runtime
+                                .access_key_resolution_forbidden_header(trailers)
+                                .is_some()))
+            }) =>
+        {
+            return resolution.refuse(
+                ReasonCode::InputInvalid,
+                "a protected header is forbidden in trailers",
+            );
+        }
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(_)) => {
             return resolution.refuse(
                 ReasonCode::BodyMalformed,
-                "request body is unreadable or larger than 4096 bytes",
+                &format!("request body is unreadable or larger than {body_cap} bytes"),
             );
         }
         Err(_) => {
@@ -517,6 +672,9 @@ pub(crate) async fn resolve(
             );
         }
     };
+    if route == Route::Snapshot {
+        return snapshot::export(&state, &resolution, caller, headers, &body, permit).await;
+    }
     let credential = match serde_json::from_slice::<ResolveRequest>(&body) {
         Ok(request) => request,
         Err(_) => {
@@ -526,6 +684,12 @@ pub(crate) async fn resolve(
             );
         }
     };
+    if ordered && credential.kind() != ResolutionKind::AccessKey {
+        return resolution.refuse(
+            ReasonCode::InputInvalid,
+            "Resolution-Ordering requires a raw access-key lookup",
+        );
+    }
     if let Err(failure) = caller.authorize(credential.kind()) {
         crate::observability::record_execution_context_failure(failure.reason_code().as_str());
         resolution.charge.payer = Payer::WithoutCapability(caller.name().to_string());
@@ -554,6 +718,7 @@ pub(crate) async fn resolve(
         .lock()
         .unwrap()
         .clone();
+    let reloadable = state.reloadable.clone();
     let looked_up = resolution
         .snapshot
         .managed_store_call(move |_| {
@@ -564,21 +729,29 @@ pub(crate) async fn resolve(
             // Access keys use their keyed hash; identity tokens arrive as
             // fingerprints. An indexed read locates either credential,
             // and resolution does not write any identity-token state.
-            let resolved = match credential {
-                ResolveRequest::AccessKey(token) => runtime
+            let observed = match credential {
+                ResolveRequest::AccessKey(token) if ordered => reloadable
+                    .with_current_caller_security(|current| {
+                        reauthenticate(current, &headers, caller.name())?
+                            .authorize(ResolutionKind::AccessKey)?;
+                        Ok(current.runtime.resolve_access_key_ordered(&token).map(
+                            |(stamp, answer)| (ResolvedCredential::AccessKey(answer), Some(stamp)),
+                        ))
+                    }),
+                ResolveRequest::AccessKey(token) => Ok(runtime
                     .resolve_access_key(&token)
-                    .map(ResolvedCredential::AccessKey),
-                ResolveRequest::IdentityToken(fingerprint) => runtime
+                    .map(|answer| (ResolvedCredential::AccessKey(answer), None))),
+                ResolveRequest::IdentityToken(fingerprint) => Ok(runtime
                     .resolve_identity_token_fingerprint(&fingerprint)
-                    .map(ResolvedCredential::IdentityToken),
+                    .map(|answer| (ResolvedCredential::IdentityToken(answer), None))),
             };
             // A key no store holds, and a lookup that failed, is a request
             // no stored key answers for. The lookup counts it itself,
             // inside the pool, so that the count does not depend on the
             // request still being there. A stored key is never counted.
-            let charged = match &resolved {
-                Ok(answer) if answer.is_unknown() => charge.apply(),
-                Err(_) => charge.apply(),
+            let charged = match &observed {
+                Ok(Ok((answer, _))) if answer.is_unknown() => charge.apply(),
+                Err(_) | Ok(Err(_)) => charge.apply(),
                 Ok(_) => Ok(()),
             };
             drop(lookup_permit);
@@ -586,18 +759,22 @@ pub(crate) async fn resolve(
             if let Some(barrier) = &barrier {
                 barrier.completed.notify_one();
             }
-            Ok((resolved, charged))
+            Ok((observed, charged))
         })
         .await;
     let (resolved, charged) = match looked_up {
         Ok(outcome) => outcome,
         // The lookup did not run, so it counted nothing.
-        Err(error) => (Err(error), resolution.charge.apply()),
+        Err(error) => (Ok(Err(error)), resolution.charge.apply()),
     };
     if let Err(error) = charged {
         return resolution.limited(error);
     }
     let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(failure) => return resolution.caller_failure(failure),
+    };
+    let (resolved, stamp) = match resolved {
         Ok(resolved) => resolved,
         Err(
             ManagedStoreError::EncryptionKeyMissing(_) | ManagedStoreError::EncryptionKeyInvalid(_),
@@ -630,7 +807,7 @@ pub(crate) async fn resolve(
         .unwrap()
         .unwrap_or(answer_cap);
     match crate::bounded_json::serialize(&resolved, answer_cap) {
-        Ok(body) => answer(body),
+        Ok(body) => ordered_answer(body, stamp),
         // No part of an answer that does not fit is given. The largest
         // supported active or inactive answer fits within this bound.
         Err(_) => resolution.unavailable(

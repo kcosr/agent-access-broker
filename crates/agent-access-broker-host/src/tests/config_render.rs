@@ -287,6 +287,7 @@ fn trusted_caller_value(caller: &TrustedCallerConfig) -> Value {
         allowed_execution_contexts,
         allow_forwarded_identity,
         allow_access_key_resolution,
+        access_key_snapshot_types,
         allow_identity_token_resolution,
     } = caller;
     let context_mode = match context_mode {
@@ -304,6 +305,10 @@ fn trusted_caller_value(caller: &TrustedCallerConfig) -> Value {
             allowed_execution_contexts.as_deref().map(strings),
         )
         .put("allow_forwarded_identity", *allow_forwarded_identity)
+        .put(
+            "access_key_snapshot_types",
+            strings(access_key_snapshot_types),
+        )
         .put("allow_access_key_resolution", *allow_access_key_resolution)
         .put(
             "allow_identity_token_resolution",
@@ -1060,6 +1065,7 @@ fn limits_value(limits: &LimitsConfig) -> Value {
         max_concurrent_access_key_resolutions,
         max_concurrent_access_key_resolutions_per_caller,
         access_key_resolutions_per_caller_per_minute,
+        access_key_snapshots,
         max_http_body_bytes,
         max_download_bytes,
         max_upstream_response_bytes,
@@ -1146,6 +1152,24 @@ fn limits_value(limits: &LimitsConfig) -> Value {
         .int(
             "access_key_resolutions_per_caller_per_minute",
             *access_key_resolutions_per_caller_per_minute,
+        )
+        .put(
+            "access_key_snapshots",
+            Fields::default()
+                .int("max_concurrent", access_key_snapshots.max_concurrent)
+                .int(
+                    "max_concurrent_per_caller",
+                    access_key_snapshots.max_concurrent_per_caller,
+                )
+                .int(
+                    "per_caller_per_minute",
+                    access_key_snapshots.per_caller_per_minute,
+                )
+                .int("max_entries", access_key_snapshots.max_entries)
+                .int("max_bytes", access_key_snapshots.max_bytes)
+                .int("max_candidates", access_key_snapshots.max_candidates)
+                .int("timeout_ms", access_key_snapshots.timeout_ms)
+                .value(),
         )
         .int("max_http_body_bytes", *max_http_body_bytes)
         .int("max_download_bytes", *max_download_bytes)

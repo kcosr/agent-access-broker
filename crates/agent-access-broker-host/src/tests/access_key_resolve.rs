@@ -8,6 +8,9 @@ use agent_access_core::{
     TrustedCallerConfig, TrustedCallerContextMode,
 };
 
+#[path = "access_key_snapshot.rs"]
+mod snapshots;
+
 #[path = "identity_token_resolve.rs"]
 mod identity_tokens;
 
@@ -50,6 +53,7 @@ fn caller(path: &Path, allow_access_key_resolution: bool) -> TrustedCallerConfig
         allowed_execution_contexts: None,
         allow_forwarded_identity: false,
         allow_access_key_resolution,
+        access_key_snapshot_types: Vec::new(),
         allow_identity_token_resolution: false,
     }
 }

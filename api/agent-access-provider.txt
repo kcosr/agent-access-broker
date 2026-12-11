@@ -1739,6 +1739,7 @@ pub agent_access_provider::ReasonCode::BrokerAccountUsernameConflict
 pub agent_access_provider::ReasonCode::BrokerAccountUsernameDenied
 pub agent_access_provider::ReasonCode::BrokerAccountUsernameNotFound
 pub agent_access_provider::ReasonCode::BrokerCallerAccessKeyResolutionDenied
+pub agent_access_provider::ReasonCode::BrokerCallerAccessKeySnapshotDenied
 pub agent_access_provider::ReasonCode::BrokerCallerIdentityTokenResolutionDenied
 pub agent_access_provider::ReasonCode::BrokerProviderContractFailed
 pub agent_access_provider::ReasonCode::BrokerTokenClassDenied
@@ -1845,6 +1846,8 @@ pub agent_access_provider::ReasonCode::RightMissing
 pub agent_access_provider::ReasonCode::ScopeUnresolved
 pub agent_access_provider::ReasonCode::SelfServiceDisabled
 pub agent_access_provider::ReasonCode::ServiceActionDenied
+pub agent_access_provider::ReasonCode::SnapshotIncomplete
+pub agent_access_provider::ReasonCode::SnapshotLimitExceeded
 pub agent_access_provider::ReasonCode::TokenIssuanceDenied
 pub agent_access_provider::ReasonCode::UpstreamConnectionFailed
 pub agent_access_provider::ReasonCode::UpstreamFailed

@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots).
+
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**
   Back up before startup with `auto_migrate = true` and upgrade the Broker,

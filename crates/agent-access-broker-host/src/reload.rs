@@ -1417,7 +1417,11 @@ impl ReloadableState {
                         )
                         .await;
                 }
+                // Ordered reads can be pinned on SQLite workers. Await their
+                // publication fence before entering the final synchronous swap.
+                let publication = self.caller_security_publication.write().await;
                 if let Err(error) = new_snapshot.runtime.activate_oauth() {
+                    drop(publication);
                     self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
                         .await;
                     let failure = ReloadFailure::new(
@@ -1446,7 +1450,7 @@ impl ReloadableState {
                 active
                     .runtime
                     .retire_superseded_import_dispatch(&new_snapshot.runtime);
-                let new_snapshot = self.publish_snapshot(new_snapshot);
+                let new_snapshot = self.publish_snapshot_locked(new_snapshot, publication);
                 new_snapshot.runtime.warn_aggregate_mcp_names();
                 self.active_lock_set
                     .store(Arc::clone(&new_snapshot.state_locks));

@@ -4015,3 +4015,277 @@ fn portal_and_administrator_keys_never_match_trusted_or_resolution_fingerprints(
         ));
     }
 }
+
+fn snapshot_limits() -> AccessKeySnapshotLimits {
+    AccessKeySnapshotLimits {
+        max_candidates: 20,
+        max_entries: 10,
+        max_bytes: 64 * 1024,
+        deadline: Instant::now() + StdDuration::from_secs(10),
+    }
+}
+
+fn export(
+    cut: AccessKeySnapshotCut,
+    covered: &[&str],
+    limits: AccessKeySnapshotLimits,
+) -> Result<Value, AccessKeySnapshotError> {
+    let requested = ["batch".into(), "inference".into(), "packages".into()];
+    let covered = covered
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let (bytes, count) = cut.export(&requested, &covered, limits)?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(count, value["entryCount"].as_u64().unwrap() as usize);
+    assert_eq!(count, value["entries"].as_array().unwrap().len());
+    Ok(value)
+}
+
+#[test]
+fn snapshot_pins_a_cut_across_connections_and_never_marks_keys_used() {
+    let (dir, store) = fixture();
+    let types = access_key_types();
+    let first = mint_admin(&store, "robot", &["inference", "batch"], HOUR).unwrap();
+    let second = mint_portal(
+        &store,
+        "usr-alice",
+        &session(&store, "usr-alice"),
+        &["packages"],
+        HOUR,
+    )
+    .unwrap();
+    let config = ManagedStoreConfig {
+        kind: "sqlite".into(),
+        path: dir.path().join("store.sqlite").display().to_string(),
+        auto_migrate: false,
+        require_registered_principal_for_invocation: false,
+    };
+    let other = ManagedStore::open(
+        &config,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Reload,
+    )
+    .unwrap();
+    other.configure_account_usernames(policy());
+    assert!(Arc::ptr_eq(&store.resolution_cuts, &other.resolution_cuts));
+    let point = |key: &str| {
+        other
+            .resolve_access_key_ordered(&hasher(), &types, &|_| None, key)
+            .unwrap()
+    };
+    let (before, unknown) = point(&generate_access_key());
+    assert!(!unknown.is_active());
+    assert_eq!(before.generation, 0);
+    let cut = store.begin_access_key_resolution_snapshot(&types).unwrap();
+    other
+        .revoke_access_key(&first.record.key_id, None, "admin")
+        .unwrap()
+        .unwrap();
+    let (after, withdrawn) = point(&first.key);
+    assert_eq!(after.stream_id, before.stream_id);
+    assert_eq!(after.generation, 1);
+    assert!(!withdrawn.is_active());
+    let old = export(cut, &["batch", "inference"], snapshot_limits()).unwrap();
+    assert_eq!(old["generation"], "1");
+    assert_eq!(old["streamId"], before.stream_id);
+    assert_eq!(old["entryCount"], 1);
+    assert_eq!(old["entries"][0]["answer"]["keyId"], first.record.key_id);
+    assert_eq!(
+        old["entries"][0]["answer"]["types"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        old["entries"][0]["cacheFingerprint"],
+        format!("sha256:{}", sha256_hex(first.key.as_bytes()))
+    );
+    let next = other.begin_access_key_resolution_snapshot(&types).unwrap();
+    let fresh = export(next, &["batch", "inference"], snapshot_limits()).unwrap();
+    assert_eq!(fresh["generation"], "2");
+    assert_eq!(fresh["entries"], json!([]));
+    let both = export(
+        store.begin_access_key_resolution_snapshot(&types).unwrap(),
+        &["packages"],
+        snapshot_limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        both["entries"][0]["cacheFingerprint"],
+        format!("sha256:{}", sha256_hex(second.key.as_bytes()))
+    );
+    assert_eq!(both["entries"][0]["answer"]["origin"], "portal");
+    assert_eq!(
+        store
+            .access_key(&second.record.key_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at,
+        None
+    );
+    assert_eq!(point(&second.key).0.generation, 3);
+    assert!(
+        store
+            .access_key(&second.record.key_id)
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_some()
+    );
+}
+
+#[test]
+fn snapshot_projects_eligible_types_and_refuses_oversized_complete_results() {
+    let (_dir, store) = fixture();
+    let key = mint_admin(&store, "robot", &["packages", "inference"], HOUR).unwrap();
+    let types = access_key_types();
+    let cut = || store.begin_access_key_resolution_snapshot(&types).unwrap();
+    let result = export(cut(), &["batch", "inference"], snapshot_limits()).unwrap();
+    let row = &result["entries"][0]["answer"];
+    let mut expected = serde_json::to_value(
+        store
+            .resolve_access_key(&hasher(), &types, &|_| None, &key.key)
+            .unwrap(),
+    )
+    .unwrap();
+    expected["types"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|t| t["name"] == "inference");
+    assert_eq!(*row, expected);
+    let too_small = [
+        AccessKeySnapshotLimits {
+            max_candidates: 0,
+            ..snapshot_limits()
+        },
+        AccessKeySnapshotLimits {
+            max_bytes: 180,
+            ..snapshot_limits()
+        },
+        AccessKeySnapshotLimits {
+            max_entries: 0,
+            ..snapshot_limits()
+        },
+        AccessKeySnapshotLimits {
+            deadline: Instant::now(),
+            ..snapshot_limits()
+        },
+    ];
+    for limits in too_small {
+        assert!(matches!(
+            export(cut(), &["inference"], limits),
+            Err(AccessKeySnapshotError::LimitExceeded)
+        ));
+    }
+    let conn = store.connection.lock().unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE access_keys SET cache_fingerprint=NULL WHERE key_id=?1",
+            [&key.record.key_id]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn snapshot_migration_preserves_point_resolution_and_only_qualifying_legacy_keys_block_export() {
+    let dir = temp();
+    let cfg = ManagedStoreConfig {
+        kind: "sqlite".into(),
+        path: dir.path().join("store.sqlite").display().to_string(),
+        auto_migrate: true,
+        require_registered_principal_for_invocation: false,
+    };
+    let through = MANAGED_STORE_MIGRATIONS
+        .iter()
+        .position(|m| m.version == MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
+        .unwrap();
+    let old = ManagedStore::open_with_catalog(
+        &cfg,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+        ManagedStoreMigrationCatalog {
+            migrations: &MANAGED_STORE_MIGRATIONS[..=through],
+        },
+    )
+    .unwrap();
+    principal(&old, "robot", "service_account", None);
+    let types = access_key_types();
+    old.set_principal_access_key_types_for_test("robot", &["batch", "inference"], &[], &types);
+    let raw = generate_access_key();
+    let id = "ak_legacy";
+    let name = account_usernames::name_of(&old.connection.lock().unwrap(), &policy(), "robot")
+        .unwrap()
+        .unwrap();
+    let now = normalized_timestamp(Utc::now() - Duration::minutes(1));
+    {
+        let conn = old.connection.lock().unwrap();
+        conn.execute("INSERT INTO access_keys (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by)
+            VALUES (?1, ?2, 'robot', 'test', 'administrator', ?3, ?4, 'admin')",
+            params![id, hasher().hash(&raw).unwrap(), name.incarnation, now]).unwrap();
+        conn.execute("INSERT INTO access_keys (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at, created_by, expires_at)
+            VALUES ('ak_expired', ?1, 'robot', 'test', 'administrator', ?2, ?3, 'admin', ?4)",
+            params![hasher().hash(&generate_access_key()).unwrap(), name.incarnation, normalized_timestamp(Utc::now() - Duration::hours(2)), now]).unwrap();
+        conn.execute(
+            "INSERT INTO access_key_type_links VALUES ('ak_expired','batch',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO access_key_type_links VALUES (?1,'inference',0)",
+            [id],
+        )
+        .unwrap();
+    }
+    drop(old);
+    let store = ManagedStore::open(
+        &cfg,
+        &test_execution_contexts(),
+        ManagedStoreOpenMode::Startup,
+    )
+    .unwrap();
+    assert!(
+        store
+            .resolve_access_key(&hasher(), &types, &|_| None, &raw)
+            .unwrap()
+            .is_active()
+    );
+    let snapshot = |scope| {
+        export(
+            store.begin_access_key_resolution_snapshot(&types).unwrap(),
+            &[scope],
+            snapshot_limits(),
+        )
+    };
+    assert!(matches!(
+        snapshot("inference"),
+        Err(AccessKeySnapshotError::Incomplete)
+    ));
+    assert_eq!(snapshot("batch").unwrap()["entryCount"], 0);
+    let new_key = mint_admin(&store, "robot", &["batch"], HOUR).unwrap();
+    assert_eq!(
+        snapshot("batch").unwrap()["entries"][0]["answer"]["keyId"],
+        new_key.record.key_id
+    );
+    store.set_principal_access_key_types_for_test("robot", &["batch"], &[], &types);
+    assert_eq!(snapshot("inference").unwrap()["entryCount"], 0);
+    store.set_principal_access_key_types_for_test("robot", &["batch", "inference"], &[], &types);
+    store.set_principal_enabled("robot", false).unwrap();
+    assert_eq!(snapshot("inference").unwrap()["entryCount"], 0);
+    store.set_principal_enabled("robot", true).unwrap();
+    store.revoke_access_key(id, None, "admin").unwrap().unwrap();
+    assert_eq!(snapshot("inference").unwrap()["entryCount"], 0);
+    assert!(
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE access_keys SET cache_fingerprint=zeroblob(32) WHERE key_id=?1",
+                [id]
+            )
+            .is_err()
+    );
+}

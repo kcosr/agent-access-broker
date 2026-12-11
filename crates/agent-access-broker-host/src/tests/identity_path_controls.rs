@@ -205,6 +205,7 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
             allowed_execution_contexts: None,
             allow_forwarded_identity: true,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );

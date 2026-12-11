@@ -1834,6 +1834,18 @@ with `auto_migrate = true` and check `agent-access admin store status` for
 database, configuration, keys and executable. See
 [application access storage](database.md#application-access).
 
+Back up before applying `044_access_key_snapshots` with `auto_migrate = true`. Existing access keys keep working on individual lookup. Before granting an export, account for any eligible older keys in that caller’s types. A 409 on export identifies an incomplete scope requiring retirement or reissuance. An older binary requires its matching pre-migration store and configuration. If restoring an older store loses export history, stop all serving instances, make a backup and reset the restored store’s export sequence before serving queries:
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE access_key_snapshot_sequence
+SET stream_id = lower(hex(randomblob(16))), generation = zeroblob(8)
+WHERE singleton = 1;
+COMMIT;
+```
+
+Verify one updated row. Have consuming resolvers retire the prior binding and establish a fresh online baseline. See [snapshot storage](database.md#schema-model).
+
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
 without another database migration. Older binaries cannot load any retained

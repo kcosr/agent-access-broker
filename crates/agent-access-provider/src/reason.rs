@@ -53,6 +53,9 @@ pub enum ReasonCode {
     ApplicationAccessNotFound,
     /// The trusted caller may not resolve access keys.
     BrokerCallerAccessKeyResolutionDenied,
+    BrokerCallerAccessKeySnapshotDenied,
+    SnapshotIncomplete,
+    SnapshotLimitExceeded,
     /// The trusted caller may not resolve identity-token fingerprints.
     BrokerCallerIdentityTokenResolutionDenied,
     /// A username is held by another principal, or changed since it was read.
@@ -204,6 +207,9 @@ impl ReasonCode {
             Self::ApplicationAuthorizationInvalid => "application_authorization_invalid",
             Self::ApplicationAccessDenied => "application_access_denied",
             Self::ApplicationAccessNotFound => "application_access_not_found",
+            Self::BrokerCallerAccessKeySnapshotDenied => "broker_caller_access_key_snapshot_denied",
+            Self::SnapshotIncomplete => "snapshot_incomplete",
+            Self::SnapshotLimitExceeded => "snapshot_limit_exceeded",
             Self::BrokerCallerAccessKeyResolutionDenied => {
                 "broker_caller_access_key_resolution_denied"
             }
@@ -381,6 +387,7 @@ impl ReasonCode {
             | Self::AuditRequestNotFound => 404,
             Self::ServiceActionDenied
             | Self::ApplicationAccessDenied
+            | Self::BrokerCallerAccessKeySnapshotDenied
             | Self::BrokerCallerAccessKeyResolutionDenied
             | Self::BrokerCallerIdentityTokenResolutionDenied
             | Self::BrokerAccountUsernameDenied
@@ -414,6 +421,7 @@ impl ReasonCode {
             | Self::GitCapabilityDenied => 403,
             Self::LocalPasswordNotEnabled
             | Self::IdentityBindingConflict
+            | Self::SnapshotIncomplete
             | Self::BrokerAccountUsernameConflict
             | Self::IdentityVersionConflict
             | Self::LocalPasswordAlreadyEnabled
@@ -449,6 +457,7 @@ impl ReasonCode {
             | Self::CredentialDecryptFailed
             | Self::CursorSigningUnavailable
             | Self::ManagedStoreUnavailable
+            | Self::SnapshotLimitExceeded
             | Self::BrokerAccessKeyAnswerTooLarge
             | Self::ManagedStoreMigrationRequired
             | Self::EncryptionKeyMissing
@@ -485,6 +494,9 @@ impl ReasonCode {
             Self::ApplicationAccessDenied,
             Self::ApplicationAccessNotFound,
             Self::BrokerCallerAccessKeyResolutionDenied,
+            Self::BrokerCallerAccessKeySnapshotDenied,
+            Self::SnapshotIncomplete,
+            Self::SnapshotLimitExceeded,
             Self::BrokerCallerIdentityTokenResolutionDenied,
             Self::BrokerAccountUsernameConflict,
             Self::BrokerAccountUsernameDenied,

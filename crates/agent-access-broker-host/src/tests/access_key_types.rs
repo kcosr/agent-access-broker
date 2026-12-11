@@ -53,6 +53,7 @@ async fn fixture() -> AuditFixture {
                 allowed_execution_contexts: None,
                 allow_forwarded_identity: false,
                 allow_access_key_resolution: true,
+                access_key_snapshot_types: Vec::new(),
                 allow_identity_token_resolution: false,
             },
         );

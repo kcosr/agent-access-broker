@@ -1661,6 +1661,7 @@ fn access_key_resolution_capability_and_limits_validate() {
             allowed_execution_contexts: None,
             allow_forwarded_identity: false,
             allow_access_key_resolution: true,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );
@@ -1683,6 +1684,27 @@ fn access_key_resolution_capability_and_limits_validate() {
             caller.username_namespace = Some("linux".into());
         },
         "identity.trusted_callers.proxy.allow_access_key_resolution requires credential_transport = \"caller_authorization\"",
+    );
+    invalid(
+        &|config| proxy(config).access_key_snapshot_types = vec!["missing".into()],
+        "access_key_snapshot_types contains an invalid or undefined type",
+    );
+    invalid(
+        &|config| proxy(config).access_key_snapshot_types = vec!["inference".into(); 2],
+        "access_key_snapshot_types contains a duplicate type",
+    );
+    invalid(
+        &|config| {
+            let caller = proxy(config);
+            caller.allow_access_key_resolution = false;
+            caller.access_key_snapshot_types = vec!["inference".into()];
+            config.broker_tokens = None;
+        },
+        "access_key_snapshot_types requires [broker_tokens]",
+    );
+    invalid(
+        &|config| config.limits.access_key_snapshots.max_bytes = 0,
+        "limits.access_key_snapshots.max_bytes must be non-zero",
     );
     // A caller is granted access key resolution only under managed identity
     // authority, with the store and token key the tokens need.
@@ -1804,6 +1826,7 @@ fn identity_token_resolution_and_username_prerequisites_are_independent_of_broke
             allowed_execution_contexts: None,
             allow_forwarded_identity: false,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: true,
         },
     );
@@ -9314,6 +9337,7 @@ execution_context = "default"
             TrustedCallerConfig {
                 allow_forwarded_identity: true,
                 allow_access_key_resolution: false,
+                access_key_snapshot_types: Vec::new(),
                 allow_identity_token_resolution: false,
                 ..direct.clone()
             },

@@ -92,6 +92,7 @@ async fn fixture_serving(configure: impl FnOnce(&mut BrokerConfig), served: Serv
             allowed_execution_contexts: None,
             allow_forwarded_identity: true,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );
@@ -599,12 +600,14 @@ async fn managed_identity_queued_rotation_rejects_retired_runtime_generation() {
     ));
     // Publish exactly while the mutation is queued, as a coordinated reload
     // does while it holds the same fence.
-    state.publish_snapshot(RuntimeSnapshot::new(
-        2,
-        "generation-two".into(),
-        f.runtime.clone(),
-        state_locks,
-    ));
+    state
+        .publish_snapshot(RuntimeSnapshot::new(
+            2,
+            "generation-two".into(),
+            f.runtime.clone(),
+            state_locks,
+        ))
+        .await;
     drop(guard);
     assert!(matches!(
         queued.await,
@@ -775,6 +778,7 @@ async fn trusted_caller_gateway_rejection_is_audited_and_rate_limited_without_ch
                 allowed_execution_contexts: None,
                 allow_forwarded_identity: true,
                 allow_access_key_resolution: false,
+                access_key_snapshot_types: Vec::new(),
                 allow_identity_token_resolution: false,
             },
         );

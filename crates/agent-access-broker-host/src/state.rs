@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock as StdRwLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
@@ -50,7 +50,7 @@ pub(crate) struct ReloadableState {
     pub(crate) active: ArcSwap<RuntimeSnapshot>,
     /// Serializes caller-security publication against final attested admission.
     /// Never hold this synchronous lock across an await.
-    caller_security_publication: StdRwLock<()>,
+    pub(crate) caller_security_publication: RwLock<()>,
     pub(crate) active_lock_set: ArcSwap<StateLockSet>,
     pub(crate) state_lock_history: Mutex<Vec<Weak<StateLockSet>>>,
     /// Shared so that a reload can hand its guard to the owner that finishes
@@ -64,6 +64,7 @@ pub(crate) struct ReloadableState {
     /// The access key resolution route's own concurrency pool and
     /// per-caller rate windows.
     pub(crate) access_key_resolution_ingress: Arc<IngressGuards>,
+    pub(crate) access_key_snapshot_ingress: Arc<IngressGuards>,
     /// Per-(principal, service) invocation windows; history survives reloads.
     pub(crate) shared_invocations: Arc<InvocationLimiter>,
     pub(crate) admission_owners: Arc<crate::admission::AdmissionRegistry>,
@@ -801,7 +802,7 @@ impl ReloadableState {
             backends,
             build_status: Arc::new(build_status),
             active: ArcSwap::from(Arc::clone(&snapshot)),
-            caller_security_publication: StdRwLock::new(()),
+            caller_security_publication: RwLock::new(()),
             active_lock_set: ArcSwap::from(Arc::clone(&snapshot.state_locks)),
             state_lock_history: Mutex::new(vec![Arc::downgrade(&snapshot.state_locks)]),
             policy_mutation_lock: Arc::new(TokioMutex::new(())),
@@ -810,6 +811,7 @@ impl ReloadableState {
             shared_ingress: Arc::new(IngressGuards::new()),
             service_detail_ingress: Arc::new(IngressGuards::new()),
             access_key_resolution_ingress: Arc::new(IngressGuards::new()),
+            access_key_snapshot_ingress: Arc::new(IngressGuards::new()),
             shared_invocations: Arc::new(InvocationLimiter::new(
                 snapshot
                     .runtime
@@ -986,8 +988,11 @@ impl ReloadableState {
     /// Publish the loaded caller contract and its process-local epoch together.
     /// Comparing loaded secrets, rather than secret references, prevents an ABA
     /// rotation from restoring an earlier session's authority.
-    pub(crate) fn publish_snapshot(&self, mut next: Arc<RuntimeSnapshot>) -> Arc<RuntimeSnapshot> {
-        let _publication = self.caller_security_publication.write().unwrap();
+    pub(crate) fn publish_snapshot_locked(
+        &self,
+        mut next: Arc<RuntimeSnapshot>,
+        _publication: tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> Arc<RuntimeSnapshot> {
         let previous = self.current();
         let changed =
             previous.runtime.caller_security_binding() != next.runtime.caller_security_binding();
@@ -1010,6 +1015,14 @@ impl ReloadableState {
         next
     }
 
+    #[cfg(test)]
+    pub(crate) async fn publish_snapshot(
+        &self,
+        next: Arc<RuntimeSnapshot>,
+    ) -> Arc<RuntimeSnapshot> {
+        self.publish_snapshot_locked(next, self.caller_security_publication.write().await)
+    }
+
     /// The caller check and authoritative store read share one publication
     /// fence. A successful closure is the attested identity admission point;
     /// an already admitted operation is independent of later reloads.
@@ -1019,15 +1032,22 @@ impl ReloadableState {
         stale: agent_access_core::IdentityFailure,
         check: impl FnOnce(&RuntimeSnapshot) -> Result<T, agent_access_core::IdentityFailure>,
     ) -> Result<T, agent_access_core::IdentityFailure> {
-        let _publication = self
-            .caller_security_publication
-            .read()
-            .map_err(|_| agent_access_core::IdentityFailure::Unavailable)?;
-        let current = self.current();
-        if current.caller_security_epoch != expected_epoch {
-            return Err(stale);
-        }
-        check(&current)
+        self.with_current_caller_security(|current| {
+            if current.caller_security_epoch != expected_epoch {
+                return Err(stale);
+            }
+            check(current)
+        })
+    }
+
+    /// Reauthenticate using the configuration whose publication is fenced while
+    /// the caller captures its SQLite view. Run blocking callbacks on a worker.
+    pub(crate) fn with_current_caller_security<T>(
+        &self,
+        check: impl FnOnce(&RuntimeSnapshot) -> Result<T, agent_access_core::IdentityFailure>,
+    ) -> Result<T, agent_access_core::IdentityFailure> {
+        let _publication = self.caller_security_publication.blocking_read();
+        check(&self.current())
     }
 
     /// The broker's effective node ID. Reload never changes it.
@@ -1135,10 +1155,11 @@ impl ReloadableState {
                 runtime,
                 ..(*snapshot).clone()
             };
+            let publication = state.caller_security_publication.write().await;
             snapshot
                 .runtime
                 .retire_superseded_import_dispatch(&next.runtime);
-            let next = state.publish_snapshot(Arc::new(next));
+            let next = state.publish_snapshot_locked(Arc::new(next), publication);
             next.runtime.warn_aggregate_mcp_names();
             Ok(result)
         })
