@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "scope": {
+    "types": [
+      "batch",
+      "interactive",
+      "preview"
+    ],
+    "origins": [
+      "portal",
+      "administrator"
+    ]
+  },
+  "coveredTypes": [
+    "batch",
+    "interactive"
+  ],
+  "streamId": "sample-1",
+  "generation": "42",
+  "asOf": "2026-12-10T12:00:00Z",
+  "complete": true,
+  "entryCount": 1,
+  "entries": [
+    {
+      "cacheFingerprint": "sha256:2829318734cad041e9b5899362037dafe197ca246066c4de9eeb5c47c4f4f772",
+      "answer": {
+        "active": true,
+        "subject": {
+          "kind": "user",
+          "id": "alice"
+        },
+        "usernameIncarnation": "n1-7b0c2f",
+        "groups": [
+          "platform"
+        ],
+        "types": [
+          {
+            "name": "preview",
+            "validUntil": "2026-12-11T12:00:00Z"
+          },
+          {
+            "name": "interactive",
+            "validUntil": "2026-12-11T12:00:00Z"
+          }
+        ],
+        "origin": "portal",
+        "application": null,
+        "keyId": "ak_01HZXK3Q8",
+        "expiresAt": "2026-12-11T12:00:00Z"
+      }
+    }
+  ]
+}
