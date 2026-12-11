@@ -447,7 +447,7 @@ function GrantsTab(props: TabProps) {
 function mappingErrorMessage(binding: ExternalGroupBinding, admin: boolean) {
   switch (binding.directoryError) {
     case "directory_unavailable": {
-      const retry = binding.status !== "active" ? "Refreshes resume when this mapping is enabled."
+      const retry = binding.status !== "active" ? "Refreshes resume when this link is enabled."
         : admin ? "It will retry automatically, or you can press Refresh now."
         : "It will retry automatically.";
       return `The last refresh could not reach Microsoft. ${retry}`;
@@ -530,11 +530,11 @@ function MicrosoftTab(props: TabProps) {
             setLive(null);
           })}>Refresh now</AdminButton>
         ) : null}>
-          {directory ? "The directory refresh updates membership for enabled mappings." : "Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants."}
+          {directory ? "The directory refresh updates membership for enabled group links." : "Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants."}
         </Banner>
         {group.autoEnrollNewMicrosoftUsers && rows.length > 0 ? (
           <Banner tone="warning" slim>
-            {directory ? "Automatic local enrollment is ignored while this group has a Microsoft mapping." : "Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership."}
+            {directory ? "Automatic local enrollment is ignored while this group is linked to Microsoft." : "Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership."}
           </Banner>
         ) : null}
       </div>}
@@ -627,7 +627,7 @@ function MicrosoftTab(props: TabProps) {
               ) : undefined
             }
             empty={
-              <EmptyState compact icon="link" title="No Microsoft group mappings">
+              <EmptyState compact icon="link" title={directory ? "No linked Microsoft groups" : "No Microsoft group mappings"}>
                 {admin ? directory ? "Pick a Microsoft security group to link." : "Create a mapping with a Microsoft group Object ID." : null}
               </EmptyState>
             }

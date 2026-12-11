@@ -226,17 +226,23 @@ export function PrincipalsPage() {
       {...tableProps}
     />
   ) : (
-    <DataTable
-      className="pt-principals-table"
-      label={KIND_LABEL[state.kind].plural}
-      rows={shownPrincipals}
-      rowId={(principal) => principal.principalId}
-      columns={state.kind === "service-accounts" ? SERVICE_ACCOUNT_COLUMNS : USER_COLUMNS}
-      rowHref={(principal) => list.itemHref(principal.principalId)}
-      onRowFollow={(principal) => list.open(principal.principalId, "replace")}
-      rowDim={(principal) => principal.status !== "active" && !principal.microsoftBlockedAt}
-      {...tableProps}
-    />
+    <>
+      {shownPrincipals.length > 0 && <p id="pt-principals-scroll-help" className="pt-principals-scroll-help wb-field-hint">Scroll horizontally to see all columns.</p>}
+      <div className="pt-principals-scroll" role="region" aria-label={`${KIND_LABEL[state.kind].plural} table`}
+        aria-describedby={shownPrincipals.length ? "pt-principals-scroll-help" : undefined} tabIndex={0}>
+      <DataTable
+          className="pt-principals-table"
+          label={KIND_LABEL[state.kind].plural}
+          rows={shownPrincipals}
+          rowId={(principal) => principal.principalId}
+          columns={state.kind === "service-accounts" ? SERVICE_ACCOUNT_COLUMNS : USER_COLUMNS}
+          rowHref={(principal) => list.itemHref(principal.principalId)}
+          onRowFollow={(principal) => list.open(principal.principalId, "replace")}
+          rowDim={(principal) => principal.status !== "active" && !principal.microsoftBlockedAt}
+          {...tableProps}
+        />
+      </div>
+    </>
   );
 
   return (

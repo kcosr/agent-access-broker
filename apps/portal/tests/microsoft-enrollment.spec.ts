@@ -370,6 +370,13 @@ test("directory profiles show their block and protect only the fields managed by
 
   model.principal.principalId = returnedId;
   model.principal.groups = ["platform-engineers", "data-analysts", "support"];
+  await page.route("**/v1/admin/principals", route => route.fulfill({json:{ok:true, result:[
+    model.principal,
+    {...model.principal, principalId:"independent", displayName:"Independent User", role:"admin", status:"active", microsoftBlockedAt:null,
+      signInMethods:{localPassword:"active",microsoft:"active"}},
+    {...model.principal, principalId:"pending", displayName:"Pending User", status:"active", microsoftBlockedAt:null,
+      microsoftEnrollment:reservation(), signInMethods:{localPassword:"absent",microsoft:"absent"}}
+  ]}}));
   await page.goto(assets.baseUrl + "/ui/admin/principals");
   const blocked = page.getByRole("row").filter({hasText: "Prepared locally"});
   await expect(blocked.getByText("Disabled", {exact: true})).toBeVisible();
@@ -388,6 +395,16 @@ test("directory profiles show their block and protect only the fields managed by
       }
       return true;
     })).toBe(true);
+    const scroller = page.getByRole("region",{name:"Users table"});
+    if (width === 1024) {
+      await expect(page.getByText("Scroll horizontally to see all columns.")).toBeVisible();
+      await expect(scroller.getByText("Awaiting first Microsoft sign-in",{exact:true})).toBeVisible();
+      await expect(scroller.getByText("Local password (independent)",{exact:true})).toBeVisible();
+      expect(await scroller.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+      await scroller.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      await expect(scroller.getByRole("columnheader",{name:"Updated"})).toBeInViewport({ratio:1});
+      await expect(scroller.getByRole("columnheader",{name:"Email"})).toBeInViewport({ratio:1});
+    }
     await expect(page.getByRole("columnheader", {name:"Groups",exact:true})).toBeInViewport({ratio:1});
   }
 });

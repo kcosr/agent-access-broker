@@ -201,7 +201,7 @@ for (const role of ["admin", "auditor"] as const) {
     await expect(mapping.getByText(/The last refresh could not reach Microsoft/)).toHaveText(role === "admin"
       ? "The last refresh could not reach Microsoft. It will retry automatically, or you can press Refresh now."
       : "The last refresh could not reach Microsoft. It will retry automatically.");
-    const banner = page.locator(".wb-banner").filter({hasText:"The directory refresh updates membership for enabled mappings."});
+    const banner = page.locator(".wb-banner").filter({hasText:"The directory refresh updates membership for enabled group links."});
     const table = page.getByRole("table", {name:"Microsoft group mappings"});
     for (const width of [1440, 1024]) {
       await page.setViewportSize({width,height:900});
@@ -291,7 +291,9 @@ test("the group list hides zero local members and live Microsoft membership belo
   });
   await expect(page.getByRole("table",{name:"Microsoft group mappings"})).toContainText("current");
   await live.click();
-  await expect(page.getByText("Current-only person")).toBeVisible();
+  const guest = page.getByRole("row").filter({hasText:"Current-only person"});
+  await expect(guest.getByText("Entra",{exact:true})).toBeVisible();
+  await expect(guest.getByText("No Broker account",{exact:true})).toBeVisible();
   await page.goBack();
   await expect(page.getByRole("table",{name:"Microsoft group mappings"})).toContainText("previous");
   await expect(page.getByText("Current-only person")).toHaveCount(0);
@@ -709,8 +711,9 @@ test("Microsoft group picker previews current membership and permits linking a g
     {objectId, displayName:"Finance",mappedGroupId:null},{objectId:"blocked",displayName:"Already mapped",mappedGroupId:"staff"},
   ]})}));
   let tooLarge = false;
+  let previewUnavailable = false;
   let singleMember = false;
-  await page.route(`**/microsoft/groups/${objectId}/members`, route => tooLarge
+  await page.route(`**/microsoft/groups/${objectId}/members`, route => previewUnavailable ? route.fulfill({status:503,json:{ok:false,reasonCode:"directory_unavailable"}}) : tooLarge
     ? route.fulfill({status:400,json:{ok:false,reasonCode:"directory_too_large",message:"too large"}})
     : singleMember ? route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:1,
         members:[{principalId:pendingId,objectId:"o0",displayName:"person-0",accountEnabled:true}]})})
@@ -775,9 +778,18 @@ test("Microsoft group picker previews current membership and permits linking a g
   await create.click();
   await expect(preview.getByText("1 member in Microsoft", {exact:true})).toBeVisible();
   await preview.getByRole("button",{name:"Back"}).click();
+  previewUnavailable=true;
+  await create.click();
+  const failed = preview.getByText("Microsoft could not return the member list. Choose Link group to continue without a preview.");
+  await expect(failed).toBeVisible();
+  await expect(preview.locator(".wb-tone-danger > svg")).toBeVisible();
+  await expect(preview.getByRole("button",{name:"Link group"})).toBeEnabled();
+  await preview.getByRole("button",{name:"Back"}).click();
+  previewUnavailable=false;
   tooLarge=true;
   await page.getByRole("button",{name:"Link group"}).click();
-  await expect(preview.getByText(/exceeds the 10,000-member limit/)).toBeVisible();
+  await expect(preview.locator(".wb-tone-info").getByText(/exceeds the 10,000-member limit/)).toBeVisible();
+  await expect(preview.locator(".wb-tone-info > svg")).toBeVisible();
   await preview.getByRole("button",{name:"Link group"}).click();
   await expect(preview.getByText("Link unavailable")).toBeVisible();
   await preview.getByRole("button",{name:"Link group"}).click();
@@ -910,7 +922,7 @@ test("disabled mappings explain their refresh errors without offering Refresh no
     agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members:[],policyReferenceSections:[]
   })}));
   const errors = [
-    ["directory_unavailable", "The last refresh could not reach Microsoft. Refreshes resume when this mapping is enabled."],
+    ["directory_unavailable", "The last refresh could not reach Microsoft. Refreshes resume when this link is enabled."],
     ["directory_object_not_found", "Microsoft could not find this group. Check its object ID."],
     ["directory_not_security_group", "Microsoft requires a security group. Check the group type."],
     ["directory_too_large", "The group exceeds 10,000 members. Link a smaller security group."],

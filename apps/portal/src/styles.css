@@ -828,20 +828,38 @@ body:has(.wb-modal .pt-directory-picker [aria-expanded="true"]) .wb-listbox:has(
   min-inline-size: 6.5rem;
 }
 .pt-microsoft-method {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
   gap: 8px;
 }
-.pt-microsoft-method > button {
-  margin-inline-start: auto;
+.pt-microsoft-method .wb-num {
+  overflow-wrap: anywhere;
 }
 .pt-confirm-principal-id::placeholder {
   font-family: var(--wb-font-sans);
 }
-@container wb-main (max-width: 940px) {
-  .pt-principals-table .pt-principal-id .wb-cell-hug {
-    max-inline-size: 14ch !important;
+/* Keep all desktop columns reachable when the sidebar leaves a narrow pane. */
+.pt-principals-scroll {
+  display: contents;
+}
+.pt-principals-scroll-help {
+  display: none;
+}
+@container wb-main (min-width: 701px) and (max-width: 940px) {
+  .pt-principals-scroll-help {
+    display: block;
+    margin-block: 0 6px;
+  }
+  .pt-principals-scroll {
+    display: block;
+    overflow-x: auto;
+  }
+  .pt-principals-table {
+    min-inline-size: 68rem;
+    margin-inline: 0;
+  }
+  .pt-principals-table .wb-cell-p4 {
+    display: table-cell;
   }
 }

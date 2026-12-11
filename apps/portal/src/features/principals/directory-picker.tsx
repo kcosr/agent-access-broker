@@ -1,12 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { brokerApi } from "../../api";
+import { ApiError, brokerApi } from "../../api";
 import { useSession } from "../../app/session";
 import { FormError } from "../../components/form";
 import { errorMessage, identityDisplayName } from "../../lib/helpers";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { DirectoryChoice, DirectoryMemberList, GroupMemberRecord, GroupRecord, PrincipalRecord } from "../../types";
-import { Badge, Button, Combobox, type ComboOption, DataTable, Modal, plural } from "../../workbench";
+import { Badge, Banner, Button, Combobox, type ComboOption, DataTable, Modal, plural } from "../../workbench";
 
 export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }: {
   kind: "users" | "groups";
@@ -86,7 +86,7 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
 }) {
   const { attempt } = useSession();
   const [list, setList] = useState<DirectoryMemberList | null>(null);
-  const [readError, setReadError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<"too-large" | "unavailable" | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -96,7 +96,9 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
     void attempt(session => brokerApi.directoryMembers(session, objectId, controller.signal)).then(
       result => { if (!controller.signal.aborted) setList(result); },
       failure => {
-        if (!controller.signal.aborted) setReadError(`${errorMessage(failure)} You can still link this group.`);
+        if (!controller.signal.aborted) setReadError(
+          failure instanceof ApiError && failure.reasonCode === "directory_too_large" ? "too-large" : "unavailable"
+        );
       },
     );
     return () => controller.abort();
@@ -115,7 +117,11 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
     {list ? <>
       <p className="pt-prose">{list.count} {plural(list.count, "member")} in Microsoft</p>
       <DirectoryMembersTable list={list} members={members} preview />
-    </> : readError ? <FormError error={readError} /> : <p role="status">Reading members from Microsoft…</p>}
+    </> : readError === "too-large" ? (
+      <Banner tone="info">This group exceeds the 10,000-member limit. You can link it without a preview.</Banner>
+    ) : readError ? (
+      <Banner tone="danger" live>Microsoft could not return the member list. Choose Link group to continue without a preview.</Banner>
+    ) : <p role="status">Reading members from Microsoft…</p>}
     <FormError error={saveError} />
   </Modal>;
 }
@@ -127,9 +133,9 @@ export function DirectoryMembersTable({ list, members, preview = false }: {
   const rows = list.members.map(member => {
     const membership = member.principalId ? memberships.get(member.principalId) : null;
     const local = membership?.source === "local" || membership?.source === "local_and_microsoft";
-    let source = member.principalId ? "Not in group" : "—";
+    let source = "Entra";
     if (local) source = "Both";
-    else if (preview || membership) source = "Entra";
+    else if (!preview && member.principalId && !membership) source = "Not in group";
     return {
       id: member.objectId, name: member.displayName, email: member.mail, principal: member.principalId,
       status: member.accountEnabled ? "Enabled" : "Disabled", source,
@@ -152,6 +158,6 @@ export function DirectoryMembersTable({ list, members, preview = false }: {
       {key:"principal",header:"Broker account",cell:row=>row.principal
         ? <span className="pt-directory-account-id wb-num" title={row.principal}>{row.principal}</span>
         : "No Broker account"},
-      {key:"source",header:"Membership",cell:row=>row.source === "Not in group" || row.source === "—" ? row.source : <Badge>{row.source}</Badge>},
+      {key:"source",header:"Membership",cell:row=>row.source === "Not in group" ? row.source : <Badge>{row.source}</Badge>},
     ]} />;
 }

@@ -72,7 +72,7 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       ) : null}
       {admin && directory?.enabled && directory.failingMappings > 0 ? (
         <Banner tone="warning" title="Microsoft directory refresh failed">
-          {directory.failingMappings} {directory.failingMappings === 1 ? "mapping needs" : "mappings need"} attention. See the Microsoft mappings tab on the affected groups.
+          {directory.failingMappings} {directory.failingMappings === 1 ? "group link needs" : "group links need"} attention. See the Microsoft mappings tab on the affected groups.
         </Banner>
       ) : null}
       {notice ? (
