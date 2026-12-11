@@ -1972,6 +1972,14 @@ Migration `045_microsoft_directory` preserves mappings and evidence. Back up
 before upgrading with `auto_migrate = true`. After startup, check
 `agent-access admin store status` for `045_microsoft_directory`. For rollback,
 restore the matching pre-045 database, configuration, keys and executable together.
+If the backup is at 044 and Broker served exports after it was taken, follow the
+044 procedure above to reset the export sequence and establish a fresh baseline
+with each consuming resolver before resuming queries.
+
+If a pre-release build recorded `044_microsoft_directory`, Broker refuses
+startup with “managed store schema is not supported by this broker” and leaves
+the database untouched. Restore the backup taken before that pre-release
+upgrade, then upgrade the restored store with this build.
 
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),

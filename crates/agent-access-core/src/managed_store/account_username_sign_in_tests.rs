@@ -431,6 +431,7 @@ fn assert_directory_snapshot_membership(
     check(cut(&on), true);
     check_point(&on, true);
     check(cut(off), false);
+    check_point(off, false);
     let before_removal = cut(&on);
     let binding = on.directory_mappings(Some("mapped"), true).unwrap().pop().unwrap();
     let stamp = normalized_timestamp(Utc::now() + Duration::seconds(1));
