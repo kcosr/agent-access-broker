@@ -725,7 +725,7 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
         ..(*original).clone()
     });
     snapshot.reconcile_microsoft_oidc_provider().unwrap();
-    let snapshot = state.publish_snapshot(snapshot);
+    let snapshot = state.publish_snapshot(snapshot).await;
     let store = snapshot.runtime.managed_store().unwrap();
     store
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
@@ -751,10 +751,17 @@ fn enable_directory(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
     let state = f.broker.state();
     state.directory_refresh.stop();
     let snapshot = state.current();
-    state.publish_snapshot(Arc::new(RuntimeSnapshot {
-        runtime: snapshot.runtime.clone().with_microsoft_directory_fixture(),
-        ..(*snapshot).clone()
-    }))
+    let publication = state
+        .caller_security_publication
+        .try_write()
+        .expect("idle directory fixture");
+    state.publish_snapshot_locked(
+        Arc::new(RuntimeSnapshot {
+            runtime: snapshot.runtime.clone().with_microsoft_directory_fixture(),
+            ..(*snapshot).clone()
+        }),
+        publication,
+    )
 }
 
 async fn pass(f: &OidcBrowserFixture) {
@@ -1248,10 +1255,12 @@ async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapsh
     f.provider.state.lock().unwrap().next_graph_gate = Some(gate.clone());
     queue(&f, 200, None, user());
     queue(&f, 404, None, resource_not_found());
-    let on = state.publish_snapshot(Arc::new(RuntimeSnapshot {
-        runtime: off.runtime.clone().with_microsoft_directory_fixture(),
-        ..(*off).clone()
-    }));
+    let on = state
+        .publish_snapshot(Arc::new(RuntimeSnapshot {
+            runtime: off.runtime.clone().with_microsoft_directory_fixture(),
+            ..(*off).clone()
+        }))
+        .await;
     state.directory_refresh.reloaded(&off, &on);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while f.provider.state.lock().unwrap().next_graph_gate.is_some() {
@@ -1263,7 +1272,7 @@ async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapsh
 
     // A same-provider publication does not reset the worker's interval. Only
     // repeating the interrupted pass on this snapshot can consume the second answer.
-    let next = state.publish_snapshot(Arc::new((*on).clone()));
+    let next = state.publish_snapshot(Arc::new((*on).clone())).await;
     state.directory_refresh.reloaded(&on, &next);
     // A listing fenced out by publication asks for an immediate repeat, without I/O.
     assert!(!crate::directory_refresh::refresh_accounts(&state, on).await);
