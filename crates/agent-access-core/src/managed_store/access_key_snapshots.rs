@@ -56,8 +56,10 @@ pub struct AccessKeySnapshotLimits {
 pub enum AccessKeySnapshotError {
     #[error("an eligible access key has no cache fingerprint")]
     Incomplete,
-    #[error("access key snapshot exceeded its resource limits")]
-    LimitExceeded,
+    #[error("access key snapshot exceeded its capacity limits")]
+    CapacityExceeded,
+    #[error("access key snapshot exceeded its execution deadline")]
+    DeadlineExceeded,
     #[error(transparent)]
     Store(#[from] ManagedStoreError),
 }
@@ -210,11 +212,11 @@ impl AccessKeySnapshotCut {
             let mut count = 0;
             while let Some(row) = rows.next().map_err(sql_unavailable)? {
                 if Instant::now() >= limits.deadline {
-                    return Err(AccessKeySnapshotError::LimitExceeded);
+                    return Err(AccessKeySnapshotError::DeadlineExceeded);
                 }
                 scanned += 1;
                 if scanned > limits.max_candidates {
-                    return Err(AccessKeySnapshotError::LimitExceeded);
+                    return Err(AccessKeySnapshotError::CapacityExceeded);
                 }
                 let mut record = token_from_row(row).map_err(sql_unavailable)??;
                 load_access_key_types(reader, &mut record)?;
@@ -240,11 +242,11 @@ impl AccessKeySnapshotCut {
                     return Err(AccessKeySnapshotError::Incomplete);
                 }
                 if count >= limits.max_entries {
-                    return Err(AccessKeySnapshotError::LimitExceeded);
+                    return Err(AccessKeySnapshotError::CapacityExceeded);
                 }
                 let answer = serde_json::value::to_raw_value(&answer).map_err(encoding_error)?;
                 if answer.get().len() > ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES {
-                    return Err(AccessKeySnapshotError::LimitExceeded);
+                    return Err(AccessKeySnapshotError::CapacityExceeded);
                 }
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -282,7 +284,7 @@ fn read_before<T>(
 ) -> Result<T, AccessKeySnapshotError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(AccessKeySnapshotError::LimitExceeded);
+        return Err(AccessKeySnapshotError::DeadlineExceeded);
     }
     reader
         .busy_timeout(MANAGED_STORE_BUSY_TIMEOUT.min(remaining))
@@ -290,11 +292,12 @@ fn read_before<T>(
     reader
         .progress_handler(1_000, Some(move || Instant::now() >= deadline))
         .map_err(sql_unavailable)?;
-    let result = read(reader);
-    if Instant::now() >= deadline {
-        return Err(AccessKeySnapshotError::LimitExceeded);
+    match read(reader) {
+        Ok(_) | Err(AccessKeySnapshotError::Store(_)) if Instant::now() >= deadline => {
+            Err(AccessKeySnapshotError::DeadlineExceeded)
+        }
+        result => result,
     }
-    result
 }
 
 fn encoding_error(_: serde_json::Error) -> ManagedStoreError {
@@ -303,7 +306,7 @@ fn encoding_error(_: serde_json::Error) -> ManagedStoreError {
 
 fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), AccessKeySnapshotError> {
     if output.len().saturating_add(bytes.len()) > limit {
-        return Err(AccessKeySnapshotError::LimitExceeded);
+        return Err(AccessKeySnapshotError::CapacityExceeded);
     }
     output.extend_from_slice(bytes);
     Ok(())
@@ -314,7 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sqlite_interrupt_during_snapshot_read_returns_limit_exceeded() {
+    fn sqlite_interrupt_during_snapshot_read_returns_deadline_exceeded() {
         let mut reader = Connection::open_in_memory().unwrap();
         let deadline = Instant::now() + StdDuration::from_millis(100);
         let mut interrupted = false;
@@ -340,6 +343,9 @@ mod tests {
             Err(sql_unavailable(err).into())
         });
         assert!(interrupted);
-        assert!(matches!(result, Err(AccessKeySnapshotError::LimitExceeded)));
+        assert!(matches!(
+            result,
+            Err(AccessKeySnapshotError::DeadlineExceeded)
+        ));
     }
 }

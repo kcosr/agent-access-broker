@@ -116,11 +116,11 @@ pub(super) async fn export(
                 deadline: deadline.min(started + Duration::from_millis(budgets.timeout_ms.into())),
             };
             if Instant::now() >= limits.deadline {
-                return Ok(Err(AccessKeySnapshotError::LimitExceeded));
+                return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
             }
             let cut = current.runtime.begin_access_key_resolution_snapshot();
             if Instant::now() >= limits.deadline {
-                return Ok(Err(AccessKeySnapshotError::LimitExceeded));
+                return Ok(Err(AccessKeySnapshotError::DeadlineExceeded));
             }
             Ok(cut
                 .map(|cut| {
@@ -155,28 +155,31 @@ pub(super) async fn export(
     let result = match tokio::time::timeout_at(deadline.into(), work).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => {
-            return resolution.unavailable(
+            return resolution.error(
                 ReasonCode::ManagedStoreUnavailable,
                 "access key snapshot worker is unavailable",
             );
         }
         Err(_) => Err(ExportFailure::Snapshot(
-            AccessKeySnapshotError::LimitExceeded,
+            AccessKeySnapshotError::DeadlineExceeded,
         )),
     };
     match result {
         Ok(body) => answer(body),
         Err(ExportFailure::Caller(failure)) => resolution.caller_failure(failure),
-        Err(ExportFailure::Snapshot(AccessKeySnapshotError::Incomplete)) => resolution.unavailable(
+        Err(ExportFailure::Snapshot(AccessKeySnapshotError::Incomplete)) => resolution.error(
             ReasonCode::SnapshotIncomplete,
             "an eligible access key lacks a cache fingerprint",
         ),
-        Err(ExportFailure::Snapshot(AccessKeySnapshotError::LimitExceeded)) => resolution
-            .unavailable(
-                ReasonCode::SnapshotLimitExceeded,
-                "access key snapshot exceeds its processing limits",
-            ),
-        Err(ExportFailure::Snapshot(AccessKeySnapshotError::Store(_))) => resolution.unavailable(
+        Err(ExportFailure::Snapshot(AccessKeySnapshotError::CapacityExceeded)) => resolution.error(
+            ReasonCode::SnapshotCapacityExceeded,
+            "the complete access key snapshot exceeds its configured capacity",
+        ),
+        Err(ExportFailure::Snapshot(AccessKeySnapshotError::DeadlineExceeded)) => resolution.error(
+            ReasonCode::SnapshotTimeout,
+            "access key snapshot exceeded its execution deadline",
+        ),
+        Err(ExportFailure::Snapshot(AccessKeySnapshotError::Store(_))) => resolution.error(
             ReasonCode::ManagedStoreUnavailable,
             "access key snapshot store is unavailable",
         ),

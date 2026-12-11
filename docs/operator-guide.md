@@ -1834,7 +1834,7 @@ with `auto_migrate = true` and check `agent-access admin store status` for
 database, configuration, keys and executable. See
 [application access storage](database.md#application-access).
 
-Back up before applying `044_access_key_snapshots` with `auto_migrate = true`. Existing access keys keep working on individual lookup. Before granting an export, account for any eligible older keys in that caller’s types. A 409 on export identifies an incomplete scope requiring retirement or reissuance. An older binary requires its matching pre-migration store and configuration. If restoring an older store loses export history, stop all serving instances, make a backup and reset the restored store’s export sequence before serving queries:
+Back up before applying `044_access_key_snapshots` with `auto_migrate = true`. Existing access keys keep working on individual lookup. Before granting an export, account for any eligible older keys in that caller’s types. An export returning 409 `snapshot_incomplete` identifies a scope containing an eligible key that requires retirement or reissuance. A 409 `snapshot_capacity_exceeded` means the complete export exceeds its configured capacity. Adjust the scope or the limits before retrying. An older binary requires its matching pre-migration store and configuration. If restoring an older store loses export history, stop all serving instances, make a backup and reset the restored store’s export sequence before serving queries:
 
 ```sql
 BEGIN IMMEDIATE;

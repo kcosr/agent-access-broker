@@ -55,7 +55,8 @@ pub enum ReasonCode {
     BrokerCallerAccessKeyResolutionDenied,
     BrokerCallerAccessKeySnapshotDenied,
     SnapshotIncomplete,
-    SnapshotLimitExceeded,
+    SnapshotCapacityExceeded,
+    SnapshotTimeout,
     /// The trusted caller may not resolve identity-token fingerprints.
     BrokerCallerIdentityTokenResolutionDenied,
     /// A username is held by another principal, or changed since it was read.
@@ -208,8 +209,9 @@ impl ReasonCode {
             Self::ApplicationAccessDenied => "application_access_denied",
             Self::ApplicationAccessNotFound => "application_access_not_found",
             Self::BrokerCallerAccessKeySnapshotDenied => "broker_caller_access_key_snapshot_denied",
+            Self::SnapshotCapacityExceeded => "snapshot_capacity_exceeded",
             Self::SnapshotIncomplete => "snapshot_incomplete",
-            Self::SnapshotLimitExceeded => "snapshot_limit_exceeded",
+            Self::SnapshotTimeout => "snapshot_timeout",
             Self::BrokerCallerAccessKeyResolutionDenied => {
                 "broker_caller_access_key_resolution_denied"
             }
@@ -421,6 +423,7 @@ impl ReasonCode {
             | Self::GitCapabilityDenied => 403,
             Self::LocalPasswordNotEnabled
             | Self::IdentityBindingConflict
+            | Self::SnapshotCapacityExceeded
             | Self::SnapshotIncomplete
             | Self::BrokerAccountUsernameConflict
             | Self::IdentityVersionConflict
@@ -457,7 +460,7 @@ impl ReasonCode {
             | Self::CredentialDecryptFailed
             | Self::CursorSigningUnavailable
             | Self::ManagedStoreUnavailable
-            | Self::SnapshotLimitExceeded
+            | Self::SnapshotTimeout
             | Self::BrokerAccessKeyAnswerTooLarge
             | Self::ManagedStoreMigrationRequired
             | Self::EncryptionKeyMissing
@@ -495,8 +498,9 @@ impl ReasonCode {
             Self::ApplicationAccessNotFound,
             Self::BrokerCallerAccessKeyResolutionDenied,
             Self::BrokerCallerAccessKeySnapshotDenied,
+            Self::SnapshotCapacityExceeded,
             Self::SnapshotIncomplete,
-            Self::SnapshotLimitExceeded,
+            Self::SnapshotTimeout,
             Self::BrokerCallerIdentityTokenResolutionDenied,
             Self::BrokerAccountUsernameConflict,
             Self::BrokerAccountUsernameDenied,

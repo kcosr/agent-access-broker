@@ -4168,17 +4168,21 @@ fn snapshot_projects_eligible_types_and_refuses_oversized_complete_results() {
             max_entries: 0,
             ..snapshot_limits()
         },
-        AccessKeySnapshotLimits {
-            deadline: Instant::now(),
-            ..snapshot_limits()
-        },
     ];
     for limits in too_small {
         assert!(matches!(
             export(cut(), &["inference"], limits),
-            Err(AccessKeySnapshotError::LimitExceeded)
+            Err(AccessKeySnapshotError::CapacityExceeded)
         ));
     }
+    let elapsed = AccessKeySnapshotLimits {
+        deadline: Instant::now(),
+        ..snapshot_limits()
+    };
+    assert!(matches!(
+        export(cut(), &["inference"], elapsed),
+        Err(AccessKeySnapshotError::DeadlineExceeded)
+    ));
     let conn = store.connection.lock().unwrap();
     assert!(
         conn.execute(

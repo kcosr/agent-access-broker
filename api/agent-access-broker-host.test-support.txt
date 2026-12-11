@@ -1110,8 +1110,9 @@ pub mod agent_access_core::managed_store
 pub mod agent_access_core::managed_store::access_keys
 pub mod agent_access_core::managed_store::access_keys::snapshots
 pub enum agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::CapacityExceeded
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::DeadlineExceeded
 pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Incomplete
-pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::LimitExceeded
 pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Store(agent_access_core::managed_store::ManagedStoreError)
 impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
 pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::from(agent_access_core::managed_store::ManagedStoreError) -> Self

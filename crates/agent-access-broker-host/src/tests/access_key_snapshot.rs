@@ -350,8 +350,39 @@ async fn snapshot_scope_shape_and_resource_limits_are_enforced_without_partial_r
     let (status, bytes) = resolver
         .send(snapshot_request(&caller, scope(&["inference"])))
         .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let failure: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(failure["reasonCode"], "snapshot_capacity_exceeded");
+    assert!(failure.get("entries").is_none());
+}
+
+#[tokio::test]
+async fn snapshot_deadline_is_unavailable_while_waiting_for_publication() {
+    let resolver = resolver_configured(test_limits(), |config| {
+        config.limits.access_key_snapshots.timeout_ms = 25;
+        config
+            .identity
+            .trusted_callers
+            .get_mut("proxy")
+            .unwrap()
+            .access_key_snapshot_types = vec!["inference".into()];
+    })
+    .await;
+    let publication = resolver
+        .fixture
+        .state
+        .caller_security_publication
+        .write()
+        .await;
+    let (status, bytes) = resolver
+        .send(snapshot_request(
+            &[(CALLER_HEADER, RESOLVER)],
+            scope(&["inference"]),
+        ))
+        .await;
+    drop(publication);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let failure: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(failure["reasonCode"], "snapshot_limit_exceeded");
+    assert_eq!(failure["reasonCode"], "snapshot_timeout");
     assert!(failure.get("entries").is_none());
 }

@@ -342,7 +342,7 @@ impl Resolution {
         ))
     }
 
-    fn unavailable(&self, reason: ReasonCode, message: &str) -> Response {
+    fn error(&self, reason: ReasonCode, message: &str) -> Response {
         self.failed(ProviderError::error(reason, message))
     }
 
@@ -779,7 +779,7 @@ pub(crate) async fn resolve(
         Err(
             ManagedStoreError::EncryptionKeyMissing(_) | ManagedStoreError::EncryptionKeyInvalid(_),
         ) => {
-            return resolution.unavailable(
+            return resolution.error(
                 ReasonCode::EncryptionKeyMissing,
                 "broker token hash key is unavailable",
             );
@@ -792,7 +792,7 @@ pub(crate) async fn resolve(
                 error = %error,
                 "access key resolution store lookup failed"
             );
-            return resolution.unavailable(
+            return resolution.error(
                 ReasonCode::ManagedStoreUnavailable,
                 "managed store is unavailable",
             );
@@ -810,7 +810,7 @@ pub(crate) async fn resolve(
         Ok(body) => ordered_answer(body, stamp),
         // No part of an answer that does not fit is given. The largest
         // supported active or inactive answer fits within this bound.
-        Err(_) => resolution.unavailable(
+        Err(_) => resolution.error(
             ReasonCode::BrokerAccessKeyAnswerTooLarge,
             "the resolution answer exceeds its size limit",
         ),
