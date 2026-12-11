@@ -111,12 +111,6 @@ state and open authorizations. It also creates
 [application access storage](#application-access) and the
 [upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
 
-Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
-Existing evidence defaults to `groups_received = 1`. The directory fields begin
-inactive. Each verified attachment samples the Microsoft login method’s creation time
-under the mutation lock. Reactivating a disabled method records a new creation time
-so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
-
 Migration `043_application_client_ids` renames the grant's client binding
 column to `client_id` and removes four unused columns from the application
 grants, codes and pending requests. Existing client bindings, refresh
@@ -124,6 +118,12 @@ state, codes and requests are preserved. Older binaries reject the newer
 ledger. See [upgrade and rollback](operator-guide.md#upgrade-and-rollback).
 
 Migration `044_access_key_snapshots` records an immutable SHA-256 cache fingerprint at portal and administrator issuance, and initializes the durable export stream and generation. Existing rows retain their ordinary lookup HMAC and a NULL export fingerprint. Application forwarded identity uses its existing separate field. A qualifying legacy row needs reissuance or retirement before its scope can be exported completely. See [access-key resolution snapshots](http-api.md#access-key-resolution-snapshots).
+
+Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
+Existing evidence defaults to `groups_received = 1`. The directory fields begin
+inactive. Each verified attachment samples the Microsoft login method’s creation time
+under the mutation lock. Reactivating a disabled method records a new creation time
+so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline

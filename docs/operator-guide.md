@@ -1948,10 +1948,6 @@ refresh on the isolated restored copy. For rollback, restore the pre-042
 database with its matching executable, configuration and keys. See
 [application access storage](database.md#application-access).
 
-Migration `045_microsoft_directory` preserves mappings and evidence. Back up
-before upgrading with `auto_migrate = true`. For rollback, restore the matching
-pre-045 database, configuration, keys and executable together.
-
 Migration `043_application_client_ids` preserves existing sign-ins,
 credentials and pending authorizations. It renames the grant's client
 binding to `client_id` and removes unused columns. Back up before startup
@@ -1971,6 +1967,11 @@ COMMIT;
 ```
 
 Verify one updated row. Have consuming resolvers retire the prior binding and establish a fresh online baseline. See [snapshot storage](database.md#schema-model).
+
+Migration `045_microsoft_directory` preserves mappings and evidence. Back up
+before upgrading with `auto_migrate = true`. After startup, check
+`agent-access admin store status` for `045_microsoft_directory`. For rollback,
+restore the matching pre-045 database, configuration, keys and executable together.
 
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),

@@ -1932,13 +1932,18 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
     drop(fixture.app);
     fixture.broker.stop().await;
     config.audit = None;
-    for upgrade in [false, true] {
+    for previous in [
+        None,
+        Some("043_application_client_ids"),
+        Some("044_access_key_snapshots"),
+    ] {
         let store = config.managed_store.as_mut().unwrap();
         store.path = temp_path("directory-config-store").display().to_string();
-        if upgrade {
-            ManagedStore::create_schema_043_fixture(
+        if let Some(previous) = previous {
+            ManagedStore::create_directory_upgrade_fixture(
                 store,
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+                previous,
             )
             .unwrap();
             let db = rusqlite::Connection::open(&store.path).unwrap();
@@ -1947,7 +1952,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                     r.get(0)
                 })
                 .unwrap();
-            assert!(version.starts_with("043_"), "{version}");
+            assert_eq!(version, previous);
             let state = fixture.store.oidc_provider_state().unwrap().unwrap();
             db.execute("INSERT INTO oidc_provider_state
                         (provider_id,tenant_id,client_id,enabled,config_generation,config_fingerprint,external_membership_ttl_s,updated_at)
@@ -2029,6 +2034,10 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
             .unwrap()
         };
         assert!(marker() && store.microsoft_directory_enabled());
+        assert_eq!(
+            store.status().unwrap().schema_version,
+            "045_microsoft_directory"
+        );
         // The operator's local recovery account permits reload of the fresh store.
         store
             .create_or_update_principal(
@@ -2046,7 +2055,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
             .unwrap();
-        if upgrade {
+        if previous.is_some() {
             let rows: Vec<String> = db
                 .prepare("SELECT login_method_id FROM external_principal_groups")
                 .unwrap()

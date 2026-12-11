@@ -912,16 +912,17 @@ impl ManagedStore {
 
     /// Create an authentic pre-directory database for Broker startup and reload tests.
     #[cfg(feature = "test-support")]
-    pub fn create_schema_043_fixture(
+    pub fn create_directory_upgrade_fixture(
         config: &ManagedStoreConfig,
         registry: &ConfiguredExecutionContexts,
+        previous_version: &str,
     ) -> Result<(), ManagedStoreError> {
-        let through_043 = MANAGED_STORE_MIGRATIONS
+        let through = MANAGED_STORE_MIGRATIONS
             .iter()
-            .position(|m| m.version == MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
-            .expect("043 migration");
+            .position(|m| m.version == previous_version)
+            .expect("fixture migration exists");
         let catalog = ManagedStoreMigrationCatalog {
-            migrations: &MANAGED_STORE_MIGRATIONS[..=through_043],
+            migrations: &MANAGED_STORE_MIGRATIONS[..=through],
         };
         Self::open_with_catalog(config, registry, ManagedStoreOpenMode::Startup, catalog).map(drop)
     }
