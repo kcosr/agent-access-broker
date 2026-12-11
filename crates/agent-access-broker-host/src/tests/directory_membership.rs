@@ -618,7 +618,7 @@ async fn microsoft_directory_superseded_snapshot_cannot_commit_its_mapping_reads
     let pass = crate::directory_refresh::read_mappings(&state, &snapshot, None, None)
         .await
         .unwrap();
-    state.publish_snapshot(Arc::new((*snapshot).clone()));
+    state.publish_snapshot(Arc::new((*snapshot).clone())).await;
     assert!(matches!(
         crate::directory_refresh::apply_mappings(&state, &snapshot, pass, "test".into()).await,
         Err(agent_access_core::ManagedStoreError::VersionConflict)
