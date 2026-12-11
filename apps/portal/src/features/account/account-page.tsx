@@ -72,7 +72,7 @@ export function AccountPage() {
                 { label: "Principal", value: <span className="wb-num">{session.principal}</span> },
                 session.email ? { label: "Email", value: session.email } : null,
                 { label: "Groups", value: session.groups?.length ? session.groups.join(", ") : <span className="wb-muted">None</span> },
-                microsoftGroups ? { label: "Microsoft groups", value: <StateCell label={microsoftGroups.text} tone={microsoftGroups.tone} /> } : null,
+                microsoftGroups ? { label: "Microsoft groups", value: membership?.directory ? microsoftGroups.text : <StateCell label={microsoftGroups.text} tone={microsoftGroups.tone} /> } : null,
                 { label: "Role", value: session.role ? ROLE_LABELS[session.role] : "" },
                 { label: "Sign-in", value: session.loginMethod ? (LOGIN_METHOD_LABELS[session.loginMethod] ?? session.loginMethod) : "Browser session" },
                 session.signInMethods ? { label: "Sign-in methods", value: <SignInMethodBadges methods={session.signInMethods} /> } : null,

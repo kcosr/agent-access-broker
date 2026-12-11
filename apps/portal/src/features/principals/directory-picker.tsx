@@ -1,10 +1,12 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, brokerApi } from "../../api";
+import { brokerApi } from "../../api";
 import { useSession } from "../../app/session";
 import { FormError } from "../../components/form";
-import { errorMessage } from "../../lib/helpers";
-import type { DirectoryChoice, DirectoryMemberList, GroupMemberRecord } from "../../types";
-import { Badge, Button, Combobox, type ComboOption, DataTable, Modal } from "../../workbench";
+import { errorMessage, identityDisplayName } from "../../lib/helpers";
+import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
+import type { DirectoryChoice, DirectoryMemberList, GroupMemberRecord, GroupRecord, PrincipalRecord } from "../../types";
+import { Badge, Button, Combobox, type ComboOption, DataTable, Modal, plural } from "../../workbench";
 
 export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }: {
   kind: "users" | "groups";
@@ -13,20 +15,46 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
   disabled?: boolean;
   allowOwner?: string;
 }) {
-  const { attempt } = useSession();
+  const { session, attempt } = useSession();
+  const viewer = viewerKey(session);
+  const cache = useQueryClient();
   const choices = useRef(new Map<string, DirectoryChoice>());
   const [picked, setPicked] = useState<DirectoryChoice | null>(null);
   const loadOptions = useCallback(async (query: string, signal: AbortSignal) => {
     try {
       const { results } = await attempt(session => brokerApi.directorySearch(session, kind, query, signal));
       if (signal.aborted) return [];
-      choices.current = new Map(results.map(row => [row.objectId, row]));
-      const options: ComboOption[] = results.map(row => {
+      const principals = cache.getQueryData<PrincipalRecord[]>(portalQueryKeys.adminPrincipals(viewer));
+      const groups = cache.getQueryData<GroupRecord[]>(portalQueryKeys.adminGroups(viewer));
+      const options: ComboOption[] = await Promise.all(results.map(async row => {
         const owner = row.linkedPrincipalId ?? row.mappedGroupId;
-        return { value: row.objectId, label: row.displayName,
-          description: owner ? `Already linked to ${owner}` : row.mail ?? row.userPrincipalName ?? row.objectId,
-          disabled: Boolean(owner && owner !== allowOwner) };
-      });
+        let ownerName = owner;
+        if (row.linkedPrincipalId) {
+          const id = row.linkedPrincipalId;
+          ownerName = identityDisplayName(principals?.find(p => p.principalId === id)?.displayName);
+          if (!ownerName) {
+            const detail = await cache.fetchQuery({
+              queryKey: portalQueryKeys.adminPrincipal(viewer, id),
+              queryFn: () => attempt(current => brokerApi.adminPrincipal(current, id)),
+              staleTime: 60_000,
+              retry: false,
+            }).catch(() => null);
+            ownerName = identityDisplayName(detail?.displayName) || detail?.accountUsername?.name?.accountUsername || id;
+          }
+        } else if (row.mappedGroupId) {
+          ownerName = identityDisplayName(groups?.find(g => g.groupId === row.mappedGroupId)?.displayName) || row.mappedGroupId;
+        }
+        const linked = ownerName ? `Already linked to ${ownerName}` : "";
+        const identity = row.mail || row.userPrincipalName || row.objectId;
+        return {
+          value: row.objectId,
+          label: kind === "groups" && linked ? `${row.displayName} · ${linked}` : row.displayName,
+          description: kind === "users" && linked ? `${identity} · ${linked}` : identity,
+          disabled: Boolean(owner && owner !== allowOwner),
+        };
+      }));
+      if (signal.aborted) return [];
+      choices.current = new Map(results.map(row => [row.objectId, row]));
       if (results.length === 20) {
         options.push({ value: "more-results", label: "Showing 20 results. Type more to narrow the search.", disabled: true });
       }
@@ -35,9 +63,9 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
       if (signal.aborted) return [];
       return [{ value: "search-failed", label: "Could not search the Microsoft directory. Try again.", icon: "alert-circle", disabled: true } satisfies ComboOption];
     }
-  }, [attempt, kind, allowOwner]);
+  }, [attempt, cache, viewer, kind, allowOwner]);
   const detail = picked?.objectId === value ? picked.mail || picked.userPrincipalName || picked.objectId : null;
-  return <div className="min-w-0">
+  return <div className="pt-directory-picker min-w-0">
     <Combobox aria-label={kind === "users" ? "Microsoft user" : "Microsoft security group"}
       placeholder={kind === "users" ? "Search Microsoft users…" : "Search Microsoft security groups…"}
       value={value || null} onChange={id => {
@@ -68,55 +96,62 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
     void attempt(session => brokerApi.directoryMembers(session, objectId, controller.signal)).then(
       result => { if (!controller.signal.aborted) setList(result); },
       failure => {
-        if (!controller.signal.aborted) setReadError(failure instanceof ApiError && failure.reasonCode === "directory_too_large"
-          ? "This group exceeds the 10,000-member limit. You can still link it."
-          : `Could not preview members. You can still link this group. ${errorMessage(failure)}`);
+        if (!controller.signal.aborted) setReadError(`${errorMessage(failure)} You can still link this group.`);
       },
     );
     return () => controller.abort();
   }, [attempt, objectId]);
-  const localMembers = new Map(members
-    .filter(member => member.membership?.source === "local" || member.membership?.source === "local_and_microsoft")
-    .map(member => [member.principalId, member]));
-  const directoryMembers = list?.members ?? [];
-  const listed = new Set(directoryMembers.map(member => member.principalId));
-  const preview = directoryMembers.map(member => {
-    const alsoLocal = member.principalId && localMembers.has(member.principalId);
-    return {
-      id: member.objectId, name: member.displayName, email: member.mail,
-      principal: member.principalId ?? "No Broker account", status: member.accountEnabled ? "Enabled" : "Disabled",
-      source: alsoLocal ? "Both" : "Entra",
-    };
-  });
-  for (const member of localMembers.values()) {
-    if (listed.has(member.principalId)) continue;
-    preview.push({
-      id: `local:${member.principalId}`, name: member.displayName || member.principalId, email: member.email ?? null,
-      principal: member.principalId, status: "—", source: "Local",
-    });
-  }
   async function save() {
     if (saving || (!list && !readError)) return;
     setSaveError(null);
     setSaving(true);
     try { await onConfirm(); } catch (failure) { setSaveError(errorMessage(failure)); setSaving(false); }
   }
-  return <Modal open title="Confirm Microsoft group" description={name} size="lg" className="pt-directory-confirm" dismissible={!saving} onClose={onClose}
+  return <Modal open title="Confirm group link" description={name} size="lg" className="pt-directory-confirm" dismissible={!saving} onClose={onClose}
     onSubmit={() => void save()} footer={<>
       <Button onClick={onClose} disabled={saving}>Back</Button>
       <Button type="submit" variant="primary" disabled={!list && !readError} pending={saving}>Link group</Button>
     </>}>
     {list ? <>
-      <p className="pt-prose">{list.count} members in Microsoft</p>
-      <DataTable label="Microsoft group preview" rows={preview} rowId={row => row.id}
-        columns={[
-          {key:"person",header:"Name",wrap:true,grow:1,cell:row=>row.name},
-          {key:"mail",header:"Email",wrap:true,grow:2,cell:row=>row.email},
-          {key:"status",header:"Microsoft account",cell:row=>row.status},
-          {key:"principal",header:"Broker account",wrap:true,cell:row=>row.principal},
-          {key:"source",header:"Membership",cell:row=><Badge>{row.source}</Badge>},
-        ]} />
-    </> : readError ? <p className="pt-prose">{readError}</p> : <p role="status">Reading members from Microsoft…</p>}
+      <p className="pt-prose">{list.count} {plural(list.count, "member")} in Microsoft</p>
+      <DirectoryMembersTable list={list} members={members} preview />
+    </> : readError ? <FormError error={readError} /> : <p role="status">Reading members from Microsoft…</p>}
     <FormError error={saveError} />
   </Modal>;
+}
+
+export function DirectoryMembersTable({ list, members, preview = false }: {
+  list: DirectoryMemberList; members: GroupMemberRecord[]; preview?: boolean;
+}) {
+  const memberships = new Map(members.map(member => [member.principalId, member.membership]));
+  const rows = list.members.map(member => {
+    const membership = member.principalId ? memberships.get(member.principalId) : null;
+    const local = membership?.source === "local" || membership?.source === "local_and_microsoft";
+    let source = member.principalId ? "Not in group" : "—";
+    if (local) source = "Both";
+    else if (preview || membership) source = "Entra";
+    return {
+      id: member.objectId, name: member.displayName, email: member.mail, principal: member.principalId,
+      status: member.accountEnabled ? "Enabled" : "Disabled", source,
+    };
+  });
+  if (preview) {
+    const listed = new Set(rows.map(row => row.principal));
+    for (const member of members) {
+      const source = member.membership?.source;
+      if (listed.has(member.principalId) || (source !== "local" && source !== "local_and_microsoft")) continue;
+      rows.push({ id: `local:${member.principalId}`, name: member.displayName || member.principalId, email: member.email ?? null,
+        principal: member.principalId, status: "—", source: "Local" });
+    }
+  }
+  return <DataTable label={preview ? "Microsoft group preview" : "Members in Microsoft"} rows={rows} rowId={row => row.id}
+    columns={[
+      {key:"name",header:"Name",wrap:true,grow:1,cell:row=>row.name},
+      {key:"email",header:"Email",wrap:true,grow:2,cell:row=>row.email},
+      {key:"status",header:"Microsoft account",cell:row=>row.status === "Disabled" ? <Badge tone="danger">Disabled</Badge> : row.status},
+      {key:"principal",header:"Broker account",cell:row=>row.principal
+        ? <span className="pt-directory-account-id wb-num" title={row.principal}>{row.principal}</span>
+        : "No Broker account"},
+      {key:"source",header:"Membership",cell:row=>row.source === "Not in group" || row.source === "—" ? row.source : <Badge>{row.source}</Badge>},
+    ]} />;
 }

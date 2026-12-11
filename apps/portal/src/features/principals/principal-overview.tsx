@@ -454,7 +454,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
           )
         }
       >
-        <Badge tone={localPassword?.status === "active" ? "success" : "neutral"}>{localPassword ? localPassword.status : "not configured"}</Badge>
+        <Badge tone={localPassword?.status === "active" ? "success" : "neutral"}>{localPassword ? localPassword.status.charAt(0).toUpperCase() + localPassword.status.slice(1) : "Not configured"}</Badge>
         {localPassword?.locked && localPassword.lockedUntil ? (
           <span className="wb-small">
             Some sources locked until <Time value={localPassword.lockedUntil} format="datetime" />
@@ -470,32 +470,25 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
       </SettingsRow>
       <SettingsRow label="Microsoft" group={directoryOn} alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>{enrollment ? "Awaiting first Microsoft sign-in" : microsoft?.status ?? "not linked"}</Badge>
-            {microsoft?.oidc ? (
-              <>
-                <span className="wb-small">
-                  tenant <span className="wb-num">{microsoft.oidc.tenantId}</span>
+          <div className="pt-microsoft-method">
+            <div className="grid justify-items-start gap-1">
+              {principal.microsoftBlockedAt && microsoft ? <Badge tone="danger">Blocked</Badge> :
+                <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>
+                  {enrollment ? "Awaiting first Microsoft sign-in" : microsoft ? microsoft.status.charAt(0).toUpperCase() + microsoft.status.slice(1) : "Not linked"}
+                </Badge>}
+              {microsoft?.oidc && <div className="grid gap-1 wb-small">
+                <span>Tenant <span className="wb-num">{microsoft.oidc.tenantId}</span></span>
+                <span>Object ID <span className="wb-num">{microsoft.oidc.userObjectId}</span>{" "}
+                  <IconButton size="sm" icon="copy" label="Copy Microsoft user Object ID"
+                    onClick={() => void navigator.clipboard.writeText(microsoft.oidc!.userObjectId).then(() => toast("Object ID copied"))} />
                 </span>
-                <span className="wb-small">
-                  object <span className="wb-num">{microsoft.oidc.userObjectId}</span>
-                </span>
-                <IconButton
-                  size="sm"
-                  icon="copy"
-                  label="Copy Microsoft user Object ID"
-                  onClick={() => void navigator.clipboard.writeText(microsoft.oidc!.userObjectId).then(() => toast("Object ID copied"))}
-                />
-              </>
-            ) : null}
-            {control === "unlink" ? (
-              <>
-                <span className="wb-spacer" />
-                <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => principals.confirmUnlinkMicrosoft(principal.principalId)}>
-                  Unlink Microsoft login
-                </AdminButton>
-              </>
-            ) : null}
+              </div>}
+            </div>
+            {control === "unlink" && (
+              <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => principals.confirmUnlinkMicrosoft(principal.principalId)}>
+                Unlink Microsoft sign-in
+              </AdminButton>
+            )}
           </div>
           {renewal ? <StateCell label={renewal.text} tone={renewal.tone} /> : null}
           {!microsoft && principal.kind === "user" ? <MicrosoftEnrollmentControls principal={principal} /> : null}
@@ -525,11 +518,11 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                   {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
                 </Field>
                 <Field label="Confirm Principal ID">
-                  <Input mono placeholder="Type the principal ID" value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
+                  <Input mono className="pt-confirm-principal-id" placeholder="Type the principal ID" value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
                 </Field>
               </div>
               <Checkbox
-                label={<>I understand this Microsoft account will be able to authenticate as {principal.principalId}.</>}
+                label={<>Allow this Microsoft account to sign in as {principal.principalId}.</>}
                 checked={acknowledged}
                 onChange={(event) => setAcknowledged(event.target.checked)}
                 disabled={!groupWritesEnabled}
@@ -537,7 +530,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
               <FormError error={linkError} />
               <div>
                 <AdminButton type="submit" disabled={!canLink} pending={linking}>
-                  Link Microsoft login
+                  Link Microsoft sign-in
                 </AdminButton>
               </div>
             </AdminForm>

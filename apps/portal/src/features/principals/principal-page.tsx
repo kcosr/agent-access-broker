@@ -165,7 +165,9 @@ function PrincipalFrame({
           <Badge tone={active ? "success" : "muted"} variant="dot">
             {principal.status}
           </Badge>
-          {principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null}
+          {principal.microsoftBlockedAt ? <span className="inline-flex flex-wrap items-center gap-2"><Badge tone="danger">Blocked by Microsoft</Badge>
+            {blocked && <span className="wb-field-hint">The block lifts when Microsoft confirms this account is enabled.</span>}
+          </span> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           <span className="wb-num">{principal.principalId}</span>
           {principal.email ? (
@@ -178,7 +180,7 @@ function PrincipalFrame({
       }
       actions={
         <>
-          {blocked ? <span className="self-center">Microsoft’s block lifts when Entra enables the account.</span> : <AdminButton
+          {!blocked && <AdminButton
             variant={active ? "danger-ghost" : "default"}
             icon={active ? "pause" : "play"}
             disabled={self && active}

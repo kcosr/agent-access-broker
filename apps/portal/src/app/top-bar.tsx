@@ -68,11 +68,11 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       narrowNav={<PortalNarrowNav nav={nav} />}
     >
       {!nav.locked && systemAttention ? (
-        <Banner tone="warning" title="This system needs attention. Please report it to an operator with audit access." />
+        <Banner tone="warning"><strong>This system needs attention.</strong>{" "}Please report it to an operator with audit access.</Banner>
       ) : null}
       {admin && directory?.enabled && directory.failingMappings > 0 ? (
         <Banner tone="warning" title="Microsoft directory refresh failed">
-          {directory.failingMappings} {directory.failingMappings === 1 ? "mapping needs" : "mappings need"} attention. See the Microsoft tab on the affected groups.
+          {directory.failingMappings} {directory.failingMappings === 1 ? "mapping needs" : "mappings need"} attention. See the Microsoft mappings tab on the affected groups.
         </Banner>
       ) : null}
       {notice ? (

@@ -212,21 +212,21 @@ export function usePrincipalActions() {
 
     async function linkMicrosoft(principalId: string, userObjectId: string) {
       await attempt((current) => brokerApi.adminLinkMicrosoftLogin(current, principalId, userObjectId));
-      toast("Microsoft login linked", { tone: "success" });
+      toast("Microsoft sign-in linked", { tone: "success" });
       refreshMembership();
     }
 
     async function unlinkMicrosoft(principalId: string) {
       await attempt((current) => brokerApi.adminUnlinkMicrosoftLogin(current, principalId));
-      toast("Microsoft login unlinked", { tone: "success" });
+      toast("Microsoft sign-in unlinked", { tone: "success" });
       refreshMembership();
     }
 
     function confirmUnlinkMicrosoft(principalId: string) {
       confirm({
-        title: "Unlink Microsoft login?",
+        title: "Unlink Microsoft sign-in?",
         body: "Its OIDC browser sessions end and Microsoft-derived groups are removed. Other tokens, local roles, local groups, and direct grants remain.",
-        confirmLabel: "Unlink Microsoft login",
+        confirmLabel: "Unlink Microsoft sign-in",
         onConfirm: () => unlinkMicrosoft(principalId)
       });
     }

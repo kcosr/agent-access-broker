@@ -286,7 +286,7 @@ for (const action of ["edit", "cancel"] as const) {
     await dialog.getByRole("button", { name: "Refresh enrollment", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     if (action === "edit") {
-      await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft login", exact: true })).toBeVisible();
+      await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft sign-in", exact: true })).toBeVisible();
       await expect(signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true })).toHaveCount(0);
     } else await expect(signIn(page)).toContainText("replacement");
     expect(model.writes).toHaveLength(1);
@@ -316,7 +316,7 @@ test("established Microsoft methods offer no pending-enrollment creation", async
   model.linked = true;
   model.principal.signInMethods.microsoft = "active";
   await page.goto(`${assets.baseUrl}/ui/admin/principals/prepared`);
-  await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft login", exact: true })).toBeVisible();
+  await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft sign-in", exact: true })).toBeVisible();
   await expect(signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true })).toHaveCount(0);
 });
 
@@ -360,7 +360,7 @@ test("directory profiles show their block and protect only the fields managed by
   await page.reload();
   await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
   await expect(page.getByRole("button", {name:"Enable user"})).toHaveCount(0);
-  await expect(page.getByText("Microsoft’s block lifts when Entra enables the account.")).toBeVisible();
+  await expect(page.getByText("The block lifts when Microsoft confirms this account is enabled.")).toBeVisible();
   await expect(profile.getByRole("textbox")).toHaveCount(0);
   await expect(profile.getByRole("button", { name: "Save profile" })).toHaveCount(0);
   await expect(profile.getByText("Prepared locally", { exact: true })).toBeVisible();
@@ -368,10 +368,28 @@ test("directory profiles show their block and protect only the fields managed by
   await expect(profile.getByText("Microsoft directory refresh updates this name.")).toBeVisible();
   await expect(profile.getByText("Microsoft manages this account’s email.")).toBeVisible();
 
+  model.principal.principalId = returnedId;
+  model.principal.groups = ["platform-engineers", "data-analysts", "support"];
   await page.goto(assets.baseUrl + "/ui/admin/principals");
   const blocked = page.getByRole("row").filter({hasText: "Prepared locally"});
   await expect(blocked.getByText("Disabled", {exact: true})).toBeVisible();
-  await expect(blocked.getByRole("rowheader").getByText("Blocked by Microsoft", {exact: true})).toBeVisible();
+  const cell = blocked.getByRole("rowheader");
+  const badge = cell.getByText("Blocked by Microsoft", {exact:true});
+  for (const width of [1440, 1024]) {
+    await page.setViewportSize({width,height:900});
+    await expect(badge).toBeInViewport({ratio:1});
+    await expect(blocked).not.toHaveClass(/is-dim/);
+    expect(await badge.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        const bounds = parent.getBoundingClientRect();
+        if (getComputedStyle(parent).overflowX !== "visible" && (box.left < bounds.left - 1 || box.right > bounds.right + 1)) return false;
+        if (parent.tagName === "TR") break;
+      }
+      return true;
+    })).toBe(true);
+    await expect(page.getByRole("columnheader", {name:"Groups",exact:true})).toBeInViewport({ratio:1});
+  }
 });
 
 test("an unlinked user's profile help follows the directory switch", async ({page}) => {

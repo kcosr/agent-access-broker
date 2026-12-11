@@ -91,7 +91,7 @@ export function SignInPage() {
               {oidcError.requestId ? (
                 <>
                   {" "}
-                  Request ID <span className="wb-num">{oidcError.requestId}</span>.
+                  <span className="inline-block max-w-full align-bottom truncate" title={oidcError.requestId}>Request ID <span className="wb-num">{oidcError.requestId}</span>.</span>
                 </>
               ) : null}
             </Banner>

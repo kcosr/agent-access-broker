@@ -1,4 +1,4 @@
-import { ConfirmDirectoryGroup, DirectoryPicker } from "./directory-picker";
+import { ConfirmDirectoryGroup, DirectoryMembersTable, DirectoryPicker } from "./directory-picker";
 import { brokerApi } from "../../api";
 import { canWriteAdmin } from "../../lib/capabilities";
 import type { DirectoryMemberList } from "../../types";
@@ -276,6 +276,7 @@ function MembersTab(props: TabProps) {
   const config = useConfigStatus().data;
   const directory = config?.microsoftDirectory?.enabled;
   const managedMembers = directory && group.linked;
+  const { session } = useSession();
   const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const [member, setMember] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -313,7 +314,10 @@ function MembersTab(props: TabProps) {
       key: "added",
       header: "Added",
       priority: 3,
-      cell: (item) => (item.membership?.local ? <Time value={item.membership.local.addedAt} /> : null)
+      cell: (item) => {
+        const added = item.membership?.local?.addedAt ?? (managedMembers ? item.membership?.microsoft[0]?.observedAt : null);
+        return added ? <Time value={added} /> : null;
+      }
     },
     {
       key: "remove",
@@ -338,7 +342,9 @@ function MembersTab(props: TabProps) {
   const toolbar = (
     <Toolbar>
       <ToolbarRow>
-        {managedMembers ? <span>Microsoft manages new members of this group. Existing local members can be removed.</span> : <AdminForm
+        {managedMembers ? <span className="wb-field-hint flex-1">Microsoft manages new members of this group.
+          {canWriteAdmin(session) && groupWritesEnabled ? " You can remove existing local memberships." : null}
+        </span> : <AdminForm
           className="flex flex-1 flex-wrap items-center gap-2"
           onSubmit={async (event) => {
             event.preventDefault();
@@ -447,11 +453,11 @@ function mappingErrorMessage(binding: ExternalGroupBinding, admin: boolean) {
       return `The last refresh could not reach Microsoft. ${retry}`;
     }
     case "directory_object_not_found":
-      return "Microsoft could not find this group during the last refresh. Check that the object ID matches a group in Entra.";
+      return "Microsoft could not find this group. Check its object ID.";
     case "directory_not_security_group":
-      return "Microsoft reported that this group is not a security group. Check its type in Entra and link a security group.";
+      return "Microsoft requires a security group. Check the group type.";
     case "directory_too_large":
-      return "The last refresh exceeded the 10,000-member limit. Reduce the group’s membership in Entra or link a smaller security group.";
+      return "The group exceeds 10,000 members. Link a smaller security group.";
     default:
       return "The directory refresh failed.";
   }
@@ -466,7 +472,6 @@ function MicrosoftTab(props: TabProps) {
   const {session, attempt} = useSession();
   const directory = config?.microsoftDirectory?.enabled;
   const admin = canWriteAdmin(session);
-  const memberSources = new Map(group.members.map((member) => [member.principalId, member.membership]));
   const [live, setLive] = useState<DirectoryMemberList | null>(null);
   const runner = useActionRunner();
   const toast = useToast();
@@ -509,7 +514,7 @@ function MicrosoftTab(props: TabProps) {
             disabled={!groupWritesEnabled}
           />}
           <AdminButton type="submit" icon="plus" disabled={!groupWritesEnabled || !objectId.trim()} pending={pending}>
-            Create mapping
+            {directory ? "Link group" : "Create mapping"}
           </AdminButton>
           <FormError error={error} />
         </AdminForm>
@@ -518,7 +523,7 @@ function MicrosoftTab(props: TabProps) {
   ) : null;
   return (
     <GroupFrame {...props} toolbar={toolbar}>
-      <div className={directory ? "pt-header-banners pt-mapping-banners" : "pt-header-banners"}>
+      {(!directory || rows.length > 0) && <div className={directory ? "pt-header-banners pt-mapping-banners" : "pt-header-banners"}>
         <Banner tone={directory ? "info" : "warning"} slim actions={directory && admin && rows.some(binding => binding.status === "active") ? (
           <AdminButton pending={runner.isPending("refresh")} onClick={() => void runner.run("refresh", async () => {
             await groups.refreshDirectory(group.groupId);
@@ -532,7 +537,7 @@ function MicrosoftTab(props: TabProps) {
             {directory ? "Automatic local enrollment is ignored while this group has a Microsoft mapping." : "Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership."}
           </Banner>
         ) : null}
-      </div>
+      </div>}
       <List full>
         {identityAuthority !== "managed" ? (
           <EmptyState icon="users" title="Mappings need managed identity">
@@ -548,7 +553,8 @@ function MicrosoftTab(props: TabProps) {
               {
                 key: "status",
                 header: "Status",
-                cell: (binding) => <StateCell label={binding.status === "active" ? "Active" : "Disabled"} tone={binding.status === "active" ? "success" : "muted"} quiet={binding.status === "active"} />
+                cell: (binding) => directory && binding.status === "active" && binding.directoryError
+                  ? <Badge tone="danger">Refresh failed</Badge> : <StateCell label={binding.status === "active" ? "Active" : "Disabled"} tone={binding.status === "active" ? "success" : "muted"} quiet={binding.status === "active"} />
               },
               {
                 key: "object",
@@ -561,7 +567,7 @@ function MicrosoftTab(props: TabProps) {
                   {directory ? <span className="wb-muted">{binding.directoryRefreshedAt
                     ? <>Last successful refresh <Time value={binding.directoryRefreshedAt} /></>
                     : "No successful refresh yet."}</span> : null}
-                  {directory && binding.directoryError ? <span className="pt-error" title={binding.directoryError}>
+                  {directory && binding.directoryError ? <span className="pt-error pt-mapping-error">
                     {mappingErrorMessage(binding, admin)}
                   </span> : null}
                 </div>
@@ -622,7 +628,7 @@ function MicrosoftTab(props: TabProps) {
             }
             empty={
               <EmptyState compact icon="link" title="No Microsoft group mappings">
-                {admin ? directory ? "Pick a Microsoft security group to create a mapping." : "Create a mapping with a Microsoft group Object ID." : null}
+                {admin ? directory ? "Pick a Microsoft security group to link." : "Create a mapping with a Microsoft group Object ID." : null}
               </EmptyState>
             }
             bleed
@@ -636,18 +642,7 @@ function MicrosoftTab(props: TabProps) {
         }} />}
       {live && directory && admin ? <List full><SettingsSection title={`Members in Microsoft · ${live.group.displayName} (${live.count})`}
         actions={<IconButton icon="x" label="Close Members in Microsoft" onClick={() => setLive(null)} />}>
-        <DataTable label="Members in Microsoft" rows={live.members} rowId={row=>row.objectId}
-          columns={[
-            {key:"name",header:"Name",cell:row=>row.displayName},
-            {key:"email",header:"Email",cell:row=>row.mail},
-            {key:"status",header:"Microsoft account",cell:row=>row.accountEnabled ? "Enabled" : "Disabled"},
-            {key:"source",header:"Membership",cell:row=>{
-              if (!row.principalId) return "No Broker account";
-              const membership = memberSources.get(row.principalId);
-              if (!membership) return "Not in group";
-              return <Badge>{membership.source === "local" || membership.source === "local_and_microsoft" ? "Both" : "Entra"}</Badge>;
-            }}
-          ]}/>
+        <DirectoryMembersTable list={live} members={group.members} />
       </SettingsSection></List> : null}
     </GroupFrame>
   );

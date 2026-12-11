@@ -677,8 +677,7 @@
 }
 .pt-mapping-banners {
   max-width: none;
-  /* The mappings table extends 10px beyond the pane's content on each side. */
-  padding-inline: calc(var(--wb-pane-x) - 10px);
+  padding-bottom: 12px;
 }
 .pt-directory-mappings tbody :is(td, th) {
   vertical-align: top;
@@ -800,4 +799,49 @@
   margin: 0 0 4px;
   font-size: var(--wb-fs-14);
   font-weight: var(--wb-fw-semibold);
+}
+
+.pt-directory-account-id {
+  display: inline-block;
+  max-inline-size: 17ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.wb-rows[aria-label="Microsoft security group"] .wb-option-desc {
+  font-family: var(--wb-font-mono);
+}
+/* An unsuccessful search is announced in the results. It cannot be selected. */
+.wb-rows:is([aria-label="Microsoft user"], [aria-label="Microsoft security group"]) .wb-option[aria-disabled="true"]:has(> .wb-icon),
+.wb-rows:is([aria-label="Microsoft user"], [aria-label="Microsoft security group"]) .wb-option[aria-disabled="true"] > .wb-icon {
+  color: var(--wb-danger-text);
+  opacity: 1;
+}
+body:has(.wb-modal .pt-directory-picker [aria-expanded="true"]) .wb-listbox:has(> [aria-label="Microsoft user"]) {
+  max-height: min(15rem, 30dvh);
+}
+.pt-mapping-error {
+  text-wrap: pretty;
+}
+.pt-group-failure-slot {
+  min-inline-size: 6.5rem;
+}
+.pt-microsoft-method {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pt-microsoft-method > button {
+  margin-inline-start: auto;
+}
+.pt-confirm-principal-id::placeholder {
+  font-family: var(--wb-font-sans);
+}
+@container wb-main (max-width: 940px) {
+  .pt-principals-table .pt-principal-id .wb-cell-hug {
+    max-inline-size: 14ch !important;
+  }
 }

@@ -219,7 +219,7 @@ export function PrincipalsPage() {
       label="Groups"
       rows={shownGroups}
       rowId={(group) => group.groupId}
-      columns={groupColumns(config?.microsoftDirectory?.enabled === true)}
+      columns={groupColumns(config?.microsoftDirectory?.enabled === true, shownGroups.some(group => Boolean(group.failingMappingCount)))}
       rowHref={(group) => list.itemHref(group.groupId)}
       onRowFollow={(group) => list.open(group.groupId, "replace")}
       rowDim={(group) => group.status !== "active"}
@@ -227,13 +227,14 @@ export function PrincipalsPage() {
     />
   ) : (
     <DataTable
+      className="pt-principals-table"
       label={KIND_LABEL[state.kind].plural}
       rows={shownPrincipals}
       rowId={(principal) => principal.principalId}
       columns={state.kind === "service-accounts" ? SERVICE_ACCOUNT_COLUMNS : USER_COLUMNS}
       rowHref={(principal) => list.itemHref(principal.principalId)}
       onRowFollow={(principal) => list.open(principal.principalId, "replace")}
-      rowDim={(principal) => principal.status !== "active"}
+      rowDim={(principal) => principal.status !== "active" && !principal.microsoftBlockedAt}
       {...tableProps}
     />
   );
@@ -298,10 +299,10 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
       primary: true,
       sortable: true,
       truncate: true,
-      minWidth: "16ch",
+      minWidth: "9rem",
       cell: (principal) => principal.microsoftBlockedAt ? <>
         {principalName(principal)}
-        <span className="mt-1 block"><Badge tone="warning">Blocked by Microsoft</Badge></span>
+        <span className="mt-1 block"><Badge tone="danger">Blocked by Microsoft</Badge></span>
       </> : principalName(principal)
     },
     {
@@ -311,7 +312,7 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
       priority: 2,
       // IDs show in full up to the cap; the name and groups take the spare width.
       hug: "32ch",
-      className: "wb-cell-mono",
+      className: "wb-cell-mono pt-principal-id",
       cell: (principal) => principal.principalId
     },
     ...(serviceAccounts
@@ -358,7 +359,7 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
 const USER_COLUMNS = principalColumns(false);
 const SERVICE_ACCOUNT_COLUMNS = principalColumns(true);
 
-const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
+const groupColumns = (directory: boolean, showFailures: boolean): DataColumn<GroupRecord>[] => [
   statusColumn<GroupRecord>(),
   {
     key: "name",
@@ -368,7 +369,10 @@ const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
     truncate: true,
     minWidth: "16ch",
     cell: (group) => groupName(group),
-    extra: group => directory && group.linked ? <Badge variant="outline">Linked</Badge> : null
+    extra: group => directory && group.linked ? <span className="inline-flex items-center gap-2">
+      <Badge variant="outline">Linked</Badge>
+      {showFailures && <span className="pt-group-failure-slot">{Boolean(group.failingMappingCount) && <Badge tone="danger">Refresh failed</Badge>}</span>}
+    </span> : null
   },
   {
     key: "id",
@@ -390,7 +394,6 @@ const groupColumns = (directory: boolean): DataColumn<GroupRecord>[] => [
       <span>{group.memberCount}{directory && group.linked && group.localMemberCount !== undefined && group.localMemberCount > 0
         ? ` · ${group.localMemberCount} local ${plural(group.localMemberCount, "member")}`
         : null}</span>
-      {directory && Boolean(group.failingMappingCount) ? <Badge tone="warning">Refresh failed</Badge> : null}
     </span>
   },
   {
@@ -433,7 +436,7 @@ function PrincipalDrawer({ principal, onClose, returnFocus }: { principal: Princ
         <>
           <StatePill tone={principal.status === "active" ? "success" : "neutral"}>{principal.status}</StatePill>
           {<Badge tone={principal.role === "admin" ? "info" : "neutral"}>{ROLE_LABELS[principal.role]}</Badge>}
-          {principal.microsoftBlockedAt ? <Badge tone="warning">Blocked by Microsoft</Badge> : null}
+          {principal.microsoftBlockedAt ? <Badge tone="danger">Blocked by Microsoft</Badge> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           {principal.email ? <span>{principal.email}</span> : null}
         </>
