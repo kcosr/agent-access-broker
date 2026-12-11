@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file.
   sign-in admits existing or email-prepared accounts without Microsoft groups
   and retires membership renewal. Back up before migration `045_microsoft_directory`.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#154](https://github.com/kcosr/agent-access-broker/pull/154))
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**
@@ -333,7 +333,7 @@ All notable changes to this project are documented in this file.
   `admin principals create --microsoft-user-object-id`. The existing sign-in
   registration needs the `User.Read.All` and `GroupMember.Read.All` application
   permissions with administrator consent.
-  ([#155](https://github.com/kcosr/agent-access-broker/pull/155), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 
 - **Linked-group access and account status follow Entra while directory integration is on.**
   The hourly refresh reconciles membership for existing accounts and access keys,
@@ -348,7 +348,7 @@ All notable changes to this project are documented in this file.
   signed-in users see a general notice. Operators can temporarily promote an
   existing active user in the managed store. [Recovery procedure](docs/operator-guide.md#management-bootstrap).
   [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
-  ([#156](https://github.com/kcosr/agent-access-broker/pull/156), [#157](https://github.com/kcosr/agent-access-broker/pull/157), [#158](https://github.com/kcosr/agent-access-broker/pull/158))
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 
 - **Android client with optional SOCKS5 proxy.** The Android app
   (`dev.agentaccess.broker`) opens the Broker portal (`/ui`), supports an
