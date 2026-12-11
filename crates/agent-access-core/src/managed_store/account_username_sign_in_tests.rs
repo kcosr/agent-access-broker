@@ -390,4 +390,58 @@ fn directory_evidence_membership_is_neither_returned_nor_counted_for_access_key_
         AccessKeyResolution::Inactive(inactive)
             if inactive.reason == AccessKeyInactiveReason::NoAccessKeyType
     ));
+
+    assert_directory_snapshot_membership(&store, &access_key_types, &token, &member, provider.config_generation, &hasher);
+}
+
+fn assert_directory_snapshot_membership(
+    off: &ManagedStore,
+    types: &crate::AccessKeyTypes,
+    own: &IssuedAccessKey,
+    member: &IssuedAccessKey,
+    generation: u64,
+    hasher: &BrokerTokenHasher,
+) {
+    let on = off.clone().with_microsoft_directory(true);
+    let cut = |store: &ManagedStore| store.begin_access_key_resolution_snapshot(types).unwrap();
+    let check = |view: AccessKeySnapshotCut, mapped: bool| {
+        let scope = ["members".to_string(), "own".to_string()];
+        let (bytes, count) = view.export(&scope, &scope, AccessKeySnapshotLimits {
+            max_candidates: 10, max_entries: 10, max_bytes: 16 * 1024,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        }).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(count, if mapped { 2 } else { 1 });
+        let own_entry = entries.iter().find(|e| e["answer"]["keyId"] == own.record.key_id).unwrap();
+        let expected = if mapped { vec!["mapped"] } else { vec![] };
+        assert_eq!(own_entry["answer"]["groups"], serde_json::json!(expected));
+        assert_eq!(entries.iter().any(|e| e["answer"]["keyId"] == member.record.key_id), mapped);
+    };
+    let check_point = |store: &ManagedStore, mapped: bool| {
+        let (_, answer) = store.resolve_access_key_ordered(hasher, types, &|_| None, &own.key).unwrap();
+        let AccessKeyResolution::Active(facts) = answer else { panic!("own key should resolve") };
+        assert_eq!(facts.groups, if mapped { vec!["mapped"] } else { vec![] });
+    };
+    // Current sign-in evidence exists. The pre-publication handle and an off handle both exclude it.
+    check(cut(off), false);
+    check(cut(&on), false);
+    check_point(&on, false);
+    on.apply_directory_switch().unwrap();
+    check(cut(&on), true);
+    check_point(&on, true);
+    check(cut(off), false);
+    let before_removal = cut(&on);
+    let binding = on.directory_mappings(Some("mapped"), true).unwrap().pop().unwrap();
+    let stamp = normalized_timestamp(Utc::now() + Duration::seconds(1));
+    let read = MappingRead {
+        binding_id: binding.binding_id,
+        sequence: binding.read_seq + 1,
+        started: stamp.clone(),
+        result: Ok(("Microsoft group".into(), Vec::new())),
+    };
+    on.apply_mapping_results(generation, &[read], &BTreeMap::new(), &stamp).unwrap();
+    check(before_removal, true);
+    check(cut(&on), false);
+    check_point(&on, false);
 }
