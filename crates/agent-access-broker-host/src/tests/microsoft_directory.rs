@@ -337,10 +337,12 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     }
     let state = f.broker.state();
     let snapshot = state.current();
-    state.publish_snapshot(Arc::new(RuntimeSnapshot {
-        runtime: snapshot.runtime.clone().with_microsoft_directory_fixture(),
-        ..(*snapshot).clone()
-    }));
+    state
+        .publish_snapshot(Arc::new(RuntimeSnapshot {
+            runtime: snapshot.runtime.clone().with_microsoft_directory_fixture(),
+            ..(*snapshot).clone()
+        }))
+        .await;
     for path in [users, groups, &members] {
         assert_eq!(get(&f, &auditor, path).await.0, StatusCode::FORBIDDEN);
         assert_eq!(get(&f, &ordinary, path).await.0, StatusCode::FORBIDDEN);
