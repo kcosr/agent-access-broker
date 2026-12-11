@@ -23,17 +23,49 @@ impl BrokerRuntime {
         &self,
         raw_token: &str,
     ) -> Result<AccessKeyResolution, ManagedStoreError> {
-        let (Some(store), Some(hasher)) = (self.managed_store(), self.broker_token_hasher()) else {
-            return Err(ManagedStoreError::Unavailable(
-                "access keys require managed_store and broker_tokens".into(),
-            ));
-        };
+        let (store, hasher) = self.access_key_authority()?;
         store.resolve_access_key(
             hasher,
             &self.access_key_types,
             &|id| self.applications.registration(id),
             raw_token,
         )
+    }
+
+    /// Resolve the presented bearer and read its ordering stamp from one authority view.
+    /// The host authenticates and selects this runtime under its publication guard.
+    pub fn resolve_access_key_ordered(
+        &self,
+        raw_token: &str,
+    ) -> Result<(crate::ResolutionStamp, AccessKeyResolution), ManagedStoreError> {
+        let (store, hasher) = self.access_key_authority()?;
+        store.resolve_access_key_ordered(
+            hasher,
+            &self.access_key_types,
+            &|id| self.applications.registration(id),
+            raw_token,
+        )
+    }
+
+    /// Reserve a consistent export cut. The host may release its caller-security
+    /// publication guard before scanning this cut on a blocking worker.
+    pub fn begin_access_key_resolution_snapshot(
+        &self,
+    ) -> Result<crate::AccessKeySnapshotCut, ManagedStoreError> {
+        let (store, _) = self.access_key_authority()?;
+        store.begin_access_key_resolution_snapshot(&self.access_key_types)
+    }
+
+    fn access_key_authority(
+        &self,
+    ) -> Result<(&ManagedStore, &BrokerTokenHasher), ManagedStoreError> {
+        self.managed_store()
+            .zip(self.broker_token_hasher())
+            .ok_or_else(|| {
+                ManagedStoreError::Unavailable(
+                    "access keys require managed_store and broker_tokens".into(),
+                )
+            })
     }
 
     /// The response to a request that the pool or the rate of the

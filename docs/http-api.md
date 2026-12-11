@@ -4703,6 +4703,24 @@ largest answer the [limits](configuration.md#access-key-types) allow is
 10,804 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
 operation.
 
+### Access-key resolution snapshots
+
+`POST /v1/access-keys/resolution-snapshot` exports a complete cut of eligible portal and administrator keys. Authenticate over HTTPS with the dedicated `X-Agent-Access-Caller-Authorization` header and an explicit [type grant](trusted-callers.md#scoped-access-key-snapshots). Example request:
+
+```json
+{"version":1,"scope":{"types":["batch","interactive","preview"],"origins":["portal","administrator"]}}
+```
+
+Request 1–64 distinct type names. The JSON response echoes `version` and `scope`. Its `coveredTypes` contains exactly the intersection of the request and caller grant. Each eligible key appears once, with `cacheFingerprint` (SHA-256 of the full ASCII bearer, lowercase hex prefixed with `sha256:`) and its ordinary active `answer`. Only eligible types in that intersection appear. Ordinary key, identity, membership and validity checks are evaluated at one UTC `asOf`. Reading a snapshot leaves the recorded last use alone.
+
+A successful response has `complete: true`, an exact `entryCount`, and an `entries` array. An empty array with count zero withdraws all older grants in the covered scope. The opaque `streamId` and strictly increasing decimal-string `generation` identify the cut. Consumers compare generations only within one stream and install a complete validated response atomically. See the [complete example](../tests/fixtures/access-key-snapshots/complete.json) and [empty example](../tests/fixtures/access-key-snapshots/empty.json).
+
+A client using snapshots sends `Resolution-Ordering: 1` on ordinary raw-key lookups. Every authoritative 200, including an inactive or unknown key, includes `Resolution-Stream` and `Resolution-Generation`. A point answer at generation G follows snapshot G and precedes the next cut. A point answer before the first cut can carry generation zero. Use exactly one negotiation header and send it only on the raw-key lookup. The original lookup body and active/inactive answer grammar apply.
+
+An unrecognized caller gets 401. A caller with no authorized overlap gets 403. A qualifying key issued before its cache fingerprint was recorded prevents complete export and returns 409 (`snapshot_incomplete`). Reissue or retire those keys to enable exports. Existing raw-key lookups continue to work. Errors and partial transfers supply no membership information. Successful responses carry `Cache-Control: no-store`.
+
+The `[limits.access_key_snapshots]` table independently bounds bulk operations. Defaults are 2 concurrent requests globally, 1 per caller, 6 requests per caller per minute, 1,024 exported keys, 8,388,608 response bytes, 16,384 examined candidates and a 10,000 ms timeout. The fields are `max_concurrent`, `max_concurrent_per_caller`, `per_caller_per_minute`, `max_entries`, `max_bytes`, `max_candidates` and `timeout_ms`. If the complete result exceeds an entry, candidate or byte limit, the server returns 409 `snapshot_capacity_exceeded`. Adjust the configured limit or narrow the requested scope. A busy or rate-limited exporter returns 429. A timed-out scan returns 503 `snapshot_timeout`, and a temporarily inaccessible store returns 503 `managed_store_unavailable`. Each error discards the entire result.
+
 ### Identity-token resolution
 
 The same `POST /v1/access-keys/resolve` route accepts this alternative body:

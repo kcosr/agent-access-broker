@@ -89,7 +89,8 @@ These cross-section rules are enforced by validation (not by the parser):
 - Any non-empty `[usernames]` list requires managed identity authority and
   `[managed_store]`; username allocation, fill, confirmation and sign-in
   derivation do not require `[broker_tokens]`.
-- Any `[access_key_types.<id>]` entry or `allow_access_key_resolution` requires
+- Any `[access_key_types.<id>]` entry, `allow_access_key_resolution` or nonempty
+  `access_key_snapshot_types` requires
   managed identity authority, `[managed_store]` and `[broker_tokens]`.
 - The local socket’s `identity_token` operation and
   `allow_identity_token_resolution` require managed identity authority,
@@ -2655,6 +2656,8 @@ and is not audited. It must not exceed the pool, and must be less than the
 pool when more than one trusted caller has either resolution capability, so
 that no caller can keep the others out. The default leaves a quarter of the
 default pool to the other callers.
+Bulk exports use independent budgets in `[limits.access_key_snapshots]`. Set `max_concurrent`, `max_concurrent_per_caller`, `per_caller_per_minute`, `max_candidates`, `max_entries`, `max_bytes` and `timeout_ms` to bound enumeration and delivery. See [export limits and defaults](http-api.md#access-key-resolution-snapshots).
+
 `access_key_resolutions_per_caller_per_minute` is a fixed one-minute window,
 for each trusted caller entry, of the requests the Broker cannot tie to a
 stored credential: well-formed keys or fingerprints that no store holds, malformed requests

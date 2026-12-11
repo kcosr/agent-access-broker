@@ -100,6 +100,7 @@ async fn fixture_start(
                 allowed_execution_contexts: None,
                 allow_forwarded_identity: name == "relay",
                 allow_access_key_resolution: false,
+                access_key_snapshot_types: Vec::new(),
                 allow_identity_token_resolution: false,
             },
         );
@@ -348,6 +349,7 @@ async fn asserted_relay_fixture() -> (Fixture, Arc<ContextProvider>, PathBuf) {
                     allowed_execution_contexts: Some(vec!["internal".into(), "external".into()]),
                     allow_forwarded_identity: false,
                     allow_access_key_resolution: false,
+                    access_key_snapshot_types: Vec::new(),
                     allow_identity_token_resolution: false,
                 },
             );

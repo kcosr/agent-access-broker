@@ -322,6 +322,7 @@ async fn discovery_is_unavailable_without_each_required_sign_in_capability() {
             allowed_execution_contexts: None,
             allow_forwarded_identity: true,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );

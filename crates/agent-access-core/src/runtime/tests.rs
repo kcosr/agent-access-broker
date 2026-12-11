@@ -4759,6 +4759,7 @@ fn install_test_callers(runtime: &mut BrokerRuntime, fixed: bool, forwarding: bo
                 .then(|| vec!["external".into(), "internal".into()]),
             allow_forwarded_identity: forwarding,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );
@@ -10339,6 +10340,7 @@ fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding(
         allowed_execution_contexts: None,
         allow_forwarded_identity: false,
         allow_access_key_resolution: false,
+        access_key_snapshot_types: Vec::new(),
         allow_identity_token_resolution: false,
     };
     config

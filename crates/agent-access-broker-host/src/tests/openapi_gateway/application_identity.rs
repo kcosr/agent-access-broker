@@ -29,6 +29,7 @@ fn configure(config: &mut BrokerConfig) {
             allowed_execution_contexts: Some(vec!["default".into(), "internal".into()]),
             allow_forwarded_identity: true,
             allow_access_key_resolution: false,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );

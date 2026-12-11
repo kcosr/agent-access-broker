@@ -648,6 +648,7 @@ pub enum IdentityFailure {
     CallerUserAssertionDenied,
     /// The caller lacks `allow_access_key_resolution`.
     CallerAccessKeyResolutionDenied,
+    CallerAccessKeySnapshotDenied,
     /// The caller lacks `allow_identity_token_resolution`.
     CallerIdentityTokenResolutionDenied,
     AssertionInvalid,
@@ -682,6 +683,7 @@ impl IdentityFailure {
             | Self::CallerAuthenticationInvalid
             | Self::CallerIdentityForwardingDenied
             | Self::CallerUserAssertionDenied
+            | Self::CallerAccessKeySnapshotDenied
             | Self::CallerAccessKeyResolutionDenied
             | Self::CallerIdentityTokenResolutionDenied
             | Self::ExecutionContextRequired
@@ -698,6 +700,7 @@ impl IdentityFailure {
             Self::CallerAuthenticationInvalid => ReasonCode::CallerAuthenticationInvalid,
             Self::CallerIdentityForwardingDenied => ReasonCode::CallerIdentityForwardingDenied,
             Self::CallerUserAssertionDenied => ReasonCode::CallerUserAssertionDenied,
+            Self::CallerAccessKeySnapshotDenied => ReasonCode::BrokerCallerAccessKeySnapshotDenied,
             Self::CallerAccessKeyResolutionDenied => {
                 ReasonCode::BrokerCallerAccessKeyResolutionDenied
             }
@@ -728,6 +731,9 @@ impl IdentityFailure {
             Self::CallerAuthenticationInvalid => "caller authentication is invalid",
             Self::CallerIdentityForwardingDenied => "caller may not forward identity",
             Self::CallerUserAssertionDenied => "caller may not assert a user identity",
+            Self::CallerAccessKeySnapshotDenied => {
+                "caller may not export the requested access key scope"
+            }
             Self::CallerAccessKeyResolutionDenied => "caller may not resolve access keys",
             Self::CallerIdentityTokenResolutionDenied => "caller may not resolve identity tokens",
             Self::AssertionInvalid => "identity assertion is invalid",

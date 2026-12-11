@@ -1108,6 +1108,27 @@ impl !core::panic::unwind_safe::RefUnwindSafe for agent_access_core::imports::re
 impl !core::panic::unwind_safe::UnwindSafe for agent_access_core::imports::registration::ImportedAdapterRegistration
 pub mod agent_access_core::managed_store
 pub mod agent_access_core::managed_store::access_keys
+pub mod agent_access_core::managed_store::access_keys::snapshots
+pub enum agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::CapacityExceeded
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::DeadlineExceeded
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Incomplete
+pub agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::Store(agent_access_core::managed_store::ManagedStoreError)
+impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
+impl core::error::Error for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::marker::Send for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::marker::Sync for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::marker::Unpin for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::marker::UnsafeUnpin for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::panic::unwind_safe::RefUnwindSafe for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+impl core::panic::unwind_safe::UnwindSafe for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
 pub enum agent_access_core::managed_store::access_keys::AccessKeyRefusal
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccessKeyTypeNotEligible
 pub agent_access_core::managed_store::access_keys::AccessKeyRefusal::AccessKeyTypeNotSelfService
@@ -1555,6 +1576,8 @@ pub agent_access_core::managed_store::ManagedStoreError::Unavailable(alloc::stri
 pub agent_access_core::managed_store::ManagedStoreError::VersionConflict
 impl agent_access_core::managed_store::ManagedStoreError
 pub fn agent_access_core::managed_store::ManagedStoreError::reason_code(&self) -> agent_access_provider::reason::ReasonCode
+impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError
+pub fn agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
 impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::oauth::OAuthError
 pub fn agent_access_core::oauth::OAuthError::from(agent_access_core::managed_store::ManagedStoreError) -> Self
 impl core::convert::From<agent_access_core::managed_store::ManagedStoreError> for agent_access_core::runtime::import_control::ImportPreparationError
@@ -1997,6 +2020,7 @@ enum agent_access_core::imports::definition::ImportedDiscoveryCredential: exhaus
 enum agent_access_core::imports::metadata::ImportedCredentialKind: exhaustive
 enum agent_access_core::managed_store::ManagedStoreError: exhaustive
 enum agent_access_core::managed_store::access_keys::AccessKeyRefusal: exhaustive
+enum agent_access_core::managed_store::access_keys::snapshots::AccessKeySnapshotError: exhaustive
 enum agent_access_core::managed_store::account_usernames::AccountUsernameRefusal: exhaustive
 enum agent_access_core::managed_store::agent_token_issuance::TokenIssuanceDenial: non-exhaustive
 enum agent_access_core::managed_store::application_access::ApplicationConnectDenial: non-exhaustive

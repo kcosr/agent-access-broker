@@ -64,6 +64,7 @@ fn configure(config: &mut BrokerConfig, resolver_secret: &Path) {
             allowed_execution_contexts: None,
             allow_forwarded_identity: false,
             allow_access_key_resolution: true,
+            access_key_snapshot_types: Vec::new(),
             allow_identity_token_resolution: false,
         },
     );
@@ -4291,10 +4292,18 @@ async fn the_catalog_lists_the_routes_for_those_who_may_use_them() {
             .all(|operation| admin.contains(*operation))
     );
     // Resolution and local operations stay outside generic discovery.
-    for operation in ["access_keys.resolve", "local.identity_token"] {
+    for operation in [
+        "access_keys.resolve",
+        "access_keys.resolution_snapshot",
+        "local.identity_token",
+    ] {
         assert!(!admin.contains(operation));
     }
-    for path in ["/v1/access-keys/resolve", "/v1/local/identity-token"] {
+    for path in [
+        "/v1/access-keys/resolve",
+        "/v1/access-keys/resolution-snapshot",
+        "/v1/local/identity-token",
+    ] {
         assert!(openapi["paths"].get(path).is_none());
     }
     let (status, send_schema) = m
@@ -4307,7 +4316,11 @@ async fn the_catalog_lists_the_routes_for_those_who_may_use_them() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    for operation in ["access_keys.resolve", "local.identity_token"] {
+    for operation in [
+        "access_keys.resolve",
+        "access_keys.resolution_snapshot",
+        "local.identity_token",
+    ] {
         assert!(!send_schema.to_string().contains(operation));
     }
 

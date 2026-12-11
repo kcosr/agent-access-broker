@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "scope": {
+    "types": [
+      "batch",
+      "interactive",
+      "preview"
+    ],
+    "origins": [
+      "portal",
+      "administrator"
+    ]
+  }
+}

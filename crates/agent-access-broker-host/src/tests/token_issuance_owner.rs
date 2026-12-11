@@ -344,7 +344,8 @@ async fn token_issuance_owner_rejects_a_stale_snapshot_before_insertion() {
     let entered_owner = entered.clone();
     fixture
         .state
-        .publish_snapshot(Arc::new((*snapshot).clone()));
+        .publish_snapshot(Arc::new((*snapshot).clone()))
+        .await;
     let response = committed_token_issuance(
         state,
         context,

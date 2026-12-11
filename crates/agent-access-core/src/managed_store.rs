@@ -108,7 +108,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION;
+const MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION: &str = "044_access_key_snapshots";
 const MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION: &str = "043_application_client_ids";
 const MANAGED_STORE_APPLICATION_GRANTS_VERSION: &str = "042_application_grants";
 const MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION: &str = "041_application_access_keys";
@@ -390,6 +391,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/application_client_ids.sql"),
         seed: None,
         structural_validation: access_keys::validate_application_client_ids_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION,
+        checksum: "83df77785c80d49d87d4f6f952167e6fa981b296283a7b236ed748e63e85c46a",
+        sql: include_str!("managed_store/access_key_snapshots.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_snapshot_structure,
     },
 ];
 
@@ -807,21 +815,24 @@ impl Drop for CredentialMaterialCommit {
     }
 }
 
-fn credential_material_proofs_for_store(
+type StoreRegistry<T> = OnceLock<Mutex<BTreeMap<PathBuf, Weak<T>>>>;
+static CREDENTIAL_PROOFS: StoreRegistry<Mutex<CredentialMaterialProofs>> = OnceLock::new();
+static RESOLUTION_CUTS: StoreRegistry<std::sync::RwLock<()>> = OnceLock::new();
+
+fn shared_for_store<T: Default>(
     path: &Path,
-) -> Result<Arc<Mutex<CredentialMaterialProofs>>, ManagedStoreError> {
-    type StoreProofs = Mutex<CredentialMaterialProofs>;
-    static STORES: OnceLock<Mutex<BTreeMap<PathBuf, Weak<StoreProofs>>>> = OnceLock::new();
+    registry: &StoreRegistry<T>,
+) -> Result<Arc<T>, ManagedStoreError> {
     let path = fs::canonicalize(path)
         .map_err(|error| ManagedStoreError::Unavailable(error.to_string()))?;
-    let mut stores = STORES.get_or_init(Mutex::default).lock().unwrap();
-    stores.retain(|_, proofs| proofs.strong_count() > 0);
-    if let Some(proofs) = stores.get(&path).and_then(Weak::upgrade) {
-        return Ok(proofs);
+    let mut stores = registry.get_or_init(Mutex::default).lock().unwrap();
+    stores.retain(|_, state| state.strong_count() > 0);
+    if let Some(state) = stores.get(&path).and_then(Weak::upgrade) {
+        return Ok(state);
     }
-    let proofs = Arc::new(Mutex::new(CredentialMaterialProofs::default()));
-    stores.insert(path, Arc::downgrade(&proofs));
-    Ok(proofs)
+    let state = Arc::new(T::default());
+    stores.insert(path, Arc::downgrade(&state));
+    Ok(state)
 }
 
 #[derive(Clone)]
@@ -838,6 +849,7 @@ pub struct ManagedStore {
     application_idle_ttls: Arc<BTreeMap<String, u64>>,
     local_password_work: Arc<LocalPasswordWork>,
     credential_material_proofs: Arc<Mutex<CredentialMaterialProofs>>,
+    resolution_cuts: Arc<std::sync::RwLock<()>>,
     schema_version: String,
     schema_checksum: String,
     latest_migration_checksum: String,
@@ -935,7 +947,8 @@ impl ManagedStore {
         };
         let store = Self {
             local_password_work: local_password_work_for_store(&path)?,
-            credential_material_proofs: credential_material_proofs_for_store(&path)?,
+            credential_material_proofs: shared_for_store(&path, &CREDENTIAL_PROOFS)?,
+            resolution_cuts: shared_for_store(&path, &RESOLUTION_CUTS)?,
             path,
             connection,
             identity_key_ring: Arc::new(Mutex::new(None)),

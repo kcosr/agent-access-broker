@@ -147,6 +147,10 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
         .route(applications::METADATA_PATH, get(applications::metadata))
         .route(applications::AUTHORIZE_PATH, get(applications::authorize))
         .route(
+            crate::handlers::access_keys::SNAPSHOT_PATH,
+            post(crate::handlers::access_keys::resolve),
+        )
+        .route(
             crate::handlers::access_keys::RESOLVE_PATH,
             post(crate::handlers::access_keys::resolve),
         )
@@ -621,7 +625,7 @@ async fn verify_caller_ingress(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if request.uri().path() == crate::handlers::access_keys::RESOLVE_PATH {
+    if crate::handlers::access_keys::is_resolution_path(request.uri().path()) {
         // Only a POST is a resolution. Any other method is refused here,
         // before anything is checked, taken or recorded, with one answer
         // whatever the request carries: it reaches no handler, spends no

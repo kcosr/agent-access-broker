@@ -89,12 +89,14 @@ fn snapshot_store_call_keeps_its_own_state_locks_after_reload_and_runtime_shutdo
     // snapshot their request took, which a reload may replace meanwhile.
     assert_write_keeps_the_state_locks("snapshot-store", |state, snapshot, write| {
         Box::pin(async move {
-            state.publish_snapshot(RuntimeSnapshot::new(
-                2,
-                "state-lock-lifetime-replacement".into(),
-                snapshot.runtime.clone(),
-                StateLockSet::empty(),
-            ));
+            state
+                .publish_snapshot(RuntimeSnapshot::new(
+                    2,
+                    "state-lock-lifetime-replacement".into(),
+                    snapshot.runtime.clone(),
+                    StateLockSet::empty(),
+                ))
+                .await;
             drop(state);
             let _ = snapshot
                 .managed_store_call(move |_store| {

@@ -29,6 +29,10 @@ pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 64;
 /// The largest resolution answer, in bytes.
 pub const ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES: usize = 16 * 1024;
 
+#[path = "access_key_snapshots.rs"]
+mod snapshots;
+pub use snapshots::*;
+
 const ACCESS_KEY_ID_PREFIX: &str = "ak_";
 
 /// Whether `value` has the shape of an access key: the prefix and 43
@@ -1146,8 +1150,8 @@ fn mint(
     conn.execute(
         "INSERT INTO access_keys
          (key_id, key_hash, principal_id, name, origin, username_incarnation, created_at,
-          created_by, expires_at, revoked_at, revoked_by, last_used_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL)",
+          created_by, expires_at, revoked_at, revoked_by, last_used_at, cache_fingerprint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, ?10)",
         params![
             key_id,
             hasher.hash(&token)?,
@@ -1158,6 +1162,7 @@ fn mint(
             normalized_timestamp(created),
             request.created_by,
             expires.map(normalized_timestamp),
+            <Sha256 as sha2::Digest>::digest(token.as_bytes()).as_slice(),
         ],
     )
     .map_err(sql_unavailable)?;
@@ -1926,48 +1931,22 @@ impl ManagedStore {
                 AccessKeyInactiveReason::Malformed,
             )));
         }
-        let key_hash = hasher.hash(raw_token)?;
         let policy = self.account_username_policy();
         let mut conn = self.connection.lock().unwrap();
-        let (resolution, last_used_at) = {
-            let tx = conn.transaction().map_err(sql_unavailable)?;
-            let Some(record) = token_by(&tx, "key_hash", &key_hash)? else {
-                return Ok(AccessKeyResolution::Inactive(AccessKeyInactive::unmatched(
-                    AccessKeyInactiveReason::Unknown,
-                )));
-            };
-            let resolution = evaluate(&tx, &policy, access_key_types, registration, &record, now)?;
-            tx.commit().map_err(sql_unavailable)?;
-            (resolution, record.last_used_at)
-        };
-        if let AccessKeyResolution::Active(facts) = &resolution {
-            let interval = Duration::seconds(ACCESS_KEY_LAST_USED_INTERVAL_SECONDS);
-            let due = last_used_at
-                .as_deref()
-                .is_none_or(|last| stored_time(last).map_or(true, |last| last + interval <= now));
-            if due
-                && let Err(error) = conn.execute(
-                    "UPDATE access_keys SET last_used_at = ?2
-                     WHERE key_id = ?1 AND (last_used_at IS NULL OR last_used_at <= ?3)",
-                    params![
-                        facts.key_id,
-                        normalized_timestamp(now),
-                        normalized_timestamp(now - interval)
-                    ],
-                )
-            {
-                // The answer does not depend on this write.
-                tracing::warn!(
-                    event = "access_key_last_used_write_failed",
-                    keyId = facts.key_id.as_str(),
-                    error = %error,
-                    "an access key's last-used time was not recorded"
-                );
-            }
-        }
+        let tx = conn.transaction().map_err(sql_unavailable)?;
+        let (resolution, last_used_at) = resolve_key_in_view(
+            &tx,
+            &policy,
+            hasher,
+            access_key_types,
+            registration,
+            raw_token,
+            now,
+        )?;
+        tx.commit().map_err(sql_unavailable)?;
+        record_key_use(&conn, &resolution, last_used_at, now);
         Ok(resolution)
     }
-
     /// What `key_id` would resolve as now, without recording a use; `None`
     /// when there is no such token.
     pub fn access_key_resolution(
@@ -1997,6 +1976,70 @@ impl ManagedStore {
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolution)
     }
+}
+
+fn resolve_key_in_view(
+    conn: &Connection,
+    policy: &AccountUsernamePolicy,
+    hasher: &BrokerTokenHasher,
+    access_key_types: &AccessKeyTypes,
+    registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
+    raw_token: &str,
+    now: DateTime<Utc>,
+) -> Result<(AccessKeyResolution, Option<String>), ManagedStoreError> {
+    let unmatched = |reason| {
+        (
+            AccessKeyResolution::Inactive(AccessKeyInactive::unmatched(reason)),
+            None,
+        )
+    };
+    if !is_access_key(raw_token) {
+        return Ok(unmatched(AccessKeyInactiveReason::Malformed));
+    }
+    let Some(record) = token_by(conn, "key_hash", &hasher.hash(raw_token)?)? else {
+        return Ok(unmatched(AccessKeyInactiveReason::Unknown));
+    };
+    let answer = evaluate(conn, policy, access_key_types, registration, &record, now)?;
+    Ok((answer, record.last_used_at))
+}
+
+fn record_key_use(
+    conn: &Connection,
+    resolution: &AccessKeyResolution,
+    last_used_at: Option<String>,
+    now: DateTime<Utc>,
+) {
+    if let AccessKeyResolution::Active(facts) = resolution {
+        let interval = Duration::seconds(ACCESS_KEY_LAST_USED_INTERVAL_SECONDS);
+        let due = last_used_at
+            .as_deref()
+            .is_none_or(|last| stored_time(last).map_or(true, |last| last + interval <= now));
+        if due
+            && let Err(error) = conn.execute(
+                "UPDATE access_keys SET last_used_at = ?2
+                     WHERE key_id = ?1 AND (last_used_at IS NULL OR last_used_at <= ?3)",
+                params![
+                    facts.key_id,
+                    normalized_timestamp(now),
+                    normalized_timestamp(now - interval)
+                ],
+            )
+        {
+            // The answer does not depend on this write.
+            tracing::warn!(
+                event = "access_key_last_used_write_failed",
+                keyId = facts.key_id.as_str(),
+                error = %error,
+                "an access key's last-used time was not recorded"
+            );
+        }
+    }
+}
+
+pub(super) fn validate_snapshot_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION)?;
+    snapshots::read_stamp(conn)?;
+    Ok(())
 }
 
 /// Row invariants the schema cannot state: every non-application token carries at least

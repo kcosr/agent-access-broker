@@ -437,7 +437,7 @@ async fn native_saves_survive_unrelated_snapshot_publication_without_the_import_
         let publication = state.reloadable.policy_mutation_lock.lock().await;
         let mut next = (*admitted).clone();
         next.generation += 1;
-        state.reloadable.publish_snapshot(Arc::new(next));
+        state.reloadable.publish_snapshot(Arc::new(next)).await;
         assert!(!Arc::ptr_eq(&admitted, &state.reloadable.current()));
         let response = tokio::time::timeout(
             Duration::from_secs(5),

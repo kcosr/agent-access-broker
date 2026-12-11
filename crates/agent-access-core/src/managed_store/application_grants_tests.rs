@@ -413,8 +413,9 @@ fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
     {
         let conn = store.connection.lock().unwrap();
         let after = ledger(&conn);
-        let (new, unchanged) = after.split_last().unwrap();
+        let (unchanged, additions) = after.split_at(before.len());
         assert_eq!(unchanged, before.as_slice());
+        let new = &additions[0];
         assert_eq!(new.0, MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION);
         assert_eq!(
             new.1,

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "scope": {
+    "types": [
+      "batch",
+      "interactive",
+      "preview"
+    ],
+    "origins": [
+      "portal",
+      "administrator"
+    ]
+  },
+  "coveredTypes": [
+    "batch",
+    "interactive"
+  ],
+  "streamId": "sample-1",
+  "generation": "43",
+  "asOf": "2026-12-10T12:00:00Z",
+  "complete": true,
+  "entryCount": 0,
+  "entries": []
+}

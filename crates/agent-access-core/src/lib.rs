@@ -767,6 +767,9 @@ pub struct TrustedCallerConfig {
     /// Whether the caller may ask whose access key a value is.
     #[serde(default)]
     pub allow_access_key_resolution: bool,
+    /// Type names this caller may export through the access-key snapshot endpoint.
+    #[serde(default)]
+    pub access_key_snapshot_types: Vec<String>,
     /// Whether the caller may resolve a stored human identity-token fingerprint.
     #[serde(default)]
     pub allow_identity_token_resolution: bool,
@@ -1288,6 +1291,35 @@ pub struct PolicyGrantConfig {
 
 pub const POLICY_GRANT_MAX_SUBJECTS: usize = 256;
 
+/// Independent resource budgets for the trusted bulk export route.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, remote = "Self")]
+pub struct AccessKeySnapshotBudgets {
+    pub max_concurrent: u32,
+    pub max_concurrent_per_caller: u32,
+    pub per_caller_per_minute: u32,
+    pub max_entries: u32,
+    pub max_bytes: u32,
+    pub max_candidates: u32,
+    pub timeout_ms: u32,
+}
+
+deserialize_object_only!(AccessKeySnapshotBudgets);
+
+impl Default for AccessKeySnapshotBudgets {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 2,
+            max_concurrent_per_caller: 1,
+            per_caller_per_minute: 6,
+            max_entries: 1024,
+            max_bytes: 8 * 1024 * 1024,
+            max_candidates: 16384,
+            timeout_ms: 10000,
+        }
+    }
+}
+
 /// `[limits]`. The table is required: `upload_spool_dir` has no default, and
 /// every other limit has the built-in default [`LimitsConfig::new`] applies.
 /// An omitted table is reported as its missing `upload_spool_dir`.
@@ -1305,6 +1337,8 @@ pub struct LimitsConfig {
     pub max_concurrent_requests: u32,
     #[serde(default = "default_max_concurrent_per_principal")]
     pub max_concurrent_requests_per_principal: u32,
+    #[serde(default)]
+    pub access_key_snapshots: AccessKeySnapshotBudgets,
     /// Access key resolutions in flight at once, in a pool of their own.
     #[serde(default = "default_max_concurrent_access_key_resolutions")]
     pub max_concurrent_access_key_resolutions: u32,
@@ -1346,6 +1380,7 @@ impl LimitsConfig {
             auth_requests_per_source_per_minute: default_auth_requests_per_source(),
             max_concurrent_requests: default_max_concurrent(),
             max_concurrent_requests_per_principal: default_max_concurrent_per_principal(),
+            access_key_snapshots: AccessKeySnapshotBudgets::default(),
             max_concurrent_access_key_resolutions: default_max_concurrent_access_key_resolutions(),
             max_concurrent_access_key_resolutions_per_caller:
                 default_max_concurrent_access_key_resolutions_per_caller(),
@@ -1845,28 +1880,45 @@ pub fn validate_broker_config(config: &BrokerConfig) -> Result<(), ConfigError> 
                 ));
             }
         }
-        if caller.allow_access_key_resolution
-            && caller.credential_transport != TrustedCallerCredentialTransport::CallerAuthorization
-        {
-            errors.push(format!(
-                "{label}.allow_access_key_resolution requires credential_transport = \"caller_authorization\""
-            ));
+        let mut snapshot_types = BTreeSet::new();
+        for name in &caller.access_key_snapshot_types {
+            if !is_valid_execution_context_value(name)
+                || !config.access_key_types.contains_key(name)
+            {
+                errors.push(format!("{label}.access_key_snapshot_types contains an invalid or undefined type: {name}"));
+            }
+            if !snapshot_types.insert(name) {
+                errors.push(format!(
+                    "{label}.access_key_snapshot_types contains a duplicate type: {name}"
+                ));
+            }
         }
-        if caller.allow_access_key_resolution {
+        for (enabled, field) in [
+            (
+                caller.allow_access_key_resolution,
+                "allow_access_key_resolution",
+            ),
+            (!snapshot_types.is_empty(), "access_key_snapshot_types"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            if caller.credential_transport != TrustedCallerCredentialTransport::CallerAuthorization
+            {
+                errors.push(format!(
+                    "{label}.{field} requires credential_transport = \"caller_authorization\""
+                ));
+            }
             if config.identity.authority != "managed" {
                 errors.push(format!(
-                    "{label}.allow_access_key_resolution requires identity.authority = \"managed\""
+                    "{label}.{field} requires identity.authority = \"managed\""
                 ));
             }
             if config.managed_store.is_none() {
-                errors.push(format!(
-                    "{label}.allow_access_key_resolution requires [managed_store]"
-                ));
+                errors.push(format!("{label}.{field} requires [managed_store]"));
             }
             if config.broker_tokens.is_none() {
-                errors.push(format!(
-                    "{label}.allow_access_key_resolution requires [broker_tokens]"
-                ));
+                errors.push(format!("{label}.{field} requires [broker_tokens]"));
             }
         }
         if caller.allow_forwarded_identity
@@ -4520,6 +4572,27 @@ fn validate_limits(config: &BrokerConfig, errors: &mut Vec<String>) {
     }
     if limits.max_concurrent_requests_per_principal == 0 {
         errors.push("limits.max_concurrent_requests_per_principal must be non-zero".to_string());
+    }
+    let bulk = &limits.access_key_snapshots;
+    for (field, value) in [
+        ("max_concurrent", bulk.max_concurrent),
+        ("max_concurrent_per_caller", bulk.max_concurrent_per_caller),
+        ("per_caller_per_minute", bulk.per_caller_per_minute),
+        ("max_entries", bulk.max_entries),
+        ("max_bytes", bulk.max_bytes),
+        ("max_candidates", bulk.max_candidates),
+        ("timeout_ms", bulk.timeout_ms),
+    ] {
+        if value == 0 {
+            errors.push(format!(
+                "limits.access_key_snapshots.{field} must be non-zero"
+            ));
+        }
+    }
+    if bulk.max_concurrent_per_caller > bulk.max_concurrent {
+        errors.push(
+            "limits.access_key_snapshots.max_concurrent_per_caller exceeds max_concurrent".into(),
+        );
     }
     if limits.max_concurrent_access_key_resolutions == 0 {
         errors.push("limits.max_concurrent_access_key_resolutions must be non-zero".to_string());

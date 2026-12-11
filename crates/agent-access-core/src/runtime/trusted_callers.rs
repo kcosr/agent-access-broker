@@ -49,6 +49,7 @@ pub struct ResolutionCaller {
     name: String,
     access_keys: bool,
     identity_tokens: bool,
+    snapshot_types: Vec<String>,
 }
 
 impl ResolutionCaller {
@@ -58,6 +59,15 @@ impl ResolutionCaller {
 
     pub fn has_any_capability(&self) -> bool {
         self.access_keys || self.identity_tokens
+    }
+
+    /// Export permission is independent of either point-lookup capability.
+    pub fn snapshot_types(&self) -> Result<&[String], IdentityFailure> {
+        if self.snapshot_types.is_empty() {
+            Err(IdentityFailure::CallerAccessKeySnapshotDenied)
+        } else {
+            Ok(&self.snapshot_types)
+        }
     }
 
     pub fn authorize(&self, kind: ResolutionKind) -> Result<(), IdentityFailure> {
@@ -201,6 +211,8 @@ pub(super) fn load_trusted_callers(
                 message: "trusted caller credentials must be distinct".into(),
             });
         }
+        let mut caller = caller.clone();
+        caller.access_key_snapshot_types.sort_unstable();
         // The secret and contract are length-delimited. Never publish or log this digest.
         let contract = json!([
             name,
@@ -211,7 +223,8 @@ pub(super) fn load_trusted_callers(
             caller.allowed_execution_contexts,
             caller.allow_forwarded_identity,
             caller.allow_access_key_resolution,
-            caller.allow_identity_token_resolution
+            caller.allow_identity_token_resolution,
+            caller.access_key_snapshot_types
         ])
         .to_string();
         let mut digest = Sha256::new();
@@ -222,7 +235,7 @@ pub(super) fn load_trusted_callers(
         callers.push(ResolvedTrustedCaller {
             name: name.clone(),
             credential: Arc::from(credential),
-            config: caller.clone(),
+            config: caller,
             binding: digest.finalize().into(),
         });
     }
@@ -350,6 +363,7 @@ impl BrokerRuntime {
             name: caller.name,
             access_keys: caller.config.allow_access_key_resolution,
             identity_tokens: caller.config.allow_identity_token_resolution,
+            snapshot_types: caller.config.access_key_snapshot_types,
         })
     }
 

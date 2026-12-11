@@ -95,6 +95,21 @@ capability is refused before its body is read or parsed, using
 `broker_caller_access_key_resolution_denied`; no refusal on this route spends
 a sign-in budget. The route writes no audit records for any outcome.
 
+### Scoped access-key snapshots
+
+Set `access_key_snapshot_types` on a dedicated caller to authorize enumeration of eligible portal- and administrator-issued keys. Every name must be a configured access-key type. Omission or an empty list grants no export permission. A credential may have both this grant and `allow_access_key_resolution`, or either alone. Use the same managed-store and caller-authorization prerequisites as for raw-key resolution.
+
+```toml
+[identity.trusted_callers.lookup_service]
+credential_ref = "file:/run/secrets/lookup-service"
+context_mode = "fixed"
+execution_context = "default"
+allow_access_key_resolution = true
+access_key_snapshot_types = ["batch", "interactive"]
+```
+
+An export discloses subjects, groups, key identifiers, cache fingerprints and validity for the authorized type intersection. Protect the caller secret and the recipient’s cache accordingly. A narrower caller grant takes effect on the next authorized export. See the [snapshot protocol](http-api.md#access-key-resolution-snapshots).
+
 ### Identity-token resolution
 
 `allow_identity_token_resolution = true` enables the fingerprint form of

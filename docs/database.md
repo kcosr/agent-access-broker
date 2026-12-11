@@ -66,8 +66,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `035_imported_gateway_routes`, `036_microsoft_enrollments`, and
 `037_application_access`, `038_confluence_content_resources`,
 `039_resource_browser_urls`, `040_access_keys`,
-`041_application_access_keys`, `042_application_grants`, and
-`043_application_client_ids` in order. The
+`041_application_access_keys`, `042_application_grants`,
+`043_application_client_ids`, and `044_access_key_snapshots` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -115,6 +115,8 @@ column to `client_id` and removes four unused columns from the application
 grants, codes and pending requests. Existing client bindings, refresh
 state, codes and requests are preserved. Older binaries reject the newer
 ledger. See [upgrade and rollback](operator-guide.md#upgrade-and-rollback).
+
+Migration `044_access_key_snapshots` records an immutable SHA-256 cache fingerprint at portal and administrator issuance, and initializes the durable export stream and generation. Existing rows retain their ordinary lookup HMAC and a NULL export fingerprint. Application forwarded identity uses its existing separate field. A qualifying legacy row needs reissuance or retirement before its scope can be exported completely. See [access-key resolution snapshots](http-api.md#access-key-resolution-snapshots).
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
