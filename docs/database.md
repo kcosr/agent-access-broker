@@ -667,12 +667,12 @@ A key is active only while all of these hold: it is not revoked or expired;
 its owner is enabled; a person's
 [identity access](#managed-identity-access-and-bindings) is not paused; the
 owner holds a usable username whose incarnation is
-the one the key records; the owner holds at most 64 distinct active groups;
+the one the key records; the owner holds at most 256 distinct active groups;
 and at least one carried access key type is configured and
 either has an unlimited maximum or is within its finite maximum counted
 from `created_at`. That type must be allowed by the owner's access key type
 setting: not denied by the account, and allowed by the
-account or by an active group it belongs to. Both the 64-group limit and the
+account or by an active group it belongs to. Both the 256-group limit and the
 type decision count local memberships. They also count Microsoft-linked
 memberships while directory integration is on. A key
 whose owner's name was changed or taken away, or whose owner lost access to

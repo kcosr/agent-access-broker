@@ -335,7 +335,7 @@ fn options_schema() -> Value {
                 "description": "Whether the person owns any access key, whoever issued it and whatever its state."},
             "problem": {"enum": ["no_account_username", "account_username_awaiting_confirmation",
                 "account_username_reserved", "group_limit_exceeded", null],
-                "description": "Why no access key of the person's can work now, when they can create a key or own one and only an administrator can remove the cause: no usable username, or more than 64 distinct active groups (group_limit_exceeded). The count includes local memberships and, while directory integration is on, Microsoft-linked memberships. The value is the status every key of theirs lists. Null otherwise: for a person with hasSelfServiceType and hasKeys both false, and when refusal is principal_disabled, identity_access_paused or identity_access_missing, which a resolution finds first."}
+                "description": "Why no access key of the person's can work now, when they can create a key or own one and only an administrator can remove the cause: no usable username, or more than 256 distinct active groups (group_limit_exceeded). The count includes local memberships and, while directory integration is on, Graph-confirmed Microsoft memberships. The value is the status every key of theirs lists. Null otherwise: for a person with hasSelfServiceType and hasKeys both false, and when refusal is principal_disabled, identity_access_paused or identity_access_missing, which a resolution finds first."}
         }
     })
 }

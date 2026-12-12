@@ -700,15 +700,17 @@ The Broker does not issue a key that could not work. The account must be
 one whose keys resolve: enabled, for a person with identity access that is
 not paused, with a usable name (a person's username, and for a service
 account an ID that is not a reserved or listed username), and in at most
-64 groups. The limit counts local groups with directory integration off and
+256 groups. The limit counts local groups with directory integration off and
 local plus Microsoft-linked groups with it on. Otherwise the command is refused with the reason, the
 same code the account's page shows as its access key problem and every key
 the account already holds lists as its status: `principal_disabled`,
 `identity_access_paused`, `no_account_username`,
 `account_username_awaiting_confirmation`, `account_username_reserved` or
-`group_limit_exceeded`. Remove the cause and issue again; keys issued
-before are not ended by it and work again once it is gone. A person's own
-request is refused in the same states.
+`group_limit_exceeded`. For a group limit refusal, review the account’s
+memberships on the **Groups** tab and remove unneeded memberships until
+the account belongs to at most 256 distinct active groups. A fresh lookup
+restores otherwise valid keys automatically. A person's own request is
+refused in the same states.
 
 A key you issue for a person is theirs. It works as that person, they see
 it among their own keys, marked as issued by an administrator, and can

@@ -3096,7 +3096,7 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
 
     // More local groups than a resolution returns.
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    for index in 0..65 {
+    for index in 0..257 {
         let group_id = format!("team-{index:02}");
         m.store
             .create_group(
@@ -3119,8 +3119,8 @@ async fn neither_route_issues_a_key_for_an_account_whose_keys_could_not_resolve(
         "the account exceeds the access-key limit of 64 active groups. Local memberships count, and Microsoft-linked memberships also count while directory integration is on"
     );
     refused_to_her("group_limit_exceeded").await;
-    m.store.remove_group("alice", "team-64").unwrap();
-    issues("issues-64-groups").await;
+    m.store.remove_group("alice", "team-256").unwrap();
+    issues("issues-256-groups").await;
 
     // A person whose identity access is paused, and a disabled account:
     // her session is of no use then, so only the administrator can ask.
@@ -3459,7 +3459,7 @@ async fn an_administrator_issues_for_a_person_and_the_token_is_the_person_s_own(
     // In more local groups than a resolution returns, no key of hers
     // works: her options name the problem with the status her keys list.
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    for index in 0..65 {
+    for index in 0..257 {
         let group_id = format!("team-{index:02}");
         m.store
             .create_group(
@@ -3499,13 +3499,16 @@ async fn an_administrator_issues_for_a_person_and_the_token_is_the_person_s_own(
             "reason": "group_limit_exceeded"
         })
     );
-    m.store.remove_group("alice", "team-64").unwrap();
+    m.store.remove_group("alice", "team-256").unwrap();
     assert_eq!(
-        facts(&options("options-64-groups").await),
+        facts(&options("options-256-groups").await),
         (true, true, Value::Null)
     );
-    assert!(account_problem("detail-64-groups").await.is_null());
-    assert_eq!(m.resolve("resolve-64-groups", &token).await["active"], true);
+    assert!(account_problem("detail-256-groups").await.is_null());
+    assert_eq!(
+        m.resolve("resolve-256-groups", &token).await["active"],
+        true
+    );
     let revoked = m
         .alice_ok(
             Method::DELETE,

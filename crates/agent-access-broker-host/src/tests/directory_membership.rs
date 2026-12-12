@@ -2212,7 +2212,7 @@ async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys()
     assert!(active());
     assert_eq!(identity()["groups"], json!([TEAM]));
     // The cap applies to the union even when neither source alone exceeds it.
-    for i in 0..64 {
+    for i in 0..256 {
         let local = format!("local-{i}");
         store
             .create_group(
@@ -2228,10 +2228,23 @@ async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys()
             )
             .unwrap();
         store.add_group(&id, &local, "test").unwrap();
+        if i == 254 {
+            assert!(active());
+            assert_eq!(identity()["groups"].as_array().unwrap().len(), 256);
+            // Simulate a local membership retained from before the directory link.
+            conn.execute(
+                "INSERT INTO principal_groups (principal_id, group_id, created_at, created_by)
+                 VALUES (?1, ?2, '2026-01-01T00:00:00Z', 'test')",
+                [&id[..], TEAM],
+            )
+            .unwrap();
+            assert_eq!(identity()["groups"].as_array().unwrap().len(), 256);
+            store.remove_group(&id, TEAM).unwrap();
+        }
     }
     assert_eq!(identity()["reason"], "group_limit_exceeded");
     assert!(!active());
-    for i in 0..64 {
+    for i in 0..256 {
         store.remove_group(&id, &format!("local-{i}")).unwrap();
     }
     assert!(active());

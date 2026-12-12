@@ -3355,10 +3355,10 @@ prevent its removal. See
 [access key type retirement](operator-guide.md#access-key-type-retirement). An
 access key type added later is never added to a saved setting.
 
-A resolution answer is at most 16 KiB, and a key carries at most 16 access
+A resolution answer is at most 64 KiB, and a key carries at most 16 access
 key types. The largest answer these limits allow, 16 types with 64-byte IDs
-for a subject with a 256-byte name and 64 groups with 128-byte IDs, is
-10,804 bytes including a 64-byte application ID, so no configuration is refused
+for a subject with a 256-byte name and 256 groups with 128-byte IDs, is
+35,956 bytes including a 64-byte application ID, so no configuration is refused
 for the size of its answers.
 
 ## Usernames

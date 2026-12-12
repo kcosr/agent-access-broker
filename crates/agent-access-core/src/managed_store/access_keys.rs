@@ -25,9 +25,9 @@ pub const APPLICATION_ACCESS_MAX_LIVE_KEYS: u64 = 256;
 /// Maximum records evaluated by one page; one extra row detects continuation.
 pub const ACCESS_KEY_LIST_MAX_RECORDS: usize = 200;
 /// Groups a resolution may return.
-pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 64;
+pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 256;
 /// The largest resolution answer, in bytes.
-pub const ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES: usize = 16 * 1024;
+pub const ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 #[path = "access_key_snapshots.rs"]
 mod snapshots;
@@ -307,7 +307,7 @@ impl AccessKeyRefused {
                 "the account's username is reserved by the operator and cannot be used"
             }
             AccessKeyRefusal::GroupLimitExceeded => {
-                "the account exceeds the access-key limit of 64 active groups. Local memberships count, and Microsoft-linked memberships also count while directory integration is on"
+                "the account exceeds the access-key limit of 256 active groups. Local memberships count, and Graph-confirmed Microsoft memberships also count while directory integration is on. Reduce the count to 256 or fewer to restore resolution"
             }
             AccessKeyRefusal::AccessKeyTypeUnknown => {
                 "a requested access key type is not configured"

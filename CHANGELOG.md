@@ -498,7 +498,12 @@ All notable changes to this project are documented in this file.
   independent `allow_identity_token_resolution` capability accepts an identity
   token fingerprint on the same route and returns its human username and local
   groups, or a stored-inactive owner and reason without key fields. Only the
-  bare inactive answer counts as unknown. Identity-token resolution and the
+  bare inactive answer counts as unknown. Upgrade resolving services first
+  to handle up to 256 distinct active groups and 64 KiB per answer, including
+  answers in snapshots. Otherwise valid credentials previously blocked only by
+  the 64-group limit can work again without reissue. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  Identity-token resolution and the
   local helper require managed identity/storage and credential encryption, not
   `[broker_tokens]`; without it, `identity.mode = "required"` or `"optional"`
   still needs a trusted caller that forwards or asserts identity, otherwise the
@@ -514,7 +519,7 @@ All notable changes to this project are documented in this file.
   `broker_account_username_not_found`, `broker_access_key_denied`,
   `broker_access_key_not_found` and `broker_access_key_answer_too_large`. See
   [access key resolution](docs/http-api.md#access-key-resolution).
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#129](https://github.com/kcosr/agent-access-broker/pull/129))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#129](https://github.com/kcosr/agent-access-broker/pull/129), [#162](https://github.com/kcosr/agent-access-broker/pull/162))
 
 - **Username and access key administration.** Administrators view each
   account's username, choose whether it follows the email or is set by
@@ -545,13 +550,13 @@ All notable changes to this project are documented in this file.
   carries and whether it still holds it; and a person's options name the
   problem only an administrator can remove. No key is issued for an
   account whose keys could not resolve (disabled, identity access paused,
-  no usable username, more than 64 local groups): both mints refuse with
+  no usable username, more than 256 distinct active groups): both mints refuse with
   the code the account's keys list as their status. Accounts may hold at most
   100 unrevoked, unexpired keys across origins; both lists return bounded pages
   with `limit` and `nextCursor`.
   See [usernames and access keys](docs/http-api.md#usernames-and-access-keys)
   and the [administrator guide](docs/administrator-guide.md#usernames-and-access-keys).
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#162](https://github.com/kcosr/agent-access-broker/pull/162))
 
 - **Portal screens for access keys and usernames.** **My access > Keys** lists
   a person's access keys with what each gives access to, issues one on its own

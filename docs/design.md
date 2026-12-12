@@ -1431,7 +1431,7 @@ ineligible. Without an eligible match JIT denies admission, and a pending
 account can complete without the group. The store also fences renewal starts and
 commits with the applied directory marker.
 Access keys and identity tokens use the same active groups. The key resolution
-limit of 64 covers local and Microsoft-linked groups together.
+limit of 256 counts each distinct local or Graph-confirmed group once.
 
 ### Microsoft membership renewal
 
@@ -1937,7 +1937,7 @@ names.
 **Issuance.** A person creates a key from their own signed-in browser
 session, for types they may hold that are open to self-service. No key is
 issued that could not work. Both ways of issuing first check `account_standing`.
-The account must be enabled, have a usable username and hold at most 64
+The account must be enabled, have a usable username and hold at most 256
 distinct active groups. A person's identity access must also be present and
 unpaused. Local memberships count in both switch states and Microsoft-linked
 memberships count while directory integration is on. A refusal gives the same
@@ -2015,7 +2015,7 @@ and refusal itself. Audit-store availability never changes an answer; issue,
 revoke, settings and username changes retain their audits. A resolution reads
 current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
-never returns fewer groups than the subject holds: beyond 64 the key is
+never returns fewer groups than the subject holds: beyond 256 the key is
 inactive instead.
 
 The identity-token request has exactly `identityTokenFingerprint`, a lowercase
@@ -2034,7 +2034,7 @@ capacity, size limits, discovery exclusion and unaudited outcomes.
 | Owner disabled, or a person's identity access paused | Not active until re-enabled or resumed |
 | Username changed or released | Not active: its incarnation is no longer current |
 | Username reserved, or awaiting confirmation | Not active until usable again |
-| More than 64 distinct active groups (local memberships always count, Microsoft-linked memberships count while directory integration is on) | Inactive until the count falls to 64 or fewer |
+| More than 256 distinct active groups (local memberships always count, Microsoft-linked memberships count while directory integration is on) | Inactive until the count falls to 256 or fewer |
 | A type removed, withdrawn or outlived | The key works with the types that remain, or is not active with none |
 | Local membership changes, or Microsoft-linked membership changes while directory integration is on | The answer carries the groups held now |
 
