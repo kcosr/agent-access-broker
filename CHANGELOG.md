@@ -482,7 +482,7 @@ All notable changes to this project are documented in this file.
   `broker_account_username_not_found`, `broker_access_key_denied`,
   `broker_access_key_not_found` and `broker_access_key_answer_too_large`. See
   [access key resolution](docs/http-api.md#access-key-resolution).
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#129](https://github.com/kcosr/agent-access-broker/pull/129))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#129](https://github.com/kcosr/agent-access-broker/pull/129), [#162](https://github.com/kcosr/agent-access-broker/pull/162))
 
 - **Username and access key administration.** Administrators view each
   account's username, choose whether it follows the email or is set by
@@ -519,7 +519,7 @@ All notable changes to this project are documented in this file.
   with `limit` and `nextCursor`.
   See [usernames and access keys](docs/http-api.md#usernames-and-access-keys)
   and the [administrator guide](docs/administrator-guide.md#usernames-and-access-keys).
-  ([#127](https://github.com/kcosr/agent-access-broker/pull/127))
+  ([#127](https://github.com/kcosr/agent-access-broker/pull/127), [#162](https://github.com/kcosr/agent-access-broker/pull/162))
 
 - **Portal screens for access keys and usernames.** **My access > Keys** lists
   a person's access keys with what each gives access to, issues one on its own

@@ -489,9 +489,9 @@ for (const administered of [false, true]) {
       await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("continuous-tool");
       await expect(editor(page).getByRole("complementary", { name: "Access key summary" })).toContainText("Never expires");
       await issueButton(page).click();
-      expect(model.issued).toEqual([{ pathname: administered ? `/v1/admin/principals/${DANA}/access-keys` : "/v1/access-keys", body: { name: "continuous-tool", accessKeyTypes: ["premium-models", "inference"], lifetime: "never" } }]);
       const dialog = page.getByRole("dialog", { name: "Access key created" });
       await expect(dialog).toContainText("ExpiresNever");
+      expect(model.issued).toEqual([{ pathname: administered ? `/v1/admin/principals/${DANA}/access-keys` : "/v1/access-keys", body: { name: "continuous-tool", accessKeyTypes: ["premium-models", "inference"], lifetime: "never" } }]);
       await dialog.getByRole("button", { name: "Done", exact: true }).click();
       await expect(row(page, "continuous-tool").getByRole("cell", { name: "Never", exact: true })).toHaveCount(2);
       const drawer = page.getByRole("complementary", { name: "Access key continuous-tool" });
