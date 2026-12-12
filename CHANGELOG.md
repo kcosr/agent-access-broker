@@ -1079,6 +1079,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Editing the Microsoft Object ID when linking a login in the portal now
+  clears both the principal ID confirmation and the acknowledgment.
+  ([#161](https://github.com/kcosr/agent-access-broker/pull/161))
+
 - Local stdio MCP returns `resultType: "complete"` on completed tool replies
   for clients using MCP `2026-07-28`. See [MCP client interfaces](docs/mcp.md).
   ([#152](https://github.com/kcosr/agent-access-broker/pull/152))

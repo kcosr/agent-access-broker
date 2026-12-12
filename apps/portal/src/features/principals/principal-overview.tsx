@@ -476,7 +476,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled, notice, on
         </> : <AdminButton icon="key" onClick={() => { setEnableAcknowledged(false); setEnableError(null); setEnableOpen(true); }}>{enableLabel}</AdminButton>}
 
       </SettingsRow>
-      <SettingsRow label="Microsoft" group={directoryOn} alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
+      <SettingsRow label="Microsoft" group alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
           <div className="pt-microsoft-method">
             <div className="grid justify-items-start gap-1">

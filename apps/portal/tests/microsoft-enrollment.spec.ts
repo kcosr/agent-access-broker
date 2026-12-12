@@ -208,6 +208,35 @@ test("duplicate enrollment creation leaves the populated form for correction", a
   expect(model.writes).toHaveLength(1);
 });
 
+test("changing the Microsoft Object ID requires fresh confirmation before linking", async ({ page }) => {
+  const model = await fixture(page, false);
+  model.microsoftEnabled = true;
+  await page.goto(`${assets.baseUrl}/ui/admin/principals/prepared`);
+  const form = signIn(page);
+  const objectId = form.getByLabel("Microsoft User Object ID", { exact: true });
+  const confirmId = form.getByLabel("Confirm Principal ID", { exact: true });
+  const acknowledgment = form.getByRole("checkbox", { name: /Microsoft account.*prepared/ });
+  const link = form.getByRole("button", { name: /^Link Microsoft/ });
+  await objectId.fill("11111111-2222-4333-8444-555555555555");
+  await confirmId.fill("prepared");
+  await acknowledgment.check();
+  await expect(link).toBeEnabled();
+
+  const replacement = "22222222-3333-4444-8555-666666666666";
+  await objectId.fill(replacement);
+  await expect(confirmId).toHaveValue("");
+  await expect(acknowledgment).not.toBeChecked();
+  await expect(link).toBeDisabled();
+  await confirmId.fill("prepared");
+  await expect(link).toBeDisabled();
+  expect(model.writes).toEqual([]);
+  await acknowledgment.check();
+  await link.click();
+  await expect.poll(() => model.writes).toEqual([{
+    method: "PUT", path: "/v1/admin/principals/prepared/login-methods/oidc/microsoft", body: { userObjectId: replacement }
+  }]);
+});
+
 test("pending enrollment shows disabled reservations and blocks direct Object-ID linking", async ({ page }) => {
   const model = await fixture(page);
   model.principal.status = "disabled";
