@@ -1068,6 +1068,27 @@ fn shared_fixture(name: &str) -> String {
     .unwrap()
 }
 
+#[test]
+fn shared_max_group_answers_exercise_both_resolution_limits() {
+    for name in [
+        "answer.active.max-groups.json",
+        "answer.identity-token.active.max-groups.json",
+    ] {
+        let wire = shared_fixture(name);
+        let answer: Value = serde_json::from_str(&wire).unwrap();
+        let groups = answer["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), ACCESS_KEY_RESOLUTION_MAX_GROUPS);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.as_str().unwrap().len() == 128)
+        );
+        // Consumers must handle answers above the old cap even without whitespace.
+        assert!(serde_json::to_vec(&answer).unwrap().len() > 16 * 1024);
+        assert!(wire.len() <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
+    }
+}
+
 /// The store produces exactly the active portal and administrator answers,
 /// for a service account and for a person, and the inactive answer of the
 /// shared fixtures.
@@ -1091,7 +1112,8 @@ fn resolution_answers_are_exactly_the_shared_wire_answers() {
             "answer.active.administrator.json",
             "answer.active.administrator-user.json",
             "answer.active.never.json",
-            "answer.active.never-finite-type.json"
+            "answer.active.never-finite-type.json",
+            "answer.active.max-groups.json"
         ]
     );
     let unmatched_fixture = index["answers"]["endpointInactiveForms"]["unknownOrMalformedKey"]
@@ -1337,14 +1359,26 @@ fn inactive_resolutions_carry_the_reason_and_stored_identity() {
 
     // More groups than an answer may hold is not answered with fewer.
     let many = mint(&["inference"]);
-    for index in 0..64 {
-        group(&store, &format!("g{index}"), &["usr-alice"]);
+    for count in 1..=256 {
+        group(&store, &format!("g{count}"), &["usr-alice"]);
+        if matches!(count, 64 | 65 | 255 | 256) {
+            assert_eq!(active(check(&many.key, now)).groups.len(), count);
+        }
     }
-    assert_eq!(active(check(&many.key, now)).groups.len(), 64);
-    group(&store, "g64", &["usr-alice"]);
+    group(&store, "one-too-many", &["usr-alice"]);
     assert_eq!(
         reason(check(&many.key, now)),
         AccessKeyInactiveReason::GroupLimitExceeded
+    );
+    store.remove_group("usr-alice", "one-too-many").unwrap();
+    assert_eq!(active(check(&many.key, now)).groups.len(), 256);
+    assert_eq!(
+        reason(check(&revoked.key, now)),
+        AccessKeyInactiveReason::Revoked
+    );
+    assert_eq!(
+        reason(check(&many.key, now + Duration::days(1))),
+        AccessKeyInactiveReason::Expired
     );
 }
 
@@ -2363,7 +2397,7 @@ fn a_person_s_options_name_the_problem_only_an_administrator_can_remove() {
     // One more local group and no key of hers resolves: the options name
     // the reason, which is the status her keys list, and a mint is refused
     // for it, since the key could not work.
-    group(&store, "team-64", &["usr-alice"]);
+    group(&store, "one-too-many", &["usr-alice"]);
     assert_eq!(
         problem("usr-alice"),
         Some(AccessKeyInactiveReason::GroupLimitExceeded)
@@ -2396,7 +2430,7 @@ fn a_person_s_options_name_the_problem_only_an_administrator_can_remove() {
         store
             .patch_group(
                 GroupPatchRequest {
-                    group_id: "team-64".into(),
+                    group_id: "one-too-many".into(),
                     display_name: None,
                     description: None,
                     status: Some(status.into()),
@@ -4139,6 +4173,10 @@ fn snapshot_pins_a_cut_across_connections_and_never_marks_keys_used() {
 #[test]
 fn snapshot_projects_eligible_types_and_refuses_oversized_complete_results() {
     let (_dir, store) = fixture();
+    // The answer may exceed 16 KiB but must still fit the aggregate export.
+    for index in 0..256 {
+        group(&store, &format!("g{index:0127}"), &["robot"]);
+    }
     let key = mint_admin(&store, "robot", &["packages", "inference"], HOUR).unwrap();
     let types = access_key_types();
     let cut = || store.begin_access_key_resolution_snapshot(&types).unwrap();
@@ -4155,6 +4193,14 @@ fn snapshot_projects_eligible_types_and_refuses_oversized_complete_results() {
         .unwrap()
         .retain(|t| t["name"] == "inference");
     assert_eq!(*row, expected);
+    assert_eq!(row["groups"].as_array().unwrap().len(), 256);
+    assert!(serde_json::to_vec(row).unwrap().len() > 16 * 1024);
+    group(&store, "one-too-many", &["robot"]);
+    assert_eq!(
+        export(cut(), &["inference"], snapshot_limits()).unwrap()["entryCount"],
+        0
+    );
+    store.remove_group("robot", "one-too-many").unwrap();
     let too_small = [
         AccessKeySnapshotLimits {
             max_candidates: 0,

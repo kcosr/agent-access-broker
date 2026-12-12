@@ -652,7 +652,7 @@ A key is active only while all of these hold: it is not revoked or expired;
 its owner is enabled; a person's
 [identity access](#managed-identity-access-and-bindings) is not paused; the
 owner holds a usable username whose incarnation is
-the one the key records; the owner holds at most 64 groups by active local
+the one the key records; the owner holds at most 256 groups by active local
 membership; and at least one carried access key type is configured and
 either has an unlimited maximum or is within its finite maximum counted
 from `created_at`. That type must be allowed by the owner's access key type

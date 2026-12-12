@@ -1176,7 +1176,7 @@ Residual risks: the Broker cannot end a session a resolving service already
 admitted, only answer its next question; a compromised resolving service
 can use every key it sees; the Broker retains no resolution history beyond
 a coarse last-used time, so investigation relies on the resolving service's
-logs; and an account in more than 64 local groups has no working key until
+logs; and an account in more than 256 active local groups has no working key until
 an administrator reduces its memberships.
 
 ## Residual risks

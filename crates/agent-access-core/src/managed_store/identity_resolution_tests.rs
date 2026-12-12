@@ -210,7 +210,7 @@ fn every_account_standing_refusal_matches_its_shared_inactive_form() {
                 AccountUsernamePolicy::for_test(&["example.com"], &["alice"], &[]),
             ),
             "group_limit_exceeded" => {
-                for n in 0..65 {
+                for n in 0..257 {
                     group(&store, &format!("group-{n}"));
                 }
             }
@@ -283,12 +283,15 @@ fn username_and_incarnation_are_current_and_confirmation_is_required() {
 #[test]
 fn groups_are_complete_bounded_and_current() {
     let (_dir, store, _ring) = fixture();
-    for n in 0..64 {
-        group(&store, &format!("group-{n:02}"));
+    for count in 1..=256 {
+        group(&store, &format!("group-{count:03}"));
+        if matches!(count, 64 | 65 | 255) {
+            assert_eq!(answer(&store)["groups"].as_array().unwrap().len(), count);
+        }
     }
     let active = answer(&store);
     assert_eq!(active["active"], true);
-    assert_eq!(active["groups"].as_array().unwrap().len(), 64);
+    assert_eq!(active["groups"].as_array().unwrap().len(), 256);
     assert!(serde_json::to_vec(&active).unwrap().len() < ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
     group(&store, "one-too-many");
     assert_eq!(answer(&store)["reason"], "group_limit_exceeded");

@@ -55,7 +55,7 @@ const OWN_REASONS: Record<AccessKeyProblem | AccessKeyRefusal, string> = {
   no_account_username: "You have no username yet. Ask an administrator to set one.",
   account_username_awaiting_confirmation: "Your username is waiting for an administrator to confirm it. Ask an administrator for help.",
   account_username_reserved: "Your username is one the operator reserved. Ask an administrator to set another.",
-  group_limit_exceeded: "You are in too many groups for access keys to work. Ask an administrator for help.",
+  group_limit_exceeded: "You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys.",
   identity_access_paused: "Your access is paused. Ask an administrator for help.",
   identity_access_missing: "Your access cannot be confirmed. Ask an administrator for help.",
   principal_disabled: "Your account is disabled. Ask an administrator for help.",
@@ -88,7 +88,7 @@ const STATUS_LABELS: Record<Exclude<AccessKeyStatus, "active">, AccessKeyStatusL
   no_account_username: { label: "No username", tone: "warning", quiet: false, title: "The owner has no username. An administrator sets one." },
   account_username_awaiting_confirmation: { label: "Username unconfirmed", tone: "warning", quiet: false, title: "The owner’s username is waiting for an administrator to confirm it." },
   account_username_reserved: { label: "Username reserved", tone: "warning", quiet: false, title: "The owner’s username is one the operator reserved." },
-  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false, title: "The owner is in too many groups for access keys to work." },
+  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false, title: "Access keys require 256 or fewer active groups." },
   identity_access_paused: { label: "Access paused", tone: "warning", quiet: false, title: "The owner’s access is paused." },
   identity_access_missing: { label: "Access unavailable", tone: "warning", quiet: false, title: "The owner’s access is unavailable." },
   principal_disabled: { label: "Account disabled", tone: "muted", quiet: false, title: "The owner’s account is disabled." },
@@ -297,7 +297,7 @@ const ADMIN_ACCOUNT_REASONS: Record<AccessKeyAccountProblem, string> = {
   no_account_username: "This account has no username. Set one on the Overview tab first.",
   account_username_awaiting_confirmation: "This account’s username is waiting for confirmation. Confirm it on the Overview tab first.",
   account_username_reserved: "This account’s username is one the operator reserved. Set another on the Overview tab first.",
-  group_limit_exceeded: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first."
+  group_limit_exceeded: "Access keys require 256 or fewer active groups. Remove unneeded memberships on the Groups tab to restore access."
 };
 
 /** What an administrator's refused issue for an account says. */

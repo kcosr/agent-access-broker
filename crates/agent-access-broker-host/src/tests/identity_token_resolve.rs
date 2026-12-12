@@ -86,7 +86,7 @@ fn identity_schema(answer: &Value, index: &Value) -> bool {
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
                 })
                 && answer["groups"].as_array().is_some_and(|groups| {
-                    groups.len() <= 64
+                    groups.len() <= index["limits"]["groups"].as_u64().unwrap() as usize
                         && groups.iter().all(|group| {
                             is_subject_id(group, 128)
                                 && !group.as_str().unwrap().contains(['@', '+'])
@@ -331,8 +331,9 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
     );
 
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    for n in 0..64 {
-        let group = format!("extra-{n}");
+    // Alice already holds platform.
+    for n in 0..256 {
+        let group = format!("g{n:0127}");
         resolver
             .store
             .create_group(
@@ -350,6 +351,14 @@ async fn stored_identity_tokens_ignore_the_unknown_rate_including_every_inactive
         resolver.store.add_group("alice", &group, "admin").unwrap();
     }
     assert_stored_inactive(&resolver, "group_limit_exceeded").await;
+    resolver.store.remove_group("alice", "platform").unwrap();
+    let (status, bytes) = resolver
+        .resolve_raw("identity-256-groups", request_body())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.len() > 16 * 1024);
+    let active = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert_eq!(active["groups"].as_array().unwrap().len(), 256);
     let gate = resolver.store.identity_access("alice").unwrap();
     let db = rusqlite::Connection::open(&resolver.fixture.store_path).unwrap();
     db.execute(

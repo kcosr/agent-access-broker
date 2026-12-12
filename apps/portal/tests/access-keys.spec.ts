@@ -215,7 +215,7 @@ test.describe("a person's access keys", () => {
   // (it is null for a paused or missing identity access, which a resolution finds first).
   for (const [code, isProblem, reason] of [
     ["no_account_username", true, "You have no username yet. Ask an administrator to set one."],
-    ["group_limit_exceeded", true, "You are in too many groups for access keys to work. Ask an administrator for help."],
+    ["group_limit_exceeded", true, "You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys."],
     ["account_username_awaiting_confirmation", true, "Your username is waiting for an administrator to confirm it. Ask an administrator for help."],
     ["account_username_reserved", true, "Your username is one the operator reserved. Ask an administrator to set another."],
     ["identity_access_paused", false, "Your access is paused. Ask an administrator for help."],
@@ -276,7 +276,7 @@ test.describe("a person whose identity access is paused", () => {
 
 test.describe("an issue refused because no key of the account could work", () => {
   for (const [code, own, administered, fix] of [
-    ["group_limit_exceeded", "You are in too many groups for access keys to work. Ask an administrator for help.", "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first.", "Open Groups"],
+    ["group_limit_exceeded", "You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys.", "Access keys require 256 or fewer active groups. Remove unneeded memberships on the Groups tab to restore access.", "Open Groups"],
     ["identity_access_missing", "Your access cannot be confirmed. Ask an administrator for help.", "This person’s identity access record is missing, so their access keys cannot work. Ask the operator to check the managed store.", null]
   ] as const) {
     test(`${code}: a person's form says why and keeps the draft, then the page is blocked once the options are read`, async ({ page }) => {
@@ -489,9 +489,9 @@ for (const administered of [false, true]) {
       await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("continuous-tool");
       await expect(editor(page).getByRole("complementary", { name: "Access key summary" })).toContainText("Never expires");
       await issueButton(page).click();
-      expect(model.issued).toEqual([{ pathname: administered ? `/v1/admin/principals/${DANA}/access-keys` : "/v1/access-keys", body: { name: "continuous-tool", accessKeyTypes: ["premium-models", "inference"], lifetime: "never" } }]);
       const dialog = page.getByRole("dialog", { name: "Access key created" });
       await expect(dialog).toContainText("ExpiresNever");
+      expect(model.issued).toEqual([{ pathname: administered ? `/v1/admin/principals/${DANA}/access-keys` : "/v1/access-keys", body: { name: "continuous-tool", accessKeyTypes: ["premium-models", "inference"], lifetime: "never" } }]);
       await dialog.getByRole("button", { name: "Done", exact: true }).click();
       await expect(row(page, "continuous-tool").getByRole("cell", { name: "Never", exact: true })).toHaveCount(2);
       const drawer = page.getByRole("complementary", { name: "Access key continuous-tool" });
@@ -987,7 +987,7 @@ test.describe("why no key of an account can work (accessKeyProblem)", () => {
     { problem: "account_username_reserved", principal: ALICE, reason: "This account’s username is one the operator reserved. Set another on the Overview tab first.", fix: "Open Overview", setup: (model) => {
       model.accounts[ALICE]!.accountUsername = { ...model.accounts[ALICE]!.accountUsername, state: "reserved", name: allocation(ALICE, "alice", { state: "reserved" }) };
     } },
-    { problem: "group_limit_exceeded", principal: ALICE, reason: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first.", fix: "Open Groups" },
+    { problem: "group_limit_exceeded", principal: ALICE, reason: "Access keys require 256 or fewer active groups. Remove unneeded memberships on the Groups tab to restore access.", fix: "Open Groups" },
     { problem: "account_username_reserved", principal: SERVICE, reason: "This service account’s ID is a username the operator reserved. Ask the operator to change the username settings.", fix: null, setup: (model) => {
       model.accounts[SERVICE]!.accountUsername = { ...model.accounts[SERVICE]!.accountUsername, state: "reserved", name: allocation(SERVICE, SERVICE, { holderKind: "service_account", origin: "service_account", state: "reserved" }) };
     } },
