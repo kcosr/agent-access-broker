@@ -336,7 +336,7 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
             "groups" => {
                 let contexts =
                     agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-                for index in 0..65 {
+                for index in 0..257 {
                     let group_id = format!("group-{index}");
                     store
                         .create_group(
@@ -377,6 +377,15 @@ async fn every_username_and_group_standing_refusal_leaves_the_connection_usable(
         let (status, body) = apps.refresh(refresh).await;
         assert_eq!(status, StatusCode::OK, "{standing}: {body}");
         assert_eq!(apps.admin_access().await[0]["liveTokenCount"], 2);
+        if standing == "groups" {
+            store.remove_group("alice", "group-256").unwrap();
+            assert_eq!(
+                mint_key(&apps, refresh, APPLICATION_ACCESS_KEY_RESOURCE)
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+        }
     }
 }
 

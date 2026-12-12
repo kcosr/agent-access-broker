@@ -3,8 +3,8 @@
   "keyGrammar": "aab_ak_ followed by 43 characters of [A-Za-z0-9_-]",
   "limits": {
     "requestBodyBytes": 4096,
-    "answerBytes": 16384,
-    "groups": 64,
+    "answerBytes": 65536,
+    "groups": 256,
     "types": 16
   },
   "requests": {
@@ -45,7 +45,8 @@
       "answer.active.administrator.json",
       "answer.active.administrator-user.json",
       "answer.active.never.json",
-      "answer.active.never-finite-type.json"
+      "answer.active.never-finite-type.json",
+      "answer.active.max-groups.json"
     ],
     "callerTreatsAsInactive": [
       "answer.inactive.json",
@@ -84,7 +85,7 @@
       },
       {
         "file": "answer.invalid.too-many-groups.json",
-        "why": "more than 64 groups"
+        "why": "more than 256 groups"
       },
       {
         "file": "answer.invalid.key-id-grammar.json",
@@ -236,7 +237,8 @@
     "answers": {
       "callerAcceptsAsSubject": [
         "answer.identity-token.active.json",
-        "answer.identity-token.active.no-groups.json"
+        "answer.identity-token.active.no-groups.json",
+        "answer.identity-token.active.max-groups.json"
       ],
       "callerTreatsAsInactive": [
         "answer.inactive.json",
@@ -275,7 +277,7 @@
         },
         {
           "file": "answer.identity-token.invalid.too-many-groups.json",
-          "why": "no more than 64 groups"
+          "why": "more than 256 groups"
         },
         {
           "file": "answer.identity-token.invalid.unknown-member.json",

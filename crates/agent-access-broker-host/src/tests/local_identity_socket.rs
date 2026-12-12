@@ -753,7 +753,7 @@ async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
             "group_limit_exceeded" => {
                 let contexts =
                     agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-                for n in 0..65 {
+                for n in 0..257 {
                     let group = format!("local-group-{n}");
                     store
                         .create_group(
@@ -805,6 +805,10 @@ async fn reachable_store_refusals_keep_their_wire_code_and_audit_principal() {
                     .unwrap()
             )
         );
+        if expected == "group_limit_exceeded" {
+            store.remove_group("alice", "local-group-256").unwrap();
+            assert_eq!(socket.raw(LOCAL_REQUEST).await.0, 200);
+        }
         socket.stop().await;
     }
 }

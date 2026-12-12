@@ -528,6 +528,14 @@ async fn shared_fixtures_requests_and_answers_hold_on_the_broker_side() {
     let index = fixture_json("index.json");
     assert_eq!(index["contract"], "POST /v1/access-keys/resolve");
     let limits = &index["limits"];
+    assert_eq!(
+        limits["groups"],
+        agent_access_core::ACCESS_KEY_RESOLUTION_MAX_GROUPS
+    );
+    assert_eq!(
+        limits["answerBytes"],
+        agent_access_core::ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES
+    );
     // The schema check used below accepts and refuses what the index says.
     for name in index["answers"]["callerAcceptsAsSubject"]
         .as_array()
@@ -861,13 +869,6 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
         .unwrap();
     active("state-resumed").await;
 
-    resolver
-        .store
-        .set_principal_enabled("alice", false)
-        .unwrap();
-    inactive("state-disabled", "principal_disabled", Some("alice")).await;
-    resolver.store.set_principal_enabled("alice", true).unwrap();
-
     // A group change shows in the next answer: the groups it returns are
     // the ones she holds now.
     let (_, before) = resolver.resolve("state-groups-before", &token).await;
@@ -880,8 +881,8 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
     // More local groups than an answer returns: no group is dropped to
     // fit, the key is not active.
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    for index in 0..65 {
-        let group_id = format!("crowd-{index:02}");
+    for index in 0..257 {
+        let group_id = format!("g{index:0127}");
         resolver
             .store
             .create_group(
@@ -907,9 +908,21 @@ async fn every_token_state_outcome_is_inactive_without_an_audit_record() {
         Some("alice"),
     )
     .await;
-    resolver.store.remove_group("alice", "crowd-64").unwrap();
-    let (_, crowded) = resolver.resolve("state-64-groups", &token).await;
-    assert_eq!(crowded["groups"].as_array().unwrap().len(), 64);
+    resolver
+        .store
+        .remove_group("alice", &format!("g{:0127}", 256))
+        .unwrap();
+    let (status, crowded) = resolver.resolve("state-256-groups", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(crowded["groups"].as_array().unwrap().len(), 256);
+    assert!(serde_json::to_vec(&crowded).unwrap().len() > 16 * 1024);
+
+    resolver
+        .store
+        .set_principal_enabled("alice", false)
+        .unwrap();
+    inactive("state-disabled", "principal_disabled", Some("alice")).await;
+    resolver.store.set_principal_enabled("alice", true).unwrap();
 
     // Her only type withdrawn, and restored.
     let runtime = resolver.fixture.state.current().runtime.clone();

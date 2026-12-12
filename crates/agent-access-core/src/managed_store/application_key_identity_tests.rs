@@ -288,7 +288,7 @@ fn every_key_inactive_state_refuses_admission_and_revalidation() {
                 std::thread::sleep(delay + std::time::Duration::from_millis(1));
             }
             "groups" => {
-                for number in 0..65 {
+                for number in 0..257 {
                     let group = format!("group-{number}");
                     store
                         .create_group(

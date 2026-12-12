@@ -1605,7 +1605,7 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
             "active": true,
             "subject": {"kind": kind, "id": "s".repeat(256)},
             "usernameIncarnation": "n".repeat(64),
-            "groups": vec!["g".repeat(128); 64],
+            "groups": vec!["g".repeat(128); 256],
             "types": (0..16)
                 .map(|index| serde_json::json!({
                     "name": format!("{}{index:02}", "t".repeat(62)),
@@ -1626,7 +1626,7 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
     assert!(written > largest("user", "administrator", Some(TIME), Some(TIME)));
     assert!(written > largest("user", "portal", Some(TIME), Some(TIME)));
     assert_eq!(largest_access_key_resolution_answer_bytes(), written);
-    assert_eq!(written, 10_804);
+    assert_eq!(written, 35_956);
     assert!(written <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
     // Both permitted null-expiry forms are smaller than the finite bound.
     assert!(largest("service_account", "administrator", None, Some(TIME)) < written);

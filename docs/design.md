@@ -1894,7 +1894,7 @@ names.
 session, for types they may hold that are open to self-service. No key is
 issued that could not work: both ways of issuing first require an account
 whose keys resolve (`account_standing`: enabled, identity access neither
-paused nor missing, a usable username, at most 64 local groups), refuse
+paused nor missing, a usable username, at most 256 active local groups), refuse
 with the reason a resolution would record, and only then judge the
 requested types and finally whether the required `lifetime` is offered.
 Malformed lifetime strings, including zero and durations over `3650d`, have
@@ -1968,7 +1968,7 @@ and refusal itself. Audit-store availability never changes an answer; issue,
 revoke, settings and username changes retain their audits. A resolution reads
 current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
-never returns fewer groups than the subject holds: beyond 64 the key is
+never returns fewer groups than the subject holds: beyond 256 the key is
 inactive instead.
 
 The identity-token request has exactly `identityTokenFingerprint`, a lowercase
@@ -1987,7 +1987,7 @@ capacity, size limits, discovery exclusion and unaudited outcomes.
 | Owner disabled, or a person's identity access paused | Not active until re-enabled or resumed |
 | Username changed or released | Not active: its incarnation is no longer current |
 | Username reserved, or awaiting confirmation | Not active until usable again |
-| More than 64 local groups | Not active until the owner is in fewer |
+| More than 256 active local groups | Inactive until the count drops to 256 or fewer |
 | A type removed, withdrawn or outlived | The key works with the types that remain, or is not active with none |
 | Local group membership changed | The answer carries the groups held now |
 

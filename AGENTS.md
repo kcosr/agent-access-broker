@@ -846,7 +846,7 @@ lookup failures are all unaudited. Never make resolution depend on the audit
 store. The resolving service logs every decision and refusal itself; keep
 ordinary operational logging and the coarse last-used update. State-changing
 operations such as issue, revoke, settings and username changes retain their
-audits. An answer over 16 KiB is 503 `broker_access_key_answer_too_large` with no part of it. The largest answer
+audits. An answer over 64 KiB is 503 `broker_access_key_answer_too_large` with no part of it. The largest answer
 the limits admit (`largest_access_key_resolution_answer_bytes`, over the
 answers that can be emitted) fits, so configuration is never refused for
 answer size; its test pins that against an independently written answer,
@@ -899,7 +899,7 @@ read-only apart from the last-used write, at most once per token per five
 minutes, whose failure never fails it. Never issue a key that could not work: portal and administrator mints first require an account
 whose keys resolve (`account_standing`, the account-level states
 `evaluate` answers inactive for, in its order: disabled, identity access
-paused or missing, no usable username, more than 64 local groups) and
+paused or missing, no usable username, more than 256 active local groups) and
 refuse with the same code that `problem`, `accessKeyProblem` and a key's
 `status` report, before any type is judged, so that the refusal says
 nothing about a type; extend `AccountProblem` when resolution gains an

@@ -634,7 +634,7 @@ requires that name to resolve back to the same UID. Only a human account with
 that exact stored username can receive its existing token. Check
 [username confirmation and offboarding](administrator-guide.md#local-os-account-access)
 before enabling the listener. A missing token, paused or disabled account,
-unconfirmed or reserved username, or more than 64 local groups is refused.
+unconfirmed or reserved username, or more than 256 active local groups is refused.
 The token’s **Broker tools** and **Read-only** settings do not affect this read.
 
 A client can use `agent-access identity-token`, or override its socket with
@@ -1833,6 +1833,23 @@ with `auto_migrate = true` and check `agent-access admin store status` for
 `043_application_client_ids`. For rollback, restore the matching pre-043
 database, configuration, keys and executable. See
 [application access storage](database.md#application-access).
+
+**Credential resolution capacity.** Upgrade resolving services before the
+Broker. Both access keys and identity tokens can now resolve for owners in
+up to 256 active local groups. Otherwise valid credentials blocked only by
+the previous 64-group limit work again on fresh lookup without reissue or a
+new sign-in. Review those owners' grants before upgrading. Avoid running
+mixed Broker versions while affected accounts are in use.
+
+Allow 64 KiB per answer, including each answer in a
+[snapshot](http-api.md#access-key-resolution-snapshots). Check the consumer’s
+memory budget and both services' total snapshot byte and entry limits.
+The default 8 MiB export cannot hold 1,024 keys whose owners each have
+256 full-length group IDs. An oversized export fails in full with HTTP 409.
+An older consumer may reject a large answer or keep using a cached identity
+with stale permissions. Verify fresh lookups and successful snapshot
+replacement. On rollback, downgrade the Broker first and reconcile large
+cache entries, snapshots and consumer settings before downgrading consumers.
 
 Back up before applying `044_access_key_snapshots` with `auto_migrate = true`. Existing access keys keep working on individual lookup. Before granting an export, account for any eligible older keys in that caller’s types. An export returning 409 `snapshot_incomplete` identifies a scope containing an eligible key that requires retirement or reissuance. A 409 `snapshot_capacity_exceeded` means the complete export exceeds its configured capacity. Adjust the scope or the limits before retrying. An older binary requires its matching pre-migration store and configuration. If restoring an older store loses export history, stop all serving instances, make a backup and reset the restored store’s export sequence before serving queries:
 

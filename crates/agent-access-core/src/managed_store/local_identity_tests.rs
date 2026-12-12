@@ -165,7 +165,7 @@ fn every_reachable_local_standing_refusal_precedes_token_availability() {
                 AccountUsernamePolicy::for_test(&["example.com"], &["alice"], &[]),
             ),
             "group_limit_exceeded" => {
-                for n in 0..65 {
+                for n in 0..257 {
                     group(&store, &format!("group-{n}"));
                 }
             }
