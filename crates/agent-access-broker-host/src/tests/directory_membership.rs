@@ -2666,7 +2666,11 @@ async fn microsoft_directory_pending_completion_uses_token_email_to_match_and_gr
     )
     .await;
     token(&f, "pending", PrincipalRole::User);
-    f.store
+    // Use the Broker's configured username policy for the initial assignment.
+    f.broker
+        .runtime()
+        .managed_store()
+        .unwrap()
         .patch_principal(agent_access_core::PrincipalPatchRequest {
             principal_id: "pending".into(),
             email: Some(Some("original@example.test".into())),
