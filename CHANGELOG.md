@@ -18,6 +18,17 @@ All notable changes to this project are documented in this file.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 
+- **Microsoft group renewal defaults to on for finite lifetimes.** With
+  directory integration off, verify `offline_access` consent and encrypted
+  token storage before upgrading. Users without a renewal credential sign
+  in to the Broker with Microsoft before their existing deadline. Set
+  `membership_renewal = false` to require sign-in at expiry (eight hours by
+  default). With `external_membership_ttl = "never"`, omit renewal or set it
+  to false. Fresh groups can then grant access indefinitely. Directory mode
+  skips renewal consent and capture. Back up before migration
+  `046_microsoft_membership_lifetime` and upgrade the portal with the Broker.
+  [Microsoft membership renewal](docs/operator-guide.md#microsoft-membership-renewal).
+
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**
   Back up before startup with `auto_migrate = true` and upgrade the Broker,

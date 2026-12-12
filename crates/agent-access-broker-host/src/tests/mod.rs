@@ -6368,7 +6368,7 @@ async fn managed_store_admin_and_user_token_smoke() {
             client_id: "11111111-2222-3333-4444-555555555555".to_string(),
             enabled: true,
             config_fingerprint: "sha256:test-provider".to_string(),
-            external_membership_ttl_seconds: 8 * 60 * 60,
+            external_membership_ttl_seconds: Some(8 * 60 * 60),
             membership_renewal: false,
             invalidate_existing_evidence: false,
             actor: "system".to_string(),

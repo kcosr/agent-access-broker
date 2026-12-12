@@ -116,7 +116,7 @@ fn reconcile(
     membership_renewal: bool,
     client_id: &str,
     fingerprint: &str,
-    ttl_seconds: u64,
+    ttl_seconds: impl Into<Option<u64>>,
 ) -> OidcProviderStateRecord {
     store
         .reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
@@ -124,7 +124,7 @@ fn reconcile(
             client_id: client_id.into(),
             enabled,
             config_fingerprint: fingerprint.into(),
-            external_membership_ttl_seconds: ttl_seconds,
+            external_membership_ttl_seconds: ttl_seconds.into(),
             membership_renewal,
             invalidate_existing_evidence: false,
             actor: "system".into(),
@@ -2116,6 +2116,182 @@ fn renewable_alice(fixture: &Fixture, iat_offset: i64) -> String {
     ))
     .login_method
     .login_method_id
+}
+
+#[test]
+fn sign_in_without_an_offline_scope_keeps_the_credential_and_fences_older_renewal() {
+    let f = fixture(true);
+    let method = renewable_alice(&f, -2800);
+    let previous = f.material(&method).unwrap();
+    let start = f.start(&method, 0);
+    // A login started in Graph mode can complete in token mode.
+    succeeded(f.sign_in(USER, "alice", &[GROUP_B], -10, None));
+    assert!(matches!(
+        f.commit(&start.fence, 1, renewed(f.now, &[GROUP_A]), Some("late")),
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert_eq!(f.groups("alice"), ["team-b"]);
+    assert_eq!(
+        f.material(&method).unwrap().token_version(),
+        previous.token_version()
+    );
+}
+
+#[test]
+fn never_only_removes_expiry_for_new_complete_token_evidence() {
+    let mut f = fixture(true);
+    let login = succeeded(f.sign_in(USER, "alice", &[GROUP_A], -1200, issued(&f.ring, "refresh")));
+    let method = login.login_method.login_method_id;
+    let status = |store: &ManagedStore| store.microsoft_membership("alice").unwrap().unwrap();
+    let old_deadline = at(&f, 2400);
+    assert_eq!(status(&f.store).valid_until, Some(old_deadline.clone()));
+
+    f.generation = reconcile(&f.store, true, false, CLIENT, "never", None).config_generation;
+    assert!(f.renewal(&method).is_none());
+    assert_eq!(status(&f.store).valid_until, Some(old_deadline));
+    assert_eq!(f.groups_at("alice", 2399), ["team-a"]);
+    assert!(f.groups_at("alice", 2400).is_empty());
+    // Shorter finite settings can make even live evidence immediately
+    // stale. A restart and disabling expiry cannot restore it.
+    reconcile(&f.store, true, false, CLIENT, "short", 900);
+    f.generation = reconcile(&f.store, true, false, CLIENT, "never", None).config_generation;
+    f.store = store_at(&f._temp.path().join("store.sqlite"), None);
+    assert_eq!(status(&f.store).valid_until, Some(at(&f, -300)));
+    assert!(f.groups("alice").is_empty());
+    assert!(
+        f.store
+            .resolve_browser_session(&hasher(), &login.session.token)
+            .is_ok()
+    );
+
+    succeeded(f.sign_in(USER, "alice", &[GROUP_B], -60, None));
+    f.store = store_at(&f._temp.path().join("store.sqlite"), None);
+    assert_eq!(status(&f.store).valid_until, None);
+    assert_eq!(status(&f.store).groups_received, Some(true));
+    assert_eq!(f.groups_at("alice", 10_000_000), ["team-b"]);
+    let details = f
+        .store
+        .effective_membership_at("alice", &at(&f, 10_000_000))
+        .unwrap()
+        .details;
+    assert_eq!(details[0].microsoft[0].valid_until, None);
+
+    succeeded(f.sign_in_at(3, USER, "alice", None, -30, None));
+    assert!(f.groups("alice").is_empty());
+    assert_eq!(status(&f.store).groups_received, Some(false));
+    succeeded(f.sign_in_at(4, USER, "alice", Some(&[]), -20, None));
+    assert!(f.groups("alice").is_empty());
+    assert_eq!(status(&f.store).groups_received, Some(true));
+
+    succeeded(f.sign_in_at(5, USER, "alice", Some(&[GROUP_A]), -10, None));
+    reconcile(&f.store, true, true, CLIENT, "short", 900);
+    reconcile(&f.store, true, true, CLIENT, "long", 86_400);
+    assert_eq!(status(&f.store).valid_until, Some(at(&f, 890)));
+    assert_eq!(f.groups_at("alice", 889), ["team-a"]);
+    assert!(f.groups_at("alice", 890).is_empty());
+    assert!(f.renewal(&method).is_none());
+}
+
+#[test]
+fn never_keeps_transfers_bounded_in_both_directions() {
+    let mut f = fixture(false);
+    f.generation = reconcile(&f.store, true, false, CLIENT, "never", None).config_generation;
+    succeeded(f.sign_in(USER, "alice", &[GROUP_A], -60, None));
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    let pending = on.microsoft_membership("alice").unwrap().unwrap();
+    assert_eq!(pending.groups_received, None);
+    let deadline = pending.valid_until.unwrap();
+    assert_eq!(on.principal("alice").unwrap().groups, ["team-a"]);
+    assert!(
+        on.effective_membership_at("alice", &deadline)
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+    assert!(
+        on.effective_membership_at("alice", &at(&f, 32_400))
+            .unwrap()
+            .groups
+            .is_empty()
+    );
+    f.store.apply_directory_switch().unwrap();
+    assert_eq!(
+        f.store
+            .microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .valid_until,
+        Some(deadline)
+    );
+
+    // A prior 24-hour policy must not give a confirmed directory read
+    // more than eight hours when the switch-off policy is never.
+    f.generation = reconcile(&f.store, true, false, CLIENT, "long", 86_400).config_generation;
+    on.apply_directory_switch().unwrap();
+    let mapping = on
+        .directory_mappings(Some("team-a"), true)
+        .unwrap()
+        .remove(0);
+    on.apply_mapping_results(
+        f.generation,
+        &[MappingRead {
+            binding_id: mapping.binding_id,
+            sequence: 100,
+            started: at(&f, 60),
+            result: Ok((
+                "Team A".into(),
+                vec![serde_json::from_value(json!({"id":USER, "accountEnabled":true})).unwrap()],
+            )),
+        }],
+        &Default::default(),
+        &at(&f, 61),
+    )
+    .unwrap();
+    assert_eq!(
+        on.microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .valid_until,
+        None
+    );
+    let confirmed = on
+        .effective_membership_at("alice", &at(&f, 100_000))
+        .unwrap();
+    assert_eq!(confirmed.groups, ["team-a"]);
+    assert_eq!(confirmed.details[0].microsoft[0].valid_until, None);
+    reconcile(&f.store, true, false, CLIENT, "never", None);
+    f.store.apply_directory_switch().unwrap();
+    f.store = store_at(&f._temp.path().join("store.sqlite"), None);
+    f.store.apply_directory_switch().unwrap();
+    let transferred = f.store.microsoft_membership("alice").unwrap().unwrap();
+    assert_eq!(transferred.groups_received, None);
+    assert_eq!(transferred.valid_until, Some(at(&f, 28_860)));
+    assert_eq!(f.groups_at("alice", 28_859), ["team-a"]);
+    assert!(f.groups_at("alice", 28_860).is_empty());
+    reconcile(&f.store, true, false, CLIENT, "long", 86_400);
+    assert!(f.groups_at("alice", 28_860).is_empty());
+}
+
+#[test]
+fn renewal_uses_the_configured_last_quarter_across_multiple_periods() {
+    for ttl in [900, 28_800, 86_400] {
+        let mut f = fixture(true);
+        f.generation = reconcile(&f.store, true, true, CLIENT, "finite", ttl).config_generation;
+        let method = renewable_alice(&f, 0);
+        let period = ttl as i64;
+        for n in 1..=3 {
+            let due = n * (period * 3 / 4);
+            assert!(matches!(
+                f.attempt(&method, due - 1),
+                OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::EvidenceCurrent)
+            ));
+            let attempt = f.start(&method, due);
+            let updated =
+                committed(f.commit(&attempt.fence, due, renewed(f.now + due, &[GROUP_A]), None));
+            assert_eq!(updated.valid_until, Some(at(&f, due + period)));
+        }
+    }
 }
 
 /// A successful list must confirm an existing grant even without a delta.

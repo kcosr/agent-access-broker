@@ -380,18 +380,11 @@ async fn microsoft_directory_jit_uses_graph_and_existing_login_leaves_evidence_a
         .principal_id;
     assert_eq!(evidence(&f, &id), [GROUP_ID]);
     let method = f.store.list_login_methods(&id).unwrap().remove(0);
-    let token = || {
+    assert!(
         f.store
-            .oidc_membership_renewal_material(&credential_key_ring(&f), &method.login_method_id)
+            .oidc_membership_renewal(&method.login_method_id)
             .unwrap()
-            .unwrap()
-            .refresh_token()
-            .to_string()
-    };
-    let first_token = token();
-    assert_eq!(
-        Some(&first_token),
-        f.provider.issued_refresh_tokens().last()
+            .is_none()
     );
     assert_eq!(
         db(&f)
@@ -408,9 +401,19 @@ async fn microsoft_directory_jit_uses_graph_and_existing_login_leaves_evidence_a
     let n = f.provider.state.lock().unwrap().graph_requests.len();
     let (_, existing) = sign_in(&f, None, claims, "existing-directory").await;
     assert_signed_in(&existing);
-    let next_token = token();
-    assert_ne!(first_token, next_token);
-    assert_eq!(Some(&next_token), f.provider.issued_refresh_tokens().last());
+    assert!(
+        f.store
+            .oidc_membership_renewal(&method.login_method_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.provider.issued_refresh_tokens().is_empty());
+    assert!(
+        f.provider
+            .requested_scopes()
+            .iter()
+            .all(|scopes| scopes == &["openid", "profile", "email"])
+    );
     assert_eq!(evidence(&f, &id), [GROUP_ID]);
     let after = f.store.principal(&id).unwrap();
     assert_eq!(
@@ -3324,9 +3327,24 @@ async fn directory_new_sign_in_timeout_saves_nothing() {
 
 #[tokio::test]
 async fn directory_pending_browser_flow_uses_published_mode_after_toggle() {
-    let f = oidc_browser_fixture(false).await;
+    let f = oidc_browser_fixture_with(false, true).await;
     token(&f, "admin", PrincipalRole::Admin);
     link_test_account(&f, "existing", USER_OBJECT_ID);
+    let (_, signed) = sign_in(&f, None, FakeTokenClaims::valid(FIXED_NOW), "before-toggle").await;
+    assert_signed_in(&signed);
+    let method = f
+        .store
+        .list_login_methods("existing")
+        .unwrap()
+        .remove(0)
+        .login_method_id;
+    let renewal = || {
+        f.store
+            .oidc_membership_renewal_material(&credential_key_ring(&f), &method)
+            .unwrap()
+            .unwrap()
+    };
+    let original = renewal();
     f.broker.state().directory_refresh.stop();
     let mut config = f.config.clone();
     for enabled in [true, false] {
@@ -3346,6 +3364,14 @@ async fn directory_pending_browser_flow_uses_published_mode_after_toggle() {
         );
         let response = finish_browser_login(&f, &pending, "toggle-during-flow").await;
         assert_signed_in(&response);
+        assert_eq!(renewal().token_version(), original.token_version());
+        assert_eq!(renewal().refresh_token(), original.refresh_token());
+        if enabled {
+            let (_, response) =
+                sign_in(&f, None, FakeTokenClaims::valid(FIXED_NOW), "while-paused").await;
+            assert_signed_in(&response);
+            assert_eq!(renewal().token_version(), original.token_version());
+        }
         assert_eq!(
             f.store
                 .principal("existing")
@@ -3357,6 +3383,14 @@ async fn directory_pending_browser_flow_uses_published_mode_after_toggle() {
         );
         assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
     }
+    assert_eq!(
+        f.provider
+            .requested_scopes()
+            .iter()
+            .map(|scopes| scopes.iter().any(|scope| scope == "offline_access"))
+            .collect::<Vec<_>>(),
+        [true, true, false, false]
+    );
 }
 
 #[tokio::test]

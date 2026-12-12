@@ -50,22 +50,31 @@ connection and service names and IDs, profiles, and credential IDs; secret
 values are never searched. Selecting a service action opens its authorized access view.
 See [portal search](portal-guide/index.md#search-and-jump-with-ctrlk--k).
 
-With directory integration enabled, your Microsoft groups follow Entra. The Broker
-refreshes them periodically, and an administrator can refresh a group immediately.
+Check **Account → Microsoft groups** for your Broker renewal status and
+deadline. With directory integration enabled, the Broker refreshes groups
+from Entra periodically. An administrator can refresh a group immediately.
 
-With directory integration off, Microsoft groups come from your Microsoft sign-in and expire after a period your
-operator configures (eight hours by default). A new Microsoft login refreshes
-them. If your deployment enables automatic renewal, one Microsoft sign-in is
-enough: while you or your agents keep using the Broker, it renews your groups
-from Microsoft before or when they expire, without another visit to the portal.
-The first request after a long idle period may wait a few seconds for that
-renewal. **Account** shows under **Microsoft groups** whether your groups renew
-automatically or need a new sign-in, and when the current ones expire. Sign in
-with Microsoft again when it asks you to, for example after about 90 days
-without any Broker use, after your Microsoft sessions were revoked, or when your
-administrator turned renewal on after your last sign-in. Logging out of the
-portal ends only that browser session: it does not end Microsoft SSO, and your
-agents keep working. Local groups and direct grants remain independent.
+With directory integration off, your Microsoft sign-in supplies the group
+list. By default it lasts eight hours. While you or your agents use the
+Broker, the Broker tries to renew it automatically during the last two
+hours. After an idle period, the next request may wait up to 15 seconds for
+renewal. If Microsoft is unavailable through expiry, dependent calls can fail.
+A later request can restore access when Microsoft recovers.
+
+If **Account** asks you to sign in, sign out of the Broker portal and sign
+back in **with Microsoft** before the deadline. This can be necessary once
+after an upgrade, even with an active browser session. A local login or a
+Microsoft sign-in to another application cannot enable Broker renewal.
+If the message persists, ask your administrator to check consent. For a
+repeated **Too many Microsoft groups** warning, ask them to review group
+settings. Repeating the same sign-in will not shorten the list.
+
+If your operator requires a new sign-in at each expiry, sign in before the
+deadline to avoid an interruption. **No scheduled expiry** means your next
+Microsoft sign-in updates the list. Logging out ends only your Broker
+browser session. Group expiry leaves your application and provider
+connections intact, including GitLab. Local groups and direct grants remain
+independent.
 Microsoft-only users change their password at Microsoft.
 
 ## Store a credential or connect OAuth

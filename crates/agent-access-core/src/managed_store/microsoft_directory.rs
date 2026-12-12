@@ -390,18 +390,22 @@ pub(super) fn apply_switch_tx(tx: &Connection, enabled: bool) -> Result<(), Mana
         if enabled {
             tx.execute(
                 "UPDATE external_principal_groups AS epg
-                 SET transition_until = min(?1, epg.valid_until, coalesce(epg.transition_until,
-                      (SELECT rs.valid_until FROM oidc_membership_refresh_state rs
+                 SET transition_until = min(?1, coalesce(epg.valid_until, ?1), coalesce(epg.transition_until,
+                      (SELECT coalesce(rs.valid_until, ?1) FROM oidc_membership_refresh_state rs
                        WHERE rs.login_method_id=epg.login_method_id AND rs.groups_received=1), ?2))",
                 [normalized_timestamp(now + Duration::hours(8)), normalized_timestamp(now)],
             ).map_err(sql_unavailable)?;
         } else {
-            // Every Graph read, including an unchanged list, records its
-            // confirmation plus the membership lifetime in valid_until.
+            // A Graph observation gets a finite deadline on first transfer,
+            // even with `never`. Keep an earlier deadline from an older schema.
+            let ttl = oidc_provider_state(tx)?
+                .and_then(|provider| provider.external_membership_ttl_seconds)
+                .unwrap_or(8 * 60 * 60);
             tx.execute(
-                "UPDATE external_principal_groups SET transition_until=valid_until
+                "UPDATE external_principal_groups
+                 SET transition_until=coalesce(strftime('%Y-%m-%dT%H:%M:%SZ', evidence_at, ?1), ?2)
                  WHERE directory_confirmed=1 AND transition_until IS NULL",
-                [],
+                params![format!("+{ttl} seconds"), normalized_timestamp(now)],
             )
             .map_err(sql_unavailable)?;
             // A token window from before the Graph reads must not defer
@@ -646,12 +650,8 @@ impl ManagedStore {
                     (user.id.as_str(), enabled)
                 })
                 .collect();
-            let started = DateTime::parse_from_rfc3339(&read.started)
-                .map_err(|_| input_invalid("directory read time is invalid"))?
-                .with_timezone(&Utc);
-            let until = normalized_timestamp(
-                started + Duration::seconds(provider.external_membership_ttl_seconds as i64),
-            );
+            DateTime::parse_from_rfc3339(&read.started)
+                .map_err(|_| input_invalid("directory read time is invalid"))?;
             let mut delta = MembershipDelta {
                 binding_id: binding.clone(),
                 group_id: group,
@@ -677,7 +677,7 @@ impl ManagedStore {
             let mut confirm = tx.prepare(
                 "INSERT INTO external_principal_groups
                  (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at,directory_confirmed)
-                 VALUES(?1,?2,?3,?4,?5,?3,1)
+                 VALUES(?1,?2,?3,?4,NULL,?3,1)
                  ON CONFLICT(login_method_id,binding_id) DO UPDATE SET
                    observed_at=excluded.observed_at, evidence_at=excluded.evidence_at,
                    valid_until=excluded.valid_until, updated_at=excluded.updated_at,
@@ -692,7 +692,7 @@ impl ManagedStore {
                 };
                 if wanted {
                     confirm
-                        .execute(params![method, binding, observed, read.started, until])
+                        .execute(params![method, binding, observed, read.started])
                         .map_err(sql_unavailable)?;
                     if held {
                         continue;
@@ -782,9 +782,6 @@ impl ManagedStore {
                 pending.principal_id,
             ));
         }
-        let until = normalized_timestamp(
-            now + Duration::seconds(provider.external_membership_ttl_seconds as i64),
-        );
         let now = normalized_timestamp(now);
         let method = if let Some(method) = owned {
             tx.execute("UPDATE principal_login_methods SET status='active', created_at=?2, updated_at=?2, updated_by=?3 WHERE login_method_id=?1",
@@ -807,7 +804,7 @@ impl ManagedStore {
             &OidcEvidenceWindow {
                 observed_at: &now,
                 evidence_at: &now,
-                valid_until: &until,
+                valid_until: None,
             },
             actor,
         )?;

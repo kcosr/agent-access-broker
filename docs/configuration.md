@@ -990,8 +990,8 @@ flow_key_ref = "env:AGENT_ACCESS_MICROSOFT_OIDC_FLOW_KEY"
 flow_ttl = "10m"                         # default; 2m..15m
 max_pending_flows = 10000                # default; 100..100000
 jit_provisioning = true                  # default
-external_membership_ttl = "8h"          # default; 15m..24h
-membership_renewal = false               # default
+external_membership_ttl = "8h"           # default, 15m..24h or "never"
+membership_renewal = true                # default with a finite lifetime
 directory_enabled = false                # default
 directory_refresh_interval = "1h"        # default, 5m..24h
 ```
@@ -1065,12 +1065,18 @@ secret references are not resolved.
 - `flow_ttl` accepts `s`, `m`, `h`, or `d` duration syntax and must resolve to 2
   through 15 minutes. `max_pending_flows` is a global durable-flow cap from 100
   through 100,000.
-- `external_membership_ttl` uses the same duration syntax and must resolve to 15
-  minutes through 24 hours. With directory integration on, directory evidence
-  counts until refreshed. With it off, Microsoft-derived group access is valid only until
-  this TTL expires unless the user completes another Microsoft login or, with
-  `membership_renewal`, the broker renews it. Local group memberships, roles,
-  and direct grants are independent.
+- `external_membership_ttl` defaults to `"8h"`. Use a whole number followed by
+  `s`, `m`, `h` or `d`, from 15 minutes through 24 hours inclusive, or `"never"`.
+  With directory integration off, the lifetime limits how long the Broker can
+  rely on a Microsoft group list. Local memberships, roles, direct grants and
+  the browser session lifetime are independent.
+- `membership_renewal` defaults to `true` for a finite lifetime. Set it to
+  `false` to require a new Microsoft sign-in before expiry to maintain access.
+  With `external_membership_ttl = "never"`, omit `membership_renewal` or set
+  it to `false`. An explicit `true` is invalid, even in directory mode. A fresh
+  complete sign-in list then has no scheduled expiry. **Removed groups can
+  keep granting access indefinitely.** Changing settings cannot extend an
+  existing deadline or restore expired grants.
 - `jit_provisioning = true` permits a new Microsoft user only when at least one
   eligible mapped group matches. With directory integration on, Broker checks
   the person’s groups in Graph. With it off, Broker checks the complete ID-token
@@ -1089,17 +1095,14 @@ secret references are not resolved.
   backfill; zero selected groups still consumes the one-time assignment. It has
   no TOML option and does not change admission. See
   [Microsoft onboarding](administrator-guide.md#microsoft-onboarding).
-- `membership_renewal = true` makes sign-in also request `offline_access`, and
-  the broker stores the Microsoft refresh token it returns, encrypted under the
-  credential key ring, for each Microsoft login method, with the values of the
-  ID token it came with. Overage can retain an earlier usable
-  credential for the same login, client and tenant if no replacement arrives. Changing the setting advances the
-  provider configuration generation, which restarts pending sign-ins without
-  affecting membership evidence. Turning it off deletes every stored refresh
-  token; turning it on stores nothing until each person's next sign-in. In a
-  tenant that restricts user consent, an administrator must grant
-  `offline_access` before enabling it, or Microsoft sign-in asks for consent.
-  Directory integration pauses redemption and retains the tokens for switch-off.
+- With renewal enabled and directory integration off, Microsoft sign-in requests
+  `offline_access`. The Broker encrypts the refresh token and its ID-token
+  validation context under the credential key ring for that login. On overage
+  it can retain a usable credential for the same login, client and tenant if
+  no replacement arrives. Check consent before upgrading. Users without a
+  credential sign in to the Broker with Microsoft once. Changing the effective
+  renewal setting restarts pending sign-ins. Turning it off, including by
+  selecting `"never"`, deletes the stored membership renewal credentials.
   With renewal enabled and directory integration off, a request from a person whose Microsoft group
   evidence is missing after overage, has expired, or expires within a quarter of
   `external_membership_ttl`, redeems that token on demand for a new ID token
@@ -1112,8 +1115,9 @@ secret references are not resolved.
   While directory integration is on, the timer and mapping refreshes decide
   Microsoft group membership. If no mapping succeeded, an app-token failure or
   unavailable responses from every mapping trigger another pass after five
-  minutes or the configured interval if shorter. Sign-in still captures the renewal token when
-  configured. Turning the switch off resumes renewal from the retained tokens.
+  minutes or the configured interval if shorter. Directory mode pauses
+  renewal, skips `offline_access` and token capture for membership, and keeps
+  usable credentials for switch-off while renewal remains enabled.
 - With directory integration off, an explicit overage or distributed marker lets an existing or email-prepared
   user sign in with no Microsoft groups. A valid renewal token permits retry on
   subsequent activity with backoff. JIT
@@ -1125,7 +1129,8 @@ secret references are not resolved.
   until their original expiry or eight hours after the switch, whichever comes
   first. Only Graph-confirmed membership can contribute to access keys. When
   disabling it, key eligibility from Microsoft groups stops immediately and
-  remaining grants expire at the last Graph confirmation plus the membership TTL.
+  remaining grants expire at the last Graph confirmation plus the finite
+  membership lifetime, or eight hours after confirmation for `"never"`.
   Restarting or toggling the switch cannot renew this evidence.
 
 The following values are derived and cannot be overridden:
@@ -1136,7 +1141,7 @@ The following values are derived and cannot be overridden:
 | Issuer | `https://login.microsoftonline.com/{tenant_id}/v2.0` |
 | Discovery | `{issuer}/.well-known/openid-configuration` |
 | Redirect URI | `{public_origin}/v1/auth/oidc/microsoft/callback` |
-| Scopes | `openid profile email`, plus `offline_access` with `membership_renewal` |
+| Scopes | `openid profile email`, plus `offline_access` when renewal is enabled and directory integration is off |
 | Flow | authorization code in query mode with PKCE S256 |
 
 When Microsoft OIDC is enabled, `public_origin` must be an HTTPS root origin

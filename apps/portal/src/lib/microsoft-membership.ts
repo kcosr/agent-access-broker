@@ -71,26 +71,32 @@ export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | nul
  * groups last.
  */
 export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, now: number = Date.now()): MicrosoftMembershipLine {
-  if (membership.directory) return { tone: "neutral", text: "Membership in linked Broker groups is updated from Microsoft." };
+  const expired = membership.validUntil !== null && Date.parse(membership.validUntil) <= now;
+  const deadline = membership.validUntil
+    ? `${expired ? "expired" : "expires"} ${formatDateTime(membership.validUntil)}`
+    : null;
+  if (membership.directory) {
+    if (deadline) return { tone: "warning", text: `Access through groups awaiting directory confirmation ${deadline}. Ask your administrator to check the Broker directory refresh.` };
+    return { tone: "neutral", text: "Membership in linked Broker groups is updated from Microsoft." };
+  }
   if (membership.groupsReceived === false) return missingGroupsStatus(membership.renewal);
-  const window = !membership.validUntil
-    ? "no current group list from Microsoft sign-in"
-    : new Date(membership.validUntil).getTime() <= now
-      ? `expired ${formatDateTime(membership.validUntil)}`
-      : `valid until ${formatDateTime(membership.validUntil)}`;
-  const renewal = membership.renewal;
-  switch (renewal?.state) {
+  if (membership.groupsReceived && !deadline) {
+    return { tone: "neutral", text: "No scheduled expiry. Your next Microsoft sign-in to the Broker updates these groups." };
+  }
+  const status = deadline ? `Microsoft group access ${deadline}.` : "No current group list from Microsoft sign-in.";
+  switch (membership.renewal?.state) {
     case "active":
     case "retrying":
-      return { tone: "success", text: `Renew automatically while you or your agents use the Broker; ${window}` };
+      return { tone: expired || !deadline ? "warning" : "success", text: `${status} Groups renew automatically while you or your agents use the Broker.` };
     case "blocked":
-      return { tone: "warning", text: `Automatic renewal is blocked; ask your administrator if group access is missing; ${window}` };
+      return { tone: "warning", text: `${status} Automatic renewal is blocked. Ask your administrator for help.` };
     case "sign_in_required":
     case "identity_mismatch":
-      return { tone: "warning", text: `Sign in with Microsoft again to renew them; ${window}` };
     case "not_issued":
     case undefined:
-      if (!membership.validUntil) return { tone: "neutral", text: "No current group list from Microsoft sign-in. Sign in with Microsoft to refresh it." };
-      return { tone: "neutral", text: `Sign in with Microsoft again when they expire; ${window}` };
+      if (membership.renewalEnabled) {
+        return { tone: "warning", text: `${status} Sign in to the Broker with Microsoft for automatic renewal. If this message persists, ask your administrator to check consent.` };
+      }
+      return { tone: "neutral", text: `${status} Sign in to the Broker with Microsoft to refresh your groups.` };
   }
 }

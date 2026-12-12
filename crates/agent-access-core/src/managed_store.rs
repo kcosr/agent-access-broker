@@ -111,7 +111,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MANAGED_STORE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
-pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION;
+pub const MANAGED_STORE_SCHEMA_VERSION: &str = MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION;
+const MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION: &str =
+    "046_microsoft_membership_lifetime";
 const MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION: &str = "045_microsoft_directory";
 const MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION: &str = "044_access_key_snapshots";
 const MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION: &str = "043_application_client_ids";
@@ -409,6 +411,13 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         sql: include_str!("managed_store/microsoft_directory.sql"),
         seed: None,
         structural_validation: access_keys::validate_directory_structure,
+    },
+    ManagedStoreMigration {
+        version: MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION,
+        checksum: "1f8795db33d396176eea900963e4812bebbfdf9d2cdd6b3f18e20517d4dbd045",
+        sql: include_str!("managed_store/microsoft_membership_lifetime.sql"),
+        seed: None,
+        structural_validation: access_keys::validate_membership_lifetime_structure,
     },
 ];
 
@@ -3200,7 +3209,11 @@ impl ManagedStore {
         if request.config_fingerprint.is_empty() || request.config_fingerprint.len() > 256 {
             return Err(input_invalid("OIDC config fingerprint is invalid"));
         }
-        if !(900..=86_400).contains(&request.external_membership_ttl_seconds) {
+        if request
+            .external_membership_ttl_seconds
+            .is_some_and(|ttl| !(900..=86_400).contains(&ttl))
+            || (request.external_membership_ttl_seconds.is_none() && request.membership_renewal)
+        {
             return Err(input_invalid("OIDC external membership TTL is invalid"));
         }
         let now = normalized_now_string();
@@ -3242,9 +3255,12 @@ impl ManagedStore {
             None => 1,
         };
         if let Some(state) = existing.as_ref()
-            && request.external_membership_ttl_seconds < state.external_membership_ttl_seconds
+            && let Some(ttl) = request.external_membership_ttl_seconds
+            && state
+                .external_membership_ttl_seconds
+                .is_none_or(|previous| ttl < previous)
         {
-            clamp_oidc_membership_ttl_tx(&tx, request.external_membership_ttl_seconds, &now)?;
+            clamp_oidc_membership_ttl_tx(&tx, ttl, &now)?;
         }
         let client_changed = existing
             .as_ref()
@@ -3274,7 +3290,9 @@ impl ManagedStore {
                 request.enabled,
                 generation as i64,
                 request.config_fingerprint,
-                request.external_membership_ttl_seconds as i64,
+                request
+                    .external_membership_ttl_seconds
+                    .map(|ttl| ttl as i64),
                 now
             ],
         )
@@ -3734,10 +3752,14 @@ impl ManagedStore {
         let evidence_at_value = DateTime::parse_from_rfc3339(&evidence_at)
             .map_err(|_| input_invalid("OIDC evidence time is invalid"))?
             .with_timezone(&Utc);
-        let valid_until = normalized_timestamp(
-            evidence_at_value + Duration::seconds(provider.external_membership_ttl_seconds as i64),
-        );
-        if !self.microsoft_directory && valid_until <= callback_now {
+        let valid_until = provider
+            .external_membership_ttl_seconds
+            .filter(|_| !self.microsoft_directory)
+            .map(|ttl| normalized_timestamp(evidence_at_value + Duration::seconds(ttl as i64)));
+        if valid_until
+            .as_ref()
+            .is_some_and(|until| until <= &callback_now)
+        {
             tx.commit().map_err(sql_unavailable)?;
             return Ok(OidcCompletionOutcome::Denied {
                 reason: "evidence_expired".to_string(),
@@ -3888,7 +3910,7 @@ impl ManagedStore {
         let window = OidcEvidenceWindow {
             observed_at: &callback_now,
             evidence_at: &evidence_at,
-            valid_until: &valid_until,
+            valid_until: valid_until.as_deref(),
         };
         let directory_update = if self.microsoft_directory && !existing_directory_account {
             Some(
@@ -3977,13 +3999,15 @@ impl ManagedStore {
         }
         // Every sign-in with renewal replaces the token version, fencing
         // any earlier attempt even when we keep the same refresh token.
-        match request.membership_renewal.as_ref() {
+        match request.membership_renewal.as_ref().filter(|_| {
+            !self.microsoft_directory && provider.external_membership_ttl_seconds.is_some()
+        }) {
             Some(sign_in) => oidc_membership_renewal::record_sign_in(
                 &tx,
                 &method,
                 &provider,
                 sign_in,
-                !self.microsoft_directory && request.external_group_ids.is_none(),
+                request.external_group_ids.is_none(),
                 request.issued_at,
                 &callback_now,
             )?,
@@ -7215,7 +7239,7 @@ pub struct OidcProviderStateRecord {
     pub enabled: bool,
     pub config_generation: u64,
     pub config_fingerprint: String,
-    pub external_membership_ttl_seconds: u64,
+    pub external_membership_ttl_seconds: Option<u64>,
     pub updated_at: String,
 }
 
@@ -7225,7 +7249,7 @@ pub struct OidcProviderStateReconcileRequest {
     pub client_id: String,
     pub enabled: bool,
     pub config_fingerprint: String,
-    pub external_membership_ttl_seconds: u64,
+    pub external_membership_ttl_seconds: Option<u64>,
     /// Whether membership renewal is enabled; when it is not, every stored
     /// renewal row is deleted.
     pub membership_renewal: bool,
@@ -7387,7 +7411,7 @@ pub struct MicrosoftMembershipContributionRecord {
     pub binding_id: String,
     pub external_group_id: String,
     pub observed_at: String,
-    pub valid_until: String,
+    pub valid_until: Option<String>,
     pub current: bool,
 }
 
@@ -9217,7 +9241,11 @@ fn microsoft_contributions(directory_on: bool) -> String {
     format!(
         "
  SELECT lm.principal_id, b.group_id, b.binding_id, b.external_group_id,
-        epg.observed_at, min(epg.valid_until, coalesce(epg.transition_until, epg.valid_until)) AS valid_until,
+        epg.observed_at,
+        CASE WHEN {confirmed} THEN NULL
+             WHEN epg.transition_until IS NOT NULL
+             THEN min(epg.transition_until, coalesce(epg.valid_until, epg.transition_until))
+             ELSE min(rs.valid_until, epg.valid_until) END AS valid_until,
         {confirmed} AS directory_applied
  FROM principal_login_methods lm
  JOIN external_principal_groups epg ON epg.login_method_id=lm.login_method_id
@@ -9227,9 +9255,11 @@ fn microsoft_contributions(directory_on: bool) -> String {
  WHERE lm.method='oidc' AND lm.external_provider='microsoft' AND lm.status='active'
    AND ps.enabled=1 AND b.status='active'
    AND ((:directory_on AND {confirmed})
-        OR (epg.valid_until > :now AND epg.transition_until > :now)
+        OR (epg.transition_until > :now AND (epg.valid_until IS NULL OR epg.valid_until > :now))
         OR (epg.transition_until IS NULL AND epg.directory_confirmed=0 AND ps.directory_applied=0
-            AND rs.groups_received=1 AND rs.valid_until > :now AND epg.valid_until > :now))"
+            AND rs.groups_received=1
+            AND ((rs.valid_until > :now AND epg.valid_until > :now)
+              OR (ps.external_membership_ttl_s IS NULL AND rs.valid_until IS NULL AND epg.valid_until IS NULL))))"
     )
 }
 
@@ -9804,7 +9834,7 @@ fn oidc_provider_state(
                 enabled: row.get(3)?,
                 config_generation: row.get::<_, i64>(4)? as u64,
                 config_fingerprint: row.get(5)?,
-                external_membership_ttl_seconds: row.get::<_, i64>(6)? as u64,
+                external_membership_ttl_seconds: row.get::<_, Option<u32>>(6)?.map(u64::from),
                 updated_at: row.get(7)?,
             })
         },
@@ -9906,7 +9936,7 @@ fn matched_external_group_bindings(
 struct OidcEvidenceWindow<'a> {
     observed_at: &'a str,
     evidence_at: &'a str,
-    valid_until: &'a str,
+    valid_until: Option<&'a str>,
 }
 
 /// Replaces a login method's evidence with the `matched` bindings, all
@@ -10280,15 +10310,22 @@ fn clamp_oidc_membership_ttl_tx(
     ttl_seconds: u64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
-    for table in ["oidc_membership_refresh_state", "external_principal_groups"] {
-        let sql = format!("SELECT rowid, evidence_at, valid_until FROM {table}");
+    // A current Graph observation is timeless until the first transfer.
+    for (table, filter) in [
+        ("oidc_membership_refresh_state", ""),
+        (
+            "external_principal_groups",
+            "WHERE directory_confirmed=0 OR transition_until IS NOT NULL",
+        ),
+    ] {
+        let sql = format!("SELECT rowid, evidence_at, valid_until FROM {table} {filter}");
         let mut statement = conn.prepare(&sql).map_err(sql_unavailable)?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(2)?,
                 ))
             })
             .map_err(sql_unavailable)?;
@@ -10303,7 +10340,7 @@ fn clamp_oidc_membership_ttl_tx(
                 })?
                 .with_timezone(&Utc);
             let ceiling = normalized_timestamp(evidence + Duration::seconds(ttl_seconds as i64));
-            if ceiling < valid_until {
+            if valid_until.is_none_or(|until| ceiling < until) {
                 let update = format!(
                     "UPDATE {table} SET valid_until = ?2, updated_at = ?3 WHERE rowid = ?1"
                 );
@@ -11042,7 +11079,7 @@ mod tests {
                 client_id: TEST_OIDC_CLIENT.to_string(),
                 enabled,
                 config_fingerprint: fingerprint.to_string(),
-                external_membership_ttl_seconds: ttl_seconds,
+                external_membership_ttl_seconds: Some(ttl_seconds),
                 membership_renewal: false,
                 invalidate_existing_evidence: false,
                 actor: "admin".to_string(),

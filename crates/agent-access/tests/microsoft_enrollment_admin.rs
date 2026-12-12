@@ -596,7 +596,7 @@ fn seed_paused_provider_and_admin(directory: &FixtureDir, key: &Path) -> String 
             client_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2".into(),
             enabled: false,
             config_fingerprint: "sha256:synthetic-paused-provider".into(),
-            external_membership_ttl_seconds: 8 * 60 * 60,
+            external_membership_ttl_seconds: Some(8 * 60 * 60),
             membership_renewal: false,
             invalidate_existing_evidence: false,
             actor: "test".into(),

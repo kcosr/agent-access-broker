@@ -1186,12 +1186,21 @@ affect resolution. The portal labels the identity-token Enabled setting
 
 ## Microsoft membership renewal
 
+With Microsoft sign-in enabled, `external_membership_ttl` defaults to eight
+hours (15 minutes through 24 hours) and `membership_renewal` defaults to true.
+For `"never"`, omit renewal or set it to false. Keep the earliest applicable
+deadline across settings changes until fresh evidence replaces it. Migration
+`046_microsoft_membership_lifetime` makes deadlines nullable. Distinguish a
+complete list without a deadline from missing evidence and overage.
+
 `membership_renewal` keeps one encrypted Microsoft refresh-token record per
 Microsoft login method (`managed_store/oidc_membership_renewal.rs`, migration
 `031`). The record, its AAD inputs and its payload are durable contracts: it
 stays in key readiness, the used-key inventory and rewrap (which keeps its token
 version), and its golden vector freezes the stored row format; never
-regenerate it. With directory integration on, capture tokens at sign-in and pause renewal. Use
+regenerate it. Request `offline_access` and capture tokens only while renewal
+is active. With directory integration on, retain usable tokens for switch-off
+and pause renewal. Disabling renewal deletes the records even then. Use
 the directory for membership, including the one-person read for JIT and pending
 completion. With integration off, sign-in and renewal order evidence by
 Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete

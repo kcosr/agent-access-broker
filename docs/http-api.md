@@ -399,13 +399,18 @@ unrevoked, unexpired personal keys from **all** earlier username allocations.
 Application-origin keys are excluded. Names released before migration 045 were never recorded.
 
 When the caller's principal has a Microsoft login method, the response also
-carries `microsoftMembership`: `validUntil`, when the method's current
-Microsoft group evidence expires (`null` when it has none), and `renewal`, its
-[renewal status](#microsoft-membership-renewal) or `null` when the method has no
-renewal record. `groupsReceived` is true for a complete list, false after
-overage, and null before any evidence. `directory` is true while directory
-integration is on. Only when it is false does `/v1/me` wait for renewal of
-expired evidence and report the renewed window. This example shows integration off.
+includes `microsoftMembership`.
+
+| Field | Meaning |
+| --- | --- |
+| `directory` | True while Graph supplies membership. Token renewal is paused. |
+| `renewalEnabled` | True when the provider is enabled and configured for renewal, including while paused. |
+| `groupsReceived` | True for a complete token list (including an empty list), false after overage, null without token evidence or in directory mode. |
+| `validUntil` | Earliest applicable membership deadline, including any group awaiting confirmation after a change of source. Null with `groupsReceived: true` means no scheduled expiry. Null alone does not establish access. |
+| `renewal` | The login method's [renewal status](#microsoft-membership-renewal), or null without a record. When renewal is enabled and directory integration is off, a missing record means a Microsoft sign-in to the Broker is needed for automatic renewal. |
+
+With directory integration off, `/v1/me` can wait for renewal of expired
+evidence and report the resulting deadline. This example shows that mode.
 
 ```json
 {
@@ -418,6 +423,7 @@ expired evidence and report the renewed window. This example shows integration o
   "microsoftMembership": {
     "groupsReceived": true,
     "directory": false,
+    "renewalEnabled": true,
     "validUntil": "2026-10-21T18:00:00Z",
     "renewal": {
       "state": "active",
@@ -829,8 +835,9 @@ read. All token group fields are ignored in directory mode.
 
 With directory integration off, every successful Microsoft sign-in refreshes the display name from sanitized
 `name`, `preferred_username`, then token `email`; no usable value leaves it
-unchanged. A usable token email updates the profile and synchronizes a username
-in `from_email` mode. The login audit includes `emailUpdated` and the username
+unchanged. A usable token email updates the profile and can supply a missing
+username in `from_email` mode. Existing allocations and their keys stay in
+place. The login audit includes `emailUpdated` and the username
 change details in `accountUsername` when applicable. With integration on, an
 existing linked account's sign-in leaves its name and email alone. The timer,
 and the directory read when creating or first linking an account, supply its
@@ -1980,8 +1987,9 @@ Each `groupMemberships`/member `membership` object contains `groupId`,
 `effective`, and `source` (`local`, `microsoft`, or
 `local_and_microsoft`). `local` is either null or contains `addedAt` and
 `addedBy`. `microsoft` is an array of contributing mappings with `bindingId`,
-`externalGroupId`, `observedAt`, `validUntil`, and `current`. Microsoft evidence
-is finite; its configured default is eight hours. Expired or disabled external
+`externalGroupId`, `observedAt`, `validUntil`, and `current`. `validUntil`
+is the applicable deadline or `null` for confirmed directory membership
+and sign-in groups with no scheduled expiry. Expired or disabled external
 evidence is not effective and is omitted
 from the effective-only management views.
 
@@ -3390,7 +3398,8 @@ Admission rejections remain audited too.
 
 ### Microsoft membership renewal
 
-With `browser_auth.oidc.microsoft.membership_renewal` enabled, requests renew
+With `browser_auth.oidc.microsoft.membership_renewal` enabled (the default for
+finite lifetimes) and directory integration off, requests renew
 a person's Microsoft group evidence on demand (see the
 [operator guide](operator-guide.md#microsoft-membership-renewal)). One status
 shape describes a login method's renewal everywhere it appears (`/v1/me`
@@ -3438,7 +3447,8 @@ for a renewal started before expiry):
 | `unavailable`, `throttled` | `oidc_unavailable` |
 
 `oidc_sign_in_required` and `oidc_client_rejected` appear only in these audit
-records; renewal never fails the request that triggered it. Superseded and
+records. If renewal fails, a request can still use independent grants.
+Superseded and
 skipped renewals are logged, not audited. Neither record carries tokens,
 Microsoft's `error_description` or Microsoft group IDs. A self-service user
 sees their own records in **Activity**.
@@ -3446,7 +3456,7 @@ sees their own records in **Activity**.
 The `oidc.login.succeeded` record of a Microsoft sign-in reports
 `providerAudit.oidc.membershipEvidence`: `replaced`, or `kept_newer` when a
 renewal had already stored evidence from a newer token, in which case the
-sign-in still succeeds and records its refresh token.
+sign-in still succeeds and records its refresh token when renewal is active.
 
 ### Decision semantics
 

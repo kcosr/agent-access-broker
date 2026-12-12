@@ -73,10 +73,13 @@ export function PrincipalGroupsToolbar({
 /** Where a membership comes from: Local and/or Microsoft, with the Microsoft evidence on hover. */
 export function MembershipSource({ membership, directory = false }: { directory?: boolean; membership: GroupMembershipProvenance | null | undefined }) {
   if (!membership) return null;
-  if (directory) return <Badge>{membership.source === "local_and_microsoft" ? "Both" : membership.source === "microsoft" ? "Entra" : "Local"}</Badge>;
   const microsoft = membership.microsoft
-    .map((source) => `${source.externalGroupId}: observed ${formatDateTime(source.observedAt)}, valid until ${formatDateTime(source.validUntil)}${source.current ? "" : " (expired)"}`)
+    .map((source) => {
+      const deadline = source.validUntil ? `valid until ${formatDateTime(source.validUntil)}` : "no scheduled expiry";
+      return `${source.externalGroupId}: observed ${formatDateTime(source.observedAt)}, ${deadline}${source.current ? "" : " (expired)"}`;
+    })
     .join("\n");
+  if (directory) return <Badge title={microsoft || undefined}>{membership.source === "local_and_microsoft" ? "Both" : membership.source === "microsoft" ? "Entra" : "Local"}</Badge>;
   return (
     <>
       {membership.local ? (
@@ -136,7 +139,7 @@ export function PrincipalGroups({ principal, groups, groupWritesEnabled }: { pri
           membership.local ? (
             <Time value={membership.local.addedAt} />
           ) : membership.microsoft[0] ? (
-            <span title={directory ? "Directory membership observed" : "Observed at the last Microsoft sign-in"}>
+            <span title="Microsoft membership observed">
               <Time value={membership.microsoft[0].observedAt} />
             </span>
           ) : null

@@ -86,11 +86,12 @@ requires it enabled. Cancel pending enrollment before linking by Object ID.
 
 Profile email alone does not authorize a Microsoft match. Matching uses the
 validated token's `email`, which may differ from the sign-in name, with no UPN
-or preferred-username fallback. Microsoft sign-in also refreshes the display
-name and updates the profile email when Microsoft supplies one.
+or preferred-username fallback. With directory integration off, Microsoft
+sign-in refreshes the display name and usable profile email. With it on,
+directory refreshes update the profile and token renewal pauses.
 Follow [Microsoft onboarding](../administrator-guide.md#microsoft-onboarding)
-for matching, recovery, group assignment and evidence rules. When the operator
-has enabled Microsoft membership renewal, the **Microsoft** row under
+for matching, recovery, group assignment and evidence rules. With automatic
+renewal active (the default for finite sign-in groups), the **Microsoft** row under
 **Sign-in methods** also shows one renewal status once the user has signed in with Microsoft, such
 as **Groups renew automatically**, **Renewal blocked** with its reason, or
 **Sign-in required to renew groups**; the
@@ -347,7 +348,7 @@ Services that authorize independently of Broker resolution have their own contro
 | A group does not appear in the picker | Confirm that it exists and is active. Create it before assigning it to a new account. |
 | Bob does not appear as an available member | He may already be a local member. Inspect the current Members table before adding another principal. |
 | Membership is saved but service access is absent | Review the group's active grants, selected actions, resources, and execution contexts. Then check token restrictions and credential setup. |
-| Access through a Microsoft group stopped | Open the user's **Overview** and check the Microsoft renewal status under **Sign-in methods**, and the group's expiry on the **Groups** tab. **Sign-in required** or no status means the user signs in with Microsoft again; **Renewal blocked** needs the reason fixed. |
+| Access through a Microsoft group stopped | In directory mode, check the group's Microsoft mappings. Otherwise, check **Overview → Sign-in methods** and the group's deadline under **Groups**. **Sign-in required** calls for a new Microsoft sign-in to the Broker. If renewal is blocked, resolve the reported problem. If there is no status, check whether renewal is enabled and the user has signed in since the upgrade. |
 | My access is absent | Check **Self-service enabled** on the human account. It is always disabled for service accounts. |
 | A managed agent connection lacks write actions | Check **Read-only** on the identity token or username binding it uses. A read-only path lists only actions classified as reads; imported actions count as writes until reviewed as reads. |
 

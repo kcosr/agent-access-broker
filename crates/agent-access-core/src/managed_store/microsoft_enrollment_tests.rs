@@ -537,7 +537,7 @@ fn microsoft_enrollment_pending_reservation_guards_tenant_even_when_disabled() {
         client_id: TEST_OIDC_CLIENT.into(),
         enabled: false,
         config_fingerprint: "different-tenant".into(),
-        external_membership_ttl_seconds: 3600,
+        external_membership_ttl_seconds: Some(3600),
         membership_renewal: false,
         invalidate_existing_evidence: false,
         actor: "admin".into(),

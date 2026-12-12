@@ -67,8 +67,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `037_application_access`, `038_confluence_content_resources`,
 `039_resource_browser_urls`, `040_access_keys`,
 `041_application_access_keys`, `042_application_grants`,
-`043_application_client_ids`, `044_access_key_snapshots`, then
-`045_microsoft_directory` in order. The
+`043_application_client_ids`, `044_access_key_snapshots`,
+`045_microsoft_directory`, then `046_microsoft_membership_lifetime` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -124,6 +124,13 @@ Existing evidence defaults to `groups_received = 1`. The directory fields begin
 inactive. Each verified attachment samples the Microsoft login method’s creation time
 under the mutation lock. Reactivating a disabled method records a new creation time
 so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
+
+Migration `046_microsoft_membership_lifetime` makes the provider's
+`external_membership_ttl_s` and both membership tables' `valid_until`
+nullable. It preserves every existing observation and deadline. A null
+provider lifetime selects `"never"`. Check source, `groups_received` and
+`transition_until` before interpreting an absent deadline. Rollback
+requires the [matched backup](operator-guide.md#upgrade-and-rollback).
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
@@ -222,7 +229,7 @@ erDiagram
 | `oidc_subject_flow_watermarks` | Highest trusted callback sequence accepted for each Microsoft subject. | canonical external subject, `last_flow_sequence`, `updated_at` |
 | `external_group_bindings` | Microsoft group-object-ID mappings to managed groups. | binding ID, unique external group ID, group ID, active/disabled status, actor metadata |
 | `oidc_membership_refresh_state` | Completeness and freshness window for a login method's latest accepted group claim. | login method ID, observed/evidence timestamps, `valid_until` |
-| `external_principal_groups` | Current Microsoft-derived group contributions from the latest complete claim. | login method ID, binding ID, observed/evidence timestamps, `valid_until` |
+| `external_principal_groups` | Microsoft-derived group contributions by mapping. | login method ID, binding ID, observed/evidence timestamps, `valid_until`, `directory_confirmed`, `transition_until` |
 | `oidc_membership_renewals` | The encrypted Microsoft refresh token of a Microsoft login method and its renewal state, when membership renewal is enabled. | login method ID, `token_version`, `state`, `ended_reason`, payload version/key ID/nonce/ciphertext, `observation_iat`, `last_renewed_at`, `last_attempt_at`, `failure_count`, `last_failure_code`/`last_failure_at`, `next_attempt_after` |
 
 `policy_grants.grant_id` is a durable text identifier. When a managed grant is
@@ -878,19 +885,23 @@ authoritative: an already linked user may sign in and the replacement removes
 all Microsoft-derived contributions. An explicit overage at sign-in or renewal clears the
 contributions and sets `groups_received = 0`. A usable renewal credential
 for this login permits a retry after backoff. A complete list sets it to 1. Malformed claims
-refuse sign-in and preserve earlier evidence until its original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
-configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
+refuse sign-in and preserve earlier evidence under its original deadline.
+For a finite lifetime, expiry is `evidence_at = min(iat, now)` plus the
+configured TTL. With `"never"`, fresh complete sign-in evidence has a null
+`valid_until`. Changing the configuration alone cannot clear a deadline.
 
 With directory integration on and `oidc_provider_state.directory_applied = 1`,
 only directory-confirmed memberships qualify for access keys. Sign-in
 evidence retains its original deadline capped at eight hours from the
-first switch. On switch-off, directory grants expire one membership TTL
-after their last successful read. Preserve the earliest deadline across
+first switch. Confirmed memberships have no token deadline. On switch-off,
+directory grants expire one configured finite lifetime after their last
+successful read, or eight hours after that read with `"never"`. Preserve the earliest deadline across
 restarts and toggles until a fresh observation replaces it. Each active mapping's `directory_read_seq` fences
 both successes and failures. `directory_refreshed_at` records the last successful
 read start. `directory_error` describes the latest failed attempt.
 
-With `membership_renewal` enabled, overage can reuse the same login's
+While directory integration is on, sign-in leaves renewal records alone.
+With directory integration off and `membership_renewal` enabled, overage can reuse the same login's
 valid credential and original context if no successor is returned. A
 successful sign-in with a complete list upserts the login
 method's `oidc_membership_renewals` row: a new `token_version` holding the
@@ -1108,8 +1119,9 @@ The managed store is stateful rather than append-only:
 - access keys are permanently revoked by timestamps; expired and revoked
   portal and administrator keys are not pruned, while application keys are
   deleted after 7 days;
-- a username is replaced or deleted when an administrator changes or
-  releases it or when a Microsoft sign-in changes its source email, and a service account's is created and removed with its kind;
+- an administrator can replace or release a person's username. Profile
+  changes preserve the allocation. A service account's username is created
+  and removed with its kind.
 - expired tokens, paused tokens, revoked tokens, expired rights, disabled
   principals, and expired credentials are not automatically pruned, except
   that tokens an [application](#application-access) minted are deleted once
@@ -1126,10 +1138,11 @@ The managed store is stateful rather than append-only:
   rows, and expired evidence does not authorize;
 - unlinking a Microsoft login method removes its current external membership
   evidence through explicit deletion/cascades and revokes its browser sessions;
-- a membership-renewal row is replaced by each Microsoft sign-in with renewal
-  enabled and deleted with its login method; disabling the principal (through
+- a membership-renewal row is written at Microsoft sign-in with renewal
+  active and deleted with its login method. Disabling the principal (through
   either the enable or the patch route), disabling Microsoft sign-in, changing
-  its `client_id` and turning `membership_renewal` off delete rows in the same
+  its `client_id` and turning `membership_renewal` off (including by choosing
+  `"never"`) delete rows in the same
   transaction. Re-enabling a principal does not restore them. Adding,
   disabling or removing an external group binding, lowering the TTL and portal
   sign-out leave them unchanged. Deleting a row does not revoke its token at
@@ -1304,7 +1317,7 @@ requires a pre-migration backup; the previous binary refuses the newer ledger.
 Migration `031_oidc_membership_renewal`, appended after
 `030_group_auto_enrollment`, adds the `oidc_membership_renewals` table
 and changes no existing table or row; no row exists until a Microsoft sign-in
-with `membership_renewal` enabled. Each row belongs to one Microsoft login
+with renewal active and directory integration off. Each row belongs to one Microsoft login
 method (deleted with it) and holds the refresh token that sign-in returned,
 AES-256-GCM encrypted under the credential key ring's active key with the
 values of its ID token, or records that none was issued. The ciphertext's

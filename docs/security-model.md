@@ -574,10 +574,10 @@ security-relevant properties are:
   HttpOnly browser cookie. The callback claims the state once, preventing replay
   or a different browser from completing the flow.
 - **External groups are policy inputs, not administrators.** Microsoft group
-  object IDs map to managed groups and create finite membership evidence (eight
-  hours by default). Optional [membership renewal](#microsoft-membership-renewal)
-  replaces that evidence on demand from a validated, refreshed ID token; it
-  never extends evidence without one.
+  object IDs map to managed groups. Sign-in evidence defaults to eight hours
+  with [on-demand renewal](#microsoft-membership-renewal). Selecting `"never"`
+  lets new sign-in evidence grant access indefinitely. Directory mode uses
+  Graph confirmations instead.
   Effective groups combine current Microsoft evidence with explicit local
   memberships, but group mapping never assigns the DB `admin` role.
 - **Automatic local membership is durable.** Administrators may opt managed
@@ -1205,9 +1205,9 @@ an administrator reduces its memberships.
 | Admin browser account is compromised. | Use short session TTLs, protect administrator workstations, monitor management audit records, disable the compromised principal, and rotate affected credentials or tokens. |
 | A service policy manager reads other principals' audit records for their services. | This is intended: managers need the full records to operate the service. Assign service management deliberately and revoke it when no longer needed; visibility follows current assignments on every page. Records without a service scope remain visible to administrators, auditors, and their owner with self-service enabled. |
 | Successful management reads, such as an administrator listing principals or credential metadata, or a user reading audit records, are not in the audit store, so who viewed what cannot be reconstructed from audit. | These reads return only data the caller is already authorized to see and no secret material; denials and failures are audited, and reveals, the policy export, and credential verification stay audited. Protect and monitor administrator sessions and tokens, and keep access logs at the fronting proxy where per-read records are required. |
-| A user is removed from a mapped Microsoft group after a successful login. | With directory integration on, a successful mapping refresh withdraws the membership and any dependent access key permission. A failed read keeps the previous membership. With integration off, Microsoft-derived membership expires after the configured finite TTL (eight hours by default) and is replaced by the next login or, with membership renewal, the next renewal, which carries Microsoft's current groups; expired evidence never authorizes, so the removal applies within one TTL of Microsoft reflecting it. Local memberships remain independent. Reduce that TTL or disable the principal directly when faster revocation is required. |
+| A user is removed from a mapped Microsoft group after a successful login. | With directory integration on, a successful mapping refresh withdraws the membership and any dependent access key permission. A failed read keeps confirmed membership. With integration off, a finite lifetime bounds access after Microsoft reflects the removal. With `"never"`, a removed group can keep granting access indefinitely until another sign-in or administrative intervention. Local memberships remain independent. Disable the principal directly for immediate denial. |
 | The Broker's store or a backup is stolen together with its credential key ring and the Entra client secret while membership renewal is enabled. | The stored Microsoft refresh tokens can then obtain ID tokens, and tokens for the app's other delegated permissions, for those people until Microsoft revokes them. Protect the store, keys and secret like other credential material, keep delegated Graph data permissions absent, rotate the client secret, and use Entra **Revoke sessions** for affected users; deleting Broker rows does not revoke tokens at Microsoft. |
-| A tenant relies on Conditional Access sign-in frequency to force periodic interactive sign-in. | Renewal is a non-interactive confidential-client refresh, and Microsoft defers sign-in frequency to the next interactive sign-in, so renewal does not enforce it. Leave `membership_renewal` off where periodic interactive sign-in must gate Broker group access; `external_membership_ttl` then bounds how long one sign-in lasts. |
+| A tenant relies on Conditional Access sign-in frequency to force periodic interactive sign-in. | Renewal is a non-interactive confidential-client refresh, and Microsoft defers sign-in frequency to the next interactive sign-in. To require periodic Microsoft sign-in for group access, use a finite `external_membership_ttl`, set `membership_renewal = false` and keep directory integration off. |
 | Broker logout is mistaken for Microsoft account logout. | Treat logout as revocation of the broker session only; it does not end the user's Microsoft session. Use Microsoft tenant controls for federated-session revocation. |
 | Microsoft discovery, signing keys, or token exchange are unavailable. | Fail Microsoft login closed while keeping broker readiness, local login, and agent invocation available; monitor the provider-specific availability signal. |
 | Prompt injection causes an allowed but inappropriate action. | Keep operations narrow, require confirmation for sensitive writes, and audit all write operations. |
@@ -1382,12 +1382,14 @@ renewal token ended by disablement stay ended.
 
 ## Microsoft membership renewal
 
-With `browser_auth.oidc.microsoft.membership_renewal` enabled, Microsoft sign-in
+With directory integration off and `browser_auth.oidc.microsoft.membership_renewal`
+enabled (the default for finite lifetimes), Microsoft sign-in
 also requests `offline_access`, and the Broker keeps the Microsoft refresh token
 of each Microsoft login method so that requests from the person or their agents
-can renew expired or expiring group evidence on demand with directory
-integration off. With it on, redemption pauses and Broker keeps the tokens
-for renewal when integration is turned off again. See the [operator guide](operator-guide.md#microsoft-membership-renewal)
+can renew expired or expiring group evidence on demand. Directory mode skips
+the scope, capture and redemption while retaining usable tokens for switch-off.
+Disabling renewal deletes these credentials even in directory mode.
+See the [operator guide](operator-guide.md#microsoft-membership-renewal)
 for setup and outcomes.
 
 - **What is stored.** The refresh token covers the app registration's delegated

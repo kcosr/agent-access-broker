@@ -520,7 +520,7 @@ export type GroupMembershipProvenance = {
     bindingId: string;
     externalGroupId: string;
     observedAt: string;
-    validUntil: string;
+    validUntil: string | null;
     current: boolean;
   }>;
 };
@@ -664,7 +664,9 @@ export type MicrosoftMembershipRenewal = {
 export type MicrosoftMembership = {
   directory: boolean;
   groupsReceived: boolean | null;
-  /** When the current Microsoft group evidence expires; null when there is none. */
+  /** Configured for this provider. Directory integration pauses renewal. */
+  renewalEnabled: boolean;
+  /** Earliest deadline, including a transfer between membership sources. */
   validUntil: string | null;
   renewal: MicrosoftMembershipRenewal | null;
 };
