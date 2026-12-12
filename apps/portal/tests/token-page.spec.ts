@@ -1018,6 +1018,7 @@ test("a newly permitted context stays unchecked and a stale selection needs expl
   await editor(page).getByRole("checkbox", { name: "external", exact: true }).click();
   await expect(editor(page).getByRole("checkbox", { name: "external", exact: true })).toHaveCount(0);
   await issueButton(page).click();
+  await expect.poll(() => model.issued.length).toBe(1);
   expect(model.issued[0].body).toEqual({ name: "preserved-name", ttl: "8h", readOnly: false, allowedExecutionContexts: ["internal"] });
 });
 
