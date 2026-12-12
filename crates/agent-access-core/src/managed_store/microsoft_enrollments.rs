@@ -90,6 +90,9 @@ impl ManagedStore {
         &self,
         request: MicrosoftEnrollmentCreateRequest,
     ) -> Result<MicrosoftEnrollmentRecord, ManagedStoreError> {
+        if self.microsoft_directory {
+            return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+        }
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -108,6 +111,9 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         let email = canonical_microsoft_enrollment_email(&request.email)
             .ok_or_else(|| input_invalid("Microsoft enrollment email is invalid"))?;
+        if self.microsoft_directory {
+            return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+        }
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -289,6 +295,7 @@ pub(super) fn find_match(
 }
 
 pub(super) fn enroll_initial_groups(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
     now: &str,
@@ -307,12 +314,13 @@ pub(super) fn enroll_initial_groups(
     let mut statement = conn
         .prepare(
             "SELECT group_id FROM groups WHERE status = 'active'
-         AND auto_enroll_new_microsoft_users = 1 ORDER BY group_id",
+         AND auto_enroll_new_microsoft_users = 1 AND (NOT ?1 OR NOT EXISTS (
+             SELECT 1 FROM external_group_bindings b WHERE b.group_id=groups.group_id)) ORDER BY group_id",
         )
         .map_err(sql_unavailable)?;
     let groups: Vec<String> = collect_rows(
         statement
-            .query_map([], |row| row.get(0))
+            .query_map([directory_on], |row| row.get(0))
             .map_err(sql_unavailable)?,
     )?;
     let mut inserted = Vec::new();
@@ -336,6 +344,40 @@ pub(super) fn enroll_initial_groups(
     )
     .map_err(sql_unavailable)?;
     Ok(inserted)
+}
+
+pub(super) fn refresh_email(
+    conn: &Connection,
+    principal_id: &str,
+    value: Option<&str>,
+    now: &str,
+) -> Result<bool, ManagedStoreError> {
+    let Some(email) = value.map(str::trim) else {
+        return Ok(false);
+    };
+    let Some(canonical) = canonical_microsoft_enrollment_email(email) else {
+        return Ok(false);
+    };
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT email FROM principals WHERE principal_id = ?1",
+            [principal_id],
+            |row| row.get(0),
+        )
+        .map_err(sql_unavailable)?;
+    if stored
+        .as_deref()
+        .and_then(canonical_microsoft_enrollment_email)
+        == Some(canonical)
+    {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE principals SET email = ?2, updated_at = ?3 WHERE principal_id = ?1",
+        params![principal_id, email, now],
+    )
+    .map_err(sql_unavailable)?;
+    Ok(true)
 }
 
 pub(super) fn refresh_display_name(

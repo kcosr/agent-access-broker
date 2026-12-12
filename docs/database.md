@@ -67,7 +67,8 @@ The schema catalog starts at `014_resource_policy_baseline` and applies
 `037_application_access`, `038_confluence_content_resources`,
 `039_resource_browser_urls`, `040_access_keys`,
 `041_application_access_keys`, `042_application_grants`,
-`043_application_client_ids`, and `044_access_key_snapshots` in order. The
+`043_application_client_ids`, `044_access_key_snapshots`, then
+`045_microsoft_directory` in order. The
 `schema_migrations` ledger records each identifier,
 immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
 ordered catalog checksums.
@@ -117,6 +118,12 @@ state, codes and requests are preserved. Older binaries reject the newer
 ledger. See [upgrade and rollback](operator-guide.md#upgrade-and-rollback).
 
 Migration `044_access_key_snapshots` records an immutable SHA-256 cache fingerprint at portal and administrator issuance, and initializes the durable export stream and generation. Existing rows retain their ordinary lookup HMAC and a NULL export fingerprint. Application forwarded identity uses its existing separate field. A qualifying legacy row needs reissuance or retirement before its scope can be exported completely. See [access-key resolution snapshots](http-api.md#access-key-resolution-snapshots).
+
+Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
+Existing evidence defaults to `groups_received = 1`. The directory fields begin
+inactive. Each verified attachment samples the Microsoft login method’s creation time
+under the mutation lock. Reactivating a disabled method records a new creation time
+so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
 
 A new empty database can be initialized, and the supported resource-policy
 baseline can be upgraded with `auto_migrate`. Databases predating that baseline
@@ -592,15 +599,23 @@ confirmed.
 `principals.account_username_mode` holds how a person's name is decided:
 `from_email` (the default, and the value every existing account starts
 with) or `manual`. The name itself is stored in `account_usernames`, never
-computed when it is read, and is written in the transaction that changes
-an input: the creation of a person; an administrator's change of the
-person's email or mode; a successful sign-in, local or Microsoft, of a
-`from_email` person who holds no name; and the fill after startup and
-reload, which walks the `from_email` people who hold none in bounded
-batches, one transaction each. Why a person holds no name is not stored: it
+computed when it is read. Automatic writes fill only missing names for
+eligible accounts. Profile updates, mode changes, sign-ins and the bounded
+startup or reload backfill preserve the current allocation and its keys.
+An explicit manual rename or release ends the allocation. Why a person holds no name is not stored: it
 is evaluated from the current email, mode and configuration when the
 account is read. The profile email only names the account it is stored
 on; no lookup by email finds or merges accounts.
+
+`principals.microsoft_blocked_at` records when a directory read blocked a linked
+account. `microsoft_lifts_disable` records that this block disabled an active
+account. An administrator's disable clears this flag. A lift only reactivates
+the account when the flag is still set.
+
+Since migration 045, releasing an account username writes the released name to
+`principals.previous_account_username`. It is null until the first release
+after upgrade. `/v1/me` reads it for `accountUsernameNotice` when the person
+still has affected personal keys.
 
 ### Access keys
 
@@ -652,13 +667,14 @@ A key is active only while all of these hold: it is not revoked or expired;
 its owner is enabled; a person's
 [identity access](#managed-identity-access-and-bindings) is not paused; the
 owner holds a usable username whose incarnation is
-the one the key records; the owner holds at most 64 groups by active local
-membership; and at least one carried access key type is configured and
+the one the key records; the owner holds at most 256 distinct active groups;
+and at least one carried access key type is configured and
 either has an unlimited maximum or is within its finite maximum counted
 from `created_at`. That type must be allowed by the owner's access key type
 setting: not denied by the account, and allowed by the
-account or by an active group it belongs to by local membership. Membership
-that comes only from Microsoft group evidence is not considered. A key
+account or by an active group it belongs to. Both the 256-group limit and the
+type decision count local memberships. They also count Microsoft-linked
+memberships while directory integration is on. A key
 whose owner's name was changed or taken away, or whose owner lost access to
 its types, therefore stops being active without its row changing.
 
@@ -855,17 +871,28 @@ tokens and deletes every membership-renewal record. Reducing the configured
 membership TTL clamps existing evidence to the shorter window; other
 fingerprint-only changes preserve existing membership.
 
-Each accepted complete group claim replaces that login method's current rows in
+With directory integration off, each accepted complete group claim replaces that login method's current rows in
 `external_principal_groups` and refreshes the corresponding completeness window
 in `oidc_membership_refresh_state`. A complete empty group claim is
 authoritative: an already linked user may sign in and the replacement removes
-all Microsoft-derived contributions. An explicit Microsoft overage marker or a
-malformed/incomplete groups claim denies login and does not replace the last
-complete evidence; that older evidence remains effective only until its
-original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
+all Microsoft-derived contributions. An explicit overage at sign-in or renewal clears the
+contributions and sets `groups_received = 0`. A usable renewal credential
+for this login permits a retry after backoff. A complete list sets it to 1. Malformed claims
+refuse sign-in and preserve earlier evidence until its original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
 configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
 
-With `membership_renewal` enabled, a successful sign-in also upserts the login
+With directory integration on and `oidc_provider_state.directory_applied = 1`,
+only directory-confirmed memberships qualify for access keys. Sign-in
+evidence retains its original deadline capped at eight hours from the
+first switch. On switch-off, directory grants expire one membership TTL
+after their last successful read. Preserve the earliest deadline across
+restarts and toggles until a fresh observation replaces it. Each active mapping's `directory_read_seq` fences
+both successes and failures. `directory_refreshed_at` records the last successful
+read start. `directory_error` describes the latest failed attempt.
+
+With `membership_renewal` enabled, overage can reuse the same login's
+valid credential and original context if no successor is returned. A
+successful sign-in with a complete list upserts the login
 method's `oidc_membership_renewals` row: a new `token_version` holding the
 returned refresh token in state `active`, or state `ended` with
 `ended_reason = 'not_issued'` when Microsoft returned none (or one over 16 KiB).
@@ -923,9 +950,10 @@ revokes browser sessions backed by that OIDC login method and deletes its
 refresh-state, Microsoft-group and membership-renewal rows, while leaving local
 group membership, the role, direct grants, and unrelated broker tokens intact.
 
-Every successful Microsoft sign-in refreshes the display name from the existing
-sanitized claim projection, keeping it when no usable value exists; profile email
-is unchanged. Initial local-group assignment then selects all active groups
+With directory integration off, Microsoft sign-in refreshes the display name and
+profile email from usable claims. With integration on, a first attachment or JIT
+creation uses the directory profile. The timer then updates the profile and
+existing-account sign-in leaves it alone. Initial local-group assignment then selects all active groups
 whose `auto_enroll_new_microsoft_users` flag is set when the principal's durable
 processed marker is false. New principals start false; migration marks all
 existing principals true. This includes post-migration email-prepared,
@@ -1081,7 +1109,7 @@ The managed store is stateful rather than append-only:
   portal and administrator keys are not pruned, while application keys are
   deleted after 7 days;
 - a username is replaced or deleted when an administrator changes or
-  releases it, and a service account's is created and removed with its kind;
+  releases it or when a Microsoft sign-in changes its source email, and a service account's is created and removed with its kind;
 - expired tokens, paused tokens, revoked tokens, expired rights, disabled
   principals, and expired credentials are not automatically pruned, except
   that tokens an [application](#application-access) minted are deleted once

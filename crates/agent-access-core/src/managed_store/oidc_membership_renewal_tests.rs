@@ -369,6 +369,92 @@ fn golden_renewal_record_still_decrypts_and_binds_every_column() {
     }
 }
 
+#[test]
+fn schema_045_keeps_evidence_and_starts_notices_with_the_first_recorded_release() {
+    for previous in [
+        MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION,
+        MANAGED_STORE_ACCESS_KEY_SNAPSHOTS_VERSION,
+    ] {
+        assert_directory_upgrade_preserves_evidence(previous);
+    }
+}
+
+fn assert_directory_upgrade_preserves_evidence(previous: &str) {
+    let temp = private_dir();
+    let path = temp.path().join("store.sqlite");
+    let old = store_at(&path, Some(previous));
+    reconcile(&old, true, false, CLIENT, "old", 3600);
+    sql(&old, &microsoft_user_sql("alice", "alice-method", USER));
+    let stamp = "2026-01-01T00:00:00Z";
+    let until = "2099-01-01T00:00:00Z";
+    let first = old
+        .set_account_username("alice", "first", "admin")
+        .unwrap()
+        .unwrap()
+        .after
+        .unwrap();
+    sql(&old, &format!(
+        "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+           VALUES ('team','active','{stamp}','admin','{stamp}','admin');
+         INSERT INTO external_group_bindings VALUES ('mapping','{GROUP_A}','team','active','{stamp}','admin','{stamp}','admin');
+         INSERT INTO oidc_membership_refresh_state VALUES ('alice-method','{stamp}','{stamp}','{until}','{stamp}');
+         INSERT INTO external_principal_groups VALUES ('alice-method','mapping','{stamp}','{stamp}','{until}','{stamp}');
+         INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+           VALUES ('ak_old','{}','alice','Old key','portal','{}','{stamp}','alice');
+         INSERT INTO access_key_type_links VALUES ('ak_old','inference',0);
+         DELETE FROM account_usernames WHERE principal_id='alice';", "a".repeat(43), first.incarnation));
+    old.set_account_username("alice", "second", "admin")
+        .unwrap()
+        .unwrap();
+    drop(old);
+
+    let store = store_at(&path, None);
+    assert!(store.migration_applied_this_open(MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION));
+    assert_eq!(
+        store
+            .effective_membership_at("alice", stamp)
+            .unwrap()
+            .groups,
+        ["team"]
+    );
+    assert_eq!(
+        store
+            .microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .groups_received,
+        Some(true)
+    );
+    assert_eq!(store.account_username_notice("alice").unwrap(), None);
+    sql(&store, &format!(
+        "INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+         SELECT 'ak_app','{}',principal_id,'Application key','application',username_incarnation,created_at,created_by
+         FROM access_keys WHERE key_id='ak_old';
+         INSERT INTO access_key_type_links VALUES ('ak_app','inference',0);", "b".repeat(43)
+    ));
+    store
+        .set_account_username("alice", "third", "admin")
+        .unwrap()
+        .unwrap();
+    let notice = store.account_username_notice("alice").unwrap().unwrap();
+    assert_eq!(notice.previous_name, "second");
+    assert_eq!(notice.current_name.as_deref(), Some("third"));
+    assert_eq!(notice.ended_keys, 1);
+    store
+        .set_account_username_setting("alice", &AccountUsernameSetting::ManualNone, "admin")
+        .unwrap()
+        .unwrap();
+    let notice = store.account_username_notice("alice").unwrap().unwrap();
+    assert_eq!(notice.previous_name, "third");
+    assert_eq!(notice.current_name, None);
+    assert_eq!(notice.ended_keys, 1);
+    sql(
+        &store,
+        "UPDATE access_keys SET revoked_at='2026-06-01T00:00:00Z', revoked_by='alice' WHERE key_id='ak_old'",
+    );
+    assert_eq!(store.account_username_notice("alice").unwrap(), None);
+}
+
 /// A store at schema 030 with Microsoft sign-in state and a group that
 /// enrolls new Microsoft users upgrades through 031 to the current schema with
 /// every prior column unchanged. Later permission columns get their explicit
@@ -792,7 +878,7 @@ impl Fixture {
             self.flow.get(),
             user,
             principal,
-            groups,
+            Some(groups),
             iat_offset,
             membership_renewal,
         )
@@ -803,7 +889,7 @@ impl Fixture {
         flow: u64,
         user: &str,
         principal: &str,
-        groups: &[&str],
+        groups: Option<&[&str]>,
         iat_offset: i64,
         membership_renewal: Option<OidcMembershipRenewalSignIn>,
     ) -> OidcCompletionOutcome {
@@ -815,15 +901,18 @@ impl Fixture {
             .complete_oidc_login(
                 &hasher(),
                 OidcCompleteLoginRequest {
+                    directory: None,
                     flow_sequence: flow,
                     provider_generation: self.generation,
                     external_subject: subject(user),
-                    external_group_ids: groups.iter().map(|group| group.to_string()).collect(),
+                    external_group_ids: groups
+                        .map(|groups| groups.iter().map(|group| group.to_string()).collect()),
                     jit_provisioning: true,
                     jit_principal_id: principal.into(),
                     display_name: None,
                     email: None,
                     evidence_at: normalized_timestamp(evidence_at),
+                    method_created_at: now,
                     callback_now: normalized_timestamp(now),
                     session_ttl_seconds: 3_600,
                     created_by: "oidc-microsoft".into(),
@@ -1027,15 +1116,17 @@ fn jit_sign_in_records_the_renewal_row_with_group_enrollment_in_one_transaction(
         fixture.store.complete_oidc_login(
             &hasher(),
             OidcCompleteLoginRequest {
+                directory: None,
                 flow_sequence: fixture.flow.get(),
                 provider_generation: fixture.generation,
                 external_subject: subject(USER),
-                external_group_ids: [GROUP_A.to_string()].into(),
+                external_group_ids: Some([GROUP_A.to_string()].into()),
                 jit_provisioning: true,
                 jit_principal_id: "alice".into(),
                 display_name: None,
                 email: None,
                 evidence_at: now.clone(),
+                method_created_at: now.parse().unwrap(),
                 callback_now: now,
                 session_ttl_seconds: 3_600,
                 created_by: "oidc-microsoft".into(),
@@ -1279,7 +1370,7 @@ fn incomplete_observations_raise_only_an_existing_row_and_denials_never_touch_it
             1,
             USER,
             "alice",
-            &[GROUP_A],
+            Some(&[GROUP_A]),
             110,
             issued(&fixture.ring, "stale")
         ),
@@ -1335,7 +1426,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         2,
         USER,
         "alice",
-        &[GROUP_A],
+        Some(&[GROUP_A]),
         -30,
         issued(&fixture.ring, "refresh-2"),
     ));
@@ -1352,7 +1443,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         3,
         USER,
         "alice",
-        &[GROUP_B],
+        Some(&[GROUP_B]),
         -20,
         issued(&fixture.ring, "refresh-3"),
     ));
@@ -1381,7 +1472,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         5,
         USER,
         "alice",
-        &[GROUP_B],
+        Some(&[GROUP_B]),
         0,
         issued(&fixture.ring, "refresh-5"),
     ));
@@ -1392,7 +1483,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
             4,
             USER,
             "alice",
-            &[GROUP_A],
+            Some(&[GROUP_A]),
             20,
             issued(&fixture.ring, "refresh-4")
         ),
@@ -1410,7 +1501,7 @@ fn superseded_trusted_observations_still_order_later_flows() {
         6,
         USER,
         "alice",
-        &[GROUP_A],
+        Some(&[GROUP_A]),
         10,
         issued(&fixture.ring, "refresh-6"),
     ));
@@ -1849,6 +1940,143 @@ impl Fixture {
     }
 }
 
+#[test]
+fn overage_sign_in_keeps_its_new_token_and_fences_an_in_flight_renewal() {
+    let fixture = fixture(true);
+    let first = succeeded(fixture.sign_in(
+        USER,
+        "alice",
+        &[GROUP_A],
+        -10,
+        issued(&fixture.ring, "first"),
+    ));
+    let method = first.login_method.login_method_id;
+    let attempt = fixture.start(&method, 3600);
+    let result =
+        succeeded(fixture.sign_in_at(2, USER, "alice", None, -5, issued(&fixture.ring, "second")));
+    assert_eq!(
+        result.membership_evidence,
+        OidcMembershipEvidence::GroupsNotReceived
+    );
+    assert!(matches!(
+        fixture.commit(
+            &attempt.fence,
+            3601,
+            renewed(fixture.now + 3600, &[GROUP_A]),
+            Some("rotated")
+        ),
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert_eq!(fixture.material(&method).unwrap().refresh_token(), "second");
+    assert_eq!(
+        fixture.renewal(&method).unwrap().observation_iat,
+        fixture.now - 5
+    );
+    assert!(fixture.groups("alice").is_empty());
+}
+
+#[test]
+fn an_older_or_equal_overage_sign_in_keeps_newer_groups_and_renewal() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -10);
+    let original = fixture.material(&method).unwrap();
+    for (flow, issued_at) in [(2, -20), (3, -10)] {
+        let result = succeeded(fixture.sign_in_at(
+            flow,
+            USER,
+            "alice",
+            None,
+            issued_at,
+            not_issued(&fixture.ring),
+        ));
+        assert_eq!(
+            result.membership_evidence,
+            OidcMembershipEvidence::KeptNewer
+        );
+        assert_eq!(fixture.groups("alice"), ["team-a"]);
+        assert_eq!(
+            fixture.renewal(&method).unwrap().observation_iat,
+            fixture.now - 10
+        );
+        let retained = fixture.material(&method).unwrap();
+        assert_eq!(retained.refresh_token(), original.refresh_token());
+        assert_eq!(retained.reference(), original.reference());
+    }
+}
+
+#[test]
+fn overage_without_a_successor_preserves_only_a_usable_token_and_its_reference() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -100);
+    let initial = fixture.material(&method).unwrap();
+    succeeded(fixture.sign_in_at(2, USER, "alice", None, -30, not_issued(&fixture.ring)));
+    let retained = fixture.material(&method).unwrap();
+    assert_ne!(retained.token_version(), initial.token_version());
+    assert_eq!(retained.refresh_token(), initial.refresh_token());
+    assert_eq!(retained.reference(), initial.reference());
+    assert!(fixture.groups("alice").is_empty());
+    let start = fixture.start(&method, 0);
+    let fresh = committed(fixture.commit(&start.fence, 0, renewed(fixture.now, &[GROUP_B]), None));
+    assert_eq!(fresh.membership.groups, ["team-b"]);
+
+    let bob = succeeded(fixture.sign_in_at(3, OTHER_USER, "bob", Some(&[GROUP_A]), -10, None));
+    let other = bob.login_method.login_method_id;
+    succeeded(fixture.sign_in_at(4, OTHER_USER, "bob", None, -5, not_issued(&fixture.ring)));
+    assert!(fixture.material(&other).is_none());
+    assert_eq!(
+        fixture.renewal(&other).unwrap().ended_reason,
+        Some(OidcMembershipRenewalEndedReason::NotIssued)
+    );
+}
+
+#[test]
+fn only_a_new_confirmed_overage_clears_grants_and_a_new_complete_list_restores_them() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -2800);
+    let overage = |iat| OidcMembershipRenewalResult::Failed {
+        code: OidcMembershipRenewalFailureCode::GroupsIncomplete,
+        observed_issued_at: Some(fixture.now + iat),
+        next_attempt_after: at(&fixture, 60),
+        overage: true,
+    };
+    let start = fixture.start(&method, 0);
+    let kept = committed(fixture.commit(&start.fence, 0, overage(-2800), None));
+    assert_eq!(kept.evidence, Some(OidcMembershipEvidence::KeptNewer));
+    assert_eq!(kept.membership.groups, ["team-a"]);
+    let start = fixture.start(&method, 60);
+    let cleared = committed(fixture.commit(&start.fence, 60, overage(60), None));
+    assert_eq!(
+        cleared.evidence,
+        Some(OidcMembershipEvidence::GroupsNotReceived)
+    );
+    assert!(cleared.membership_changed);
+    assert_eq!(cleared.valid_until, None);
+    assert!(cleared.membership.groups.is_empty());
+    let start = fixture.start(&method, 120);
+    let kept = committed(fixture.commit(
+        &start.fence,
+        120,
+        renewed(fixture.now + 60, &[GROUP_A]),
+        None,
+    ));
+    assert_eq!(kept.evidence, Some(OidcMembershipEvidence::KeptNewer));
+    assert!(kept.membership.groups.is_empty());
+    let start = fixture.start(&method, 180);
+    let fresh = committed(fixture.commit(&start.fence, 180, renewed(fixture.now + 180, &[]), None));
+    assert_eq!(fresh.evidence, Some(OidcMembershipEvidence::Replaced));
+    assert!(fresh.membership.groups.is_empty());
+    assert_eq!(fresh.valid_until, Some(at(&fixture, 3780)));
+    assert_eq!(
+        fixture
+            .store
+            .microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .groups_received,
+        Some(true)
+    );
+}
+
 fn committed(commit: OidcMembershipRenewalCommit) -> OidcMembershipRenewalCommitted {
     match commit {
         OidcMembershipRenewalCommit::Committed(committed) => *committed,
@@ -1871,6 +2099,7 @@ fn failed(
     OidcMembershipRenewalResult::Failed {
         code,
         observed_issued_at,
+        overage: false,
         next_attempt_after: next,
     }
 }
@@ -1887,6 +2116,108 @@ fn renewable_alice(fixture: &Fixture, iat_offset: i64) -> String {
     ))
     .login_method
     .login_method_id
+}
+
+/// A successful list must confirm an existing grant even without a delta.
+/// A failed list in the same pass must not share that confirmation.
+#[test]
+fn directory_transfer_honors_each_binding_deadline_and_fresh_confirmation() {
+    use crate::microsoft_oidc::directory::DirectoryError;
+    let mut f = fixture(true);
+    f.generation = reconcile(&f.store, true, true, CLIENT, "long", 86_400).config_generation;
+    let login = succeeded(f.sign_in(
+        USER,
+        "alice",
+        &[GROUP_A, GROUP_B],
+        -60,
+        issued(&f.ring, "refresh"),
+    ));
+    let method = login.login_method.login_method_id;
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    let groups = |store: &ManagedStore, offset| {
+        store
+            .effective_membership_at("alice", &at(&f, offset))
+            .unwrap()
+            .policy_groups
+    };
+    let keys = || {
+        let conn = on.connection.lock().unwrap();
+        let mut stmt = conn.prepare(&key_groups_sql(true)).unwrap();
+        stmt.query_map(rusqlite::named_params! {":principal":"alice", ":now":at(&f, 300), ":directory_on":true}, |row| row.get::<_,String>(0))
+            .unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    assert_eq!(groups(&on, 300), ["team-a", "team-b"]);
+    assert!(keys().is_empty());
+    assert!(groups(&on, 32_400).is_empty()); // Capped at eight hours, not the 24-hour token TTL.
+    let refresh = |offset| {
+        let reads = on
+            .directory_mappings(None, true)
+            .unwrap()
+            .into_iter()
+            .map(|m| MappingRead {
+                binding_id: m.binding_id,
+                sequence: offset,
+                started: at(&f, offset),
+                result: if m.external_group_id == GROUP_A {
+                    Ok((
+                        "Team A".into(),
+                        vec![
+                            serde_json::from_value(json!({"id":USER, "accountEnabled":true}))
+                                .unwrap(),
+                        ],
+                    ))
+                } else {
+                    Err(DirectoryError::Unavailable)
+                },
+            })
+            .collect::<Vec<_>>();
+        let deltas = on
+            .apply_mapping_results(
+                f.generation,
+                &reads,
+                &Default::default(),
+                &at(&f, offset + 1),
+            )
+            .unwrap();
+        assert!(deltas.iter().all(|(_, delta)| delta.is_none()));
+    };
+    refresh(60);
+    refresh(120);
+    assert_eq!(keys(), ["team-a"]);
+    assert_eq!(groups(&on, 200_000), ["team-a"]);
+    f.store.apply_directory_switch().unwrap();
+    assert!(keys().is_empty());
+    assert_eq!(groups(&f.store, 86_519), ["team-a"]);
+    assert!(groups(&f.store, 86_520).is_empty());
+    assert_eq!(f.store.oidc_membership_valid_until(&method).unwrap(), None);
+    assert!(f.material(&method).is_some());
+    on.apply_directory_switch().unwrap();
+    assert!(keys().is_empty());
+    f.store.apply_directory_switch().unwrap();
+    let restarted = store_at(&f._temp.path().join("store.sqlite"), None);
+    restarted.apply_directory_switch().unwrap();
+    assert_eq!(groups(&restarted, 300), ["team-a", "team-b"]);
+    assert!(groups(&restarted, 32_400).is_empty());
+    let attempt = f.start(&method, 300);
+    let fresh = committed(f.commit(&attempt.fence, 301, renewed(f.now + 300, &[GROUP_B]), None));
+    assert_eq!(fresh.membership.groups, ["team-b"]);
+    assert_eq!(groups(&restarted, 32_400), ["team-b"]);
+}
+
+#[test]
+fn directory_switch_off_cannot_revive_old_graph_evidence() {
+    let f = fixture(false);
+    succeeded(f.sign_in(USER, "alice", &[GROUP_A], -10, None));
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    sql(&on, "UPDATE external_principal_groups SET directory_confirmed=1, transition_until=NULL,
+        observed_at='2000-01-01T00:00:00Z', evidence_at='2000-01-01T00:00:00Z', valid_until='2000-01-01T01:00:00Z'");
+    assert_eq!(on.principal("alice").unwrap().groups, ["team-a"]);
+    f.store.apply_directory_switch().unwrap();
+    assert!(f.groups("alice").is_empty());
+    on.apply_directory_switch().unwrap();
+    assert!(on.principal("alice").unwrap().groups.is_empty());
 }
 
 /// The hint is read with the membership on every store identity path, and
@@ -2003,6 +2334,25 @@ fn attempt_start_rechecks_eligibility_and_records_the_interval() {
         fixture.attempt(&method, -200),
         OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::EvidenceCurrent)
     ));
+    fixture
+        .store
+        .clone()
+        .with_microsoft_directory(true)
+        .apply_directory_switch()
+        .unwrap();
+    assert!(matches!(
+        fixture.attempt(&method, 0),
+        OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::ProviderChanged)
+    ));
+    assert_eq!(fixture.renewal(&method).unwrap(), before);
+    fixture.store.apply_directory_switch().unwrap();
+    // Carried grants keep their own deadline. A new token observation
+    // is due after switch-off, even when the previous list was current.
+    assert_eq!(
+        fixture.store.oidc_membership_valid_until(&method).unwrap(),
+        None
+    );
+    assert_eq!(fixture.groups("alice"), ["team-a"]);
     assert!(matches!(
         fixture.attempt_at_generation(&method, 0, fixture.generation + 1),
         OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::ProviderChanged)
@@ -2374,20 +2724,16 @@ fn outcome_writes_are_discarded_when_the_fence_fails() {
         ]
     };
     // The stored evidence: its window and matched bindings.
-    let evidence = || -> (String, Vec<String>) {
+    let evidence = || {
         let conn = fixture.store.connection.lock().unwrap();
-        let valid_until = conn
-            .query_row(
-                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-                [&method],
-                |row| row.get(0),
-            )
-            .unwrap();
-        (valid_until, evidence_bindings(&conn, &method).unwrap())
+        (
+            evidence_valid_until(&conn, &method).unwrap(),
+            evidence_bindings(&conn, &method).unwrap(),
+        )
     };
-    let initial = evidence();
     let superseded = |fence: &OidcMembershipRenewalFence, case: &str| {
         let before = fixture.renewal(&method);
+        let initial = evidence();
         for result in outcomes() {
             assert!(
                 matches!(
@@ -2448,6 +2794,15 @@ fn outcome_writes_are_discarded_when_the_fence_fails() {
     }
     // The row still holds the attempt's start only.
     assert_eq!(fixture.renewal(&method).unwrap(), attempted);
+
+    fixture
+        .store
+        .clone()
+        .with_microsoft_directory(true)
+        .apply_directory_switch()
+        .unwrap();
+    superseded(&start.fence, "directory switch applied");
+    fixture.store.apply_directory_switch().unwrap();
 
     // A disabled method or provider discards it too.
     sql(
@@ -2723,6 +3078,7 @@ fn renewal_status_and_microsoft_membership_report_each_state() {
         fixture.store.microsoft_membership("bob").unwrap(),
         Some(MicrosoftMembershipRecord {
             login_method_id: bob.clone(),
+            groups_received: None,
             valid_until: None,
             renewal: None,
         })
@@ -2749,4 +3105,43 @@ fn renewal_status_and_microsoft_membership_report_each_state() {
         )
         .unwrap();
     assert_eq!(fixture.store.microsoft_membership("carol").unwrap(), None);
+}
+
+#[test]
+fn directory_switch_cleanup_requires_current_evidence_and_refresh_state() {
+    let f = fixture(false);
+    for (user, principal) in [
+        (USER, "current"),
+        (OTHER_USER, "expired-state"),
+        (THIRD_USER, "missing-state"),
+    ] {
+        assert!(matches!(
+            f.sign_in(user, principal, &[GROUP_A], 0, None),
+            OidcCompletionOutcome::Succeeded { .. }
+        ));
+    }
+    sql(&f.store, "UPDATE oidc_membership_refresh_state SET evidence_at='1999-12-31T00:00:00Z',valid_until='2000-01-01T00:00:00Z'
+        WHERE login_method_id=(SELECT login_method_id FROM principal_login_methods WHERE principal_id='expired-state');
+        DELETE FROM oidc_membership_refresh_state WHERE login_method_id=(SELECT login_method_id FROM principal_login_methods WHERE principal_id='missing-state')");
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    let members = on.group_members("team-a").unwrap();
+    assert_eq!(
+        members
+            .into_iter()
+            .map(|m| m.principal_id)
+            .collect::<Vec<_>>(),
+        ["current"]
+    );
+}
+
+#[test]
+fn directory_jit_requires_a_person_read_even_if_token_groups_would_grant() {
+    let mut f = fixture(false);
+    f.store = f.store.with_microsoft_directory(true);
+    let outcome = f.sign_in(USER, "new-person", &[GROUP_A], 0, None);
+    assert!(
+        matches!(outcome, OidcCompletionOutcome::Denied { reason } if reason=="directory_read_required")
+    );
+    assert!(f.store.list_principals().unwrap().is_empty());
 }

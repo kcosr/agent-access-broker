@@ -28,6 +28,7 @@ use crate::load_secret_ref_value;
 use crate::{MicrosoftOidcConfig, parse_ttl_seconds};
 use agent_access_provider::is_loopback_or_localhost;
 
+pub mod directory;
 pub mod renewal;
 
 pub const MICROSOFT_OIDC_PROVIDER_ID: &str = "microsoft";
@@ -126,6 +127,8 @@ pub struct MicrosoftOidcRuntimeConfig {
     jit_provisioning: bool,
     external_membership_ttl_seconds: u64,
     membership_renewal: bool,
+    directory_enabled: bool,
+    directory_refresh_interval_seconds: u64,
     secrets: ResolvedMicrosoftOidcSecrets,
     config_fingerprint: String,
 }
@@ -209,9 +212,22 @@ impl MicrosoftOidcRuntimeConfig {
             jit_provisioning: config.jit_provisioning,
             external_membership_ttl_seconds,
             membership_renewal: config.membership_renewal,
+            directory_enabled: config.directory_enabled,
+            directory_refresh_interval_seconds: parse_ttl_seconds(
+                &config.directory_refresh_interval,
+            )
+            .ok_or(MicrosoftOidcRuntimeConfigError::Incomplete)?,
             secrets,
             config_fingerprint,
         }))
+    }
+
+    pub fn directory_enabled(&self) -> bool {
+        self.directory_enabled
+    }
+
+    pub fn directory_refresh_interval_seconds(&self) -> u64 {
+        self.directory_refresh_interval_seconds
     }
 
     pub fn tenant_id(&self) -> &str {
@@ -253,6 +269,16 @@ impl MicrosoftOidcRuntimeConfig {
     /// Whether sign-in keeps Microsoft refresh tokens for membership renewal.
     pub fn membership_renewal(&self) -> bool {
         self.membership_renewal
+    }
+
+    /// Renew at admission only when directory reads do not own membership.
+    pub fn membership_renewal_active(&self) -> bool {
+        self.membership_renewal && !self.directory_enabled
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn enable_directory_fixture(&mut self) {
+        self.directory_enabled = true;
     }
 
     /// The scopes a sign-in requests: the base OIDC scopes, and
@@ -789,6 +815,19 @@ impl fmt::Debug for MicrosoftOidcHttpClient {
 
 impl MicrosoftOidcHttpClient {
     pub fn new(outbound_tls: &crate::PreparedOutboundTls) -> Result<Self, MicrosoftOidcHttpError> {
+        Self::for_host(outbound_tls, MICROSOFT_OIDC_HOST)
+    }
+
+    pub fn for_graph(
+        outbound_tls: &crate::PreparedOutboundTls,
+    ) -> Result<Self, MicrosoftOidcHttpError> {
+        Self::for_host(outbound_tls, directory::GRAPH_HOST)
+    }
+
+    fn for_host(
+        outbound_tls: &crate::PreparedOutboundTls,
+        allowed_host: &'static str,
+    ) -> Result<Self, MicrosoftOidcHttpError> {
         let client = outbound_tls
             .apply(reqwest::Client::builder())
             .https_only(true)
@@ -800,7 +839,7 @@ impl MicrosoftOidcHttpClient {
             .map_err(MicrosoftOidcHttpError::ClientConfiguration)?;
         Ok(Self {
             client,
-            allowed_host: Arc::from(MICROSOFT_OIDC_HOST),
+            allowed_host: Arc::from(allowed_host),
             max_request_bytes: MICROSOFT_OIDC_MAX_HTTP_REQUEST_BYTES,
             max_response_bytes: MICROSOFT_OIDC_MAX_HTTP_RESPONSE_BYTES,
         })
@@ -1105,6 +1144,22 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        let directory = MicrosoftOidcRuntimeConfig::from_config(
+            &MicrosoftOidcConfig {
+                directory_enabled: true,
+                directory_refresh_interval: "5m".into(),
+                ..config.clone()
+            },
+            Some("https://broker.test"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(directory.directory_enabled());
+        assert_eq!(directory.directory_refresh_interval_seconds(), 300);
+        assert_eq!(
+            directory.config_fingerprint(),
+            disabled.config_fingerprint()
+        );
         assert!(!disabled.membership_renewal());
         assert_eq!(disabled.sign_in_scopes(), MICROSOFT_OIDC_SCOPES);
         assert!(enabled.membership_renewal());
@@ -1317,6 +1372,13 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert!(client.validate_request(&allowed).is_ok());
+        let graph = MicrosoftOidcHttpClient::for_graph(&crate::tests::test_outbound_tls()).unwrap();
+        let users = http::Request::get("https://graph.microsoft.com/v1.0/users")
+            .body(Vec::new())
+            .unwrap();
+        assert!(graph.validate_request(&users).is_ok());
+        assert!(client.validate_request(&users).is_err());
+        assert!(graph.validate_request(&allowed).is_err());
 
         let wrong_host = http::Request::builder()
             .uri("https://example.test/token")
@@ -1383,7 +1445,7 @@ mod tests {
         );
         let server = std::thread::spawn(move || {
             let mut accepted_requests = 0;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1404,11 +1466,12 @@ mod tests {
                 }
                 if request.ends_with(b"\r\n\r\n") {
                     accepted_requests += 1;
-                    stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                        )
-                        .unwrap();
+                    let response: &[u8] = if request.starts_with(b"GET /redirect ") {
+                        b"HTTP/1.1 302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    };
+                    stream.write_all(response).unwrap();
                     stream.flush().unwrap();
                 }
             }
@@ -1436,7 +1499,15 @@ mod tests {
             trusted.call(request).await,
             Err(MicrosoftOidcHttpError::RequestRejected)
         ));
-        assert_eq!(server.join().unwrap(), 1);
+        let graph = MicrosoftOidcHttpClient::for_graph(&snapshot).unwrap();
+        let redirect = graph
+            .client
+            .get(format!("https://{address}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]

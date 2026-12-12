@@ -650,9 +650,8 @@ pub(super) fn admin_oauth_admission(
     actor: &str,
     service: &str,
 ) -> Result<bool, ManagedStoreError> {
-    if principal_by_id_without_groups(conn, actor)?.status != "active"
-        || management_authority_conn(conn, actor)?.principal.role != PrincipalRole::Admin
-    {
+    let principal = principal_by_id_without_groups(conn, actor)?;
+    if principal.status != "active" || principal.role != PrincipalRole::Admin {
         return Ok(false);
     }
     let Some(record) = service_record(conn, service)? else {
@@ -681,7 +680,7 @@ fn require_import_admin(conn: &Connection, actor: &str) -> Result<(), ManagedSto
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
-    if management_authority_conn(conn, actor)?.principal.role != PrincipalRole::Admin {
+    if principal.role != PrincipalRole::Admin {
         return Err(ManagedStoreError::RightMissing);
     }
     Ok(())

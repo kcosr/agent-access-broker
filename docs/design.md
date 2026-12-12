@@ -1327,16 +1327,19 @@ truthfully report that a Microsoft contribution still keeps it effective.
 Membership rows can be edited for disabled managed principals, but disabled
 principals cannot authenticate or exercise group-derived policy until re-enabled.
 
-Microsoft-derived membership comes only from group object IDs in a validated ID
-token. Administrators map those IDs to managed groups. Each successful Microsoft
+With directory integration off, Microsoft-derived membership comes from group
+object IDs in a validated ID token. With integration on, see
+[directory-backed group membership](#directory-backed-group-membership). Administrators map those IDs to managed groups. Each successful Microsoft
 login replaces that login method's external membership evidence with a complete
 snapshot that expires after the configured finite TTL (eight hours by default);
 an empty complete snapshot is valid and removes earlier Microsoft contributions.
 With [membership renewal](#microsoft-membership-renewal) enabled, a refreshed ID
 token can replace it too, and both writers order their evidence by Microsoft's
 `iat`.
-Claim overage or malformed group claims deny login rather than treating the list
-as empty. A just-in-time principal is created only when at least one claimed
+Overage admits an existing or email-prepared principal with no Microsoft groups
+and allows retry with a usable renewal token. With directory integration off,
+malformed group claims deny login. With it on, the Broker ignores token
+groups, including malformed lists and overage markers. A just-in-time principal is created only when at least one claimed
 group maps to an active managed group.
 Existing explicitly linked principals may sign in with no mapped groups and keep
 any independent local membership. Microsoft group mappings never assign the
@@ -1387,6 +1390,49 @@ values captured in the mutation transaction. Audit is a separate store;
 completion emission is not crash-atomic with the managed write, and a completion
 audit failure does not undo or report failure for a committed group mutation.
 
+### Microsoft directory account refresh
+
+The directory integration reads existing Microsoft accounts at startup and
+once per configured interval. A generation-fenced transaction rechecks the tenant,
+object ID, method ID and creation time before applying each response. The refresh
+writes the profile, any first username assignment, and the Microsoft block
+together. A new block revokes browser sessions even for a locally disabled user. Only a definitive user-by-ID 404 or a complete user reporting disabled
+can block. Only an enabled read by ID can lift a block. A token failure stops
+new lookups while the worker still applies completed results. The worker audits each change as
+`microsoft_directory.account_updated`. A verified administrator add or link applies the same directory profile and membership rules in the transaction that attaches the method.
+
+#### Directory-backed group membership
+
+With directory integration on, the configured tenant and Microsoft object ID
+identify each existing method. The timer and administrator refresh replace each
+successful active mapping's evidence in one transaction for the trigger. A newer
+attempt, including a failure, fences an older result. Reads skip methods created
+at or after their start. Mapping failures keep the last successful evidence.
+Local membership survives. Any mapping, including a disabled one, prevents
+new local memberships and automatic enrollment for that group.
+
+When member lists disagree about a person's enabled state, even within one
+list, the timer reads that person by ID before applying membership. If the read
+fails, or the trigger only reads groups, each mapping that listed the person
+keeps its prior evidence for them. A successful list that omitted the person
+removes its evidence. Differences in name or email alone leave membership
+decisions to the lists. The timer reads the profile by ID to resolve those
+differences. If the lookup fails, the stored profile stays unchanged. A unanimous
+disable from the accepted lists still blocks the account.
+
+Existing-account sign-in makes no directory request. JIT and pending completion
+use a bounded person read before the store transaction. Only mappings whose latest
+attempt succeeded and whose identity and sequence still match may grant access.
+If JIT, pending completion, administrator add or link loses every initially
+eligible match during the read, Broker returns `directory_unavailable` and
+rolls back the write. If some matches survive, they grant membership. A mapping
+already failing or awaiting its first successful refresh at read start is
+ineligible. Without an eligible match JIT denies admission, and a pending
+account can complete without the group. The store also fences renewal starts and
+commits with the applied directory marker.
+Access keys and identity tokens use the same active groups. The key resolution
+limit of 256 counts each distinct local or Graph-confirmed group once.
+
 ### Microsoft membership renewal
 
 `browser_auth.oidc.microsoft.membership_renewal` (default `false`) adds
@@ -1395,7 +1441,8 @@ on-demand renewal of Microsoft group evidence. Sign-in then also requests
 `oidc_membership_renewals` record: the returned refresh token together with the
 sign-in ID token's `sub`, exact `aud`, `azp`, `auth_time` and the SHA-256 of the
 flow's nonce, AES-256-GCM encrypted, or an ended `not_issued` record when no
-usable token came back. Requests then renew that evidence during identity
+usable token came back. On overage the same login can retain a usable earlier
+credential with its original validation context. Requests then renew that evidence during identity
 admission; nothing runs on a timer, so an idle person is never renewed. The
 [operator guide](operator-guide.md#microsoft-membership-renewal) describes the
 operational behavior and outcomes, and [the
@@ -1466,7 +1513,9 @@ difference is an invalid response. Classification follows the precedence in
 the operator guide's outcome table.
 
 **Ordering and fences.** The record's `observation_iat` is the highest raw `iat`
-of any trusted observation by either writer. Complete groups replace the
+of any trusted observation by either writer. A trusted overage clears Microsoft grants and preserves the watermark.
+The Broker keeps a usable renewal credential for the same identity and retries
+with backoff when renewal is enabled. Complete groups replace the
 evidence only from a strictly newer token, every trusted observation raises the
 watermark, and the TTL still counts from `min(iat, now)`, so a Microsoft clock
 ahead of the Broker's can neither reorder observations nor lengthen evidence.
@@ -1849,14 +1898,10 @@ that resolve their keys; a service account is known by its principal ID.
 One primary key in `account_usernames` holds both, so a person's name never
 equals a service account's ID in either order of creation, and triggers
 keep the service-account rows. A person's name is decided in one of two
-modes on the account: `from_email`, the default, is the lower-cased local
-part of the profile email while the email's domain is listed in
-`[usernames]`; `manual` is what an administrator set. The name is stored,
-never computed at lookup, and the store keeps it in step in the transaction
-that changes an input: account creation, an administrator's change of the
-email or the mode, a sign-in of a person who holds none, and a bounded fill
-after startup and reload that names the accounts a newly listed domain
-covers. The fill runs in its own owner, one bounded batch per transaction
+modes on the account. In `from_email`, the default, a listed email domain
+can supply a missing name. In `manual`, an administrator assigns or
+withholds it. Profile changes, linking, sign-in, changing modes and the
+startup or reload fill all preserve an existing allocation. The fill runs in its own owner, one bounded batch per transaction
 under the reload fence. The first holder keeps a name: a later account
 whose email gives it gets none and shows the conflict. Reserved names and
 names on the operator's list of IDs already in use, which need an
@@ -1881,9 +1926,9 @@ A type names no execution contexts and says nothing about where it works:
 the resolving service decides that. Who may hold a type is managed state
 (`managed_store/access_key_types.rs`), decided one type at a time: the
 account's `deny` refuses, its `allow` permits, and otherwise at least one
-active managed group the account belongs to by current local membership
-must allow it. Group membership that comes only from directory evidence
-does not count. New accounts and groups allow nothing, so a configured type
+active managed group the account belongs to must allow it. Local membership
+counts in both switch states. Microsoft-linked membership also counts while
+directory integration is on. New accounts and groups allow nothing, so a configured type
 is on for nobody until an administrator allows it. The decision is made in
 the mint transaction and again at every evaluation, for people and service
 accounts alike, so withdrawing a type stops existing keys. Startup and
@@ -1892,11 +1937,13 @@ names.
 
 **Issuance.** A person creates a key from their own signed-in browser
 session, for types they may hold that are open to self-service. No key is
-issued that could not work: both ways of issuing first require an account
-whose keys resolve (`account_standing`: enabled, identity access neither
-paused nor missing, a usable username, at most 64 local groups), refuse
-with the reason a resolution would record, and only then judge the
-requested types and finally whether the required `lifetime` is offered.
+issued that could not work. Both ways of issuing first check `account_standing`.
+The account must be enabled, have a usable username and hold at most 256
+distinct active groups. A person's identity access must also be present and
+unpaused. Local memberships count in both switch states and Microsoft-linked
+memberships count while directory integration is on. A refusal gives the same
+reason as resolution. Once the account passes these checks, Broker checks the
+requested types and then the offered `lifetime`.
 Malformed lifetime strings, including zero and durations over `3650d`, have
 already been rejected with `input_invalid` during request-body validation,
 with no supplied value in the message. A well-formed lifetime must match an
@@ -1950,7 +1997,8 @@ answer is 429, as is a request the pool turns away.
 
 An active key answers with its subject (the person's username or the
 service account's ID), the username incarnation, the groups the subject
-holds by active local membership, the types it may use now with the moment
+holds by active local membership or, while directory integration is on,
+Microsoft-linked membership, the types it may use now with the moment
 each stops, how it was issued, its ID and its expiry. `expiresAt` is null for
 a key with no expiry. Each type's `validUntil` is the earlier of the key's
 expiry and mint time plus the type's current maximum, or null when both are
@@ -1968,7 +2016,7 @@ and refusal itself. Audit-store availability never changes an answer; issue,
 revoke, settings and username changes retain their audits. A resolution reads
 current state every time and writes nothing but a coarse last-used time, at
 most once in five minutes per key, whose failure never fails it. An answer
-never returns fewer groups than the subject holds: beyond 64 the key is
+never returns fewer groups than the subject holds: beyond 256 the key is
 inactive instead.
 
 The identity-token request has exactly `identityTokenFingerprint`, a lowercase
@@ -1987,9 +2035,9 @@ capacity, size limits, discovery exclusion and unaudited outcomes.
 | Owner disabled, or a person's identity access paused | Not active until re-enabled or resumed |
 | Username changed or released | Not active: its incarnation is no longer current |
 | Username reserved, or awaiting confirmation | Not active until usable again |
-| More than 64 local groups | Not active until the owner is in fewer |
+| More than 256 distinct active groups (local memberships always count, Microsoft-linked memberships count while directory integration is on) | Inactive until the count falls to 256 or fewer |
 | A type removed, withdrawn or outlived | The key works with the types that remain, or is not active with none |
-| Local group membership changed | The answer carries the groups held now |
+| Local membership changes, or Microsoft-linked membership changes while directory integration is on | The answer carries the groups held now |
 
 **Management surface.** The routes for names, keys and types
 (`handlers/management/account_usernames.rs`,
@@ -2623,20 +2671,22 @@ pending enrollment permits a one-time token-email match; ordinary profile email,
 preferred username, UPN and aliases never match or merge accounts. The shared
 email canonicalizer trims whitespace, lowercases ASCII letters and accepts only
 an email-shaped value with a dotted domain, no control characters and at most
-320 UTF-8 bytes. It never truncates into a match. Every successful Microsoft
+320 UTF-8 bytes. It never truncates into a match. With directory integration off, a successful Microsoft
 sign-in refreshes the name from sanitized `name`, `preferred_username`, then
-token `email`, keeping the current name when none is usable. Profile email is
-unchanged; failed/superseded callbacks and renewal never update the name. The
-Broker does not query Microsoft Graph.
+token `email`, keeping the current name when none is usable. A usable token email updates the profile and can supply a missing username.
+An allocated username stays fixed until an administrator changes or releases it.
+With directory integration on, the directory refresh writes the existing account’s name and email.
+Failed or superseded callbacks and renewal preserve the profile. The
+Broker does not query Microsoft Graph at sign-in while directory integration is off.
 
 An administrator can link a principal directly to a Microsoft user object ID or
 unlink that method, or prepare an account through pending email enrollment.
 For an unmatched subject, a first successful login creates a principal only
-when at least one claimed Microsoft group has an active mapping to an active
-managed group. An existing binding may log in with a complete empty or unmapped
-group list. Successful callbacks atomically refresh Microsoft-derived group
-evidence for the configured finite TTL, unless a renewal already stored evidence
-from a newer token, and create the browser session. The
+when at least one Microsoft group from the configured source has an active
+mapping to an active managed group. An existing binding may log in with a complete empty or unmapped
+group list. With directory integration off, a successful callback creates the browser
+session and applies token groups for the configured lifetime, subject to the
+issue-time checks above. With integration on, only Graph supplies groups. The
 resulting effective groups combine current Microsoft evidence with explicit
 local memberships; neither an external mapping nor an OIDC login method grants
 the managed `admin` role.
@@ -2810,7 +2860,7 @@ Some reads stay audited when they succeed: secret reveals
 `admin.policy.resources.attribute.reveal`), the whole-policy export
 (`admin.policy.grants.export`), credential verification, which sends stored
 secrets upstream (`credentials.verify`, `admin.credentials.verify`), and the
-OAuth callback, which completes a connection. Denied and failed reads are
+OAuth callback, which completes a connection. Microsoft directory searches and live member reads also contact an upstream and are audited. Denied and failed reads are
 audited like other management errors, and mutations, logins, logouts, password
 changes, OIDC, configuration reloads, and invocations are audited as before.
 [http-api.md](http-api.md#management-audit) lists the unaudited operations.
@@ -3426,6 +3476,13 @@ read certificate files. See [configuration](configuration.md#networkoutbound_tls
 for the native-store and custom-bundle contracts.
 
 ## Dynamic config reload
+
+OAuth activation commits the directory switch’s evidence clean-up and marker as its final SQL operations before publishing a generation. A rejected switch-only
+reload leaves membership, renewal tokens and browser sessions intact. A
+candidate that also changes the Microsoft sign-in client ID can withdraw
+Microsoft evidence, renewal tokens and sessions during OIDC reconciliation,
+even if a later OAuth activation rejects the candidate.
+
 
 Two triggers run the same reload admission path:
 

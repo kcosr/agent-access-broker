@@ -439,6 +439,24 @@ async fn disabling_the_owner_revokes_the_gitlab_family() {
     assert_ne!(code, StatusCode::OK, "{body}");
 }
 
+#[tokio::test]
+async fn microsoft_directory_block_permanently_ends_the_owners_oauth_connection() {
+    let (gitlab, _consumer, mut fixture) = connected_gitlab().await;
+    mount_revoke(&gitlab, ResponseTemplate::new(200)).await;
+    crate::tests::microsoft_oidc::block_and_lift_directory_owner(&fixture.broker, "alice").await;
+    let stale = fixture
+        .browser(Method::GET, "/v1/oauth/connections", "after-lift", None)
+        .await;
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    (fixture.cookie, fixture.csrf) = login_alice(&fixture.app, "login-after-lift").await;
+    fixture.await_remote_revocation("revoked").await;
+    assert_eq!(revoked_tokens(&gitlab).await, first_family());
+    let (code, body) = fixture
+        .invoke("account.view", "after-directory-lift", json!({}))
+        .await;
+    assert_ne!(code, StatusCode::OK, "{body}");
+}
+
 /// A broker that stops with a revocation pending leaves it in the store;
 /// the next broker's startup pass completes it.
 #[tokio::test]

@@ -248,6 +248,11 @@ struct AuthorizationGrant {
 
 #[derive(Default)]
 struct FakeProviderState {
+    app_token_responses: std::collections::VecDeque<TokenEndpointResponse>,
+    graph_responses: std::collections::VecDeque<TokenEndpointResponse>,
+    next_graph_gate: Option<Arc<tokio::sync::Semaphore>>,
+    graph_requests: Vec<String>,
+    app_tokens: usize,
     active_key_id: String,
     next_claims: Option<FakeTokenClaims>,
     grants: HashMap<String, AuthorizationGrant>,
@@ -723,6 +728,53 @@ impl<'c> AsyncHttpClient<'c> for FakeMicrosoftOidcProvider {
 }
 
 impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert_eq!(
+                request.uri().authority().unwrap().as_str(),
+                "graph.microsoft.com"
+            );
+            assert_eq!(request.method(), Method::GET);
+            assert!(request.body().is_empty());
+            assert!(request.headers().get("authorization").is_some_and(|v| v
+                == "Bearer fixture-graph-token"
+                || v == "Bearer rotated-graph-token"));
+            let path = request.uri().path();
+            if matches!(path, "/v1.0/users" | "/v1.0/groups") || path.contains("/transitive") {
+                let counts: Vec<_> = url::form_urlencoded::parse(
+                    request.uri().query().unwrap_or_default().as_bytes(),
+                )
+                .filter(|(name, _)| name == "$count")
+                .map(|(_, value)| value)
+                .collect();
+                assert_eq!(counts, ["true"]);
+                assert_eq!(
+                    request.headers().get("ConsistencyLevel").unwrap(),
+                    "eventual"
+                );
+            }
+            let (response, gate) = {
+                let mut state = self.state.lock().unwrap();
+                state.graph_requests.push(request.uri().to_string());
+                (
+                    state
+                        .graph_responses
+                        .pop_front()
+                        .expect("unscripted Graph request"),
+                    state.next_graph_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            response
+        })
+    }
+
     fn call<'a>(
         &'a self,
         request: HttpRequest,
@@ -745,6 +797,34 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
         request: HttpRequest,
     ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
         Box::pin(async move {
+            let form = url::form_urlencoded::parse(request.body())
+                .into_owned()
+                .collect::<BTreeMap<_, _>>();
+            if form.get("grant_type").map(String::as_str) == Some("client_credentials") {
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().host(), Some("login.microsoftonline.com"));
+                assert_eq!(
+                    form.get("scope").unwrap(),
+                    "https://graph.microsoft.com/.default"
+                );
+                assert!(
+                    form.get("client_secret")
+                        .is_some_and(|v| v == CLIENT_SECRET)
+                );
+                assert_eq!(form.get("client_id").unwrap(), CLIENT_ID);
+                let mut state = self.state.lock().unwrap();
+                state.app_tokens += 1;
+                if let Some(response) = state.app_token_responses.pop_front() {
+                    return response;
+                }
+                return fake_response(
+                    200,
+                    None,
+                    FakeBody::Json(
+                        json!({"access_token":"fixture-graph-token","token_type":"Bearer","expires_in":3600}),
+                    ),
+                );
+            }
             self.state.lock().unwrap().refresh_arrivals += 1;
             loop {
                 let scripted = self.state.lock().unwrap().refresh_responses.pop_front();
@@ -1001,6 +1081,10 @@ fn json_response(value: Value) -> Result<HttpResponse, FakeProviderError> {
         .map_err(|_| FakeProviderError::ResponseConstructionFailed)
 }
 
+#[path = "microsoft_directory.rs"]
+mod directory_tests;
+pub(super) use directory_tests::block_and_lift_directory_owner;
+
 struct OidcBrowserFixture {
     broker: TestBroker,
     config: BrokerConfig,
@@ -1106,6 +1190,8 @@ async fn oidc_browser_fixture_custom(
     config.browser_auth.local_password.pepper_ref =
         Some(format!("file:{}", password_pepper_path.display()));
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {
+        directory_enabled: false,
+        directory_refresh_interval: "1h".to_owned(),
         enabled: true,
         tenant_id: Some(TENANT_ID.to_string()),
         client_id: Some(CLIENT_ID.to_string()),
@@ -1634,6 +1720,7 @@ async fn microsoft_oidc_debug_tracing_reports_validated_claims_without_protocol_
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
     let mut overage_claims = FakeTokenClaims::valid(FIXED_NOW + 1);
+    overage_claims.user_object_id = "cccccccc-3333-4444-8555-666666666666".into();
     overage_claims.groups = FakeGroupClaims::Overage;
     fixture.provider.set_next_claims(overage_claims);
     let overage = start_browser_login(&fixture, Some(&pending.binding_cookie)).await;
@@ -1836,8 +1923,186 @@ async fn microsoft_oidc_browser_rejects_disallowed_algorithm_issuer_and_early_to
 }
 
 #[tokio::test]
-async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_membership() {
+async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_directions() {
+    use agent_access_core::{PrincipalRole, PrincipalWriteRequest};
     let fixture = oidc_browser_fixture(false).await;
+    let mut config = fixture.config.clone();
+    let provider = fixture.provider.clone();
+    let clock = fixture.clock.clone();
+    drop(fixture.app);
+    fixture.broker.stop().await;
+    config.audit = None;
+    for previous in [
+        None,
+        Some("043_application_client_ids"),
+        Some("044_access_key_snapshots"),
+    ] {
+        let store = config.managed_store.as_mut().unwrap();
+        store.path = temp_path("directory-config-store").display().to_string();
+        if let Some(previous) = previous {
+            ManagedStore::create_directory_upgrade_fixture(
+                store,
+                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+                previous,
+            )
+            .unwrap();
+            let db = rusqlite::Connection::open(&store.path).unwrap();
+            let version: String = db
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(version, previous);
+            let state = fixture.store.oidc_provider_state().unwrap().unwrap();
+            db.execute("INSERT INTO oidc_provider_state
+                        (provider_id,tenant_id,client_id,enabled,config_generation,config_fingerprint,external_membership_ttl_s,updated_at)
+                        VALUES ('microsoft',?1,?2,?3,?4,?5,?6,?7)",
+                       rusqlite::params![
+                           state.tenant_id,
+                           state.client_id,
+                           state.enabled,
+                           i64::try_from(state.config_generation).unwrap(),
+                           state.config_fingerprint,
+                           i64::try_from(state.external_membership_ttl_seconds).unwrap(),
+                           state.updated_at
+                       ]).unwrap();
+            let observed = "2000-01-01T00:00:00.000000000Z";
+            db.execute(
+                "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+                        VALUES ('legacy','active',?1,'test',?1,'test')",
+                [observed],
+            )
+            .unwrap();
+            db.execute("INSERT INTO external_group_bindings(binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by)
+                        VALUES (?1,?1,'legacy','active',?2,'test',?2,'test')", [GROUP_ID, observed]).unwrap();
+            let now = Utc::now();
+            for (id, object, age_minutes) in [
+                ("current", USER_OBJECT_ID, 5),
+                ("lapsed", OTHER_TENANT_ID, 65),
+            ] {
+                let start = now - chrono::Duration::minutes(age_minutes);
+                let observed = start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let until = (start + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let (observed, until) = (observed.as_str(), until.as_str());
+                db.execute("INSERT INTO principals(principal_id,kind,status,role,created_at,updated_at,created_by)
+                            VALUES (?1,'user','active','admin',?2,?2,'test')", [id, observed]).unwrap();
+                let subject = format!("entra:v1:{TENANT_ID}:{object}");
+                db.execute("INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,
+                          external_subject,status,created_at,updated_at,created_by,updated_by)
+                          VALUES (?1,?2,'oidc','microsoft',?3,'active',?4,?4,'test','test')",
+                          [object, id, &subject, observed]).unwrap();
+                db.execute("INSERT INTO oidc_membership_refresh_state
+                            (login_method_id,observed_at,evidence_at,valid_until,updated_at) VALUES (?1,?2,?2,?3,?2)",
+                            [object, observed, until]).unwrap();
+                db.execute("INSERT INTO external_principal_groups
+                            (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at)
+                            VALUES (?1,?2,?3,?3,?4,?3)", [object, GROUP_ID, observed, until]).unwrap();
+            }
+            // Startup clean-up, independent of the first Graph pass.
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .app_token_responses
+                .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+        }
+        config.browser_auth.oidc.microsoft.directory_enabled = true;
+        let broker = TestBroker::start_with(
+            TestBroker::config_builder(&config)
+                .microsoft_oidc_components(Arc::new(provider.clone()), Arc::new(clock.clone())),
+        )
+        .await;
+        let state = broker.state();
+        assert!(
+            state
+                .directory_refresh
+                .shutdown(std::time::Duration::from_secs(10))
+                .await
+        );
+        // A store mutation owns its lock even if its worker waiter has stopped.
+        drop(state.policy_mutation_lock.lock().await);
+        drop(state);
+        let store = broker.runtime().managed_store().unwrap().clone();
+        let db = rusqlite::Connection::open(&config.managed_store.as_ref().unwrap().path).unwrap();
+        let marker = || {
+            db.query_row(
+                "SELECT directory_applied FROM oidc_provider_state",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(marker() && store.microsoft_directory_enabled());
+        assert_eq!(
+            store.status().unwrap().schema_version,
+            "045_microsoft_directory"
+        );
+        // The operator's local recovery account permits reload of the fresh store.
+        store
+            .create_or_update_principal(
+                PrincipalWriteRequest {
+                    principal_id: "bootstrap".into(),
+                    kind: "user".into(),
+                    role: PrincipalRole::Admin,
+                    display_name: None,
+                    email: None,
+                    external_subject: None,
+                    self_service_enabled: None,
+                    agent_token_issuance: Default::default(),
+                    created_by: "test".into(),
+                },
+                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+            )
+            .unwrap();
+        if previous.is_some() {
+            let rows: Vec<String> = db
+                .prepare("SELECT login_method_id FROM external_principal_groups")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows, [USER_OBJECT_ID]);
+            config
+                .browser_auth
+                .oidc
+                .microsoft
+                .directory_refresh_interval = "15m".into();
+            broker.reload_config(&config).await;
+            assert!(marker());
+            assert_eq!(
+                broker
+                    .state()
+                    .current()
+                    .microsoft_oidc
+                    .as_ref()
+                    .unwrap()
+                    .config()
+                    .directory_refresh_interval_seconds(),
+                900
+            );
+        }
+        for on in [false, true, false] {
+            config.browser_auth.oidc.microsoft.directory_enabled = on;
+            broker.reload_config(&config).await;
+            assert_eq!(marker(), on);
+            assert_eq!(
+                broker
+                    .runtime()
+                    .managed_store()
+                    .unwrap()
+                    .microsoft_directory_enabled(),
+                on
+            );
+        }
+        broker.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_membership() {
+    let fixture = oidc_browser_fixture_with(false, true).await;
     let initial = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &initial, "oidc-complete-groups").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -1845,17 +2110,80 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .principal_id
         .clone();
 
+    fixture
+        .store
+        .add_group(&principal_id, "microsoft-users", "test")
+        .unwrap();
+    fixture
+        .store
+        .patch_principal_access(
+            agent_access_core::PrincipalAccessPatchRequest {
+                principal_id: principal_id.clone(),
+                role: Some(agent_access_core::PrincipalRole::Auditor),
+                self_service_enabled: None,
+                agent_token_issuance: None,
+                actor: "test".into(),
+            },
+            fixture.broker.runtime().execution_context_registry(),
+        )
+        .unwrap();
+
+    let state = || {
+        fixture
+            .store
+            .microsoft_membership(&principal_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert!(state().renewal.is_some());
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
     claims.groups = FakeGroupClaims::Overage;
     fixture.provider.set_next_claims(claims);
     let overage = start_browser_login(&fixture, Some(&initial.binding_cookie)).await;
     let response = finish_browser_login(&fixture, &overage, "oidc-overage").await;
-    assert_callback_error(&response, "oidc_group_claims_incomplete", "oidc-overage");
+    assert_signed_in(&response);
+    let cookie = session_cookie(&response).unwrap();
+    let get = |path: String, request_id| {
+        super::authed_json_request(
+            fixture.app.clone(),
+            Method::GET,
+            path,
+            request_id,
+            "Cookie",
+            cookie.clone(),
+            None,
+        )
+    };
+    let me = get("/v1/me".into(), "overage-me").await;
+    assert_eq!(me.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(me).await["microsoftMembership"]["groupsReceived"],
+        false
+    );
+    let methods = get(
+        format!("/v1/admin/principals/{principal_id}/login-methods"),
+        "overage-admin-methods",
+    )
+    .await;
+    assert_eq!(methods.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(methods).await["result"][0]["oidc"]["groupsReceived"],
+        false
+    );
+    assert_eq!(state().groups_received, Some(false));
+    assert_eq!(state().valid_until, None);
+    assert!(state().renewal.is_some());
+    assert_eq!(
+        login_success_audit(&fixture, "oidc-overage")["membershipEvidence"],
+        "groups_not_received"
+    );
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
     assert_eq!(membership.groups, ["microsoft-users"]);
+    assert!(membership.details[0].local.is_some());
+    assert!(membership.details[0].microsoft.is_empty());
 
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 2);
     claims.groups = FakeGroupClaims::Empty;
@@ -1868,7 +2196,11 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
         .unwrap();
-    assert!(membership.groups.is_empty());
+    assert_eq!(membership.groups, ["microsoft-users"]);
+    assert!(membership.details[0].local.is_some());
+    assert!(membership.details[0].microsoft.is_empty());
+    assert_eq!(state().groups_received, Some(true));
+    assert!(state().renewal.is_some());
 }
 
 #[tokio::test]
@@ -2314,20 +2646,20 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
         .unwrap()
         .unwrap();
 
-    // A trusted overage sign-in raises the watermark only.
-    let mut overage = FakeTokenClaims::valid(FIXED_NOW + 20);
-    overage.groups = FakeGroupClaims::Overage;
+    // A trusted malformed sign-in raises the watermark only.
+    let mut malformed = FakeTokenClaims::valid(FIXED_NOW + 20);
+    malformed.groups = FakeGroupClaims::Malformed;
     let (_, response) = sign_in(
         &fixture,
         Some(&first.binding_cookie),
-        overage,
-        "oidc-order-overage",
+        malformed,
+        "oidc-order-malformed",
     )
     .await;
     assert_callback_error(
         &response,
         "oidc_group_claims_incomplete",
-        "oidc-order-overage",
+        "oidc-order-malformed",
     );
     let raised = fixture
         .store

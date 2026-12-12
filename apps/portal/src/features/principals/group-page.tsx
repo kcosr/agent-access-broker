@@ -1,3 +1,7 @@
+import { ConfirmDirectoryGroup, DirectoryMembersTable, DirectoryPicker } from "./directory-picker";
+import { brokerApi } from "../../api";
+import { canWriteAdmin } from "../../lib/capabilities";
+import type { DirectoryMemberList } from "../../types";
 import { issuanceSettingBlocker } from "../../lib/token-issuance-policy";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { accessKeyTypeSettingBlocker } from "../../lib/access-keys";
@@ -11,7 +15,7 @@ import { AdminButton, AdminForm, AdminIconButton } from "../../components/admin-
 import { useEffect, useState, type ReactNode } from "react";
 import { useLocation, useParams } from "react-router";
 import type { ExternalGroupBinding, GroupDetail, GroupMemberRecord } from "../../types";
-import { errorMessage, identityDisplayName, principalIdentityLabel } from "../../lib/helpers";
+import { DIRECTORY_LIMIT_MESSAGE, errorMessage, identityDisplayName, principalIdentityLabel } from "../../lib/helpers";
 import { urlParam, urlStateSearch, useUrlState } from "../../lib/url-state";
 import { sortRows } from "../../lib/table-sort";
 import { MembershipSource } from "./principal-groups";
@@ -107,7 +111,7 @@ export function GroupPage() {
   const props = { group: query.data, tab: tab as GroupTab, tabs };
   if (tab === "members") return <MembersTab {...props} />;
   if (tab === "grants") return <GrantsTab {...props} />;
-  if (tab === "microsoft") return <MicrosoftTab {...props} />;
+  if (tab === "microsoft") return <MicrosoftTab key={groupId} {...props} />;
   return <OverviewTab {...props} />;
 }
 
@@ -189,7 +193,10 @@ function GroupFrame({ group, tab, tabs, toolbar, drawer, tint = false, children 
 function OverviewTab(props: TabProps) {
   const { group } = props;
   const groups = useGroupActions();
-  const { groupWritesEnabled, identityAuthority } = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const directory = config?.microsoftDirectory?.enabled;
+  const managedMembers = directory && group.linked;
+  const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const [displayName, setDisplayName] = useState(group.displayName ?? "");
   const [description, setDescription] = useState(group.description ?? "");
   const [autoEnrollNewMicrosoftUsers, setAutoEnrollNewMicrosoftUsers] = useState(group.autoEnrollNewMicrosoftUsers);
@@ -236,7 +243,8 @@ function OverviewTab(props: TabProps) {
               <Textarea className="flex-1" rows={3} value={description} onChange={(event) => setDescription(event.target.value)} disabled={!groupWritesEnabled} />
             </SettingsRow>
             <SettingsRow label="Microsoft enrollment" group alignTop>
-              <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
+              <GroupEnrollmentCheckbox directory={Boolean(directory)} linked={Boolean(managedMembers)} checked={autoEnrollNewMicrosoftUsers}
+                onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || (Boolean(managedMembers) && !autoEnrollNewMicrosoftUsers)} paused={group.autoEnrollNewMicrosoftUsers && group.status !== "active"} />
             </SettingsRow>
             <FormError error={error} />
             <div className="wb-settings-actions">
@@ -265,7 +273,11 @@ function MembersTab(props: TabProps) {
   const { group } = props;
   const groups = useGroupActions();
   const principals = useAdminPrincipals().data ?? [];
-  const { groupWritesEnabled, identityAuthority } = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const directory = config?.microsoftDirectory?.enabled;
+  const managedMembers = directory && group.linked;
+  const { session } = useSession();
+  const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const [member, setMember] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -295,12 +307,17 @@ function MembersTab(props: TabProps) {
       cell: (item) => (item.kind === "service_account" ? "Service account" : item.kind === "system" ? "System" : "User")
     },
     { key: "email", header: "Email", priority: 4, truncate: true, minWidth: "12ch", cell: (item) => item.email ?? "" },
-    { key: "source", header: "Source", cell: (item) => <MembershipSource membership={item.membership} /> },
+    ...(!directory || group.linked ? [
+      { key: "source", header: "Source", cell: (item: GroupMemberRecord) => <MembershipSource membership={item.membership} directory={directory} /> }
+    ] : []),
     {
       key: "added",
       header: "Added",
       priority: 3,
-      cell: (item) => (item.membership?.local ? <Time value={item.membership.local.addedAt} /> : null)
+      cell: (item) => {
+        const added = item.membership?.local?.addedAt ?? (managedMembers ? item.membership?.microsoft[0]?.observedAt : null);
+        return added ? <Time value={added} /> : null;
+      }
     },
     {
       key: "remove",
@@ -325,7 +342,9 @@ function MembersTab(props: TabProps) {
   const toolbar = (
     <Toolbar>
       <ToolbarRow>
-        <AdminForm
+        {managedMembers ? <span className="wb-field-hint flex-1">Microsoft manages new members of this group.
+          {canWriteAdmin(session) && groupWritesEnabled ? " You can remove existing local memberships." : null}
+        </span> : <AdminForm
           className="flex flex-1 flex-wrap items-center gap-2"
           onSubmit={async (event) => {
             event.preventDefault();
@@ -357,7 +376,7 @@ function MembersTab(props: TabProps) {
             Add member
           </AdminButton>
           <FormError error={error} />
-        </AdminForm>
+        </AdminForm>}
         <ToolbarSummary>
           <b>{group.members.length}</b> {plural(group.members.length, "member")}
         </ToolbarSummary>
@@ -425,26 +444,52 @@ function GrantsTab(props: TabProps) {
   );
 }
 
+function mappingErrorMessage(binding: ExternalGroupBinding, admin: boolean) {
+  switch (binding.directoryError) {
+    case "directory_unavailable": {
+      const retry = binding.status !== "active" ? "Refreshes resume when this link is enabled."
+        : admin ? "It will retry automatically, or you can press Refresh now."
+        : "It will retry automatically.";
+      return `The last refresh could not reach Microsoft. ${retry}`;
+    }
+    case "directory_object_not_found":
+      return "Microsoft could not find this group. Check its object ID.";
+    case "directory_not_security_group":
+      return "Microsoft requires a security group. Check the group type.";
+    case "directory_too_large":
+      return `${DIRECTORY_LIMIT_MESSAGE} Link a smaller security group.`;
+    default:
+      return "The directory refresh failed.";
+  }
+}
+
 function MicrosoftTab(props: TabProps) {
   const { group } = props;
   const groups = useGroupActions();
   const config = useConfigStatus().data;
   const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
   const bindings = useExternalGroupBindings(group.groupId, identityAuthority === "managed");
+  const {session, attempt} = useSession();
+  const directory = config?.microsoftDirectory?.enabled;
+  const admin = canWriteAdmin(session);
+  const [live, setLive] = useState<DirectoryMemberList | null>(null);
   const runner = useActionRunner();
   const toast = useToast();
   const [objectId, setObjectId] = useState("");
+  const [directoryName, setDirectoryName] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rows: ExternalGroupBinding[] = bindings.data ?? [];
-  const toolbar = (
+  const toolbar = admin ? (
     <Toolbar>
       <ToolbarRow>
         <AdminForm
-          className="flex flex-1 flex-wrap items-center gap-2"
+          className="flex flex-1 flex-wrap items-start gap-2"
           onSubmit={async (event) => {
             event.preventDefault();
             if (!objectId.trim()) return;
+            if (directory) { setConfirming(true); return; }
             setPending(true);
             setError(null);
             try {
@@ -457,7 +502,9 @@ function MicrosoftTab(props: TabProps) {
             }
           }}
         >
-          <Input
+          {directory ? <div className="min-w-0 w-full max-w-md">
+            <DirectoryPicker kind="groups" value={objectId} disabled={!groupWritesEnabled} onChange={(id,name) => { setObjectId(id); setDirectoryName(name); }} />
+          </div> : <Input
             mono
             className="w-full max-w-80"
             aria-label="Microsoft Group Object ID"
@@ -465,27 +512,32 @@ function MicrosoftTab(props: TabProps) {
             value={objectId}
             onChange={(event) => setObjectId(event.target.value)}
             disabled={!groupWritesEnabled}
-          />
+          />}
           <AdminButton type="submit" icon="plus" disabled={!groupWritesEnabled || !objectId.trim()} pending={pending}>
-            Create mapping
+            {directory ? "Link group" : "Create mapping"}
           </AdminButton>
           <FormError error={error} />
         </AdminForm>
       </ToolbarRow>
     </Toolbar>
-  );
+  ) : null;
   return (
     <GroupFrame {...props} toolbar={toolbar}>
-      <div className="pt-header-banners">
-        <Banner tone="warning" slim>
-          Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants.
+      {(!directory || rows.length > 0) && <div className={directory ? "pt-header-banners pt-mapping-banners" : "pt-header-banners"}>
+        <Banner tone={directory ? "info" : "warning"} slim actions={directory && admin && rows.some(binding => binding.status === "active") ? (
+          <AdminButton pending={runner.isPending("refresh")} onClick={() => void runner.run("refresh", async () => {
+            await groups.refreshDirectory(group.groupId);
+            setLive(null);
+          })}>Refresh now</AdminButton>
+        ) : null}>
+          {directory ? "The directory refresh updates membership for enabled group links." : "Enabling a mapping lets future eligible Microsoft sign-ins receive this broker group and its existing grants."}
         </Banner>
         {group.autoEnrollNewMicrosoftUsers && rows.length > 0 ? (
           <Banner tone="warning" slim>
-            Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership.
+            {directory ? "Automatic local enrollment is ignored while this group is linked to Microsoft." : "Automatic enrollment also gives eligible accounts local membership in this group once at their first successful Microsoft sign-in, including prepared accounts. That local membership survives loss or expiry of Microsoft group membership."}
           </Banner>
         ) : null}
-      </div>
+      </div>}
       <List full>
         {identityAuthority !== "managed" ? (
           <EmptyState icon="users" title="Mappings need managed identity">
@@ -494,20 +546,31 @@ function MicrosoftTab(props: TabProps) {
         ) : (
           <DataTable
             label="Microsoft group mappings"
+            className={directory ? "pt-directory-mappings" : undefined}
             rows={rows}
             rowId={(binding) => binding.bindingId}
             columns={[
               {
                 key: "status",
                 header: "Status",
-                cell: (binding) => <StateCell label={binding.status === "active" ? "Active" : "Disabled"} tone={binding.status === "active" ? "success" : "muted"} quiet={binding.status === "active"} />
+                cell: (binding) => directory && binding.status === "active" && binding.directoryError
+                  ? <Badge tone="danger">Refresh failed</Badge> : <StateCell label={binding.status === "active" ? "Active" : "Disabled"} tone={binding.status === "active" ? "success" : "muted"} quiet={binding.status === "active"} />
               },
               {
                 key: "object",
-                header: "Microsoft group Object ID",
+                header: directory ? "Microsoft group" : "Microsoft group Object ID",
                 primary: true,
-                className: "wb-cell-mono",
-                cell: (binding) => binding.externalGroupId
+                wrap: Boolean(directory),
+                cell: (binding) => <div className="grid gap-1">
+                  {directory && binding.directoryName ? <strong>{binding.directoryName}</strong> : null}
+                  <span className="wb-cell-mono">{binding.externalGroupId}</span>
+                  {directory ? <span className="wb-muted">{binding.directoryRefreshedAt
+                    ? <>Last successful refresh <Time value={binding.directoryRefreshedAt} /></>
+                    : "No successful refresh yet."}</span> : null}
+                  {directory && binding.directoryError ? <span className="pt-error pt-mapping-error">
+                    {mappingErrorMessage(binding, admin)}
+                  </span> : null}
+                </div>
               },
               {
                 key: "updated",
@@ -522,6 +585,12 @@ function MicrosoftTab(props: TabProps) {
                 className: "wb-cell-actions",
                 cell: (binding) => (
                   <span className="wb-btn-group">
+                    {directory && admin ? (
+                      <AdminButton size="sm" pending={runner.isPending("members")} onClick={() => void runner.run("members", async () => {
+                        setLive(null);
+                        setLive(await attempt(current => brokerApi.directoryMembers(current, binding.externalGroupId)));
+                      })}>Members in Microsoft</AdminButton>
+                    ) : null}
                     <IconButton
                       size="sm"
                       icon="copy"
@@ -558,20 +627,30 @@ function MicrosoftTab(props: TabProps) {
               ) : undefined
             }
             empty={
-              <EmptyState compact icon="link" title="No Microsoft group mappings">
-                Create a mapping with a Microsoft group Object ID.
+              <EmptyState compact icon="link" title={directory ? "No linked Microsoft groups" : "No Microsoft group mappings"}>
+                {admin ? directory ? "Pick a Microsoft security group to link." : "Create a mapping with a Microsoft group Object ID." : null}
               </EmptyState>
             }
             bleed
           />
         )}
       </List>
+      {confirming && directory && admin && <ConfirmDirectoryGroup objectId={objectId} name={directoryName} members={group.members}
+        onClose={() => setConfirming(false)} onConfirm={async () => {
+          await groups.createMapping(group.groupId, objectId);
+          setConfirming(false); setObjectId(""); setLive(null);
+        }} />}
+      {live && directory && admin ? <List full><SettingsSection title={`Members in Microsoft · ${live.group.displayName} (${live.count})`}
+        actions={<IconButton icon="x" label="Close Members in Microsoft" onClick={() => setLive(null)} />}>
+        <DirectoryMembersTable list={live} members={group.members} />
+      </SettingsSection></List> : null}
     </GroupFrame>
   );
 }
 
 function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: GroupRecord; enabled: boolean; identityAuthority: string }) {
   const actions = useGroupActions();
+  const directory = useConfigStatus().data?.microsoftDirectory?.enabled;
   // The access key types this group allows, while a type is configured; saved with token issuance.
   // A failed read shows its error, never choices from a stale list.
   const types = useAdminAccessKeyTypes();
@@ -613,7 +692,7 @@ function GroupTokenIssuance({ group, enabled, identityAuthority }: { group: Grou
           <ErrorState compact title="Couldn’t load access key types" error={types.error} onRetry={() => void types.refetch()} retrying={types.isFetching} />
         </SettingsRow>
       ) : keysShown && draft.value.accessKeyTypes ? (
-        <SettingsRow label="Access key types" group alignTop help="A group allows a type or says nothing about it; it cannot deny one. Only local membership, held in the broker, counts: membership that comes only from a Microsoft group mapping does not.">
+        <SettingsRow label="Access key types" group alignTop help={directory ? "A group can allow a type. Local and Microsoft-linked membership both count." : "A group allows a type or says nothing about it; it cannot deny one. Only local membership, held in the broker, counts: membership that comes only from a Microsoft group mapping does not."}>
           <div className="wb-form-stack">
             <GroupAccessKeyTypeChecks types={keyTypes} value={draft.value.accessKeyTypes as GroupAccessKeyTypes} saved={group.accessKeyTypes!} disabled={pending} onChange={(value) => draft.edit({ ...draft.value, accessKeyTypes: value })} />
             <p className="wb-field-hint">A member may hold a type when any of their groups allows it, unless their own account says Allow or Deny. Unticking a type stops members left without permission from using it through their existing keys.</p>

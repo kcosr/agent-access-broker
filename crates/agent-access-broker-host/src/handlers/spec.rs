@@ -489,6 +489,10 @@ pub(crate) fn route_feature_available(snapshot: &RuntimeSnapshot, feature: Route
                     .is_some_and(|store| store.supports_queries())
         }
         RouteFeature::Applications => !snapshot.runtime.applications().is_empty(),
+        RouteFeature::MicrosoftDirectory => snapshot
+            .runtime
+            .managed_store()
+            .is_some_and(|store| store.microsoft_directory_enabled()),
         RouteFeature::AccessKeys => !snapshot.runtime.access_key_types().is_empty(),
     }
 }

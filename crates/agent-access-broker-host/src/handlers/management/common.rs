@@ -1073,7 +1073,10 @@ pub(crate) async fn management_context(
 fn management_cookie_csrf_required(operation: &str) -> bool {
     !matches!(
         operation,
-        "admin.imports.list"
+        "admin.directory.microsoft.users.search"
+            | "admin.directory.microsoft.groups.search"
+            | "admin.directory.microsoft.groups.members"
+            | "admin.imports.list"
             | "admin.imports.inspect"
             | "admin.imports.preview"
             | "credentials.list"
@@ -1369,6 +1372,9 @@ pub(crate) const UNAUDITED_READ_OPERATIONS: &[&str] = &[
 /// explicit decision for every read route.
 #[cfg(test)]
 pub(crate) const AUDITED_READ_OPERATIONS: &[&str] = &[
+    "admin.directory.microsoft.users.search",
+    "admin.directory.microsoft.groups.search",
+    "admin.directory.microsoft.groups.members",
     "admin.principals.identity_token.reveal",
     "admin.policy.resources.attribute.reveal",
     "admin.policy.grants.export",
@@ -2318,6 +2324,12 @@ pub(super) async fn management_store_error_response_with_audit_target(
     }
     let mut details = serde_json::Map::new();
     match &error {
+        agent_access_core::ManagedStoreError::DirectoryPersonOwned(principal) => {
+            details.insert("conflict".into(), json!({"principal":principal}));
+        }
+        agent_access_core::ManagedStoreError::DirectoryGroupOwned(group) => {
+            details.insert("conflict".into(), json!({"group":group}));
+        }
         agent_access_core::ManagedStoreError::ResourceConflict(existing) => {
             details.insert("conflict".into(), json!(existing));
         }

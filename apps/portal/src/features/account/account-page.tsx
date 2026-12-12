@@ -31,7 +31,7 @@ import { FormError } from "../../components/form";
 import { PortalPage } from "../../app/top-bar";
 import { useSession } from "../../app/session";
 import { usePortalTheme } from "../../app/theme";
-import { useOwnMicrosoftMembership, useOwnServiceLimits } from "../../data/queries";
+import { useOwnAccountDetails, useOwnServiceLimits } from "../../data/queries";
 import { useAuthActions } from "../../mutations/auth";
 import { ApplicationsSection } from "./applications-section";
 
@@ -44,7 +44,7 @@ export function AccountPage() {
   const locked = Boolean(session.authenticated && session.passwordChangeRequired);
   const passwordLogin = session.signInMethods?.localPassword === "active";
   const localSignInDisabled = session.loginOptions?.localPassword?.enabled === false;
-  const { membership } = useOwnMicrosoftMembership(!locked && session.signInMethods?.microsoft === "active");
+  const { membership } = useOwnAccountDetails(!locked && session.signInMethods?.microsoft === "active");
   const microsoftGroups = membership ? ownMicrosoftMembershipStatus(membership) : null;
   return (
     <PortalPage>
@@ -72,7 +72,7 @@ export function AccountPage() {
                 { label: "Principal", value: <span className="wb-num">{session.principal}</span> },
                 session.email ? { label: "Email", value: session.email } : null,
                 { label: "Groups", value: session.groups?.length ? session.groups.join(", ") : <span className="wb-muted">None</span> },
-                microsoftGroups ? { label: "Microsoft groups", value: <StateCell label={microsoftGroups.text} tone={microsoftGroups.tone} /> } : null,
+                microsoftGroups ? { label: "Microsoft groups", value: membership?.directory ? microsoftGroups.text : <StateCell label={microsoftGroups.text} tone={microsoftGroups.tone} /> } : null,
                 { label: "Role", value: session.role ? ROLE_LABELS[session.role] : "" },
                 { label: "Sign-in", value: session.loginMethod ? (LOGIN_METHOD_LABELS[session.loginMethod] ?? session.loginMethod) : "Browser session" },
                 session.signInMethods ? { label: "Sign-in methods", value: <SignInMethodBadges methods={session.signInMethods} /> } : null,

@@ -148,7 +148,7 @@ actions and exposes typed wrappers for supported services.
   selected execution and lookup credentials. Preserve grant precedence and hide
   unknown availability too. Discovery must not contact upstream services,
   refresh OAuth connections, or record credential use/verification. Identity
-  admission may renew the caller's own Microsoft membership (see
+  admission with directory integration off may renew the caller's own Microsoft membership (see
   `docs/design.md`). Keep management and setup previews independent so missing
   credentials cannot prevent onboarding.
 - Ordinary agent service/action lists and describes exclude gateways, including
@@ -344,13 +344,14 @@ Retain owned unselected registrations and revocation cleanup for disabled users;
 never report unavailable state as disconnected. Connect/reconnect remains the
 owner's browser-consent operation.
 
-New Microsoft-enrolled humans omit `principalId` on principal POST and the
-positional principal ID on CLI create; the server assigns `usr-<UUIDv4>` and
-returns it for subsequent operations. Reject an explicitly supplied ID with
-enrollment. Non-enrollment creation requires an explicit ID; existing identities
-and attach-enrollment routes keep their IDs. The portal defaults to Microsoft
-email enrollment, with local username/password setup only after **Create a local
-account instead** is selected; provider unavailability never selects local mode.
+For new Microsoft users, omit the principal ID. The server assigns and returns
+`usr-<UUIDv4>`. With directory integration on, accept a picked object ID and
+verify the person before adding or linking. Sign-in, add and link share the four
+one-person read permits and the same transaction rules for identity, profile,
+block and eligible mappings. A failed read saves nothing. Conflicts name the
+owner of the tenant-scoped subject or pending email. With integration off,
+prepare Microsoft users by email. Local and service creation require an explicit
+ID. In the portal, local password setup requires **Create a local account instead**.
 Keep service-account creation separate and catalog/OpenAPI/send contracts aligned.
 
 Microsoft pending enrollment explicitly reserves a canonical token email for a
@@ -360,10 +361,33 @@ disabled-account/method refusals. Bind and consume enrollment in the successful
 login transaction without JIT or mapped-group admission, preserving prepared
 access and identity inventory. Fence administrative edits/cancellation with the
 enrollment ID/revision and provider changes; include pending rows in the tenant
-change guard. Paused reconciled providers permit preparation.
+change guard. Paused reconciled providers permit email preparation while directory integration is off. With it on, existing reservations can be cancelled or completed at first sign-in.
 
-Microsoft sign-in refreshes the sanitized display name, preserving it when no
-usable claim exists. Add missing active auto-enrollment groups once while the
+With directory integration on, the startup and interval worker reads Microsoft-linked
+accounts by tenant and object ID. Use enabled mappings' completed transitive member
+lists as the bulk read. Resolve conflicting enabled states by ID before committing
+the timer's mappings together. An unresolved enabled-state conflict preserves evidence
+only in mappings that list the person. Name and email differences affect profile reads only.
+Only a by-ID read can lift a block. Snapshot, provider generation, mapping sequence,
+login method and method creation time fence writes. Use the administrator’s disable
+transaction and preserve an independent local disable. A block can disable the
+last administrator. Startup and reload accept that state and identify Management
+bootstrap for recovery. Every authenticated `/v1/me` response carries `systemAttention`
+from the current active administrator count. Keep the sign-in and session responses free
+of that signal and preserve the required-password-change guard. The portal reads
+the signal on its existing account fetches. Existing-account sign-in preserves name
+and email. For JIT, pending completion, administrator add and link, roll back with
+`directory_unavailable` only when every initially eligible group match is lost
+during the person read. Apply any surviving matches.
+
+With the directory switch off, Microsoft sign-in refreshes the sanitized display name and token email, keeping each
+when its claim is unusable. On group overage, admit established or email-prepared
+users with zero Microsoft contributions and refuse JIT. Keep a usable renewal
+credential bound to this login and retry with backoff. In directory mode ignore
+all token group fields, including malformed ones. Only Graph can establish
+directory membership. Revoke browser sessions on the first confirmed Microsoft
+block, including for users who are also disabled locally.
+Malformed claims still refuse sign-in. Add missing active auto-enrollment groups once while the
 principal's durable processed flag is false, then mark it true even for zero
 groups. Migration marks existing principals processed; post-migration prepared,
 Object-ID-linked, local and JIT accounts qualify at their first Microsoft sign-in.
@@ -846,7 +870,7 @@ lookup failures are all unaudited. Never make resolution depend on the audit
 store. The resolving service logs every decision and refusal itself; keep
 ordinary operational logging and the coarse last-used update. State-changing
 operations such as issue, revoke, settings and username changes retain their
-audits. An answer over 16 KiB is 503 `broker_access_key_answer_too_large` with no part of it. The largest answer
+audits. An answer over 64 KiB is 503 `broker_access_key_answer_too_large` with no part of it. The largest answer
 the limits admit (`largest_access_key_resolution_answer_bytes`, over the
 answers that can be emitted) fits, so configuration is never refused for
 answer size; its test pins that against an independently written answer,
@@ -899,7 +923,7 @@ read-only apart from the last-used write, at most once per token per five
 minutes, whose failure never fails it. Never issue a key that could not work: portal and administrator mints first require an account
 whose keys resolve (`account_standing`, the account-level states
 `evaluate` answers inactive for, in its order: disabled, identity access
-paused or missing, no usable username, more than 64 local groups) and
+paused or missing, no usable username, more than 256 active groups counted for keys (including linked groups while directory integration is on)) and
 refuse with the same code that `problem`, `accessKeyProblem` and a key's
 `status` report, before any type is judged, so that the refusal says
 nothing about a type; extend `AccountProblem` when resolution gains an
@@ -936,8 +960,8 @@ The access key type settings (`managed_store/access_key_types.rs`, the
 `principal_access_key_types` and `group_access_key_types` tables of
 migration `040`) decide who may hold each type, one type at a time:
 the account's `deny` refuses, its `allow` permits, and otherwise at least
-one active managed group the account belongs to by current local membership
-must allow it. Never count Microsoft group evidence or a disabled group,
+one active managed group the account belongs to by current local membership or, with directory integration on and applied,
+Microsoft membership must allow it. Exclude disabled groups,
 never let a group deny, and never let `[access_key_types]` say who may hold a
 type: `self_service` gates only a person's own creation, never an
 administrator's issuance. Use only the complete objects
@@ -978,7 +1002,7 @@ body's root or a private wire struct, and `deserialize_object_only!` with
 `#[serde(remote = "Self")]` for a struct that is a member of other input
 (`object_only.rs`); the resolution request, both access settings, the
 principal access and group bodies that carry them, the principal create and
-profile PATCH bodies (whose email names or renames a person), the
+profile PATCH bodies (whose email can fill an unassigned username), the
 agent-token issuance settings beside them, every body of the
 account-username and access-key routes, and the `[access_key_types.<id>]`,
 `[usernames]`, trusted-caller and limits tables are read this way. Every
@@ -1062,21 +1086,14 @@ service-account rows and refuse a collision on every path. The first holder
 keeps a name: never move or displace one, and show a later account that
 would derive it as a conflict. A person's name is decided in one of two
 modes on the account (`principals.account_username_mode`): `from_email`, the
-default, follows the profile email; `manual` holds what an administrator
-set, and no value means no name. The name is stored, never computed at
-lookup, and the store keeps it in step in the transaction that changes an
-input: account creation; an administrator's change of the email (a
-`from_email` person is renamed: the old name released and the derived one
-allocated, or none) or of the mode (to manual keeps the name held; from
-manual to `from_email` derives at once, while a request for the mode the
-person already follows only fills in a missing name and never removes or
-replaces one); a sign-in of a `from_email` person who holds
-none; and the fill after startup and reload. Every one of those captures
-the change for its operation's audit record. A name that stays the same
-keeps its allocation; every other change is a new incarnation or none, so
-earlier tokens stop resolving. Never rename at any other moment: removing a
-domain from `email_domains` takes no name away, and a profile change that
-leaves the email as it was renames nobody. Never use an email to find or
+default, can fill an unassigned name from the profile email. `manual`
+keeps the administrator's choice, including an explicit absence. Use
+`fill_missing` for creation, profile updates, directory reads, sign-ins,
+links, mode changes and startup or reload. Keep the existing allocation
+through each automatic operation, even when the current email would yield
+a different name. Only an explicit administrator assignment or release
+may replace it. Audit the change and warn about keys bound to the old
+allocation. Never use an email to find or
 merge accounts. Why a person holds no name is evaluated when the account is
 read, not stored. Evaluate reserved names and unconfirmed listed names
 against the current `[usernames]` at every use; both lists also bar a
@@ -1107,7 +1124,7 @@ owner task that keeps the request's permits and an `OwnerDrain` lease, and
 the local sign-in's completing transaction runs under the reload fence
 (`token_store_call_from_snapshot`) with password hashing before it, so a
 derivation never applies a retired generation's settings. The principal
-PATCH that can rename runs in `committed_identity_mutation` for the same
+PATCH that can assign a missing name runs in `committed_identity_mutation` for the same
 reason.
 
 ## Local identity-token operation and resolution
@@ -1174,9 +1191,11 @@ Microsoft login method (`managed_store/oidc_membership_renewal.rs`, migration
 `031`). The record, its AAD inputs and its payload are durable contracts: it
 stays in key readiness, the used-key inventory and rewrap (which keeps its token
 version), and its golden vector freezes the stored row format; never
-regenerate it. While a record exists, sign-in and renewal order evidence by
+regenerate it. With directory integration on, capture tokens at sign-in and pause renewal. Use
+the directory for membership, including the one-person read for JIT and pending
+completion. With integration off, sign-in and renewal order evidence by
 Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete
-claim replaces evidence, and every trusted observation, complete or not, raises
+claim or recognized overage replaces evidence, and every trusted observation, complete or not, raises
 the watermark. Every outcome write, success or failure, runs through
 `token_store_call_from_snapshot` with the full fence (current snapshot, provider
 generation, tenant, client, active method and subject, enabled user, token
@@ -1185,8 +1204,10 @@ version) and writes nothing when it fails. Renew only at request admission
 the store mutex or inside a store transaction, at most one wait per request,
 with a post-wait identity check that revalidates attested proofs rather than
 replacing them. Renewal never performs initial group assignment or display-name
-refresh; sign-in records its renewal row in the same transaction as enrollment
-and session creation. Failures never extend evidence. Refresh, ID and access tokens,
+refresh. Save the credential and membership outcome in the sign-in
+transaction. Overage removes contributions and marks evidence missing.
+A usable token can retry on demand with backoff. A complete empty set
+is a successful observation. Failures never extend evidence. Refresh, ID and access tokens,
 response bodies and `error_description` never reach logs, audit, errors or API
 responses.
 
@@ -1467,6 +1488,10 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   stores the encrypted pending revocations of migration `028`) and Microsoft
   membership renewal (`microsoft_oidc/renewal.rs`: the bounded token-endpoint
   request, response classification and backoff;
+  `microsoft_oidc/directory.rs` builds and validates Microsoft Graph reads. The
+  host's `microsoft_directory.rs` owns the per-generation app token and retry
+  budgets. Keep live directory reads AdminWrite and audited without queries or
+  results. `managed_store/microsoft_directory.rs` resolves existing owners.
   `managed_store/oidc_membership_renewal.rs`: the encrypted records of migration
   `031`, the renewal hint, and the attempt-start and outcome writes) and output
   schema composition (`output_schema.rs`, checked under test support by
@@ -1648,7 +1673,8 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   identities; `src/oauth_revocations.rs` the OAuth revocation worker the
   lifecycle starts and drains; `src/membership_renewal.rs` the Microsoft
   membership renewal admission, flights and drain, sharing ID-token validation
-  with sign-in through `src/oidc_id_token.rs`), HTTP routers and handlers,
+  with sign-in through `src/oidc_id_token.rs`; `src/directory_refresh.rs` refreshes
+  Microsoft-linked memberships and account profiles), HTTP routers and handlers,
   management, HTTP MCP serving, portal serving, the Git smart HTTP gateway,
   reload, and runtime state, plus the broker unit-test tree (`src/tests/`). Its
   production code depends on no backend or import adapter; tests link the real

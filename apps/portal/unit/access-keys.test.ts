@@ -113,7 +113,7 @@ describe("whether the person sees access keys", () => {
 
   test("the reason beside the title is the server's problem, else its refusal, in one sentence that sends the person to an administrator", () => {
     expect(ownAccessKeyBlocker(options({ problem: "no_account_username", refusal: "no_account_username" }))).toBe("You have no username yet. Ask an administrator to set one.");
-    expect(ownAccessKeyBlocker(options({ problem: "group_limit_exceeded", refusal: "group_limit_exceeded" }))).toBe("You are in too many groups for access keys to work. Ask an administrator for help.");
+    expect(ownAccessKeyBlocker(options({ problem: "group_limit_exceeded", refusal: "group_limit_exceeded" }))).toBe("You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys.");
     expect(ownAccessKeyBlocker(options({ refusal: "identity_access_missing" }))).toBe("Your access cannot be confirmed. Ask an administrator for help.");
     expect(ownAccessKeyBlocker(options({ refusal: "identity_access_paused" }))).toContain("Ask an administrator");
     expect(ownAccessKeyBlocker(options({ refusal: "account_username_awaiting_confirmation" }))).toContain("confirm");
@@ -344,7 +344,7 @@ describe("the issue form", () => {
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "account_username_awaiting_confirmation" })).toEqual({ text: "This account’s username is waiting for confirmation. Confirm it on the Overview tab first.", fix: "overview" });
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "account_username_reserved" })).toEqual({ text: "This account’s username is one the operator reserved. Set another on the Overview tab first.", fix: "overview" });
     expect(accessKeyAccountProblem({ ...service, accessKeyProblem: "account_username_reserved" })).toEqual({ text: "This service account’s ID is a username the operator reserved. Ask the operator to change the username settings.", fix: null });
-    expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "group_limit_exceeded" })).toEqual({ text: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first.", fix: "groups" });
+    expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "group_limit_exceeded" })).toEqual({ text: "Access keys require 256 or fewer active groups. Remove unneeded memberships on the Groups tab to restore access.", fix: "groups" });
     // A cause this portal does not know still offers nothing.
     expect(accessKeyAccountProblem({ ...person, accessKeyProblem: "something_new" as never })).toEqual({ text: "No access key of this account can work now.", fix: null });
   });
@@ -366,7 +366,7 @@ describe("the issue form", () => {
     expect(new Set(own.map((code) => accessKeyRefusalMessage(code, true))).size).toBe(own.length);
     expect(new Set(administered.map((code) => accessKeyRefusalMessage(code, false))).size).toBe(administered.length);
     for (const code of own) expect(accessKeyRefusalMessage(code, true)).not.toMatch(/inference|search|premium|package|downloads|models/i);
-    expect(accessKeyRefusalMessage("group_limit_exceeded", true)).toBe("You are in too many groups for access keys to work. Ask an administrator for help.");
+    expect(accessKeyRefusalMessage("group_limit_exceeded", true)).toBe("You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys.");
     expect(accessKeyRefusalMessage("identity_access_missing", true)).toBe("Your access cannot be confirmed. Ask an administrator for help.");
     // An administrator's refusal is worded as the account's reason on the Keys tab.
     expect(accessKeyRefusalMessage("group_limit_exceeded", false)).toBe(accessKeyAccountProblem({ kind: "user", accessKeyProblem: "group_limit_exceeded" })!.text);
@@ -410,17 +410,19 @@ describe("usernames", () => {
   });
 
   test("From email explains the server's value for the saved email and never works one out", () => {
-    expect(fromEmailExplanation(username())).toBe("Given by the saved email, alice@example.com.");
+    const stable = "Changing the email or switching modes keeps this username and its access keys.";
+    expect(fromEmailExplanation(username())).toBe(stable);
+    expect(fromEmailExplanation(username({ fromEmail: { accountUsername: "other", reason: null, conflict: null } }))).toBe(stable);
     expect(fromEmailExplanation(username({ name: null, state: "conflict", fromEmail: { accountUsername: null, reason: "name_taken", conflict: { accountUsername: "carol", heldBy: "usr-carol" } }, email: "carol@example.org" })))
       .toBe("The saved email, carol@example.org, gives carol, which is taken.");
     expect(fromEmailExplanation(username({ name: null, fromEmail: { accountUsername: null, reason: "domain_not_listed", conflict: null } }))).toMatch(/not in a domain the operator lists/);
-    expect(fromEmailExplanation(username({ fromEmail: null }))).toBe("");
+    expect(fromEmailExplanation(username({ name: null, fromEmail: null }))).toBe("");
   });
 
-  test("before saving, the page says the change may change the username and what follows if it does", () => {
-    expect(usernameChangeWarning("Alice Example", 3)).toBe("This may change Alice Example’s username. If it changes, their 3 active access keys stop working and their usage starts under the new username.");
-    expect(usernameChangeWarning("Bob Example", 1)).toContain("their 1 active access key stops working");
-    expect(usernameChangeWarning("Bob Example", 0)).toContain("any access keys they hold stop working");
+  test("only explicit renames and releases warn about ending access keys", () => {
+    expect(usernameChangeWarning("Alice Example", 3, "alice.example")).toBe("Changing Alice Example’s username to alice.example will end their 3 active access keys. Future usage will be recorded under the new username.");
+    expect(usernameChangeWarning("Bob Example", 1, "")).toContain("Releasing Bob Example’s username will end their 1 active access key.");
+    expect(usernameChangeWarning("Bob Example", 0, "bob")).toContain("any access keys they hold");
   });
 
   test("after saving, the page reports what the server says happened: old and new username and keys ended", () => {

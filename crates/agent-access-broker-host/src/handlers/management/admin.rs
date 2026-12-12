@@ -50,11 +50,16 @@ pub(crate) struct PrincipalCreateBody {
     principal_id: Option<Option<String>>,
     #[serde(default = "default_user_kind")]
     kind: String,
-    display_name: Option<String>,
-    email: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    microsoft_user_object_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present")]
     microsoft_enrollment: Option<agent_access_core::MicrosoftEnrollmentCreate>,
-    external_subject: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    external_subject: Option<Option<String>>,
     #[serde(default)]
     role: PrincipalRole,
     self_service_enabled: Option<bool>,
@@ -103,13 +108,14 @@ pub(crate) struct PrincipalPatchBody {
     email: Option<Option<String>>,
     status: Option<String>,
 }
-// The body is an object: its email renames a person who follows it, so an
-// array of its members in order is refused.
+// An email can trigger an initial username allocation. Require a named patch.
 agent_access_core::deserialize_object_only!(PrincipalPatchBody);
 
 #[derive(Debug, Deserialize)]
 #[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct GroupCreateBody {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    external_group_id: Option<String>,
     group_id: String,
     display_name: Option<String>,
     description: Option<String>,
@@ -697,7 +703,7 @@ fn principal_subject(principal_id: &str) -> String {
 /// renewal status, `null` when it has no renewal row.
 fn login_method_projection(
     method: LoginMethodRecord,
-    renewal: Option<OidcMembershipRenewalRecord>,
+    membership: Option<agent_access_core::MicrosoftMembershipRecord>,
 ) -> Value {
     let mut projection = serde_json::to_value(&method).unwrap_or(Value::Null);
     if method.method != "oidc" || method.external_provider.as_deref() != Some("microsoft") {
@@ -715,6 +721,7 @@ fn login_method_projection(
     else {
         return projection;
     };
+    let membership = membership.filter(|m| m.login_method_id == method.login_method_id);
     if let Some(object) = projection.as_object_mut() {
         object.insert(
             "oidc".to_string(),
@@ -722,7 +729,8 @@ fn login_method_projection(
                 "provider": "microsoft",
                 "tenantId": tenant_id,
                 "userObjectId": user_object_id,
-                "membershipRenewal": renewal.as_ref().map(OidcMembershipRenewalRecord::status),
+                "groupsReceived": membership.as_ref().and_then(|m| m.groups_received),
+                "membershipRenewal": membership.and_then(|m| m.renewal).as_ref().map(OidcMembershipRenewalRecord::status),
             }),
         );
     }
@@ -885,10 +893,22 @@ pub(crate) async fn admin_principals_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| store.list_principals()).await {
-        Ok(principals) => {
-            management_success_response(&context, operation, None, json!(principals)).await
-        }
+    match management_store_call(&context, |store| {
+        let blocked = store.microsoft_blocked_principals()?;
+        let rows = store
+            .list_principals()?
+            .into_iter()
+            .map(|principal| {
+                let mut row = json!(principal);
+                row["microsoftBlockedAt"] = json!(blocked.get(&principal.principal_id));
+                row
+            })
+            .collect::<Vec<_>>();
+        Ok(rows)
+    })
+    .await
+    {
+        Ok(rows) => management_success_response(&context, operation, None, rows).await,
         Err(error) => management_store_error_response(&context, operation, None, error).await,
     }
 }
@@ -915,21 +935,33 @@ pub(crate) async fn admin_groups_list(
         // TOML groups carry no access key types: they allow nothing.
         let groups = toml_group_records(context.snapshot.runtime.config())
             .into_iter()
-            .map(|group| with_access_key_types(json!(group), &GroupAccessKeyTypes::default()))
+            .map(|group| {
+                group_projection(
+                    with_access_key_types(json!(group), &GroupAccessKeyTypes::default()),
+                    (false, group.member_count, 0),
+                )
+            })
             .collect::<Vec<_>>();
         return management_success_response(&context, operation, None, json!(groups)).await;
     }
     match management_store_call(&context, |store| {
-        Ok((store.list_groups()?, store.group_access_key_types()?))
+        Ok((
+            store.list_groups()?,
+            store.group_access_key_types()?,
+            store.group_directory_summaries(None)?,
+        ))
     })
     .await
     {
-        Ok((groups, mut access)) => {
+        Ok((groups, mut access, mut summaries)) => {
             let groups = groups
                 .into_iter()
                 .map(|group| {
                     let access = access.remove(&group.group_id).unwrap_or_default();
-                    with_access_key_types(json!(group), &access)
+                    group_projection(
+                        with_access_key_types(json!(group), &access),
+                        summaries.remove(&group.group_id).unwrap_or_default(),
+                    )
                 })
                 .collect::<Vec<_>>();
             management_success_response(&context, operation, None, json!(groups)).await
@@ -985,11 +1017,18 @@ pub(crate) async fn admin_groups_get(
         let subject = group_subject(&group);
         let policy_references = toml_policy_references(context.snapshot.runtime.config(), &subject);
         let section = direct_group_policy_section(&record, subject, policy_references);
+        let local = record.member_count;
         let detail = with_access_key_types(
             json!(group_detail(record, members, vec![section])),
             &GroupAccessKeyTypes::default(),
         );
-        return management_success_response(&context, operation, target, detail).await;
+        return management_success_response(
+            &context,
+            operation,
+            target,
+            group_projection(detail, (false, local, 0)),
+        )
+        .await;
     }
     let managed_policy = context.snapshot.runtime.config().policy.authority == "managed";
     let group_for_store = group.clone();
@@ -1005,11 +1044,20 @@ pub(crate) async fn admin_groups_get(
             .group_access_key_types()?
             .remove(&group_for_store)
             .unwrap_or_default();
-        Ok((record, members, policy_grants, access))
+        Ok((
+            record,
+            members,
+            policy_grants,
+            access,
+            store
+                .group_directory_summaries(Some(&group_for_store))?
+                .remove(&group_for_store)
+                .unwrap_or_default(),
+        ))
     })
     .await
     {
-        Ok((record, members, policy_grants, access)) => {
+        Ok((record, members, policy_grants, access, summary)) => {
             let subject = group_subject(&record.group_id);
             let policy_references =
                 if context.snapshot.runtime.config().policy.authority == "managed" {
@@ -1020,10 +1068,23 @@ pub(crate) async fn admin_groups_get(
             let section = direct_group_policy_section(&record, subject, policy_references);
             let detail =
                 with_access_key_types(json!(group_detail(record, members, vec![section])), &access);
-            management_success_response(&context, operation, target, detail).await
+            management_success_response(
+                &context,
+                operation,
+                target,
+                group_projection(detail, summary),
+            )
+            .await
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
+}
+
+fn group_projection(mut row: Value, (linked, local, failed): (bool, u64, u64)) -> Value {
+    row["linked"] = json!(linked);
+    row["localMemberCount"] = json!(local);
+    row["failingMappingCount"] = json!(failed);
+    row
 }
 
 pub(crate) async fn admin_group_members_list(
@@ -1115,6 +1176,15 @@ where
             .await
             {
                 Ok(result) => {
+                    if let Some(binding) = result.directory_binding {
+                        super::directory::refresh_link(
+                            &state,
+                            &context,
+                            result.group.group_id.clone(),
+                            binding,
+                        )
+                        .await;
+                    }
                     let mut completion = json!({"group": result.group.group_id});
                     if let Some(change) = result.auto_enrollment_change {
                         completion["autoEnrollNewMicrosoftUsers"] = json!({
@@ -1145,11 +1215,22 @@ where
                         )
                         .await;
                     }
+                    let id = result.group.group_id.clone();
+                    let row = management_store_call(&context, move |store| {
+                        let group = store.group(&id)?;
+                        let summary = store
+                            .group_directory_summaries(Some(&id))?
+                            .remove(&id)
+                            .ok_or(ManagedStoreError::GroupNotFound)?;
+                        Ok(group_projection(json!(group), summary))
+                    })
+                    .await
+                    .unwrap_or_else(|_| json!(result.group));
                     management_pre_audited_success_response(
                         &context,
                         operation,
                         owner_target,
-                        with_access_key_types(json!(result.group), &access.current),
+                        with_access_key_types(row, &access.current),
                     )
                 }
                 Err(error) => {
@@ -1202,16 +1283,23 @@ pub(crate) async fn admin_groups_create(
         )
         .await;
     }
-    let target = Some(group_write_audit_target(
-        &body.group_id,
-        body.auto_enroll_new_microsoft_users,
-    ));
-    if let Err(response) =
-        management_write_audit_preflight(&context, operation, target.clone()).await
+    let mut target = group_write_audit_target(&body.group_id, body.auto_enroll_new_microsoft_users);
+    if let Some(id) = body
+        .external_group_id
+        .as_deref()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
     {
-        return *response;
+        target["externalGroupId"] = json!(id);
     }
+    let target = Some(target);
     if context.snapshot.runtime.config().identity.authority != "managed" {
+        // Plain group writes retain the audit preflight for attempted TOML changes.
+        if body.external_group_id.is_none()
+            && let Err(response) =
+                management_write_audit_preflight(&context, operation, target.clone()).await
+        {
+            return *response;
+        }
         return management_context_error_response(
             &context,
             StatusCode::BAD_REQUEST,
@@ -1222,6 +1310,44 @@ pub(crate) async fn admin_groups_create(
         )
         .await;
     }
+    let directory_group = if let Some(id) = body.external_group_id.as_deref() {
+        if !context
+            .snapshot
+            .runtime
+            .managed_store()
+            .is_some_and(|store| store.microsoft_directory_enabled())
+        {
+            return super::identity_access::invalid_input(
+                &context,
+                operation,
+                target,
+                "externalGroupId requires Microsoft directory integration",
+            )
+            .await;
+        }
+        if body.auto_enroll_new_microsoft_users == Some(true) {
+            return management_store_error_response(
+                &context,
+                operation,
+                target,
+                ManagedStoreError::GroupMembershipManagedByMicrosoft,
+            )
+            .await;
+        }
+        match super::directory::verify_group(&context, operation, id).await {
+            Ok(group) => Some(group),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
+    if let Err(response) =
+        management_write_audit_preflight(&context, operation, target.clone()).await
+    {
+        return *response;
+    }
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
     let actor = context.identity.principal.clone();
     // The mutation runs under the reload fence, so these are the
     // access key types of the generation in force when it writes.
@@ -1232,25 +1358,36 @@ pub(crate) async fn admin_groups_create(
         operation,
         target,
         move |store, environment| {
-            store.create_group_with_access(
-                GroupWriteRequest {
-                    group_id: body.group_id,
-                    display_name: body.display_name,
-                    description: body.description,
-                    auto_enroll_new_microsoft_users: body
-                        .auto_enroll_new_microsoft_users
-                        .unwrap_or(false),
-                    agent_token_issuance: body.agent_token_issuance.unwrap_or_default(),
-                    created_by: actor,
-                },
-                body.access_key_types
-                    .as_ref()
-                    .map(|setting| AccessKeyTypesWrite {
-                        setting,
-                        configured: runtime.access_key_types(),
-                    }),
-                environment.contexts(),
-            )
+            let request = GroupWriteRequest {
+                group_id: body.group_id,
+                display_name: body.display_name,
+                description: body.description,
+                auto_enroll_new_microsoft_users: body
+                    .auto_enroll_new_microsoft_users
+                    .unwrap_or(false),
+                agent_token_issuance: body.agent_token_issuance.unwrap_or_default(),
+                created_by: actor,
+            };
+            let access = body
+                .access_key_types
+                .as_ref()
+                .map(|setting| AccessKeyTypesWrite {
+                    setting,
+                    configured: runtime.access_key_types(),
+                });
+            match directory_group {
+                None => store.create_group_with_access(request, access, environment.contexts()),
+                Some(group) => {
+                    let link = agent_access_core::DirectoryGroupLink {
+                        display_name: group.name(),
+                        object_id: group.id,
+                        sequence: serving
+                            .directory_refresh
+                            .next_sequence(&store, generation)?,
+                    };
+                    store.create_directory_group(request, access, environment.contexts(), link)
+                }
+            }
         },
     )
     .await
@@ -1379,7 +1516,7 @@ pub(crate) async fn admin_group_member_add(
     let group_for_store = group.clone();
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_token_store_call(&state, &context, move |store, _, _| {
         store.add_group(&principal_for_store, &group_for_store, &actor)
     })
     .await
@@ -1485,7 +1622,17 @@ pub(crate) async fn admin_external_group_bindings_list(
     let group_for_store = group.clone();
     match management_store_call(&context, move |store| {
         store.group(&group_for_store)?;
-        store.list_external_group_bindings(Some(&group_for_store))
+        let metadata: std::collections::BTreeMap<_, _> = store
+            .directory_mappings(Some(&group_for_store), false)?
+            .into_iter()
+            .map(|row| (row.binding_id.clone(), row))
+            .collect();
+        let rows = store
+            .list_external_group_bindings(Some(&group_for_store))?
+            .into_iter()
+            .map(|binding| binding_projection(&binding, metadata.get(&binding.binding_id)))
+            .collect::<Vec<_>>();
+        Ok(rows)
     })
     .await
     {
@@ -1494,6 +1641,17 @@ pub(crate) async fn admin_external_group_bindings_list(
         }
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }
+}
+
+fn binding_projection(
+    binding: &agent_access_core::ExternalGroupBindingRecord,
+    current: Option<&agent_access_core::DirectoryMapping>,
+) -> Value {
+    let mut row = json!(binding);
+    row["directoryName"] = json!(current.and_then(|b| b.directory_name.as_deref()));
+    row["directoryRefreshedAt"] = json!(current.and_then(|b| b.directory_refreshed_at.as_deref()));
+    row["directoryError"] = json!(current.and_then(|b| b.directory_error.as_deref()));
+    row
 }
 
 pub(crate) async fn admin_external_group_binding_create(
@@ -1519,6 +1677,19 @@ pub(crate) async fn admin_external_group_binding_create(
     if let Err(response) = check_ids(&context, operation, &[Id::Group(&group)]).await {
         return *response;
     }
+    let checked = if context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|s| s.microsoft_directory_enabled())
+    {
+        match super::directory::verify_group(&context, operation, &body.external_group_id).await {
+            Ok(group) => Some(group),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     let target = Some(json!({
         "group": group,
         "externalGroupId": body.external_group_id,
@@ -1529,20 +1700,36 @@ pub(crate) async fn admin_external_group_binding_create(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.create_external_group_binding(ExternalGroupBindingCreateRequest {
-            external_group_id: body.external_group_id,
-            group_id: group,
-            actor,
-        })
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
+    let directory = checked.is_some();
+    committed_binding_mutation(state, context, operation, target, move |store| {
+        let link = checked
+            .map(|g| {
+                Ok::<_, ManagedStoreError>(agent_access_core::DirectoryGroupLink {
+                    display_name: g.name(),
+                    object_id: g.id,
+                    sequence: serving
+                        .directory_refresh
+                        .next_sequence(&store, generation)?,
+                })
+            })
+            .transpose()?;
+        store
+            .create_verified_external_binding(
+                ExternalGroupBindingCreateRequest {
+                    external_group_id: link
+                        .as_ref()
+                        .map(|g| g.object_id.clone())
+                        .unwrap_or(body.external_group_id),
+                    group_id: group,
+                    actor,
+                },
+                link,
+            )
+            .map(|binding| (binding, directory))
     })
     .await
-    {
-        Ok(binding) => {
-            management_pre_audited_success_response(&context, operation, target, json!(binding))
-        }
-        Err(error) => management_store_error_response(&context, operation, target, error).await,
-    }
 }
 
 pub(crate) async fn admin_external_group_binding_patch(
@@ -1597,19 +1784,93 @@ pub(crate) async fn admin_external_group_binding_patch(
     let actor = context.identity.principal.clone();
     let binding_for_store = binding.clone();
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
+    let serving = state.reloadable.clone();
+    let generation = context.snapshot.generation;
+    committed_binding_mutation(state, context, operation, target, move |store| {
         let record = store.external_group_binding(&binding_for_store)?;
         if record.group_id != group_for_store {
             return Err(ManagedStoreError::ExternalGroupBindingNotFound);
         }
-        store.set_external_group_binding_enabled(&binding_for_store, enabled, &actor)
+        let reenable =
+            store.microsoft_directory_enabled() && enabled && record.status == "disabled";
+        let sequence = reenable
+            .then(|| serving.directory_refresh.next_sequence(&store, generation))
+            .transpose()?;
+        Ok((
+            store.set_directory_binding_enabled(&binding_for_store, enabled, &actor, sequence)?,
+            reenable,
+        ))
     })
     .await
-    {
-        Ok(binding) => {
-            management_pre_audited_success_response(&context, operation, target, json!(binding))
+}
+
+/// Keep the initial refresh attached to a committed link even if its browser disconnects.
+async fn committed_binding_mutation<F>(
+    state: AppState,
+    context: ManagementContext,
+    operation: &'static str,
+    target: Option<Value>,
+    mutate: F,
+) -> Response
+where
+    F: FnOnce(
+            agent_access_core::ManagedStore,
+        )
+            -> Result<(agent_access_core::ExternalGroupBindingRecord, bool), ManagedStoreError>
+        + Send
+        + 'static,
+{
+    let context = Arc::new(context);
+    let owner_context = context.clone();
+    let lease = state.reloadable.application_owners.register();
+    let owner = tokio::spawn(
+        async move {
+            let _lease = lease;
+            let (binding, refresh) =
+                management_token_store_call(&state, &owner_context, move |store, _, _| {
+                    mutate(store)
+                })
+                .await?;
+            if refresh {
+                super::directory::refresh_link(
+                    &state,
+                    &owner_context,
+                    binding.group_id.clone(),
+                    binding.binding_id.clone(),
+                )
+                .await;
+            }
+            let id = binding.binding_id.clone();
+            let row = management_store_call(&owner_context, move |store| {
+                let binding = store.external_group_binding(&id)?;
+                let metadata = store.directory_mappings(Some(&binding.group_id), false)?;
+                let current = metadata
+                    .iter()
+                    .find(|m| m.binding_id == id)
+                    .ok_or(ManagedStoreError::ExternalGroupBindingNotFound)?;
+                Ok(binding_projection(&binding, Some(current)))
+            })
+            .await
+            .unwrap_or_else(|_| binding_projection(&binding, None));
+            Ok(row)
         }
-        Err(error) => management_store_error_response(&context, operation, target, error).await,
+        .in_current_span()
+        .with_current_subscriber(),
+    );
+    match owner.await {
+        Ok(Ok(binding)) => {
+            management_pre_audited_success_response(&context, operation, target, binding)
+        }
+        Ok(Err(error)) => management_store_error_response(&context, operation, target, error).await,
+        Err(error) => {
+            management_store_error_response(
+                &context,
+                operation,
+                target,
+                ManagedStoreError::Unavailable(error.to_string()),
+            )
+            .await
+        }
     }
 }
 
@@ -1767,35 +2028,98 @@ pub(crate) async fn admin_principals_create(
         )
         .await;
     }
-    let principal_id = match (&body.principal_id, &body.microsoft_enrollment) {
-        (None, Some(_)) => Ok(format!("usr-{}", Uuid::new_v4())),
-        (Some(Some(principal_id)), None) => Ok(principal_id.clone()),
-        (Some(_), Some(_)) => Err(ManagedStoreError::InputInvalid(
-            "principalId must be omitted with microsoftEnrollment".into(),
-        )),
-        (None, None) => Err(ManagedStoreError::InputInvalid(
-            "principalId is required without microsoftEnrollment".into(),
-        )),
-        (Some(None), None) => Err(ManagedStoreError::InputInvalid(
-            "principalId must be a non-empty string".into(),
-        )),
+    let directory_on = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|s| s.microsoft_directory_enabled());
+    let principal_id = if body.microsoft_user_object_id.is_some() {
+        if !directory_on
+            || body.principal_id.is_some()
+            || body.display_name.is_some()
+            || body.email.is_some()
+            || body.external_subject.is_some()
+            || body.microsoft_enrollment.is_some()
+            || body.kind != "user"
+        {
+            Err(ManagedStoreError::InputInvalid("microsoftUserObjectId requires directory integration and a user without a supplied ID, profile or enrollment".into()))
+        } else {
+            Ok(format!("usr-{}", Uuid::new_v4()))
+        }
+    } else if directory_on
+        && (body.microsoft_enrollment.is_some()
+            || (body.principal_id.is_none() && body.email.is_some()))
+    {
+        Err(ManagedStoreError::MicrosoftObjectIdRequired)
+    } else {
+        match (&body.principal_id, &body.microsoft_enrollment) {
+            (None, Some(_)) => Ok(format!("usr-{}", Uuid::new_v4())),
+            (Some(Some(principal_id)), None) => Ok(principal_id.clone()),
+            (Some(_), Some(_)) => Err(ManagedStoreError::InputInvalid(
+                "principalId must be omitted with microsoftEnrollment".into(),
+            )),
+            (None, None) => Err(ManagedStoreError::InputInvalid(
+                "principalId is required without microsoftEnrollment".into(),
+            )),
+            (Some(None), None) => Err(ManagedStoreError::InputInvalid(
+                "principalId must be a non-empty string".into(),
+            )),
+        }
     };
-    let target = principal_id
+    let picked = body
+        .microsoft_user_object_id
+        .as_deref()
+        .map(super::directory::person_id);
+    let mut target = principal_id
         .as_ref()
         .ok()
         .or_else(|| body.principal_id.as_ref().and_then(Option::as_ref))
         .map(|principal_id| json!({"principal": principal_id}));
+    if let Some(Ok(id)) = &picked {
+        target.get_or_insert_with(|| json!({}))["userObjectId"] = json!(id);
+    }
+    let principal_id = match principal_id {
+        Ok(principal_id) => principal_id,
+        Err(error) => {
+            // Ordinary creation retains its existing audit of attempted writes.
+            if picked.is_none()
+                && !matches!(error, ManagedStoreError::MicrosoftObjectIdRequired)
+                && let Err(response) =
+                    management_write_audit_preflight(&context, operation, target.clone()).await
+            {
+                return *response;
+            }
+            return management_store_error_response(&context, operation, target, error).await;
+        }
+    };
+    let person = if let Some(id) = picked {
+        let id = match id {
+            Ok(id) => id,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
+        let person = match super::directory::verify_person(
+            &context,
+            operation,
+            &id,
+            target.as_ref().expect("picked principal target"),
+        )
+        .await
+        {
+            Ok(person) => person,
+            Err(response) => return *response,
+        };
+        Some(person)
+    } else {
+        None
+    };
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
     {
         return *response;
     }
-    let principal_id = match principal_id {
-        Ok(principal_id) => principal_id,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
+    let provider = context.snapshot.microsoft_oidc.clone();
     let actor = context.identity.principal.clone();
     let managed_identity = context.snapshot.runtime.config().identity.authority == "managed";
     committed_principal_mutation(
@@ -1823,16 +2147,30 @@ pub(crate) async fn admin_principals_create(
                 PrincipalWriteRequest {
                     principal_id,
                     kind: body.kind,
-                    display_name: body.display_name,
-                    email: body.email,
-                    external_subject: body.external_subject,
+                    display_name: body.display_name.flatten(),
+                    email: body.email.flatten(),
+                    external_subject: body.external_subject.flatten(),
                     role: body.role,
                     self_service_enabled: body.self_service_enabled,
                     agent_token_issuance: body.agent_token_issuance,
                     created_by: actor,
                 },
-                body.microsoft_enrollment,
-                provider_generation,
+                if let Some(person) = &person {
+                    let p = provider
+                        .as_ref()
+                        .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+                    Some(agent_access_core::PrincipalMicrosoftCreation::Directory(
+                        person,
+                        p.provider_generation(),
+                        p.clock(),
+                    ))
+                } else {
+                    body.microsoft_enrollment
+                        .zip(provider_generation)
+                        .map(|(e, g)| {
+                            agent_access_core::PrincipalMicrosoftCreation::Enrollment(e, g)
+                        })
+                },
                 environment.contexts(),
             )?;
             let principal = created.principal;
@@ -1842,6 +2180,10 @@ pub(crate) async fn admin_principals_create(
             });
             // The name derived for a new person, captured in the creation's
             // transaction.
+            if let Some(person) = &person {
+                completion["userObjectId"] = json!(person.user.id);
+                completion["microsoftBlocked"] = json!(!person.user.account_enabled);
+            }
             if let Some(name) = &created.derived_account_username {
                 completion["derivedAccountUsername"] = name.audit_details();
             }
@@ -1853,7 +2195,10 @@ pub(crate) async fn admin_principals_create(
                         .clone(),
                 );
             }
-            Ok((principal, completion))
+            // Creation starts active. Only the picked person's directory block can disable it here.
+            let mut result = json!(principal);
+            result["microsoftBlockedAt"] = json!(principal.disabled_at);
+            Ok((result, completion))
         },
     )
     .await
@@ -1911,6 +2256,7 @@ pub(crate) async fn admin_principals_get(
             store.access_key_account_problem(&principal_for_store)?,
         );
         Ok((
+            store.microsoft_block_state(&principal_for_store)?,
             principal,
             membership,
             policy_grants,
@@ -1920,7 +2266,14 @@ pub(crate) async fn admin_principals_get(
     })
     .await
     {
-        Ok((principal, membership, policy_grants, issuance_policy, access_key_facts)) => {
+        Ok((
+            (blocked_at, lifts_disable),
+            principal,
+            membership,
+            policy_grants,
+            issuance_policy,
+            access_key_facts,
+        )) => {
             let subject = principal_subject(&principal.principal_id);
             let active_policy_group_subjects = membership
                 .policy_groups
@@ -1962,6 +2315,10 @@ pub(crate) async fn admin_principals_get(
                 sections,
             );
             let mut detail = json!(detail);
+            detail["microsoftBlockedAt"] = json!(blocked_at);
+            if blocked_at.is_some() {
+                detail["microsoftLiftsDisable"] = json!(lifts_disable);
+            }
             detail["agentTokenIssuancePolicy"] = json!(issuance_policy);
             detail["accessKeyTypes"] = json!(access_key_facts.0);
             detail["accessKeyTypePolicy"] = json!(access_key_facts.1);
@@ -2174,10 +2531,8 @@ pub(crate) async fn admin_principals_patch(
     }
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
-    // A changed email renames a person whose username follows it, in the
-    // same transaction. The owner runs under the reload fence, so the
-    // derivation applies the settings of the generation in force, and it
-    // writes the completion record that carries the rename.
+    // The reload fence keeps any initial username allocation under the
+    // current settings, in the same transaction as the email update.
     super::identity_access::committed_identity_mutation(
         state,
         context,
@@ -2356,7 +2711,7 @@ pub(crate) async fn admin_principal_group_add(
     let principal_for_store = principal.clone();
     let group_for_store = group.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
+    match management_token_store_call(&state, &context, move |store, _, _| {
         store.add_group(&principal_for_store, &group_for_store, &actor)
     })
     .await
@@ -2465,14 +2820,14 @@ pub(crate) async fn admin_principal_login_methods_list(
             .list_login_methods(&principal_for_store)?
             .into_iter()
             .map(|method| {
-                let renewal = if method.method == "oidc"
+                let membership = if method.method == "oidc"
                     && method.external_provider.as_deref() == Some("microsoft")
                 {
-                    store.oidc_membership_renewal(&method.login_method_id)?
+                    store.microsoft_membership(&method.principal_id)?
                 } else {
                     None
                 };
-                Ok((method, renewal))
+                Ok((method, membership))
             })
             .collect::<Result<Vec<_>, ManagedStoreError>>()
     })
@@ -2481,7 +2836,7 @@ pub(crate) async fn admin_principal_login_methods_list(
         Ok(methods) => {
             let methods = methods
                 .into_iter()
-                .map(|(method, renewal)| login_method_projection(method, renewal))
+                .map(|(method, membership)| login_method_projection(method, membership))
                 .collect::<Vec<_>>();
             management_success_response(&context, operation, target, json!(methods)).await
         }
@@ -2494,9 +2849,22 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     Path(principal): Path<String>,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(ObjectOnly(body)): Json<ObjectOnly<MicrosoftOidcLinkBody>>,
+    body: Result<Json<ObjectOnly<MicrosoftOidcLinkBody>>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     let operation = "admin.principals.login_methods.oidc.microsoft.link";
+    let body = match body {
+        Err(rejection)
+            if !state
+                .reloadable
+                .current()
+                .runtime
+                .managed_store()
+                .is_some_and(|s| s.microsoft_directory_enabled()) =>
+        {
+            return rejection.into_response();
+        }
+        body => body,
+    };
     let context = match management_context(
         &state,
         remote_addr,
@@ -2512,34 +2880,161 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     if let Err(response) = check_ids(&context, operation, &[Id::Principal(&principal)]).await {
         return *response;
     }
-    let target = Some(json!({
-        "principal": principal,
-        "provider": "microsoft",
-        "userObjectId": body.user_object_id,
-    }));
+    let directory_on = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    let body = match body {
+        Ok(Json(ObjectOnly(body))) if !directory_on || !body.user_object_id.contains('@') => body,
+        Err(rejection)
+            if !directory_on || rejection.status() != StatusCode::UNPROCESSABLE_ENTITY =>
+        {
+            return rejection.into_response();
+        }
+        _ => {
+            return management_store_error_response(
+                &context,
+                operation,
+                Some(json!({"principal":principal})),
+                ManagedStoreError::MicrosoftObjectIdRequired,
+            )
+            .await;
+        }
+    };
+    let mut target = json!({"principal": principal, "provider": "microsoft"});
+    let actor = context.identity.principal.clone();
+    let provider = context.snapshot.microsoft_oidc.clone();
+    if directory_on {
+        let id = match super::directory::person_id(&body.user_object_id) {
+            Ok(id) => id,
+            Err(error) => {
+                return management_store_error_response(&context, operation, Some(target), error)
+                    .await;
+            }
+        };
+        target["userObjectId"] = json!(id);
+        let Some(provider) = provider else {
+            return super::directory::graph_error(
+                &context,
+                operation,
+                agent_access_core::microsoft_oidc::directory::DirectoryError::Unavailable,
+                Some(target),
+            )
+            .await;
+        };
+        let subject = format!("entra:v1:{}:{}", provider.config().tenant_id(), id);
+        let owner = principal.clone();
+        let existing = management_store_call(&context, move |store| {
+            let method = store.list_login_methods(&owner)?.into_iter().find(|m| {
+                m.method == "oidc"
+                    && m.external_provider.as_deref() == Some("microsoft")
+                    && m.status == "active"
+                    && m.external_subject.as_deref() == Some(&subject)
+            });
+            method
+                .map(|method| {
+                    let mut result =
+                        login_method_projection(method, store.microsoft_membership(&owner)?);
+                    result["accountUsernameChange"] = Value::Null;
+                    Ok(result)
+                })
+                .transpose()
+        })
+        .await;
+        match existing {
+            Ok(Some(result)) => {
+                return management_success_response(&context, operation, Some(target), result)
+                    .await;
+            }
+            Err(error) => {
+                return management_store_error_response(&context, operation, Some(target), error)
+                    .await;
+            }
+            Ok(None) => {}
+        }
+        let person = match super::directory::verify_person(&context, operation, &id, &target).await
+        {
+            Ok(person) => person,
+            Err(response) => return *response,
+        };
+        let target = Some(target);
+        if let Err(response) =
+            management_write_audit_preflight(&context, operation, target.clone()).await
+        {
+            return *response;
+        }
+        return super::identity_access::committed_identity_mutation(
+            state,
+            context,
+            operation,
+            target,
+            move |store| {
+                let (method, update) = store.link_directory_person(
+                    &principal,
+                    &person,
+                    provider.provider_generation(),
+                    &actor,
+                    provider.clock(),
+                )?;
+                let membership = store.microsoft_membership(&principal)?;
+                let mut result = login_method_projection(method, membership);
+                let mut completion = json!({
+                    "principal": principal,
+                    "userObjectId": person.user.id,
+                    "blocked": update.blocked,
+                    "unblocked": update.unblocked,
+                });
+                if update.no_active_administrator {
+                    completion["recovery"] = json!("Management bootstrap");
+                    tracing::warn!(
+                        principalId = %principal,
+                        "Microsoft blocked the last active administrator. See Management bootstrap in the operator guide."
+                    );
+                }
+                result["accountUsernameChange"] = update.account_username
+                    .as_ref()
+                    .map(|change| change.outcome())
+                    .unwrap_or(Value::Null);
+                if let Some(change) = update.account_username.filter(|change| change.changed()) {
+                    completion["accountUsernameChange"] = change.audit_details();
+                }
+                Ok((result, completion))
+            },
+        )
+        .await;
+    }
+    target["userObjectId"] = json!(body.user_object_id);
+    let target = Some(target);
     if let Err(response) =
         management_write_audit_preflight(&context, operation, target.clone()).await
     {
         return *response;
     }
-    let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        let method = store.link_oidc_login_method(OidcLoginMethodLinkRequest {
-            principal_id: principal,
-            user_object_id: body.user_object_id,
-            actor,
-        })?;
-        // Linking an identity that is already linked keeps its renewal row.
-        let renewal = store.oidc_membership_renewal(&method.login_method_id)?;
-        Ok((method, renewal))
+    match management_token_store_call(&state, &context, move |store, _, _| {
+        let clock = provider
+            .as_ref()
+            .map(|p| p.clock())
+            .unwrap_or(&agent_access_core::microsoft_oidc::SystemMicrosoftOidcClock);
+        let method = store.link_oidc_login_method_with_clock(
+            OidcLoginMethodLinkRequest {
+                principal_id: principal,
+                user_object_id: body.user_object_id,
+                actor,
+            },
+            clock,
+        )?;
+        // Linking an identity that is already linked keeps its membership row.
+        let membership = store.microsoft_membership(&method.principal_id)?;
+        Ok((method, membership))
     })
     .await
     {
-        Ok((method, renewal)) => management_pre_audited_success_response(
+        Ok((method, membership)) => management_pre_audited_success_response(
             &context,
             operation,
             target,
-            login_method_projection(method, renewal),
+            login_method_projection(method, membership),
         ),
         Err(error) => management_store_error_response(&context, operation, target, error).await,
     }

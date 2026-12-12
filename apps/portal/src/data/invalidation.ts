@@ -15,6 +15,7 @@ export function usePortalInvalidation() {
       portal: () => void invalidate(portalQueryKeys.root),
       /** Self-service and managed-user console data. */
       console: () => void invalidate(portalQueryKeys.consoleRoot),
+      ownAccount: () => void invalidate(portalQueryKeys.me(viewer)),
       oauthConnections: () => void invalidate(portalQueryKeys.oauthConnections(viewer)),
       /** The signed-in person's access key options and keys. */
       accessKeys: () => void invalidate(portalQueryKeys.accessKeysRoot(viewer)),

@@ -992,6 +992,8 @@ max_pending_flows = 10000                # default; 100..100000
 jit_provisioning = true                  # default
 external_membership_ttl = "8h"          # default; 15m..24h
 membership_renewal = false               # default
+directory_enabled = false                # default
+directory_refresh_interval = "1h"        # default, 5m..24h
 ```
 
 - `public_origin`, when set, must be an `http` or `https` origin with no path,
@@ -1064,17 +1066,21 @@ secret references are not resolved.
   through 15 minutes. `max_pending_flows` is a global durable-flow cap from 100
   through 100,000.
 - `external_membership_ttl` uses the same duration syntax and must resolve to 15
-  minutes through 24 hours. Microsoft-derived group access is valid only until
+  minutes through 24 hours. With directory integration on, directory evidence
+  counts until refreshed. With it off, Microsoft-derived group access is valid only until
   this TTL expires unless the user completes another Microsoft login or, with
   `membership_renewal`, the broker renews it. Local group memberships, roles,
   and direct grants are independent.
 - `jit_provisioning = true` permits a new Microsoft user only when at least one
-  group Object ID in the complete ID-token claim maps to an active broker group.
-  An explicitly linked or matching email-prepared user may log in with a complete
-  empty or unmapped group set; that authoritative set removes prior Microsoft-derived
-  contributions without affecting local access. Set `jit_provisioning = false`
-  to require administrators to prepare every Microsoft user by explicit email
-  enrollment or Object-ID linking first. Profile email alone is not enrollment.
+  eligible mapped group matches. With directory integration on, Broker checks
+  the person’s groups in Graph. With it off, Broker checks the complete ID-token
+  group claim. With integration off, a linked or email-prepared user can log
+  in with a complete empty or unmapped group set. This clears Microsoft-derived
+  contributions and preserves local access. Set `jit_provisioning = false`
+  to require administrators to prepare each Microsoft user before sign-in.
+  With integration off they can reserve an email or link an object ID. With
+  integration on they pick the person by object ID, and automatic enrollment
+  applies only to unlinked groups. Profile email alone is not enrollment.
   Administrators can separately select managed groups with **Automatically add
   new Microsoft users** in the portal. This database setting adds persistent
   local membership once at the first successful Microsoft sign-in of a principal
@@ -1086,24 +1092,41 @@ secret references are not resolved.
 - `membership_renewal = true` makes sign-in also request `offline_access`, and
   the broker stores the Microsoft refresh token it returns, encrypted under the
   credential key ring, for each Microsoft login method, with the values of the
-  ID token it came with. A sign-in without a refresh token, or with one larger
-  than 16 KiB, records that none was issued. Changing the setting advances the
+  ID token it came with. Overage can retain an earlier usable
+  credential for the same login, client and tenant if no replacement arrives. Changing the setting advances the
   provider configuration generation, which restarts pending sign-ins without
   affecting membership evidence. Turning it off deletes every stored refresh
   token; turning it on stores nothing until each person's next sign-in. In a
   tenant that restricts user consent, an administrator must grant
   `offline_access` before enabling it, or Microsoft sign-in asks for consent.
-  With it enabled, a request authenticated as a person whose Microsoft group
-  evidence has expired, or expires within a quarter of
+  Directory integration pauses redemption and retains the tokens for switch-off.
+  With renewal enabled and directory integration off, a request from a person whose Microsoft group
+  evidence is missing after overage, has expired, or expires within a quarter of
   `external_membership_ttl`, redeems that token on demand for a new ID token
   and replaces the evidence with its groups. Nothing renews on a timer, and the
   renewal limits are fixed: an expired request waits at most 15 seconds, and
   attempts for one person are at least 60 seconds apart. See
   [Microsoft membership renewal](operator-guide.md#microsoft-membership-renewal).
-- Microsoft group claims that explicitly indicate overage, are distributed,
-  contain more than 200 entries, or are malformed reject that login. The broker
+- `directory_enabled` defaults to false and requires Microsoft sign-in. Set it to true after granting the sign-in registration the `User.Read.All` and `GroupMember.Read.All` application permissions with administrator consent.
+- `directory_refresh_interval` uses Broker’s duration format (a whole number followed by `s`, `m`, `h`, or `d`), defaults to `1h`, and accepts `5m` through `24h` inclusive when Microsoft sign-in is enabled. Directory settings do not invalidate pending sign-ins.
+  While directory integration is on, the timer and mapping refreshes decide
+  Microsoft group membership. If no mapping succeeded, an app-token failure or
+  unavailable responses from every mapping trigger another pass after five
+  minutes or the configured interval if shorter. Sign-in still captures the renewal token when
+  configured. Turning the switch off resumes renewal from the retained tokens.
+- With directory integration off, an explicit overage or distributed marker lets an existing or email-prepared
+  user sign in with no Microsoft groups. A valid renewal token permits retry on
+  subsequent activity with backoff. JIT
+  refuses that sign-in. Malformed claims and lists over 200 entries refuse every login. The broker
   does not call Microsoft Graph to expand them. Microsoft groups can contribute
   ordinary broker-group membership, but cannot grant the broker `admin` role.
+  Directory mode ignores token group fields entirely.
+- When enabling directory integration, existing sign-in grants can continue
+  until their original expiry or eight hours after the switch, whichever comes
+  first. Only Graph-confirmed membership can contribute to access keys. When
+  disabling it, key eligibility from Microsoft groups stops immediately and
+  remaining grants expire at the last Graph confirmation plus the membership TTL.
+  Restarting or toggling the switch cannot renew this evidence.
 
 The following values are derived and cannot be overridden:
 
@@ -3332,10 +3355,10 @@ prevent its removal. See
 [access key type retirement](operator-guide.md#access-key-type-retirement). An
 access key type added later is never added to a saved setting.
 
-A resolution answer is at most 16 KiB, and a key carries at most 16 access
+A resolution answer is at most 64 KiB, and a key carries at most 16 access
 key types. The largest answer these limits allow, 16 types with 64-byte IDs
-for a subject with a 256-byte name and 64 groups with 128-byte IDs, is
-10,804 bytes including a 64-byte application ID, so no configuration is refused
+for a subject with a 256-byte name and 256 groups with 128-byte IDs, is
+35,956 bytes including a 64-byte application ID, so no configuration is refused
 for the size of its answers.
 
 ## Usernames
@@ -3377,18 +3400,13 @@ and the name is neither reserved nor held by another principal. In `manual`
 an administrator sets the name, and it stays until an administrator changes
 it.
 
-The name is stored, never computed when it is used, and the Broker keeps it
-in step: when an account is created, when an administrator changes its
-email or its mode, when the person signs in while holding no name, and
-after startup and every reload for `from_email` accounts that hold none.
-That last step names the accounts that existed before `email_domains` was
-configured and the accounts of a domain added later; see the
+The Broker stores each assignment. Account creation, sign-in, linking,
+profile refresh, startup, reload and switching to `from_email` can fill a
+missing name. Each preserves an existing name and its allocation. Removing
+a domain prevents new assignments for the domain. The first holder keeps
+a name. A later account with the same candidate shows a conflict. To
+rename or release a name use an explicit manual assignment. See the
 [administrator guide](administrator-guide.md#how-people-get-their-usernames).
-Changing the email of a `from_email` account renames it. Removing a domain
-from `email_domains` takes no name away: it only stops new names being
-derived for that domain. The email is never used to find or merge accounts.
-The first holder keeps a name; a later account that would derive it gets
-none and shows the conflict.
 
 Both lists also apply to service accounts, whose username is their
 principal ID: a service account cannot be created, and a principal cannot

@@ -456,6 +456,7 @@ pub enum agent_access_core::api::RouteFeature
 pub agent_access_core::api::RouteFeature::AccessKeys
 pub agent_access_core::api::RouteFeature::Applications
 pub agent_access_core::api::RouteFeature::AuditQuery
+pub agent_access_core::api::RouteFeature::MicrosoftDirectory
 impl core::clone::Clone for agent_access_core::api::RouteFeature
 pub fn agent_access_core::api::RouteFeature::clone(&self) -> agent_access_core::api::RouteFeature
 impl core::cmp::Eq for agent_access_core::api::RouteFeature
@@ -1530,10 +1531,14 @@ pub agent_access_core::managed_store::ManagedStoreError::CredentialEncryptFailed
 pub agent_access_core::managed_store::ManagedStoreError::CredentialExpired
 pub agent_access_core::managed_store::ManagedStoreError::CredentialInvalid(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::CredentialNotFound
+pub agent_access_core::managed_store::ManagedStoreError::DirectoryGroupOwned(alloc::string::String)
+pub agent_access_core::managed_store::ManagedStoreError::DirectoryMembershipChanged
+pub agent_access_core::managed_store::ManagedStoreError::DirectoryPersonOwned(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyInvalid(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::EncryptionKeyMissing(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::ExternalGroupBindingConflict
 pub agent_access_core::managed_store::ManagedStoreError::ExternalGroupBindingNotFound
+pub agent_access_core::managed_store::ManagedStoreError::GroupMembershipManagedByMicrosoft
 pub agent_access_core::managed_store::ManagedStoreError::GroupNotFound
 pub agent_access_core::managed_store::ManagedStoreError::IdentityBindingConflict
 pub agent_access_core::managed_store::ManagedStoreError::IdentityBindingNotFound
@@ -1545,6 +1550,7 @@ pub agent_access_core::managed_store::ManagedStoreError::LocalLoginLocked
 pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordAlreadyEnabled
 pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordBusy
 pub agent_access_core::managed_store::ManagedStoreError::LocalPasswordNotEnabled
+pub agent_access_core::managed_store::ManagedStoreError::MicrosoftObjectIdRequired
 pub agent_access_core::managed_store::ManagedStoreError::MigrationRequired
 pub agent_access_core::managed_store::ManagedStoreError::OidcAdmissionDenied
 pub agent_access_core::managed_store::ManagedStoreError::OidcCallbackStale
@@ -1559,6 +1565,7 @@ pub agent_access_core::managed_store::ManagedStoreError::PolicyManagementService
 pub agent_access_core::managed_store::ManagedStoreError::PolicyValidationFailed(alloc::string::String)
 pub agent_access_core::managed_store::ManagedStoreError::PolicyValidationIssues(alloc::vec::Vec<agent_access_core::managed_store::PolicyValidationIssue>)
 pub agent_access_core::managed_store::ManagedStoreError::PrincipalAlreadyExists
+pub agent_access_core::managed_store::ManagedStoreError::PrincipalBlockedByMicrosoft
 pub agent_access_core::managed_store::ManagedStoreError::PrincipalDisabled
 pub agent_access_core::managed_store::ManagedStoreError::PrincipalNotFound
 pub agent_access_core::managed_store::ManagedStoreError::PrincipalRequired

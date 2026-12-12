@@ -915,18 +915,15 @@ have three command groups:
 For the next page, pass `--cursor` and optionally `--limit`; do not repeat
 `--principal`, `--include-revoked` or `--include-expired`.
 
-Each command is one request and prints the management envelope. A person's
-name follows their profile email (`from_email`, the default) or is set by
-hand (`manual`). `mode` switches between them: `from_email` derives at once
-for a person whose name was set by hand, and only fills in a missing name
-for one who already follows their email; `manual` keeps the name held now. `set` gives a name by hand and `clear`
+Each command is one request and prints the management envelope. With directory integration off,
+Microsoft sign-in can update the profile email. With it on, Graph supplies
+profile updates. An allocated username survives either change. The default `from_email` fills a missing name and keeps any existing allocation. `manual` keeps the name held now. `set` gives a name by hand and `clear`
 leaves the person without one, both in manual mode. `confirm` records that
 the account is the person already known by the name it holds, for a name on
 the operator's list; it names the name, and refuses one the account no
 longer holds with `broker_account_username_conflict`. There is no command that
 names existing accounts: the Broker names them itself after startup and
-reload, and `admin principals update --email` renames a person who follows
-their email. `inspect` and `list` show each account's `mode`, `state` and,
+reload, and `admin principals update --email` preserves assigned usernames. `inspect` and `list` show each account's `mode`, `state` and,
 when it has no name, the `reason`. `access-keys issue` is for a person or
 a service account whose [access key type setting](roles.md#access-key-types)
 allows every requested type, whether or not people may create that type
@@ -941,7 +938,7 @@ and return `input_invalid`, with no supplied value in the message. A
 well-formed but unoffered value is refused with `lifetime_not_offered` and
 the first type in request order that does not offer it. The key belongs to that
 account, which must be one whose keys can work: an account that is disabled, paused, without a usable username or in more
-than 64 local groups is refused with that reason in `details.refusal`. It is
+than 256 groups (local groups with directory integration off, local plus linked groups with it on) is refused with that reason in `details.refusal`. It is
 printed once, in `result.key`; the command's output is the only copy. `list` shows each key's `status`:
 `active` or why it does not resolve now. `list` and `inspect` commands and
 `access-key-types list` permit auditors; every change requires the administrator
@@ -960,13 +957,19 @@ commands described below. All `admin` subcommands reject `--token-value`.
 - `admin store status` — `GET /v1/admin/store/status`.
 - `admin config status | reload` — `GET /v1/admin/config/status` or
   `POST /v1/admin/config/reload`.
-- `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ...] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.
-  `create --kind` defaults to `user`. For a human, `create
+- `admin principals list | inspect <principal> | create [<principal>] [--kind <KIND>] [--display-name ...] [--email ...] [--microsoft-enrollment-email ... | --microsoft-user-object-id <UUID>] [--external-subject ...] [--role ...] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] | update <principal> [--display-name ... | --clear-display-name] [--email ... | --clear-email] | enable <principal> | disable <principal> | access set <principal> [--role user|auditor|service_policy_manager|admin] [--self-service-enabled true|false] [--agent-token-issuance inherit|disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...] [--access-key-type-deny <ACCESS_KEY_TYPE> ...]] | groups add <principal> <group> | groups delete <principal> <group> | login-methods list <principal> | login-methods oidc link <principal> --user-object-id <UUID> | login-methods oidc unlink <principal>`.
+- With Microsoft directory integration on, `agent-access admin principals create
+  --microsoft-user-object-id <UUID>` verifies the Microsoft user and returns
+  the generated principal ID. Omit the positional ID, profile fields and enrollment
+  email. To verify and attach an identity to an existing account, use
+  `admin principals login-methods oidc link <principal> --user-object-id <UUID>`.
+
+- `create --kind` defaults to `user`. With directory integration off, `create
   --microsoft-enrollment-email morgan@example.test` creates the account and pending
   enrollment atomically without a positional principal ID. The server generates
   `usr-<UUIDv4>` and returns it in `result.principalId`; use that value in later
   commands. The positional ID conflicts with `--microsoft-enrollment-email` and
-  is required when the enrollment option is absent, including local users and
+  is required for local users and
   service accounts. Profile `--email` remains independent and optional. Existing
   IDs and the enrollment commands below are unchanged. If the response is lost,
   inspect current principals/enrollment before retrying creation. Issuance defaults
@@ -1010,6 +1013,10 @@ commands described below. All `admin` subcommands reject `--token-value`.
   Profile `update --email` never changes the enrollment address. See
   [Microsoft onboarding](administrator-guide.md#microsoft-onboarding).
 - `admin groups list | inspect <group> | create <group> [--display-name ...] [--description ...] [--auto-enroll-new-microsoft-users] [--agent-token-issuance disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...]] | update <group> [--display-name ... | --clear-display-name] [--description ... | --clear-description] [--auto-enroll-new-microsoft-users true|false] [--agent-token-issuance disabled|read_only|write_capable] [--agent-token-issuance-context <CONTEXT> ...] [--access-key-types [--access-key-type-allow <ACCESS_KEY_TYPE> ...]] | enable <group> | disable <group> | members list <group> | members add <group> <principal> | members delete <group> <principal> | external-group-bindings list <group> | external-group-bindings create <group> --external-group-id <UUID> | external-group-bindings enable <group> <binding-id> | external-group-bindings disable <group> <binding-id> | external-group-bindings delete <group> <binding-id>`.
+  With directory integration on, the administrator catalog exposes
+  `POST /v1/admin/groups/{group}/directory-refresh` for generic send.
+  Manual additions to a group with any Microsoft mapping are refused.
+  Existing local memberships can still be removed.
   Group issuance defaults to Disabled with an empty list. The same mode/context
   flag pairing and whole-object replacement rules apply; update omission preserves
   both fields. Groups do not accept `inherit`. See

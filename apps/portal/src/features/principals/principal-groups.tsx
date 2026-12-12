@@ -1,5 +1,6 @@
 import { AdminForm, AdminButton, AdminIconButton } from "../../components/admin-access";
 // User page › Groups: local and Microsoft-derived memberships.
+import { useConfigStatus } from "../../data/queries";
 import { useMemo, useState } from "react";
 import type { GroupMembershipProvenance, GroupRecord, PrincipalDetail } from "../../types";
 import { errorMessage, formatGroupOption, identityDisplayName } from "../../lib/helpers";
@@ -24,7 +25,8 @@ export function PrincipalGroupsToolbar({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const local = new Set(principal.groupMemberships.filter((membership) => membership.local).map((membership) => membership.groupId));
-  const available = groups.filter((item) => !local.has(item.groupId));
+  const directoryOn = useConfigStatus().data?.microsoftDirectory?.enabled;
+  const available = groups.filter((item) => !local.has(item.groupId) && !(directoryOn && item.linked));
   return (
     <Toolbar>
       <ToolbarRow>
@@ -69,8 +71,9 @@ export function PrincipalGroupsToolbar({
 }
 
 /** Where a membership comes from: Local and/or Microsoft, with the Microsoft evidence on hover. */
-export function MembershipSource({ membership }: { membership: GroupMembershipProvenance | null | undefined }) {
+export function MembershipSource({ membership, directory = false }: { directory?: boolean; membership: GroupMembershipProvenance | null | undefined }) {
   if (!membership) return null;
+  if (directory) return <Badge>{membership.source === "local_and_microsoft" ? "Both" : membership.source === "microsoft" ? "Entra" : "Local"}</Badge>;
   const microsoft = membership.microsoft
     .map((source) => `${source.externalGroupId}: observed ${formatDateTime(source.observedAt)}, valid until ${formatDateTime(source.validUntil)}${source.current ? "" : " (expired)"}`)
     .join("\n");
@@ -95,6 +98,7 @@ export function MembershipSource({ membership }: { membership: GroupMembershipPr
 export function PrincipalGroups({ principal, groups, groupWritesEnabled }: { principal: PrincipalDetail; groups: GroupRecord[]; groupWritesEnabled: boolean }) {
   const principals = usePrincipalActions();
   const byId = useMemo(() => new Map(groups.map((group) => [group.groupId, group])), [groups]);
+  const directory = useConfigStatus().data?.microsoftDirectory?.enabled;
   const columns = useMemo<DataColumn<GroupMembershipProvenance>[]>(
     () => [
       {
@@ -122,7 +126,7 @@ export function PrincipalGroups({ principal, groups, groupWritesEnabled }: { pri
       {
         key: "source",
         header: "Source",
-        cell: (membership) => <MembershipSource membership={membership} />
+        cell: (membership) => <MembershipSource membership={membership} directory={directory} />
       },
       {
         key: "added",
@@ -132,7 +136,7 @@ export function PrincipalGroups({ principal, groups, groupWritesEnabled }: { pri
           membership.local ? (
             <Time value={membership.local.addedAt} />
           ) : membership.microsoft[0] ? (
-            <span title="Observed at the last Microsoft sign-in">
+            <span title={directory ? "Directory membership observed" : "Observed at the last Microsoft sign-in"}>
               <Time value={membership.microsoft[0].observedAt} />
             </span>
           ) : null
@@ -155,7 +159,7 @@ export function PrincipalGroups({ principal, groups, groupWritesEnabled }: { pri
           ) : null
       }
     ],
-    [byId, groupWritesEnabled, principals, principal.principalId]
+    [byId, directory, groupWritesEnabled, principals, principal.principalId]
   );
   return (
     <DataTable

@@ -1,4 +1,4 @@
-import { canViewAdmin, canUseSelfService } from "../lib/capabilities";
+import { canWriteAdmin, canViewAdmin, canUseSelfService } from "../lib/capabilities";
 // The portal frame. Wide: a top bar with the brand, space switch, the space's
 // tabs, search, status, theme, System, and the account menu. Narrow (phones):
 // a bar with the brand, the section, search and the account menu, and a menu
@@ -8,6 +8,7 @@ import { useNavigate } from "react-router";
 import {
   AppShell,
   Badge,
+  Banner,
   IconButton,
   Menu,
   NavTab,
@@ -31,7 +32,7 @@ import {
 import { BrokerBrand } from "../components/broker-brand";
 import { credentialNeedsAttention } from "../lib/credentials";
 import { identityDisplayName } from "../lib/helpers";
-import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, usePolicyStatus } from "../data/queries";
+import { useConfigStatus, useConsoleData, useOwnAccessKeysNav, useOwnAccountDetails, usePolicyStatus } from "../data/queries";
 import { useAuthActions } from "../mutations/auth";
 import { useActiveRoute, useSelfSubject } from "./active-route";
 import { usePalette } from "./palette";
@@ -51,6 +52,10 @@ const NARROW = "(max-width: 900px)";
  */
 export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode; drawer?: ReactNode; children: ReactNode }) {
   const nav = usePortalNav();
+  const { session } = useSession();
+  const admin = !nav.locked && canWriteAdmin(session);
+  const directory = useConfigStatus(admin).data?.microsoftDirectory;
+  const { notice, systemAttention } = useOwnAccountDetails(!nav.locked);
   return (
     <AppShell
       topBar={<PortalTopBar nav={nav} />}
@@ -62,6 +67,26 @@ export function PortalPage({ sidebar, drawer, children }: { sidebar?: ReactNode;
       narrowBar={<PortalNarrowBar nav={nav} />}
       narrowNav={<PortalNarrowNav nav={nav} />}
     >
+      {!nav.locked && systemAttention ? (
+        <Banner tone="warning"><strong>This system needs attention.</strong>{" "}Please report it to an operator with audit access.</Banner>
+      ) : null}
+      {admin && directory?.enabled && directory.failingMappings > 0 ? (
+        <Banner tone="warning" title="Microsoft directory refresh failed">
+          {directory.failingMappings} {directory.failingMappings === 1 ? "group link needs" : "group links need"} attention. See the Microsoft mappings tab on the affected groups.
+        </Banner>
+      ) : null}
+      {notice ? (
+        <Banner tone="warning" title="Your account username changed">
+          {notice.currentName
+            ? <>Your username changed from <strong>{notice.previousName}</strong> to <strong>{notice.currentName}</strong>. </>
+            : <>Your previous username was <strong>{notice.previousName}</strong>. You currently have no username. </>}
+          {notice.endedKeys} {notice.endedKeys === 1 ? "access key no longer works." : "access keys no longer work."}{" "}
+          {notice.currentName
+            ? "Revoke the affected keys and create replacements."
+            : "Revoke the affected keys and contact an administrator for a username before creating replacements."}{" "}
+          This notice clears when all affected keys have been revoked or have expired.
+        </Banner>
+      ) : null}
       {children}
     </AppShell>
   );

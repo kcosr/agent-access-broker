@@ -1,3 +1,4 @@
+import { DirectoryPicker } from "./directory-picker";
 import { AGENT_TOKEN_ISSUANCE_LABELS, agentTokenIssuanceDescription, issuanceSettingBlocker } from "../../lib/token-issuance-policy";
 import { AdminForm, AdminButton } from "../../components/admin-access";
 import { canWriteAdmin, ROLE_LABELS } from "../../lib/capabilities";
@@ -8,21 +9,22 @@ import { useModal } from "../../app/modal";
 import type { AccessKeyType, PrincipalAccessKeyTypes, PrincipalRecord, PrincipalRole } from "../../types";
 import { AccountUsernameSection, UsernameChangeNotice, type UsernameNotice } from "./account-username";
 import { PrincipalAccessKeyTypeTable } from "./access-key-type-settings";
-import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary, usernameSectionShown } from "../../lib/access-keys";
+import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, usernameChangeSummary, usernameSectionShown } from "../../lib/access-keys";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { useAccessDraft } from "./use-access-draft";
 import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
 // User page › Overview: profile, status and role, sign-in methods, identity token.
-import { LOCAL_SIGN_IN_EXPLANATION, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
+import { localSignInExplanation, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
 import { useEffect, useState } from "react";
 import type { LoginMethodRecord, PrincipalDetail } from "../../types";
-import { errorMessage, identityDisplayName, microsoftLoginControl } from "../../lib/helpers";
+import { errorMessage, microsoftLoginControl } from "../../lib/helpers";
 import { microsoftRenewalStatus } from "../../lib/microsoft-membership";
 import {
   Badge,
   Button,
   Checkbox,
   ErrorState,
+  Field,
   IconButton,
   Input,
   Modal,
@@ -62,12 +64,10 @@ export function PrincipalOverview({
   // A refused save may name a type a reload elsewhere removed: reading the list again shows it for removal.
   const refreshTypes = () => void types.refetch();
   const [notice, setNotice] = useState<UsernameNotice>(null);
-  // The email warning and its result read the account's own username, whatever the type list does.
-  const username = principal.kind === "user" ? principal.accountUsername ?? null : null;
   const usernameShown = usernameSectionShown(principal);
   return (
     <SettingsPage>
-      <ProfileSection principal={principal} username={username} notice={notice} onUsernameChange={setNotice} />
+      <ProfileSection principal={principal} notice={notice} onUsernameChange={setNotice} />
       {usernameShown ? <AccountUsernameSection key={`username:${principal.principalId}`} principal={principal} notice={notice} setNotice={setNotice} /> : null}
       {types.isError && principal.kind !== "system" ? (
         <SettingsSection title="Access key types">
@@ -88,7 +88,7 @@ export function PrincipalOverview({
         <>
           <RoleSection key={principal.principalId} principal={principal} keyTypes={principal.kind === "user" ? keyTypes : []} refreshTypes={refreshTypes} />
           {principal.role === "service_policy_manager" ? <ManagedServicesSection principal={principal} /> : null}
-          <SignInSection principal={principal} loginMethods={loginMethods} groupWritesEnabled={groupWritesEnabled} />
+          <SignInSection principal={principal} loginMethods={loginMethods} groupWritesEnabled={groupWritesEnabled} notice={notice} onUsernameChange={setNotice} />
           {principal.kind === "user" ? (
             <>
               <IdentityAccessSection key={`access:${principal.principalId}`} principalId={principal.principalId} principalActive={principal.status === "active"} />
@@ -102,9 +102,8 @@ export function PrincipalOverview({
   );
 }
 
-function ProfileSection({ principal, username, notice, onUsernameChange }: { principal: PrincipalDetail; username: PrincipalDetail["accountUsername"]; notice: UsernameNotice; onUsernameChange: (notice: UsernameNotice) => void }) {
+function ProfileSection({ principal, notice, onUsernameChange }: { principal: PrincipalDetail; notice: UsernameNotice; onUsernameChange: (notice: UsernameNotice) => void }) {
   const principals = usePrincipalActions();
-  const { confirm } = useModal();
   const [displayName, setDisplayName] = useState(principal.displayName ?? "");
   const [email, setEmail] = useState(principal.email ?? "");
   const [pending, setPending] = useState(false);
@@ -113,53 +112,46 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
     setDisplayName(principal.displayName ?? "");
     setEmail(principal.email ?? "");
   }, [principal.principalId, principal.displayName, principal.email]);
-  const dirty = displayName !== (principal.displayName ?? "") || email !== (principal.email ?? "");
+  const directoryEnabled = useConfigStatus().data?.microsoftDirectory?.enabled === true;
+  const directoryName = directoryEnabled && principal.signInMethods.microsoft !== "absent";
+  const directoryEmail = directoryName || (directoryEnabled && Boolean(principal.microsoftEnrollment));
+  let nameHelp: string | undefined;
+  if (principal.kind === "user") {
+    if (!directoryEnabled) nameHelp = "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits.";
+    else if (directoryName) nameHelp = "Microsoft directory refresh updates this name.";
+    else nameHelp = "Once this account is linked to Microsoft, the directory refresh keeps its name and email up to date.";
+  }
+  const dirty = (!directoryName && displayName !== (principal.displayName ?? "")) ||
+    (!directoryEmail && email !== (principal.email ?? ""));
   return (
     <SettingsSection title="Profile">
       <AdminForm
         onSubmit={async (event) => {
           event.preventDefault();
           if (pending || !dirty) return;
-          const save = async () => {
-            setPending(true);
-            setError(null);
-            try {
-              const saved = await principals.patch(principal.principalId, { displayName: displayName || null, email: email || null });
-              // Every save replaces the notice: what the server says this save did to the
-              // username when a name was involved, and no notice when there is nothing to report.
-              const change = saved.accountUsernameChange;
-              onUsernameChange(change && (change.before || change.after) ? { principalId: principal.principalId, source: "profile", ...usernameChangeSummary(change) } : null);
-            } catch (failure) {
-              setError(errorMessage(failure));
-              throw failure;
-            } finally {
-              setPending(false);
-            }
-          };
-          // A username that follows the email may change with it: say so before saving.
-          // Only a held name or live keys can be ended; the account's own username data says which.
-          if (username?.mode === "from_email" && (username.name || username.liveKeys > 0) && email !== (principal.email ?? "")) {
-            const who = identityDisplayName(principal.displayName) || principal.principalId;
-            const held = username.name?.accountUsername;
-            confirm({
-              title: "Change the email?",
-              body: emailChangeWarning(who, held, email, username.liveKeys),
-              confirmLabel: "Save email",
-              onConfirm: save
-            });
-            return;
+          setPending(true);
+          setError(null);
+          try {
+            const saved = await principals.patch(principal.principalId, { ...(directoryName ? {} : { displayName: displayName || null }), ...(directoryEmail ? {} : { email: email || null }) });
+            const change = saved.accountUsernameChange;
+            onUsernameChange(change && (change.before || change.after) ? { principalId: principal.principalId, source: "profile", ...usernameChangeSummary(change) } : null);
+          } catch (failure) {
+            setError(errorMessage(failure));
+          } finally {
+            setPending(false);
           }
-          await save().catch(() => undefined);
         }}
       >
         <SettingsRow label="Principal ID" help="The stable identifier; it cannot change.">
           <span className="wb-num">{principal.principalId}</span>
         </SettingsRow>
-        <SettingsRow label="Display name" help={principal.kind === "user" ? "Successful Microsoft sign-in refreshes this name from Microsoft and may replace administrator edits." : undefined}>
-          <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />
+        <SettingsRow label="Display name" help={nameHelp}>
+          {directoryName ? <span className="break-words">{principal.displayName || "—"}</span> :
+            <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className="flex-1" />}
         </SettingsRow>
-        <SettingsRow label="Email" help={principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
-          <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />
+        <SettingsRow label="Email" help={directoryEmail ? "Microsoft manages this account’s email." : principal.microsoftEnrollment ? "Profile email is separate from the pending Microsoft match email. Editing this field does not change enrollment." : undefined}>
+          {directoryEmail ? <span className="break-words">{principal.email || "—"}</span> :
+            <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} className="flex-1" />}
         </SettingsRow>
         <SettingsRow label="History">
           <KeyValue
@@ -171,11 +163,11 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
         </SettingsRow>
         <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="profile" onDismiss={() => onUsernameChange(null)} />
         <FormError error={error} />
-        <div className="wb-settings-actions">
+        {!directoryName || !directoryEmail ? <div className="wb-settings-actions">
           <AdminButton type="submit" variant="primary" disabled={!dirty} pending={pending}>
             Save profile
           </AdminButton>
-        </div>
+        </div> : null}
       </AdminForm>
     </SettingsSection>
   );
@@ -364,7 +356,13 @@ function ManagedServicesSection({ principal }: { principal: PrincipalDetail }) {
   </SettingsSection>;
 }
 
-function SignInSection({ principal, loginMethods, groupWritesEnabled }: { principal: PrincipalDetail; loginMethods: LoginMethodRecord[]; groupWritesEnabled: boolean }) {
+function SignInSection({ principal, loginMethods, groupWritesEnabled, notice, onUsernameChange }: {
+  principal: PrincipalDetail;
+  loginMethods: LoginMethodRecord[];
+  groupWritesEnabled: boolean;
+  notice: UsernameNotice;
+  onUsernameChange: (notice: UsernameNotice) => void;
+}) {
   const { session } = useSession();
   const principals = usePrincipalActions();
   const runner = useActionRunner();
@@ -373,7 +371,8 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   const microsoft = loginMethods.find((method) => method.method === "oidc" && method.oidc?.provider === "microsoft");
   const enrollment = principal.microsoftEnrollment;
   const control = microsoftLoginControl(microsoft?.status, Boolean(session.loginOptions?.microsoft?.enabled));
-  const renewal = microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
+  const directoryOn = useConfigStatus().data?.microsoftDirectory?.enabled;
+  const renewal = directoryOn ? null : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal, microsoft?.oidc?.groupsReceived);
   const [objectId, setObjectId] = useState("");
   const [confirmId, setConfirmId] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
@@ -391,7 +390,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
     setAcknowledged(false);
     setLinkError(null);
   }
-  useEffect(() => { selectIdentity(""); }, [principal.principalId]);
+  useEffect(() => { selectIdentity(""); }, [principal.principalId, directoryOn]);
   const canLink = !linking && !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
   return (
     <SettingsSection title="Sign-in methods" description="Enrollment is separate from user status and broker-wide sign-in availability.">
@@ -422,7 +421,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             </>
           }
         >
-          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password is generated and must be changed at first local sign-in.</p>
+          <p className="pt-prose">{localSignInExplanation(directoryOn)} A fresh temporary password is generated and must be changed at first local sign-in.</p>
           <Checkbox label={LOCAL_SIGN_IN_ACKNOWLEDGMENT} checked={enableAcknowledged} onChange={(event) => setEnableAcknowledged(event.target.checked)} disabled={enablePending} />
           <FormError error={enableError} />
         </Modal>
@@ -441,7 +440,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
           )
         }
       >
-        <Badge tone={localPassword?.status === "active" ? "success" : "neutral"}>{localPassword ? localPassword.status : "not configured"}</Badge>
+        <Badge tone={localPassword?.status === "active" ? "success" : "neutral"}>{localPassword ? localPassword.status.charAt(0).toUpperCase() + localPassword.status.slice(1) : "Not configured"}</Badge>
         {localPassword?.locked && localPassword.lockedUntil ? (
           <span className="wb-small">
             Some sources locked until <Time value={localPassword.lockedUntil} format="datetime" />
@@ -457,36 +456,30 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
       </SettingsRow>
       <SettingsRow label="Microsoft" group alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>{enrollment ? "Awaiting first Microsoft sign-in" : microsoft?.status ?? "not linked"}</Badge>
-            {microsoft?.oidc ? (
-              <>
-                <span className="wb-small">
-                  tenant <span className="wb-num">{microsoft.oidc.tenantId}</span>
+          <div className="pt-microsoft-method">
+            <div className="grid justify-items-start gap-1">
+              {principal.microsoftBlockedAt && microsoft ? <Badge tone="danger">Blocked</Badge> :
+                <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>
+                  {enrollment ? "Awaiting first Microsoft sign-in" : microsoft ? microsoft.status.charAt(0).toUpperCase() + microsoft.status.slice(1) : "Not linked"}
+                </Badge>}
+              {microsoft?.oidc && <div className="grid gap-1 wb-small">
+                <span>Tenant <span className="wb-num">{microsoft.oidc.tenantId}</span></span>
+                <span>Object ID <span className="wb-num">{microsoft.oidc.userObjectId}</span>{" "}
+                  <IconButton size="sm" icon="copy" label="Copy Microsoft user Object ID"
+                    onClick={() => void navigator.clipboard.writeText(microsoft.oidc!.userObjectId).then(() => toast("Object ID copied"))} />
                 </span>
-                <span className="wb-small">
-                  object <span className="wb-num">{microsoft.oidc.userObjectId}</span>
-                </span>
-                <IconButton
-                  size="sm"
-                  icon="copy"
-                  label="Copy Microsoft user Object ID"
-                  onClick={() => void navigator.clipboard.writeText(microsoft.oidc!.userObjectId).then(() => toast("Object ID copied"))}
-                />
-              </>
-            ) : null}
-            {control === "unlink" ? (
-              <>
-                <span className="wb-spacer" />
-                <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => principals.confirmUnlinkMicrosoft(principal.principalId)}>
-                  Unlink Microsoft login
-                </AdminButton>
-              </>
-            ) : null}
+              </div>}
+            </div>
+            {control === "unlink" && (
+              <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => principals.confirmUnlinkMicrosoft(principal.principalId)}>
+                Unlink Microsoft sign-in
+              </AdminButton>
+            )}
           </div>
           {renewal ? <StateCell label={renewal.text} tone={renewal.tone} /> : null}
+          <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="microsoft" onDismiss={() => onUsernameChange(null)} />
           {!microsoft && principal.kind === "user" ? <MicrosoftEnrollmentControls principal={principal} /> : null}
-          {control === "link" && !enrollment ? (
+          {control === "link" && !enrollment && (!directoryOn || canWriteAdmin(session)) ? (
             <AdminForm
               className="wb-form-stack"
               onSubmit={async (event) => {
@@ -495,7 +488,8 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 setLinking(true);
                 setLinkError(null);
                 try {
-                  await principals.linkMicrosoft(principal.principalId, objectId.trim());
+                  const { accountUsernameChange } = await principals.linkMicrosoft(principal.principalId, objectId.trim());
+                  onUsernameChange(accountUsernameChange ? { principalId: principal.principalId, source: "microsoft", ...usernameChangeSummary(accountUsernameChange) } : null);
                   selectIdentity("");
                 } catch (failure) {
                   setLinkError(errorMessage(failure));
@@ -504,13 +498,21 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 }
               }}
             >
-              {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
+              {directoryOn ? <p className="pt-prose">
+                Linking updates the profile from Microsoft and keeps any existing username.
+                If Microsoft reports this account disabled or deleted, Broker blocks all sign-in, including local passwords,
+                and ends browser sessions and provider OAuth connections.
+              </p> : localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
-                <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => selectIdentity(event.target.value)} disabled={!groupWritesEnabled || linking} />
-                <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
+                <Field label={directoryOn ? "Microsoft user" : "Microsoft User Object ID"}>
+                  {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={selectIdentity} disabled={!groupWritesEnabled || linking} /> : <Input mono placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => selectIdentity(event.target.value)} disabled={!groupWritesEnabled || linking} />}
+                </Field>
+                <Field label="Confirm Principal ID">
+                  <Input mono className="pt-confirm-principal-id" placeholder="Type the principal ID" value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
+                </Field>
               </div>
               <Checkbox
-                label={<>I understand this Microsoft account will be able to authenticate as {principal.principalId}.</>}
+                label={<>Allow this Microsoft account to sign in as {principal.principalId}.</>}
                 checked={acknowledged}
                 onChange={(event) => setAcknowledged(event.target.checked)}
                 disabled={!groupWritesEnabled}
@@ -518,7 +520,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
               <FormError error={linkError} />
               <div>
                 <AdminButton type="submit" disabled={!canLink} pending={linking}>
-                  Link Microsoft login
+                  Link Microsoft sign-in
                 </AdminButton>
               </div>
             </AdminForm>

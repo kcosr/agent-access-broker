@@ -359,10 +359,9 @@ pub(super) fn write_group_setting(
 /// What `principal_id` may hold now, one decision for every configured
 /// access key type. The account's `deny` means no and its `allow` means yes;
 /// an access key type in neither is allowed when at least one active managed
-/// group the account belongs to by current local membership allows it.
-/// Membership that comes only from Microsoft group evidence contributes
-/// nothing, and neither does a disabled group.
+/// group the account belongs to under the key membership rule allows it.
 pub(super) fn policy_at_conn(
+    directory_on: bool,
     conn: &Connection,
     configured: &AccessKeyTypes,
     principal_id: &str,
@@ -370,18 +369,15 @@ pub(super) fn policy_at_conn(
     let setting = principal_setting(conn, principal_id)?;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut statement = conn
-        .prepare(
-            "SELECT e.access_key_type, g.group_id
-             FROM principal_groups pg
-             JOIN groups g ON g.group_id = pg.group_id
-             JOIN group_access_key_types e ON e.group_id = g.group_id
-             WHERE pg.principal_id = ?1 AND g.status = 'active'
-             ORDER BY e.access_key_type, g.group_id",
-        )
+        .prepare(&format!(
+            "SELECT e.access_key_type, e.group_id FROM group_access_key_types e
+         JOIN ({}) held USING(group_id) ORDER BY e.access_key_type, e.group_id",
+            super::key_groups_sql(directory_on)
+        ))
         .map_err(sql_unavailable)?;
     let rows: Vec<(String, String)> = collect_rows(
         statement
-            .query_map([principal_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map(rusqlite::named_params! {":principal":principal_id, ":now":normalized_now_string(), ":directory_on":directory_on}, |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(sql_unavailable)?,
     )?;
     for (access_key_type, group_id) in rows {
@@ -465,7 +461,7 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         principal_by_id_without_groups(&tx, principal_id)?;
-        let policy = policy_at_conn(&tx, configured, principal_id)?;
+        let policy = policy_at_conn(self.microsoft_directory, &tx, configured, principal_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(policy)
     }

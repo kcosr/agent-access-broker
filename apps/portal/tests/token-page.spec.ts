@@ -795,9 +795,9 @@ test("read-only issuers keep Follow current grants and issue an explicit durable
   await expect(editor(page).getByRole("button", { name: "Follow current grants", exact: true })).toBeEnabled();
   await editor(page).getByRole("textbox", { name: "Name", exact: true }).fill("future-reads");
   await issueButton(page).click();
-  expect(model.issued[0].body).toEqual({ name: "future-reads", ttl: "1h", readOnly: true, allowedExecutionContexts: ["internal", "external"] });
   const reveal = page.getByRole("dialog", { name: "Token created", exact: true });
   await expect(reveal.getByText("Read-only", { exact: true })).toBeVisible();
+  expect(model.issued[0].body).toEqual({ name: "future-reads", ttl: "1h", readOnly: true, allowedExecutionContexts: ["internal", "external"] });
   await expect(reveal.getByText("Write-capable", { exact: true })).toHaveCount(0);
 });
 
@@ -1018,6 +1018,7 @@ test("a newly permitted context stays unchecked and a stale selection needs expl
   await editor(page).getByRole("checkbox", { name: "external", exact: true }).click();
   await expect(editor(page).getByRole("checkbox", { name: "external", exact: true })).toHaveCount(0);
   await issueButton(page).click();
+  await expect.poll(() => model.issued.length).toBe(1);
   expect(model.issued[0].body).toEqual({ name: "preserved-name", ttl: "8h", readOnly: false, allowedExecutionContexts: ["internal"] });
 });
 
@@ -1054,6 +1055,7 @@ for (const first of ["session", "options"] as const) {
       await expect(contexts.getByRole("checkbox")).toHaveCount(0);
       await expect(readOnlyCheckbox(page)).toHaveCount(0);
       await issueButton(page).click();
+      await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
       expect(model.issued[0].body).toMatchObject({ readOnly: true, allowedExecutionContexts: ["external"] });
       expect(model.errors).toEqual([]);
     } finally { releaseSession(); releaseOptions(); }
@@ -1069,6 +1071,7 @@ for (const invalid of [undefined, { mode: "write_capable", source: "user", group
     await expect(editor(page)).toContainText("Owner issuance policy unavailable");
     await readOnlyCheckbox(page).uncheck();
     await issueButton(page).click();
+    await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
     expect(model.issued[0].body).toMatchObject({ readOnly: false, allowedExecutionContexts: ["internal", "external"] });
   });
 }
@@ -1081,6 +1084,7 @@ test("a service-prefilled personal draft selects reads only in its eligible cont
   await expect(service(page, "Jira").getByLabel("issue.internal", { exact: true })).toHaveCount(0);
   await expect(service(page, "Jira").getByLabel("issue.view", { exact: true })).toBeChecked();
   await issueButton(page).click();
+  await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toBeVisible();
   expect(model.issued[0].body).toMatchObject({ allowedExecutionContexts: ["external"], serviceRestrictions: { jira: { actions: ["comment.view", "issue.view"] } } });
 });
 

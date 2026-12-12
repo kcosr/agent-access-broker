@@ -1032,7 +1032,7 @@
           <h4>Usernames</h4>
           <ul class="list">
             <li><b>Stored and unique.</b> A person is known at a resolving service by the username stored on their account, a service account by its principal ID. Both share one namespace, and the first holder keeps a name.</li>
-            <li><b>From email or set by hand.</b> By default the name is the profile email's local part when its domain is listed in configuration; an administrator can set it by hand instead. Reserved names are never given; names services already use need an administrator's confirmation.</li>
+            <li><b>From email or set by hand.</b> The Broker can derive an initial username from a listed email domain. Later email changes preserve that assignment. An administrator can rename it explicitly. Reserved names are never given; names services already use need an administrator's confirmation.</li>
             <li><b>Incarnation.</b> Every allocation of a name has an incarnation. A key resolves only under the one it was issued under, so a change of name ends the owner's earlier keys.</li>
           </ul>
         </div>

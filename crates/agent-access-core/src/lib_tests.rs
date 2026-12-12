@@ -547,6 +547,37 @@ fn reason_codes_have_expected_statuses() {
         );
     }
     let oidc_codes = [
+        (
+            ReasonCode::DirectoryUnavailable,
+            "directory_unavailable",
+            503,
+        ),
+        (
+            ReasonCode::DirectoryObjectNotFound,
+            "directory_object_not_found",
+            404,
+        ),
+        (
+            ReasonCode::DirectoryNotSecurityGroup,
+            "directory_not_security_group",
+            400,
+        ),
+        (ReasonCode::DirectoryTooLarge, "directory_too_large", 400),
+        (
+            ReasonCode::MicrosoftObjectIdRequired,
+            "microsoft_object_id_required",
+            400,
+        ),
+        (
+            ReasonCode::GroupMembershipManagedByMicrosoft,
+            "group_membership_managed_by_microsoft",
+            409,
+        ),
+        (
+            ReasonCode::PrincipalBlockedByMicrosoft,
+            "principal_blocked_by_microsoft",
+            409,
+        ),
         (ReasonCode::OidcUnavailable, "oidc_unavailable", 503),
         (ReasonCode::OidcFlowInvalid, "oidc_flow_invalid", 400),
         (ReasonCode::OidcFlowExpired, "oidc_flow_expired", 400),
@@ -1605,7 +1636,7 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
             "active": true,
             "subject": {"kind": kind, "id": "s".repeat(256)},
             "usernameIncarnation": "n".repeat(64),
-            "groups": vec!["g".repeat(128); 64],
+            "groups": vec!["g".repeat(128); 256],
             "types": (0..16)
                 .map(|index| serde_json::json!({
                     "name": format!("{}{index:02}", "t".repeat(62)),
@@ -1626,7 +1657,7 @@ fn the_largest_resolution_answer_the_limits_admit_fits() {
     assert!(written > largest("user", "administrator", Some(TIME), Some(TIME)));
     assert!(written > largest("user", "portal", Some(TIME), Some(TIME)));
     assert_eq!(largest_access_key_resolution_answer_bytes(), written);
-    assert_eq!(written, 10_804);
+    assert_eq!(written, 35_956);
     assert!(written <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
     // Both permitted null-expiry forms are smaller than the finite bound.
     assert!(largest("service_account", "administrator", None, Some(TIME)) < written);
@@ -2436,6 +2467,38 @@ fn microsoft_oidc_accepts_the_strict_single_provider_configuration() {
 }
 
 #[test]
+fn microsoft_directory_config_checks_prerequisite_and_interval() {
+    let mut config = microsoft_oidc_broker();
+    for interval in ["5m", "1h", "24h"] {
+        config
+            .browser_auth
+            .oidc
+            .microsoft
+            .directory_refresh_interval = interval.to_owned();
+        validate_broker_config(&config).unwrap();
+    }
+    for interval in ["299s", "86401s", "never"] {
+        config
+            .browser_auth
+            .oidc
+            .microsoft
+            .directory_refresh_interval = interval.to_owned();
+        assert!(
+            validation_errors(validate_broker_config(&config))
+                .iter()
+                .any(|message| message.contains("directory_refresh_interval"))
+        );
+    }
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    config.browser_auth.oidc.microsoft.enabled = false;
+    assert!(
+        validation_errors(validate_broker_config(&config))
+            .iter()
+            .any(|message| message.contains("directory_enabled requires"))
+    );
+}
+
+#[test]
 fn microsoft_oidc_requires_managed_browser_auth_backing() {
     let mut config = microsoft_oidc_broker();
     config.browser_auth.enabled = false;
@@ -2613,6 +2676,18 @@ fn microsoft_oidc_requires_https_except_loopback_development_and_test() {
 }
 
 #[test]
+fn microsoft_directory_enabled_requires_microsoft_sign_in() {
+    let mut config = microsoft_oidc_broker();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    assert!(validate_broker_config(&config).is_ok());
+    config.browser_auth.oidc.microsoft.enabled = false;
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in",
+    );
+}
+
+#[test]
 fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
     let mut config = sample_broker();
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {
@@ -2625,6 +2700,8 @@ fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
         max_pending_flows: 0,
         jit_provisioning: true,
         external_membership_ttl: "invalid".to_string(),
+        directory_enabled: false,
+        directory_refresh_interval: "1h".to_owned(),
         membership_renewal: false,
     };
     validate_broker_config(&config).unwrap();

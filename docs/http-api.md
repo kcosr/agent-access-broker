@@ -374,6 +374,7 @@ configured allowances remain available even though ordinary discovery omits them
   "principal": "alice",
   "groups": ["agent-users"],
   "authenticated": true,
+  "systemAttention": false,
   "serviceLimits": [
     {"service": "jira", "requests": 20, "windowSeconds": 60}
   ]
@@ -385,12 +386,26 @@ It is returned for every caller that can use `/v1/me`, including browser
 sessions and anonymous callers, under both identity authorities, and `/v1/me`
 is not counted as an invocation.
 
+Every authenticated `/v1/me` response includes the boolean `systemAttention`.
+A true value means the system needs an operator’s attention. Anonymous responses omit it. A person who must change their
+password sees the notice after doing so, because `/v1/me` returns
+`403 password_change_required` until then.
+
+`accountUsernameNotice` is null unless the caller has a recorded released username
+and unrevoked, unexpired personal keys from an older username allocation. The
+notice gives `previousName`, `currentName` (null if no name is held) and `endedKeys`.
+`previousName` is the most recently recorded release. `endedKeys` counts
+unrevoked, unexpired personal keys from **all** earlier username allocations.
+Application-origin keys are excluded. Names released before migration 045 were never recorded.
+
 When the caller's principal has a Microsoft login method, the response also
 carries `microsoftMembership`: `validUntil`, when the method's current
 Microsoft group evidence expires (`null` when it has none), and `renewal`, its
 [renewal status](#microsoft-membership-renewal) or `null` when the method has no
-renewal record. `/v1/me` itself passes renewal admission, so after expired
-evidence it reports the window of the renewal it waited for:
+renewal record. `groupsReceived` is true for a complete list, false after
+overage, and null before any evidence. `directory` is true while directory
+integration is on. Only when it is false does `/v1/me` wait for renewal of
+expired evidence and report the renewed window. This example shows integration off.
 
 ```json
 {
@@ -398,7 +413,11 @@ evidence it reports the window of the renewal it waited for:
   "groups": ["agent-users"],
   "authenticated": true,
   "serviceLimits": [],
+  "systemAttention": false,
+  "accountUsernameNotice": null,
   "microsoftMembership": {
+    "groupsReceived": true,
+    "directory": false,
     "validUntil": "2026-10-21T18:00:00Z",
     "renewal": {
       "state": "active",
@@ -722,12 +741,77 @@ runtime action catalog. The callback does not use the ordinary same-origin CSRF
 header; the single-use state and browser-binding cookie protect that
 cross-origin navigation.
 
-Microsoft group claims are consumed only from a validated ID token, from a
-sign-in or a [membership renewal](#microsoft-membership-renewal). The
-broker never follows distributed-claim URLs and never calls Microsoft Graph.
-An explicit group overage marker, a claim with more than 200 group entries, or a
-malformed group claim returns `oidc_group_claims_incomplete`; it is not
-interpreted as an empty group set. An absent groups claim with no overage marker
+With directory integration off, Broker consumes group claims only from the
+validated ID token of a sign-in or [membership renewal](#microsoft-membership-renewal).
+With integration on, Graph decides linked-group membership and Broker ignores
+token group claims. Broker never follows distributed-claim URLs.
+The Microsoft directory feature registers three administrator-only, audited reads and one administrator-only refresh action.
+Enable the routes with `[browser_auth.oidc.microsoft].directory_enabled`.
+The caller catalog, OpenAPI and send schema omit the routes while it is disabled.
+
+With directory integration on, `POST /v1/admin/principals` accepts
+`microsoftUserObjectId` and account settings. Omit `principalId`, `displayName`,
+`email`, `externalSubject` and `microsoftEnrollment`. The result includes the
+generated principal ID and `microsoftBlockedAt`. A disabled Microsoft user is
+created blocked, with the timestamp of that block.
+`PUT /v1/admin/principals/{principal}/login-methods/oidc/microsoft` takes
+`userObjectId` and returns the method with `accountUsernameChange`. Both requests
+verify the user before writing. Repeating a link to the same active Microsoft
+identity returns 200 without reading Graph or changing the account. A conflict
+names the owner in `target.conflict.principal`.
+A sign-in that needs a person read, an add or a link returns
+`directory_unavailable` if Microsoft cannot be reached, the read times out,
+or all four person reads are in use. The busy failure audit includes
+`userObjectId` and `directoryRead: "busy"`. Graph read failures also include
+the validated ID. If the person matched mappings that were eligible when the
+read began and none still qualifies at the write, Broker returns
+`directory_unavailable` so the caller can retry. If some eligible matches
+survive, Broker applies those memberships.
+A failed read, missing person or retry response saves nothing. Cancel a pending email enrollment
+before linking its principal. Creating or editing an email reservation returns
+`microsoft_object_id_required` while this feature is on.
+
+| GET route | Result |
+| --- | --- |
+| `/v1/admin/directory/microsoft/users?q=…` | Up to 20 results with `objectId`, `displayName`, `mail`, `userPrincipalName`, `accountEnabled` and `linkedPrincipalId`. The boolean `accountEnabled` reflects Microsoft’s status at search time. An email reservation in the configured tenant counts as linked. |
+| `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. Text search omits groups that Microsoft reports as non-security groups. A response from Microsoft with more than 20 rows fails the search before filtering. |
+| `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and `principalId`. The preview uses the linked object ID first, then a pending reservation for the same email in the configured tenant. Unmatched members have a null `principalId`. |
+
+`POST /v1/admin/groups/{group}/directory-refresh` accepts no body. It returns
+HTTP 200 and an array of all the group's mappings, including their status,
+`directoryName`, `directoryRefreshedAt` and `directoryError`. Only active
+mappings are read. One preflight audit records the number read, the number
+failed, and the first ten failures. Each changed mapping separately records
+counts and up to 20 principal IDs added and 20 removed.
+
+Group list, detail, create and update responses include `linked`,
+`localMemberCount` and `failingMappingCount`. If the post-write read fails or
+the row disappears, group and mapping writes return the committed record with
+directory fields absent or null. With the switch on, either manual membership
+PUT and enabling auto-enrollment on a linked group return HTTP 409
+`group_membership_managed_by_microsoft`. A group create may include
+`externalGroupId` to create the group and verified mapping together. With the
+switch on, combining it with `autoEnrollNewMicrosoftUsers: true` returns HTTP
+409 `group_membership_managed_by_microsoft`.
+
+The administrator principal list, detail and create responses include `microsoftBlockedAt`, a timestamp
+or null. For a blocked account, the detail response also includes the boolean
+`microsoftLiftsDisable`. When true, lifting the Microsoft block restores the account.
+A PATCH with `{"status":"disabled"}` sets this flag to false and leaves the block in
+place, so the account stays disabled even after Microsoft restores access.
+While directory integration is enabled, a profile PATCH returns
+`input_invalid` for a linked account’s display name or email or a pending
+account’s email. Enabling a blocked account returns HTTP 409
+`principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of active mappings reporting a directory error in `microsoftDirectory.failingMappings`.
+
+Searches accept 2–100 characters. A GUID identifies one object exactly. Successful
+searches and member reads write one audit record without the query or any results.
+A malformed page or missing enabled state fails the complete read.
+
+With directory integration off and an explicit group overage marker, an existing or matching email-prepared
+account signs in without Microsoft groups. A usable renewal credential permits retry. JIT returns
+`oidc_group_claims_incomplete`. In this mode malformed group claims, including
+lists with more than 200 entries, return that error for every account. An absent groups claim with no overage marker
 is a valid, authoritative empty set.
 For an already-bound or matching email-prepared principal, a complete empty or
 unmapped set still permits login and removes prior Microsoft-derived
@@ -738,15 +822,23 @@ For an unknown subject, a matching pending tenant/email enrollment binds and
 consumes the reservation on the existing principal without JIT or mapped-group
 admission. A disabled pending owner refuses login. Missing, unusable or unmatched
 token email leaves pending accounts unchanged. An unmatched subject can be
-JIT-created only when JIT is enabled and at least one claimed Microsoft group has
-an active binding to an active broker group.
+JIT-created only when JIT is enabled and at least one Microsoft group has an
+eligible active mapping to an active Broker group. With integration off the group
+comes from the token. With integration on it comes from the one-person directory
+read. All token group fields are ignored in directory mode.
 
-Every successful Microsoft sign-in refreshes the display name from sanitized
+With directory integration off, every successful Microsoft sign-in refreshes the display name from sanitized
 `name`, `preferred_username`, then token `email`; no usable value leaves it
-unchanged. Profile email is never refreshed. When the durable initial-assignment
+unchanged. A usable token email updates the profile and synchronizes a username
+in `from_email` mode. The login audit includes `emailUpdated` and the username
+change details in `accountUsername` when applicable. With integration on, an
+existing linked account's sign-in leaves its name and email alone. The timer,
+and the directory read when creating or first linking an account, supply its
+profile. When the durable initial-assignment
 marker is false, login inserts missing memberships in active groups with
 `autoEnrollNewMicrosoftUsers = true` and sets the marker true, even for zero
-groups. This covers prepared, Object-ID-linked and JIT principals created after
+groups. With integration on, groups with a Microsoft mapping are excluded from
+auto-enrollment. This covers prepared, Object-ID-linked and JIT principals created after
 migration `036_microsoft_enrollments`; all pre-existing principals are marked
 processed at migration without backfill. Existing memberships retain their attribution.
 Later sign-ins, unlink/relink and replacement enrollment never restore removed
@@ -1306,6 +1398,10 @@ Admin management (also on the public listener):
 | `GET` `PATCH` | `/v1/admin/groups/{group}` |
 | `GET` | `/v1/admin/groups/{group}/members` |
 | `PUT` `DELETE` | `/v1/admin/groups/{group}/members/{principal}` |
+| `GET` | `/v1/admin/directory/microsoft/users?q=…` |
+| `GET` | `/v1/admin/directory/microsoft/groups?q=…` |
+| `GET` | `/v1/admin/directory/microsoft/groups/{object_id}/members` |
+| `POST` | `/v1/admin/groups/{group}/directory-refresh` (directory integration) |
 | `GET` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `POST` | `/v1/admin/groups/{group}/external-group-bindings` |
 | `PATCH` | `/v1/admin/groups/{group}/external-group-bindings/{binding}` |
@@ -1604,16 +1700,24 @@ Microsoft mapping and established-method operations are:
 
 - `GET /v1/admin/groups/{group}/external-group-bindings` returns the group's
   bindings as an array. Each record contains `bindingId`, `externalGroupId`,
-  `groupId`, `status`, and create/update actor and timestamp fields.
+  `groupId`, `status`, create/update actor and timestamp fields, and
+  `directoryName`, `directoryRefreshedAt`, and `directoryError` (nullable).
 - `POST /v1/admin/groups/{group}/external-group-bindings` accepts exactly
   `{"externalGroupId":"<Microsoft-group-object-UUID>"}` and returns the new
   binding record. The broker group must already exist. An external group Object
   ID can have only one binding, while several external groups may target the
-  same broker group.
+  same broker group. With directory integration on, Broker verifies the security
+  group by ID. Verification can return `directory_object_not_found`,
+  `directory_not_security_group` or `directory_unavailable`. If another group
+  owns the ID, the 409 response names it in `target.conflict.group`. The first
+  membership refresh runs immediately. A failed refresh leaves the binding in
+  place and returns its `directoryError`.
 - `PATCH /v1/admin/groups/{group}/external-group-bindings/{binding}` accepts
   exactly `{"status":"active"}` or `{"status":"disabled"}` and returns the
   updated record. Group and external IDs are immutable. Disabling a binding
   immediately removes its Microsoft contribution from effective membership.
+  With directory integration on, re-enabling clears prior evidence and refreshes
+  immediately. The binding stays active if this read fails and returns the error.
 - `DELETE /v1/admin/groups/{group}/external-group-bindings/{binding}` accepts no
   body and returns `{"deleted":true}`. The binding must first be disabled;
   deletion removes its cached Microsoft contributions. It never changes local
@@ -1732,9 +1836,9 @@ renewal record:
 `displayName`, `email`, and `status`. `displayName` or `email` set to `null`
 clears the value; `status` is `active` or `disabled`. Principal id, kind, and
 external subject are not patchable through this route. A changed `email`
-renames a person whose [username](#usernames) follows it, in the same
-transaction: the response's `accountUsernameChange` is `{before, after,
-endedKeys}` when the name changed and null otherwise. The change writes a
+can supply a missing [username](#usernames) in `from_email` mode. Existing
+allocations stay in place. The response includes the [username change](#what-a-change-did)
+whenever the email changes. The change writes a
 success audit record and answers 409 `version_conflict` when it began under
 a configuration a reload has since replaced.
 
@@ -3271,7 +3375,9 @@ Some reads stay audited when they succeed:
 `admin.policy.resources.attribute.reveal` return plaintext secrets and are
 audited before decryption; `admin.policy.grants.export` returns the whole
 policy; `credentials.verify` and `admin.credentials.verify` send stored secrets
-upstream; and `oauth.connections.callback` completes a connection.
+upstream; and `oauth.connections.callback` completes a connection. The Microsoft
+directory user and group searches and live group-members read are also audited.
+The members read records the Microsoft group object ID as its target.
 
 Denied and failed attempts of every read (authorization and token-class
 denials, CSRF failures, invalid input, not found, store errors, and so on) are
@@ -3299,7 +3405,9 @@ shape describes a login method's renewal everywhere it appears (`/v1/me`
 | `lastFailure` | `{code, at}` for a `retrying` or `blocked` renewal, `null` otherwise. `code` is `throttled` or `unavailable` (`retrying`), or `groups_incomplete`, `client_rejected`, `request_rejected` or `invalid_response` (`blocked`). |
 
 There are no renewal routes: unlinking the Microsoft method, disabling the
-principal or turning the setting off stops renewal.
+principal or turning the setting off stops renewal. The
+login-method listing also reports `oidc.groupsReceived` with the same meaning
+as the caller's `microsoftMembership.groupsReceived`.
 
 Each renewal attempt that reaches its outcome appends one audit record with
 `service = "broker"`, the person as `principal`, their effective `groups` after
@@ -3497,11 +3605,11 @@ reason code in the sanitized portal error URL.
 
 | HTTP status | Reason codes |
 | --- | --- |
-| 400 | `identity_assertion_invalid`, `identity_assertion_unsupported`, `request_id_missing`, `request_id_invalid`, `input_invalid`, `oidc_flow_invalid`, `oidc_flow_expired`, `invalid_draft_handle`, `policy_authority_unavailable`, `policy_validation_failed`, `body_malformed`, `gateway_host_invalid`, `gateway_query_denied`, `gateway_header_denied`, `gateway_request_body_denied`, `git_service_denied`, `git_pkt_line_malformed`, `config_parse_failed`, `config_validation_failed` |
+| 400 | `directory_not_security_group`, `directory_too_large`, `microsoft_object_id_required`, `identity_assertion_invalid`, `identity_assertion_unsupported`, `request_id_missing`, `request_id_invalid`, `input_invalid`, `oidc_flow_invalid`, `oidc_flow_expired`, `invalid_draft_handle`, `policy_authority_unavailable`, `policy_validation_failed`, `body_malformed`, `gateway_host_invalid`, `gateway_query_denied`, `gateway_header_denied`, `gateway_request_body_denied`, `git_service_denied`, `git_pkt_line_malformed`, `config_parse_failed`, `config_validation_failed` |
 | 401 | `caller_authentication_required`, `caller_authentication_invalid`, `identity_required`, `identity_invalid`, `broker_token_not_found`, `broker_token_expired`, `broker_token_revoked`, `broker_token_paused`, `gateway_auth_required`, `gateway_auth_invalid`, `local_login_failed`, `local_login_locked`, `oidc_provider_denied`, `oidc_identity_invalid`, `oidc_sign_in_required` |
-| 404 | `identity_binding_not_found`, `application_authorization_invalid`, `application_access_not_found`, `broker_account_username_not_found`, `broker_access_key_not_found`, `principal_not_found`, `group_not_found`, `external_group_binding_not_found`, `policy_grant_not_found`, `resource_not_found`, `resource_group_not_found`, `credential_not_found`, `gateway_host_unmatched`, `gateway_rule_not_found`, `audit_query_unavailable`, `audit_request_not_found` |
+| 404 | `directory_object_not_found`, `identity_binding_not_found`, `application_authorization_invalid`, `application_access_not_found`, `broker_account_username_not_found`, `broker_access_key_not_found`, `principal_not_found`, `group_not_found`, `external_group_binding_not_found`, `policy_grant_not_found`, `resource_not_found`, `resource_group_not_found`, `credential_not_found`, `gateway_host_unmatched`, `gateway_rule_not_found`, `audit_query_unavailable`, `audit_request_not_found` |
 | 403 | `application_access_denied`, `broker_caller_access_key_resolution_denied`, `broker_account_username_denied`, `broker_access_key_denied`, `caller_user_assertion_denied`, `identity_assertion_denied`, `caller_identity_forwarding_denied`, `execution_context_required`, `execution_context_invalid`, `execution_context_denied`, `service_action_denied`, `webhook_destination_denied`, `principal_required`, `principal_disabled`, `broker_token_class_denied`, `management_denied`, `csrf_invalid`, `password_change_required`, `self_service_disabled`, `token_issuance_denied`, `oidc_group_claims_incomplete`, `oidc_admission_denied`, `right_missing`, `scope_unresolved`, `gateway_scope_unresolved`, `locator_invalid`, `lookup_failed`, `credential_not_provisioned`, `credential_invalid`, `credential_expired`, `git_ref_denied`, `git_capability_denied` |
-| 409 | `identity_binding_conflict`, `broker_account_username_conflict`, `identity_version_conflict`, `resource_in_use`, `local_password_not_enabled`, `local_password_already_enabled`, `version_conflict`, `mutation_verification_failed`, `broker_token_state_conflict`, `oidc_login_method_conflict`, `external_group_binding_conflict`, `verification_mismatch`, `reload_in_progress` |
+| 409 | `group_membership_managed_by_microsoft`, `principal_blocked_by_microsoft`, `identity_binding_conflict`, `broker_account_username_conflict`, `identity_version_conflict`, `resource_in_use`, `local_password_not_enabled`, `local_password_already_enabled`, `version_conflict`, `mutation_verification_failed`, `broker_token_state_conflict`, `oidc_login_method_conflict`, `external_group_binding_conflict`, `verification_mismatch`, `reload_in_progress` |
 | 405 | `gateway_method_denied` |
 | 408 | `operation_cancelled` |
 | 413 | `body_size_denied`, `attachment_size_denied`, `attachment_integrity_mismatch`, `gateway_request_cap_exceeded`, `git_prefix_cap_exceeded` |
@@ -3511,7 +3619,11 @@ reason code in the sanitized portal error URL.
 | 500 | `operation_failed`, `broker_provider_contract_failed` |
 | 502 | `upstream_connection_failed`, `upstream_protocol_failed`, `gateway_response_cap_exceeded`, `gateway_upstream_denied` |
 | 504 | `upstream_timeout`, `operation_timeout` |
-| 503 | `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
+| 503 | `directory_unavailable`, `identity_unavailable`, `cursor_signing_unavailable`, `oidc_unavailable`, `oidc_client_rejected`, `credential_encrypt_failed`, `credential_decrypt_failed`, `managed_store_unavailable`, `broker_access_key_answer_too_large`, `managed_store_migration_required`, `encryption_key_missing`, `encryption_key_invalid`, `audit_unavailable`, `audit_query_timeout`, `config_read_failed`, `config_admission_failed` |
+
+A Microsoft directory object is missing only when Graph returns HTTP 404 on the
+object request with error code `Request_ResourceNotFound`. Other 404 responses
+and collection-page failures mean the directory is unavailable.
 
 `broker_provider_contract_failed` (`decision = error`) means a provider
 reported an outcome its contract does not allow: a standard reason, decision,
@@ -4533,7 +4645,7 @@ its parser against the answer fixtures using
 valid requests and requests expected to return 400, the endpoint's inactive
 answer forms, and expected caller outcomes for the answer fixtures.
 
-An active key answers 200 with its facts, at most 16 KiB:
+An active key answers 200 with its facts, at most 64 KiB:
 
 ```json
 {"active":true,
@@ -4551,7 +4663,7 @@ An active key answers 200 with its facts, at most 16 KiB:
 | --- | --- |
 | `subject.kind`, `subject.id` | `user` with the person's username, or `service_account` with the account's principal ID. |
 | `usernameIncarnation` | 1 to 64 characters of letters, digits, `_` and `-`; a new value whenever the subject's name is allocated again. |
-| `groups` | At most 64 groups the subject holds by active local membership. Membership that comes only from Microsoft group evidence is not returned. |
+| `groups` | Up to 256 distinct active groups the subject holds, each ID at most 128 bytes. Local memberships count in both switch states. With directory integration on, Microsoft-linked memberships also count and appear in this list. |
 | `types` | 1 to 16 entries the key may currently use, each exactly `{name, validUntil}`. `name` is the access key type ID, distinct within the list. `validUntil` is the earlier of the key's expiry and its mint time plus the type's current maximum, as an RFC 3339 UTC string; it is null only when the key has no expiry and that maximum is unlimited. A finite `expiresAt` requires every `validUntil` to be finite and no later. The answer carries no contexts: the resolving service decides where a type works. |
 | `origin` | `portal`, `administrator` or `application`: how the key was issued. |
 | `application` | The registration ID for an application key; `null` for other origins. |
@@ -4597,7 +4709,7 @@ is disabled, or identity access is paused or missing.
 | `account_username_awaiting_confirmation` | The username needs administrator confirmation. |
 | `account_username_reserved` | The current configuration reserves the username. |
 | `username_incarnation_changed` | The name was changed or allocated again after the key was issued. |
-| `group_limit_exceeded` | The owner holds more than 64 active local groups. |
+| `group_limit_exceeded` | The owner holds more than 256 distinct active groups counted for keys. Local memberships count in both switch states and Microsoft-linked memberships count while directory integration is on. |
 | `no_access_key_type` | No carried type remains configured, within its lifetime and allowed by the owner's [access key types](roles.md#access-key-types), or the application's registration is absent or does not allow connecting. |
 
 These informational members identify the inactive key for the trusted resolving
@@ -4698,10 +4810,10 @@ by the answer's informational members. If its rate is spent, a stored key is
 still answered and an unknown key is refused with 429. The route resolves a
 presented 256-bit key value; it provides no key-listing operation.
 
-An answer never exceeds 16 KiB and no part of a larger one is given. The
-largest answer the [limits](configuration.md#access-key-types) allow is
-10,804 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
-operation.
+The Broker caps each answer at 64 KiB (65,536 bytes). The largest answer the
+[limits](configuration.md#access-key-types) allow is 35,956 bytes. If
+serialization exceeds the cap, the Broker returns 503
+`broker_access_key_answer_too_large` without a partial identity.
 
 ### Access-key resolution snapshots
 
@@ -4711,7 +4823,7 @@ operation.
 {"version":1,"scope":{"types":["batch","interactive","preview"],"origins":["portal","administrator"]}}
 ```
 
-Request 1–64 distinct type names. The JSON response echoes `version` and `scope`. Its `coveredTypes` contains exactly the intersection of the request and caller grant. Each eligible key appears once, with `cacheFingerprint` (SHA-256 of the full ASCII bearer, lowercase hex prefixed with `sha256:`) and its ordinary active `answer`. Only eligible types in that intersection appear. Ordinary key, identity, membership and validity checks are evaluated at one UTC `asOf`. Reading a snapshot leaves the recorded last use alone.
+Request 1–64 distinct type names. The JSON response echoes `version` and `scope`. Its `coveredTypes` contains exactly the intersection of the request and caller grant. Each eligible key appears once, with `cacheFingerprint` (SHA-256 of the full ASCII bearer, lowercase hex prefixed with `sha256:`) and its ordinary active `answer`. Each embedded answer must fit in 64 KiB. Only eligible types in that intersection appear. Ordinary key, identity, membership and validity checks are evaluated at one UTC `asOf`. The export uses the same group and type rules as an individual lookup. With directory integration on and applied, linked groups count toward both type eligibility and the 256-group limit. Otherwise only local groups count. A disabled owner or an owner over the limit has no entries in the export. Reading a snapshot leaves the recorded last use alone.
 
 A successful response has `complete: true`, an exact `entryCount`, and an `entries` array. An empty array with count zero withdraws all older grants in the covered scope. The opaque `streamId` and strictly increasing decimal-string `generation` identify the cut. Consumers compare generations only within one stream and install a complete validated response atomically. See the [complete example](../tests/fixtures/access-key-snapshots/complete.json) and [empty example](../tests/fixtures/access-key-snapshots/empty.json).
 
@@ -4744,11 +4856,12 @@ An active stored token returns exactly:
 ```
 
 The subject is always a human user’s current stored username. The same username
-incarnation and complete local group bounds apply as for keys. There are no
+incarnation and group limit apply as for access keys. There are no
 key-only members: no `keyId`, `types`, `origin`, `application` or `expiresAt`.
 The Broker checks account standing in the same order as for access keys:
 enabled human, present and unpaused identity access, usable confirmed username,
-and at most 64 active local groups. The identity token’s **Broker tools**
+and at most 256 distinct active groups. The count includes local memberships
+and, while directory integration is on, Microsoft-linked memberships. The identity token’s **Broker tools**
 (`enabled`) and **Read-only** settings do not affect this lookup.
 
 A stored token whose owner fails those checks returns exactly `active`, `owner`
@@ -4767,7 +4880,7 @@ inactive form is unknown for the route’s rate bound; the absence of a `keyId`
 does not make a stored inactive token unknown. Stored active and inactive tokens
 are bounded by capacity alone. Malformed requests and failed lookups remain
 rate-counted as above. The same unaudited behavior, 4 KiB request limit,
-16 KiB response limit, deadlines and exclusion from discovery apply to both
+64 KiB response limit, deadlines and exclusion from discovery apply to both
 forms. Identity-token lookup writes no last-used time.
 
 ## Local identity token
@@ -4862,7 +4975,7 @@ in the way:
 | `no_account_username` | holds no username |
 | `account_username_awaiting_confirmation` | holds a username that awaits an administrator's confirmation |
 | `account_username_reserved` | holds a username, or for a service account an ID, that the operator reserved |
-| `group_limit_exceeded` | is in more than 64 local groups |
+| `group_limit_exceeded` | is in more than 256 active groups counted for keys (including linked groups while directory integration is on) |
 
 While it is not null no key is issued for the account: a
 [mint](#access-key-administration) is refused with the same code. A principal's username is:
@@ -4883,34 +4996,26 @@ While it is not null no key is issued for the account: a
 | Member | Meaning |
 | --- | --- |
 | `holderKind` | `user` or `service_account`. A service account's name is its principal ID; its `mode` is null and no route here changes it. |
-| `mode` | How a person's name is decided. `from_email`, the default: the lower-cased local part of the profile email, while the email's domain is [listed](configuration.md#usernames); the name follows the email. `manual`: an administrator sets it, and it stays until an administrator changes it. |
+| `mode` | The default `from_email` mode fills a missing name from the lower-cased local part of a profile email with a [listed domain](configuration.md#usernames). In `manual` mode an administrator supplies the name. Both preserve allocated names through email changes. |
 | `state` | `usable`; `awaiting_confirmation`, a held name on the operator's list that no administrator has confirmed; `reserved`, a held name the operator reserved; `conflict`, no name because another principal holds the one the email derives; or `none`. Only a usable name mints or resolves access keys. |
 | `reason` | Why no name is held, null while one is: `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved`, `name_taken` (the `conflict` state), `not_set` (manual mode with no value), `not_yet_assigned` (the email derives a free name, allocated at the person's next sign-in or the next startup or reload) or `id_unusable` (a service account whose principal ID is not a valid name). |
 | `name` | The allocation the principal holds, or null. `origin` says where it came from: `derived` from the email, `administrator` when set by hand, `service_account`. `incarnation` is new for every allocation. |
 | `conflict` | In the `conflict` state: `{accountUsername, heldBy}`, the name the email derives and the principal that holds it. Null otherwise. |
-| `fromEmail` | What `from_email` gives a person for the email saved on the account now, whatever their mode: `{accountUsername, reason, conflict}`. `accountUsername` is the name, which a person in `from_email` mode holds or is about to be given and a person in `manual` mode would hold on switching; or null with `reason`: `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved` or `name_taken`, the last with `conflict` `{accountUsername, heldBy}`. Null for a service account. Only the saved email is evaluated: no route previews another. |
+| `fromEmail` | The derivation for the currently saved email, regardless of mode or existing allocation. The result is `{accountUsername, reason, conflict}`. `accountUsername` is the candidate name. It can differ from the name held. A null candidate has a `reason` of `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved` or `name_taken`, the last with `conflict` `{accountUsername, heldBy}`. Null for a service account. Only the saved email is evaluated: no route previews another. |
 | `liveKeys` | The account's unrevoked access keys minted under the name held, with a future expiry or no expiry: the keys that stop resolving when the name changes or is released, which a change then reports as `endedKeys`. |
 
 The name is stored, and the Broker keeps it in step itself, in the audited
 transaction that changes an input:
 
 - **Account creation** names a person whose email derives a free name.
-- **A change of the profile email**
-  (`PATCH /v1/admin/principals/{principal}`) renames a person in
-  `from_email` mode: the old name is released and the name the new email
-  derives is allocated, or none when it derives none. An email that derives
-  the name already held changes nothing, and a person in `manual` mode
-  keeps their name. The response carries
+- **A profile email change** fills an eligible missing username in `from_email`
+  mode. Every existing allocation and manual choice stays unchanged. The response carries
   [`accountUsernameChange`](#what-a-change-did) whenever the request changed
   a person's email, also when the name stayed, and null otherwise. The
   change's success audit record carries `accountUsername` when the name or
   the mode was written.
 - **A change of mode** (`PUT .../account-username`). `{"mode":"from_email"}`
-  for a person in `manual` mode derives at once: the person holds what
-  their email derives, or nothing. For a person already in `from_email`
-  mode it takes no name away, because neither the email nor the mode
-  changes: a name stays even when the email would no longer derive it, and
-  only a missing name is filled in. `{"mode":"manual"}` keeps the name held
+  fills only a missing name. `{"mode":"manual"}` keeps the name held
   now as the one set by hand; with `"accountUsername":"a.smith"` the person holds
   that name, and with `"accountUsername":null` none. `accountUsername` is accepted with
   `manual` only, and `mode` is one of the two strings.
@@ -4940,13 +5045,13 @@ holder. Email is never used to find or merge accounts.
 
 #### What a change did
 
-The two requests that can change or release a person's name answer with the
-same member, `accountUsernameChange`: `PUT .../account-username`, beside the
-members of the username, and `PATCH /v1/admin/principals/{principal}` when
-it changed a person's email.
+`PUT .../account-username` includes `accountUsernameChange` alongside the username.
+`PATCH /v1/admin/principals/{principal}` includes it when the email changes.
+Only an explicit administrative rename or release ends existing keys.
+This example shows an administrator choosing a new name.
 
 ```json
-{"previousMode":"from_email","mode":"from_email",
+{"previousMode":"from_email","mode":"manual",
  "before":{"accountUsername":"alice","incarnation":"7b0c2f...", "...":"..."},
  "after":{"accountUsername":"alice.example","incarnation":"91d4e0...", "...":"..."},
  "renamed":true,"endedKeys":3,"reason":null,"conflict":null}
@@ -4956,7 +5061,7 @@ it changed a person's email.
 | --- | --- |
 | `previousMode`, `mode` | How the name was decided before the request and is decided after it. |
 | `before`, `after` | The allocation held before and after, each the `name` object of a username or null. |
-| `renamed` | True when the name held is another allocation or none: another name, the same name allocated again, or no name. False when the name and its incarnation stayed, as when only the mode changed, an email derives the same name, or a person in `manual` mode had their email changed. |
+| `renamed` | True when the name held is another allocation or none: another name, the same name allocated again, or no name. False when the name and its incarnation stayed, as when only the mode changed or a person with a username had their email changed. |
 | `endedKeys` | The unrevoked access keys of the previous name with a future expiry or no expiry, which no longer resolve: what `liveKeys` counted before the request. Zero unless `renamed`. |
 | `reason`, `conflict` | Why the person holds no name after the request, as in the username; null while they hold one. |
 
@@ -5034,7 +5139,9 @@ theirs can work now when only an administrator can remove the cause. It
 carries exactly these codes: `no_account_username`,
 `account_username_awaiting_confirmation` or `account_username_reserved`,
 which an administrator sets or confirms, or `group_limit_exceeded`, more
-than 64 local groups. The value is the `status`
+than 256 distinct active groups counted for keys. Local memberships count in
+both switch states and Microsoft-linked memberships count while directory
+integration is on. The value is the `status`
 every key of theirs lists. It is null for a person who can create no key
 and owns none (`hasSelfServiceType` and `hasKeys` both false), whatever
 their name and groups: nothing of theirs is stopped. It is also null when
@@ -5149,7 +5256,8 @@ Revocation is final. Revoking a revoked key changes nothing and answers
 No key is issued that could not work. Before any requested type is judged,
 a mint requires an account whose keys resolve: enabled, for a person with
 identity access that is neither paused nor missing, with a usable username
-and in at most 64 local groups. These are the states a
+and in at most 256 distinct active groups. This includes local memberships and,
+while directory integration is on, Microsoft-linked memberships. These are the states a
 [resolution](#access-key-resolution) answers inactive for whatever the key,
 found in the same order and refused with the same codes that `problem`,
 `accessKeyProblem` and a key's `status` report. Because they come first, a
@@ -5166,7 +5274,7 @@ A refused mint answers 403 `broker_access_key_denied` with
 | `principal_disabled` | The owner's account is disabled. |
 | `identity_access_paused`, `identity_access_missing` | The owner is a person whose identity access is paused, or has no record. |
 | `no_account_username`, `account_username_awaiting_confirmation`, `account_username_reserved` | The owner has no usable username; an administrator sets or confirms one. |
-| `group_limit_exceeded` | The owner is in more than 64 local groups, so no key of theirs resolves; an administrator reduces the memberships. |
+| `group_limit_exceeded` | The owner is in more than 256 active groups counted for keys (including linked groups while directory integration is on), so no key of theirs resolves; an administrator reduces the memberships. |
 | `owner_kind` | The owner is neither a person nor a service account, or a person's own route was used for another kind of account. |
 | `access_key_type_not_eligible` | The access key type in `details.accessKeyType` is not one the owner may hold. On a person's own request this is also the answer for a type that is not configured: a type they may not hold cannot be told from one that does not exist. |
 | `access_key_type_not_self_service` | The person may hold the type in `details.accessKeyType`, and people do not create it themselves; their options list it with `selfService: false`. |

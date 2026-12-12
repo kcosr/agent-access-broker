@@ -1,14 +1,11 @@
 //! Usernames: the ID a person or a service account is known by to the
-//! services that resolve their access keys. A person's name either follows
-//! their profile email (`from_email`, the default) or is set by an
-//! administrator (`manual`); a service account's is its principal ID.
+//! services that resolve their access keys. An eligible profile email can
+//! supply a person's initial name (`from_email`, the default). In `manual`
+//! mode only an administrator can assign one. A service account uses its ID.
 //!
-//! The name is stored, never computed at lookup. The store keeps it in step
-//! itself, in the transaction that changes an input: account creation, an
-//! administrator's change of the account's email or mode, a sign-in of a
-//! person who holds none, and the fill of missing names after startup and
-//! reload. The profile email only names the account it is stored on: it
-//! never finds or merges accounts.
+//! An allocated name stays with its account until explicitly changed by
+//! an administrator. Creation, email and mode changes, sign-in, startup and
+//! reload may fill missing names. Email never finds or merges accounts.
 use super::*;
 use crate::{AccountUsernameCandidateError, AccountUsernamePolicy, is_valid_account_username};
 
@@ -129,12 +126,20 @@ impl AccountUsernameRecord {
     }
 }
 
+/// Released username and still-live personal keys that no longer resolve.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsernameNotice {
+    pub previous_name: String,
+    pub current_name: Option<String>,
+    pub ended_keys: u64,
+}
+
 /// How a person's name is decided.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountUsernameMode {
-    /// The lower-cased local part of the profile email, while the email's
-    /// domain is listed. The name follows the email.
+    /// Fill a missing name from the lower-cased local part of an eligible email.
     FromEmail,
     /// What an administrator set, until an administrator changes it. No
     /// value means the person has no name.
@@ -246,14 +251,11 @@ pub struct AccountUsernameConflict {
     pub held_by: String,
 }
 
-/// What following the email gives a person for the email saved on their
-/// account now: the name, or why there is none.
+/// Candidate from the saved email, independent of any existing allocation.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountUsernameFromEmail {
-    /// The name the saved email gives the person. It is the name a person
-    /// who follows their email holds or is about to be given, and the name
-    /// a person whose name is set by hand would hold on switching.
+    /// The name that could be assigned if this person held none.
     pub account_username: Option<String>,
     /// Why the saved email gives no name; `None` when it gives one.
     pub reason: Option<AccountUsernameReason>,
@@ -280,8 +282,7 @@ pub struct PrincipalAccountUsername {
     pub name: Option<AccountUsernameRecord>,
     /// Who holds the name the email derives, for the `conflict` state.
     pub conflict: Option<AccountUsernameConflict>,
-    /// What following the email gives the person for their saved email;
-    /// `None` for a service account.
+    /// Candidate for an initial allocation. `None` for a service account.
     pub from_email: Option<AccountUsernameFromEmail>,
     /// The account's unexpired, unrevoked access keys minted under the name
     /// held: the keys that stop resolving when the name changes or is
@@ -292,13 +293,13 @@ pub struct PrincipalAccountUsername {
 /// What an administrator asks a person's name to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountUsernameSetting {
-    /// Follow the profile email, deriving at once.
+    /// Fill a missing name from the profile email and keep any held name.
     FromEmail,
-    /// Stop following the email and keep the name held now, if any.
+    /// Disable automatic assignment and keep the name held now, if any.
     Manual,
-    /// Stop following the email and hold this name.
+    /// Set this name by hand.
     ManualName(String),
-    /// Stop following the email and hold no name.
+    /// Leave the person without a name and disable automatic assignment.
     ManualNone,
 }
 
@@ -669,6 +670,11 @@ fn remove_name(
 ) -> Result<u64, ManagedStoreError> {
     let ended = live_tokens_of_incarnation(conn, &before.principal_id, &before.incarnation, now)?;
     conn.execute(
+        "UPDATE principals SET previous_account_username = ?2 WHERE principal_id = ?1",
+        params![before.principal_id, before.account_username],
+    )
+    .map_err(sql_unavailable)?;
+    conn.execute(
         "DELETE FROM account_usernames WHERE principal_id = ?1",
         [&before.principal_id],
     )
@@ -735,45 +741,24 @@ struct Synced {
     ended_keys: u64,
 }
 
-/// Brings the stored name of a `from_email` person in step with their email:
-/// the name the email derives now, or none. A name that is already the one
-/// derived stays as it is, incarnation included; any other is released, and
-/// the derived one allocated when it is free.
-fn sync_with_email(
+/// Report the allocation when an email or mode changes. No automatic
+/// update can end a username incarnation or the keys minted under it.
+fn fill_and_report(
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     principal_id: &str,
-    email: Option<&str>,
     actor: &str,
     now: &str,
 ) -> Result<Synced, ManagedStoreError> {
     let before = name_of(conn, policy, principal_id)?;
-    let derived = derivable(conn, policy, principal_id, email)?.ok();
-    if before.as_ref().map(|name| &name.account_username) == derived.as_ref() {
-        return Ok(Synced {
-            after: before.clone(),
-            before,
-            ended_keys: 0,
-        });
-    }
-    let ended_keys = match &before {
-        Some(before) => remove_name(conn, before, now)?,
-        None => 0,
+    let after = match &before {
+        Some(_) => before.clone(),
+        None => fill_missing(conn, policy, principal_id, actor, now)?,
     };
-    if let Some(name) = &derived {
-        insert_name(
-            conn,
-            principal_id,
-            name,
-            AccountUsernameOrigin::Derived,
-            actor,
-            now,
-        )?;
-    }
     Ok(Synced {
         before,
-        after: name_of(conn, policy, principal_id)?,
-        ended_keys,
+        after,
+        ended_keys: 0,
     })
 }
 
@@ -840,11 +825,8 @@ pub(super) fn derive_on_sign_in(
     )
 }
 
-/// In the transaction that changed the profile email of `principal_id`:
-/// a `from_email` person is renamed to what the new email derives, or left
-/// without a name when it derives none, and a `manual` person keeps what
-/// they hold. Returns what that did to the person's name, which is nothing
-/// for a `manual` person, or `None` for an account that is not a person.
+/// Fill an eligible missing name in the profile email update transaction.
+/// Return the result for a person, including when the name stayed the same.
 pub(super) fn sync_after_email_change(
     conn: &Connection,
     policy: &AccountUsernamePolicy,
@@ -855,24 +837,7 @@ pub(super) fn sync_after_email_change(
     if person.kind != "user" {
         return Ok(None);
     }
-    let synced = match person.mode {
-        AccountUsernameMode::FromEmail => sync_with_email(
-            conn,
-            policy,
-            principal_id,
-            person.email.as_deref(),
-            actor,
-            &normalized_now_string(),
-        )?,
-        AccountUsernameMode::Manual => {
-            let before = name_of(conn, policy, principal_id)?;
-            Synced {
-                after: before.clone(),
-                before,
-                ended_keys: 0,
-            }
-        }
-    };
+    let synced = fill_and_report(conn, policy, principal_id, actor, &normalized_now_string())?;
     Ok(Some(AccountUsernameChange {
         principal_id: principal_id.to_string(),
         previous_mode: person.mode,
@@ -980,6 +945,34 @@ fn set_mode(
 }
 
 impl ManagedStore {
+    /// The caller-visible notice while keys from an earlier username allocation remain live.
+    pub fn account_username_notice(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<AccountUsernameNotice>, ManagedStoreError> {
+        let conn = self.connection.lock().unwrap();
+        let notice = conn.query_row(
+            "SELECT p.previous_account_username, n.account_username,
+                    (SELECT count(*) FROM access_keys k
+                      WHERE k.principal_id = p.principal_id AND k.origin <> 'application'
+                        AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > ?2)
+                        AND k.username_incarnation IS NOT n.incarnation)
+               FROM principals p LEFT JOIN account_usernames n ON n.principal_id = p.principal_id
+              WHERE p.principal_id = ?1 AND p.kind = 'user' AND p.previous_account_username IS NOT NULL",
+            params![principal_id, normalized_now_string()],
+            |row| {
+                Ok(AccountUsernameNotice {
+                    previous_name: row.get(0)?,
+                    current_name: row.get(1)?,
+                    ended_keys: row.get::<_, i64>(2)? as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(sql_unavailable)?;
+        Ok(notice.filter(|notice| notice.ended_keys != 0))
+    }
+
     /// Installs the username settings of the configuration this store
     /// serves. Without them no email derives a name and no name is reserved
     /// or awaits confirmation.
@@ -1039,12 +1032,7 @@ impl ManagedStore {
     /// An administrator sets how a person's name is decided, and with it the
     /// name, in one transaction.
     ///
-    /// - `FromEmail`, for a person who was in manual mode, derives at once:
-    ///   the person holds what their email derives, or nothing. For a person
-    ///   who already follows their email it changes nothing they hold:
-    ///   neither their email nor their mode changed, so a name stays even
-    ///   when the email would no longer derive it, and only a missing name
-    ///   is filled in.
+    /// - `FromEmail` keeps any held name and fills a missing one if possible.
     /// - `Manual` keeps the name held now as the one set by hand.
     /// - `ManualName` holds the given name. A name another principal holds
     ///   is refused, never moved.
@@ -1077,28 +1065,11 @@ impl ManagedStore {
             return Ok(Err(AccountUsernameRefusal::NotHuman));
         }
         let synced = match setting {
-            AccountUsernameSetting::FromEmail if person.mode == AccountUsernameMode::FromEmail => {
-                let before = name_of(&tx, &policy, principal_id)?;
-                let after = match &before {
-                    Some(_) => before.clone(),
-                    None => fill_missing(&tx, &policy, principal_id, actor, &now)?,
-                };
-                Synced {
-                    before,
-                    after,
-                    ended_keys: 0,
-                }
-            }
             AccountUsernameSetting::FromEmail => {
-                set_mode(&tx, principal_id, AccountUsernameMode::FromEmail)?;
-                sync_with_email(
-                    &tx,
-                    &policy,
-                    principal_id,
-                    person.email.as_deref(),
-                    actor,
-                    &now,
-                )?
+                if person.mode != AccountUsernameMode::FromEmail {
+                    set_mode(&tx, principal_id, AccountUsernameMode::FromEmail)?;
+                }
+                fill_and_report(&tx, &policy, principal_id, actor, &now)?
             }
             AccountUsernameSetting::Manual => {
                 set_mode(&tx, principal_id, AccountUsernameMode::Manual)?;
@@ -1174,8 +1145,7 @@ impl ManagedStore {
         }))
     }
 
-    /// An administrator sets a person's name by hand: the person stops
-    /// following their email and holds `account_username`.
+    /// An administrator sets a person's name to `account_username` in manual mode.
     pub fn set_account_username(
         &self,
         principal_id: &str,

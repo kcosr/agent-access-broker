@@ -79,11 +79,14 @@ pub(crate) struct ReloadableState {
     pub(crate) audit_registry: Arc<AuditRuntimeRegistry>,
     pub(crate) last_reload_attempt: Mutex<Option<ReloadAttemptSummary>>,
     /// The OAuth revocation worker, while serving.
+    pub(crate) directory_refresh: crate::directory_refresh::DirectoryWorker,
     pub(crate) oauth_revocations: crate::oauth_revocations::RevocationWorkerSlot,
     /// Microsoft membership renewal flights, the provider throttle and their
     /// tracked tasks; every generation shares them.
     pub(crate) membership_renewals: Arc<crate::membership_renewal::MembershipRenewals>,
     /// Host tests' Microsoft OIDC transport and clock, which reloads keep.
+    #[cfg(test)]
+    pub(crate) before_oauth_activation: Mutex<Option<Arc<McpBlockingBarrier>>>,
     #[cfg(test)]
     pub(crate) microsoft_oidc_test_components: Mutex<Option<MicrosoftOidcTestComponents>>,
     #[cfg(test)]
@@ -96,6 +99,8 @@ pub(crate) struct ReloadableState {
     /// before its fenced store completion.
     #[cfg(test)]
     pub(crate) sign_in_completion_barrier: Mutex<Option<Arc<McpBlockingBarrier>>>,
+    #[cfg(test)]
+    pub(crate) before_token_store_lock: Mutex<Option<Arc<McpAdmissionBarrier>>>,
     /// Blocks an access key resolution's store lookup inside its blocking
     /// task, and reports when that task has released the route's capacity.
     #[cfg(test)]
@@ -234,6 +239,11 @@ pub(crate) trait MicrosoftOidcTransport: Send + Sync {
         >,
     >;
 
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>>;
+
     /// One membership-renewal token request. Its status and `Retry-After`
     /// survive a body that fails or exceeds its bound.
     fn token_request<'a>(
@@ -246,6 +256,10 @@ pub(crate) trait MicrosoftOidcTransport: Send + Sync {
 pub(crate) struct DynamicMicrosoftOidcTransport(Arc<dyn MicrosoftOidcTransport>);
 
 impl DynamicMicrosoftOidcTransport {
+    pub(crate) async fn graph_request(&self, request: HttpRequest) -> TokenEndpointResponse {
+        self.0.graph_request(request).await
+    }
+
     pub(crate) async fn token_request(&self, request: HttpRequest) -> TokenEndpointResponse {
         self.0.token_request(request).await
     }
@@ -270,9 +284,22 @@ impl<'a> AsyncHttpClient<'a> for DynamicMicrosoftOidcTransport {
 #[derive(Clone)]
 struct ProductionMicrosoftOidcTransport {
     client: MicrosoftOidcHttpClient,
+    graph: Option<MicrosoftOidcHttpClient>,
 }
 
 impl MicrosoftOidcTransport for ProductionMicrosoftOidcTransport {
+    fn graph_request<'a>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = TokenEndpointResponse> + Send + 'a>> {
+        Box::pin(async move {
+            match &self.graph {
+                Some(client) => client.send_token_request(request).await,
+                None => TokenEndpointResponse::no_response(),
+            }
+        })
+    }
+
     fn call<'a>(
         &'a self,
         request: HttpRequest,
@@ -307,6 +334,7 @@ pub(crate) struct MicrosoftOidcProviderRuntime {
     provider_generation: AtomicU64,
     metadata_available: AtomicBool,
     metadata: RwLock<Option<MicrosoftOidcProviderMetadata>>,
+    pub(crate) directory: crate::microsoft_directory::MicrosoftDirectory,
     refresh_lock: TokioMutex<()>,
     last_discovery_attempt: Mutex<Option<DateTime<Utc>>>,
     last_unknown_key_refresh: Mutex<Option<UnknownKeyRefresh>>,
@@ -340,9 +368,18 @@ impl MicrosoftOidcProviderRuntime {
                 "Microsoft OIDC HTTP client configuration failed".to_string(),
             )
         })?;
+        let graph = config
+            .directory_enabled()
+            .then(|| MicrosoftOidcHttpClient::for_graph(outbound_tls))
+            .transpose()
+            .map_err(|_| {
+                ManagedStoreError::Unavailable(
+                    "Microsoft Graph HTTP client configuration failed".into(),
+                )
+            })?;
         Ok(Self::with_components(
             config,
-            Arc::new(ProductionMicrosoftOidcTransport { client }),
+            Arc::new(ProductionMicrosoftOidcTransport { client, graph }),
             Arc::new(SystemMicrosoftOidcClock),
         ))
     }
@@ -359,6 +396,7 @@ impl MicrosoftOidcProviderRuntime {
             provider_generation: AtomicU64::new(0),
             metadata_available: AtomicBool::new(false),
             metadata: RwLock::new(None),
+            directory: Default::default(),
             refresh_lock: TokioMutex::new(()),
             last_discovery_attempt: Mutex::new(None),
             last_unknown_key_refresh: Mutex::new(None),
@@ -646,6 +684,31 @@ impl RuntimeSnapshot {
         })?
     }
 
+    /// A managed administrator is an active human principal with the admin role.
+    pub(crate) async fn system_attention(&self) -> Result<bool, ManagedStoreError> {
+        if !self.runtime.config().management.enabled || self.runtime.managed_store().is_none() {
+            return Ok(false);
+        }
+        self.managed_store_call(|store| Ok(store.active_admin_principal_count()? == 0))
+            .await
+    }
+
+    pub(crate) async fn warn_if_no_active_administrator(&self, trigger: &'static str) {
+        match self.system_attention().await {
+            Ok(true) => tracing::warn!(
+                event = "microsoft_directory_no_active_administrator",
+                trigger,
+                "No active administrator. See Management bootstrap in the operator guide."
+            ),
+            Ok(false) => (),
+            Err(error) => tracing::warn!(
+                trigger,
+                reasonCode = error.reason_code().as_str(),
+                "Could not check for an active administrator"
+            ),
+        }
+    }
+
     pub(crate) async fn new_microsoft_oidc_candidate(
         generation: u64,
         config_hash: String,
@@ -827,8 +890,11 @@ impl ReloadableState {
             shutdown_timeout,
             audit_registry,
             last_reload_attempt: Mutex::new(None),
+            directory_refresh: Default::default(),
             oauth_revocations: Default::default(),
             membership_renewals: Arc::new(crate::membership_renewal::MembershipRenewals::new()),
+            #[cfg(test)]
+            before_oauth_activation: Mutex::new(None),
             #[cfg(test)]
             microsoft_oidc_test_components: Mutex::new(None),
             #[cfg(test)]
@@ -837,6 +903,8 @@ impl ReloadableState {
             application_reconciliation_barrier: Mutex::new(None),
             #[cfg(test)]
             sign_in_completion_barrier: Mutex::new(None),
+            #[cfg(test)]
+            before_token_store_lock: Mutex::new(None),
             #[cfg(test)]
             access_key_resolution_store_barrier: Mutex::new(None),
             #[cfg(test)]
@@ -1106,6 +1174,14 @@ impl ReloadableState {
         // The owner survives cancellation of the HTTP response waiter. Never
         // release the reload fence while its blocking database write still runs.
         tokio::spawn(async move {
+            #[cfg(test)]
+            {
+                let waiting = state.before_token_store_lock.lock().unwrap().take();
+                if let Some(waiting) = waiting {
+                    waiting.reached.notify_one();
+                    waiting.release.acquire().await.unwrap().forget();
+                }
+            }
             let _guard = state.policy_mutation_lock.lock().await;
             if !Arc::ptr_eq(&state.current(), &snapshot) {
                 return Err(ManagedStoreError::VersionConflict);

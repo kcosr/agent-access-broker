@@ -25,9 +25,9 @@ pub const APPLICATION_ACCESS_MAX_LIVE_KEYS: u64 = 256;
 /// Maximum records evaluated by one page; one extra row detects continuation.
 pub const ACCESS_KEY_LIST_MAX_RECORDS: usize = 200;
 /// Groups a resolution may return.
-pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 64;
+pub const ACCESS_KEY_RESOLUTION_MAX_GROUPS: usize = 256;
 /// The largest resolution answer, in bytes.
-pub const ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES: usize = 16 * 1024;
+pub const ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 #[path = "access_key_snapshots.rs"]
 mod snapshots;
@@ -307,7 +307,7 @@ impl AccessKeyRefused {
                 "the account's username is reserved by the operator and cannot be used"
             }
             AccessKeyRefusal::GroupLimitExceeded => {
-                "the account is in more than 64 local groups; an access key would not work until it is in fewer"
+                "the account exceeds the access-key limit of 256 active groups. Local memberships count, and Graph-confirmed Microsoft memberships also count while directory integration is on. Reduce the count to 256 or fewer to restore resolution"
             }
             AccessKeyRefusal::AccessKeyTypeUnknown => {
                 "a requested access key type is not configured"
@@ -856,23 +856,19 @@ fn token_candidates(
     }
 }
 
-/// The groups `principal_id` holds by active local membership, by group ID.
-/// Membership that comes only from directory evidence is not included.
-pub(super) fn active_local_groups(
+/// Active groups contributing to key policy and resolution, in group ID order.
+pub(super) fn key_groups(
+    directory_on: bool,
     conn: &Connection,
     principal_id: &str,
 ) -> Result<Vec<String>, ManagedStoreError> {
     let mut statement = conn
-        .prepare(
-            "SELECT g.group_id FROM principal_groups pg JOIN groups g ON g.group_id = pg.group_id
-             WHERE pg.principal_id = ?1 AND g.status = 'active' ORDER BY g.group_id",
-        )
+        .prepare(&format!(
+            "{} ORDER BY group_id",
+            super::key_groups_sql(directory_on)
+        ))
         .map_err(sql_unavailable)?;
-    collect_rows(
-        statement
-            .query_map([principal_id], |row| row.get(0))
-            .map_err(sql_unavailable)?,
-    )
+    collect_rows(statement.query_map(rusqlite::named_params! {":principal":principal_id, ":now":normalized_now_string(), ":directory_on":directory_on}, |row|row.get(0)).map_err(sql_unavailable)?)
 }
 
 pub(super) struct Owner {
@@ -975,6 +971,7 @@ impl AccountProblem {
 /// not work; [`evaluate`] makes the same decisions for a stored key, among
 /// those that depend on the key.
 pub(super) fn account_standing(
+    directory_on: bool,
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     owner: &Owner,
@@ -1000,7 +997,7 @@ pub(super) fn account_standing(
         Ok(name) => name,
         Err(problem) => return Ok(Err(problem)),
     };
-    if active_local_groups(conn, principal_id)?.len() > ACCESS_KEY_RESOLUTION_MAX_GROUPS {
+    if key_groups(directory_on, conn, principal_id)?.len() > ACCESS_KEY_RESOLUTION_MAX_GROUPS {
         return Ok(Err(AccountProblem::GroupLimitExceeded));
     }
     Ok(Ok(name))
@@ -1075,6 +1072,7 @@ struct Mint<'a> {
 /// owner in good standing ([`account_standing`]). Nothing is trimmed: one
 /// failing access key type refuses the request.
 fn mint(
+    directory_on: bool,
     conn: &Connection,
     hasher: &BrokerTokenHasher,
     name: &AccountUsernameRecord,
@@ -1082,7 +1080,12 @@ fn mint(
     request: &Mint<'_>,
     now: DateTime<Utc>,
 ) -> Result<Result<IssuedAccessKey, AccessKeyRefused>, ManagedStoreError> {
-    let access = access_key_types::policy_at_conn(conn, access_key_types, request.principal_id)?;
+    let access = access_key_types::policy_at_conn(
+        directory_on,
+        conn,
+        access_key_types,
+        request.principal_id,
+    )?;
     let mut selected_types = Vec::with_capacity(request.access_key_types.len());
     let refused = |refusal, id: &str| Ok(Err(AccessKeyRefused::access_key_type(refusal, id)));
     for id in request.access_key_types {
@@ -1189,6 +1192,7 @@ pub(super) struct ApplicationKeyRequest<'a> {
 /// the caller's immediate transaction. Application keys never consume the
 /// account's personal-key allowance.
 pub(super) fn mint_application_key(
+    directory_on: bool,
     conn: &Connection,
     hasher: &BrokerTokenHasher,
     policy: &AccountUsernamePolicy,
@@ -1206,11 +1210,16 @@ pub(super) fn mint_application_key(
         return Ok(Err(ApplicationGrantRefusal::AccessKeyTypesMissing));
     }
     let owner = owner(conn, &access.principal_id)?.ok_or(ManagedStoreError::PrincipalNotFound)?;
-    let name = match account_standing(conn, policy, &owner, &access.principal_id)? {
+    let name = match account_standing(directory_on, conn, policy, &owner, &access.principal_id)? {
         Ok(name) => name,
         Err(_) => return Ok(Err(ApplicationGrantRefusal::AccessKeyStanding)),
     };
-    let allowed = access_key_types::policy_at_conn(conn, access_key_types, &access.principal_id)?;
+    let allowed = access_key_types::policy_at_conn(
+        directory_on,
+        conn,
+        access_key_types,
+        &access.principal_id,
+    )?;
     let eligible: Vec<_> = terms
         .access_key_types
         .iter()
@@ -1345,13 +1354,19 @@ impl CarriedType<'_> {
 /// in the key's order: read from the current configuration and the owner's
 /// current access key type setting. Reads only.
 fn carried_types<'a>(
+    directory_on: bool,
     conn: &Connection,
     access_key_types: &'a AccessKeyTypes,
     record: &'a AccessKeyRecord,
 ) -> Result<Vec<CarriedType<'a>>, ManagedStoreError> {
     let created = stored_time(&record.created_at)?;
     let expires = record.expires_at.as_deref().map(stored_time).transpose()?;
-    let access = access_key_types::policy_at_conn(conn, access_key_types, &record.principal_id)?;
+    let access = access_key_types::policy_at_conn(
+        directory_on,
+        conn,
+        access_key_types,
+        &record.principal_id,
+    )?;
     Ok(record
         .access_key_types
         .iter()
@@ -1388,6 +1403,7 @@ fn carried_types<'a>(
 /// Evaluates a stored token against the current principal, name, groups and
 /// access key types. Reads only.
 pub(super) fn evaluate(
+    directory_on: bool,
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     access_key_types: &AccessKeyTypes,
@@ -1466,7 +1482,7 @@ pub(super) fn evaluate(
     if name.incarnation != record.username_incarnation {
         return inactive(AccessKeyInactiveReason::UsernameIncarnationChanged);
     }
-    let groups = active_local_groups(conn, &record.principal_id)?;
+    let groups = key_groups(directory_on, conn, &record.principal_id)?;
     if groups.len() > ACCESS_KEY_RESOLUTION_MAX_GROUPS {
         // Dropping a group could lift a rule that names it.
         return inactive(AccessKeyInactiveReason::GroupLimitExceeded);
@@ -1484,7 +1500,7 @@ pub(super) fn evaluate(
         record
     };
     let resolved: Vec<ResolvedAccessKeyType> =
-        carried_types(conn, access_key_types, carried_record)?
+        carried_types(directory_on, conn, access_key_types, carried_record)?
             .into_iter()
             .filter(|carried| carried.resolves_at(now))
             .map(|carried| ResolvedAccessKeyType {
@@ -1546,7 +1562,13 @@ impl ManagedStore {
         // No key is issued that could not work: the account must be one
         // whose keys resolve. This comes before any type is judged, so the
         // refusal says nothing about a type the person may not hold.
-        let standing = account_standing(&tx, &policy, &owner, &request.principal_id)?;
+        let standing = account_standing(
+            self.microsoft_directory,
+            &tx,
+            &policy,
+            &owner,
+            &request.principal_id,
+        )?;
         if let Err(problem) = standing
             && problem.precedes_name()
         {
@@ -1560,6 +1582,7 @@ impl ManagedStore {
             Err(problem) => return refused(problem.refusal()),
         };
         let outcome = mint(
+            self.microsoft_directory,
             &tx,
             hasher,
             &name,
@@ -1612,11 +1635,18 @@ impl ManagedStore {
         // A key issued for an account whose keys do not resolve would not
         // work: the same refusal as the person's own mint, for every such
         // state of the account.
-        let name = match account_standing(&tx, &policy, &owner, &request.principal_id)? {
+        let name = match account_standing(
+            self.microsoft_directory,
+            &tx,
+            &policy,
+            &owner,
+            &request.principal_id,
+        )? {
             Ok(name) => name,
             Err(problem) => return refused(problem.refusal()),
         };
         let outcome = mint(
+            self.microsoft_directory,
             &tx,
             hasher,
             &name,
@@ -1705,27 +1735,35 @@ impl ManagedStore {
                 continue;
             }
             load_access_key_types(&tx, &mut record)?;
-            let (status, usable_access_key_types) =
-                match evaluate(&tx, &policy, access_key_types, &|_| None, &record, now)? {
-                    AccessKeyResolution::Active(facts) => {
-                        (AccessKeyStatus::Active, facts.access_key_types)
-                    }
-                    AccessKeyResolution::Inactive(inactive) => {
-                        (AccessKeyStatus::Inactive(inactive.reason), Vec::new())
-                    }
-                };
+            let (status, usable_access_key_types) = match evaluate(
+                self.microsoft_directory,
+                &tx,
+                &policy,
+                access_key_types,
+                &|_| None,
+                &record,
+                now,
+            )? {
+                AccessKeyResolution::Active(facts) => {
+                    (AccessKeyStatus::Active, facts.access_key_types)
+                }
+                AccessKeyResolution::Inactive(inactive) => {
+                    (AccessKeyStatus::Inactive(inactive.reason), Vec::new())
+                }
+            };
             // The same per-type decision the evaluation above made, for
             // every type the key carries and whatever the key's own state.
-            let access_key_type_states = carried_types(&tx, access_key_types, &record)?
-                .into_iter()
-                .map(|carried| AccessKeyTypeState {
-                    id: carried.id.to_string(),
-                    display_name: carried
-                        .configured
-                        .map(|access_key_type| access_key_type.display_name.clone()),
-                    held: carried.held_at(now),
-                })
-                .collect();
+            let access_key_type_states =
+                carried_types(self.microsoft_directory, &tx, access_key_types, &record)?
+                    .into_iter()
+                    .map(|carried| AccessKeyTypeState {
+                        id: carried.id.to_string(),
+                        display_name: carried
+                            .configured
+                            .map(|access_key_type| access_key_type.display_name.clone()),
+                        held: carried.held_at(now),
+                    })
+                    .collect();
             let access = match status {
                 AccessKeyStatus::Inactive(_) => AccessKeyAccess::None,
                 AccessKeyStatus::Active
@@ -1768,7 +1806,7 @@ impl ManagedStore {
         // Why a request of the person's own is refused whatever it asks
         // for: the decision a mint makes.
         let standing = if owner.kind == "user" {
-            account_standing(&tx, &policy, &owner, principal_id)?.err()
+            account_standing(self.microsoft_directory, &tx, &policy, &owner, principal_id)?.err()
         } else {
             None
         };
@@ -1777,7 +1815,12 @@ impl ManagedStore {
         } else {
             standing.map(AccountProblem::refusal)
         };
-        let access = access_key_types::policy_at_conn(&tx, access_key_types, principal_id)?;
+        let access = access_key_types::policy_at_conn(
+            self.microsoft_directory,
+            &tx,
+            access_key_types,
+            principal_id,
+        )?;
         let held: Vec<crate::AccessKeyType> = access_key_types
             .iter()
             .filter(|access_key_type| access.allows(&access_key_type.id))
@@ -1827,7 +1870,7 @@ impl ManagedStore {
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let owner = owner(&tx, principal_id)?.ok_or(ManagedStoreError::PrincipalNotFound)?;
         let problem = if matches!(owner.kind.as_str(), "user" | "service_account") {
-            account_standing(&tx, &policy, &owner, principal_id)?
+            account_standing(self.microsoft_directory, &tx, &policy, &owner, principal_id)?
                 .err()
                 .map(AccountProblem::reason)
         } else {
@@ -1935,6 +1978,7 @@ impl ManagedStore {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction().map_err(sql_unavailable)?;
         let (resolution, last_used_at) = resolve_key_in_view(
+            self.microsoft_directory,
             &tx,
             &policy,
             hasher,
@@ -1964,6 +2008,7 @@ impl ManagedStore {
             .filter(|record| record.origin != AccessKeyOrigin::Application)
             .map(|record| {
                 evaluate(
+                    self.microsoft_directory,
                     &tx,
                     &policy,
                     access_key_types,
@@ -1978,7 +2023,9 @@ impl ManagedStore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_key_in_view(
+    directory_on: bool,
     conn: &Connection,
     policy: &AccountUsernamePolicy,
     hasher: &BrokerTokenHasher,
@@ -1999,7 +2046,15 @@ fn resolve_key_in_view(
     let Some(record) = token_by(conn, "key_hash", &hasher.hash(raw_token)?)? else {
         return Ok(unmatched(AccessKeyInactiveReason::Unknown));
     };
-    let answer = evaluate(conn, policy, access_key_types, registration, &record, now)?;
+    let answer = evaluate(
+        directory_on,
+        conn,
+        policy,
+        access_key_types,
+        registration,
+        &record,
+        now,
+    )?;
     Ok((answer, record.last_used_at))
 }
 
@@ -2077,6 +2132,12 @@ pub(super) fn validate_application_client_ids_structure(
     conn: &Connection,
 ) -> Result<(), ManagedStoreError> {
     validate_structure_at(conn, MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION)
+}
+
+pub(super) fn validate_directory_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
+    validate_structure_at(conn, MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION)?;
+    snapshots::read_stamp(conn)?;
+    Ok(())
 }
 
 fn validate_structure_at(conn: &Connection, version: &str) -> Result<(), ManagedStoreError> {

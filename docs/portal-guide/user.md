@@ -47,8 +47,11 @@ expire. See the [end-user guide](../end-user-guide.md#sign-in-and-check-access).
 
 If your administrator prepared Microsoft sign-in by email, your first matching
 sign-in opens that account with its prepared access. The match uses the token's
-email, which can differ from your sign-in name. Microsoft sign-in refreshes your
-display name but leaves Broker profile email unchanged. If sign-in opens an
+email, which can differ from your sign-in name. With directory integration off, Microsoft sign-in refreshes your
+display name and usable profile email. With it on, Broker reads your profile
+when it first links or creates your account and updates it during directory refreshes. If this changes your
+username, the portal shows the released name and how many personal keys stopped
+working. Revoke the affected keys and create replacements once you hold a usable username. If sign-in opens an
 unexpected Microsoft-linked account, contact your administrator. If **My access**
 is missing, your account may have self-service
 disabled; **Account** and password settings remain available. Self-service is

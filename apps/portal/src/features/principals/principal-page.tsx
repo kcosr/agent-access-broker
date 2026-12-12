@@ -136,6 +136,8 @@ function PrincipalFrame({
   const name = identityDisplayName(principal.displayName);
   const admin = principal.role === "admin";
   const active = principal.status === "active";
+  const directoryEnabled = useConfigStatus().data?.microsoftDirectory?.enabled;
+  const blocked = Boolean(principal.microsoftBlockedAt) && directoryEnabled !== false;
   const self = principal.principalId === session.principal;
   // Each grant once, whether it names the user, reaches them through groups, or both.
   const grantCount = referenceRows(principal.policyReferenceSections).length;
@@ -163,6 +165,11 @@ function PrincipalFrame({
           <Badge tone={active ? "success" : "muted"} variant="dot">
             {principal.status}
           </Badge>
+          {principal.microsoftBlockedAt ? <span className="inline-flex flex-wrap items-center gap-2"><Badge tone="danger">Blocked by Microsoft</Badge>
+            {blocked && directoryEnabled && <span className="wb-field-hint">{principal.microsoftLiftsDisable
+              ? "The block lifts when Microsoft confirms this account is enabled."
+              : "An administrator also disabled this account. It will stay disabled after Microsoft lifts the block."}</span>}
+          </span> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           <span className="wb-num">{principal.principalId}</span>
           {principal.email ? (
@@ -175,14 +182,23 @@ function PrincipalFrame({
       }
       actions={
         <>
-          <AdminButton
+          {blocked && directoryEnabled && principal.microsoftLiftsDisable && <AdminButton
+            icon="pause"
+            onClick={() => confirm({
+              title: "Keep disabled locally?",
+              body: `${principal.principalId} will stay disabled even if Microsoft restores access. An administrator must enable this user after the Microsoft block lifts.`,
+              confirmLabel: "Keep disabled locally",
+              onConfirm: () => principals.patch(principal.principalId, { status: "disabled" })
+            })}
+          >Keep disabled locally</AdminButton>}
+          {!blocked && <AdminButton
             variant={active ? "danger-ghost" : "default"}
             icon={active ? "pause" : "play"}
             disabled={self && active}
             onClick={() => (active ? confirmDisable() : void principals.patch(principal.principalId, { status: "active" }))}
           >
             {`${active ? "Disable" : "Enable"} ${serviceAccount ? "service account" : "user"}`}
-          </AdminButton>
+          </AdminButton>}
           <Menu
             label="More actions"
             items={[

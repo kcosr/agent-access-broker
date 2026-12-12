@@ -201,19 +201,19 @@ export function useOwnServiceLimits(enabled: boolean) {
 }
 
 /**
- * The signed-in user's own Microsoft membership from the same `/v1/me`
+ * The signed-in user's username notice and Microsoft membership from the same `/v1/me`
  * query, which any signed-in session may read. `/v1/me` first waits for the
  * renewal of expired groups, so the window it reports reflects that renewal.
  */
-export function useOwnMicrosoftMembership(enabled: boolean) {
+export function useOwnAccountDetails(enabled: boolean) {
   const { viewer, signedIn, runQuery } = useQueryAccess();
   const query = useQuery<MeResult>({
     queryKey: portalQueryKeys.me(viewer),
     enabled: signedIn && enabled,
-    staleTime: 0,
+    staleTime: 60_000,
     queryFn: () => runQuery(() => brokerApi.me())
   });
-  return { query, membership: query.data?.microsoftMembership ?? null };
+  return { query, systemAttention: query.data?.systemAttention === true, membership: query.data?.microsoftMembership ?? null, notice: query.data?.accountUsernameNotice ?? null };
 }
 
 export function useAdminPrincipals(enabled = true) {

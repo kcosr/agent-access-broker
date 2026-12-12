@@ -55,7 +55,7 @@ const OWN_REASONS: Record<AccessKeyProblem | AccessKeyRefusal, string> = {
   no_account_username: "You have no username yet. Ask an administrator to set one.",
   account_username_awaiting_confirmation: "Your username is waiting for an administrator to confirm it. Ask an administrator for help.",
   account_username_reserved: "Your username is one the operator reserved. Ask an administrator to set another.",
-  group_limit_exceeded: "You are in too many groups for access keys to work. Ask an administrator for help.",
+  group_limit_exceeded: "You belong to more than 256 active groups. Ask an administrator to review your memberships to restore access keys.",
   identity_access_paused: "Your access is paused. Ask an administrator for help.",
   identity_access_missing: "Your access cannot be confirmed. Ask an administrator for help.",
   principal_disabled: "Your account is disabled. Ask an administrator for help.",
@@ -88,7 +88,7 @@ const STATUS_LABELS: Record<Exclude<AccessKeyStatus, "active">, AccessKeyStatusL
   no_account_username: { label: "No username", tone: "warning", quiet: false, title: "The owner has no username. An administrator sets one." },
   account_username_awaiting_confirmation: { label: "Username unconfirmed", tone: "warning", quiet: false, title: "The owner’s username is waiting for an administrator to confirm it." },
   account_username_reserved: { label: "Username reserved", tone: "warning", quiet: false, title: "The owner’s username is one the operator reserved." },
-  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false, title: "The owner is in too many groups for access keys to work." },
+  group_limit_exceeded: { label: "Too many groups", tone: "warning", quiet: false, title: "Access keys require 256 or fewer active groups." },
   identity_access_paused: { label: "Access paused", tone: "warning", quiet: false, title: "The owner’s access is paused." },
   identity_access_missing: { label: "Access unavailable", tone: "warning", quiet: false, title: "The owner’s access is unavailable." },
   principal_disabled: { label: "Account disabled", tone: "muted", quiet: false, title: "The owner’s account is disabled." },
@@ -297,7 +297,7 @@ const ADMIN_ACCOUNT_REASONS: Record<AccessKeyAccountProblem, string> = {
   no_account_username: "This account has no username. Set one on the Overview tab first.",
   account_username_awaiting_confirmation: "This account’s username is waiting for confirmation. Confirm it on the Overview tab first.",
   account_username_reserved: "This account’s username is one the operator reserved. Set another on the Overview tab first.",
-  group_limit_exceeded: "This account is in too many groups for access keys to work. Remove it from some groups on the Groups tab first."
+  group_limit_exceeded: "Access keys require 256 or fewer active groups. Remove unneeded memberships on the Groups tab to restore access."
 };
 
 /** What an administrator's refused issue for an account says. */
@@ -415,31 +415,19 @@ export function usernameReasonText(reason: AccountUsernameReason | null | undefi
 
 /** The one line under **From email**: what the saved email gives, from the server. */
 export function fromEmailExplanation(username: Pick<PrincipalAccountUsername, "email" | "name" | "fromEmail">) {
+  if (username.name) return "Changing the email or switching modes keeps this username and its access keys.";
   const from = username.fromEmail;
   if (!from) return "";
-  const held = username.name?.accountUsername ?? null;
-  if (from.accountUsername !== null && from.accountUsername === held) return `Given by the saved email, ${username.email}.`;
   if (from.accountUsername !== null) return `The saved email, ${username.email}, gives ${from.accountUsername}.`;
   if (from.reason === "name_taken" && from.conflict) return `The saved email, ${username.email}, gives ${from.conflict.accountUsername}, which is taken.`;
   return usernameReasonText(from.reason, username.email);
 }
 
-/**
- * The statement before an email or mode change is saved: it may change the
- * username, and what follows if it does. `liveKeys` is the server's count.
- */
-export function usernameChangeWarning(who: string, liveKeys: number) {
-  return `This may change ${who}’s username. ${usernameChangeConsequence(liveKeys)}`;
-}
-
-/** The same statement before an email is saved for a person whose username follows it. */
-export function emailChangeWarning(who: string, held: string | null | undefined, email: string, liveKeys: number) {
-  return `${who}’s username${held ? `, ${held},` : ""} is set from email, so saving ${email || "no email"} may change it. ${usernameChangeConsequence(liveKeys)}`;
-}
-
-function usernameChangeConsequence(liveKeys: number) {
-  const keys = liveKeys === 0 ? "any access keys they hold stop working" : `their ${liveKeys} active access ${liveKeys === 1 ? "key stops" : "keys stop"} working`;
-  return `If it changes, ${keys} and their usage starts under the new username.`;
+// Only explicit renames and releases end an existing allocation.
+export function usernameChangeWarning(who: string, liveKeys: number, next: string) {
+  const action = next ? `Changing ${who}’s username to ${next}` : `Releasing ${who}’s username`;
+  const keys = liveKeys === 0 ? "any access keys they hold" : `their ${liveKeys} active access ${liveKeys === 1 ? "key" : "keys"}`;
+  return `${action} will end ${keys}. ${next ? "Future usage will be recorded under the new username." : "They will need a username before they can issue new keys."}`;
 }
 
 /** What the server says a saved change did to the username: old and new, and how many keys ended. */

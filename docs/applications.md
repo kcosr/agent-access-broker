@@ -480,8 +480,10 @@ names no types or lifetime. The Broker checks these conditions in order:
 4. The registration names at least one key type: otherwise `invalid_target` (400).
 5. The person's standing permits a key: otherwise `access_denied` (400).
    Missing or paused identity access, no username, a username awaiting
-   confirmation or reserved by configuration, or more than 64 active local
-   groups fails this check.
+   confirmation or reserved by configuration, or membership in more than 256
+   distinct active groups fails this check. Local memberships count in both
+   switch states and Microsoft-linked memberships count while directory
+   integration is on.
 6. The person is eligible for at least one registered type: otherwise `access_denied` (400).
 7. The access has fewer than 256 live application keys: otherwise `token_limit` (429).
 

@@ -25,8 +25,13 @@ temporary local password before continuing. An administrator may prepare your
 account by the email carried in your validated Microsoft token; the first match
 binds your immutable directory identity and keeps prepared access. That email
 can differ from your sign-in name. Contact your administrator if sign-in opens
-an unexpected account. Successful Microsoft sign-in refreshes your display name
-from Microsoft without changing your Broker profile email.
+an unexpected account. With directory integration off, Microsoft sign-in updates your name and usable
+email. With it on, Broker reads your profile when it first links or creates your
+account and updates it during directory refreshes.
+
+If the portal shows “This system needs attention. Please report it to an
+operator with audit access.”, pass that message to an operator with audit
+access. A person who must change their password sees the notice after doing so.
 
 In **My access > Access**, review your services, actions, resources, and contexts.
 Select an action for its complete resource alternatives and exclusions. Filters
@@ -45,7 +50,10 @@ connection and service names and IDs, profiles, and credential IDs; secret
 values are never searched. Selecting a service action opens its authorized access view.
 See [portal search](portal-guide/index.md#search-and-jump-with-ctrlk--k).
 
-Microsoft groups come from your Microsoft sign-in and expire after a period your
+With directory integration enabled, your Microsoft groups follow Entra. The Broker
+refreshes them periodically, and an administrator can refresh a group immediately.
+
+With directory integration off, Microsoft groups come from your Microsoft sign-in and expire after a period your
 operator configures (eight hours by default). A new Microsoft login refreshes
 them. If your deployment enables automatic renewal, one Microsoft sign-in is
 enough: while you or your agents keep using the Broker, it renews your groups
@@ -595,7 +603,7 @@ What you can do, from a signed-in browser session:
   with the Broker.
 
 Services know you by the **username** on your account. It normally comes
-from your email address and only an administrator can change it. A key
+from your profile email. Changing that email leaves an assigned username in place. An administrator can also assign or withhold your username manually. A key
 works only while your account has a usable username, and a change of your
 username ends the keys you created before it; create new ones afterwards.
 

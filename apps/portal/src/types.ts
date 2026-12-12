@@ -413,6 +413,7 @@ export type PrincipalCreateBody = {
   selfServiceEnabled?: boolean;
   agentTokenIssuance?: PrincipalAgentTokenIssuanceSetting;
 } & (
+  | { kind: "user"; microsoftUserObjectId: string; principalId?: never; microsoftEnrollment?: never }
   | { kind: "user"; microsoftEnrollment: { email: string }; principalId?: never }
   | { kind: "user" | "service_account"; principalId: string; microsoftEnrollment?: never }
 );
@@ -430,6 +431,8 @@ export type MicrosoftEnrollment = {
 };
 
 export type PrincipalRecord = {
+  /** Present on administration list and detail responses. */
+  microsoftBlockedAt?: string | null;
   microsoftEnrollment: MicrosoftEnrollment | null;
   signInMethods: SignInMethods;
   principalId: string;
@@ -451,6 +454,9 @@ export type PrincipalRecord = {
 };
 
 export type GroupRecord = {
+  linked?: boolean;
+  localMemberCount?: number;
+  failingMappingCount?: number;
   agentTokenIssuance: GroupAgentTokenIssuanceSetting;
   /** The access key types the group allows. */
   accessKeyTypes?: GroupAccessKeyTypes;
@@ -478,7 +484,23 @@ export type GroupMemberRecord = {
   membership?: GroupMembershipProvenance | null;
 };
 
+export type DirectoryChoice = {
+  objectId: string;
+  displayName: string;
+  /** User search results only. */
+  accountEnabled?: boolean;
+  mail?: string | null;
+  userPrincipalName?: string | null;
+  linkedPrincipalId?: string | null;
+  mappedGroupId?: string | null;
+};
+export type DirectoryMember = { objectId: string; displayName: string; mail: string | null; accountEnabled: boolean; principalId: string | null };
+export type DirectoryMemberList = { group: {objectId: string; displayName: string}; count: number; members: DirectoryMember[] };
+
 export type ExternalGroupBinding = {
+  directoryName?: string | null;
+  directoryRefreshedAt?: string | null;
+  directoryError?: string | null;
   bindingId: string;
   externalGroupId: string;
   groupId: string;
@@ -539,6 +561,8 @@ export type GroupDetail = GroupRecord & {
 };
 
 export type PrincipalDetail = PrincipalRecord & {
+  /** Present during a Microsoft block. False when an administrator also disabled the account. */
+  microsoftLiftsDisable?: boolean;
   agentTokenIssuancePolicy: AgentTokenIssuancePolicy;
   /** The server's per-type decision for every configured access key type. */
   accessKeyTypePolicy?: AccessKeyTypePolicy;
@@ -563,6 +587,7 @@ export type LoginMethodRecord = {
     userObjectId: string;
     /** Group renewal of this Microsoft method; null when it has no renewal record. */
     membershipRenewal: MicrosoftMembershipRenewal | null;
+    groupsReceived: boolean | null;
   };
   status: string;
   passwordSetAt?: string | null;
@@ -607,9 +632,12 @@ export type SelfServiceLimit = {
 
 /** `GET /v1/me`: the caller's identity summary plus their per-service invocation limits. */
 export type MeResult = IdentitySummary & {
+  /** Present only for an authenticated caller. */
+  systemAttention?: boolean;
   serviceLimits: SelfServiceLimit[];
   /** Present when the caller's principal has a Microsoft login method. */
   microsoftMembership?: MicrosoftMembership;
+  accountUsernameNotice: { previousName: string; currentName: string | null; endedKeys: number } | null;
 };
 
 /** A renewal record's state; an ended renewal reports why it ended. */
@@ -634,6 +662,8 @@ export type MicrosoftMembershipRenewal = {
 
 /** `/v1/me` `microsoftMembership`: the caller's Microsoft group evidence window and its renewal. */
 export type MicrosoftMembership = {
+  directory: boolean;
+  groupsReceived: boolean | null;
   /** When the current Microsoft group evidence expires; null when there is none. */
   validUntil: string | null;
   renewal: MicrosoftMembershipRenewal | null;
@@ -663,6 +693,7 @@ export type ConfigReloadAttempt = {
 };
 
 export type ConfigStatusResult = {
+  microsoftDirectory: { enabled: boolean; failingMappings: number };
   microsoftEnrollment: { available: boolean; tenantId: string | null };
   generation: number;
   configHash: string;

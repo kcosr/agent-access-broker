@@ -151,6 +151,15 @@ async fn principal_creation_keeps_profile_email_and_microsoft_enrollment_explici
             }),
             "automation",
         ),
+        (
+            vec![
+                "create",
+                "--microsoft-user-object-id",
+                "12345678-1234-1234-1234-123456789abc",
+            ],
+            json!({"microsoftUserObjectId":"12345678-1234-1234-1234-123456789abc","kind":"user","role":"user","selfServiceEnabled":true}),
+            GENERATED_PRINCIPAL_ID,
+        ),
     ] {
         Mock::given(method("POST"))
             .and(path("/v1/admin/principals"))
@@ -171,7 +180,7 @@ async fn principal_creation_keeps_profile_email_and_microsoft_enrollment_explici
         assert_eq!(response["result"]["principalId"], principal_id);
     }
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     let enrolled: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert!(enrolled.get("principalId").is_none());
     assert_eq!(enrolled["email"], "profile@example.test");
@@ -188,6 +197,35 @@ async fn principal_creation_keeps_profile_email_and_microsoft_enrollment_explici
 async fn principal_creation_rejects_invalid_id_forms_without_sending_requests() {
     let server = MockServer::start().await;
     for args in [
+        vec!["create", "alice", "--microsoft-user-object-id", "id"],
+        vec![
+            "create",
+            "--microsoft-user-object-id",
+            "id",
+            "--email",
+            "a@example.test",
+        ],
+        vec![
+            "create",
+            "--microsoft-user-object-id",
+            "id",
+            "--display-name",
+            "Alice",
+        ],
+        vec![
+            "create",
+            "--microsoft-user-object-id",
+            "id",
+            "--external-subject",
+            "alice",
+        ],
+        vec![
+            "create",
+            "--microsoft-user-object-id",
+            "id",
+            "--microsoft-enrollment-email",
+            "a@example.test",
+        ],
         vec!["create"],
         vec!["create", "--email", "profile@example.test"],
         vec!["create", "--kind", "service_account"],

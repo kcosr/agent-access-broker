@@ -125,6 +125,10 @@ impl TokenEndpointResponse {
         }
     }
 
+    pub fn into_body(self) -> TokenEndpointBody {
+        self.body
+    }
+
     pub fn status(&self) -> Option<u16> {
         self.status
     }
