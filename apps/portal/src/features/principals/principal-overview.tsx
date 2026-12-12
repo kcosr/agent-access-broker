@@ -385,12 +385,14 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   const [enableError, setEnableError] = useState<string | null>(null);
   const localActive = localPassword?.status === "active";
   const enableLabel = localPassword ? "Re-enable local password sign-in" : "Enable local password sign-in";
-  useEffect(() => {
-    setObjectId("");
+  function selectIdentity(id: string) {
+    setObjectId(id);
     setConfirmId("");
     setAcknowledged(false);
-  }, [principal.principalId]);
-  const canLink = !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
+    setLinkError(null);
+  }
+  useEffect(() => { selectIdentity(""); }, [principal.principalId]);
+  const canLink = !linking && !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
   return (
     <SettingsSection title="Sign-in methods" description="Enrollment is separate from user status and broker-wide sign-in availability.">
       {session.loginOptions?.localPassword?.enabled === false ? <p className="pt-prose">Local password sign-in is disabled for this broker. Enrolled methods are retained.</p> : null}
@@ -453,7 +455,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
         </> : <AdminButton icon="key" onClick={() => { setEnableAcknowledged(false); setEnableError(null); setEnableOpen(true); }}>{enableLabel}</AdminButton>}
 
       </SettingsRow>
-      <SettingsRow label="Microsoft" alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
+      <SettingsRow label="Microsoft" group alignTop help={control === "disabled" ? "Microsoft sign-in is not enabled for this broker." : session.loginOptions?.microsoft?.available === false ? "Microsoft sign-in is temporarily unavailable. Enrolled methods are retained." : undefined}>
         <div className="flex flex-1 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={microsoft?.status === "active" ? "success" : "neutral"}>{enrollment ? "Awaiting first Microsoft sign-in" : microsoft?.status ?? "not linked"}</Badge>
@@ -494,9 +496,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 setLinkError(null);
                 try {
                   await principals.linkMicrosoft(principal.principalId, objectId.trim());
-                  setObjectId("");
-                  setConfirmId("");
-                  setAcknowledged(false);
+                  selectIdentity("");
                 } catch (failure) {
                   setLinkError(errorMessage(failure));
                 } finally {
@@ -506,7 +506,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             >
               {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
-                <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />
+                <Input mono aria-label="Microsoft User Object ID" placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => selectIdentity(event.target.value)} disabled={!groupWritesEnabled || linking} />
                 <Input mono aria-label="Confirm Principal ID" placeholder={principal.principalId} value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />
               </div>
               <Checkbox
