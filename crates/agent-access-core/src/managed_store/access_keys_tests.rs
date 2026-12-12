@@ -1068,6 +1068,27 @@ fn shared_fixture(name: &str) -> String {
     .unwrap()
 }
 
+#[test]
+fn shared_max_group_answers_exercise_both_resolution_limits() {
+    for name in [
+        "answer.active.max-groups.json",
+        "answer.identity-token.active.max-groups.json",
+    ] {
+        let wire = shared_fixture(name);
+        let answer: Value = serde_json::from_str(&wire).unwrap();
+        let groups = answer["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), ACCESS_KEY_RESOLUTION_MAX_GROUPS);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.as_str().unwrap().len() == 128)
+        );
+        // Consumers must handle answers above the old cap even without whitespace.
+        assert!(serde_json::to_vec(&answer).unwrap().len() > 16 * 1024);
+        assert!(wire.len() <= ACCESS_KEY_RESOLUTION_MAX_ANSWER_BYTES);
+    }
+}
+
 /// The store produces exactly the active portal and administrator answers,
 /// for a service account and for a person, and the inactive answer of the
 /// shared fixtures.
