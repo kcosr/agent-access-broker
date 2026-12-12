@@ -716,8 +716,7 @@ async fn a_positional_array_is_never_read_as_a_setting_or_as_the_body_that_carri
             groups,
             json!({"groupId": "positional", "agentTokenIssuance": ["disabled", []]}),
         ),
-        // The profile PATCH, whose email renames a person, and principal
-        // creation, which names one.
+        // A profile PATCH and principal creation can both fill a missing name.
         (
             Method::PATCH,
             "/v1/admin/principals/alice",

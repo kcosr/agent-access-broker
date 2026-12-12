@@ -11,7 +11,7 @@ import { usePortalInvalidation } from "../data/invalidation";
 import type { GroupAccessKeyTypes, GroupAgentTokenIssuanceSetting, GroupRecord } from "../types";
 
 export type GroupPatch = { displayName?: string | null; description?: string | null; status?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes };
-export type NewGroup = { groupId: string; displayName: string; description: string; autoEnrollNewMicrosoftUsers: boolean; agentTokenIssuance: GroupAgentTokenIssuanceSetting };
+export type NewGroup = { groupId: string; externalGroupId?: string; displayName: string; description: string; autoEnrollNewMicrosoftUsers: boolean; agentTokenIssuance: GroupAgentTokenIssuanceSetting };
 
 export function groupProfilePatch(group: Pick<GroupRecord, "displayName" | "description" | "autoEnrollNewMicrosoftUsers">, draft: Omit<NewGroup, "groupId" | "agentTokenIssuance">): GroupPatch {
   const patch: GroupPatch = {};
@@ -43,6 +43,7 @@ export function useGroupActions() {
       await attempt((current) =>
         brokerApi.adminCreateGroup(current, {
           groupId,
+          ...(input.externalGroupId ? { externalGroupId: input.externalGroupId } : {}),
           displayName: input.displayName.trim() || undefined,
           description: input.description.trim() || undefined,
           autoEnrollNewMicrosoftUsers: input.autoEnrollNewMicrosoftUsers,
@@ -81,7 +82,7 @@ export function useGroupActions() {
       const removed = await attempt((current) => brokerApi.adminRemoveGroupMember(current, groupId, principalId));
       toast(
         removed.effectiveMembershipRemains
-          ? "Local membership removed. Microsoft membership remains effective until its displayed expiry."
+          ? "Local membership removed. Microsoft membership remains effective through its group mapping."
           : "Member removed",
         { tone: "success" }
       );
@@ -90,6 +91,11 @@ export function useGroupActions() {
 
     function confirmRemoveMember(groupId: string, principalId: string) {
       confirm({ title: "Remove member?", body: `Remove ${principalId} from ${groupId}?`, confirmLabel: "Remove member", onConfirm: () => removeMember(groupId, principalId) });
+    }
+
+    async function refreshDirectory(groupId: string) {
+      await attempt(current => brokerApi.refreshDirectoryGroup(current,groupId));
+      refreshMembership();
     }
 
     async function createMapping(groupId: string, externalGroupId: string) {
@@ -119,6 +125,6 @@ export function useGroupActions() {
       });
     }
 
-    return { create, patch, confirmDisable, addMember, removeMember, confirmRemoveMember, createMapping, setMappingStatus, deleteMapping, confirmDeleteMapping };
+    return { refreshDirectory, create, patch, confirmDisable, addMember, removeMember, confirmRemoveMember, createMapping, setMappingStatus, deleteMapping, confirmDeleteMapping };
   }, [attempt, toast, setModal, confirm, invalidate, navigate]);
 }

@@ -205,7 +205,7 @@ default_context = "default"
 # http://localhost:8080/v1/auth/oidc/microsoft/callback
 # Use authorization code flow, leave implicit grants disabled, set
 # groupMembershipClaims = "SecurityGroup", set Assignment required = Yes, and
-# assign the intended users/groups. Do not grant Microsoft Graph permissions.
+# assign the intended users/groups. Sign-in needs no Graph data permissions.
 # Production public_origin and its exact registered callback must use HTTPS.
 #
 # [browser_auth.oidc.microsoft]
@@ -217,19 +217,28 @@ default_context = "default"
 # flow_ttl = "10m"
 # max_pending_flows = 10000
 # jit_provisioning = true
-# external_membership_ttl = "8h"
-# membership_renewal = false
+# external_membership_ttl = "8h"  # default, 15m through 24h or "never"
+# membership_renewal = true       # default for finite lifetimes
+# directory_enabled = false  # true enables Graph-backed membership and the administrator pickers
+# directory_refresh_interval = "1h"  # 5 minutes through 24 hours
 #
 # The client-secret ref contains the nonempty value issued by Entra. The flow
 # key ref contains an independent unpadded base64url value that decodes to
 # exactly 32 random bytes. Microsoft group Object IDs are mapped to existing
-# broker groups through the admin API, CLI, or portal. Overage/distributed group
-# claims deny that login; the broker does not call Graph. An already linked user
-# may log in with a complete empty group list and retain any local access.
-# membership_renewal = true also requests offline_access at sign-in and keeps
-# each person's Microsoft refresh token, encrypted, so requests renew expiring
-# group evidence on demand. Keep public client flows disabled on the Entra app,
-# and grant admin consent for offline_access first where users cannot consent.
+# broker groups through the admin API, CLI, or portal. With directory integration
+# off, overage clears Microsoft contributions for existing or prepared users.
+# A usable renewal credential permits retry. Local access is independent.
+# Upgrade: omitting membership_renewal enables on-demand renewal by default.
+# Keep public client flows disabled. Check offline_access consent and the
+# credential key ring before upgrading. With directory integration off,
+# Microsoft sign-in requests offline_access and stores the refresh token
+# encrypted. Users without one sign in to the Broker with Microsoft once
+# before existing groups expire. Directory mode skips the scope and capture,
+# pauses renewal and keeps usable tokens for switch-off.
+# Set membership_renewal = false to require sign-in at expiry and delete
+# saved renewal tokens. With "never", omit membership_renewal or set it to
+# false. A fresh group list then has no scheduled expiry, so removed groups
+# can retain access indefinitely. Existing deadlines still apply.
 #
 # [portal]
 # enabled = true

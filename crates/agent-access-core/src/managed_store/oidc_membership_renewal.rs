@@ -134,8 +134,10 @@ impl OidcMembershipRenewalFailureCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OidcMembershipEvidence {
+    Directory,
     Replaced,
     KeptNewer,
+    GroupsNotReceived,
 }
 
 impl OidcMembershipEvidence {
@@ -143,6 +145,8 @@ impl OidcMembershipEvidence {
         match self {
             Self::Replaced => "replaced",
             Self::KeptNewer => "kept_newer",
+            Self::GroupsNotReceived => "groups_not_received",
+            Self::Directory => "directory",
         }
     }
 }
@@ -229,11 +233,12 @@ pub struct OidcMembershipRenewalLastFailure {
     pub at: String,
 }
 
-/// A principal's Microsoft login method, its evidence window (`None`
-/// without evidence) and its renewal row (`None` without one).
+/// A principal's Microsoft method and earliest membership deadline.
+/// A complete list with no deadline is valid until replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicrosoftMembershipRecord {
     pub login_method_id: String,
+    pub groups_received: Option<bool>,
     pub valid_until: Option<String>,
     pub renewal: Option<OidcMembershipRenewalRecord>,
 }
@@ -263,8 +268,9 @@ pub struct OidcMembershipRenewalAttemptRequest {
 
 /// What an attempt's outcome write must still find (design §8.8): the same
 /// provider generation, tenant and client, the method active with the same
-/// principal and subject, and the row at the token version read at attempt
-/// start.
+/// principal and subject, and the same token version and sign-in flow.
+/// A login started in directory mode can finish with renewal active
+/// without replacing a previously stored token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcMembershipRenewalFence {
     pub login_method_id: String,
@@ -274,6 +280,7 @@ pub struct OidcMembershipRenewalFence {
     pub tenant_id: String,
     pub client_id: String,
     pub token_version: String,
+    last_flow_sequence: Option<i64>,
 }
 
 /// A started attempt: its fence, the decrypted payload to redeem and the
@@ -376,12 +383,12 @@ pub enum OidcMembershipRenewalResult {
     },
     /// A failure that keeps renewal: `retrying` for `throttled` and
     /// `unavailable`, otherwise `blocked`, until `next_attempt_after`.
-    /// `observed_issued_at` is the raw `iat` of a trusted token that changed
-    /// no evidence (incomplete groups or a stale `iat`), which still raises
-    /// the watermark.
+    /// A trusted token's raw `iat` raises the watermark. Only confirmed
+    /// overage, never malformed or stale data, clears previous grants.
     Failed {
         code: OidcMembershipRenewalFailureCode,
         observed_issued_at: Option<i64>,
+        overage: bool,
         next_attempt_after: String,
     },
     /// Renewal ends until the next sign-in; the stored token is deleted.
@@ -994,28 +1001,34 @@ pub(super) fn rewrap(
     Ok(count)
 }
 
-/// The `observation_iat` of `login_method_id`'s row, when it has one.
+/// The login's highest trusted raw iat and whether renewal can also write evidence.
 pub(super) fn observation_iat(
     conn: &Connection,
     login_method_id: &str,
-) -> Result<Option<i64>, ManagedStoreError> {
+) -> Result<(Option<i64>, bool), ManagedStoreError> {
     conn.query_row(
-        "SELECT observation_iat FROM oidc_membership_renewals WHERE login_method_id = ?1",
+        "SELECT coalesce(r.observation_iat, m.microsoft_observation_iat), r.login_method_id IS NOT NULL
+         FROM principal_login_methods m LEFT JOIN oidc_membership_renewals r USING (login_method_id)
+         WHERE m.login_method_id = ?1",
         [login_method_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
-    .optional()
     .map_err(sql_unavailable)
 }
 
-/// Raises the row's `observation_iat` to `issued_at` if that is higher. A
-/// method without a row is unchanged.
+/// Keep the method's watermark when its optional renewal record is deleted.
 pub(super) fn raise_observation(
     conn: &Connection,
     login_method_id: &str,
     issued_at: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
+    conn.execute(
+        "UPDATE principal_login_methods SET microsoft_observation_iat = ?2
+         WHERE login_method_id = ?1 AND (microsoft_observation_iat IS NULL OR microsoft_observation_iat < ?2)",
+        params![login_method_id, issued_at],
+    )
+    .map_err(sql_unavailable)?;
     conn.execute(
         "UPDATE oidc_membership_renewals SET observation_iat = ?2, updated_at = ?3
          WHERE login_method_id = ?1 AND observation_iat < ?2",
@@ -1025,39 +1038,32 @@ pub(super) fn raise_observation(
     Ok(())
 }
 
-/// Raises the `observation_iat` of the row of `external_subject`'s
-/// Microsoft login method to `issued_at` if that is higher. A subject
-/// without a method or a method without a row is unchanged.
+/// A superseded or incomplete flow can still observe a newer token for an existing login.
 pub(super) fn raise_observation_for_subject(
     conn: &Connection,
     external_subject: &str,
     issued_at: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
-    conn.execute(
-        "UPDATE oidc_membership_renewals SET observation_iat = ?2, updated_at = ?3
-         WHERE observation_iat < ?2 AND login_method_id IN (
-           SELECT login_method_id FROM principal_login_methods
-           WHERE method = 'oidc' AND external_provider = 'microsoft' AND external_subject = ?1
-         )",
-        params![external_subject, issued_at, now],
-    )
-    .map_err(sql_unavailable)?;
+    if let Some(method) = oidc_login_method_for_subject(conn, external_subject)? {
+        raise_observation(conn, &method.login_method_id, issued_at, now)?;
+    }
     Ok(())
 }
 
 /// Records a sign-in with membership renewal enabled for `method`, inside
 /// the sign-in's transaction: a new token version holding the returned token
 /// in state `active`, or `ended` with `not_issued` when none was returned.
-/// Failures and the backoff are cleared and `observation_iat` raised to
-/// `issued_at`; `last_attempt_at` and `last_renewed_at` are kept, so a
-/// sign-in never shortens the minimum interval between attempts.
+/// An overage preserves a usable row's backoff and, when Microsoft did
+/// not send a successor, its token and original validation reference.
+/// No sign-in shortens the minimum interval between renewal attempts.
 pub(super) fn record_sign_in(
     conn: &Connection,
     method: &LoginMethodRecord,
     provider: &OidcProviderStateRecord,
     sign_in: &OidcMembershipRenewalSignIn,
-    issued_at: i64,
+    overage: bool,
+    observation_iat: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
     let external_subject = method
@@ -1065,6 +1071,22 @@ pub(super) fn record_sign_in(
         .as_deref()
         .filter(|_| method.method == "oidc")
         .ok_or_else(invalid_row)?;
+    if overage
+        && let Some(held) = row(conn, &method.login_method_id)?
+        && held.record()?.state != OidcMembershipRenewalState::Ended
+    {
+        let retained;
+        let payload = if let Some(issued) = sign_in.issued.as_deref() {
+            issued
+        } else {
+            let material = held
+                .material(&sign_in.key_ring, provider)?
+                .ok_or_else(invalid_row)?;
+            retained = RenewalPayload::new(material.refresh_token, material.reference);
+            &retained
+        };
+        return rotate(conn, &held, provider, &sign_in.key_ring, payload, now);
+    }
     let token_version = Uuid::new_v4().to_string();
     let encrypted = sign_in
         .issued
@@ -1122,7 +1144,7 @@ pub(super) fn record_sign_in(
             encrypted.as_ref().map(|encrypted| encrypted.nonce.clone()),
             encrypted.as_ref().map(|encrypted| encrypted.ciphertext.clone()),
             now,
-            issued_at,
+            observation_iat,
         ],
     )
     .map_err(sql_unavailable)?;
@@ -1178,7 +1200,7 @@ pub(super) fn renewal_hint(
              JOIN oidc_membership_renewals r ON r.login_method_id = lm.login_method_id
              JOIN oidc_provider_state ps ON ps.provider_id = 'microsoft'
              LEFT JOIN oidc_membership_refresh_state rs
-               ON rs.login_method_id = lm.login_method_id
+               ON rs.login_method_id = lm.login_method_id AND rs.groups_received=1
              WHERE p.principal_id = ?1 AND p.kind = 'user' AND p.status = 'active'
                AND lm.method = 'oidc' AND lm.external_provider = 'microsoft'
                AND lm.status = 'active' AND ps.enabled = 1
@@ -1226,7 +1248,7 @@ fn evidence_valid_until(
     login_method_id: &str,
 ) -> Result<Option<String>, ManagedStoreError> {
     conn.query_row(
-        "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
+        "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1 AND groups_received=1 AND valid_until IS NOT NULL",
         [login_method_id],
         |row| row.get(0),
     )
@@ -1282,6 +1304,16 @@ fn renewable_method(
     Ok((principal.kind == "user" && principal.status == "active").then_some(method))
 }
 
+fn last_flow_sequence(conn: &Connection, subject: &str) -> Result<Option<i64>, ManagedStoreError> {
+    conn.query_row(
+        "SELECT last_flow_sequence FROM oidc_subject_flow_watermarks WHERE external_subject=?1",
+        [subject],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_unavailable)
+}
+
 /// Whether the fence still holds in `conn`'s transaction; the provider row
 /// when it does.
 fn fence_holds(
@@ -1292,6 +1324,8 @@ fn fence_holds(
         return Ok(None);
     };
     if !provider.enabled
+        || provider.external_membership_ttl_seconds.is_none()
+        || super::microsoft_directory::directory_applied(conn)? == Some(true)
         || provider.config_generation != fence.config_generation
         || provider.tenant_id != fence.tenant_id
         || provider.client_id != fence.client_id
@@ -1303,6 +1337,7 @@ fn fence_holds(
     };
     if method.principal_id != fence.principal_id
         || method.external_subject.as_deref() != Some(fence.external_subject.as_str())
+        || last_flow_sequence(conn, &fence.external_subject)? != fence.last_flow_sequence
     {
         return Ok(None);
     }
@@ -1312,17 +1347,18 @@ fn fence_holds(
     Ok((row.token_version == fence.token_version).then_some(provider))
 }
 
-/// Stores `rotation` in `row`'s place under a new token version.
+/// Stores `payload` in `row`'s place under a new token version.
 fn rotate(
     conn: &Connection,
     row: &StoredRow,
     provider: &OidcProviderStateRecord,
-    rotation: &OidcMembershipRenewalRotation,
+    key_ring: &CredentialKeyRing,
+    payload: &RenewalPayload,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
     let token_version = Uuid::new_v4().to_string();
     let encrypted = encrypt(
-        &rotation.key_ring,
+        key_ring,
         &Binding {
             login_method_id: &row.login_method_id,
             external_subject: row.external_subject.as_deref().unwrap_or_default(),
@@ -1330,8 +1366,8 @@ fn rotate(
             client_id: &provider.client_id,
             token_version: &token_version,
         },
-        rotation.key_ring.active_key_id(),
-        &rotation.payload,
+        key_ring.active_key_id(),
+        payload,
     )?;
     conn.execute(
         "UPDATE oidc_membership_renewals
@@ -1383,7 +1419,9 @@ impl ManagedStore {
         };
         let provider = match oidc_provider_state(&tx)? {
             Some(provider)
-                if provider.enabled && provider.config_generation == request.config_generation =>
+                if provider.enabled
+                    && provider.config_generation == request.config_generation
+                    && super::microsoft_directory::directory_applied(&tx)? != Some(true) =>
             {
                 provider
             }
@@ -1410,7 +1448,10 @@ impl ManagedStore {
         {
             return skip(tx, OidcMembershipRenewalSkip::AttemptInterval);
         }
-        let ahead = i64::try_from(provider.external_membership_ttl_seconds / 4).unwrap_or(i64::MAX);
+        let Some(ttl) = provider.external_membership_ttl_seconds else {
+            return skip(tx, OidcMembershipRenewalSkip::ProviderChanged);
+        };
+        let ahead = i64::try_from(ttl / 4).unwrap_or(i64::MAX);
         if let Some(valid_until) = evidence_valid_until(&tx, &method.login_method_id)?
             && stored_time(&valid_until)?.signed_duration_since(now_time) > Duration::seconds(ahead)
         {
@@ -1423,11 +1464,13 @@ impl ManagedStore {
             params![method.login_method_id, now],
         )
         .map_err(sql_unavailable)?;
+        let subject = method.external_subject.ok_or_else(invalid_row)?;
         let start = OidcMembershipRenewalStart {
             fence: OidcMembershipRenewalFence {
                 login_method_id: method.login_method_id.clone(),
                 principal_id: method.principal_id.clone(),
-                external_subject: method.external_subject.clone().unwrap_or_default(),
+                last_flow_sequence: last_flow_sequence(&tx, &subject)?,
+                external_subject: subject,
                 config_generation: provider.config_generation,
                 tenant_id: provider.tenant_id.clone(),
                 client_id: provider.client_id.clone(),
@@ -1448,8 +1491,8 @@ impl ManagedStore {
     /// than every trusted observation, and raises the watermark either way
     /// (§8.7); it stores a returned refresh token under a new token version,
     /// records `last_renewed_at` and clears failures. A failure counts toward
-    /// `failure_count` and leaves the evidence to expire; an ending deletes
-    /// the stored token.
+    /// `failure_count` and leaves evidence to expire, except that a fresh
+    /// overage clears it immediately. An ending deletes the stored token.
     pub fn commit_oidc_membership_renewal(
         &self,
         request: OidcMembershipRenewalCommitRequest,
@@ -1496,39 +1539,72 @@ impl ManagedStore {
         row.record()?;
         let mut evidence = None;
         let mut membership_changed = false;
-        match &request.result {
+        let observation = match &request.result {
             OidcMembershipRenewalResult::Renewed {
                 issued_at,
                 external_group_ids,
-            } => {
-                if *issued_at > row.observation_iat {
-                    let ttl = i64::try_from(provider.external_membership_ttl_seconds)
-                        .map_err(|_| invalid_row())?;
-                    let evidence_at =
-                        DateTime::<Utc>::from_timestamp((*issued_at).min(now_time.timestamp()), 0)
-                            .ok_or_else(|| input_invalid("membership renewal iat is invalid"))?;
-                    let valid_until = evidence_at + Duration::seconds(ttl);
-                    let before = evidence_bindings(&tx, login_method_id)?;
-                    let matched = matched_external_group_bindings(&tx, external_group_ids)?;
-                    replace_oidc_membership_evidence_tx(
-                        &tx,
-                        login_method_id,
-                        &matched,
-                        &OidcEvidenceWindow {
-                            observed_at: &now,
-                            evidence_at: &normalized_timestamp(evidence_at),
-                            valid_until: &normalized_timestamp(valid_until),
-                        },
-                    )?;
-                    membership_changed = evidence_bindings(&tx, login_method_id)? != before;
-                    evidence = Some(OidcMembershipEvidence::Replaced);
-                } else {
-                    evidence = Some(OidcMembershipEvidence::KeptNewer);
-                }
+            } => Some((*issued_at, Some(external_group_ids))),
+            OidcMembershipRenewalResult::Failed {
+                code: OidcMembershipRenewalFailureCode::GroupsIncomplete,
+                observed_issued_at: Some(issued_at),
+                overage: true,
+                ..
+            } => Some((*issued_at, None)),
+            _ => None,
+        };
+        if let Some((issued_at, groups)) = observation {
+            let ttl = i64::try_from(
+                provider
+                    .external_membership_ttl_seconds
+                    .ok_or_else(invalid_row)?,
+            )
+            .map_err(|_| invalid_row())?;
+            let evidence_at =
+                DateTime::<Utc>::from_timestamp(issued_at.min(now_time.timestamp()), 0)
+                    .ok_or_else(|| input_invalid("membership renewal iat is invalid"))?;
+            let valid_until = evidence_at + Duration::seconds(ttl);
+            if valid_until <= now_time {
+                return Ok(OidcMembershipRenewalCommit::Superseded);
+            }
+            if issued_at > row.observation_iat {
+                let before = evidence_bindings(&tx, login_method_id)?;
+                let (matched, source) = match groups {
+                    Some(ids) => (
+                        matched_external_group_bindings(&tx, ids)?,
+                        OidcMembershipEvidence::Replaced,
+                    ),
+                    None => (Vec::new(), OidcMembershipEvidence::GroupsNotReceived),
+                };
+                replace_oidc_membership_evidence_tx(
+                    &tx,
+                    login_method_id,
+                    &matched,
+                    source,
+                    &OidcEvidenceWindow {
+                        observed_at: &now,
+                        evidence_at: &normalized_timestamp(evidence_at),
+                        valid_until: Some(&normalized_timestamp(valid_until)),
+                    },
+                )?;
+                membership_changed = evidence_bindings(&tx, login_method_id)? != before;
+                evidence = Some(source);
+            } else {
+                evidence = Some(OidcMembershipEvidence::KeptNewer);
+            }
+        }
+        if let Some(rotation) = &request.rotation {
+            rotate(
+                &tx,
+                &row,
+                &provider,
+                &rotation.key_ring,
+                &rotation.payload,
+                &now,
+            )?;
+        }
+        match &request.result {
+            OidcMembershipRenewalResult::Renewed { issued_at, .. } => {
                 raise_observation(&tx, login_method_id, *issued_at, &now)?;
-                if let Some(rotation) = &request.rotation {
-                    rotate(&tx, &row, &provider, rotation, &now)?;
-                }
                 tx.execute(
                     "UPDATE oidc_membership_renewals
                      SET state = 'active', ended_reason = NULL, failure_count = 0,
@@ -1546,9 +1622,6 @@ impl ManagedStore {
             } => {
                 if let Some(issued_at) = observed_issued_at {
                     raise_observation(&tx, login_method_id, *issued_at, &now)?;
-                }
-                if let Some(rotation) = &request.rotation {
-                    rotate(&tx, &row, &provider, rotation, &now)?;
                 }
                 let state = match code {
                     OidcMembershipRenewalFailureCode::Throttled
@@ -1590,7 +1663,12 @@ impl ManagedStore {
         let record = self::row(&tx, login_method_id)?
             .ok_or_else(invalid_row)?
             .record()?;
-        let membership = effective_membership_at_conn(&tx, &request.fence.principal_id, &now)?;
+        let membership = effective_membership_at_conn(
+            self.microsoft_directory,
+            &tx,
+            &request.fence.principal_id,
+            &now,
+        )?;
         let valid_until = evidence_valid_until(&tx, login_method_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(OidcMembershipRenewalCommit::Committed(Box::new(
@@ -1606,7 +1684,7 @@ impl ManagedStore {
     }
 
     /// The evidence window of `login_method_id`: when its Microsoft group
-    /// evidence expires, or `None` when it has none.
+    /// evidence expires, or `None` when it has no token deadline.
     pub fn oidc_membership_valid_until(
         &self,
         login_method_id: &str,
@@ -1625,12 +1703,28 @@ impl ManagedStore {
         let Some(method) = oidc_login_method_for_principal(&conn, principal_id)? else {
             return Ok(None);
         };
-        let valid_until = evidence_valid_until(&conn, &method.login_method_id)?;
+        // Never use a transferred binding as a token renewal window. It
+        // still has a deadline to show the person whose grants depend on it.
+        let (valid_until, groups_received) = conn.query_row(
+            "SELECT coalesce(
+                (SELECT MIN(min(transition_until, coalesce(valid_until, transition_until)))
+                 FROM external_principal_groups WHERE login_method_id=?1 AND transition_until IS NOT NULL),
+                CASE WHEN rs.groups_received=1 THEN rs.valid_until END),
+                rs.groups_received
+             FROM oidc_provider_state ps LEFT JOIN oidc_membership_refresh_state rs
+               ON rs.login_method_id=?1 AND ps.directory_applied=0
+             WHERE ps.provider_id='microsoft'",
+            [&method.login_method_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_unavailable)?.unwrap_or_default();
         let renewal = row(&conn, &method.login_method_id)?
             .map(|row| row.record())
             .transpose()?;
         Ok(Some(MicrosoftMembershipRecord {
             login_method_id: method.login_method_id,
+            groups_received,
             valid_until,
             renewal,
         }))

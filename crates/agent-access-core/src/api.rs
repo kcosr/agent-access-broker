@@ -249,6 +249,8 @@ pub enum RouteFeature {
     Applications,
     /// A person's own access key routes: an access key type is configured.
     AccessKeys,
+    /// Administrator reads of the configured Microsoft directory.
+    MicrosoftDirectory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2335,6 +2337,7 @@ fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
     ];
     routes.extend(policy_admin_routes());
     routes.extend(principal_group_admin_routes());
+    routes.extend(microsoft_directory_routes());
     routes.extend(right_token_credential_admin_routes());
     set_request_body_schema(
         &mut routes,
@@ -2549,6 +2552,104 @@ fn policy_admin_routes() -> Vec<HttpRouteSpec> {
         &["expectedVersion"],
         1,
     );
+    routes
+}
+
+fn microsoft_directory_routes() -> Vec<HttpRouteSpec> {
+    let text = json!({"type":"string"});
+    let nullable = json!({"type":["string","null"]});
+    let object = |fields: &[(&str, Value)]| {
+        let props: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        json!({"type":"object","additionalProperties":false,"required":props.keys().collect::<Vec<_>>(),"properties":props})
+    };
+    let group = object(&[("objectId", text.clone()), ("displayName", text.clone())]);
+    let user_result = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text.clone()),
+        ("mail", nullable.clone()),
+        ("userPrincipalName", nullable.clone()),
+        ("accountEnabled", json!({"type":"boolean"})),
+        ("linkedPrincipalId", nullable.clone()),
+    ]);
+    let group_result = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text.clone()),
+        ("mappedGroupId", nullable.clone()),
+    ]);
+    let member = object(&[
+        ("objectId", text.clone()),
+        ("displayName", text),
+        ("mail", nullable.clone()),
+        ("accountEnabled", json!({"type":"boolean"})),
+        ("principalId", nullable),
+    ]);
+    let mut routes = Vec::new();
+    for (path, operation, search, items) in [
+        (
+            "/v1/admin/directory/microsoft/users",
+            "admin.directory.microsoft.users.search",
+            true,
+            user_result,
+        ),
+        (
+            "/v1/admin/directory/microsoft/groups",
+            "admin.directory.microsoft.groups.search",
+            true,
+            group_result,
+        ),
+        (
+            "/v1/admin/directory/microsoft/groups/{object_id}/members",
+            "admin.directory.microsoft.groups.members",
+            false,
+            member,
+        ),
+    ] {
+        let mut route = get_management_route(path, operation, RouteAccess::AdminWrite);
+        route.required_feature = Some(RouteFeature::MicrosoftDirectory);
+        if search {
+            route.query_params = vec![RouteParamSpec {
+                name: "q".into(),
+                required: true,
+                schema: json!({"type":"string","minLength":2,"maxLength":100}),
+            }];
+            route.result_schema = Some(object(&[(
+                "results",
+                json!({"type":"array","maxItems":20,"items":items}),
+            )]));
+        } else {
+            route.result_schema = Some(object(&[
+                ("group", group.clone()),
+                (
+                    "count",
+                    json!({"type":"integer","minimum":0,"maximum":10000}),
+                ),
+                (
+                    "members",
+                    json!({"type":"array","maxItems":10000,"items":items}),
+                ),
+            ]));
+        }
+        routes.push(route);
+    }
+    let mut refresh = no_body_route(
+        "POST",
+        "/v1/admin/groups/{group}/directory-refresh",
+        "admin.groups.directory_refresh",
+        RouteAccess::AdminWrite,
+        ResponseKind::ManagementEnvelope,
+        ExitPolicy::ManagementOk,
+    );
+    refresh.required_feature = Some(RouteFeature::MicrosoftDirectory);
+    refresh.result_schema = Some(json!({"type":"array","items":object(&[
+        ("bindingId",json!({"type":"string","format":"uuid"})),
+        ("externalGroupId",json!({"type":"string","format":"uuid"})),
+        ("groupId",json!({"type":"string"})),("status",json!({"enum":["active","disabled"]})),
+        ("directoryName",json!({"type":["string","null"]})),("directoryRefreshedAt",json!({"type":["string","null"]})),("directoryError",json!({"type":["string","null"]})),
+    ])}));
+    routes.push(refresh);
     routes
 }
 
@@ -3127,19 +3228,23 @@ fn principal_group_admin_routes() -> Vec<HttpRouteSpec> {
         "POST",
         "/v1/admin/principals",
         json!({"type":"object", "additionalProperties":false,
-        "description":"Create a principal. Microsoft enrollment creates a human user with a Broker-generated usr-UUIDv4 principalId, returned in the created principal record. Other accounts require an explicit principalId.",
+        "description":"Create a principal. A Microsoft directory pick or email enrollment creates a user with a Broker-generated usr-UUIDv4 principalId. Other accounts require an explicit principalId.",
         "properties":{
-            "principalId":{"type":"string","minLength":1,"description":"Required without microsoftEnrollment; must be omitted with microsoftEnrollment."},
+            "principalId":{"type":"string","minLength":1,"description":"Required for accounts created without microsoftEnrollment or microsoftUserObjectId."},
             "kind":{"type":"string","enum":["user","system","service_account"],"default":"user"},
             "displayName":{"type":["string","null"]}, "email":{"type":["string","null"]},
             "externalSubject":{"type":["string","null"]},
             "role":role_schema, "selfServiceEnabled":{"type":"boolean"},
             "agentTokenIssuance":principal_agent_token_issuance_schema(),
-            "microsoftEnrollment":microsoft_enrollment_body_schema("POST")
+            "microsoftEnrollment":microsoft_enrollment_body_schema("POST"),
+            "microsoftUserObjectId":{"type":"string","format":"uuid","description":"Microsoft user object ID. Requires directory integration."}
         },
-        "if":{"required":["microsoftEnrollment"]},
-        "then":{"not":{"required":["principalId"]},"properties":{"kind":{"const":"user"}}},
-        "else":{"required":["principalId"]}}),
+        "if":{"required":["microsoftUserObjectId"]},
+        "then":{"properties":{"kind":{"const":"user"},"principalId":false,"displayName":false,
+            "email":false,"externalSubject":false,"microsoftEnrollment":false}},
+        "else":{"if":{"required":["microsoftEnrollment"]},
+            "then":{"properties":{"kind":{"const":"user"},"principalId":false}},
+            "else":{"required":["principalId"]}}}),
     );
     routes
 }
@@ -3227,6 +3332,7 @@ fn group_write_body_schema(patch: bool) -> Value {
         schema["minProperties"] = json!(1);
         schema["properties"]["status"] = json!({"enum":["active","disabled"]});
     } else {
+        schema["properties"]["externalGroupId"] = json!({"type":"string","format":"uuid"});
         schema["required"] = json!(["groupId"]);
         schema["properties"]["groupId"] = json!({"type":"string","minLength":1});
         schema["properties"]["autoEnrollNewMicrosoftUsers"]["default"] = json!(false);
@@ -3250,6 +3356,7 @@ fn group_record_schema(detail: bool) -> Value {
             "autoEnrollNewMicrosoftUsers":group_auto_enrollment_schema(),
             "createdAt":{"type":["string","null"]}, "createdBy":{"type":["string","null"]},
             "updatedAt":{"type":["string","null"]}, "updatedBy":{"type":["string","null"]},
+            "linked":{"type":"boolean"}, "localMemberCount":{"type":"integer","minimum":0}, "failingMappingCount":{"type":"integer","minimum":0},
             "disabledAt":{"type":["string","null"]}, "memberCount":{"type":"integer","minimum":0}
         }
     });
@@ -3419,7 +3526,8 @@ fn microsoft_enrollment_body_schema(method: &str) -> Value {
         "description":"Pending Microsoft token email to match. Surrounding whitespace is trimmed and ASCII letters are lowercased. Must be email-shaped with a dotted domain, contain no control characters, and fit 320 UTF-8 bytes. Independent of profile email; no UPN fallback."
     }));
     required.push("email");
-    json!({"type":"object", "additionalProperties":false, "required":required, "properties":properties})
+    json!({"type":"object", "description":"Pending Microsoft email enrollment. Refused while directory integration is on.",
+           "additionalProperties":false, "required":required, "properties":properties})
 }
 
 fn microsoft_enrollment_record_schema() -> Value {
@@ -4951,9 +5059,43 @@ mod managed_identity_contract_tests {
             })
             .unwrap();
         assert_eq!(&variant["properties"]["body"], schema);
-        let validator = jsonschema::validator_for(schema).unwrap();
-        let send_validator = jsonschema::validator_for(variant).unwrap();
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(schema)
+            .unwrap();
+        let send_validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(variant)
+            .unwrap();
+        let id = "00000000-aaaa-4444-8888-123456789abc";
         for (body, valid) in [
+            (json!({"microsoftUserObjectId":id}), true),
+            (
+                json!({"microsoftUserObjectId":id,"kind":"user","role":"auditor"}),
+                true,
+            ),
+            (json!({"microsoftUserObjectId":"invalid"}), false),
+            (
+                json!({"microsoftUserObjectId":id,"kind":"service_account"}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"principalId":"someone"}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"displayName":null}),
+                false,
+            ),
+            (json!({"microsoftUserObjectId":id,"email":null}), false),
+            (
+                json!({"microsoftUserObjectId":id,"externalSubject":null}),
+                false,
+            ),
+            (
+                json!({"microsoftUserObjectId":id,"microsoftEnrollment":{"email":"ada@example.test"}}),
+                false,
+            ),
             (
                 json!({"microsoftEnrollment":{"email":"ada@example.test"}}),
                 true,

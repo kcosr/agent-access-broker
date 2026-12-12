@@ -12,16 +12,14 @@ pub(crate) enum AdminAccountUsernamesCommand {
     List,
     /// Show one principal's username: its mode, the name held and where it stands.
     Inspect { principal: String },
-    /// Set how a person's name is decided. from_email follows the email: it derives at
-    /// once for a person whose name was set by hand, and only fills in a missing name
-    /// for one who already follows it. manual keeps the name held now until an
-    /// administrator changes it.
+    /// Both modes keep the current username. from_email fills a missing username
+    /// from an eligible email. manual leaves it unassigned until explicitly set.
     Mode {
         principal: String,
         #[arg(value_parser = ["from_email", "manual"])]
         mode: String,
     },
-    /// Set a person's username by hand; the person stops following their email.
+    /// Set a person's username in manual mode.
     /// A changed name ends the person's access keys.
     Set {
         principal: String,

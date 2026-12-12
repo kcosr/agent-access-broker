@@ -547,6 +547,37 @@ fn reason_codes_have_expected_statuses() {
         );
     }
     let oidc_codes = [
+        (
+            ReasonCode::DirectoryUnavailable,
+            "directory_unavailable",
+            503,
+        ),
+        (
+            ReasonCode::DirectoryObjectNotFound,
+            "directory_object_not_found",
+            404,
+        ),
+        (
+            ReasonCode::DirectoryNotSecurityGroup,
+            "directory_not_security_group",
+            400,
+        ),
+        (ReasonCode::DirectoryTooLarge, "directory_too_large", 400),
+        (
+            ReasonCode::MicrosoftObjectIdRequired,
+            "microsoft_object_id_required",
+            400,
+        ),
+        (
+            ReasonCode::GroupMembershipManagedByMicrosoft,
+            "group_membership_managed_by_microsoft",
+            409,
+        ),
+        (
+            ReasonCode::PrincipalBlockedByMicrosoft,
+            "principal_blocked_by_microsoft",
+            409,
+        ),
         (ReasonCode::OidcUnavailable, "oidc_unavailable", 503),
         (ReasonCode::OidcFlowInvalid, "oidc_flow_invalid", 400),
         (ReasonCode::OidcFlowExpired, "oidc_flow_expired", 400),
@@ -2436,6 +2467,38 @@ fn microsoft_oidc_accepts_the_strict_single_provider_configuration() {
 }
 
 #[test]
+fn microsoft_directory_config_checks_prerequisite_and_interval() {
+    let mut config = microsoft_oidc_broker();
+    for interval in ["5m", "1h", "24h"] {
+        config
+            .browser_auth
+            .oidc
+            .microsoft
+            .directory_refresh_interval = interval.to_owned();
+        validate_broker_config(&config).unwrap();
+    }
+    for interval in ["299s", "86401s", "never"] {
+        config
+            .browser_auth
+            .oidc
+            .microsoft
+            .directory_refresh_interval = interval.to_owned();
+        assert!(
+            validation_errors(validate_broker_config(&config))
+                .iter()
+                .any(|message| message.contains("directory_refresh_interval"))
+        );
+    }
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    config.browser_auth.oidc.microsoft.enabled = false;
+    assert!(
+        validation_errors(validate_broker_config(&config))
+            .iter()
+            .any(|message| message.contains("directory_enabled requires"))
+    );
+}
+
+#[test]
 fn microsoft_oidc_requires_managed_browser_auth_backing() {
     let mut config = microsoft_oidc_broker();
     config.browser_auth.enabled = false;
@@ -2527,6 +2590,40 @@ fn microsoft_oidc_validates_secret_reference_shapes() {
 }
 
 #[test]
+fn microsoft_oidc_resolves_renewal_only_for_finite_lifetimes() {
+    for (value, expected) in [
+        ("", (Some(28_800), true)),
+        ("membership_renewal = false", (Some(28_800), false)),
+        ("external_membership_ttl = ' 015m '", (Some(900), true)),
+        (
+            "external_membership_ttl = '24h'\nmembership_renewal = true",
+            (Some(86_400), true),
+        ),
+        (
+            "external_membership_ttl = '1d'\nmembership_renewal = false",
+            (Some(86_400), false),
+        ),
+        ("external_membership_ttl = 'never'", (None, false)),
+        (
+            "external_membership_ttl = 'never'\nmembership_renewal = false",
+            (None, false),
+        ),
+    ] {
+        let config: MicrosoftOidcConfig = toml::from_str(value).unwrap();
+        assert_eq!(config.membership_settings().unwrap(), expected, "{value}");
+    }
+    for directory_enabled in [true, false] {
+        let mut config = microsoft_oidc_broker();
+        let microsoft = &mut config.browser_auth.oidc.microsoft;
+        microsoft.external_membership_ttl = "never".into();
+        microsoft.membership_renewal = Some(true);
+        microsoft.directory_enabled = directory_enabled;
+        let errors = validation_errors(validate_broker_config(&config));
+        assert_contains(&errors, "Remove membership_renewal or set it to false");
+    }
+}
+
+#[test]
 fn microsoft_oidc_enforces_flow_and_membership_bounds() {
     for ttl in ["2m", "15m"] {
         let mut config = microsoft_oidc_broker();
@@ -2540,12 +2637,12 @@ fn microsoft_oidc_enforces_flow_and_membership_bounds() {
         assert_contains(&errors, "browser_auth.oidc.microsoft.flow_ttl");
     }
 
-    for ttl in ["15m", "24h"] {
+    for ttl in ["15m", "24h", "never"] {
         let mut config = microsoft_oidc_broker();
         config.browser_auth.oidc.microsoft.external_membership_ttl = ttl.to_string();
         validate_broker_config(&config).unwrap();
     }
-    for ttl in ["899s", "25h", "never", "0h"] {
+    for ttl in ["899s", "25h", "NEVER", "0h"] {
         let mut config = microsoft_oidc_broker();
         config.browser_auth.oidc.microsoft.external_membership_ttl = ttl.to_string();
         let errors = validation_errors(validate_broker_config(&config));
@@ -2613,6 +2710,18 @@ fn microsoft_oidc_requires_https_except_loopback_development_and_test() {
 }
 
 #[test]
+fn microsoft_directory_enabled_requires_microsoft_sign_in() {
+    let mut config = microsoft_oidc_broker();
+    config.browser_auth.oidc.microsoft.directory_enabled = true;
+    assert!(validate_broker_config(&config).is_ok());
+    config.browser_auth.oidc.microsoft.enabled = false;
+    assert_contains(
+        &validation_errors(validate_broker_config(&config)),
+        "browser_auth.oidc.microsoft.directory_enabled requires Microsoft sign-in",
+    );
+}
+
+#[test]
 fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
     let mut config = sample_broker();
     config.browser_auth.oidc.microsoft = MicrosoftOidcConfig {
@@ -2625,7 +2734,9 @@ fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
         max_pending_flows: 0,
         jit_provisioning: true,
         external_membership_ttl: "invalid".to_string(),
-        membership_renewal: false,
+        directory_enabled: false,
+        directory_refresh_interval: "1h".to_owned(),
+        membership_renewal: None,
     };
     validate_broker_config(&config).unwrap();
 }

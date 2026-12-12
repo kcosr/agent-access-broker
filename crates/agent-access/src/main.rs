@@ -1228,8 +1228,8 @@ enum AdminPrincipalsCommand {
     Create {
         /// Explicit principal ID for local/service creation; omit for Microsoft enrollment.
         #[arg(
-            required_unless_present = "microsoft_enrollment_email",
-            conflicts_with = "microsoft_enrollment_email"
+            required_unless_present_any = ["microsoft_enrollment_email", "microsoft_user_object_id"],
+            conflicts_with_all = ["microsoft_enrollment_email", "microsoft_user_object_id"]
         )]
         principal: Option<String>,
         #[arg(long, default_value = "user")]
@@ -1241,6 +1241,9 @@ enum AdminPrincipalsCommand {
         /// Prepare Microsoft sign-in with a server-generated principal ID, independently of profile --email.
         #[arg(long)]
         microsoft_enrollment_email: Option<String>,
+        /// Create a user from a verified Microsoft directory object ID.
+        #[arg(long, conflicts_with_all = ["principal", "microsoft_enrollment_email", "display_name", "email", "external_subject"])]
+        microsoft_user_object_id: Option<String>,
         #[arg(long)]
         external_subject: Option<String>,
         #[arg(long, default_value = "user", value_parser = ["user", "auditor", "service_policy_manager", "admin"])]
@@ -12908,6 +12911,7 @@ async fn run_admin_principals_command(
             display_name,
             email,
             microsoft_enrollment_email,
+            microsoft_user_object_id,
             external_subject,
             role,
             self_service_enabled,
@@ -12922,6 +12926,15 @@ async fn run_admin_principals_command(
                     "role": role,
                     "selfServiceEnabled": self_service_enabled.unwrap_or(kind != "service_account"),
             });
+            if let Some(id) = microsoft_user_object_id {
+                let fields = body
+                    .as_object_mut()
+                    .expect("principal request is an object");
+                for field in ["displayName", "email", "externalSubject"] {
+                    fields.remove(field);
+                }
+                fields.insert("microsoftUserObjectId".into(), serde_json::json!(id));
+            }
             if let Some(principal) = principal {
                 body["principalId"] = serde_json::json!(principal);
             }

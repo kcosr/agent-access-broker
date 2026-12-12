@@ -427,6 +427,7 @@ async fn run_service(
     };
     // Its first pass resumes the revocations a previous process left pending.
     state.oauth_revocations.start(&state);
+    state.directory_refresh.start(&state);
 
     let coordinator = ShutdownCoordinator::new();
     let SignalSource { shutdown, reload } = signals;
@@ -712,6 +713,7 @@ async fn drain_lifecycle(
     // then stop before starting another batch.
     state.application_owners.begin_shutdown();
     // No revocation pass starts once shutdown has begun.
+    state.directory_refresh.stop();
     state.oauth_revocations.stop();
     // Nor does a membership renewal; those that have not submitted their
     // outcome write are cancelled and write nothing more.
@@ -816,6 +818,17 @@ async fn drain_lifecycle(
         .await
     {
         tracing::warn!(event = "oauth_revocation_shutdown_unfinished");
+    }
+    if !state
+        .directory_refresh
+        .shutdown(
+            remaining_shutdown_time(&coordinator, shutdown_timeout)
+                .unwrap_or_default()
+                .max(SHUTDOWN_DRAIN_FLOOR),
+        )
+        .await
+    {
+        tracing::warn!(event = "microsoft_directory_shutdown_unfinished");
     }
     // Submitted membership renewal writes run to completion and append their
     // audit records before the audit store closes. Each one that does not

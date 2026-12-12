@@ -7429,7 +7429,11 @@ fn microsoft_oidc_runtime_loads_redacted_local_configuration() {
     assert_eq!(microsoft.flow_ttl_seconds(), 600);
     assert_eq!(microsoft.max_pending_flows(), 10_000);
     assert!(microsoft.jit_provisioning());
-    assert_eq!(microsoft.external_membership_ttl_seconds(), 8 * 60 * 60);
+    assert_eq!(
+        microsoft.external_membership_ttl_seconds(),
+        Some(8 * 60 * 60)
+    );
+    assert!(microsoft.membership_renewal_active());
     assert_eq!(microsoft.secrets().client_secret(), "runtime-client-secret");
     assert_eq!(microsoft.secrets().flow_key(), &[9_u8; 32]);
     assert!(microsoft.config_fingerprint().starts_with("hmac-sha256:"));

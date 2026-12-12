@@ -20,7 +20,7 @@ async function fixture(page: Page, pending = true) {
     groups: [], groupMemberships: [], activePolicyGroupSubjects: [], policyReferenceSections: [], signInMethods: { localPassword: "absent", microsoft: "absent" }, ...stamp
   };
   const model = {
-    principal, role: "admin", available: true, microsoftEnabled: false, linked: false, conflict: false, rejectCreate: false, rejectGroup: false, retryGroup: false,
+    principal, role: "admin", available: true, directoryEnabled: false, microsoftEnabled: false, linked: false, conflict: false, rejectCreate: false, rejectGroup: false, retryGroup: false,
     writes: [] as { path: string; method: string; body: Record<string, unknown>; query?: Record<string, string> }[], errors: [] as string[]
   };
   page.on("pageerror", (error) => model.errors.push(error.message));
@@ -55,7 +55,7 @@ async function fixture(page: Page, pending = true) {
       authenticated: true, principal: "admin", role: model.role, selfServiceEnabled: false, csrfHeader: "x-csrf-token", csrfToken: "fixture",
       loginOptions: { localPassword: { enabled: true }, microsoft: { enabled: model.microsoftEnabled, available: model.microsoftEnabled } }
     };
-    else if (path === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture", microsoftEnrollment: { available: model.available, tenantId: reservation().tenantId } };
+    else if (path === "/v1/admin/config/status") result = { identityAuthority: "managed", policyAuthority: "managed", generation: 1, loadedAt: stamp.createdAt, configHash: "fixture", microsoftDirectory: { enabled: model.directoryEnabled }, microsoftEnrollment: { available: model.available, tenantId: reservation().tenantId } };
     else if (path === "/v1/admin/principals") {
       if (write) {
         principal.principalId = body.microsoftEnrollment ? returnedId : body.principalId as string;
@@ -66,6 +66,7 @@ async function fixture(page: Page, pending = true) {
       result = write ? principal : [principal];
     } else if (path === `/v1/admin/principals/${principal.principalId}`) {
       if (write) Object.assign(principal, body);
+      if (write && body.status === "disabled" && principal.microsoftBlockedAt) principal.microsoftLiftsDisable = false;
       result = principal;
     } else if (path === endpoint) {
       if (method === "POST") principal.microsoftEnrollment = { ...reservation(), matchEmail: body.email as string };
@@ -315,7 +316,7 @@ for (const action of ["edit", "cancel"] as const) {
     await dialog.getByRole("button", { name: "Refresh enrollment", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     if (action === "edit") {
-      await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft login", exact: true })).toBeVisible();
+      await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft sign-in", exact: true })).toBeVisible();
       await expect(signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true })).toHaveCount(0);
     } else await expect(signIn(page)).toContainText("replacement");
     expect(model.writes).toHaveLength(1);
@@ -345,6 +346,133 @@ test("established Microsoft methods offer no pending-enrollment creation", async
   model.linked = true;
   model.principal.signInMethods.microsoft = "active";
   await page.goto(`${assets.baseUrl}/ui/admin/principals/prepared`);
-  await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft login", exact: true })).toBeVisible();
+  await expect(signIn(page).getByRole("button", { name: "Unlink Microsoft sign-in", exact: true })).toBeVisible();
   await expect(signIn(page).getByRole("button", { name: "Prepare Microsoft sign-in", exact: true })).toHaveCount(0);
+});
+
+test("portal entry shows a released username until the caller's affected keys are gone", async ({ page }) => {
+  await fixture(page);
+  let notice: { previousName: string; currentName: string | null; endedKeys: number } | null =
+    { previousName: "first", currentName: "second", endedKeys: 2 };
+  await page.route("**/v1/me", route => route.fulfill({ json: { authenticated: true, serviceLimits: [], accountUsernameNotice: notice } }));
+  await page.goto(assets.baseUrl + "/ui/admin/principals");
+  await expect(page.getByText("Your account username changed")).toBeVisible();
+  await expect(page.getByText("2 access keys no longer work.", { exact: false })).toContainText("second");
+  await expect(page.getByText("Revoke the affected keys and create replacements.", { exact: false })).toContainText("have been revoked or have expired");
+  notice = { previousName: "second", currentName: null, endedKeys: 1 };
+  await page.reload();
+  await expect(page.getByText("You currently have no username.", { exact: false })).toContainText("1 access key no longer works.");
+  await expect(page.getByText("You currently have no username.", { exact: false })).toContainText("contact an administrator");
+  notice = null;
+  await page.reload();
+  await expect(page.getByText("Your account username changed")).toHaveCount(0);
+});
+
+test("directory profiles show their block and protect only the fields managed by Microsoft", async ({ page }) => {
+  const model = await fixture(page);
+  model.directoryEnabled = true;
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  await expect(signIn(page).getByRole("button", {name:"Cancel Microsoft enrollment",exact:true})).toBeEnabled();
+  await expect(signIn(page).getByRole("button", {name:"Edit Microsoft enrollment",exact:true})).toHaveCount(0);
+  await expect(signIn(page).getByRole("combobox", {name:"Microsoft user"})).toHaveCount(0);
+  await expect(signIn(page)).toContainText("The pending email is read-only.");
+  const profile = page.getByRole("region", { name: "Profile", exact: true });
+  await expect(profile.getByRole("textbox")).toHaveCount(1);
+  await expect(profile.getByText("profile@example.test", { exact: true })).toBeVisible();
+  await profile.getByRole("textbox").fill("Prepared locally");
+  await profile.getByRole("button", { name: "Save profile" }).click();
+  await expect.poll(() => model.writes.map(w => w.body)).toContainEqual({displayName: "Prepared locally"});
+  model.principal.microsoftEnrollment = null;
+  model.linked = true;
+  model.principal.signInMethods.microsoft = "active";
+  model.principal.microsoftBlockedAt = stamp.updatedAt;
+  model.principal.microsoftLiftsDisable = true;
+  model.principal.status = "disabled";
+  await page.reload();
+  await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
+  await expect(page.getByRole("button", {name:"Enable user"})).toHaveCount(0);
+  await expect(page.getByText("The block lifts when Microsoft confirms this account is enabled.")).toBeVisible();
+  await expect(profile.getByRole("textbox")).toHaveCount(0);
+  await expect(profile.getByRole("button", { name: "Save profile" })).toHaveCount(0);
+  await expect(profile.getByText("Prepared locally", { exact: true })).toBeVisible();
+  await expect(profile.getByText("profile@example.test", { exact: true })).toBeVisible();
+  await expect(profile.getByText("Microsoft directory refresh updates this name.")).toBeVisible();
+  await expect(profile.getByText("Microsoft manages this account’s email.")).toBeVisible();
+
+  model.principal.principalId = returnedId;
+  model.principal.groups = ["platform-engineers", "data-analysts", "support"];
+  await page.route("**/v1/admin/principals", route => route.fulfill({json:{ok:true, result:[
+    model.principal,
+    {...model.principal, principalId:"independent", displayName:"Independent User", role:"admin", status:"active", microsoftBlockedAt:null,
+      signInMethods:{localPassword:"active",microsoft:"active"}},
+    {...model.principal, principalId:"pending", displayName:"Pending User", status:"active", microsoftBlockedAt:null,
+      microsoftEnrollment:reservation(), signInMethods:{localPassword:"absent",microsoft:"absent"}}
+  ]}}));
+  await page.goto(assets.baseUrl + "/ui/admin/principals");
+  const blocked = page.getByRole("row").filter({hasText: "Prepared locally"});
+  await expect(blocked.getByText("Disabled", {exact: true})).toBeVisible();
+  const cell = blocked.getByRole("rowheader");
+  const badge = cell.getByText("Blocked by Microsoft", {exact:true});
+  for (const width of [1440, 1024]) {
+    await page.setViewportSize({width,height:900});
+    await expect(badge).toBeInViewport({ratio:1});
+    await expect(blocked).not.toHaveClass(/is-dim/);
+    expect(await badge.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        const bounds = parent.getBoundingClientRect();
+        if (getComputedStyle(parent).overflowX !== "visible" && (box.left < bounds.left - 1 || box.right > bounds.right + 1)) return false;
+        if (parent.tagName === "TR") break;
+      }
+      return true;
+    })).toBe(true);
+    const scroller = page.getByRole("region",{name:"Users table"});
+    if (width === 1024) {
+      await expect(page.getByText("Scroll horizontally to see all columns.")).toBeVisible();
+      await expect(scroller.getByText("Awaiting first Microsoft sign-in",{exact:true})).toBeVisible();
+      await expect(scroller.getByText("Local password (independent)",{exact:true})).toBeVisible();
+      expect(await scroller.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+      await scroller.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      await expect(scroller.getByRole("columnheader",{name:"Updated"})).toBeInViewport({ratio:1});
+      await expect(scroller.getByRole("columnheader",{name:"Email"})).toBeInViewport({ratio:1});
+    }
+    await expect(page.getByRole("columnheader", {name:"Groups",exact:true})).toBeInViewport({ratio:1});
+  }
+});
+
+test("an administrator can keep a Microsoft-blocked user disabled locally", async ({page}) => {
+  const model = await fixture(page, false);
+  model.directoryEnabled = model.linked = true;
+  model.principal.signInMethods.microsoft = "active";
+  model.principal.microsoftBlockedAt = stamp.updatedAt;
+  model.principal.microsoftLiftsDisable = true;
+  model.principal.status = "disabled";
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  const keep = page.getByRole("button", {name: "Keep disabled locally", exact: true});
+  const enable = page.getByRole("button", {name: "Enable user", exact: true});
+  await keep.click();
+  const dialog = page.getByRole("alertdialog", {name: "Keep disabled locally?"});
+  await expect(dialog).toContainText("will stay disabled even if Microsoft restores access");
+  expect(model.writes).toEqual([]);
+  await dialog.getByRole("button", {name: "Keep disabled locally"}).click();
+  await expect(page.getByText(/An administrator also disabled this account/)).toBeVisible();
+  expect(model.writes).toEqual([{method: "PATCH", path: "/v1/admin/principals/prepared", body: {status: "disabled"}}]);
+  await expect(keep).toHaveCount(0);
+  await expect(enable).toHaveCount(0);
+  model.directoryEnabled = false;
+  await page.reload();
+  await expect(enable).toBeVisible();
+  await expect(keep).toHaveCount(0);
+});
+
+test("an unlinked user's profile help follows the directory switch", async ({page}) => {
+  const model = await fixture(page, false);
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  const profile = page.getByRole("region", {name:"Profile",exact:true});
+  await expect(profile).toContainText("Successful Microsoft sign-in refreshes this name");
+  model.directoryEnabled = true;
+  await page.reload();
+  await expect(profile).toContainText("Once this account is linked to Microsoft, the directory refresh keeps its name and email up to date.");
+  await expect(profile).not.toContainText("Successful Microsoft sign-in refreshes this name");
+  await expect(profile.getByRole("textbox")).toHaveCount(2);
 });

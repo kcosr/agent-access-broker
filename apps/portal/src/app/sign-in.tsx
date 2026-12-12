@@ -13,6 +13,7 @@ import { useSession } from "./session";
 import { usePortalTheme } from "./theme";
 
 const OIDC_ERRORS: Record<string, string> = {
+  directory_unavailable: "Broker could not confirm your account with Microsoft. Try again in a few minutes.",
   oidc_unavailable: "Microsoft sign-in is unavailable right now. Try again later.",
   oidc_flow_invalid: "The sign-in attempt could not be verified. Start again.",
   oidc_flow_expired: "The sign-in attempt expired. Start again.",
@@ -90,7 +91,7 @@ export function SignInPage() {
               {oidcError.requestId ? (
                 <>
                   {" "}
-                  Request ID <span className="wb-num">{oidcError.requestId}</span>.
+                  <span className="inline-block max-w-full align-bottom truncate" title={oidcError.requestId}>Request ID <span className="wb-num">{oidcError.requestId}</span>.</span>
                 </>
               ) : null}
             </Banner>

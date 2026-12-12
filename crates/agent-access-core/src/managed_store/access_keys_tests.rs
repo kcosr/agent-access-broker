@@ -4261,7 +4261,18 @@ fn snapshot_migration_preserves_point_resolution_and_only_qualifying_legacy_keys
         },
     )
     .unwrap();
-    principal(&old, "robot", "service_account", None);
+    // Current principal creation reads membership columns introduced in 045.
+    old.connection
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO principals
+             (principal_id, kind, status, created_at, updated_at, created_by, role,
+              self_service_enabled, agent_token_issuance)
+             VALUES ('robot', 'service_account', 'active', ?1, ?1, 'admin', 'user', 0, 'disabled')",
+            [normalized_timestamp(Utc::now())],
+        )
+        .unwrap();
     let types = access_key_types();
     old.set_principal_access_key_types_for_test("robot", &["batch", "inference"], &[], &types);
     let raw = generate_access_key();

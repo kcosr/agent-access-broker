@@ -728,6 +728,12 @@ impl OAuthManager {
         })
     }
     pub fn activate(&self) -> Result<(), OAuthError> {
+        self.activate_with_directory_switch(None)
+    }
+    pub(crate) fn activate_with_directory_switch(
+        &self,
+        directory_switch: Option<bool>,
+    ) -> Result<(), OAuthError> {
         self.inner.store.oauth_reconcile(
             &self.inner.ring,
             &self
@@ -745,6 +751,7 @@ impl OAuthManager {
                     )
                 })
                 .collect(),
+            directory_switch,
         )?;
         self.inner.active.store(true, Ordering::Release);
         Ok(())
@@ -753,7 +760,7 @@ impl OAuthManager {
         self.inner.active.store(false, Ordering::Release);
     }
     pub fn disable_all(store: &ManagedStore) -> Result<(), OAuthError> {
-        store.oauth_disable_all()
+        store.oauth_disable_all(None)
     }
     pub fn config(&self) -> &OAuthConfig {
         &self.inner.config

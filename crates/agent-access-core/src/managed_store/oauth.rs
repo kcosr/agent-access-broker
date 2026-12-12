@@ -324,7 +324,7 @@ pub(crate) fn linked_login_subject(
     .map_err(|_| OAuthError::Storage)
 }
 fn active(conn: &Connection, owner: &str) -> Result<(), OAuthError> {
-    let p = principal_by_id(conn, owner).map_err(|_| OAuthError::Principal)?;
+    let p = principal_by_id_without_groups(conn, owner).map_err(|_| OAuthError::Principal)?;
     if p.status != "active" || p.kind != "user" {
         return Err(OAuthError::Principal);
     }
@@ -384,6 +384,7 @@ impl ManagedStore {
         &self,
         ring: &CredentialKeyRing,
         registrations: &BTreeMap<String, ReconciledRegistration>,
+        directory_switch: Option<bool>,
     ) -> Result<(), OAuthError> {
         let mut conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
         let tx = conn
@@ -441,6 +442,9 @@ impl ManagedStore {
                     write(&tx, ring, &row.owner, &row.registration, &state)?;
                 }
             }
+        }
+        if let Some(enabled) = directory_switch {
+            super::microsoft_directory::apply_switch_tx(&tx, enabled)?;
         }
         tx.commit().map_err(|_| OAuthError::Storage)?;
         self.configure_oauth_revocation(Some(super::oauth_revocation::RevocationCapture {
@@ -562,7 +566,10 @@ fn check_configuration(
     Ok(())
 }
 impl ManagedStore {
-    pub(crate) fn oauth_disable_all(&self) -> Result<(), OAuthError> {
+    pub(crate) fn oauth_disable_all(
+        &self,
+        directory_switch: Option<bool>,
+    ) -> Result<(), OAuthError> {
         let mut conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -586,6 +593,9 @@ impl ManagedStore {
         // Without a registration no client can revoke the kept families.
         let abandoned =
             super::oauth_revocation::abandon_all(&tx, crate::oauth::revocation::clock())?;
+        if let Some(enabled) = directory_switch {
+            super::microsoft_directory::apply_switch_tx(&tx, enabled)?;
+        }
         tx.commit().map_err(|_| OAuthError::Storage)?;
         self.configure_oauth_revocation(None);
         for (owner, registration) in affected {
@@ -625,6 +635,7 @@ mod tests {
                         revokes: false,
                     },
                 )]),
+                None,
             )
             .unwrap();
         let state = SlotState {

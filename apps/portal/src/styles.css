@@ -257,6 +257,11 @@
 }
 
 /* ---------- forms */
+.wb-modal.pt-directory-confirm {
+  width: min(56rem, calc(100vw - 2rem));
+  overflow-wrap: anywhere;
+}
+
 /* Field spacing comes from the kit's wb-form-stack and wb-form-row. This row
    keeps two equal columns where wb-form-row would wrap: in narrow modals
    (under its 2 × 200px) and around bare inputs (no Field). Narrower than
@@ -670,6 +675,13 @@
   max-width: var(--wb-list-max);
   padding: 12px var(--wb-pane-x) 0;
 }
+.pt-mapping-banners {
+  max-width: none;
+  padding-bottom: 12px;
+}
+.pt-directory-mappings tbody :is(td, th) {
+  vertical-align: top;
+}
 .wb-kv + .pt-prose,
 .pt-prose + .wb-kv {
   margin-top: 10px;
@@ -787,4 +799,67 @@
   margin: 0 0 4px;
   font-size: var(--wb-fs-14);
   font-weight: var(--wb-fw-semibold);
+}
+
+.pt-directory-account-id {
+  display: inline-block;
+  max-inline-size: 17ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.wb-rows[aria-label="Microsoft security group"] .wb-option-desc {
+  font-family: var(--wb-font-mono);
+}
+/* An unsuccessful search is announced in the results. It cannot be selected. */
+.wb-rows:is([aria-label="Microsoft user"], [aria-label="Microsoft security group"]) .wb-option[aria-disabled="true"]:has(> .wb-icon),
+.wb-rows:is([aria-label="Microsoft user"], [aria-label="Microsoft security group"]) .wb-option[aria-disabled="true"] > .wb-icon {
+  color: var(--wb-danger-text);
+  opacity: 1;
+}
+body:has(.wb-modal .pt-directory-picker [aria-expanded="true"]) .wb-listbox:has(> [aria-label="Microsoft user"]) {
+  max-height: min(15rem, 30dvh);
+}
+.pt-mapping-error {
+  text-wrap: pretty;
+}
+.pt-group-failure-slot {
+  min-inline-size: 6.5rem;
+}
+.pt-microsoft-method {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+}
+.pt-microsoft-method .wb-num {
+  overflow-wrap: anywhere;
+}
+.pt-confirm-principal-id::placeholder {
+  font-family: var(--wb-font-sans);
+}
+/* Keep all desktop columns reachable when the sidebar leaves a narrow pane. */
+.pt-principals-scroll {
+  display: contents;
+}
+.pt-principals-scroll-help {
+  display: none;
+}
+@container wb-main (min-width: 701px) and (max-width: 940px) {
+  .pt-principals-scroll-help {
+    display: block;
+    margin-block: 0 6px;
+  }
+  .pt-principals-scroll {
+    display: block;
+    overflow-x: auto;
+  }
+  .pt-principals-table {
+    min-inline-size: 68rem;
+    margin-inline: 0;
+  }
+  .pt-principals-table .wb-cell-p4 {
+    display: table-cell;
+  }
 }

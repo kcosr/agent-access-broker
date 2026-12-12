@@ -138,16 +138,20 @@ pub(crate) async fn admit_membership_renewal(
     let Some(provider) = snapshot.microsoft_oidc.as_ref() else {
         return RenewalAdmission::Proceed;
     };
-    if !provider.config().membership_renewal()
+    if !snapshot
+        .runtime
+        .microsoft_oidc()
+        .is_some_and(|config| config.membership_renewal_active())
         || provider.provider_generation() == 0
         || hint.state == OidcMembershipRenewalState::Ended
     {
         return RenewalAdmission::Proceed;
     }
+    let Some(ttl) = provider.config().external_membership_ttl_seconds() else {
+        return RenewalAdmission::Proceed;
+    };
     let now = provider.clock().now();
-    let ahead = ChronoDuration::seconds(
-        i64::try_from(provider.config().external_membership_ttl_seconds() / 4).unwrap_or(i64::MAX),
-    );
+    let ahead = ChronoDuration::seconds(i64::try_from(ttl / 4).unwrap_or(i64::MAX));
     let remaining = hint
         .valid_until
         .as_deref()
@@ -543,7 +547,12 @@ impl MembershipRenewals {
             return FlightEnd::Skipped("provider_changed");
         };
         let config_generation = provider.provider_generation();
-        if !provider.config().membership_renewal() || config_generation == 0 {
+        if !snapshot
+            .runtime
+            .microsoft_oidc()
+            .is_some_and(|config| config.membership_renewal_active())
+            || config_generation == 0
+        {
             return FlightEnd::Skipped("provider_changed");
         }
         if self.throttle_active(provider.clock().now()) {
@@ -611,6 +620,7 @@ impl MembershipRenewals {
             classification => OidcMembershipRenewalResult::Failed {
                 code: failure_code(classification),
                 observed_issued_at: outcome.issued_at,
+                overage: outcome.overage,
                 next_attempt_after: timestamp(
                     membership_renewal_next_attempt(
                         classification,
@@ -691,6 +701,7 @@ impl MembershipRenewals {
             classification: MembershipRenewalClassification::Unavailable,
             diagnostics: TokenEndpointDiagnostics::default(),
             issued_at: None,
+            overage: false,
             groups: Default::default(),
             refresh_token: None,
         };
@@ -781,25 +792,32 @@ impl MembershipRenewals {
                     }
                     usable
                 });
-                match validated.claims.additional_claims().classify_groups() {
-                    MicrosoftGroupClaimClassification::Complete(groups) => {
-                        let ttl = provider.config().external_membership_ttl_seconds();
-                        if membership_renewal_issued_at_stale(
+                if provider
+                    .config()
+                    .external_membership_ttl_seconds()
+                    .is_none_or(|ttl| {
+                        membership_renewal_issued_at_stale(
                             validated.issued_at,
                             provider.clock().now(),
                             ttl,
-                        ) {
-                            MembershipRenewalClassification::InvalidResponse
-                        } else {
+                        )
+                    })
+                {
+                    MembershipRenewalClassification::InvalidResponse
+                } else {
+                    redemption.refresh_token = refresh_token;
+                    match validated.claims.additional_claims().classify_groups() {
+                        MicrosoftGroupClaimClassification::Complete(groups) => {
                             redemption.groups = groups;
-                            redemption.refresh_token = refresh_token;
                             MembershipRenewalClassification::Renewed
                         }
-                    }
-                    MicrosoftGroupClaimClassification::Overage
-                    | MicrosoftGroupClaimClassification::Malformed(_) => {
-                        redemption.refresh_token = refresh_token;
-                        MembershipRenewalClassification::GroupsIncomplete
+                        MicrosoftGroupClaimClassification::Overage => {
+                            redemption.overage = true;
+                            MembershipRenewalClassification::GroupsIncomplete
+                        }
+                        MicrosoftGroupClaimClassification::Malformed(_) => {
+                            MembershipRenewalClassification::GroupsIncomplete
+                        }
                     }
                 }
             }
@@ -855,6 +873,7 @@ struct Redemption {
     diagnostics: TokenEndpointDiagnostics,
     /// The validated token's raw `iat`, for every trusted observation.
     issued_at: Option<i64>,
+    overage: bool,
     groups: std::collections::BTreeSet<String>,
     refresh_token: Option<String>,
 }

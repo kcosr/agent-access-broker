@@ -82,8 +82,15 @@ impl ManagedStore {
                     .filter(|current| current.application_id == id)
                     .cloned()
             };
-            let AccessKeyResolution::Active(facts) =
-                access_keys::evaluate(&tx, &policy, access_key_types, &current, &record, now)?
+            let AccessKeyResolution::Active(facts) = access_keys::evaluate(
+                self.microsoft_directory,
+                &tx,
+                &policy,
+                access_key_types,
+                &current,
+                &record,
+                now,
+            )?
             else {
                 return Ok(ApplicationTokenStatus::Inactive);
             };

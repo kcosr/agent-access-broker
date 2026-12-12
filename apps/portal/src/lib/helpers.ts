@@ -516,8 +516,19 @@ export function generateTemporaryPassword(principalId: string) {
   throw new Error("Generated password matched the principal. Try again.");
 }
 
+export const DIRECTORY_LIMIT_MESSAGE = "This group exceeds the limit of 10,000 members or 100 pages.";
+
 export function errorMessage(error: unknown) {
   if (error instanceof ApiError) {
+    switch (error.reasonCode) {
+      case "directory_unavailable": return "Microsoft directory information is unavailable. Try again.";
+      case "directory_object_not_found": return "Microsoft could not find this directory object.";
+      case "directory_not_security_group": return "The selected Microsoft group is not a security group.";
+      case "directory_too_large": return DIRECTORY_LIMIT_MESSAGE;
+      case "microsoft_object_id_required": return "Pick a person from the Microsoft directory.";
+      case "group_membership_managed_by_microsoft": return "Microsoft manages membership in this group.";
+      case "principal_blocked_by_microsoft": return "Microsoft has blocked this account.";
+    }
     const suffix = error.reasonCode ? ` (${error.reasonCode})` : "";
     return `${error.message}${suffix}`;
   }

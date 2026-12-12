@@ -61,7 +61,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id(&tx, principal)?)?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
         identity_access::identity_access_conn(&tx, principal)?;
         set_token(&tx, ring, principal, token)?;
         let result = metadata(&tx, principal)?;
@@ -75,7 +75,7 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
     ) -> Result<String, ManagedStoreError> {
         let conn = self.connection.lock().unwrap();
-        require_interactive_principal(&principal_by_id(&conn, principal)?)?;
+        require_interactive_principal(&principal_by_id_without_groups(&conn, principal)?)?;
         let (key, nonce, ciphertext): (String, Vec<u8>, Vec<u8>) = conn.query_row(
             "SELECT key_id, nonce, ciphertext FROM principal_identity_tokens WHERE principal_id=?1 AND fingerprint IS NOT NULL", [principal],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
@@ -91,7 +91,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id(&tx, principal)?)?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
         identity_access::identity_access_conn(&tx, principal)?;
         let changed = tx
             .execute(
@@ -128,7 +128,7 @@ impl ManagedStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id(&tx, principal)?)?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
         identity_access::identity_access_conn(&tx, principal)?;
         let before = metadata(&tx, principal)?;
         if before.revision != expected_revision {
@@ -171,7 +171,7 @@ fn metadata(
     conn: &Connection,
     principal: &str,
 ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
-    require_interactive_principal(&principal_by_id(conn, principal)?)?;
+    require_interactive_principal(&principal_by_id_without_groups(conn, principal)?)?;
     conn.query_row(
         "SELECT fingerprint IS NOT NULL, enabled, read_only, revision, updated_at
          FROM principal_identity_tokens WHERE principal_id=?1",

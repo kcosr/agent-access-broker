@@ -390,7 +390,7 @@ fn agent_token_issuance_membership_is_active_deduplicated_and_managed_only() {
         let mut conn = store.connection.lock().unwrap();
         let tx = conn.transaction().unwrap();
         let principal = principal_by_id_without_groups(&tx, "alice").unwrap();
-        agent_token_issuance::policy_at_conn(
+        agent_token_issuance::policy_at_conn(false,
             &tx,
             &principal,
             &test_issuance_environment(AgentTokenIssuanceAuthority::Managed),

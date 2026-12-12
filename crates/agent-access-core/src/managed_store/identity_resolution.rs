@@ -1,5 +1,5 @@
 //! Identity-token facts for a resolving service, independent of Broker-tool access.
-use super::access_keys::{account_standing, active_local_groups, owner};
+use super::access_keys::{account_standing, key_groups, owner};
 use super::*;
 
 /// The canonical SHA-256 spelling accepted for an identity token.
@@ -100,7 +100,7 @@ impl ManagedStore {
         let Some(principal) = principal else {
             return Ok(IdentityTokenResolution::Unknown);
         };
-        let resolved = identity_token_standing(&tx, &policy, &principal)?;
+        let resolved = identity_token_standing(self.microsoft_directory, &tx, &policy, &principal)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(resolved)
     }
@@ -109,6 +109,7 @@ impl ManagedStore {
 /// Shared by fingerprint lookup and the peer-credential operation, in the
 /// transaction that locates the token or local account.
 pub(super) fn identity_token_standing(
+    directory_on: bool,
     conn: &Connection,
     policy: &crate::AccountUsernamePolicy,
     principal_id: &str,
@@ -120,7 +121,7 @@ pub(super) fn identity_token_standing(
             kind: AccessKeySubjectKind::User,
             id: name.account_username,
         });
-    match account_standing(conn, policy, &account, principal_id)? {
+    match account_standing(directory_on, conn, policy, &account, principal_id)? {
         Ok(name) => Ok(IdentityTokenResolution::Active(IdentityTokenFacts {
             principal_id: principal_id.into(),
             subject: AccessKeySubject {
@@ -128,7 +129,7 @@ pub(super) fn identity_token_standing(
                 id: name.account_username,
             },
             username_incarnation: name.incarnation,
-            groups: active_local_groups(conn, principal_id)?,
+            groups: key_groups(directory_on, conn, principal_id)?,
         })),
         Err(problem) => Ok(IdentityTokenResolution::Inactive {
             owner: current_owner,

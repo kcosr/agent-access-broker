@@ -7,6 +7,7 @@ pub(crate) mod audit_actions;
 pub(crate) mod common;
 pub(crate) mod connections;
 pub(crate) mod credentials;
+pub(crate) mod directory;
 pub(crate) mod oauth;
 pub(crate) mod policy;
 pub(crate) mod resources;

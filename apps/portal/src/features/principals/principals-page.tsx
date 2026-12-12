@@ -84,7 +84,8 @@ export function PrincipalsPage() {
   const { setModal } = useModal();
   const principalsQuery = useAdminPrincipals();
   const groupsQuery = useAdminGroups();
-  const authorities = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const authorities = writeAuthorities(config);
   const principals = principalsQuery.data ?? [];
   const groups = groupsQuery.data ?? [];
   const list = useTableUrlState(PRINCIPALS_STATE, "item");
@@ -218,23 +219,30 @@ export function PrincipalsPage() {
       label="Groups"
       rows={shownGroups}
       rowId={(group) => group.groupId}
-      columns={GROUP_COLUMNS}
+      columns={groupColumns(config?.microsoftDirectory?.enabled === true, shownGroups.some(group => Boolean(group.failingMappingCount)))}
       rowHref={(group) => list.itemHref(group.groupId)}
       onRowFollow={(group) => list.open(group.groupId, "replace")}
       rowDim={(group) => group.status !== "active"}
       {...tableProps}
     />
   ) : (
-    <DataTable
-      label={KIND_LABEL[state.kind].plural}
-      rows={shownPrincipals}
-      rowId={(principal) => principal.principalId}
-      columns={state.kind === "service-accounts" ? SERVICE_ACCOUNT_COLUMNS : USER_COLUMNS}
-      rowHref={(principal) => list.itemHref(principal.principalId)}
-      onRowFollow={(principal) => list.open(principal.principalId, "replace")}
-      rowDim={(principal) => principal.status !== "active"}
-      {...tableProps}
-    />
+    <>
+      {shownPrincipals.length > 0 && <p id="pt-principals-scroll-help" className="pt-principals-scroll-help wb-field-hint">Scroll horizontally to see all columns.</p>}
+      <div className="pt-principals-scroll" role="region" aria-label={`${KIND_LABEL[state.kind].plural} table`}
+        aria-describedby={shownPrincipals.length ? "pt-principals-scroll-help" : undefined} tabIndex={0}>
+      <DataTable
+          className="pt-principals-table"
+          label={KIND_LABEL[state.kind].plural}
+          rows={shownPrincipals}
+          rowId={(principal) => principal.principalId}
+          columns={state.kind === "service-accounts" ? SERVICE_ACCOUNT_COLUMNS : USER_COLUMNS}
+          rowHref={(principal) => list.itemHref(principal.principalId)}
+          onRowFollow={(principal) => list.open(principal.principalId, "replace")}
+          rowDim={(principal) => principal.status !== "active" && !principal.microsoftBlockedAt}
+          {...tableProps}
+        />
+      </div>
+    </>
   );
 
   return (
@@ -297,8 +305,11 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
       primary: true,
       sortable: true,
       truncate: true,
-      minWidth: "16ch",
-      cell: (principal) => principalName(principal)
+      minWidth: "9rem",
+      cell: (principal) => principal.microsoftBlockedAt ? <>
+        {principalName(principal)}
+        <span className="mt-1 block"><Badge tone="danger">Blocked by Microsoft</Badge></span>
+      </> : principalName(principal)
     },
     {
       key: "id",
@@ -307,7 +318,7 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
       priority: 2,
       // IDs show in full up to the cap; the name and groups take the spare width.
       hug: "32ch",
-      className: "wb-cell-mono",
+      className: "wb-cell-mono pt-principal-id",
       cell: (principal) => principal.principalId
     },
     ...(serviceAccounts
@@ -354,7 +365,7 @@ function principalColumns(serviceAccounts: boolean): DataColumn<PrincipalRecord>
 const USER_COLUMNS = principalColumns(false);
 const SERVICE_ACCOUNT_COLUMNS = principalColumns(true);
 
-const GROUP_COLUMNS: DataColumn<GroupRecord>[] = [
+const groupColumns = (directory: boolean, showFailures: boolean): DataColumn<GroupRecord>[] => [
   statusColumn<GroupRecord>(),
   {
     key: "name",
@@ -363,7 +374,11 @@ const GROUP_COLUMNS: DataColumn<GroupRecord>[] = [
     sortable: true,
     truncate: true,
     minWidth: "16ch",
-    cell: (group) => groupName(group)
+    cell: (group) => groupName(group),
+    extra: group => directory && group.linked ? <span className="inline-flex items-center gap-2">
+      <Badge variant="outline">Linked</Badge>
+      {showFailures && <span className="pt-group-failure-slot">{Boolean(group.failingMappingCount) && <Badge tone="danger">Refresh failed</Badge>}</span>}
+    </span> : null
   },
   {
     key: "id",
@@ -381,7 +396,11 @@ const GROUP_COLUMNS: DataColumn<GroupRecord>[] = [
     sortable: true,
     firstSortDir: "desc",
     align: "end",
-    cell: (group) => group.memberCount
+    cell: (group) => <span className="inline-flex flex-wrap items-center justify-end gap-2">
+      <span>{group.memberCount}{directory && group.linked && group.localMemberCount !== undefined && group.localMemberCount > 0
+        ? ` · ${group.localMemberCount} local ${plural(group.localMemberCount, "member")}`
+        : null}</span>
+    </span>
   },
   {
     key: "description",
@@ -423,6 +442,7 @@ function PrincipalDrawer({ principal, onClose, returnFocus }: { principal: Princ
         <>
           <StatePill tone={principal.status === "active" ? "success" : "neutral"}>{principal.status}</StatePill>
           {<Badge tone={principal.role === "admin" ? "info" : "neutral"}>{ROLE_LABELS[principal.role]}</Badge>}
+          {principal.microsoftBlockedAt ? <Badge tone="danger">Blocked by Microsoft</Badge> : null}
           {!serviceAccount ? <SignInMethodBadges methods={principal.signInMethods} awaitingMicrosoft={Boolean(principal.microsoftEnrollment)} /> : null}
           {principal.email ? <span>{principal.email}</span> : null}
         </>

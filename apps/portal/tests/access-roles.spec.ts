@@ -169,6 +169,137 @@ test("mapped groups explain durable local membership when Microsoft enrollment i
 });
 
 for (const role of ["admin", "auditor"] as const) {
+  test(`${role} sees directory membership and its permitted group controls`, async ({ page }) => {
+    const model = await fixture(page, role, false);
+    const group = "00000000-0000-0000-0000-000000000123";
+    let refreshes = 0;
+    await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}})}));
+    await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:1}})}));
+    await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
+      groupId:"onboarding",displayName:"Onboarding",status:"active",linked:true,memberCount:2,
+      autoEnrollNewMicrosoftUsers:true,agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},
+      members:[{principalId:"target",displayName:"Target",membership:{source:"microsoft",microsoft:[],local:null}},
+        {principalId:"prepared",displayName:"Prepared locally",membership:{source:"local",microsoft:[],local:{addedBy:"admin",addedAt:"2026-10-20T02:04:06Z"}}}],
+      policyReferenceSections:[]
+    })}));
+    await page.route("**/external-group-bindings",route=>route.fulfill({json:envelope([{
+      bindingId:"mapping",externalGroupId:group,groupId:"onboarding",status:"active",directoryName:"Entra Readers",
+      directoryRefreshedAt:"2026-10-20T02:04:06Z",directoryError:"directory_unavailable"
+    }])}));
+    await page.route("**/directory-refresh",route=>{refreshes++;return route.fulfill({json:envelope([])});});
+    await page.route(`**/microsoft/groups/${group}/members`,route=>route.fulfill({json:envelope({
+      group:{objectId:group,displayName:"Entra Readers"},count:3,
+      members:[{objectId:group,principalId:"target",displayName:"Target",mail:null,accountEnabled:true},
+        {objectId:"00000000-0000-0000-0000-000000000124",principalId:"other",displayName:"Other",mail:null,accountEnabled:true},
+        {objectId:"00000000-0000-0000-0000-000000000125",principalId:"prepared",displayName:"Directory person",mail:"prepared@example.test",accountEnabled:true}]
+    })}));
+    await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
+    await expect(page.getByText("Entra Readers",{exact:true})).toBeVisible();
+    const mapping = page.getByRole("row").filter({hasText:"Entra Readers"});
+    await expect(mapping).toContainText("Last successful refresh");
+    await expect(mapping.locator('time[datetime="2026-10-20T02:04:06.000Z"]')).toBeVisible();
+    await expect(mapping.getByText(/The last refresh could not reach Microsoft/)).toHaveText(role === "admin"
+      ? "The last refresh could not reach Microsoft. It will retry automatically, or you can press Refresh now."
+      : "The last refresh could not reach Microsoft. It will retry automatically.");
+    const banner = page.locator(".wb-banner").filter({hasText:"The directory refresh updates membership for enabled group links."});
+    const table = page.getByRole("table", {name:"Microsoft group mappings"});
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({width,height:900});
+      const bannerBox = await banner.boundingBox();
+      const tableBox = await table.boundingBox();
+      const inset = await table.getByRole("columnheader").first().evaluate(el => parseFloat(getComputedStyle(el).paddingLeft));
+      expect(Math.abs(bannerBox!.x - tableBox!.x - inset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(bannerBox!.width - tableBox!.width + 2 * inset)).toBeLessThanOrEqual(1);
+      expect(tableBox!.y - bannerBox!.y - bannerBox!.height).toBeGreaterThan(4);
+      for (const cell of await mapping.locator("th, td").all()) await expect(cell).toHaveCSS("vertical-align","top");
+    }
+    const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
+    const refresh = page.getByRole("button",{name:"Refresh now",exact:true});
+    if(role==="admin"){
+      await expect(page.getByText("Microsoft directory refresh failed",{exact:true})).toBeVisible();
+      await live.click();
+      await expect(page.getByRole("table",{name:"Members in Microsoft"})).toContainText("Entra");
+      const prepared = page.getByRole("table",{name:"Members in Microsoft"}).getByRole("row").filter({hasText:"prepared@example.test"});
+      await expect(prepared).toHaveCount(1);
+      await expect(prepared.getByText("Both",{exact:true})).toBeVisible();
+      await expect(page.getByRole("row").filter({hasText:"Other"})).toContainText("Not in group");
+      await page.getByRole("button", {name:"Close Members in Microsoft"}).click();
+      await expect(page.getByRole("table", {name:"Members in Microsoft"})).toHaveCount(0);
+      await refresh.click();
+      await expect.poll(()=>refreshes).toBe(1);
+      await page.goto(`${baseUrl}/ui/admin/groups/onboarding`);
+      const autoEnroll = page.getByRole("checkbox",{name:"Automatically add new Microsoft users"});
+      await expect(autoEnroll).toBeChecked();
+      await expect(autoEnroll).toHaveAccessibleDescription("Automatic local enrollment is ignored for Microsoft-linked groups.");
+      await autoEnroll.uncheck();
+      await expect(autoEnroll).toBeDisabled();
+    }else{
+      await expect(live).toHaveCount(0);
+      await expect(refresh).toHaveCount(0);
+      await expect(page.locator("main .wb-toolbar")).toHaveCount(0);
+      await expect(page.getByText("Microsoft directory refresh failed",{exact:true})).toHaveCount(0);
+    }
+    await page.goto(`${baseUrl}/ui/admin/groups/onboarding/members`);
+    await expect(page.getByText("Entra",{exact:true})).toBeVisible();
+  });
+}
+
+test("the group list hides zero local members and live Microsoft membership belongs to its group", async ({ page }) => {
+  const model = await fixture(page, "admin", false);
+  const groups = ["previous", "current", "manual"].map((groupId, count) => ({
+    groupId, displayName: groupId, status: "active", linked: groupId !== "manual", memberCount: 3,
+    localMemberCount: count, failingMappingCount: count, members: [], policyReferenceSections: [],
+    autoEnrollNewMicrosoftUsers: false, agentTokenIssuance: { mode: "disabled", allowedExecutionContexts: [] }
+  }));
+  await page.route("**/v1/auth/session", route => route.fulfill({json: envelope({
+    ...model.session, loginOptions: {...model.session.loginOptions, microsoft: {enabled: true}}
+  })}));
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json: envelope({
+    ...config,microsoftDirectory:{enabled:true,failingMappings:0}
+  })}));
+  await page.route("**/v1/admin/groups", route => route.fulfill({json: envelope(groups)}));
+  for (const group of groups) {
+    await page.route(`**/v1/admin/groups/${group.groupId}`, route => route.fulfill({json: envelope(group)}));
+    await page.route(`**/v1/admin/groups/${group.groupId}/external-group-bindings`, route => route.fulfill({json: envelope([{
+      groupId:group.groupId,bindingId:group.groupId,externalGroupId:group.groupId,status:"active",directoryName:group.displayName
+    }])}));
+  }
+  await page.route("**/microsoft/groups/current/members", route => route.fulfill({json: envelope({
+    group:{objectId:"current",displayName:"Current source"},count:1,
+    members:[{objectId:"person",displayName:"Current-only person",accountEnabled:true}]
+  })}));
+  await page.goto(`${baseUrl}/ui/admin/principals?kind=groups`);
+  const table = page.getByRole("table",{name:"Groups",exact:true});
+  await expect(table.getByRole("row").filter({hasText:"previous"}).getByText("Linked", {exact:true})).toBeVisible();
+  await expect(table.getByRole("row").filter({hasText:"manual"}).getByText("Linked", {exact:true})).toHaveCount(0);
+  await expect(table.getByRole("row").filter({hasText:"previous"})).not.toContainText("0 local members");
+  await expect(table.getByRole("row").filter({hasText:"current"})).toContainText("1 local member");
+
+  const currentRow = table.getByRole("row").filter({hasText:"current"});
+  await expect(currentRow.getByRole("rowheader")).toContainText("Linked");
+  await expect(currentRow.getByRole("rowheader")).toContainText("Refresh failed");
+  await expect(currentRow.getByRole("cell").filter({hasText:"Refresh failed"})).toHaveCount(0);
+  await expect(table.getByRole("row").filter({hasText:"previous"})).not.toContainText("Refresh failed");
+
+  await page.goto(`${baseUrl}/ui/admin/groups/previous/microsoft`);
+  const live = page.getByRole("button",{name:"Members in Microsoft",exact:true});
+  await expect(live).toBeVisible();
+  // Visit another instance of the route in the same SPA, then return to the cached group.
+  await page.evaluate(() => {
+    history.pushState({}, "", "/ui/admin/groups/current/microsoft");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(page.getByRole("table",{name:"Microsoft group mappings"})).toContainText("current");
+  await live.click();
+  const guest = page.getByRole("row").filter({hasText:"Current-only person"});
+  await expect(guest.getByText("Entra",{exact:true})).toBeVisible();
+  await expect(guest.getByText("No Broker account",{exact:true})).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("table",{name:"Microsoft group mappings"})).toContainText("previous");
+  await expect(page.getByText("Current-only person")).toHaveCount(0);
+});
+
+for (const role of ["admin", "auditor"] as const) {
   test(`${role} sees no human identity sections or requests for a system principal`, async ({ page }) => {
     const model = await fixture(page, role, false);
     await page.route("**/v1/admin/principals/target", (route) => route.fulfill({ json: envelope({ ...principal(), kind: "system" }) }));
@@ -548,4 +679,391 @@ test("Auditor can inspect a stored import preview while discovery and acceptance
   await expect(preview).toHaveCount(0);
   for (const name of ["Discover tools", "Edit configuration", "Enable", "Disable", "Retire"]) await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
   expect(model.mutations).toEqual([]);
+});
+
+test("Microsoft group picker previews current membership and permits linking a group too large to preview", async ({page}) => {
+  const model = await fixture(page,"admin",false);
+  const objectId = "00000000-0000-0000-0000-000000000123";
+  await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}})}));
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
+  const pendingId = "usr-e436541c-3824-4240-94c7-c7ed54bdd70f";
+  const members = [0,2,3].map(i=>({
+    principalId:i === 0 ? pendingId : `person-${i}`,
+    displayName:i === 0 ? "Prepared locally" : `person-${i}`,
+    membership:{source:"local",microsoft:[],local:{addedBy:"admin",addedAt:"2026-10-20T02:04:06Z"}}
+  }));
+  await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
+    groupId:"onboarding",displayName:"Onboarding",status:"active",linked:false,memberCount:members.length,
+    agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members,policyReferenceSections:[],
+  })}));
+  const writes: unknown[] = [];
+  let finishRetry!: () => void;
+  const retry = new Promise<void>(resolve => { finishRetry = resolve; });
+  await page.route("**/external-group-bindings", async route => {
+    if (route.request().method() === "POST") {
+      writes.push(route.request().postDataJSON());
+      if (writes.length === 1) return route.fulfill({status:503,json:{ok:false,error:{message:"Link unavailable"}}});
+      await retry;
+    }
+    return route.fulfill({json:envelope([])});
+  });
+  await page.route("**/directory/microsoft/groups?q=*", route => route.fulfill({json:envelope({results:[
+    {objectId, displayName:"Finance",mappedGroupId:null},{objectId:"blocked",displayName:"Already mapped",mappedGroupId:"staff"},
+  ]})}));
+  let tooLarge = false;
+  let previewUnavailable = false;
+  let singleMember = false;
+  await page.route(`**/microsoft/groups/${objectId}/members`, route => previewUnavailable ? route.fulfill({status:503,json:{ok:false,reasonCode:"directory_unavailable"}}) : tooLarge
+    ? route.fulfill({status:400,json:{ok:false,reasonCode:"directory_too_large",message:"too large"}})
+    : singleMember ? route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:1,
+        members:[{principalId:pendingId,objectId:"o0",displayName:"person-0",accountEnabled:true}]})})
+    : route.fulfill({json:envelope({group:{objectId,displayName:"Finance"},count:4,
+      members:[...[pendingId,"person-1","person-2"].map((principalId,i)=>({principalId,objectId:`o${i}`,displayName:`person-${i}`,mail:`person${i}.directory-user@engineering.example.test`,accountEnabled:i!==1})),
+        {principalId:null,objectId:"unowned",displayName:"Guest",mail:null,accountEnabled:true}]})}));
+  await page.goto(`${baseUrl}/ui/admin/groups/onboarding/members`);
+  const unlinked = page.getByRole("table",{name:"Members",exact:true});
+  await expect(unlinked.getByText("Prepared locally")).toBeVisible();
+  await expect(unlinked.getByRole("columnheader",{name:"Source"})).toHaveCount(0);
+  await expect(unlinked.getByText(/^(Local|Entra|Both)$/)).toHaveCount(0);
+  await page.getByRole("link",{name:"Microsoft mappings"}).click();
+  const search = page.getByRole("combobox",{name:"Microsoft security group"});
+  const create = page.getByRole("button",{name:"Link group"});
+  await expect(page.getByText("Pick a Microsoft security group to link.")).toBeVisible();
+  await expect(page.getByRole("button",{name:"Refresh now"})).toHaveCount(0);
+  await search.fill("Fi");
+  await expect(page.getByRole("option",{name:/Already mapped/})).toBeDisabled();
+  await page.getByRole("option",{name:/Finance/}).click();
+  await expect(page.getByText(objectId,{exact:true})).toBeVisible();
+  const pickerBox = await search.boundingBox();
+  const createBox = await create.boundingBox();
+  expect(Math.abs(pickerBox!.y - createBox!.y)).toBeLessThan(5);
+  await create.click();
+  const preview=page.getByRole("dialog",{name:"Confirm group link"});
+  // The members route resolves the reservation to the local principal ID.
+  const prepared = preview.getByRole("row").filter({hasText:pendingId});
+  await expect(prepared).toHaveCount(1);
+  await expect(prepared.getByText("Both",{exact:true})).toBeVisible();
+  await expect(preview.getByText("Prepared locally",{exact:true})).toHaveCount(0);
+  for (const [person, source] of [["person-0","Both"],["person-1","Entra"],["person-2","Both"],["person-3","Local"],["Guest","Entra"]]) {
+    await expect(preview.getByRole("row").filter({hasText:person}).getByText(source!,{exact:true})).toBeVisible();
+  }
+  await expect(preview.getByRole("row").filter({hasText:"person-1"})).toContainText("Disabled");
+  await expect(preview.getByRole("row").filter({hasText:"Guest"})).toContainText("No Broker account");
+  await expect(preview.getByText("4 members in Microsoft")).toBeVisible();
+  const table = preview.getByRole("table", {name:"Microsoft group preview"});
+  for (const width of [1440, 1024, 901]) {
+    await page.setViewportSize({width, height:900});
+    await expect(table.getByRole("columnheader")).toHaveText(["Name", "Email", "Microsoft account", "Broker account", "Membership"]);
+    const accountId = prepared.getByTitle(pendingId);
+    await expect(accountId).toHaveCSS("font-family", /mono/i);
+    await expect(accountId).toHaveCSS("white-space", "nowrap");
+    await expect(accountId).toHaveCSS("text-overflow", "ellipsis");
+    expect(await accountId.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    const markers = table.getByRole("cell", {name:/^(Local|Entra|Both)$/});
+    await expect(markers).toHaveCount(5);
+    for (const marker of await markers.all()) {
+      await expect(marker).toBeInViewport({ratio:1});
+    }
+    expect(await table.evaluate(node => {
+      for (let container = node.parentElement; container; container = container.parentElement) {
+        if (container.scrollWidth > container.clientWidth + 1) return false;
+        if (container.getAttribute("role") === "dialog") break;
+      }
+      return true;
+    }), `confirmation table fits at ${width}px`).toBe(true);
+  }
+  expect(writes).toEqual([]);
+  await preview.getByRole("button",{name:"Back"}).click();
+  singleMember=true;
+  await create.click();
+  await expect(preview.getByText("1 member in Microsoft", {exact:true})).toBeVisible();
+  await preview.getByRole("button",{name:"Back"}).click();
+  // A match past the preview limit must still appear once as Both, never as Local.
+  await page.route(`**/microsoft/groups/${objectId}/members`, route => route.fulfill({json:envelope({
+    group: {objectId, displayName: "Finance"}, count: 10_000,
+    members: Array.from({length: 10_000}, (_, i) => ({
+      objectId: `object-${i}`, displayName: `Member ${i}`, mail: null, accountEnabled: true,
+      principalId: i === 0 ? pendingId : i === 9_999 ? "person-2" : null
+    }))
+  })}), {times: 1});
+  await create.click();
+  await expect(preview).toContainText("10000 members in Microsoft");
+  await expect(preview).toContainText("9498 more members in Microsoft");
+  await expect(table.locator("tbody tr")).toHaveCount(503);
+  await expect(table.getByText("Member 500", {exact: true})).toBeVisible();
+  await expect(table.getByText("Member 501", {exact: true})).toHaveCount(0);
+  await expect(table.locator("tr").filter({hasText: "Member 9999"})).toContainText("Both");
+  await expect(table.locator("tr").filter({hasText: "person-3"})).toContainText("Local");
+  await preview.getByRole("button",{name:"Back"}).click();
+  previewUnavailable=true;
+  await create.click();
+  const failed = preview.getByText("Microsoft could not return the member list. Choose Link group to continue without a preview.");
+  await expect(failed).toBeVisible();
+  await expect(preview.locator(".wb-tone-danger > svg")).toBeVisible();
+  await expect(preview.getByRole("button",{name:"Link group"})).toBeEnabled();
+  await preview.getByRole("button",{name:"Back"}).click();
+  previewUnavailable=false;
+  tooLarge=true;
+  await page.getByRole("button",{name:"Link group"}).click();
+  await expect(preview.locator(".wb-tone-warning").getByText(/10,000 members or 100 pages/)).toBeVisible();
+  await expect(preview.locator(".wb-tone-warning > svg")).toBeVisible();
+  await expect(preview).toContainText("Linking it prevents manual additions, and membership cannot sync while the group exceeds either limit.");
+  await preview.getByRole("button",{name:"Link group"}).click();
+  await expect(preview.getByText("Link unavailable")).toBeVisible();
+  await preview.getByRole("button",{name:"Link group"}).click();
+  await expect.poll(()=>writes).toEqual([{externalGroupId:objectId},{externalGroupId:objectId}]);
+  await expect(preview.getByText("Link unavailable")).toHaveCount(0);
+  finishRetry();
+  await expect(preview).toHaveCount(0);
+});
+
+for (const role of ["admin","auditor"] as const) {
+  test(`${role} viewing a disabled Microsoft login gets the permitted picker controls`, async ({page}) => {
+    const model = await fixture(page, role, false);
+    const id = "00000000-0000-0000-0000-000000000099";
+    await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({...model.session,loginOptions:{microsoft:{enabled:true}}})}));
+    await page.route("**/v1/admin/config/status",route=>route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true}})}));
+    await page.route("**/target/login-methods",route=>route.fulfill({json:envelope([
+      {method:"oidc",status:"disabled",oidc:{provider:"microsoft",tenantId:"tenant",userObjectId:id}},
+    ])}));
+    const otherOwner = "usr-5d0b8e93-1ca6-41c3-b048-ded9aa0cf12a";
+    await page.route(`**/v1/admin/principals/${otherOwner}`, route => route.fulfill({json:envelope({...principal(otherOwner),displayName:"Alex Broker"})}));
+    await page.route("**/directory/microsoft/users?q=*",route=>route.fulfill({json:envelope({results:[
+      {objectId:id,displayName:"Ada Directory",userPrincipalName:"ada@tenant.example",linkedPrincipalId:"target",accountEnabled:true},
+      {objectId:"other",displayName:"Ada Directory",mail:"other@tenant.example",linkedPrincipalId:otherOwner,accountEnabled:true},
+    ]})}));
+    await page.goto(`${baseUrl}/ui/admin/principals/target`);
+    await expect(page.getByText(id,{exact:true})).toBeVisible();
+    const picker = page.getByRole("combobox",{name:"Microsoft user"});
+    if (role === "auditor") {
+      await expect(picker).toHaveCount(0);
+      return;
+    }
+    await picker.fill("Ada");
+    const owned = page.getByRole("option",{name:/Ada Directory.*other@tenant.example.*Already linked to Alex Broker/});
+    await expect(owned).toBeDisabled();
+    await expect(owned).not.toContainText(otherOwner);
+    await page.getByRole("option",{name:/Ada Directory.*ada@tenant.example/}).click();
+    await expect(page.getByText("Microsoft user",{exact:true})).toBeVisible();
+    await expect(page.getByText("ada@tenant.example",{exact:true})).toBeVisible();
+    await expect(page.getByText("Confirm Principal ID",{exact:true})).toBeVisible();
+    await expect(page.getByLabel("Confirm Principal ID")).toHaveAttribute("placeholder","Type the principal ID");
+    await page.getByLabel("Confirm Principal ID").fill("target");
+    await page.getByRole("checkbox",{name:/Allow this Microsoft account/}).check();
+    const linking = page.waitForRequest(request => request.method() === "PUT" && request.url().endsWith("/target/login-methods/oidc/microsoft"));
+    await page.getByRole("button",{name:"Link Microsoft sign-in"}).click();
+    expect((await linking).postDataJSON()).toEqual({userObjectId:id});
+  });
+}
+
+test("linking preserves the username, warns about Microsoft blocks and confirms only the selected user", async ({page}) => {
+  const model = await fixture(page, "admin", false);
+  const person = {...principal(), displayName: "Jamie", email: "old@example.test", accountUsername: {
+    name: {accountUsername: "old"}, mode: "from_email", liveKeys: 2, state: "usable"
+  }};
+  await page.route("**/v1/auth/session", route => route.fulfill({json: envelope({...model.session, loginOptions: {microsoft: {enabled: true}}})}));
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json: envelope({...config, microsoftDirectory: {enabled: true}})}));
+  await page.route("**/v1/admin/principals/target", route => route.fulfill({json: envelope(person)}));
+  await page.route("**/directory/microsoft/users?q=*", route => route.fulfill({json: envelope({results: [
+    {objectId: "disabled", displayName: "Jamie Former", mail: "former@example.test", accountEnabled: false},
+    {objectId: "enabled", displayName: "Jamie Current", mail: "new@example.test", accountEnabled: true}
+  ]})}));
+  const writes: unknown[] = [];
+  await page.route("**/target/login-methods/oidc/microsoft", route => {
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({json: envelope({method: "oidc", status: "active",
+      accountUsernameChange: {before: person.accountUsername.name, after: person.accountUsername.name, renamed: false, endedKeys: 0}
+    })});
+  });
+  await page.goto(`${baseUrl}/ui/admin/principals/target`);
+  const signIn = page.getByRole("region", {name: "Sign-in methods"});
+  await expect(signIn).toContainText("Broker blocks all sign-in, including local passwords");
+  await expect(signIn).not.toContainText("Linking Microsoft keeps");
+  await expect(signIn).toContainText("keeps any existing username");
+  await expect(signIn).toContainText("ends browser sessions and provider OAuth connections");
+  await expect(signIn).not.toContainText("active access keys stop working");
+  const picker = signIn.getByRole("combobox", {name: "Microsoft user"});
+  const confirmId = signIn.getByLabel("Confirm Principal ID");
+  const acknowledge = signIn.getByRole("checkbox", {name: /Allow this Microsoft account/});
+  const link = signIn.getByRole("button", {name: "Link Microsoft sign-in"});
+  await picker.fill("Jamie");
+  await page.getByRole("option", {name: /Jamie Former.*Disabled in Microsoft/}).click();
+  await expect(signIn).toContainText("Broker will block this account immediately");
+  await confirmId.fill("target");
+  await acknowledge.check();
+  await expect(link).toBeEnabled();
+  await picker.fill("Jamie");
+  await page.getByRole("option", {name: /Jamie Current/}).click();
+  await expect(confirmId).toHaveValue("");
+  await expect(acknowledge).not.toBeChecked();
+  await expect(link).toBeDisabled();
+  await expect(signIn).not.toContainText("Broker will block this account immediately");
+  await confirmId.fill("target");
+  await acknowledge.check();
+  await link.click();
+  await expect(signIn).toContainText("The username stayed old. No access keys ended.");
+  expect(writes).toEqual([{userObjectId: "enabled"}]);
+});
+
+test("Create user sends only the picked Microsoft identity and account settings", async ({page}) => {
+  await fixture(page,"admin",false);
+  const objectId="00000000-0000-0000-0000-000000000099";
+  await page.route("**/v1/admin/config/status",r=>r.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0},microsoftEnrollment:{available:true}})}));
+  await page.route("**/directory/microsoft/users?q=*",r=>r.fulfill({json:envelope({results:[{objectId,displayName:"Ada Directory",mail:"ada@example.test",linkedPrincipalId:null,accountEnabled:false}]})}));
+  let body: Record<string,unknown> | undefined;
+  await page.route("**/v1/admin/principals",r=>{
+    if(r.request().method()==="POST"){
+      body=r.request().postDataJSON();
+      return r.fulfill({json:envelope(principal("created"))});
+    }
+    return r.fulfill({json:envelope([principal()])});
+  });
+  await page.goto(`${baseUrl}/ui/admin/principals`);
+  await page.getByRole("button",{name:"Create user",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Create user",exact:true});
+  await expect(dialog.getByLabel("Microsoft email")).toHaveCount(0);
+  await expect(dialog.getByLabel("Display name")).toHaveCount(0);
+  await dialog.getByRole("combobox",{name:"Microsoft user"}).fill("Ada");
+  await page.getByRole("option",{name:/Ada Directory.*Disabled in Microsoft/}).click();
+  await expect(dialog.getByText("ada@example.test",{exact:true})).toBeVisible();
+  await expect(dialog).toContainText("Broker will block this account immediately");
+  await dialog.getByRole("button",{name:"Create user"}).click();
+  await expect.poll(()=>body?.microsoftUserObjectId).toBe(objectId);
+  for (const field of ["principalId","displayName","email","externalSubject","microsoftEnrollment"]) expect(body).not.toHaveProperty(field);
+});
+
+test("directory search distinguishes a failure from an empty result and clears it on the next input", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route => route.fulfill({
+    json:envelope({...config,microsoftDirectory:{enabled:true},microsoftEnrollment:{available:true}})
+  }));
+  await page.route("**/directory/microsoft/users?q=*", route => {
+    const query = new URL(route.request().url()).searchParams.get("q");
+    if (query === "many") return route.fulfill({json:envelope({results:Array.from({length:20}, (_,i) =>
+      ({objectId:`person-${i}`, displayName:`Person ${i}`, mail:`person${i}@example.test`}))})});
+    return query === "offline" ? route.fulfill({status:503,json:{ok:false,reasonCode:"directory_unavailable"}}) :
+      route.fulfill({json:envelope({results:[]})});
+  });
+  await page.goto(`${baseUrl}/ui/admin/principals`);
+  await page.getByRole("button",{name:"Create user",exact:true}).click();
+  const picker = page.getByRole("combobox",{name:"Microsoft user"});
+  await picker.fill("many");
+  const list = page.locator(".wb-listbox");
+  await expect(list.getByRole("option")).toHaveCount(21);
+  const listBox = await list.boundingBox();
+  const footerBox = await page.getByRole("dialog").locator(".wb-modal-foot").boundingBox();
+  expect(listBox!.y + listBox!.height).toBeLessThan(footerBox!.y);
+  const failure = page.getByText("Could not search the Microsoft directory. Try again.",{exact:true});
+  await picker.fill("offline");
+  const errorRow = page.getByRole("option", {name:"Could not search the Microsoft directory. Try again."});
+  await expect(errorRow).toBeDisabled();
+  await expect(errorRow.locator("svg")).toBeVisible();
+  await expect(errorRow).toHaveCSS("opacity", "1");
+  const errorColor = await errorRow.evaluate(el => {
+    const sample = document.createElement("span");
+    sample.style.color = "var(--wb-danger-text)";
+    el.append(sample);
+    const color = getComputedStyle(sample).color;
+    sample.remove();
+    return color;
+  });
+  await expect(errorRow).toHaveCSS("color", errorColor);
+  await expect(page.getByText("No matches",{exact:true})).toHaveCount(0);
+  await picker.fill("a");
+  await expect(failure).toHaveCount(0);
+  await picker.fill("absent");
+  await expect(page.locator(".wb-listbox").getByText("No matches",{exact:true})).toBeVisible();
+  await picker.fill("offline");
+  await expect(failure).toBeVisible();
+  await picker.press("Escape");
+  await expect(failure).toHaveCount(0);
+});
+
+test("disabled mappings explain their refresh errors without offering Refresh now", async ({page}) => {
+  const model = await fixture(page,"admin",false);
+  await page.route("**/v1/auth/session", route => route.fulfill({json:envelope({
+    ...model.session,loginOptions:{...model.session.loginOptions,microsoft:{enabled:true}}
+  })}));
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true}})}));
+  await page.route("**/v1/admin/groups/onboarding", route => route.fulfill({json:envelope({
+    groupId:"onboarding",displayName:"Onboarding",status:"active",linked:true,memberCount:0,
+    agentTokenIssuance:{mode:"disabled",allowedExecutionContexts:[]},autoEnrollNewMicrosoftUsers:false,members:[],policyReferenceSections:[]
+  })}));
+  const errors = [
+    ["directory_unavailable", "The last refresh could not reach Microsoft. Refreshes resume when this link is enabled."],
+    ["directory_object_not_found", "Microsoft could not find this group. Check its object ID."],
+    ["directory_not_security_group", "Microsoft requires a security group. Check the group type."],
+    ["directory_too_large", "This group exceeds the limit of 10,000 members or 100 pages. Link a smaller security group."],
+  ] as const;
+  await page.route("**/external-group-bindings", route => route.fulfill({json:envelope(errors.map(([code],i) => ({
+    bindingId:`binding-${i}`,groupId:"onboarding",externalGroupId:`group-${i}`,status:"disabled",directoryName:`Directory group ${i}`,
+    directoryError:code,directoryRefreshedAt:null
+  })))}));
+  await page.goto(`${baseUrl}/ui/admin/groups/onboarding/microsoft`);
+  const table = page.getByRole("table",{name:"Microsoft group mappings"});
+  for (const [code, message] of errors) {
+    await expect(table.getByText(message, {exact: true})).toBeVisible();
+    await expect(table.getByTitle(code)).toHaveCount(0);
+  }
+  await expect(table.getByText("No successful refresh yet.")).toHaveCount(4);
+  await expect(page.getByRole("button",{name:"Refresh now"})).toHaveCount(0);
+});
+
+test("a user's groups show each membership source and omit linked groups from the add picker", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route => route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
+  const memberships = ["local","microsoft","local_and_microsoft"].map((source,i) => ({
+    groupId:`source-${i}`, effective:true, source, microsoft:[], local:source==="microsoft" ? null : {createdBy:"admin",createdAt:"2026-10-20T00:00:00Z"}
+  }));
+  const groups = [...memberships.map(m=>m.groupId), "available-group", "linked-group"].map(groupId=>({
+    groupId, displayName:groupId, status:"active", linked:groupId!=="available-group", memberCount:0
+  }));
+  await page.route("**/v1/admin/principals/target", route=>route.fulfill({json:envelope({...principal(), groupMemberships:memberships})}));
+  await page.route("**/v1/admin/groups", route=>route.fulfill({json:envelope(groups)}));
+  await page.goto(`${baseUrl}/ui/admin/principals/target/groups`);
+  for (const [i, label] of ["Local","Entra","Both"].entries()) {
+    await expect(page.getByRole("row").filter({hasText:`source-${i}`}).getByText(label,{exact:true})).toBeVisible();
+  }
+  await page.getByRole("combobox",{name:"Group",exact:true}).click();
+  await expect(page.getByRole("option",{name:/available-group/})).toBeVisible();
+  await expect(page.getByRole("option",{name:/linked-group/})).toHaveCount(0);
+  await page.getByRole("combobox",{name:"Group",exact:true}).press("Escape");
+
+  await page.route("**/v1/admin/principals/target/groups/source-2", route => {
+    memberships[2] = {...memberships[2]!, local:null, source:"microsoft"};
+    return route.fulfill({json:envelope({removed:true,effectiveMembershipRemains:true})});
+  });
+  const both = page.getByRole("row").filter({hasText:"source-2"});
+  await both.hover();
+  await both.getByRole("button",{name:"Remove source-2"}).click();
+  const confirm = page.getByRole("alertdialog", {name:"Remove group?"});
+  await expect(confirm).toContainText("Any current Microsoft membership in this group still applies.");
+  await confirm.getByRole("button",{name:"Remove group",exact:true}).click();
+  await expect(page.getByText("Local membership removed. Microsoft membership remains effective through its group mapping.")).toBeVisible();
+  await expect(both.getByText("Entra",{exact:true})).toBeVisible();
+});
+
+test("group creation prefills the directory name and a full picker page asks for more text", async ({page}) => {
+  await fixture(page,"admin",false);
+  await page.route("**/v1/admin/config/status", route=>route.fulfill({json:envelope({...config,microsoftDirectory:{enabled:true,failingMappings:0}})}));
+  await page.route("**/directory/microsoft/groups?q=*", route=>route.fulfill({json:envelope({
+    results:Array.from({length:20},(_,i)=>({objectId:`00000000-0000-0000-0000-${String(i+1).padStart(12,"0")}`,displayName:`Finance ${i+1}`,mappedGroupId:null}))
+  })}));
+  await page.goto(`${baseUrl}/ui/admin/principals?kind=groups`);
+  await page.getByRole("button",{name:"Create group",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Create group"});
+  const enrollment = dialog.getByRole("checkbox", {name:"Automatically add new Microsoft users"});
+  await expect(enrollment).toHaveAccessibleDescription(/Local membership lasts until removed/);
+  await expect(dialog.getByLabel("Display name")).toHaveValue("");
+  await dialog.getByRole("combobox",{name:"Microsoft security group"}).fill("Fi");
+  const prompt = page.getByRole("listbox").getByRole("option").last();
+  await expect(prompt).toHaveText("Showing 20 results. Type more to narrow the search.");
+  await expect(prompt).toBeDisabled();
+  await page.getByRole("option",{name:/Finance 12/}).click();
+  await expect(dialog.getByLabel("Display name")).toHaveValue("Finance 12");
+  const id = dialog.getByText("00000000-0000-0000-0000-000000000012", {exact:true});
+  await expect(id).toBeVisible();
+  await expect(id).toHaveCSS("font-family", /mono/i);
+  await expect(enrollment).toHaveAccessibleDescription("Automatic local enrollment is ignored for Microsoft-linked groups.");
+  await expect(page.getByText("Showing 20 results. Type more to narrow the search.")).toHaveCount(0);
 });

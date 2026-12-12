@@ -410,17 +410,19 @@ describe("usernames", () => {
   });
 
   test("From email explains the server's value for the saved email and never works one out", () => {
-    expect(fromEmailExplanation(username())).toBe("Given by the saved email, alice@example.com.");
+    const stable = "Changing the email or switching modes keeps this username and its access keys.";
+    expect(fromEmailExplanation(username())).toBe(stable);
+    expect(fromEmailExplanation(username({ fromEmail: { accountUsername: "other", reason: null, conflict: null } }))).toBe(stable);
     expect(fromEmailExplanation(username({ name: null, state: "conflict", fromEmail: { accountUsername: null, reason: "name_taken", conflict: { accountUsername: "carol", heldBy: "usr-carol" } }, email: "carol@example.org" })))
       .toBe("The saved email, carol@example.org, gives carol, which is taken.");
     expect(fromEmailExplanation(username({ name: null, fromEmail: { accountUsername: null, reason: "domain_not_listed", conflict: null } }))).toMatch(/not in a domain the operator lists/);
-    expect(fromEmailExplanation(username({ fromEmail: null }))).toBe("");
+    expect(fromEmailExplanation(username({ name: null, fromEmail: null }))).toBe("");
   });
 
-  test("before saving, the page says the change may change the username and what follows if it does", () => {
-    expect(usernameChangeWarning("Alice Example", 3)).toBe("This may change Alice Example’s username. If it changes, their 3 active access keys stop working and their usage starts under the new username.");
-    expect(usernameChangeWarning("Bob Example", 1)).toContain("their 1 active access key stops working");
-    expect(usernameChangeWarning("Bob Example", 0)).toContain("any access keys they hold stop working");
+  test("only explicit renames and releases warn about ending access keys", () => {
+    expect(usernameChangeWarning("Alice Example", 3, "alice.example")).toBe("Changing Alice Example’s username to alice.example will end their 3 active access keys. Future usage will be recorded under the new username.");
+    expect(usernameChangeWarning("Bob Example", 1, "")).toContain("Releasing Bob Example’s username will end their 1 active access key.");
+    expect(usernameChangeWarning("Bob Example", 0, "bob")).toContain("any access keys they hold");
   });
 
   test("after saving, the page reports what the server says happened: old and new username and keys ended", () => {

@@ -256,7 +256,7 @@ test("the administrator's per-type setting changes what the person may issue", a
   await admin.goto(`${baseUrl}/ui/admin/principals/${PERSON}`);
   const username = admin.getByRole("region", { name: "Username", exact: true });
   await expect(username).toContainText("Working");
-  await expect(username).toContainText("Given by the saved email, alice@example.com.");
+  await expect(username).toContainText("Changing the email or switching modes keeps this username and its access keys.");
   const table = admin.getByRole("table", { name: "Access key types" });
   await expect(table.getByRole("row", { name: /Model inference/ })).toContainText("Allowed · from group ml-team");
   await expect(table.getByRole("row", { name: /Web search/ })).toContainText("Not allowed");
@@ -315,13 +315,11 @@ test("an email change tells the administrator what happened to the username and 
   await admin.goto(`${baseUrl}/ui/admin/principals/${PERSON}`);
   await admin.getByRole("textbox", { name: "Email" }).fill("alice.example@example.com");
   await admin.getByRole("button", { name: "Save profile", exact: true }).click();
-  const dialog = admin.getByRole("alertdialog").or(admin.getByRole("dialog"));
-  await expect(dialog).toContainText("may change it. If it changes, their 1 active access key stops working");
-  await dialog.getByRole("button", { name: "Save email", exact: true }).click();
-  // The result is reported where the email was saved.
-  await expect(admin.getByRole("region", { name: "Profile", exact: true })).toContainText("The username changed from alice to alice.example. 1 access key ended.");
+  await expect(admin.getByRole("region", { name: "Profile", exact: true })).toContainText("The username stayed alice. No access keys ended.");
+  await expect(admin.getByRole("alertdialog")).toHaveCount(0);
   await admin.goto(`${baseUrl}/ui/admin/principals/${PERSON}/keys`);
-  await expect(keyRow(admin, "ci-cache")).toContainText("Username changed");
+  await expect(keyRow(admin, "ci-cache")).toContainText("Package downloads");
+  await expect(keyRow(admin, "ci-cache")).not.toContainText("Username changed");
   await admin.close();
 });
 

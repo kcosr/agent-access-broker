@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) fn resolve(
+    directory_on: bool,
     conn: &Connection,
     fingerprint: &str,
     policy: &AccountUsernamePolicy,
@@ -15,7 +16,15 @@ pub(super) fn resolve(
     // Admission and proof comparison both run the complete current active test.
     // This is a read only: unlike the resolution endpoint it records no use.
     if !matches!(
-        access_keys::evaluate(conn, policy, access_key_types, registration, &record, now)?,
+        access_keys::evaluate(
+            directory_on,
+            conn,
+            policy,
+            access_key_types,
+            registration,
+            &record,
+            now
+        )?,
         AccessKeyResolution::Active(_)
     ) {
         return Err(ManagedStoreError::AttestedIdentityDenied);

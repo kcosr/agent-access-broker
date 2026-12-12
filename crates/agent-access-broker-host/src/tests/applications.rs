@@ -1188,6 +1188,25 @@ async fn a_person_without_self_service_or_token_issuance_connects_and_manages_th
 }
 
 #[tokio::test]
+async fn microsoft_directory_worker_ends_application_tokens_and_retains_the_grant() {
+    let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
+    let minted = apps.connect().await;
+    let token = minted["access_token"].as_str().unwrap();
+    assert_eq!(apps.invoke(token).await, StatusCode::OK);
+    crate::tests::microsoft_oidc::block_and_lift_directory_owner(&apps.fixture._broker, "alice")
+        .await;
+    assert_eq!(apps.invoke(token).await, StatusCode::UNAUTHORIZED);
+    let (code, renewed) = apps
+        .refresh(minted["refresh_token"].as_str().unwrap())
+        .await;
+    assert_eq!(code, StatusCode::OK, "{renewed}");
+    assert_eq!(
+        apps.invoke(renewed["access_token"].as_str().unwrap()).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn disabling_the_person_ends_their_application_tokens_at_once() {
     let apps = apps_fixture(ApplicationConnectLevel::ReadWrite).await;
     let minted = apps.connect().await;

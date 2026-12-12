@@ -467,6 +467,9 @@ test("the sign-in page explains a failed Microsoft sign-in from the broker redir
   const failure = page.getByRole("alert").filter({ hasText: "Microsoft sign-in failed" });
   await expect(failure).toContainText("This Microsoft account is not allowed to sign in to the broker.");
   await expect(failure).toContainText("Request ID req-4f2a.9");
+  await page.goto(`${baseUrl}/ui/login?error=directory_unavailable&requestId=req-retry`);
+  await expect(failure).toContainText("Broker could not confirm your account with Microsoft. Try again in a few minutes.");
+  await expect(failure).toContainText("Request ID req-retry");
   // Unknown or unsafe values are never echoed back.
   await page.goto(`${baseUrl}/ui/login?error=${encodeURIComponent("<b>boom</b>")}&requestId=${encodeURIComponent("<script>")}`);
   const unsafe = page.getByRole("alert").filter({ hasText: "Microsoft sign-in failed" });

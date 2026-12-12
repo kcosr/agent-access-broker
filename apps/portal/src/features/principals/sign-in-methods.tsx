@@ -1,7 +1,10 @@
 import type { SignInMethods } from "../../types";
 import { Badge } from "../../workbench";
 
-export const LOCAL_SIGN_IN_EXPLANATION = "This gives the user a separate broker password. Local sign-in does not authenticate through Microsoft or evaluate Microsoft MFA and Conditional Access. Microsoft sign-in remains available if linked. Disabling the Microsoft directory account does not itself disable this local login. Broker account status and authorization still apply; Microsoft-derived group evidence remains subject to its expiry.";
+export function localSignInExplanation(directory = false) {
+  const intro = "This gives the user a separate broker password. Local sign-in does not authenticate through Microsoft or evaluate Microsoft MFA and Conditional Access. Microsoft sign-in remains available if linked.";
+  return intro + (directory ? " A directory block disables the Broker account and prevents local sign-in too." : " Disabling the Microsoft directory account does not itself disable this local login. Broker account status and authorization still apply; Microsoft-derived group evidence remains subject to its expiry.");
+}
 export const LOCAL_SIGN_IN_ACKNOWLEDGMENT = "I authorize local password sign-in for this user independently of Microsoft sign-in.";
 
 export function signInCategory(methods: SignInMethods): "microsoft" | "local" | "both" | "none" {

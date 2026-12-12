@@ -382,6 +382,13 @@ export const brokerApi = {
   adminGroups: (session: Session) => managementRequest<GroupRecord[]>("/v1/admin/groups", {}, session),
   adminGroup: (session: Session, groupId: string) =>
     managementRequest<GroupDetail>(`/v1/admin/groups/${enc(groupId)}`, {}, session),
+  refreshDirectoryGroup: (session: Session, groupId: string) =>
+    managementRequest<ExternalGroupBinding[]>(`/v1/admin/groups/${enc(groupId)}/directory-refresh`, {method:"POST"},session),
+  directorySearch: (session: Session, kind: "users" | "groups", query: string, signal: AbortSignal) =>
+    managementRequest<{ results: import("./types").DirectoryChoice[] }>(
+      `/v1/admin/directory/microsoft/${kind}?q=${enc(query)}`, { signal }, session),
+  directoryMembers: (session: Session, objectId: string, signal?: AbortSignal) =>
+    managementRequest<import("./types").DirectoryMemberList>(`/v1/admin/directory/microsoft/groups/${enc(objectId)}/members`, signal ? {signal} : {},session),
   adminExternalGroupBindings: (session: Session, groupId: string) =>
     managementRequest<ExternalGroupBinding[]>(
       `/v1/admin/groups/${enc(groupId)}/external-group-bindings`,
@@ -413,7 +420,7 @@ export const brokerApi = {
     ),
   adminCreateGroup: (
     session: Session,
-    body: { groupId: string; displayName?: string; description?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes }
+    body: { groupId: string; externalGroupId?: string; displayName?: string; description?: string; autoEnrollNewMicrosoftUsers?: boolean; agentTokenIssuance?: GroupAgentTokenIssuanceSetting; accessKeyTypes?: GroupAccessKeyTypes }
   ) =>
     managementRequest<GroupRecord>(
       "/v1/admin/groups",
@@ -581,7 +588,7 @@ export const brokerApi = {
       { method: "DELETE" }, session
     ),
   adminLinkMicrosoftLogin: (session: Session, principalId: string, userObjectId: string) =>
-    managementRequest<LoginMethodRecord>(
+    managementRequest<LoginMethodRecord & { accountUsernameChange?: AccountUsernameChange | null }>(
       `/v1/admin/principals/${enc(principalId)}/login-methods/oidc/microsoft`,
       { method: "PUT", body: JSON.stringify({ userObjectId }) },
       session

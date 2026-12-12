@@ -7,6 +7,28 @@ All notable changes to this project are documented in this file.
 ### Breaking Changes
 
 - **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
+- **Microsoft sign-in keeps assigned usernames.** Profile updates preserve
+  the allocation and its keys. With directory integration off, a usable Microsoft
+  email replaces an administrator's profile email edit at the next sign-in.
+  Group overage clears Microsoft memberships and permits automatic retry with
+  a valid renewal credential. Directory mode ignores token groups. Review
+  transition deadlines and keep a local administrator available. A confirmed
+  Microsoft block ends browser sessions and provider connections. Back up
+  before migration `045_microsoft_directory`.
+  [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
+
+- **Microsoft group renewal defaults to on for finite lifetimes.** With
+  directory integration off, verify `offline_access` consent and encrypted
+  token storage before upgrading. Users without a renewal credential sign
+  in to the Broker with Microsoft before their existing deadline. Set
+  `membership_renewal = false` to require sign-in at expiry (eight hours by
+  default). With `external_membership_ttl = "never"`, omit renewal or set it
+  to false. Fresh groups can then grant access indefinitely. Directory mode
+  skips renewal consent and capture. Back up before migration
+  `046_microsoft_membership_lifetime` and upgrade the portal with the Broker.
+  [Microsoft membership renewal](docs/operator-guide.md#microsoft-membership-renewal).
+  ([#163](https://github.com/kcosr/agent-access-broker/pull/163))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**
@@ -154,7 +176,7 @@ All notable changes to this project are documented in this file.
   initial local groups now apply once at the first Microsoft sign-in, including
   prepared, Object-ID-linked and established local accounts. Every successful
   Microsoft sign-in refreshes display name, potentially replacing an administrator
-  edit; profile email remains unchanged. See
+  edit. See
   [Microsoft onboarding](docs/administrator-guide.md#microsoft-onboarding).
   ([#108](https://github.com/kcosr/agent-access-broker/pull/108))
 
@@ -316,6 +338,33 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
+  to pick users and security groups in the portal, verify identities before binding,
+  and preview group members. The portal flags disabled users before linking and
+  reports username changes and keys ended by the link. If every qualifying mapping
+  changes during a first sign-in, add or link, retry the operation. Broker saves the
+  account change only when its membership check completes. The CLI accepts
+  `admin principals create --microsoft-user-object-id`. The existing sign-in
+  registration needs the `User.Read.All` and `GroupMember.Read.All` application
+  permissions with administrator consent.
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
+
+- **Linked-group access and account status follow Entra while directory integration is on.**
+  The hourly refresh reconciles membership for existing accounts and access keys,
+  updates names and emails, and blocks disabled or deleted users. Administrators
+  can refresh a group immediately and keep a blocked user disabled locally after
+  Microsoft restores the account. When lists disagree about whether a person is enabled,
+  a successful list that omits them still removes its membership. A pass that cannot reach Microsoft retries
+  after five minutes or the configured interval if shorter. Account checks continue when Graph
+  refuses a group read. If Graph refuses an individual account read, the timer stops starting
+  further account reads for that pass. Existing local members remain, and linked
+  groups refuse new manual members. Turning the feature off restores membership
+  expiry and configured renewal. When the last administrator is blocked,
+  signed-in users see a general notice. Operators can temporarily promote an
+  existing active user in the managed store. [Recovery procedure](docs/operator-guide.md#management-bootstrap).
+  [Administrator guide](docs/administrator-guide.md#microsoft-onboarding).
+  ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
+
 - **Android client with optional SOCKS5 proxy.** The Android app
   (`dev.agentaccess.broker`) opens the Broker portal (`/ui`), supports an
   optional unauthenticated SOCKS5 proxy, includes a launcher shortcut to reopen
@@ -462,7 +511,7 @@ All notable changes to this project are documented in this file.
   token fingerprint on the same route and returns its human username and local
   groups, or a stored-inactive owner and reason without key fields. Only the
   bare inactive answer counts as unknown. Upgrade resolving services first
-  to handle up to 256 active local groups and 64 KiB per answer, including
+  to handle up to 256 distinct active groups and 64 KiB per answer, including
   answers in snapshots. Otherwise valid credentials previously blocked only by
   the 64-group limit can work again without reissue. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
@@ -513,7 +562,7 @@ All notable changes to this project are documented in this file.
   carries and whether it still holds it; and a person's options name the
   problem only an administrator can remove. No key is issued for an
   account whose keys could not resolve (disabled, identity access paused,
-  no usable username, more than 256 active local groups): both mints refuse with
+  no usable username, more than 256 distinct active groups): both mints refuse with
   the code the account's keys list as their status. Accounts may hold at most
   100 unrevoked, unexpired keys across origins; both lists return bounded pages
   with `limit` and `nextCursor`.

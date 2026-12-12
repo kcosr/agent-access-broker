@@ -26,7 +26,7 @@ fn migration_042_keeps_refresh_tokens_credentials_settings_and_open_exchanges() 
     let path = temp.path().join("store.sqlite");
     let old = store_at(&path, Some(MANAGED_STORE_APPLICATION_ACCESS_KEYS_VERSION));
     for id in ["alice", "bob", "casey"] {
-        principal(&old, id, "user");
+        historical_user(&old, id);
     }
     let username = old
         .set_account_username("alice", "alice", "admin")
@@ -295,7 +295,7 @@ fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
     let temp = temp();
     let path = temp.path().join("store.sqlite");
     let old = store_at(&path, Some(MANAGED_STORE_APPLICATION_GRANTS_VERSION));
-    principal(&old, "alice", "user");
+    historical_user(&old, "alice");
     let public = ApplicationRegistration {
         client_type: ApplicationClientType::Public,
         client_id: Some(CLIENT_ID.into()),
@@ -408,7 +408,7 @@ fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
     };
     drop(old);
 
-    let store = store_at(&path, None);
+    let store = store_at(&path, Some(MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION));
     assert!(store.migration_applied_this_open(MANAGED_STORE_APPLICATION_CLIENT_IDS_VERSION));
     {
         let conn = store.connection.lock().unwrap();
@@ -450,6 +450,9 @@ fn migration_043_keeps_listed_client_grants_and_open_exchanges() {
         store.broker_token_application(TOKEN_ID).unwrap().as_deref(),
         Some(APP)
     );
+    // Current resolution reads membership columns introduced after 043.
+    drop(store);
+    let store = store_at(&path, None);
     assert!(resolves(&store, &broker_token).is_ok());
     let pending = store
         .application_authorization_request(&hasher, &request)

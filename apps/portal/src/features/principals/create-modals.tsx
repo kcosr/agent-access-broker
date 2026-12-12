@@ -1,10 +1,11 @@
+import { ConfirmDirectoryGroup, DirectoryPicker } from "./directory-picker";
 import { issuanceSettingBlocker } from "../../lib/token-issuance-policy";
 import { TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
 import { AdminButton } from "../../components/admin-access";
 import type { GroupAgentTokenIssuanceSetting, PrincipalAgentTokenIssuanceSetting, PrincipalRole } from "../../types";
 import { ROLE_LABELS } from "../../lib/capabilities";
 // Short create forms: user or service account, and group.
-import { LOCAL_SIGN_IN_EXPLANATION, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
+import { localSignInExplanation, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
 import { useState } from "react";
 import { errorMessage, formatGroupOption } from "../../lib/helpers";
 import { Banner, Button, Checkbox, Combobox, Field, Input, Modal, Select, Textarea } from "../../workbench";
@@ -24,6 +25,8 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
   const [principalId, setPrincipalId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
+  const [objectId, setObjectId] = useState("");
+  const directory = config?.microsoftDirectory?.enabled === true;
   const [memberOf, setMemberOf] = useState<string[]>([]);
   const [role, setRole] = useState<PrincipalRole>("user");
   const [agentTokenIssuance, setAgentTokenIssuance] = useState<PrincipalAgentTokenIssuanceSetting>({ mode: "inherit", allowedExecutionContexts: [] });
@@ -31,7 +34,7 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
   const [localAccount, setLocalAccount] = useState(false);
   const enrollMicrosoft = !serviceAccount && !localAccount;
   const microsoftAvailable = groupWritesEnabled && Boolean(config?.microsoftEnrollment?.available);
-  const microsoftBlocked = enrollMicrosoft && (!microsoftAvailable || !email.trim());
+  const microsoftBlocked = enrollMicrosoft && (!microsoftAvailable || !(directory ? objectId : email.trim()));
   const [acknowledged, setAcknowledged] = useState(false);
   const registry = useIssuanceRegistry();
   const policyError = issuanceSettingBlocker(agentTokenIssuance, registry.contexts);
@@ -49,7 +52,7 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
           ? { kind: "service_account", principalId } as const
           : localAccount
             ? { kind: "user", signIn: "local", principalId } as const
-            : { kind: "user", signIn: "microsoft" } as const),
+            : { kind: "user", signIn: "microsoft", ...(directory ? { microsoftUserObjectId: objectId } : {}) } as const),
         displayName, email, groups: groupWritesEnabled ? memberOf : [], role, selfServiceEnabled, agentTokenIssuance
       });
     } catch (failure) {
@@ -68,7 +71,7 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
           ? "Service accounts are noninteractive: no passwords, Microsoft login, browser sessions, setup tokens, or admin tokens."
           : localAccount
             ? "Create a user with a separate broker username and temporary password."
-            : "Prepare access for a user before their first Microsoft sign-in. Creating the account approves their first matching sign-in."
+            : directory ? "Pick the Microsoft user whose account and access you want to prepare." : "Prepare access for a user before their first Microsoft sign-in. Creating the account approves their first matching sign-in."
       }
       onClose={onClose}
       dismissible={!pending}
@@ -88,19 +91,20 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
         {!serviceAccount ? <Checkbox
           label="Create a local account instead"
           checked={localAccount}
-          onChange={(event) => { setLocalAccount(event.target.checked); setAcknowledged(false); setError(null); }}
+          onChange={(event) => { setLocalAccount(event.target.checked); setObjectId(""); setAcknowledged(false); setError(null); }}
         /> : null}
         {enrollMicrosoft ? <>
           {!microsoftAvailable ? <Banner tone="warning" slim>Microsoft account creation requires managed identity and a configured Microsoft tenant. You can explicitly choose a local account instead.</Banner> : null}
-          <Field label="Microsoft email" hint="Use the email address on the user's Microsoft account.">
-            <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoFocus />
+          <Field label={directory ? "Microsoft user" : "Microsoft email"} hint={directory ? undefined : "Use the email address on the user's Microsoft account."}>
+            {directory ? <DirectoryPicker kind="users" value={objectId} onChange={setObjectId} disabled={!microsoftAvailable} /> : <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} required autoFocus />}
           </Field>
+
         </> : <Field label={serviceAccount ? "Principal ID" : "Username"} hint={serviceAccount ? "The stable identifier. It cannot be changed later." : "Used for local sign-in. It cannot be changed later."}>
           <Input mono value={principalId} onChange={(event) => setPrincipalId(event.target.value)} required autoFocus autoComplete="off" spellCheck={false} />
         </Field>}
-        <Field label="Display name" optional hint={enrollMicrosoft ? "Microsoft sign-in refreshes this name from the Microsoft account." : undefined}>
+        {!(enrollMicrosoft && directory) && <Field label="Display name" optional hint={enrollMicrosoft ? "Microsoft sign-in refreshes this name from the Microsoft account." : undefined}>
           <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} />
-        </Field>
+        </Field>}
         {!enrollMicrosoft ? <Field label="Email" optional>
           <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} />
         </Field> : null}
@@ -111,11 +115,11 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
             onChange={setMemberOf}
             disabled={!groupWritesEnabled}
             placeholder="Add a group…"
-            options={groups.filter((group) => group.status === "active").map((group) => ({ value: group.groupId, label: formatGroupOption(group) }))}
+            options={groups.filter((group) => group.status === "active" && !(config?.microsoftDirectory?.enabled && group.linked)).map((group) => ({ value: group.groupId, label: formatGroupOption(group) }))}
           />
         </Field>
         {!serviceAccount && localAccount ? <>
-          <p className="pt-prose">{LOCAL_SIGN_IN_EXPLANATION} A fresh temporary password will be shown once.</p>
+          <p className="pt-prose">{localSignInExplanation(config?.microsoftDirectory?.enabled)} A fresh temporary password will be shown once.</p>
           <Checkbox label={LOCAL_SIGN_IN_ACKNOWLEDGMENT} checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
         </> : null}
         {!serviceAccount ? (
@@ -134,7 +138,11 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
 
 export function CreateGroupModal({ onClose }: { onClose: () => void }) {
   const groups = useGroupActions();
-  const { groupWritesEnabled, identityAuthority } = writeAuthorities(useConfigStatus().data);
+  const config = useConfigStatus().data;
+  const { groupWritesEnabled, identityAuthority } = writeAuthorities(config);
+  const [objectId, setObjectId] = useState("");
+  const [directoryName, setDirectoryName] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const [groupId, setGroupId] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [description, setDescription] = useState("");
@@ -144,6 +152,10 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
   const policyError = issuanceSettingBlocker(agentTokenIssuance, registry.contexts);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const create = () => groups.create({ groupId, displayName, description, autoEnrollNewMicrosoftUsers, agentTokenIssuance,
+    ...(config?.microsoftDirectory?.enabled && objectId ? { externalGroupId: objectId } : {}) });
+  if (confirming && config?.microsoftDirectory?.enabled) return <ConfirmDirectoryGroup objectId={objectId} name={directoryName}
+    onClose={() => setConfirming(false)} onConfirm={create} />;
   return (
     <Modal
       open
@@ -152,10 +164,11 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
       dismissible={!pending}
       onSubmit={async () => {
         if (!groupId.trim() || policyError) return;
+        if (config?.microsoftDirectory?.enabled && objectId) { setConfirming(true); return; }
         setPending(true);
         setError(null);
         try {
-          await groups.create({ groupId, displayName, description, autoEnrollNewMicrosoftUsers, agentTokenIssuance });
+          await create();
         } catch (failure) {
           setError(errorMessage(failure));
           void registry.query.refetch();
@@ -179,6 +192,12 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
             Group writes are unavailable while identity authority is {identityAuthority}.
           </Banner>
         ) : null}
+        {config?.microsoftDirectory?.enabled && <Field label="Microsoft security group" optional>
+          <DirectoryPicker kind="groups" value={objectId} onChange={(id,name) => {
+            setObjectId(id); setDirectoryName(name);
+            if (id) { setDisplayName(name); setAutoEnrollNewMicrosoftUsers(false); }
+          }} disabled={!groupWritesEnabled} />
+        </Field>}
         <Field label="Group ID">
           <Input mono value={groupId} onChange={(event) => setGroupId(event.target.value)} required autoFocus autoComplete="off" spellCheck={false} />
         </Field>
@@ -189,7 +208,8 @@ export function CreateGroupModal({ onClose }: { onClose: () => void }) {
           <Textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={3} />
         </Field>
         {groupWritesEnabled ? <Field label="Agent token issuance" hint="Disabled does not override another group’s permission. An explicit account setting wins."><TokenIssuanceControls group value={agentTokenIssuance} onChange={(value) => setAgentTokenIssuance(value as GroupAgentTokenIssuanceSetting)} registry={registry} /></Field> : <p className="pt-prose">Group token issuance is unavailable under {identityAuthority} identity authority.</p>}
-        <GroupEnrollmentCheckbox checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled} />
+        <GroupEnrollmentCheckbox directory={config?.microsoftDirectory?.enabled === true} linked={Boolean(objectId)}
+          checked={autoEnrollNewMicrosoftUsers} onChange={(event) => setAutoEnrollNewMicrosoftUsers(event.target.checked)} disabled={!groupWritesEnabled || Boolean(objectId)} />
         <FormError error={error} />
       </div>
     </Modal>

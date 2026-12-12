@@ -13,6 +13,14 @@ an administrator. See [account roles](../roles.md).
 
 ## Onboard a human user
 
+With Microsoft directory integration enabled, search for the person in **Create
+user** or in an existing account’s **Sign-in methods**, then select their
+Microsoft identity. Broker verifies the selection and uses the directory name,
+email and enabled status. When linking a group, preview its Microsoft members
+and confirm the mapping. See [Microsoft onboarding](../administrator-guide.md#microsoft-onboarding).
+
+The email-enrollment walkthrough below applies with directory integration off.
+
 1. Select **Admin > Principals > Users**, then **Create user**. Microsoft
    enrollment is selected by default; leave **Create a local account instead**
    unchecked.
@@ -78,11 +86,12 @@ requires it enabled. Cancel pending enrollment before linking by Object ID.
 
 Profile email alone does not authorize a Microsoft match. Matching uses the
 validated token's `email`, which may differ from the sign-in name, with no UPN
-or preferred-username fallback. Microsoft sign-in also refreshes the display
-name and may replace an administrator's name edit; profile email stays unchanged.
+or preferred-username fallback. With directory integration off, Microsoft
+sign-in refreshes the display name and usable profile email. With it on,
+directory refreshes update the profile and token renewal pauses.
 Follow [Microsoft onboarding](../administrator-guide.md#microsoft-onboarding)
-for matching, recovery, group assignment and evidence rules. When the operator
-has enabled Microsoft membership renewal, the **Microsoft** row under
+for matching, recovery, group assignment and evidence rules. With automatic
+renewal active (the default for finite sign-in groups), the **Microsoft** row under
 **Sign-in methods** also shows one renewal status once the user has signed in with Microsoft, such
 as **Groups renew automatically**, **Renewal blocked** with its reason, or
 **Sign-in required to renew groups**; the
@@ -186,31 +195,25 @@ configured. Its badge reads **Working**, **Awaiting confirmation**,
 **Reserved**, **Conflict** or **None**, as the Broker reports it.
 
 1. Open **Admin > Principals > the person > Overview** and find **Username**.
-2. **From email**, the default, shows the username the Broker gives for the
-   saved email, and why it gives none when it does not. The page never works
-   out a name for an email that has not been saved.
+2. **From email** shows the held username and uses the saved email only to
+   fill a missing name. Changing the mode alone preserves an assigned name.
 3. To choose a name instead, select **Set by hand**, type it, and choose
    **Save username**. Leave the field empty to take the name away.
-4. Read the confirmation: the change may change the username, and if it does,
-   the person's access keys stop working and their usage starts under the new
-   username. Choose **Save username** to continue.
+4. Before renaming or releasing a username, review how many keys will
+   stop working. Choose **Save username** to confirm.
 
 ![Username section of a person following their email](../images/portal/guide/admin-username-light.png)
 
 *Browser-only fixture. **History** shows when and how the name was set, its
 confirmation and the person's live access keys.*
 
-Saving an email for a person whose username follows it, while they hold a
-username or access keys, asks first in the same way, naming the current
-username and the number of access keys that would stop.
+![Review the keys affected by an explicit username change](../images/portal/guide/admin-username-rename-light.png)
 
-![Confirmation before saving a changed email](../images/portal/guide/admin-username-email-change-light.png)
+Saving a profile email can fill an unassigned username in **From email**
+mode. An existing name and its keys stay in place. To change that name,
+choose **Set by hand** and check the number of keys affected before saving.
 
-*Unsubmitted email change from a browser-only fixture.*
-
-Expected result: after either change, the section you saved in (**Username**
-for the name, **Profile** for the email) reports what the Broker did: the old
-and new username, or that it stayed, and how many access keys ended. A name on the operator's list of existing usernames shows **Awaiting
+A name on the operator's list of existing usernames shows **Awaiting
 confirmation** until you choose **Confirm**, after checking that the account is
 that person; equal spelling is not proof. **Conflict** names the account that
 already holds the name the email gives; it keeps the name, and this account has
@@ -226,9 +229,8 @@ administrator allows it.
 
 1. On a group's **Overview > Token issuance**, check each type under **Access
    key types this group allows** and choose **Save token issuance**. A group
-   allows a type or says nothing about it; it cannot deny one. Only local
-   membership counts, not membership that comes only from a Microsoft group
-   mapping.
+   allows a type or says nothing about it; it cannot deny one. Local membership always counts. With Microsoft directory integration
+   enabled, membership through a Microsoft mapping also counts.
 
 ![Group access key types with two types allowed](../images/portal/guide/admin-group-access-key-types-light.png)
 
@@ -346,7 +348,7 @@ Services that authorize independently of Broker resolution have their own contro
 | A group does not appear in the picker | Confirm that it exists and is active. Create it before assigning it to a new account. |
 | Bob does not appear as an available member | He may already be a local member. Inspect the current Members table before adding another principal. |
 | Membership is saved but service access is absent | Review the group's active grants, selected actions, resources, and execution contexts. Then check token restrictions and credential setup. |
-| Access through a Microsoft group stopped | Open the user's **Overview** and check the Microsoft renewal status under **Sign-in methods**, and the group's expiry on the **Groups** tab. **Sign-in required** or no status means the user signs in with Microsoft again; **Renewal blocked** needs the reason fixed. |
+| Access through a Microsoft group stopped | In directory mode, check the group's Microsoft mappings. Otherwise, check **Overview → Sign-in methods** and the group's deadline under **Groups**. **Sign-in required** calls for a new Microsoft sign-in to the Broker. If renewal is blocked, resolve the reported problem. If there is no status, check whether renewal is enabled and the user has signed in since the upgrade. |
 | My access is absent | Check **Self-service enabled** on the human account. It is always disabled for service accounts. |
 | A managed agent connection lacks write actions | Check **Read-only** on the identity token or username binding it uses. A read-only path lists only actions classified as reads; imported actions count as writes until reviewed as reads. |
 

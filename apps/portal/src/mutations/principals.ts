@@ -21,7 +21,7 @@ export type NewPrincipal = {
   selfServiceEnabled: boolean;
   agentTokenIssuance: PrincipalAgentTokenIssuanceSetting;
 } & (
-  | { kind: "user"; signIn: "microsoft"; principalId?: never }
+  | { kind: "user"; signIn: "microsoft"; microsoftUserObjectId?: string; principalId?: never }
   | { kind: "user"; signIn: "local"; principalId: string }
   | { kind: "service_account"; principalId: string; signIn?: never }
 );
@@ -53,10 +53,13 @@ export function usePrincipalActions() {
       const enrollLocal = input.signIn === "local";
       const created = await attempt((current) => brokerApi.adminCreatePrincipal(current, {
         ...(input.signIn === "microsoft"
-          ? { kind: input.kind, microsoftEnrollment: { email: input.email.trim() } }
+          ? input.microsoftUserObjectId
+            ? { kind: input.kind, microsoftUserObjectId: input.microsoftUserObjectId }
+            : { kind: input.kind, microsoftEnrollment: { email: input.email.trim() } }
           : { kind: input.kind, principalId: input.principalId.trim() }),
-        displayName: input.displayName.trim() || undefined,
-        email: input.email.trim() || undefined,
+        ...(input.signIn === "microsoft" && input.microsoftUserObjectId ? {} : {
+          displayName: input.displayName.trim() || undefined, email: input.email.trim() || undefined,
+        }),
         role: input.role,
         selfServiceEnabled: input.selfServiceEnabled,
         agentTokenIssuance: input.agentTokenIssuance
@@ -99,6 +102,7 @@ export function usePrincipalActions() {
     async function patch(principalId: string, change: PrincipalPatch) {
       const saved = await attempt((current) => brokerApi.adminPatchPrincipal(current, principalId, change));
       toast(change.status === "disabled" ? "Principal disabled" : change.status === "active" ? "Principal enabled" : "Profile saved", { tone: "success" });
+      if (principalId === session.principal) invalidate.ownAccount();
       refreshMembership();
       return saved;
     }
@@ -124,7 +128,7 @@ export function usePrincipalActions() {
       const removed = await attempt((current) => brokerApi.adminRemoveGroup(current, principalId, group));
       toast(
         removed.effectiveMembershipRemains
-          ? "Local membership removed. Microsoft membership remains effective until its displayed expiry."
+          ? "Local membership removed. Microsoft membership remains effective through its group mapping."
           : "Group removed",
         { tone: "success" }
       );
@@ -132,7 +136,7 @@ export function usePrincipalActions() {
     }
 
     function confirmRemoveGroup(principalId: string, group: string) {
-      confirm({ title: "Remove group?", body: `Remove ${principalId} from ${group}? Grants reached through it stop applying.`, confirmLabel: "Remove group", onConfirm: () => removeGroup(principalId, group) });
+      confirm({ title: "Remove group?", body: `Remove ${principalId}’s local membership in ${group}? Any current Microsoft membership in this group still applies.`, confirmLabel: "Remove group", onConfirm: () => removeGroup(principalId, group) });
     }
 
     async function resetPassword(principalId: string) {
@@ -207,22 +211,23 @@ export function usePrincipalActions() {
     }
 
     async function linkMicrosoft(principalId: string, userObjectId: string) {
-      await attempt((current) => brokerApi.adminLinkMicrosoftLogin(current, principalId, userObjectId));
-      toast("Microsoft login linked", { tone: "success" });
+      const saved = await attempt((current) => brokerApi.adminLinkMicrosoftLogin(current, principalId, userObjectId));
+      toast("Microsoft sign-in linked", { tone: "success" });
       refreshMembership();
+      return saved;
     }
 
     async function unlinkMicrosoft(principalId: string) {
       await attempt((current) => brokerApi.adminUnlinkMicrosoftLogin(current, principalId));
-      toast("Microsoft login unlinked", { tone: "success" });
+      toast("Microsoft sign-in unlinked", { tone: "success" });
       refreshMembership();
     }
 
     function confirmUnlinkMicrosoft(principalId: string) {
       confirm({
-        title: "Unlink Microsoft login?",
+        title: "Unlink Microsoft sign-in?",
         body: "Its OIDC browser sessions end and Microsoft-derived groups are removed. Other tokens, local roles, local groups, and direct grants remain.",
-        confirmLabel: "Unlink Microsoft login",
+        confirmLabel: "Unlink Microsoft sign-in",
         onConfirm: () => unlinkMicrosoft(principalId)
       });
     }

@@ -135,6 +135,10 @@ pub(crate) async fn start_reloadable_state(
             "application token reconciliation failed at startup: tokens minted under an earlier application registration could keep authority the current configuration no longer grants; restore access to the managed store and start again"
         );
     }
+    if let Some(store) = snapshot.runtime.managed_store() {
+        store.apply_directory_switch()?;
+    }
+    snapshot.warn_if_no_active_administrator("startup").await;
     let mut state = ReloadableState::from_snapshot(
         config_path,
         backends,
@@ -522,20 +526,34 @@ pub(crate) async fn admin_config_status(
         Err(response) => return *response,
     };
     let mut result = state.reloadable.status_result(&context.snapshot);
-    let provider = if context.snapshot.runtime.config().identity.authority == "managed"
+    let (provider, failing_mappings) = if context.snapshot.runtime.config().identity.authority
+        == "managed"
         && context.snapshot.runtime.managed_store().is_some()
     {
         // Enrollment preparation is optional status metadata. A failed read must
         // not hide the active configuration or its reload/health diagnostics.
         context
             .snapshot
-            .managed_store_call(|store| store.oidc_provider_state())
+            .managed_store_call(|store| {
+                Ok((
+                    store.oidc_provider_state().ok().flatten(),
+                    store
+                        .microsoft_directory_failing_mappings()
+                        .unwrap_or_default(),
+                ))
+            })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     } else {
-        None
+        (None, 0)
     };
+    let directory_enabled = context
+        .snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    result["microsoftDirectory"] =
+        json!({"enabled": directory_enabled, "failingMappings": failing_mappings});
     result["microsoftEnrollment"] = json!({
         "available": provider.is_some(),
         "tenantId": provider.map(|provider| provider.tenant_id),
@@ -1187,6 +1205,29 @@ impl ReloadableState {
         source: SourceContext,
         identity: Option<agent_access_core::IdentityContext>,
     ) -> ConfigOperationResponse {
+        let result = self
+            .reload_and_publish(
+                trigger,
+                agent_request_id,
+                broker_request_id,
+                source,
+                identity,
+            )
+            .await;
+        self.current()
+            .warn_if_no_active_administrator("reload")
+            .await;
+        result
+    }
+
+    async fn reload_and_publish(
+        self: &Arc<Self>,
+        trigger: ReloadTrigger,
+        agent_request_id: String,
+        broker_request_id: String,
+        source: SourceContext,
+        identity: Option<agent_access_core::IdentityContext>,
+    ) -> ConfigOperationResponse {
         let started = Instant::now();
         let listener = reload_listener(trigger, &source);
         let attempted_at = Utc::now().to_rfc3339();
@@ -1417,6 +1458,15 @@ impl ReloadableState {
                         )
                         .await;
                 }
+                #[cfg(test)]
+                {
+                    let barrier = self.before_oauth_activation.lock().unwrap().take();
+                    if let Some(barrier) = barrier {
+                        tokio::task::spawn_blocking(move || barrier.wait())
+                            .await
+                            .expect("activation barrier");
+                    }
+                }
                 // Ordered reads can be pinned on SQLite workers. Await their
                 // publication fence before entering the final synchronous swap.
                 let publication = self.caller_security_publication.write().await;
@@ -1451,6 +1501,7 @@ impl ReloadableState {
                     .runtime
                     .retire_superseded_import_dispatch(&new_snapshot.runtime);
                 let new_snapshot = self.publish_snapshot_locked(new_snapshot, publication);
+                self.directory_refresh.reloaded(&active, &new_snapshot);
                 new_snapshot.runtime.warn_aggregate_mcp_names();
                 self.active_lock_set
                     .store(Arc::clone(&new_snapshot.state_locks));
@@ -1682,12 +1733,13 @@ impl ReloadableState {
                             };
                         #[cfg(not(test))]
                         let (transport, clock) = (None, None);
+                        let runtime = snapshot.runtime.clone();
                         let prepared = tokio::time::timeout(
                             remaining,
                             RuntimeSnapshot::new_microsoft_oidc_candidate_with_components(
                                 snapshot.generation,
                                 snapshot.config_hash.clone(),
-                                snapshot.runtime.clone(),
+                                runtime,
                                 Arc::clone(&snapshot.state_locks),
                                 transport,
                                 clock,

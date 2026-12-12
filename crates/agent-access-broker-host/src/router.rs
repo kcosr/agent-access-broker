@@ -29,7 +29,6 @@ use crate::handlers::management::admin::{
 };
 use crate::handlers::management::application_access;
 use crate::handlers::management::audit;
-use crate::handlers::management::imports;
 use crate::handlers::management::microsoft_enrollments;
 use crate::handlers::management::policy::{
     admin_policy_catalog, admin_policy_grants_create, admin_policy_grants_delete,
@@ -48,6 +47,7 @@ use crate::handlers::management::user::{
     user_token_pause, user_token_resume, user_token_revoke, user_tokens_list,
 };
 use crate::handlers::management::{access_keys, account_usernames};
+use crate::handlers::management::{directory, imports};
 use crate::handlers::management::{identity_access, identity_bindings, identity_tokens};
 use crate::handlers::oidc::{microsoft_oidc_callback, microsoft_oidc_start};
 use crate::handlers::portal::{portal_asset, portal_index};
@@ -434,6 +434,19 @@ pub(crate) fn public_router(state: Arc<ReloadableState>) -> (Router, crate::mcp:
         .route(
             "/v1/admin/groups/{group}/members/{principal}",
             put(admin_group_member_add).delete(admin_group_member_delete),
+        )
+        .route(
+            "/v1/admin/groups/{group}/directory-refresh",
+            post(directory::refresh),
+        )
+        .route("/v1/admin/directory/microsoft/users", get(directory::users))
+        .route(
+            "/v1/admin/directory/microsoft/groups",
+            get(directory::groups),
+        )
+        .route(
+            "/v1/admin/directory/microsoft/groups/{object_id}/members",
+            get(directory::members),
         )
         .route(
             "/v1/admin/groups/{group}/external-group-bindings",

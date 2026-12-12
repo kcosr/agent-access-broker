@@ -415,31 +415,19 @@ export function usernameReasonText(reason: AccountUsernameReason | null | undefi
 
 /** The one line under **From email**: what the saved email gives, from the server. */
 export function fromEmailExplanation(username: Pick<PrincipalAccountUsername, "email" | "name" | "fromEmail">) {
+  if (username.name) return "Changing the email or switching modes keeps this username and its access keys.";
   const from = username.fromEmail;
   if (!from) return "";
-  const held = username.name?.accountUsername ?? null;
-  if (from.accountUsername !== null && from.accountUsername === held) return `Given by the saved email, ${username.email}.`;
   if (from.accountUsername !== null) return `The saved email, ${username.email}, gives ${from.accountUsername}.`;
   if (from.reason === "name_taken" && from.conflict) return `The saved email, ${username.email}, gives ${from.conflict.accountUsername}, which is taken.`;
   return usernameReasonText(from.reason, username.email);
 }
 
-/**
- * The statement before an email or mode change is saved: it may change the
- * username, and what follows if it does. `liveKeys` is the server's count.
- */
-export function usernameChangeWarning(who: string, liveKeys: number) {
-  return `This may change ${who}’s username. ${usernameChangeConsequence(liveKeys)}`;
-}
-
-/** The same statement before an email is saved for a person whose username follows it. */
-export function emailChangeWarning(who: string, held: string | null | undefined, email: string, liveKeys: number) {
-  return `${who}’s username${held ? `, ${held},` : ""} is set from email, so saving ${email || "no email"} may change it. ${usernameChangeConsequence(liveKeys)}`;
-}
-
-function usernameChangeConsequence(liveKeys: number) {
-  const keys = liveKeys === 0 ? "any access keys they hold stop working" : `their ${liveKeys} active access ${liveKeys === 1 ? "key stops" : "keys stop"} working`;
-  return `If it changes, ${keys} and their usage starts under the new username.`;
+// Only explicit renames and releases end an existing allocation.
+export function usernameChangeWarning(who: string, liveKeys: number, next: string) {
+  const action = next ? `Changing ${who}’s username to ${next}` : `Releasing ${who}’s username`;
+  const keys = liveKeys === 0 ? "any access keys they hold" : `their ${liveKeys} active access ${liveKeys === 1 ? "key" : "keys"}`;
+  return `${action} will end ${keys}. ${next ? "Future usage will be recorded under the new username." : "They will need a username before they can issue new keys."}`;
 }
 
 /** What the server says a saved change did to the username: old and new, and how many keys ended. */

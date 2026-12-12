@@ -104,7 +104,7 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
     assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
     let principal = fixture.store.principal("prepared").unwrap();
     assert_eq!(principal.display_name.as_deref(), Some("Ada Lovelace"));
-    assert_eq!(principal.email.as_deref(), Some("profile@example.test"));
+    assert_eq!(principal.email.as_deref(), Some("ada@example.test"));
     assert!(!principal.self_service_enabled);
     assert_eq!(principal.role, PrincipalRole::User);
     assert!(principal.microsoft_enrollment.is_none());
@@ -169,19 +169,20 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
 }
 
 #[tokio::test]
-async fn display_name_refresh_uses_sanitized_fallbacks_and_preserves_profile_email() {
+async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
     let fixture = fixture_without_jit().await;
     prepare(&fixture, "prepared", Some("ada@example.test"));
+    let long_name = "a".repeat(257);
     let cases = [
         (
-            Some(" First name "),
+            Some(" First name \n"),
             Some("username@example.test"),
             Some("ada@example.test"),
             "First name",
             true,
         ),
         (
-            None,
+            Some(long_name.as_str()),
             Some(" Fallback username "),
             Some("changed@example.test"),
             "Fallback username",
@@ -217,7 +218,12 @@ async fn display_name_refresh_uses_sanitized_fallbacks_and_preserves_profile_ema
         assert!(session_cookie(&response).is_some(), "{index}");
         let principal = fixture.store.principal("prepared").unwrap();
         assert_eq!(principal.display_name.as_deref(), Some(expected));
-        assert_eq!(principal.email.as_deref(), Some("profile@example.test"));
+        let expected_email = email.map(str::trim).unwrap_or("Capital@Example.Test");
+        assert_eq!(principal.email.as_deref(), Some(expected_email));
+        assert_eq!(
+            login_success_audit(&fixture, &request)["emailUpdated"],
+            email.is_some()
+        );
         assert_eq!(
             login_success_audit(&fixture, &request)["displayNameUpdated"],
             changed
@@ -347,18 +353,16 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
     let response = finish_browser_login(&fixture, &flow, "precreated-disabled").await;
     assert_callback_error(&response, "oidc_admission_denied", "precreated-disabled");
     status(&fixture, "prepared", "active");
-    for (index, groups) in [FakeGroupClaims::Overage, FakeGroupClaims::Malformed]
-        .into_iter()
-        .enumerate()
-    {
-        let mut claims = FakeTokenClaims::valid(FIXED_NOW);
-        claims.groups = groups;
-        fixture.provider.set_next_claims(claims);
-        let flow = start_browser_login(&fixture, None).await;
-        let request = format!("precreated-incomplete-{index}");
-        let response = finish_browser_login(&fixture, &flow, &request).await;
-        assert_callback_error(&response, "oidc_group_claims_incomplete", &request);
-    }
+    let mut malformed = FakeTokenClaims::valid(FIXED_NOW);
+    malformed.groups = FakeGroupClaims::Malformed;
+    fixture.provider.set_next_claims(malformed);
+    let flow = start_browser_login(&fixture, None).await;
+    let response = finish_browser_login(&fixture, &flow, "malformed-pending").await;
+    assert_callback_error(
+        &response,
+        "oidc_group_claims_incomplete",
+        "malformed-pending",
+    );
     assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
     assert!(
         fixture
@@ -382,6 +386,27 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
             .display_name
             .as_deref(),
         Some("Prepared display name")
+    );
+    let mut overage = FakeTokenClaims::valid(FIXED_NOW + 1);
+    overage.groups = FakeGroupClaims::Overage;
+    fixture.provider.set_next_claims(overage);
+    let flow = start_browser_login(&fixture, None).await;
+    assert_signed_in(&finish_browser_login(&fixture, &flow, "overage-pending").await);
+    assert!(
+        fixture
+            .store
+            .microsoft_enrollment("prepared")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .microsoft_membership("prepared")
+            .unwrap()
+            .unwrap()
+            .groups_received,
+        Some(false)
     );
 }
 
@@ -712,6 +737,154 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     assert!(session_cookie(&response).is_some());
     let audit = login_success_audit(&fixture, "account-username-second-microsoft");
     assert!(audit.get("derivedAccountUsername").is_none());
+    assert_eq!(audit["emailUpdated"], false);
+
+    let conn =
+        rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
+    conn.execute("INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+                  VALUES ('ak_old',?1,?2,'personal','portal',?3,'2020-01-01T00:00:00Z',?2)",
+                 rusqlite::params!["h".repeat(43), principal.principal_id, name.incarnation]).unwrap();
+    conn.execute(
+        "INSERT INTO access_key_type_links VALUES ('ak_old','inference',0)",
+        [],
+    )
+    .unwrap();
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
+    claims.email = Some("renamed@example.test".into());
+    fixture.provider.set_next_claims(claims);
+    let flow = start_browser_login(&fixture, None).await;
+    let response = finish_browser_login(&fixture, &flow, "account-profile-update").await;
+    let cookie = session_cookie(&response).unwrap();
+    let audit = login_success_audit(&fixture, "account-profile-update");
+    assert_eq!(audit["emailUpdated"], true);
+    assert!(audit.get("accountUsername").is_none());
+    assert_eq!(
+        fixture
+            .store
+            .principal(&principal.principal_id)
+            .unwrap()
+            .email
+            .as_deref(),
+        Some("renamed@example.test")
+    );
+    let view = fixture
+        .store
+        .principal_account_username(&principal.principal_id)
+        .unwrap();
+    assert_eq!(view.name.as_ref(), Some(&name));
+    assert_eq!(view.live_keys, 1);
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/me")
+                .extension(ConnectInfo(
+                    "127.0.0.1:43412".parse::<SocketAddr>().unwrap(),
+                ))
+                .header(agent_access_provider::REQUEST_ID_HEADER, "username-notice")
+                .header("Host", "broker.example.test")
+                .header("Cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["accountUsernameNotice"],
+        Value::Null
+    );
+
+    let holder = prepare(&fixture, "other", None);
+    let held = fixture
+        .store
+        .set_account_username(&holder.principal_id, "profile", "administrator")
+        .unwrap()
+        .unwrap()
+        .after
+        .unwrap();
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW + 2);
+    claims.email = holder.email;
+    fixture.provider.set_next_claims(claims);
+    let flow = start_browser_login(&fixture, None).await;
+    let response = finish_browser_login(&fixture, &flow, "account-username-collision").await;
+    assert_signed_in(&response);
+    let audit = login_success_audit(&fixture, "account-username-collision");
+    assert!(audit.get("accountUsername").is_none());
+    assert_eq!(
+        fixture
+            .store
+            .principal_account_username(&principal.principal_id)
+            .unwrap()
+            .name,
+        Some(name)
+    );
+    assert_eq!(
+        fixture
+            .store
+            .principal_account_username(&holder.principal_id)
+            .unwrap()
+            .name,
+        Some(held)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_write_fails() {
+    let fixture = oidc_browser_fixture_custom(
+        false,
+        false,
+        temp_path("microsoft-assignment-audit-failure.audit.sqlite"),
+        |config| config.usernames.email_domains = vec!["listed.test".into()],
+    )
+    .await;
+    let first = start_browser_login(&fixture, None).await;
+    assert_signed_in(&finish_browser_login(&fixture, &first, "before-assignment").await);
+    let principal = fixture.store.list_principals().unwrap().remove(0);
+    let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
+    connection.execute_batch(&format!(
+        "CREATE TRIGGER refuse_login_audit BEFORE INSERT ON audit_events WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        crate::handlers::management::audit_actions::OIDC_LOGIN_SUCCEEDED,
+    )).unwrap();
+    let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
+    claims.email = Some("new@listed.test".into());
+    fixture.provider.set_next_claims(claims);
+    let flow = start_browser_login(&fixture, None).await;
+    let captured = super::super::install_trace_capture().start();
+    let response = captured
+        .run(finish_browser_login(
+            &fixture,
+            &flow,
+            "assignment-audit-failure",
+        ))
+        .await;
+    assert_callback_error(&response, "audit_unavailable", "assignment-audit-failure");
+    let events = captured.take_events();
+    let callback = events
+        .iter()
+        .find(|event| {
+            event["event"] == "oidc_claims_observed"
+                && event["agentRequestId"] == "assignment-audit-failure"
+        })
+        .unwrap();
+    let event = events
+        .iter()
+        .find(|event| event["event"] == "oidc_account_username_audit_failed")
+        .unwrap();
+    assert_eq!(event["level"], "ERROR");
+    assert_eq!(event["agentRequestId"], "assignment-audit-failure");
+    assert!(
+        callback["brokerRequestId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(event["brokerRequestId"], callback["brokerRequestId"]);
+    let change: Value = serde_json::from_str(event["accountUsername"].as_str().unwrap()).unwrap();
+    assert_eq!(change["principal"], principal.principal_id);
+    assert_eq!(change["before"], Value::Null);
+    assert_eq!(change["after"]["accountUsername"], "new");
+    assert_eq!(change["endedKeys"], 0);
 }
 
 #[tokio::test]

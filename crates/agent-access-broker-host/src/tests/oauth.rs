@@ -53,6 +53,40 @@ struct OAuthFixture {
     agent_token: String,
 }
 
+async fn login_alice(app: &Router, request_id: &str) -> (String, String) {
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/auth/local/login")
+                .extension(ConnectInfo(SOURCE.parse::<SocketAddr>().unwrap()))
+                .header(REQUEST_ID_HEADER, request_id)
+                .header("Host", "127.0.0.1")
+                .header("Origin", "http://127.0.0.1")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"principalId":"alice","password":"alice-password"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = response_json(login).await["result"]["csrfToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (cookie, csrf)
+}
+
 async fn oauth_fixture() -> OAuthFixture {
     oauth_fixture_with_subject(Some("user:alice")).await
 }
@@ -308,36 +342,7 @@ async fn oauth_fixture_with(
         .unwrap()
         .token;
     let app = broker.app();
-    let login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/auth/local/login")
-                .extension(ConnectInfo(SOURCE.parse::<SocketAddr>().unwrap()))
-                .header(REQUEST_ID_HEADER, "oauth-fixture-login")
-                .header("Host", "127.0.0.1")
-                .header("Origin", "http://127.0.0.1")
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"principalId":"alice","password":"alice-password"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login.status(), StatusCode::OK);
-    let cookie = login.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let csrf = response_json(login).await["result"]["csrfToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (cookie, csrf) = login_alice(&app, "oauth-fixture-login").await;
     OAuthFixture {
         _dir: dir,
         broker,
@@ -394,6 +399,20 @@ impl crate::state::MicrosoftOidcTransport for UnreachableMicrosoft {
         >,
     > {
         Box::pin(async { Err(crate::state::MicrosoftOidcTransportError) })
+    }
+
+    fn graph_request<'a>(
+        &'a self,
+        request: openidconnect::HttpRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = agent_access_core::microsoft_oidc::renewal::TokenEndpointResponse,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.token_request(request)
     }
 
     fn token_request<'a>(

@@ -50,7 +50,12 @@ impl ManagedStore {
         };
         let known_principal = principal_id.clone();
         let result: Result<LocalIdentityToken, ManagedStoreError> = (|| {
-            match identity_resolution::identity_token_standing(&tx, &policy, &principal_id)? {
+            match identity_resolution::identity_token_standing(
+                self.microsoft_directory,
+                &tx,
+                &policy,
+                &principal_id,
+            )? {
                 IdentityTokenResolution::Active(_) => {}
                 IdentityTokenResolution::Inactive { reason, .. } => {
                     return Ok(LocalIdentityToken::Refused {

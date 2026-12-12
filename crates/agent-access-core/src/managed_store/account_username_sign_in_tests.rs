@@ -62,7 +62,7 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
 
     // An account that follows its email and holds no name, here because it
     // was created before the domain was listed, is named at its Microsoft
-    // sign-in, from its profile email and not the token's.
+    // sign-in, from the email refreshed from the validated token.
     store.configure_account_usernames(crate::AccountUsernamePolicy::default());
     store
         .create_principal(
@@ -101,9 +101,9 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
     store.configure_account_usernames(crate::AccountUsernamePolicy::for_test(&["example.com"], &[], &[]));
     let first = sign_in(3, TEST_OIDC_USER_TWO, "unused", "someone.else@example.com");
     assert_eq!(first.principal.principal_id, "usr-erin");
-    let derived = first.derived_account_username.unwrap();
-    assert_eq!(derived.account_username, "erin");
-    assert_eq!(derived.assigned_by, "system:sign_in");
+    let derived = first.account_username_change.unwrap().after.unwrap();
+    assert_eq!(derived.account_username, "someone.else");
+    assert_eq!(derived.assigned_by, "oidc-microsoft");
     assert!(
         sign_in(4, TEST_OIDC_USER_TWO, "unused", "someone.else@example.com")
             .derived_account_username
@@ -111,6 +111,117 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
     );
     // No sign-in found or merged an account by email.
     assert_eq!(store.principal_count().unwrap(), 2);
+}
+
+#[test]
+fn microsoft_email_changes_at_sign_in_respect_username_controls_and_existing_keys() {
+    for (case, email, email_updated) in [
+        ("held", "claimed@example.test", true),
+        ("reserved", "root@example.test", true),
+        ("confirmation", "existing@example.test", true),
+        ("unlisted", "ada@elsewhere.test", true),
+        ("manual", "changed@example.test", true),
+        ("unusable", "not-an-email", false),
+        ("unchanged", "ada@example.test", false),
+        ("delisted", "Ada@Example.Test", false),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let store = ManagedStore::open(
+            &store_config(&temp.path().join("store.sqlite")),
+            &test_execution_contexts(),
+            ManagedStoreOpenMode::Startup,
+        )
+        .unwrap();
+        store.configure_account_usernames(crate::AccountUsernamePolicy::for_test(
+            &["example.test"],
+            &["root"],
+            &["existing"],
+        ));
+        let provider = enrollment_fixture(&store);
+        let hasher = broker_token_hasher_for_test(75);
+        let sign_in = |flow, user, principal, email: &str| {
+            let mut request = test_oidc_completion_request(
+                flow,
+                provider.config_generation,
+                user,
+                principal,
+                &[TEST_EXTERNAL_GROUP_A],
+                &normalized_now_string(),
+            );
+            request.email = Some(email.to_owned());
+            let OidcCompletionOutcome::Succeeded { result, .. } =
+                store.complete_oidc_login(&hasher, request).unwrap()
+            else {
+                panic!("{case}: sign-in failed")
+            };
+            result
+        };
+        let signer = sign_in(1, TEST_OIDC_USER, "signer", "ada@example.test");
+        let holder = sign_in(2, TEST_OIDC_USER_TWO, "holder", "claimed@example.test");
+        let before = signer.derived_account_username.unwrap();
+        let types = crate::AccessKeyTypes::for_test([crate::AccessKeyType {
+            id: "own".into(),
+            display_name: "Own".into(),
+            description: None,
+            lifetime_options: vec!["1h".into()],
+            default_lifetime: "1h".into(),
+            self_service: true,
+        }]);
+        store.set_principal_access_key_types_for_test("signer", &["own"], &[], &types);
+        let key = store
+            .mint_portal_access_key(
+                &hasher,
+                &types,
+                &PortalAccessKeyRequest {
+                    principal_id: "signer".into(),
+                    session_token_id: signer.session.record.token_id,
+                    name: "personal".into(),
+                    access_key_types: vec!["own".into()],
+                    lifetime: "1h".into(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        if case == "manual" {
+            store
+                .set_account_username_setting("signer", &AccountUsernameSetting::Manual, "admin")
+                .unwrap()
+                .unwrap();
+        } else if case == "delisted" {
+            store.configure_account_usernames(crate::AccountUsernamePolicy::default());
+        }
+
+        let signed_in = sign_in(3, TEST_OIDC_USER, "unused", email);
+        assert_eq!(signed_in.email_updated, email_updated, "{case}");
+        let expected_email = if email_updated {
+            email
+        } else {
+            "ada@example.test"
+        };
+        assert_eq!(
+            signed_in.principal.email.as_deref(),
+            Some(expected_email),
+            "{case}"
+        );
+        assert_eq!(
+            store.principal_account_username("holder").unwrap().name,
+            holder.derived_account_username,
+            "{case}"
+        );
+        let view = store.principal_account_username("signer").unwrap();
+        let active = matches!(
+            store
+                .resolve_access_key(&hasher, &types, &|_| None, &key.key)
+                .unwrap(),
+            AccessKeyResolution::Active(_)
+        );
+        assert!(active, "{case}");
+        assert_eq!(view.name.as_ref(), Some(&before), "{case}");
+        assert!(
+            !signed_in.account_username_change.is_some_and(|change| change.changed()),
+            "{case}"
+        );
+    }
 }
 
 /// A group a person holds only by Microsoft group evidence is not a group of
@@ -246,4 +357,67 @@ fn directory_evidence_membership_is_neither_returned_nor_counted_for_access_key_
         AccessKeyResolution::Inactive(inactive)
             if inactive.reason == AccessKeyInactiveReason::NoAccessKeyType
     ));
+
+    assert_directory_snapshot_membership(&store, &access_key_types, &token, &member, provider.config_generation, &hasher);
+}
+
+fn assert_directory_snapshot_membership(
+    off: &ManagedStore,
+    types: &crate::AccessKeyTypes,
+    own: &IssuedAccessKey,
+    member: &IssuedAccessKey,
+    generation: u64,
+    hasher: &BrokerTokenHasher,
+) {
+    let on = off.clone().with_microsoft_directory(true);
+    let cut = |store: &ManagedStore| store.begin_access_key_resolution_snapshot(types).unwrap();
+    let check = |view: AccessKeySnapshotCut, mapped: bool| {
+        let scope = ["members".to_string(), "own".to_string()];
+        let (bytes, count) = view.export(&scope, &scope, AccessKeySnapshotLimits {
+            max_candidates: 10, max_entries: 10, max_bytes: 16 * 1024,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        }).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        assert_eq!(count, if mapped { 2 } else { 1 });
+        let own_entry = entries.iter().find(|e| e["answer"]["keyId"] == own.record.key_id).unwrap();
+        let expected = if mapped { vec!["mapped"] } else { vec![] };
+        assert_eq!(own_entry["answer"]["groups"], serde_json::json!(expected));
+        assert_eq!(entries.iter().any(|e| e["answer"]["keyId"] == member.record.key_id), mapped);
+    };
+    let check_point = |store: &ManagedStore, mapped: bool| {
+        let (_, answer) = store.resolve_access_key_ordered(hasher, types, &|_| None, &own.key).unwrap();
+        let AccessKeyResolution::Active(facts) = answer else { panic!("own key should resolve") };
+        assert_eq!(facts.groups, if mapped { vec!["mapped"] } else { vec![] });
+    };
+    // Current sign-in evidence exists. The pre-publication handle and an off handle both exclude it.
+    check(cut(off), false);
+    check(cut(&on), false);
+    check_point(&on, false);
+    on.apply_directory_switch().unwrap();
+    check(cut(&on), false);
+    check_point(&on, false);
+    let binding = on.directory_mappings(Some("mapped"), true).unwrap().pop().unwrap();
+    let stamp = normalized_timestamp(Utc::now() + Duration::seconds(1));
+    let refresh = |sequence, users| {
+        let read = MappingRead {
+            binding_id: binding.binding_id.clone(),
+            sequence,
+            started: stamp.clone(),
+            result: Ok(("Microsoft group".into(), users)),
+        };
+        on.apply_mapping_results(generation, &[read], &BTreeMap::new(), &stamp).unwrap();
+    };
+    refresh(binding.read_seq + 1, vec![serde_json::from_value(
+        serde_json::json!({"id":TEST_OIDC_USER,"accountEnabled":true})
+    ).unwrap()]);
+    check(cut(&on), true);
+    check_point(&on, true);
+    check(cut(off), false);
+    check_point(off, false);
+    let before_removal = cut(&on);
+    refresh(binding.read_seq + 2, Vec::new());
+    check(before_removal, true);
+    check(cut(&on), false);
+    check_point(&on, false);
 }

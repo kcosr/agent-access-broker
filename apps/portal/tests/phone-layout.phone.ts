@@ -220,6 +220,8 @@ for (const viewport of VIEWPORTS) {
       const model = await fixture(page);
       for (const [landing, space, sections] of [["/ui/admin/policies", "Admin", ADMIN_SECTIONS], ["/ui/access", "My access", SELF_SECTIONS]] as const) {
         await page.goto(`${baseUrl}${landing}`);
+        const navigation = page.getByRole("navigation", { name: space, exact: true });
+        if (!narrow) await expect(navigation).toBeVisible();
         for (const section of sections) {
           if (narrow) {
             await openMenu(page);
@@ -229,12 +231,12 @@ for (const viewport of VIEWPORTS) {
             await link.tap();
             await expect(page.getByRole("button", { name: "Close menu", exact: true })).toHaveCount(0);
           } else {
-            const tab = page.getByRole("navigation", { name: space, exact: true }).getByRole("link", { name: section, exact: true });
+            const tab = navigation.getByRole("link", { name: section, exact: true });
             if (await tab.isVisible()) {
               await expectTappable(tab);
               await tab.tap();
             } else {
-              const more = page.getByRole("navigation", { name: space, exact: true }).getByRole("button", { name: "More", exact: true });
+              const more = navigation.getByRole("button", { name: "More", exact: true });
               await expectTappable(more);
               await more.tap();
               const item = page.getByRole("menuitem", { name: section, exact: true });

@@ -45,6 +45,7 @@ export function useAccessKeyActions(subject: AccountSubject) {
 
     async function revoke(key: Pick<AccessKeyView, "keyId" | "name">) {
       await attempt((current) => (administered ? brokerApi.adminRevokeAccessKey(current, key.keyId) : brokerApi.revokeAccessKey(current, key.keyId)));
+      if (getSession().principal === principalId) invalidate.ownAccount();
       toast("Access key revoked", { tone: "success" });
       refresh();
     }
@@ -64,7 +65,7 @@ export function useAccessKeyActions(subject: AccountSubject) {
 
 /** An administrator's username changes for one account. */
 export function useAccountUsernameActions(principalId: string) {
-  const { attempt } = useSession();
+  const { attempt, getSession } = useSession();
   const toast = useToast();
   const invalidate = usePortalInvalidation();
   return useMemo(() => {
@@ -74,6 +75,7 @@ export function useAccountUsernameActions(principalId: string) {
     }
     async function set(body: AccountUsernameSetBody) {
       const result = await attempt((current) => brokerApi.adminSetAccountUsername(current, principalId, body));
+      if (principalId === getSession().principal) invalidate.ownAccount();
       toast("Username saved", { tone: "success" });
       refresh();
       return result;
@@ -85,5 +87,5 @@ export function useAccountUsernameActions(principalId: string) {
       return result;
     }
     return { set, confirm: confirmName };
-  }, [principalId, attempt, toast, invalidate]);
+  }, [principalId, attempt, getSession, toast, invalidate]);
 }

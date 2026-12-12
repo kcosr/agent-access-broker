@@ -19,6 +19,7 @@ export function MicrosoftEnrollmentControls({ principal }: { principal: Principa
   const actions = usePrincipalActions();
   const enrollment = principal.microsoftEnrollment;
   const { groupWritesEnabled } = writeAuthorities(config.data);
+  const directory = config.data?.microsoftDirectory?.enabled;
   const available = groupWritesEnabled && Boolean(config.data?.microsoftEnrollment?.available);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [email, setEmail] = useState("");
@@ -58,18 +59,20 @@ export function MicrosoftEnrollmentControls({ principal }: { principal: Principa
         { label: "Prepared", value: <><Time value={enrollment.createdAt} format="datetime" /> by {enrollment.createdBy}</> },
         { label: "Updated", value: <><Time value={enrollment.updatedAt} format="datetime" /> by {enrollment.updatedBy}</> }
       ]} />
-      <p className="pt-prose">The first matching Microsoft sign-in uses this prepared account. Profile email changes do not change this reservation. Cancel enrollment before linking an Object ID.</p>
+      <p className="pt-prose">The first matching Microsoft sign-in uses this prepared account. {directory
+        ? "The pending email is read-only. Cancel enrollment before choosing a user from the Microsoft directory."
+        : "Profile email changes do not change this reservation. Cancel enrollment before linking an Object ID."}</p>
       {principal.status !== "active" ? <Banner tone="warning" slim>This account is disabled. Its email remains reserved, and Microsoft sign-in cannot bind it until the account is enabled.</Banner> : null}
       <AdminOnly><div className="flex flex-wrap gap-2">
-        <AdminButton disabled={!available} onClick={() => open({ action: "edit", enrollment })}>Edit Microsoft enrollment</AdminButton>
+        {!directory && <AdminButton disabled={!available} onClick={() => open({ action: "edit", enrollment })}>Edit Microsoft enrollment</AdminButton>}
         <AdminButton variant="danger-ghost" disabled={!groupWritesEnabled} onClick={() => open({ action: "cancel", enrollment })}>Cancel Microsoft enrollment</AdminButton>
       </div></AdminOnly>
-    </> : <AdminOnly>
+    </> : !directory && <AdminOnly>
       <p className="pt-prose">Prepare a first Microsoft sign-in by email, or link a known Object ID below. Profile email alone does not enroll this account.</p>
       <div><AdminButton disabled={!available} onClick={() => open({ action: "create", enrollment: null })}>Prepare Microsoft sign-in</AdminButton></div>
     </AdminOnly>}
-    {!available ? <p className="pt-prose">Creating or editing Microsoft enrollment requires managed identity and an available configured Microsoft tenant.</p> : null}
-    {draft ? <Modal open title={title} onClose={() => setDraft(null)} dismissible={!pending} onSubmit={() => void submit()} footer={<>
+    {!available && !directory ? <p className="pt-prose">Creating or editing Microsoft enrollment requires managed identity and an available configured Microsoft tenant.</p> : null}
+    {draft && (!directory || draft.action === "cancel") ? <Modal open title={title} onClose={() => setDraft(null)} dismissible={!pending} onSubmit={() => void submit()} footer={<>
       <Button disabled={pending} onClick={() => setDraft(null)}>Close</Button>
       {conflict ? <Button pending={pending} onClick={async () => {
         setPending(true);

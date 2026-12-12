@@ -296,7 +296,7 @@ fn microsoft_enrollment_binding_preserves_preparation_refreshes_names_and_assign
     assert_eq!(bound.principal.principal_id, "prepared");
     assert_eq!(
         bound.principal.email.as_deref(),
-        Some("profile@example.com")
+        Some("Person@Example.COM")
     );
     assert_eq!(bound.principal.role, PrincipalRole::Auditor);
     assert!(!bound.principal.self_service_enabled);
@@ -537,7 +537,7 @@ fn microsoft_enrollment_pending_reservation_guards_tenant_even_when_disabled() {
         client_id: TEST_OIDC_CLIENT.into(),
         enabled: false,
         config_fingerprint: "different-tenant".into(),
-        external_membership_ttl_seconds: 3600,
+        external_membership_ttl_seconds: Some(3600),
         membership_renewal: false,
         invalidate_existing_evidence: false,
         actor: "admin".into(),

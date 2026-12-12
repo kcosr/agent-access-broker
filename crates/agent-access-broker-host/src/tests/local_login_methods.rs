@@ -74,7 +74,7 @@ fn link_microsoft(fixture: &BrowserRateFixture) -> String {
             client_id: "11111111-2222-3333-4444-555555555555".into(),
             enabled: true,
             config_fingerprint: "local-method-test".into(),
-            external_membership_ttl_seconds: 3600,
+            external_membership_ttl_seconds: Some(3600),
             membership_renewal: false,
             invalidate_existing_evidence: false,
             actor: "test".into(),
