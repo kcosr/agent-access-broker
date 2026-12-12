@@ -147,10 +147,11 @@ pub(crate) async fn admit_membership_renewal(
     {
         return RenewalAdmission::Proceed;
     }
+    let Some(ttl) = provider.config().external_membership_ttl_seconds() else {
+        return RenewalAdmission::Proceed;
+    };
     let now = provider.clock().now();
-    let ahead = ChronoDuration::seconds(
-        i64::try_from(provider.config().external_membership_ttl_seconds() / 4).unwrap_or(i64::MAX),
-    );
+    let ahead = ChronoDuration::seconds(i64::try_from(ttl / 4).unwrap_or(i64::MAX));
     let remaining = hint
         .valid_until
         .as_deref()
@@ -791,11 +792,17 @@ impl MembershipRenewals {
                     }
                     usable
                 });
-                if membership_renewal_issued_at_stale(
-                    validated.issued_at,
-                    provider.clock().now(),
-                    provider.config().external_membership_ttl_seconds(),
-                ) {
+                if provider
+                    .config()
+                    .external_membership_ttl_seconds()
+                    .is_none_or(|ttl| {
+                        membership_renewal_issued_at_stale(
+                            validated.issued_at,
+                            provider.clock().now(),
+                            ttl,
+                        )
+                    })
+                {
                     MembershipRenewalClassification::InvalidResponse
                 } else {
                     redemption.refresh_token = refresh_token;

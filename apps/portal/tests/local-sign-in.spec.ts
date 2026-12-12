@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
+import type { MicrosoftMembership } from "../src/types";
 import { portalDist } from "./support/binaries";
 
 let server: Server;
@@ -45,6 +46,26 @@ async function mockSession(page: Page, localPassword: string, loginMethod = "oid
   await page.route("**/v1/me", (route) => route.fulfill({ json: envelope({ serviceLimits: [] }) }));
   return session;
 }
+
+test("Account shows the full Broker renewal reminder and distinguishes a group list without expiry", async ({ page }) => {
+  await mockSession(page, "absent");
+  await page.setViewportSize({ width: 360, height: 740 });
+  const microsoftMembership: MicrosoftMembership = {
+    directory: false, renewalEnabled: true, validUntil: "2099-10-21T16:00:00Z", groupsReceived: true, renewal: null
+  };
+  await page.route("**/v1/me", route => route.fulfill({ json: { authenticated: true, serviceLimits: [], microsoftMembership } }));
+  await page.goto(baseUrl + "/ui/account");
+  const reminder = page.getByText("Sign in to the Broker with Microsoft for automatic renewal.", { exact: false });
+  await expect(reminder).toBeVisible();
+  await expect(reminder).toContainText("2099");
+  await expect(reminder).toContainText("check consent");
+  expect(await reminder.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  microsoftMembership.validUntil = null;
+  microsoftMembership.renewalEnabled = false;
+  await page.reload();
+  await expect(page.getByText("No scheduled expiry.", { exact: false })).toBeVisible();
+  await expect(reminder).toHaveCount(0);
+});
 
 test("system attention appears for an ordinary user, clears on refresh and stays off the sign-in page", async ({ page }) => {
   const session = await mockSession(page, "active", "local_password");

@@ -2590,6 +2590,40 @@ fn microsoft_oidc_validates_secret_reference_shapes() {
 }
 
 #[test]
+fn microsoft_oidc_resolves_renewal_only_for_finite_lifetimes() {
+    for (value, expected) in [
+        ("", (Some(28_800), true)),
+        ("membership_renewal = false", (Some(28_800), false)),
+        ("external_membership_ttl = ' 015m '", (Some(900), true)),
+        (
+            "external_membership_ttl = '24h'\nmembership_renewal = true",
+            (Some(86_400), true),
+        ),
+        (
+            "external_membership_ttl = '1d'\nmembership_renewal = false",
+            (Some(86_400), false),
+        ),
+        ("external_membership_ttl = 'never'", (None, false)),
+        (
+            "external_membership_ttl = 'never'\nmembership_renewal = false",
+            (None, false),
+        ),
+    ] {
+        let config: MicrosoftOidcConfig = toml::from_str(value).unwrap();
+        assert_eq!(config.membership_settings().unwrap(), expected, "{value}");
+    }
+    for directory_enabled in [true, false] {
+        let mut config = microsoft_oidc_broker();
+        let microsoft = &mut config.browser_auth.oidc.microsoft;
+        microsoft.external_membership_ttl = "never".into();
+        microsoft.membership_renewal = Some(true);
+        microsoft.directory_enabled = directory_enabled;
+        let errors = validation_errors(validate_broker_config(&config));
+        assert_contains(&errors, "Remove membership_renewal or set it to false");
+    }
+}
+
+#[test]
 fn microsoft_oidc_enforces_flow_and_membership_bounds() {
     for ttl in ["2m", "15m"] {
         let mut config = microsoft_oidc_broker();
@@ -2603,12 +2637,12 @@ fn microsoft_oidc_enforces_flow_and_membership_bounds() {
         assert_contains(&errors, "browser_auth.oidc.microsoft.flow_ttl");
     }
 
-    for ttl in ["15m", "24h"] {
+    for ttl in ["15m", "24h", "never"] {
         let mut config = microsoft_oidc_broker();
         config.browser_auth.oidc.microsoft.external_membership_ttl = ttl.to_string();
         validate_broker_config(&config).unwrap();
     }
-    for ttl in ["899s", "25h", "never", "0h"] {
+    for ttl in ["899s", "25h", "NEVER", "0h"] {
         let mut config = microsoft_oidc_broker();
         config.browser_auth.oidc.microsoft.external_membership_ttl = ttl.to_string();
         let errors = validation_errors(validate_broker_config(&config));
@@ -2702,7 +2736,7 @@ fn disabled_microsoft_oidc_does_not_require_provider_fields_or_secrets() {
         external_membership_ttl: "invalid".to_string(),
         directory_enabled: false,
         directory_refresh_interval: "1h".to_owned(),
-        membership_renewal: false,
+        membership_renewal: None,
     };
     validate_broker_config(&config).unwrap();
 }

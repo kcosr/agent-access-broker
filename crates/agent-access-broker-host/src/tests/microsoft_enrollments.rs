@@ -13,7 +13,7 @@ fn paused_provider(store: &ManagedStore) {
             client_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2".into(),
             enabled: false,
             config_fingerprint: "enrollment-test".into(),
-            external_membership_ttl_seconds: 3600,
+            external_membership_ttl_seconds: Some(3600),
             membership_renewal: false,
             invalidate_existing_evidence: false,
             actor: "test".into(),

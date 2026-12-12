@@ -828,7 +828,7 @@ fn browser_auth_value(browser: &BrowserAuthConfig) -> Value {
                         .int("max_pending_flows", *max_pending_flows)
                         .put("jit_provisioning", *jit_provisioning)
                         .put("external_membership_ttl", external_membership_ttl.as_str())
-                        .put("membership_renewal", *membership_renewal)
+                        .opt("membership_renewal", *membership_renewal)
                         .put("directory_enabled", *directory_enabled)
                         .put(
                             "directory_refresh_interval",

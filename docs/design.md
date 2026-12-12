@@ -1329,10 +1329,11 @@ principals cannot authenticate or exercise group-derived policy until re-enabled
 
 With directory integration off, Microsoft-derived membership comes from group
 object IDs in a validated ID token. With integration on, see
-[directory-backed group membership](#directory-backed-group-membership). Administrators map those IDs to managed groups. Each successful Microsoft
-login replaces that login method's external membership evidence with a complete
-snapshot that expires after the configured finite TTL (eight hours by default);
-an empty complete snapshot is valid and removes earlier Microsoft contributions.
+[directory-backed group membership](#directory-backed-group-membership).
+Administrators map those IDs to managed groups. A complete token list expires
+after the configured lifetime (eight hours by default). With
+`external_membership_ttl = "never"`, a new complete list has no scheduled
+expiry. An empty complete list removes earlier Microsoft contributions.
 With [membership renewal](#microsoft-membership-renewal) enabled, a refreshed ID
 token can replace it too, and both writers order their evidence by Microsoft's
 `iat`.
@@ -1430,13 +1431,20 @@ already failing or awaiting its first successful refresh at read start is
 ineligible. Without an eligible match JIT denies admission, and a pending
 account can complete without the group. The store also fences renewal starts and
 commits with the applied directory marker.
+On switch-on, existing token grants last at most eight hours and keep any
+earlier deadline. On switch-off, confirmed memberships can carry over for
+one finite lifetime from their last Graph confirmation, or eight hours with
+`"never"`. Further switches and restarts preserve the earliest deadline.
 Access keys and identity tokens use the same active groups. The key resolution
 limit of 256 counts each distinct local or Graph-confirmed group once.
 
 ### Microsoft membership renewal
 
-`browser_auth.oidc.microsoft.membership_renewal` (default `false`) adds
-on-demand renewal of Microsoft group evidence. Sign-in then also requests
+`browser_auth.oidc.microsoft.membership_renewal` defaults to `true` with a
+finite lifetime. With `"never"` it defaults to `false` and cannot be enabled.
+Directory integration pauses renewal and leaves usable credentials intact
+unless renewal is turned off. Only a flow started and completed with renewal
+active captures the credential. While active, sign-in also requests
 `offline_access`, and its transaction upserts the login method's
 `oidc_membership_renewals` record: the returned refresh token together with the
 sign-in ID token's `sub`, exact `aud`, `azp`, `auth_time` and the SHA-256 of the
@@ -1512,12 +1520,14 @@ A different `sub` or user Object ID is an identity mismatch; any other
 difference is an invalid response. Classification follows the precedence in
 the operator guide's outcome table.
 
-**Ordering and fences.** The record's `observation_iat` is the highest raw `iat`
-of any trusted observation by either writer. A trusted overage clears Microsoft grants and preserves the watermark.
+**Ordering and fences.** The login method keeps the highest raw `iat` of trusted
+observations even when renewal is off. Older tokens cannot replace evidence.
+Without a renewal record, flow order breaks ties. With a record, both writers
+require a strictly newer token and keep `observation_iat` in sync with the
+method. A newer trusted overage clears Microsoft grants and preserves the watermark.
 The Broker keeps a usable renewal credential for the same identity and retries
-with backoff when renewal is enabled. Complete groups replace the
-evidence only from a strictly newer token, every trusted observation raises the
-watermark, and the TTL still counts from `min(iat, now)`, so a Microsoft clock
+with backoff when renewal is enabled. The TTL still counts from
+`min(iat, now)`, so a Microsoft clock
 ahead of the Broker's can neither reorder observations nor lengthen evidence.
 Each outcome write, success or failure, runs in one immediate transaction
 through `token_store_call_from_snapshot` and requires the snapshot to be
@@ -2608,7 +2618,7 @@ The durable tables are:
   replacement.
 - `external_group_bindings`, `oidc_membership_refresh_state`, and
   `external_principal_groups` - Microsoft group-to-managed-group mappings and
-  finite membership evidence used to compute effective groups.
+  membership evidence with its source and any deadline used to compute effective groups.
 - `oidc_membership_renewals` - per Microsoft login method, the encrypted
   refresh token, renewal state, attempt and failure timestamps, and the
   `observation_iat` watermark of [membership renewal](#microsoft-membership-renewal).

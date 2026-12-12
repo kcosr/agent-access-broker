@@ -1144,12 +1144,17 @@ existing name change,
 and `autoEnrolledGroupIds` for actual inserts. No name or raw claim is recorded.
 Enrollment changes and group setting changes have supplemental success records.
 
-With directory integration off, group evidence comes from a successful Microsoft login and expires at the
-configured TTL. When the operator enables
-[membership renewal](operator-guide.md#microsoft-membership-renewal), the
-Broker also renews it on demand while the person or their agents use the
-Broker, from the refresh token stored at their last Microsoft sign-in. There is
-no background directory sync or Graph expansion while directory integration is off. On overage, existing or
+With directory integration off, Microsoft groups default to an eight-hour
+lifetime and [automatic renewal](operator-guide.md#microsoft-membership-renewal).
+Requests by the person or their agents trigger renewal. After an upgrade,
+ask people who depend on Microsoft groups to check **Account → Microsoft
+groups**. If the Broker has no usable renewal credential, first check
+`offline_access` consent with the operator. The person signs in to the
+Broker with Microsoft once before the displayed deadline.
+
+An operator can require interactive sign-in at each expiry or select
+`"never"` for sign-in groups without scheduled expiry. With that choice,
+removed memberships can keep granting access indefinitely. On overage, existing or
 email-prepared users sign in without Microsoft groups. Automatic renewal
 can retry with a usable credential. A later complete observation restores
 eligible grants. For repeated overage, reduce the groups emitted to this
@@ -1169,11 +1174,13 @@ method's renewal state, as does `oidc.membershipRenewal` in
 | Renewal retrying | `retrying` | Microsoft was unavailable or throttling; the Broker retries with backoff at the time shown. |
 | Renewal blocked: *reason* | `blocked` | Microsoft rejected the client credentials or the request, reported an incomplete group list, or returned a response the Broker rejected. The next request that needs renewal retries it at least an hour after the failure, possibly later because of Microsoft's `Retry-After` or throttling, so a fix does not guarantee recovery within an hour; fix the cause (for example the client secret, or the person's group count). |
 | Sign-in required to renew groups | `sign_in_required` | Microsoft no longer honours the refresh token. The person signs in with Microsoft again. |
-| Not available: Microsoft returned no refresh token | `not_issued` | The last sign-in produced no usable refresh token. The person signs in again after their groups expire. |
+| Not available: Microsoft returned no refresh token | `not_issued` | The last sign-in produced no usable refresh token. Check consent before asking the person to sign in again ahead of expiry. |
 | Sign-in required to renew groups: Microsoft returned a different identity | `identity_mismatch` | A renewal returned another identity and was refused. The person signs in again. |
 
-No status appears when the method has no renewal record: renewal is off, or
-the person has not signed in with Microsoft since it was enabled. Renewal ends
+Directory mode hides the renewal status. Graph refreshes membership, and
+Microsoft sign-in skips renewal consent and token capture. With directory
+integration off, a missing status can mean renewal is disabled or the person
+has yet to sign in with Microsoft since renewal became active. Renewal ends
 until the next Microsoft sign-in when Microsoft stops honouring the token
 (about 90 days unused, a disabled account, revoked sessions, a password reset by
 an administrator, removed consent). Unlinking the Microsoft method, disabling

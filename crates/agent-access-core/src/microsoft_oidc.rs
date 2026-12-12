@@ -125,7 +125,7 @@ pub struct MicrosoftOidcRuntimeConfig {
     flow_ttl_seconds: u64,
     max_pending_flows: u32,
     jit_provisioning: bool,
-    external_membership_ttl_seconds: u64,
+    external_membership_ttl_seconds: Option<u64>,
     membership_renewal: bool,
     directory_enabled: bool,
     directory_refresh_interval_seconds: u64,
@@ -175,8 +175,9 @@ impl MicrosoftOidcRuntimeConfig {
         let public_origin = public_origin.ok_or(MicrosoftOidcRuntimeConfigError::Incomplete)?;
         let flow_ttl_seconds = parse_ttl_seconds(&config.flow_ttl)
             .ok_or(MicrosoftOidcRuntimeConfigError::Incomplete)?;
-        let external_membership_ttl_seconds = parse_ttl_seconds(&config.external_membership_ttl)
-            .ok_or(MicrosoftOidcRuntimeConfigError::Incomplete)?;
+        let (external_membership_ttl_seconds, membership_renewal) = config
+            .membership_settings()
+            .map_err(|_| MicrosoftOidcRuntimeConfigError::Incomplete)?;
         let tenant_id = canonical_microsoft_uuid(tenant_id)?;
         let client_id = canonical_microsoft_uuid(client_id)?;
         let issuer_url = microsoft_oidc_issuer_url(&tenant_id)?;
@@ -197,7 +198,7 @@ impl MicrosoftOidcRuntimeConfig {
                 max_pending_flows: config.max_pending_flows,
                 jit_provisioning: config.jit_provisioning,
                 external_membership_ttl_seconds,
-                membership_renewal: config.membership_renewal,
+                membership_renewal,
             },
             &secrets,
         );
@@ -211,7 +212,7 @@ impl MicrosoftOidcRuntimeConfig {
             max_pending_flows: config.max_pending_flows,
             jit_provisioning: config.jit_provisioning,
             external_membership_ttl_seconds,
-            membership_renewal: config.membership_renewal,
+            membership_renewal,
             directory_enabled: config.directory_enabled,
             directory_refresh_interval_seconds: parse_ttl_seconds(
                 &config.directory_refresh_interval,
@@ -262,11 +263,11 @@ impl MicrosoftOidcRuntimeConfig {
         self.jit_provisioning
     }
 
-    pub fn external_membership_ttl_seconds(&self) -> u64 {
+    pub fn external_membership_ttl_seconds(&self) -> Option<u64> {
         self.external_membership_ttl_seconds
     }
 
-    /// Whether sign-in keeps Microsoft refresh tokens for membership renewal.
+    /// Whether renewal is configured, including while paused for directory reads.
     pub fn membership_renewal(&self) -> bool {
         self.membership_renewal
     }
@@ -282,10 +283,10 @@ impl MicrosoftOidcRuntimeConfig {
     }
 
     /// The scopes a sign-in requests: the base OIDC scopes, and
-    /// `offline_access` when membership renewal is enabled.
+    /// `offline_access` only when membership renewal is active.
     pub fn sign_in_scopes(&self) -> Vec<&'static str> {
         let mut scopes = MICROSOFT_OIDC_SCOPES.to_vec();
-        if self.membership_renewal {
+        if self.membership_renewal_active() {
             scopes.push(MICROSOFT_OIDC_OFFLINE_ACCESS_SCOPE);
         }
         scopes
@@ -305,7 +306,7 @@ struct FingerprintSettings {
     flow_ttl_seconds: u64,
     max_pending_flows: u32,
     jit_provisioning: bool,
-    external_membership_ttl_seconds: u64,
+    external_membership_ttl_seconds: Option<u64>,
     membership_renewal: bool,
 }
 
@@ -342,7 +343,8 @@ fn microsoft_oidc_config_fingerprint(
     mac.update(&flow_ttl_seconds.to_be_bytes());
     mac.update(&max_pending_flows.to_be_bytes());
     mac.update(&[u8::from(jit_provisioning)]);
-    mac.update(&external_membership_ttl_seconds.to_be_bytes());
+    // Zero cannot be configured as a finite duration.
+    mac.update(&external_membership_ttl_seconds.unwrap_or(0).to_be_bytes());
     mac.update(&[u8::from(membership_renewal)]);
     let digest = mac.finalize().into_bytes();
     let encoded = digest
@@ -1128,16 +1130,12 @@ mod tests {
             flow_key_ref: Some(format!("file:{}", flow_key_path.display())),
             ..MicrosoftOidcConfig::default()
         };
-        assert!(!config.membership_renewal);
-        let parsed: MicrosoftOidcConfig = toml::from_str("membership_renewal = true").unwrap();
-        assert!(parsed.membership_renewal);
-        let disabled =
-            MicrosoftOidcRuntimeConfig::from_config(&config, Some("https://broker.test"))
-                .unwrap()
-                .unwrap();
-        let enabled = MicrosoftOidcRuntimeConfig::from_config(
+        let enabled = MicrosoftOidcRuntimeConfig::from_config(&config, Some("https://broker.test"))
+            .unwrap()
+            .unwrap();
+        let disabled = MicrosoftOidcRuntimeConfig::from_config(
             &MicrosoftOidcConfig {
-                membership_renewal: true,
+                membership_renewal: Some(false),
                 ..config.clone()
             },
             Some("https://broker.test"),
@@ -1156,10 +1154,10 @@ mod tests {
         .unwrap();
         assert!(directory.directory_enabled());
         assert_eq!(directory.directory_refresh_interval_seconds(), 300);
-        assert_eq!(
-            directory.config_fingerprint(),
-            disabled.config_fingerprint()
-        );
+        assert_eq!(directory.config_fingerprint(), enabled.config_fingerprint());
+        assert!(directory.membership_renewal());
+        assert!(!directory.membership_renewal_active());
+        assert_eq!(directory.sign_in_scopes(), MICROSOFT_OIDC_SCOPES);
         assert!(!disabled.membership_renewal());
         assert_eq!(disabled.sign_in_scopes(), MICROSOFT_OIDC_SCOPES);
         assert!(enabled.membership_renewal());
@@ -1169,11 +1167,17 @@ mod tests {
         );
         assert_ne!(disabled.config_fingerprint(), enabled.config_fingerprint());
         assert_eq!(
-            disabled.config_fingerprint(),
-            MicrosoftOidcRuntimeConfig::from_config(&config, Some("https://broker.test"))
-                .unwrap()
-                .unwrap()
-                .config_fingerprint()
+            enabled.config_fingerprint(),
+            MicrosoftOidcRuntimeConfig::from_config(
+                &MicrosoftOidcConfig {
+                    membership_renewal: Some(true),
+                    ..config.clone()
+                },
+                Some("https://broker.test")
+            )
+            .unwrap()
+            .unwrap()
+            .config_fingerprint()
         );
     }
 

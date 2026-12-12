@@ -1766,8 +1766,12 @@ Microsoft principal ID, use of the returned ID for groups, password setup and
 navigation, acknowledgement reset when switching modes, and group-only retry
 after a group CSRF failure. It does not authenticate a Microsoft user.
 
-Microsoft membership renewal coverage is also deterministic and does not
-contact Microsoft. Core store tests
+Microsoft membership renewal coverage is deterministic and does not contact
+Microsoft. Configuration cases cover omitted settings, explicit opt-out,
+the finite bounds and `"never"`. Core store tests cover the last-quarter
+renewal point over several periods, the distinction between overage and a
+complete list without expiry, and deadlines across mode changes and restarts.
+Core store tests
 (`managed_store/oidc_membership_renewal_tests.rs`) upgrade a `030` store to
 `031` with rows unchanged, reject prior-schema and validator drift (including
 the `030` group setting and the `029` identity-token invariant) and keep the
@@ -1786,7 +1790,7 @@ attempts that never shorten `Retry-After`, the throttle default and the
 refresh request, the reference comparison and the nonce rule.
 
 Host unit tests use the fake Microsoft provider's scripted refresh responses.
-`src/tests/microsoft_oidc.rs` checks that sign-in requests `offline_access` and
+`src/tests/microsoft_oidc.rs` checks that sign-in with renewal active requests `offline_access` and
 records the refresh token, records missing and oversized tokens as not issued,
 keeps newer evidence while still signing in, and deletes tokens when renewal is
 turned off. `src/tests/membership_renewal.rs` renews expired evidence once through
@@ -1806,7 +1810,9 @@ that local password, browser-session and OIDC flow writes use. Each write keeps
 its snapshot's state locks after runtime shutdown drops its owner; the snapshot
 store call keeps them even after a reload has published a replacement. Portal Vitest tests (`unit/microsoft-membership.test.ts`) cover the
 administrator status line and the person's own Account line for every renewal
-state.
+state, missing credentials and nullable deadlines. The mocked Playwright
+Account test in `tests/local-sign-in.spec.ts` checks the upgrade reminder at
+360px and the no-expiry message.
 
 ### Audit store and viewer matrix
 

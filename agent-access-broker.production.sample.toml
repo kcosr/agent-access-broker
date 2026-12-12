@@ -171,6 +171,15 @@ min_password_length = 12
 max_failed_attempts = 10
 lockout_ttl = "15m"
 
+# Optional Microsoft sign-in remains disabled. See docs/operator-guide.md
+# before configuring [browser_auth.oidc.microsoft]. On upgrade, omitted
+# external_membership_ttl and membership_renewal default to "8h" and true.
+# With directory integration off, check offline_access consent and encrypted
+# refresh-token storage first. Users without a renewal token sign in to the
+# Broker with Microsoft once before expiry. Set membership_renewal = false
+# to require interactive refresh. For "never", omit renewal or set it to
+# false. Fresh groups can then grant access indefinitely.
+
 [portal]
 enabled = true
 mount_path = "/ui"

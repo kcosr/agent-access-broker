@@ -46,6 +46,7 @@ const PARAM_LIMIT_BYTES: usize = 4 * 1024;
 struct EncryptedFlowPayload {
     nonce: String,
     verifier: String,
+    renewal_requested: bool,
 }
 
 #[derive(Debug)]
@@ -202,7 +203,10 @@ pub(crate) async fn microsoft_oidc_start(
             .await;
         }
     };
-    let Some(provider) = snapshot.microsoft_oidc.as_ref() else {
+    let (Some(provider), Some(config)) = (
+        snapshot.microsoft_oidc.as_ref(),
+        snapshot.runtime.microsoft_oidc(),
+    ) else {
         return oidc_direct_error(
             &snapshot,
             &request_id,
@@ -285,6 +289,7 @@ pub(crate) async fn microsoft_oidc_start(
         &EncryptedFlowPayload {
             nonce: nonce_secret.clone(),
             verifier: verifier_secret.clone(),
+            renewal_requested: config.membership_renewal_active(),
         },
     ) {
         Ok(value) => value,
@@ -353,8 +358,7 @@ pub(crate) async fn microsoft_oidc_start(
             || Nonce::new(nonce_secret),
         )
         .add_scopes(
-            provider
-                .config()
+            config
                 .sign_in_scopes()
                 .into_iter()
                 .filter(|scope| *scope != "openid")
@@ -680,54 +684,51 @@ pub(crate) async fn microsoft_oidc_callback(
     };
     let claims = &validated.claims;
     let identity = validated.identity.clone();
-    // Membership renewal keeps the `aud` claim exactly as issued, which the
-    // parsed claims normalize, and the digest of the flow's nonce.
-    let renewal_audience = provider
-        .config()
-        .membership_renewal()
-        .then(|| validated.audience.clone());
-    let renewal_nonce_sha256 = provider
-        .config()
-        .membership_renewal()
-        .then(|| microsoft_oidc_nonce_sha256(&payload.nonce));
     // Microsoft's own clock orders this observation against renewals.
     let issued_at = validated.issued_at;
-    let renewal = match (renewal_audience, renewal_nonce_sha256) {
-        (Some(audience), Some(nonce_sha256)) => {
-            let reference = audience.and_then(|audience| {
-                OidcRenewalReference::new(
-                    claims.subject().as_str().to_string(),
-                    audience,
-                    claims
-                        .authorized_party()
-                        .map(|authorized_party| authorized_party.as_str().to_string()),
-                    nonce_sha256,
-                    claims.auth_time().map(|auth_time| auth_time.timestamp()),
-                )
-                .ok()
-            });
-            let Some(reference) = reference else {
-                return oidc_callback_error(
-                    &snapshot,
-                    &request_id,
-                    &broker_request_id,
-                    operation,
-                    &source,
-                    ReasonCode::OidcIdentityInvalid,
-                    None,
-                )
-                .await;
-            };
-            Some((
-                usable_refresh_token(
-                    token_response.refresh_token(),
-                    &request_id,
-                    &broker_request_id,
-                ),
-                reference,
-            ))
-        }
-        _ => None,
+    // Directory settings can change during the flow. A sign-in that did
+    // not request offline_access must not retire a retained credential.
+    let renewal = if payload.renewal_requested
+        && snapshot
+            .runtime
+            .microsoft_oidc()
+            .is_some_and(|config| config.membership_renewal_active())
+    {
+        // Preserve the exact audience and the digest of the flow's nonce.
+        let reference = validated.audience.and_then(|audience| {
+            OidcRenewalReference::new(
+                claims.subject().as_str().to_string(),
+                audience,
+                claims
+                    .authorized_party()
+                    .map(|authorized_party| authorized_party.as_str().to_string()),
+                microsoft_oidc_nonce_sha256(&payload.nonce),
+                claims.auth_time().map(|auth_time| auth_time.timestamp()),
+            )
+            .ok()
+        });
+        let Some(reference) = reference else {
+            return oidc_callback_error(
+                &snapshot,
+                &request_id,
+                &broker_request_id,
+                operation,
+                &source,
+                ReasonCode::OidcIdentityInvalid,
+                None,
+            )
+            .await;
+        };
+        Some((
+            usable_refresh_token(
+                token_response.refresh_token(),
+                &request_id,
+                &broker_request_id,
+            ),
+            reference,
+        ))
+    } else {
+        None
     };
     let name = claims
         .name()

@@ -171,13 +171,14 @@ struct MeAccount {
     microsoft_membership: Option<MeMicrosoftMembership>,
 }
 
-/// The caller's Microsoft group evidence window (`null` without evidence)
-/// and its membership renewal status (`null` without a renewal row). Read
+/// The caller's Microsoft group deadline (including transferred evidence)
+/// and membership renewal status (`null` without a renewal row). Read
 /// after renewal admission, so it reflects a renewal the request waited for.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeMicrosoftMembership {
     directory: bool,
+    renewal_enabled: bool,
     groups_received: Option<bool>,
     valid_until: Option<String>,
     renewal: Option<agent_access_core::OidcMembershipRenewalStatus>,
@@ -199,12 +200,17 @@ async fn me_account(
         });
     };
     let principal = identity.principal.clone();
+    let renewal_enabled = snapshot
+        .runtime
+        .microsoft_oidc()
+        .is_some_and(|config| config.membership_renewal());
     tokio::task::spawn_blocking(move || {
         let microsoft_membership =
             store
                 .microsoft_membership(&principal)?
                 .map(|membership| MeMicrosoftMembership {
                     directory: store.microsoft_directory_enabled(),
+                    renewal_enabled,
                     groups_received: membership.groups_received,
                     valid_until: membership.valid_until,
                     renewal: membership

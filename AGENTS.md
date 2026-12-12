@@ -1186,17 +1186,27 @@ affect resolution. The portal labels the identity-token Enabled setting
 
 ## Microsoft membership renewal
 
+With Microsoft sign-in enabled, `external_membership_ttl` defaults to eight
+hours (15 minutes through 24 hours) and `membership_renewal` defaults to true.
+For `"never"`, omit renewal or set it to false. Keep the earliest applicable
+deadline across settings changes until fresh evidence replaces it. Migration
+`046_microsoft_membership_lifetime` makes deadlines nullable. Distinguish a
+complete list without a deadline from missing evidence and overage.
+
 `membership_renewal` keeps one encrypted Microsoft refresh-token record per
 Microsoft login method (`managed_store/oidc_membership_renewal.rs`, migration
 `031`). The record, its AAD inputs and its payload are durable contracts: it
 stays in key readiness, the used-key inventory and rewrap (which keeps its token
 version), and its golden vector freezes the stored row format; never
-regenerate it. With directory integration on, capture tokens at sign-in and pause renewal. Use
+regenerate it. Request `offline_access` and capture tokens only while renewal
+is active. With directory integration on, retain usable tokens for switch-off
+and pause renewal. Disabling renewal deletes the records even then. Use
 the directory for membership, including the one-person read for JIT and pending
 completion. With integration off, sign-in and renewal order evidence by
-Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete
-claim or recognized overage replaces evidence, and every trusted observation, complete or not, raises
-the watermark. Every outcome write, success or failure, runs through
+Microsoft's raw `iat`. Keep the highest trusted issue time on the login even
+for incomplete claims or when renewal is off. Flow order breaks ties only without a renewal row. With a
+row, only a strictly newer complete claim or recognized overage replaces
+evidence. Every outcome write, success or failure, runs through
 `token_store_call_from_snapshot` with the full fence (current snapshot, provider
 generation, tenant, client, active method and subject, enabled user, token
 version) and writes nothing when it fails. Renew only at request admission

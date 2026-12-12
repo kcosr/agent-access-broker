@@ -187,15 +187,14 @@ Before starting a managed deployment:
 - Local and Microsoft sign-in may coexist on one user. Enable or re-enable local
   sign-in explicitly with a fresh password and the separate-sign-in acknowledgment;
   reset works only on an active local method. A local password does not use
-  Microsoft sign-in policies. Disabling the Microsoft directory account does not
-  immediately disable the Broker principal or its existing sessions/tokens:
-  Microsoft-derived group evidence expires at its configured TTL (membership
-  renewal fails for a disabled account), while local groups, roles, and direct
-  grants remain independent. Disable the Broker principal when immediate Broker
-  access denial is required.
-- Before enabling Microsoft membership renewal, keep the Entra app a Web client
-  with public client flows disabled and grant admin consent for
-  `offline_access` where users cannot consent; see
+  Microsoft sign-in policies. With directory integration off, disabling the
+  Microsoft account prevents renewal but leaves current grants in place until
+  expiry, potentially indefinitely with `"never"`. With integration on, a
+  confirmed Microsoft block disables the linked principal, including local
+  sign-in. Disable the Broker principal directly for immediate denial.
+- Microsoft membership renewal defaults to on with a finite lifetime. Keep
+  the Entra app a Web client with public client flows disabled and grant
+  admin consent for `offline_access` where users cannot consent. See
   [Microsoft membership renewal](#microsoft-membership-renewal).
 - Local sign-in enablement requires a successful audit preflight. If its extra
   completion audit fails after the password commits, the API still reports
@@ -1517,8 +1516,9 @@ SELECT principal_id AS promoted_principal_id, previous_role, changed_at FROM pro
 and no principal or group has a saved access-key type setting. Disabling Microsoft sign-in revokes every Microsoft
 browser session, deletes stored Microsoft membership renewal tokens, and clears
 Microsoft-derived group evidence. After recovery, the first successful directory
-refresh repopulates membership. People must sign in again for a new session
-and renewal token.
+refresh repopulates membership. People must sign in again for a new session.
+If you later switch off directory integration, they need another Microsoft
+sign-in to establish automatic renewal.
 
 1. Save the working managed configuration and restrict access to the recovery
    listener. In a temporary copy, keep the same managed database, broker token
@@ -1854,8 +1854,8 @@ Migration `031_oidc_membership_renewal` follows `030_group_auto_enrollment`.
 It adds an empty table for the Microsoft refresh tokens that sign-in stores when
 `browser_auth.oidc.microsoft.membership_renewal` is enabled, and changes no
 existing data; no operator action is needed beyond the usual forward-migration
-steps. Renewal itself stays off until `membership_renewal` is set (see
-[Microsoft membership renewal](#microsoft-membership-renewal)). The stored
+steps. Check the current
+[membership renewal defaults](#microsoft-membership-renewal). The stored
 tokens are encrypted under the credential key ring and join key readiness and
 `admin credentials rewrap`. Rolling back across `031` needs the backup taken
 before it: the previous binary refuses the migrated store. The restored backup
@@ -1985,13 +1985,33 @@ COMMIT;
 
 Verify one updated row. Have consuming resolvers retire the prior binding and establish a fresh online baseline. See [snapshot storage](database.md#schema-model).
 
-Migration `045_microsoft_directory` preserves mappings and evidence. Back up
-before upgrading with `auto_migrate = true`. After startup, check
-`agent-access admin store status` for `045_microsoft_directory`. For rollback,
-restore the matching pre-045 database, configuration, keys and executable together.
-If the backup is at 044 and Broker served exports after it was taken, follow the
+Migrations `045_microsoft_directory` and `046_microsoft_membership_lifetime`
+preserve existing mappings and deadlines. Back up before upgrading with
+`auto_migrate = true`. Upgrade the Broker and portal together. After startup,
+check `agent-access admin store status` for `046_microsoft_membership_lifetime`.
+For rollback, restore the matching pre-upgrade database, configuration, keys
+and executable together. If the backup is at 044 or later and the Broker
+served exports after it was taken, follow the
 044 procedure above to reset the export sequence and establish a fresh baseline
 with each consuming resolver before resuming queries.
+
+**Before upgrading a Microsoft sign-in installation**, check
+`[browser_auth.oidc.microsoft]`. An omitted `membership_renewal` now enables
+automatic renewal with the default eight-hour lifetime or any other finite
+lifetime. With directory integration off, check `offline_access` consent,
+credential encryption and backups first. To keep interactive refresh only,
+set `membership_renewal = false` before startup. Existing `false` settings
+are respected. Neither Microsoft sign-in nor directory integration turns on
+automatically. Anyone partway through Microsoft sign-in during the upgrade
+may need to start that sign-in again. The migration preserves existing
+browser sessions.
+
+For [automatic renewal](#microsoft-membership-renewal), have users who rely
+on Microsoft groups check **Account → Microsoft groups**. Anyone without a
+usable credential signs in to the Broker with Microsoft once before the
+displayed deadline. An existing browser session, a local login, consent to
+another application or a GitLab connection cannot supply this credential.
+Local-only users and service accounts require no action.
 
 If a pre-release build recorded `044_microsoft_directory`, Broker refuses
 startup with “managed store schema is not supported by this broker” and leaves
@@ -2560,7 +2580,8 @@ Create one Microsoft Entra app registration for this broker deployment:
    boundary; broker group mappings still control JIT admission and access.
 6. Sign-in requires no delegated Microsoft Graph data permissions. The broker requests the OpenID
    scopes `openid profile email`, plus `offline_access` when
-   [membership renewal](#microsoft-membership-renewal) is enabled, and never
+   [membership renewal](#microsoft-membership-renewal) is enabled and directory
+   integration is off, and never
    expands group claims. The optional directory client uses separate application
    permissions, `User.Read.All` and `GroupMember.Read.All`, with administrator
    consent. See the turn-on procedure below.
@@ -2604,7 +2625,8 @@ a Graph read. New and pending accounts are checked against the directory.
    config, and reload. Check `microsoftDirectory.failingMappings` in config
    status, the administrator banner, and the service log for
    `microsoft_directory_read_failed`. Turn-on removes lapsed evidence and
-   pauses renewal. An outage alone cannot block a user. Sign-in grants
+   pauses renewal. Sign-in skips `offline_access` for membership and leaves
+   saved renewal credentials alone. An outage alone cannot block a user. Sign-in grants
    last until their original expiry or eight hours after the switch,
    whichever comes first. Verify each mapping before that deadline.
    Only Graph-confirmed contributions qualify for access keys.
@@ -2620,10 +2642,13 @@ a Graph read. New and pending accounts are checked against the directory.
    retry its mappings, or restart to run a full pass immediately. To return
    to token-based membership, turn off only `directory_enabled` and reload.
    Microsoft groups immediately stop contributing to key resolution.
-   Other grants expire one configured membership lifetime after the last
-   successful directory read. Old or undated evidence may expire immediately.
-   Restarting or toggling cannot extend an earlier deadline. A fresh
-   sign-in or configured renewal supplies new evidence.
+   Other Microsoft grants expire one configured finite lifetime after the
+   last successful directory read, or eight hours after that read with
+   `"never"`. Old or undated evidence may expire immediately. Restarting or
+   toggling cannot extend an earlier deadline. Confirm `offline_access`
+   consent before switch-off if renewal will resume. Users without a usable
+   saved credential should sign in to the Broker with Microsoft before
+   their deadline. Only a fresh complete sign-in list can be indefinite.
 
 A newly created Entra account can briefly return `Request_ResourceNotFound`
 while Microsoft replicates it. A single such by-ID answer blocks the account.
@@ -2662,6 +2687,7 @@ flow_ttl = "10m"
 max_pending_flows = 10000
 jit_provisioning = true
 external_membership_ttl = "8h"
+membership_renewal = true
 ```
 
 Microsoft OIDC also requires `identity.authority = "managed"`,
@@ -2691,15 +2717,9 @@ Use **Refresh now** on a group's Microsoft tab to read its active mappings.
 A failed read keeps the mapping's last known members and raises the administrator
 banner. Disabling the mapping removes its evidence and clears its contribution
 to the warning.
-With directory integration off, group evidence comes from the ID token of a Microsoft sign-in or, with
-[membership renewal](#microsoft-membership-renewal) enabled, of an on-demand
-renewal that a request from the person or their agents triggers. The last
-complete evidence is usable until `external_membership_ttl` expires. Without
-renewal, the person must complete a new Microsoft login before then to keep
-Microsoft-derived access; with renewal, it is renewed while they or their
-agents keep using the Broker, and a new sign-in is needed only when renewal
-ends or was never available (see [what still requires
-sign-in](#what-still-requires-sign-in)). After adding a user to an Entra group
+With directory integration off, a complete Microsoft ID token supplies the
+group list at sign-in or [on-demand renewal](#microsoft-membership-renewal).
+After adding a user to an Entra group
 or creating a mapping, have the user log out and complete a new Microsoft login
 to publish fresh group evidence immediately; otherwise the change reaches the
 Broker at the person's next renewal or sign-in. Disabling a mapping takes effect
@@ -2788,6 +2808,14 @@ secret reference without changing its resolved value does not. Changing
 `client_id` also expires cached Microsoft membership, revokes Microsoft browser
 sessions and deletes stored Microsoft refresh tokens. Reducing
 `external_membership_ttl` clamps existing evidence to the shorter lifetime.
+Increasing it, selecting `"never"`, restarting or changing directory mode
+cannot extend an existing deadline or restore expired access.
+
+When you switch from `"never"` to a finite lifetime, the Broker calculates
+each deadline from the original sign-in. Lists older than that lifetime expire
+on reload. Ask those users to sign in to the Broker with Microsoft again.
+The Broker stored no renewal credential under `"never"`.
+
 Changing `tenant_id` is rejected while a pending Microsoft enrollment, Microsoft
 login method or external group binding exists; use a fresh managed store or
 explicitly remove those durable objects
@@ -2805,21 +2833,23 @@ never retargeted automatically to another tenant.
 
 ### Microsoft membership renewal
 
-With `browser_auth.oidc.microsoft.membership_renewal = true`, Microsoft sign-in
-also requests `offline_access` and the Broker stores the refresh token Microsoft
-returns, encrypted under the credential key ring, for that person's Microsoft
-login method. Directory integration pauses renewal while preserving these tokens.
-Turning integration off resumes renewal. With integration off, when a later
-request from the person or their agents finds the
-Microsoft group evidence expired or about to expire, the Broker redeems that
-token for a new ID token, validates it like a sign-in, and replaces the
-evidence with its groups. After one sign-in, people normally keep their
-Microsoft-derived access without returning to the portal for as long as they or
-their agents use the Broker and Microsoft keeps honouring the token. The setting
-defaults to `false`; field rules are in
-[configuration](configuration.md#browser_auth).
+With directory integration off, choose the sign-in policy under
+`[browser_auth.oidc.microsoft]`. The [configuration reference](configuration.md#browser_auth)
+lists the accepted durations.
 
-To enable it:
+| `external_membership_ttl` | `membership_renewal` | How groups stay current |
+| --- | --- | --- |
+| 15 minutes through 24 hours, default `"8h"` | Omitted or `true` | Microsoft sign-in requests `offline_access`. The Broker encrypts the returned refresh token for this login. Requests by the user or their agents can renew groups without another portal visit. |
+| Finite | `false` | The user signs in to the Broker with Microsoft before expiry to maintain access. |
+| `"never"` | Omitted or `false` | A fresh sign-in list lasts until replaced or withdrawn. Removed groups can keep granting access indefinitely. Remove any explicit `membership_renewal = true` before validating. |
+
+With directory integration on, Graph supplies memberships. Sign-in skips
+`offline_access` and renewal token capture. Existing usable credentials stay
+encrypted while renewal is paused. Disabling renewal, including by choosing
+`"never"`, deletes them even in directory mode.
+
+Prepare for automatic renewal before enabling Microsoft sign-in, upgrading
+or switching off directory integration.
 
 1. Keep the app registration a Web client with **Allow public client flows**
    set to **No** and a current client secret (see
@@ -2832,16 +2862,18 @@ To enable it:
    **Grant admin consent** first. Otherwise every Microsoft sign-in stops at a
    consent prompt once the setting is on. `offline_access` is an OpenID scope,
    not a Graph data permission. Leave delegated Graph data permissions absent.
-3. Set `membership_renewal = true`, validate the configuration and reload. The
-   provider configuration generation advances, so Microsoft sign-ins already in
-   progress must start again; existing evidence is unaffected.
-4. Nothing is stored until each person's next Microsoft sign-in. The person's
+3. Choose a finite lifetime and omit `membership_renewal` or set it to
+   `true`. Validate the configuration and reload. A change in effective
+   renewal settings restarts pending Microsoft sign-ins without extending
+   current group deadlines.
+4. Ask people without a usable credential to sign in to the Broker with
+   Microsoft once while directory integration is off. The person's
    **Overview** under **Sign-in methods** then shows "Groups renew
    automatically", and `agent-access admin principals login-methods list
    <principal>` reports the method's `oidc.membershipRenewal`.
 
-Setting it back to `false` and reloading deletes every stored refresh token and
-stops renewal; existing evidence stays usable until it expires.
+Setting `membership_renewal = false` and reloading removes only the saved
+membership renewal credentials. Current evidence keeps its deadline.
 
 #### When renewal runs
 
@@ -2870,10 +2902,10 @@ eight-hour default):
   one and waits for it, once and for at most 15 seconds, then checks its
   identity again before continuing: a Broker token, browser session or Git
   token is resolved again, so one revoked meanwhile fails, and an attested
-  identity revalidates its original proof. A request that times out proceeds
-  with the expired evidence; the renewal keeps running and later requests see
+  identity revalidates its original proof. A request that times out can use
+  only independent grants. The renewal keeps running and later requests see
   its result. When no renewal may start, for example during a backoff, the
-  request proceeds with the expired evidence without waiting. A waiting
+  request proceeds without waiting or using expired groups. A waiting
   request, including a browser session read, holds one of its principal's
   `max_concurrent_requests_per_principal` slots (on HTTP MCP, one of its
   `mcp.max_control_requests_per_principal` intake slots), so the person's
@@ -2881,8 +2913,13 @@ eight-hour default):
   behind one slow renewal.
 
 An active person is therefore usually renewed about every three quarters of the
-TTL and never sees expiry. People whose agents are idle are not renewed; their
-next request after expiry waits for a renewal.
+TTL. For example, a list received at 08:00 with the default lifetime becomes
+eligible at 14:00. A fresh list at 14:15 moves expiry to 22:15. If all
+attempts fail, the original 16:00 deadline stands. A later request can retry
+after backoff even after expiry. Idle users wait until another request.
+Ordinary group expiry leaves sessions, application connections and provider
+OAuth connections such as GitLab intact. A call that needs an expired grant
+can fail. Check the result before repeating an operation that may have run.
 
 Attempts are bounded:
 
@@ -2915,7 +2952,7 @@ sign-in check and repeat the original sign-in token's `sub`, `aud`, `azp`
 | Valid ID token with malformed groups | `groups_incomplete` | Existing evidence retains its original deadline | After backoff |
 | Valid ID token for another `sub` or user Object ID | `identity_mismatch` | Ended; token deleted | Next sign-in |
 | Missing, invalid or stale ID token, unusable body, or an unexpected status (1xx, 3xx, a 2xx other than 200) | `invalid_response` | `blocked`; token kept | At least 1 hour, later for a longer `Retry-After` |
-| 4xx `invalid_grant`, `interaction_required`, `consent_required` or `login_required` | `sign_in_required` | Ended; token deleted | Next sign-in |
+| 4xx except 429, with `invalid_grant`, `interaction_required`, `consent_required` or `login_required` | `sign_in_required` | Ended. Token deleted. | Check consent before the next Microsoft sign-in |
 | 4xx `invalid_client` or `unauthorized_client` | `client_rejected` | `blocked`; token kept | At least 1 hour, later for a longer `Retry-After` |
 | Any other 4xx, including an unreadable body | `request_rejected` | `blocked`; token kept | At least 1 hour, later for a longer `Retry-After` |
 | HTTP 429 | `throttled` | `retrying`; token kept | Backoff, and never before `Retry-After` |

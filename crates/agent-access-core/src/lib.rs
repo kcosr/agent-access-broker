@@ -1155,10 +1155,9 @@ pub struct MicrosoftOidcConfig {
     pub jit_provisioning: bool,
     #[serde(default = "default_oidc_external_membership_ttl")]
     pub external_membership_ttl: String,
-    /// Sign-in also requests `offline_access`, and the Broker keeps the
-    /// returned Microsoft refresh token, encrypted, per login method.
-    #[serde(default)]
-    pub membership_renewal: bool,
+    /// Defaults to on for finite lifetimes. Directory mode pauses both
+    /// requesting and redeeming membership renewal credentials.
+    pub membership_renewal: Option<bool>,
     #[serde(default)]
     pub directory_enabled: bool,
     #[serde(default = "default_directory_refresh_interval")]
@@ -1177,7 +1176,7 @@ impl Default for MicrosoftOidcConfig {
             max_pending_flows: default_oidc_max_pending_flows(),
             jit_provisioning: default_oidc_jit_provisioning(),
             external_membership_ttl: default_oidc_external_membership_ttl(),
-            membership_renewal: false,
+            membership_renewal: None,
             directory_enabled: false,
             directory_refresh_interval: "1h".to_owned(),
         }
@@ -1198,6 +1197,24 @@ fn default_oidc_max_pending_flows() -> u32 {
 
 fn default_oidc_jit_provisioning() -> bool {
     true
+}
+
+impl MicrosoftOidcConfig {
+    /// Resolve omission only after validating the lifetime.
+    fn membership_settings(&self) -> Result<(Option<u64>, bool), &'static str> {
+        if self.external_membership_ttl.trim() == "never" {
+            if self.membership_renewal == Some(true) {
+                return Err(
+                    "browser_auth.oidc.microsoft.membership_renewal cannot be true when external_membership_ttl is \"never\". Remove membership_renewal or set it to false.",
+                );
+            }
+            return Ok((None, false));
+        }
+        let seconds = parse_ttl_seconds(&self.external_membership_ttl)
+            .filter(|ttl| (900..=86_400).contains(ttl))
+            .ok_or("browser_auth.oidc.microsoft.external_membership_ttl must be a duration from 15m to 24h or \"never\"")?;
+        Ok((Some(seconds), self.membership_renewal.unwrap_or(true)))
+    }
 }
 
 fn default_oidc_external_membership_ttl() -> String {
@@ -3148,13 +3165,9 @@ fn validate_microsoft_oidc(config: &BrokerConfig, errors: &mut Vec<String>) {
                 .to_string(),
         );
     }
-    validate_bounded_ttl(
-        "browser_auth.oidc.microsoft.external_membership_ttl",
-        &microsoft.external_membership_ttl,
-        15 * 60,
-        24 * 60 * 60,
-        errors,
-    );
+    if let Err(error) = microsoft.membership_settings() {
+        errors.push(error.to_string());
+    }
 }
 
 fn validate_oidc_public_origin(config: &BrokerConfig, errors: &mut Vec<String>) {

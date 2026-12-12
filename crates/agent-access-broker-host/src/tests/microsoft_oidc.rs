@@ -1201,7 +1201,7 @@ async fn oidc_browser_fixture_custom(
         max_pending_flows: 100,
         jit_provisioning: true,
         external_membership_ttl: "8h".to_string(),
-        membership_renewal,
+        membership_renewal: Some(membership_renewal),
     };
 
     configure(&mut config);
@@ -1936,6 +1936,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
         None,
         Some("043_application_client_ids"),
         Some("044_access_key_snapshots"),
+        Some("045_microsoft_directory"),
     ] {
         let store = config.managed_store.as_mut().unwrap();
         store.path = temp_path("directory-config-store").display().to_string();
@@ -1963,7 +1964,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                            state.enabled,
                            i64::try_from(state.config_generation).unwrap(),
                            state.config_fingerprint,
-                           i64::try_from(state.external_membership_ttl_seconds).unwrap(),
+                           i64::try_from(state.external_membership_ttl_seconds.unwrap()).unwrap(),
                            state.updated_at
                        ]).unwrap();
             let observed = "2000-01-01T00:00:00.000000000Z";
@@ -2036,7 +2037,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
         assert!(marker() && store.microsoft_directory_enabled());
         assert_eq!(
             store.status().unwrap().schema_version,
-            "045_microsoft_directory"
+            "046_microsoft_membership_lifetime"
         );
         // The operator's local recovery account permits reload of the fresh store.
         store
@@ -2098,6 +2099,46 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
         }
         broker.stop().await;
     }
+}
+
+#[tokio::test]
+async fn microsoft_oidc_never_skips_renewal_and_reports_a_complete_list_without_a_deadline() {
+    let fixture =
+        oidc_browser_fixture_custom(false, false, temp_path("never.audit.jsonl"), |config| {
+            config.browser_auth.oidc.microsoft.external_membership_ttl = "never".into();
+            config.browser_auth.oidc.microsoft.membership_renewal = None;
+        })
+        .await;
+    let (_, response) = sign_in(
+        &fixture,
+        None,
+        FakeTokenClaims::valid(FIXED_NOW),
+        "oidc-never",
+    )
+    .await;
+    assert_signed_in(&response);
+    assert_eq!(
+        fixture.provider.requested_scopes(),
+        [["openid", "profile", "email"]]
+    );
+    let me = super::authed_json_request(
+        fixture.app.clone(),
+        Method::GET,
+        "/v1/me",
+        "oidc-never-me",
+        "Cookie",
+        session_cookie(&response).unwrap(),
+        None,
+    )
+    .await;
+    assert_eq!(me.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(me).await["microsoftMembership"],
+        json!({
+            "directory": false, "renewalEnabled": false, "groupsReceived": true, "validUntil": null, "renewal": null
+        })
+    );
+    assert_eq!(fixture.provider.refresh_count(), 0);
 }
 
 #[tokio::test]
@@ -2753,7 +2794,7 @@ async fn microsoft_oidc_membership_renewal_turned_off_deletes_stored_tokens() {
         )
         .unwrap();
     let mut config = fixture.config.clone();
-    config.browser_auth.oidc.microsoft.membership_renewal = false;
+    config.browser_auth.oidc.microsoft.membership_renewal = Some(false);
     let runtime = BrokerRuntime::new_for_reload(config, &fixture.broker.runtime()).unwrap();
     assert!(!runtime.microsoft_oidc().unwrap().membership_renewal());
     let next = RuntimeSnapshot::new_microsoft_oidc_candidate_with_components(
