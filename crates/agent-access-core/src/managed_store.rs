@@ -3962,8 +3962,8 @@ impl ManagedStore {
         let observation = oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
         let membership_evidence = match observation {
             _ if self.microsoft_directory => OidcMembershipEvidence::Directory,
-            _ if request.external_group_ids.is_none() => OidcMembershipEvidence::GroupsNotReceived,
             Some(observed) if request.issued_at <= observed => OidcMembershipEvidence::KeptNewer,
+            _ if request.external_group_ids.is_none() => OidcMembershipEvidence::GroupsNotReceived,
             _ => OidcMembershipEvidence::Replaced,
         };
         if !self.microsoft_directory && membership_evidence != OidcMembershipEvidence::KeptNewer {
@@ -3983,7 +3983,7 @@ impl ManagedStore {
                 &method,
                 &provider,
                 sign_in,
-                membership_evidence == OidcMembershipEvidence::GroupsNotReceived,
+                !self.microsoft_directory && request.external_group_ids.is_none(),
                 request.issued_at,
                 &callback_now,
             )?,

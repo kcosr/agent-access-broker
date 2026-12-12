@@ -1953,7 +1953,7 @@ fn overage_sign_in_keeps_its_new_token_and_fences_an_in_flight_renewal() {
     let method = first.login_method.login_method_id;
     let attempt = fixture.start(&method, 3600);
     let result =
-        succeeded(fixture.sign_in_at(2, USER, "alice", None, -20, issued(&fixture.ring, "second")));
+        succeeded(fixture.sign_in_at(2, USER, "alice", None, -5, issued(&fixture.ring, "second")));
     assert_eq!(
         result.membership_evidence,
         OidcMembershipEvidence::GroupsNotReceived
@@ -1970,9 +1970,38 @@ fn overage_sign_in_keeps_its_new_token_and_fences_an_in_flight_renewal() {
     assert_eq!(fixture.material(&method).unwrap().refresh_token(), "second");
     assert_eq!(
         fixture.renewal(&method).unwrap().observation_iat,
-        fixture.now - 10
+        fixture.now - 5
     );
     assert!(fixture.groups("alice").is_empty());
+}
+
+#[test]
+fn an_older_or_equal_overage_sign_in_keeps_newer_groups_and_renewal() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -10);
+    let original = fixture.material(&method).unwrap();
+    for (flow, issued_at) in [(2, -20), (3, -10)] {
+        let result = succeeded(fixture.sign_in_at(
+            flow,
+            USER,
+            "alice",
+            None,
+            issued_at,
+            not_issued(&fixture.ring),
+        ));
+        assert_eq!(
+            result.membership_evidence,
+            OidcMembershipEvidence::KeptNewer
+        );
+        assert_eq!(fixture.groups("alice"), ["team-a"]);
+        assert_eq!(
+            fixture.renewal(&method).unwrap().observation_iat,
+            fixture.now - 10
+        );
+        let retained = fixture.material(&method).unwrap();
+        assert_eq!(retained.refresh_token(), original.refresh_token());
+        assert_eq!(retained.reference(), original.reference());
+    }
 }
 
 #[test]
