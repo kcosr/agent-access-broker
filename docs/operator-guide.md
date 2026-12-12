@@ -2002,7 +2002,9 @@ lifetime. With directory integration off, check `offline_access` consent,
 credential encryption and backups first. To keep interactive refresh only,
 set `membership_renewal = false` before startup. Existing `false` settings
 are respected. Neither Microsoft sign-in nor directory integration turns on
-automatically.
+automatically. Anyone partway through Microsoft sign-in during the upgrade
+may need to start that sign-in again. The migration preserves existing
+browser sessions.
 
 For [automatic renewal](#microsoft-membership-renewal), have users who rely
 on Microsoft groups check **Account → Microsoft groups**. Anyone without a
@@ -2808,6 +2810,12 @@ sessions and deletes stored Microsoft refresh tokens. Reducing
 `external_membership_ttl` clamps existing evidence to the shorter lifetime.
 Increasing it, selecting `"never"`, restarting or changing directory mode
 cannot extend an existing deadline or restore expired access.
+
+When you switch from `"never"` to a finite lifetime, the Broker calculates
+each deadline from the original sign-in. Lists older than that lifetime expire
+on reload. Ask those users to sign in to the Broker with Microsoft again.
+The Broker stored no renewal credential under `"never"`.
+
 Changing `tenant_id` is rejected while a pending Microsoft enrollment, Microsoft
 login method or external group binding exists; use a fresh managed store or
 explicitly remove those durable objects

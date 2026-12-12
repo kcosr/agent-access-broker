@@ -1001,28 +1001,34 @@ pub(super) fn rewrap(
     Ok(count)
 }
 
-/// The `observation_iat` of `login_method_id`'s row, when it has one.
+/// The login's highest trusted raw iat and whether renewal can also write evidence.
 pub(super) fn observation_iat(
     conn: &Connection,
     login_method_id: &str,
-) -> Result<Option<i64>, ManagedStoreError> {
+) -> Result<(Option<i64>, bool), ManagedStoreError> {
     conn.query_row(
-        "SELECT observation_iat FROM oidc_membership_renewals WHERE login_method_id = ?1",
+        "SELECT coalesce(r.observation_iat, m.microsoft_observation_iat), r.login_method_id IS NOT NULL
+         FROM principal_login_methods m LEFT JOIN oidc_membership_renewals r USING (login_method_id)
+         WHERE m.login_method_id = ?1",
         [login_method_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
-    .optional()
     .map_err(sql_unavailable)
 }
 
-/// Raises the row's `observation_iat` to `issued_at` if that is higher. A
-/// method without a row is unchanged.
+/// Keep the method's watermark when its optional renewal record is deleted.
 pub(super) fn raise_observation(
     conn: &Connection,
     login_method_id: &str,
     issued_at: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
+    conn.execute(
+        "UPDATE principal_login_methods SET microsoft_observation_iat = ?2
+         WHERE login_method_id = ?1 AND (microsoft_observation_iat IS NULL OR microsoft_observation_iat < ?2)",
+        params![login_method_id, issued_at],
+    )
+    .map_err(sql_unavailable)?;
     conn.execute(
         "UPDATE oidc_membership_renewals SET observation_iat = ?2, updated_at = ?3
          WHERE login_method_id = ?1 AND observation_iat < ?2",
@@ -1032,24 +1038,16 @@ pub(super) fn raise_observation(
     Ok(())
 }
 
-/// Raises the `observation_iat` of the row of `external_subject`'s
-/// Microsoft login method to `issued_at` if that is higher. A subject
-/// without a method or a method without a row is unchanged.
+/// A superseded or incomplete flow can still observe a newer token for an existing login.
 pub(super) fn raise_observation_for_subject(
     conn: &Connection,
     external_subject: &str,
     issued_at: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
-    conn.execute(
-        "UPDATE oidc_membership_renewals SET observation_iat = ?2, updated_at = ?3
-         WHERE observation_iat < ?2 AND login_method_id IN (
-           SELECT login_method_id FROM principal_login_methods
-           WHERE method = 'oidc' AND external_provider = 'microsoft' AND external_subject = ?1
-         )",
-        params![external_subject, issued_at, now],
-    )
-    .map_err(sql_unavailable)?;
+    if let Some(method) = oidc_login_method_for_subject(conn, external_subject)? {
+        raise_observation(conn, &method.login_method_id, issued_at, now)?;
+    }
     Ok(())
 }
 
@@ -1065,7 +1063,7 @@ pub(super) fn record_sign_in(
     provider: &OidcProviderStateRecord,
     sign_in: &OidcMembershipRenewalSignIn,
     overage: bool,
-    issued_at: i64,
+    observation_iat: i64,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
     let external_subject = method
@@ -1087,8 +1085,7 @@ pub(super) fn record_sign_in(
             retained = RenewalPayload::new(material.refresh_token, material.reference);
             &retained
         };
-        rotate(conn, &held, provider, &sign_in.key_ring, payload, now)?;
-        return raise_observation(conn, &method.login_method_id, issued_at, now);
+        return rotate(conn, &held, provider, &sign_in.key_ring, payload, now);
     }
     let token_version = Uuid::new_v4().to_string();
     let encrypted = sign_in
@@ -1147,7 +1144,7 @@ pub(super) fn record_sign_in(
             encrypted.as_ref().map(|encrypted| encrypted.nonce.clone()),
             encrypted.as_ref().map(|encrypted| encrypted.ciphertext.clone()),
             now,
-            issued_at,
+            observation_iat,
         ],
     )
     .map_err(sql_unavailable)?;

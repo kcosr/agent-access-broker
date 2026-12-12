@@ -28,6 +28,7 @@ All notable changes to this project are documented in this file.
   skips renewal consent and capture. Back up before migration
   `046_microsoft_membership_lifetime` and upgrade the portal with the Broker.
   [Microsoft membership renewal](docs/operator-guide.md#microsoft-membership-renewal).
+  ([#163](https://github.com/kcosr/agent-access-broker/pull/163))
 
 - **Application sign-in requires managed-store migrations
   `042_application_grants` and `043_application_client_ids`.**

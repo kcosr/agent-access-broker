@@ -3453,10 +3453,15 @@ skipped renewals are logged, not audited. Neither record carries tokens,
 Microsoft's `error_description` or Microsoft group IDs. A self-service user
 sees their own records in **Activity**.
 
-The `oidc.login.succeeded` record of a Microsoft sign-in reports
-`providerAudit.oidc.membershipEvidence`: `replaced`, or `kept_newer` when a
-renewal had already stored evidence from a newer token, in which case the
-sign-in still succeeds and records its refresh token when renewal is active.
+The `oidc.login.succeeded` record reports the Microsoft sign-in's effect on
+group access in `providerAudit.oidc.membershipEvidence`.
+
+- `directory` means Microsoft Graph supplies group membership.
+- `replaced` means the token supplied a complete list, possibly empty.
+- `groups_not_received` means a confirmed group overage cleared Microsoft grants.
+- `kept_newer` means an earlier sign-in or renewal observed a newer token,
+  or an equally recent token when a renewal record exists. The sign-in
+  succeeds and can still record a refresh token.
 
 ### Decision semantics
 

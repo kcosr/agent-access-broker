@@ -1520,12 +1520,14 @@ A different `sub` or user Object ID is an identity mismatch; any other
 difference is an invalid response. Classification follows the precedence in
 the operator guide's outcome table.
 
-**Ordering and fences.** The record's `observation_iat` is the highest raw `iat`
-of any trusted observation by either writer. A trusted overage clears Microsoft grants and preserves the watermark.
+**Ordering and fences.** The login method keeps the highest raw `iat` of trusted
+observations even when renewal is off. Older tokens cannot replace evidence.
+Without a renewal record, flow order breaks ties. With a record, both writers
+require a strictly newer token and keep `observation_iat` in sync with the
+method. A newer trusted overage clears Microsoft grants and preserves the watermark.
 The Broker keeps a usable renewal credential for the same identity and retries
-with backoff when renewal is enabled. Complete groups replace the
-evidence only from a strictly newer token, every trusted observation raises the
-watermark, and the TTL still counts from `min(iat, now)`, so a Microsoft clock
+with backoff when renewal is enabled. The TTL still counts from
+`min(iat, now)`, so a Microsoft clock
 ahead of the Broker's can neither reorder observations nor lengthen evidence.
 Each outcome write, success or failure, runs in one immediate transaction
 through `token_store_call_from_snapshot` and requires the snapshot to be

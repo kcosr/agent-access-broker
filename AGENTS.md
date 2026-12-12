@@ -1203,9 +1203,10 @@ is active. With directory integration on, retain usable tokens for switch-off
 and pause renewal. Disabling renewal deletes the records even then. Use
 the directory for membership, including the one-person read for JIT and pending
 completion. With integration off, sign-in and renewal order evidence by
-Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete
-claim or recognized overage replaces evidence, and every trusted observation, complete or not, raises
-the watermark. Every outcome write, success or failure, runs through
+Microsoft's raw `iat`. Keep the highest trusted issue time on the login even
+for incomplete claims or when renewal is off. Flow order breaks ties only without a renewal row. With a
+row, only a strictly newer complete claim or recognized overage replaces
+evidence. Every outcome write, success or failure, runs through
 `token_store_call_from_snapshot` with the full fence (current snapshot, provider
 generation, tenant, client, active method and subject, enabled user, token
 version) and writes nothing when it fails. Renew only at request admission

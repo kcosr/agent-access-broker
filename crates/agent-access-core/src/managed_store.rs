@@ -414,7 +414,7 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
     },
     ManagedStoreMigration {
         version: MANAGED_STORE_MICROSOFT_MEMBERSHIP_LIFETIME_VERSION,
-        checksum: "1f8795db33d396176eea900963e4812bebbfdf9d2cdd6b3f18e20517d4dbd045",
+        checksum: "fb5c994e8ff1ebc3d5d776301b1073245e448e8f8dd45e3c2f62f5545cc7fe28",
         sql: include_str!("managed_store/microsoft_membership_lifetime.sql"),
         seed: None,
         structural_validation: access_keys::validate_membership_lifetime_structure,
@@ -3660,7 +3660,7 @@ impl ManagedStore {
     }
 
     /// Records a trusted sign-in whose group claim was incomplete: advances
-    /// the subject's flow watermark and raises the login method's renewal
+    /// the subject's flow watermark and raises the login method's
     /// `observation_iat` to the ID token's raw `issued_at`. Flow order need
     /// not match Microsoft's issuance order, so a superseded flow's trusted
     /// observation raises it too. It changes no evidence and no renewal token.
@@ -3978,13 +3978,18 @@ impl ManagedStore {
             &callback_now,
             &request.created_by,
         )?;
-        // With a renewal row, a second writer can replace the evidence, so
-        // only a token strictly newer by Microsoft's raw `iat` than every
-        // trusted observation replaces it. Without one, sign-in replaces it.
-        let observation = oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
+        // Flow order breaks ties in Microsoft's raw iat only when sign-in
+        // is the sole writer. An older token never replaces newer evidence.
+        let (observation, has_renewal) =
+            oidc_membership_renewal::observation_iat(&tx, &method.login_method_id)?;
         let membership_evidence = match observation {
             _ if self.microsoft_directory => OidcMembershipEvidence::Directory,
-            Some(observed) if request.issued_at <= observed => OidcMembershipEvidence::KeptNewer,
+            Some(observed)
+                if request.issued_at < observed
+                    || (has_renewal && request.issued_at == observed) =>
+            {
+                OidcMembershipEvidence::KeptNewer
+            }
             _ if request.external_group_ids.is_none() => OidcMembershipEvidence::GroupsNotReceived,
             _ => OidcMembershipEvidence::Replaced,
         };
@@ -3999,25 +4004,27 @@ impl ManagedStore {
         }
         // Every sign-in with renewal replaces the token version, fencing
         // any earlier attempt even when we keep the same refresh token.
-        match request.membership_renewal.as_ref().filter(|_| {
+        if let Some(sign_in) = request.membership_renewal.as_ref().filter(|_| {
             !self.microsoft_directory && provider.external_membership_ttl_seconds.is_some()
         }) {
-            Some(sign_in) => oidc_membership_renewal::record_sign_in(
+            oidc_membership_renewal::record_sign_in(
                 &tx,
                 &method,
                 &provider,
                 sign_in,
                 request.external_group_ids.is_none(),
-                request.issued_at,
+                observation
+                    .unwrap_or(request.issued_at)
+                    .max(request.issued_at),
                 &callback_now,
-            )?,
-            None => oidc_membership_renewal::raise_observation(
-                &tx,
-                &method.login_method_id,
-                request.issued_at,
-                &callback_now,
-            )?,
+            )?;
         }
+        oidc_membership_renewal::raise_observation(
+            &tx,
+            &method.login_method_id,
+            request.issued_at,
+            &callback_now,
+        )?;
         let session_request = BrowserSessionIssueRequest {
             principal_id: method.principal_id.clone(),
             login_method: "oidc".to_string(),

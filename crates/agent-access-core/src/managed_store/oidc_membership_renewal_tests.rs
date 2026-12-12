@@ -541,6 +541,11 @@ fn schema_030_upgrades_to_031_with_rows_unchanged() {
     );
     let conn = store.connection.lock().unwrap();
     assert_eq!(projected_table_rows(&conn, &prior_columns), before);
+    let legacy = "2026-10-20T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(
+        observation_iat(&conn, "alice-method").unwrap(),
+        (Some(legacy.timestamp()), false)
+    );
     assert!(sqlite_object_exists(&conn, "table", "oidc_membership_renewals").unwrap());
     assert!(sqlite_object_exists(&conn, "index", "idx_oidc_membership_renewals_key").unwrap());
     assert!(table_rows(&conn, &["oidc_membership_renewals"]).is_empty());
@@ -1184,18 +1189,45 @@ fn jit_sign_in_records_the_renewal_row_with_group_enrollment_in_one_transaction(
     assert_eq!(fixture.store.group_members("defaults").unwrap().len(), 1);
 }
 
-/// Without a renewal row a sign-in replaces the evidence unconditionally,
-/// as before renewal existed. With one, complete groups replace it only from
-/// a token whose raw `iat` is strictly newer than every trusted observation;
-/// a sign-in that keeps the evidence still issues its session and records its
-/// token. The ordering key is never clamped to the Broker's clock.
 #[test]
-fn evidence_ordering_uses_raw_iat_only_while_a_renewal_row_exists() {
+fn no_expiry_preserves_newer_overage_across_restart_and_ignores_late_complete_groups() {
+    let mut f = fixture(false);
+    f.generation = reconcile(&f.store, true, false, CLIENT, "never", None).config_generation;
+    succeeded(f.sign_in_at(1, USER, "alice", Some(&[GROUP_A]), -10, None));
+    assert_eq!(f.groups("alice"), ["team-a"]);
+    // Both issue times are ahead of the Broker clock. The clamped evidence
+    // time alone cannot protect against a late token restoring stale access.
+    succeeded(f.sign_in_at(2, USER, "alice", None, 110, None));
+    f.store = store_at(&f._temp.path().join("store.sqlite"), None);
+    let late = succeeded(f.sign_in_at(3, USER, "alice", Some(&[GROUP_A]), 109, None));
+    assert_eq!(late.membership_evidence, OidcMembershipEvidence::KeptNewer);
+    assert!(f.groups("alice").is_empty());
+    let status = f.store.microsoft_membership("alice").unwrap().unwrap();
+    assert_eq!(status.groups_received, Some(false));
+    assert!(status.renewal.is_none());
+    assert!(
+        f.store
+            .resolve_browser_session(&hasher(), &late.session.token)
+            .is_ok()
+    );
+
+    succeeded(f.sign_in_at(4, USER, "alice", Some(&[GROUP_B]), 111, None));
+    let late = succeeded(f.sign_in_at(5, USER, "alice", None, 110, None));
+    assert_eq!(late.membership_evidence, OidcMembershipEvidence::KeptNewer);
+    assert_eq!(f.groups("alice"), ["team-b"]);
+}
+
+/// A sign-in that keeps newer evidence still issues its session and records
+/// any renewal token. Without a renewal row, flow order breaks ties.
+#[test]
+fn evidence_ordering_uses_raw_iat_even_without_a_renewal_row() {
     let fixture = fixture(true);
-    // No row: an older token still replaces the evidence.
     succeeded(fixture.sign_in(OTHER_USER, "bob", &[GROUP_A], -10, None));
     let older = succeeded(fixture.sign_in(OTHER_USER, "bob", &[GROUP_B], -100, None));
-    assert_eq!(older.membership_evidence, OidcMembershipEvidence::Replaced);
+    assert_eq!(older.membership_evidence, OidcMembershipEvidence::KeptNewer);
+    assert_eq!(fixture.groups("bob"), ["team-a"]);
+    let equal = succeeded(fixture.sign_in(OTHER_USER, "bob", &[GROUP_B], -10, None));
+    assert_eq!(equal.membership_evidence, OidcMembershipEvidence::Replaced);
     assert_eq!(fixture.groups("bob"), ["team-b"]);
 
     let first = succeeded(fixture.sign_in(
@@ -1278,13 +1310,13 @@ fn evidence_ordering_uses_raw_iat_only_while_a_renewal_row_exists() {
     assert_eq!(fixture.groups("alice"), ["team-a"]);
 }
 
-/// A trusted incomplete sign-in raises only an existing row's watermark and
+/// A trusted incomplete sign-in raises an existing method's watermark and
 /// changes no evidence or token; once Microsoft reported an incomplete claim,
 /// only a newer complete claim replaces the evidence. Superseded flows,
 /// complete or incomplete, still raise the watermark of their trusted
 /// observation but write nothing else; denied sign-ins never touch the row.
 #[test]
-fn incomplete_observations_raise_only_an_existing_row_and_denials_never_touch_it() {
+fn incomplete_observations_raise_the_watermark_and_denials_never_touch_it() {
     let fixture = fixture(true);
     succeeded(fixture.sign_in(OTHER_USER, "bob", &[GROUP_A], -10, None));
     let flow = fixture.flow.get() + 1;
@@ -1292,6 +1324,16 @@ fn incomplete_observations_raise_only_an_existing_row_and_denials_never_touch_it
     assert!(fixture.incomplete(flow, OTHER_USER, 50));
     let bob = fixture.store.list_login_methods("bob").unwrap().remove(0);
     assert!(fixture.renewal(&bob.login_method_id).is_none());
+    let stale =
+        succeeded(fixture.sign_in(OTHER_USER, "bob", &[GROUP_B], 40, not_issued(&fixture.ring)));
+    assert_eq!(stale.membership_evidence, OidcMembershipEvidence::KeptNewer);
+    assert_eq!(
+        fixture
+            .renewal(&bob.login_method_id)
+            .unwrap()
+            .observation_iat,
+        fixture.now + 50
+    );
 
     let first = succeeded(fixture.sign_in(
         USER,

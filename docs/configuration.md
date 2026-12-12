@@ -1069,7 +1069,9 @@ secret references are not resolved.
   `s`, `m`, `h` or `d`, from 15 minutes through 24 hours inclusive, or `"never"`.
   With directory integration off, the lifetime limits how long the Broker can
   rely on a Microsoft group list. Local memberships, roles, direct grants and
-  the browser session lifetime are independent.
+  the browser session lifetime are independent. When you switch from
+  `"never"` to a finite lifetime, the original sign-in date counts. Older
+  memberships can expire at reload and require a new Microsoft sign-in.
 - `membership_renewal` defaults to `true` for a finite lifetime. Set it to
   `false` to require a new Microsoft sign-in before expiry to maintain access.
   With `external_membership_ttl = "never"`, omit `membership_renewal` or set

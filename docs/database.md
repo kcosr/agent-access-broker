@@ -127,7 +127,9 @@ so a previously started refresh cannot overwrite its evidence. Prior username re
 
 Migration `046_microsoft_membership_lifetime` makes the provider's
 `external_membership_ttl_s` and both membership tables' `valid_until`
-nullable. It preserves every existing observation and deadline. A null
+nullable. It preserves every existing observation and deadline. The new
+nullable `principal_login_methods.microsoft_observation_iat` starts at the
+existing renewal watermark or the legacy evidence time as a lower bound. A null
 provider lifetime selects `"never"`. Check source, `groups_received` and
 `transition_until` before interpreting an absent deadline. Rollback
 requires the [matched backup](operator-guide.md#upgrade-and-rollback).
@@ -198,7 +200,7 @@ erDiagram
 | `rights` | Self-service management rights. A credential connection's rights have its ID in `service` and `default` in `credential_name`. | `right_id`, `principal_id`, `right_name`, `service`, `credential_name`, `resource_scope_json`, expiry/revocation fields |
 | `credentials` | Managed credential metadata and lifecycle. A credential connection's token rows have its ID in `service` and `default` in `name`. | `credential_id`, owner tuple, `service`, `name`, `profile`, `credential_kind`, `metadata_json`, `secret_ref`, `material_version`, `last_verification_attempt_at`, `last_verified_at`, `verification_status`, `last_verification_error_code` |
 | `credential_secret_material` | Encrypted credential secret bytes. | `secret_ref`, `credential_id`, `secret_ciphertext`, `secret_nonce`, `key_id` |
-| `principal_login_methods` | Browser-login methods for managed principals. | `login_method_id`, `principal_id`, `method`, external subject fields, `status`, password hash metadata |
+| `principal_login_methods` | Browser-login methods for managed principals. | `login_method_id`, `principal_id`, `method`, external subject fields, `microsoft_observation_iat`, `status`, password hash metadata |
 | `pending_microsoft_enrollments` | Explicit tenant/email reservations for first Microsoft sign-in, separate from profile email and established methods. | `enrollment_id`, unique `principal_id`, unique (`tenant_id`, `match_email`), `revision`, create/update timestamps and actors |
 | `application_access` | One person's access to a registration or the shared unlisted application. Cascades on principal deletion. | `access_id`, unique (`principal_id`, `application_id`), `enabled`, `read_only`, `version`, `created_at`, `connected_at`, `last_used_at`, `updated_at`, `updated_by` |
 | `application_grants` | One sign-in under an application access. Cascades with its access. | `grant_id`, `access_id`, `rotates`, nullable `client_id` and `resource`, unique `refresh_token_hash`, unique nullable `refresh_handle_hash`, `created_at`, `last_used_at` |
@@ -910,15 +912,12 @@ returned refresh token in state `active`, or state `ended` with
 The upsert clears failures and `next_attempt_after` but keeps `last_attempt_at`
 and `last_renewed_at`, so a sign-in never shortens the minimum interval between
 renewal attempts. A renewal (see [design](design.md#microsoft-membership-renewal))
-is the second writer of the method's evidence. While a row exists, both writers
-order their evidence by Microsoft's raw `iat`: `observation_iat` is the highest
-`iat` of any trusted ID token observed for the method, from complete and
-incomplete group claims alike, including a superseded sign-in flow's validated
-token and a renewal whose token was too old to use. Complete groups replace the
-evidence only from a token whose `iat` is strictly greater, and every trusted
-observation raises `observation_iat`; a sign-in that keeps the newer evidence
-still issues its session and records its refresh token. Without a row there is
-no second writer, and each sign-in replaces the evidence as before.
+is the second writer of the method's evidence. The method keeps the highest
+raw `iat` of trusted Microsoft ID tokens, including incomplete claims and
+superseded sign-in flows. Renewal records mirror this value in `observation_iat`.
+Older tokens cannot replace evidence. For equal issue times the latest flow
+wins only when there is no renewal record. A sign-in that keeps newer
+evidence still issues a session and records any requested renewal credential.
 
 A renewal row's `state` is `active`, `retrying` (after `throttled` or
 `unavailable`), `blocked` (after `groups_incomplete`, `client_rejected`,
