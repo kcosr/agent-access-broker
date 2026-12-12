@@ -399,6 +399,14 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     queue(&f, 200, None, json!({"value":[user(), disabled]}));
     let (status, answer) = get(&f, &admin, users).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, spec) = get(&f, &admin, "/v1/spec/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let schema = &spec["paths"]["/v1/admin/directory/microsoft/users"]["get"]["responses"]["200"]["content"]
+        ["application/json"]["schema"];
+    jsonschema::validator_for(schema)
+        .unwrap()
+        .validate(&answer)
+        .unwrap();
     assert_eq!(answer["result"]["results"][0]["objectId"], USER_OBJECT_ID);
     assert_eq!(answer["result"]["results"][0]["accountEnabled"], true);
     assert_eq!(answer["result"]["results"][1]["accountEnabled"], false);

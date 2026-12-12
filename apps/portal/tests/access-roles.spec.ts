@@ -887,7 +887,7 @@ test("linking warns about Microsoft blocks and username changes and confirms onl
   const link = signIn.getByRole("button", {name: "Link Microsoft sign-in"});
   await picker.fill("Jamie");
   await page.getByRole("option", {name: /Jamie Former.*Disabled in Microsoft/}).click();
-  await expect(signIn).toContainText("Saving will immediately block this Broker account");
+  await expect(signIn).toContainText("Broker will block this account immediately");
   await confirmId.fill("target");
   await acknowledge.check();
   await expect(link).toBeEnabled();
@@ -896,7 +896,7 @@ test("linking warns about Microsoft blocks and username changes and confirms onl
   await expect(confirmId).toHaveValue("");
   await expect(acknowledge).not.toBeChecked();
   await expect(link).toBeDisabled();
-  await expect(signIn).not.toContainText("Saving will immediately block this Broker account");
+  await expect(signIn).not.toContainText("Broker will block this account immediately");
   await confirmId.fill("target");
   await acknowledge.check();
   await link.click();
@@ -925,7 +925,7 @@ test("Create user sends only the picked Microsoft identity and account settings"
   await dialog.getByRole("combobox",{name:"Microsoft user"}).fill("Ada");
   await page.getByRole("option",{name:/Ada Directory.*Disabled in Microsoft/}).click();
   await expect(dialog.getByText("ada@example.test",{exact:true})).toBeVisible();
-  await expect(dialog).toContainText("Saving will immediately block this Broker account");
+  await expect(dialog).toContainText("Broker will block this account immediately");
   await dialog.getByRole("button",{name:"Create user"}).click();
   await expect.poll(()=>body?.microsoftUserObjectId).toBe(objectId);
   for (const field of ["principalId","displayName","email","externalSubject","microsoftEnrollment"]) expect(body).not.toHaveProperty(field);

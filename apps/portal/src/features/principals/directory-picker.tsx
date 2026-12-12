@@ -80,7 +80,7 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
       {detail === picked?.objectId ? <span className="wb-num">{detail}</span> : detail}
     </div> : null}
     {picked?.objectId === value && picked.accountEnabled === false &&
-      <Banner tone="warning" slim live>Disabled in Microsoft. Saving will immediately block this Broker account.</Banner>}
+      <Banner tone="warning" slim live>Disabled in Microsoft. Broker will block this account immediately.</Banner>}
   </div>;
 }
 

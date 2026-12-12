@@ -2571,6 +2571,7 @@ fn microsoft_directory_routes() -> Vec<HttpRouteSpec> {
         ("displayName", text.clone()),
         ("mail", nullable.clone()),
         ("userPrincipalName", nullable.clone()),
+        ("accountEnabled", json!({"type":"boolean"})),
         ("linkedPrincipalId", nullable.clone()),
     ]);
     let group_result = object(&[
