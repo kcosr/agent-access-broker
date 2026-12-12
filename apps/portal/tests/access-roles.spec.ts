@@ -805,9 +805,9 @@ test("Microsoft group picker previews current membership and permits linking a g
   previewUnavailable=false;
   tooLarge=true;
   await page.getByRole("button",{name:"Link group"}).click();
-  await expect(preview.locator(".wb-tone-warning").getByText(/10,000 members or 100 pages.*membership cannot sync/)).toBeVisible();
+  await expect(preview.locator(".wb-tone-warning").getByText(/10,000 members or 100 pages/)).toBeVisible();
   await expect(preview.locator(".wb-tone-warning > svg")).toBeVisible();
-  await expect(preview).toContainText("membership will not sync until the group is within the limit");
+  await expect(preview).toContainText("Linking it prevents manual additions, and membership cannot sync while the group exceeds either limit.");
   await preview.getByRole("button",{name:"Link group"}).click();
   await expect(preview.getByText("Link unavailable")).toBeVisible();
   await preview.getByRole("button",{name:"Link group"}).click();
