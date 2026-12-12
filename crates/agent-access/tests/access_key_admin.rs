@@ -1,7 +1,7 @@
 //! `agent-access admin usernames`, `admin access-keys`,
 //! `admin access-key-types` and the access key types flags against a real
 //! Broker: existing accounts named after startup, confirmation, a name set
-//! by hand and taken away, the two modes, a rename by an email change, who
+//! by hand and taken away, the two modes, profile email changes, who
 //! may hold each access key type, and an access key issued for a service
 //! account and for a person, from issue to revocation, resolved as a
 //! trusted caller would resolve it.
@@ -427,8 +427,7 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
         (&json!("manual"), &json!("none"), &json!("not_set"))
     );
 
-    // The two modes: manual keeps the name held; from_email derives at
-    // once, here nothing because the account has no email.
+    // Both modes keep existing names. An account with no email stays unnamed.
     let manual = cli.ok(&["usernames", "mode", "usr-ann", "manual"]);
     assert_eq!(manual["mode"], "manual");
     assert_eq!(manual["name"]["incarnation"], ann["name"]["incarnation"]);
@@ -441,8 +440,7 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
         (&json!("none"), &json!("no_email"))
     );
 
-    // Changing the email of a person who follows it renames them in the
-    // same change; the account's detail shows the name.
+    // Email can supply the initial username and later edits preserve it.
     let patched = cli.ok(&[
         "principals",
         "update",
@@ -455,7 +453,7 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
         patched["accountUsernameChange"]["after"]["accountUsername"],
         "dora"
     );
-    let renamed = cli.ok(&[
+    let updated = cli.ok(&[
         "principals",
         "update",
         "usr-dora",
@@ -463,21 +461,23 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
         "dorothy@example.com",
     ]);
     assert_eq!(
-        renamed["accountUsernameChange"]["before"]["accountUsername"],
+        updated["accountUsernameChange"]["before"]["accountUsername"],
         "dora"
     );
     assert_eq!(
-        renamed["accountUsernameChange"]["after"]["accountUsername"],
-        "dorothy"
+        updated["accountUsernameChange"]["after"]["accountUsername"],
+        "dora"
     );
-    assert_eq!(renamed["accountUsernameChange"]["endedKeys"], 0);
+    assert_eq!(updated["accountUsernameChange"]["endedKeys"], 0);
+    assert_eq!(updated["accountUsernameChange"]["renamed"], false);
+    assert_eq!(
+        updated["accountUsernameChange"]["after"],
+        patched["accountUsernameChange"]["after"]
+    );
     let detail = cli.ok(&["principals", "inspect", "usr-dora"]);
     assert_eq!(detail["accountUsername"]["mode"], "from_email");
     assert_eq!(detail["accountUsername"]["state"], "usable");
-    assert_eq!(
-        detail["accountUsername"]["name"]["accountUsername"],
-        "dorothy"
-    );
+    assert_eq!(detail["accountUsername"]["name"]["accountUsername"], "dora");
 
     // The configured types, and a token for a service account.
     let types = cli.ok(&["access-key-types", "list"]);

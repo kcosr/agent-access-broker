@@ -85,11 +85,12 @@ impl OidcClaimsDebugContext {
         name: Option<String>,
         preferred_username: Option<String>,
         email: Option<String>,
-        group_claims: &MicrosoftGroupClaimClassification,
+        group_claims: Option<&MicrosoftGroupClaimClassification>,
     ) -> Self {
         let (group_claim_status, group_count, external_group_ids, malformed_group_reason) =
             match group_claims {
-                MicrosoftGroupClaimClassification::Complete(groups) => (
+                None => ("directory", None, None, None),
+                Some(MicrosoftGroupClaimClassification::Complete(groups)) => (
                     if groups.is_empty() {
                         "empty"
                     } else {
@@ -99,8 +100,8 @@ impl OidcClaimsDebugContext {
                     Some(groups.iter().cloned().collect()),
                     None,
                 ),
-                MicrosoftGroupClaimClassification::Overage => ("overage", None, None, None),
-                MicrosoftGroupClaimClassification::Malformed(reason) => {
+                Some(MicrosoftGroupClaimClassification::Overage) => ("overage", None, None, None),
+                Some(MicrosoftGroupClaimClassification::Malformed(reason)) => {
                     ("malformed", None, None, Some(format!("{reason:?}")))
                 }
             };
@@ -746,18 +747,22 @@ pub(crate) async fn microsoft_oidc_callback(
                 .as_deref()
                 .and_then(|value| sanitized_profile_value(value, 256))
         });
-    let group_claims = claims.additional_claims().classify_groups();
+    let directory_on = snapshot
+        .runtime
+        .managed_store()
+        .is_some_and(|store| store.microsoft_directory_enabled());
+    let group_claims = (!directory_on).then(|| claims.additional_claims().classify_groups());
     let claims_debug = OidcClaimsDebugContext::new(
         &identity,
         name,
         preferred_username,
         email.clone(),
-        &group_claims,
+        group_claims.as_ref(),
     );
     let external_group_ids = match group_claims {
-        MicrosoftGroupClaimClassification::Complete(groups) => Some(groups),
-        MicrosoftGroupClaimClassification::Overage => None,
-        MicrosoftGroupClaimClassification::Malformed(_) => {
+        Some(MicrosoftGroupClaimClassification::Complete(groups)) => Some(groups),
+        None | Some(MicrosoftGroupClaimClassification::Overage) => None,
+        Some(MicrosoftGroupClaimClassification::Malformed(_)) => {
             let external_subject = identity.external_subject.clone();
             let observed_at = provider
                 .clock()
@@ -837,10 +842,6 @@ pub(crate) async fn microsoft_oidc_callback(
             .await;
         }
     };
-    let directory_on = snapshot
-        .runtime
-        .managed_store()
-        .is_some_and(|store| store.microsoft_directory_enabled());
     let directory = if directory_on {
         let subject = identity.external_subject.clone();
         let token_email = email.clone();
@@ -892,11 +893,6 @@ pub(crate) async fn microsoft_oidc_callback(
         }
     } else {
         None
-    };
-    let external_group_ids = if directory_on {
-        None
-    } else {
-        external_group_ids
     };
     let callback_now = provider.clock().now();
     let evidence_at = std::cmp::min(identity.issued_at, callback_now);
@@ -955,7 +951,6 @@ pub(crate) async fn microsoft_oidc_callback(
                             ManagedStoreError::Unavailable("managed store is unavailable".into())
                         })?;
                         let membership_renewal = renewal
-                            .filter(|_| directory_on || external_group_ids.is_some())
                             .map(|(refresh_token, reference)| {
                                 let ring =
                                     runtime.credential_key_ring().cloned().ok_or_else(|| {

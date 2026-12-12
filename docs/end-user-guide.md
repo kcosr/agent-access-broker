@@ -603,8 +603,7 @@ What you can do, from a signed-in browser session:
   with the Broker.
 
 Services know you by the **username** on your account. It normally comes
-from your profile email and follows changes to that email, including at Microsoft
-sign-in. An administrator can also assign or withhold your username manually. A key
+from your profile email. Changing that email leaves an assigned username in place. An administrator can also assign or withhold your username manually. A key
 works only while your account has a usable username, and a change of your
 username ends the keys you created before it; create new ones afterwards.
 

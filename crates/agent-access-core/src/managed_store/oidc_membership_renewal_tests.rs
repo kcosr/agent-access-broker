@@ -1941,7 +1941,7 @@ impl Fixture {
 }
 
 #[test]
-fn overage_sign_in_retires_even_an_in_flight_renewal() {
+fn overage_sign_in_keeps_its_new_token_and_fences_an_in_flight_renewal() {
     let fixture = fixture(true);
     let first = succeeded(fixture.sign_in(
         USER,
@@ -1967,8 +1967,85 @@ fn overage_sign_in_retires_even_an_in_flight_renewal() {
         ),
         OidcMembershipRenewalCommit::Superseded
     ));
-    assert!(fixture.material(&method).is_none());
+    assert_eq!(fixture.material(&method).unwrap().refresh_token(), "second");
+    assert_eq!(
+        fixture.renewal(&method).unwrap().observation_iat,
+        fixture.now - 10
+    );
     assert!(fixture.groups("alice").is_empty());
+}
+
+#[test]
+fn overage_without_a_successor_preserves_only_a_usable_token_and_its_reference() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -100);
+    let initial = fixture.material(&method).unwrap();
+    succeeded(fixture.sign_in_at(2, USER, "alice", None, -30, not_issued(&fixture.ring)));
+    let retained = fixture.material(&method).unwrap();
+    assert_ne!(retained.token_version(), initial.token_version());
+    assert_eq!(retained.refresh_token(), initial.refresh_token());
+    assert_eq!(retained.reference(), initial.reference());
+    assert!(fixture.groups("alice").is_empty());
+    let start = fixture.start(&method, 0);
+    let fresh = committed(fixture.commit(&start.fence, 0, renewed(fixture.now, &[GROUP_B]), None));
+    assert_eq!(fresh.membership.groups, ["team-b"]);
+
+    let bob = succeeded(fixture.sign_in_at(3, OTHER_USER, "bob", Some(&[GROUP_A]), -10, None));
+    let other = bob.login_method.login_method_id;
+    succeeded(fixture.sign_in_at(4, OTHER_USER, "bob", None, -5, not_issued(&fixture.ring)));
+    assert!(fixture.material(&other).is_none());
+    assert_eq!(
+        fixture.renewal(&other).unwrap().ended_reason,
+        Some(OidcMembershipRenewalEndedReason::NotIssued)
+    );
+}
+
+#[test]
+fn only_a_new_confirmed_overage_clears_grants_and_a_new_complete_list_restores_them() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -2800);
+    let overage = |iat| OidcMembershipRenewalResult::Failed {
+        code: OidcMembershipRenewalFailureCode::GroupsIncomplete,
+        observed_issued_at: Some(fixture.now + iat),
+        next_attempt_after: at(&fixture, 60),
+        overage: true,
+    };
+    let start = fixture.start(&method, 0);
+    let kept = committed(fixture.commit(&start.fence, 0, overage(-2800), None));
+    assert_eq!(kept.evidence, Some(OidcMembershipEvidence::KeptNewer));
+    assert_eq!(kept.membership.groups, ["team-a"]);
+    let start = fixture.start(&method, 60);
+    let cleared = committed(fixture.commit(&start.fence, 60, overage(60), None));
+    assert_eq!(
+        cleared.evidence,
+        Some(OidcMembershipEvidence::GroupsNotReceived)
+    );
+    assert!(cleared.membership_changed);
+    assert_eq!(cleared.valid_until, None);
+    assert!(cleared.membership.groups.is_empty());
+    let start = fixture.start(&method, 120);
+    let kept = committed(fixture.commit(
+        &start.fence,
+        120,
+        renewed(fixture.now + 60, &[GROUP_A]),
+        None,
+    ));
+    assert_eq!(kept.evidence, Some(OidcMembershipEvidence::KeptNewer));
+    assert!(kept.membership.groups.is_empty());
+    let start = fixture.start(&method, 180);
+    let fresh = committed(fixture.commit(&start.fence, 180, renewed(fixture.now + 180, &[]), None));
+    assert_eq!(fresh.evidence, Some(OidcMembershipEvidence::Replaced));
+    assert!(fresh.membership.groups.is_empty());
+    assert_eq!(fresh.valid_until, Some(at(&fixture, 3780)));
+    assert_eq!(
+        fixture
+            .store
+            .microsoft_membership("alice")
+            .unwrap()
+            .unwrap()
+            .groups_received,
+        Some(true)
+    );
 }
 
 fn committed(commit: OidcMembershipRenewalCommit) -> OidcMembershipRenewalCommitted {
@@ -1993,6 +2070,7 @@ fn failed(
     OidcMembershipRenewalResult::Failed {
         code,
         observed_issued_at,
+        overage: false,
         next_attempt_after: next,
     }
 }
@@ -2009,6 +2087,108 @@ fn renewable_alice(fixture: &Fixture, iat_offset: i64) -> String {
     ))
     .login_method
     .login_method_id
+}
+
+/// A successful list must confirm an existing grant even without a delta.
+/// A failed list in the same pass must not share that confirmation.
+#[test]
+fn directory_transfer_honors_each_binding_deadline_and_fresh_confirmation() {
+    use crate::microsoft_oidc::directory::DirectoryError;
+    let mut f = fixture(true);
+    f.generation = reconcile(&f.store, true, true, CLIENT, "long", 86_400).config_generation;
+    let login = succeeded(f.sign_in(
+        USER,
+        "alice",
+        &[GROUP_A, GROUP_B],
+        -60,
+        issued(&f.ring, "refresh"),
+    ));
+    let method = login.login_method.login_method_id;
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    let groups = |store: &ManagedStore, offset| {
+        store
+            .effective_membership_at("alice", &at(&f, offset))
+            .unwrap()
+            .policy_groups
+    };
+    let keys = || {
+        let conn = on.connection.lock().unwrap();
+        let mut stmt = conn.prepare(&key_groups_sql(true)).unwrap();
+        stmt.query_map(rusqlite::named_params! {":principal":"alice", ":now":at(&f, 300), ":directory_on":true}, |row| row.get::<_,String>(0))
+            .unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    assert_eq!(groups(&on, 300), ["team-a", "team-b"]);
+    assert!(keys().is_empty());
+    assert!(groups(&on, 32_400).is_empty()); // Capped at eight hours, not the 24-hour token TTL.
+    let refresh = |offset| {
+        let reads = on
+            .directory_mappings(None, true)
+            .unwrap()
+            .into_iter()
+            .map(|m| MappingRead {
+                binding_id: m.binding_id,
+                sequence: offset,
+                started: at(&f, offset),
+                result: if m.external_group_id == GROUP_A {
+                    Ok((
+                        "Team A".into(),
+                        vec![
+                            serde_json::from_value(json!({"id":USER, "accountEnabled":true}))
+                                .unwrap(),
+                        ],
+                    ))
+                } else {
+                    Err(DirectoryError::Unavailable)
+                },
+            })
+            .collect::<Vec<_>>();
+        let deltas = on
+            .apply_mapping_results(
+                f.generation,
+                &reads,
+                &Default::default(),
+                &at(&f, offset + 1),
+            )
+            .unwrap();
+        assert!(deltas.iter().all(|(_, delta)| delta.is_none()));
+    };
+    refresh(60);
+    refresh(120);
+    assert_eq!(keys(), ["team-a"]);
+    assert_eq!(groups(&on, 200_000), ["team-a"]);
+    f.store.apply_directory_switch().unwrap();
+    assert!(keys().is_empty());
+    assert_eq!(groups(&f.store, 86_519), ["team-a"]);
+    assert!(groups(&f.store, 86_520).is_empty());
+    assert_eq!(f.store.oidc_membership_valid_until(&method).unwrap(), None);
+    assert!(f.material(&method).is_some());
+    on.apply_directory_switch().unwrap();
+    assert!(keys().is_empty());
+    f.store.apply_directory_switch().unwrap();
+    let restarted = store_at(&f._temp.path().join("store.sqlite"), None);
+    restarted.apply_directory_switch().unwrap();
+    assert_eq!(groups(&restarted, 300), ["team-a", "team-b"]);
+    assert!(groups(&restarted, 32_400).is_empty());
+    let attempt = f.start(&method, 300);
+    let fresh = committed(f.commit(&attempt.fence, 301, renewed(f.now + 300, &[GROUP_B]), None));
+    assert_eq!(fresh.membership.groups, ["team-b"]);
+    assert_eq!(groups(&restarted, 32_400), ["team-b"]);
+}
+
+#[test]
+fn directory_switch_off_cannot_revive_old_graph_evidence() {
+    let f = fixture(false);
+    succeeded(f.sign_in(USER, "alice", &[GROUP_A], -10, None));
+    let on = f.store.clone().with_microsoft_directory(true);
+    on.apply_directory_switch().unwrap();
+    sql(&on, "UPDATE external_principal_groups SET directory_confirmed=1, transition_until=NULL,
+        observed_at='2000-01-01T00:00:00Z', evidence_at='2000-01-01T00:00:00Z', valid_until='2000-01-01T01:00:00Z'");
+    assert_eq!(on.principal("alice").unwrap().groups, ["team-a"]);
+    f.store.apply_directory_switch().unwrap();
+    assert!(f.groups("alice").is_empty());
+    on.apply_directory_switch().unwrap();
+    assert!(on.principal("alice").unwrap().groups.is_empty());
 }
 
 /// The hint is read with the membership on every store identity path, and
@@ -2120,6 +2300,11 @@ fn attempt_start_rechecks_eligibility_and_records_the_interval() {
     // Evidence until +3600-2800 = +800, inside the 900 s window now.
     let method = renewable_alice(&fixture, -2800);
     let before = fixture.renewal(&method).unwrap();
+    // Outside the window (at -200 the evidence has 1000 s left): nothing.
+    assert!(matches!(
+        fixture.attempt(&method, -200),
+        OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::EvidenceCurrent)
+    ));
     fixture
         .store
         .clone()
@@ -2132,11 +2317,13 @@ fn attempt_start_rechecks_eligibility_and_records_the_interval() {
     ));
     assert_eq!(fixture.renewal(&method).unwrap(), before);
     fixture.store.apply_directory_switch().unwrap();
-    // Outside the window (at -200 the evidence has 1000 s left): nothing.
-    assert!(matches!(
-        fixture.attempt(&method, -200),
-        OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::EvidenceCurrent)
-    ));
+    // Carried grants keep their own deadline. A new token observation
+    // is due after switch-off, even when the previous list was current.
+    assert_eq!(
+        fixture.store.oidc_membership_valid_until(&method).unwrap(),
+        None
+    );
+    assert_eq!(fixture.groups("alice"), ["team-a"]);
     assert!(matches!(
         fixture.attempt_at_generation(&method, 0, fixture.generation + 1),
         OidcMembershipRenewalAttempt::Skipped(OidcMembershipRenewalSkip::ProviderChanged)
@@ -2508,20 +2695,16 @@ fn outcome_writes_are_discarded_when_the_fence_fails() {
         ]
     };
     // The stored evidence: its window and matched bindings.
-    let evidence = || -> (String, Vec<String>) {
+    let evidence = || {
         let conn = fixture.store.connection.lock().unwrap();
-        let valid_until = conn
-            .query_row(
-                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-                [&method],
-                |row| row.get(0),
-            )
-            .unwrap();
-        (valid_until, evidence_bindings(&conn, &method).unwrap())
+        (
+            evidence_valid_until(&conn, &method).unwrap(),
+            evidence_bindings(&conn, &method).unwrap(),
+        )
     };
-    let initial = evidence();
     let superseded = |fence: &OidcMembershipRenewalFence, case: &str| {
         let before = fixture.renewal(&method);
+        let initial = evidence();
         for result in outcomes() {
             assert!(
                 matches!(

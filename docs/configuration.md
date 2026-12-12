@@ -1092,8 +1092,8 @@ secret references are not resolved.
 - `membership_renewal = true` makes sign-in also request `offline_access`, and
   the broker stores the Microsoft refresh token it returns, encrypted under the
   credential key ring, for each Microsoft login method, with the values of the
-  ID token it came with. A sign-in without a refresh token, or with one larger
-  than 16 KiB, records that none was issued. Changing the setting advances the
+  ID token it came with. Overage can retain an earlier usable
+  credential for the same login, client and tenant if no replacement arrives. Changing the setting advances the
   provider configuration generation, which restarts pending sign-ins without
   affecting membership evidence. Turning it off deletes every stored refresh
   token; turning it on stores nothing until each person's next sign-in. In a
@@ -1101,7 +1101,7 @@ secret references are not resolved.
   `offline_access` before enabling it, or Microsoft sign-in asks for consent.
   Directory integration pauses redemption and retains the tokens for switch-off.
   With renewal enabled and directory integration off, a request from a person whose Microsoft group
-  evidence has expired, or expires within a quarter of
+  evidence is missing after overage, has expired, or expires within a quarter of
   `external_membership_ttl`, redeems that token on demand for a new ID token
   and replaces the evidence with its groups. Nothing renews on a timer, and the
   renewal limits are fixed: an expired request waits at most 15 seconds, and
@@ -1115,10 +1115,18 @@ secret references are not resolved.
   minutes or the configured interval if shorter. Sign-in still captures the renewal token when
   configured. Turning the switch off resumes renewal from the retained tokens.
 - With directory integration off, an explicit overage or distributed marker lets an existing or email-prepared
-  user sign in with no Microsoft groups and retires their membership renewal. JIT
+  user sign in with no Microsoft groups. A valid renewal token permits retry on
+  subsequent activity with backoff. JIT
   refuses that sign-in. Malformed claims and lists over 200 entries refuse every login. The broker
   does not call Microsoft Graph to expand them. Microsoft groups can contribute
   ordinary broker-group membership, but cannot grant the broker `admin` role.
+  Directory mode ignores token group fields entirely.
+- When enabling directory integration, existing sign-in grants can continue
+  until their original expiry or eight hours after the switch, whichever comes
+  first. Only Graph-confirmed membership can contribute to access keys. When
+  disabling it, key eligibility from Microsoft groups stops immediately and
+  remaining grants expire at the last Graph confirmation plus the membership TTL.
+  Restarting or toggling the switch cannot renew this evidence.
 
 The following values are derived and cannot be overridden:
 
@@ -3392,18 +3400,13 @@ and the name is neither reserved nor held by another principal. In `manual`
 an administrator sets the name, and it stays until an administrator changes
 it.
 
-The name is stored, never computed when it is used, and the Broker keeps it
-in step: when an account is created, when an administrator changes its
-email or its mode, when the person signs in while holding no name, and
-after startup and every reload for `from_email` accounts that hold none.
-That last step names the accounts that existed before `email_domains` was
-configured and the accounts of a domain added later; see the
+The Broker stores each assignment. Account creation, sign-in, linking,
+profile refresh, startup, reload and switching to `from_email` can fill a
+missing name. Each preserves an existing name and its allocation. Removing
+a domain prevents new assignments for the domain. The first holder keeps
+a name. A later account with the same candidate shows a conflict. To
+rename or release a name use an explicit manual assignment. See the
 [administrator guide](administrator-guide.md#how-people-get-their-usernames).
-Changing the email of a `from_email` account renames it. Removing a domain
-from `email_domains` takes no name away: it only stops new names being
-derived for that domain. The email is never used to find or merge accounts.
-The first holder keeps a name; a later account that would derive it gets
-none and shows the conflict.
 
 Both lists also apply to service accounts, whose username is their
 principal ID: a service account cannot be created, and a principal cannot

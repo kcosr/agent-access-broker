@@ -985,7 +985,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     ));
     assert!(matches!(
         store.resolve_browser_session(hasher, raw_session),
-        Err(ManagedStoreError::PrincipalDisabled)
+        Err(ManagedStoreError::BrokerTokenRevoked)
     ));
     assert!(!key_active());
     assert_eq!(identity()["reason"], "principal_disabled");
@@ -1023,7 +1023,10 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     );
     assert_eq!(identity()["active"], true);
     assert!(store.resolve_broker_token(hasher, &personal.token).is_ok());
-    assert!(store.resolve_browser_session(hasher, raw_session).is_ok());
+    assert!(matches!(
+        store.resolve_browser_session(hasher, raw_session),
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
     assert!(key_active());
     assert!(store.oidc_membership_renewal(&method).unwrap().is_none());
     let audit = || {
@@ -1043,20 +1046,17 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     queue(&f, 200, None, found.clone());
     pass(&f).await;
     assert_eq!(audit().len(), 2);
-    // A profile rename is one audited transaction. A later sign-in does not undo it.
+    // A profile update keeps the original allocation and its access key.
+    let allocation = store.principal_account_username(&id).unwrap().name;
     found["mail"] = json!("new@example.test");
     queue(&f, 200, None, found);
     pass(&f).await;
-    assert!(!key_active());
+    assert!(key_active());
     assert_eq!(
-        store
-            .principal_account_username(&id)
-            .unwrap()
-            .name
-            .unwrap()
-            .account_username,
-        "new"
+        store.principal_account_username(&id).unwrap().name,
+        allocation
     );
+    assert_eq!(audit().len(), 3);
     let requests = f.provider.state.lock().unwrap().graph_requests.len();
     let (_, login) = sign_in(
         &f,
@@ -1173,6 +1173,10 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
                 .unwrap(),
         )
     };
+    let cookie = session_cookie(&response).unwrap();
+    let raw_session = cookie.strip_prefix("aab_session=").unwrap();
+    let hasher = snap.runtime.broker_token_hasher().unwrap();
+    assert!(on.resolve_browser_session(hasher, raw_session).is_ok());
     // Admin disables both before the block and while already blocked.
     for before in [true, false] {
         if before {
@@ -1199,6 +1203,10 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
         assert_eq!(on.microsoft_blocked_at(&id).unwrap(), None);
         assert_eq!(on.principal(&id).unwrap().status, "disabled");
         on.set_principal_enabled(&id, true).unwrap();
+        assert!(matches!(
+            on.resolve_browser_session(hasher, raw_session),
+            Err(ManagedStoreError::BrokerTokenRevoked)
+        ));
     }
     queue(&f, 200, None, disabled);
     pass(&f).await;

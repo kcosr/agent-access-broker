@@ -194,31 +194,25 @@ configured. Its badge reads **Working**, **Awaiting confirmation**,
 **Reserved**, **Conflict** or **None**, as the Broker reports it.
 
 1. Open **Admin > Principals > the person > Overview** and find **Username**.
-2. **From email**, the default, shows the username the Broker gives for the
-   saved email, and why it gives none when it does not. The page never works
-   out a name for an email that has not been saved.
+2. **From email** shows the held username and uses the saved email only to
+   fill a missing name. Changing the mode alone preserves an assigned name.
 3. To choose a name instead, select **Set by hand**, type it, and choose
    **Save username**. Leave the field empty to take the name away.
-4. Read the confirmation: the change may change the username, and if it does,
-   the person's access keys stop working and their usage starts under the new
-   username. Choose **Save username** to continue.
+4. Before renaming or releasing a username, review how many keys will
+   stop working. Choose **Save username** to confirm.
 
 ![Username section of a person following their email](../images/portal/guide/admin-username-light.png)
 
 *Browser-only fixture. **History** shows when and how the name was set, its
 confirmation and the person's live access keys.*
 
-Saving an email for a person whose username follows it, while they hold a
-username or access keys, asks first in the same way, naming the current
-username and the number of access keys that would stop.
+![Review the keys affected by an explicit username change](../images/portal/guide/admin-username-rename-light.png)
 
-![Confirmation before saving a changed email](../images/portal/guide/admin-username-email-change-light.png)
+Saving a profile email can fill an unassigned username in **From email**
+mode. An existing name and its keys stay in place. To change that name,
+choose **Set by hand** and check the number of keys affected before saving.
 
-*Unsubmitted email change from a browser-only fixture.*
-
-Expected result: after either change, the section you saved in (**Username**
-for the name, **Profile** for the email) reports what the Broker did: the old
-and new username, or that it stayed, and how many access keys ended. A name on the operator's list of existing usernames shows **Awaiting
+A name on the operator's list of existing usernames shows **Awaiting
 confirmation** until you choose **Confirm**, after checking that the account is
 that person; equal spelling is not proof. **Conflict** names the account that
 already holds the name the email gives; it keeps the name, and this account has

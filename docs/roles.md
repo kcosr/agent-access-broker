@@ -79,7 +79,7 @@ Groups accept the three modes without `inherit`. Within each context, only group
 that list that context contribute. Their modes combine as Disabled < Read-only <
 Write-capable; Disabled does not veto another group's permission. An explicit
 account setting replaces group permission completely, including outside its
-selected contexts. With directory integration off, group overage at sign-in clears Microsoft-derived
+selected contexts. With directory integration off, group overage at sign-in or renewal clears Microsoft-derived
 membership and expired evidence grants nothing. With it on, directory refreshes
 decide membership. Disabled groups grant nothing in either mode. Under TOML
 identity authority, managed groups contribute nothing and `inherit` resolves to

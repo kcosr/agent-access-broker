@@ -104,8 +104,8 @@ policy. These tests use synthetic Jira responses.
 Username and access-key tests run against the managed store alone
 (`managed_store::account_usernames::tests`, `managed_store::access_keys::tests`).
 They cover migration `040_access_keys` from the previous schema; the two
-modes of a person's name: a name derived at account creation, renamed by an
-email change, kept or derived by a change of mode, and set or taken away by
+modes of a person's name: a name derived at account creation, preserved through
+email edits and mode switches, and set or taken away by
 hand; a sign-in, local or Microsoft, naming a person who follows their email
 and holds no name
 (`managed_store::tests::microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name`);
@@ -224,8 +224,7 @@ The management routes for usernames and access keys are covered by host
 successful result checked against the result schema the catalog publishes
 for its operation. The cases cover an administrator viewing a person's
 name, setting its mode, setting it by hand and taking it away, with each
-typed refusal and audit target; an email change renaming a person and
-ending their tokens, with the conflict shown when the new name is held; the
+typed refusal and audit target; a profile change preserving an assignment and its keys, including a conflicting email candidate; the
 fill after a reload naming existing accounts two at a time through its
 audit records, a failed fill audited without stopping the Broker, and a
 removed domain taking no name away; confirmation of one account; a person's
@@ -267,7 +266,7 @@ that a group held only by Microsoft group evidence is neither returned by a
 resolution nor counted for access. `crates/agent-access/tests/access_key_admin.rs`
 runs the real `agent-access` binary against an isolated Broker: existing
 accounts named after startup, confirmation, a name set by hand and taken
-away, the two modes, a rename by an email change, the access flags, a
+away, the two modes, a stable assignment after an email change, the access flags, a
 service account's token from issue through resolution to revocation, and a
 token issued for a person.
 
@@ -1592,9 +1591,8 @@ Broker tests use a local fake Microsoft provider with real discovery, token,
 JWKS, RSA signature, nonce, and PKCE processing. They cover the browser start
 and callback happy path; state, binding-cookie, replay, signature, duplicate
 claim, and malformed claim failures; group overage versus complete empty groups;
-admission of linked and pending accounts on overage, retirement of in-flight
-renewal, and refusal to create an unprepared account without a list;
-profile email changes, username reallocation, login audit and the caller's key notice;
+admission of linked and pending accounts on overage, rejection of stale renewal results, and refusal to create an unprepared account without a list;
+profile email changes, stable username allocations, login audit and the caller's key notice;
 unknown-key refresh; and provider-scoped discovery, token, and JWKS outages.
 Management tests cover the mapping and direct-link routes, authorization, CSRF,
 auditing, runtime catalog/OpenAPI/send parity, and membership provenance.

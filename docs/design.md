@@ -1337,7 +1337,9 @@ With [membership renewal](#microsoft-membership-renewal) enabled, a refreshed ID
 token can replace it too, and both writers order their evidence by Microsoft's
 `iat`.
 Overage admits an existing or email-prepared principal with no Microsoft groups
-and retires renewal, including any pending attempt. Malformed group claims deny login. A just-in-time principal is created only when at least one claimed
+and allows retry with a usable renewal token. With directory integration off,
+malformed group claims deny login. With it on, the Broker ignores token
+groups, including malformed lists and overage markers. A just-in-time principal is created only when at least one claimed
 group maps to an active managed group.
 Existing explicitly linked principals may sign in with no mapped groups and keep
 any independent local membership. Microsoft group mappings never assign the
@@ -1393,8 +1395,8 @@ audit failure does not undo or report failure for a committed group mutation.
 The directory integration reads existing Microsoft accounts at startup and
 once per configured interval. A generation-fenced transaction rechecks the tenant,
 object ID, method ID and creation time before applying each response. The refresh
-writes the profile, any email-derived username change, and the Microsoft block
-together. Only a definitive user-by-ID 404 or a complete user reporting disabled
+writes the profile, any first username assignment, and the Microsoft block
+together. A new block revokes browser sessions even for a locally disabled user. Only a definitive user-by-ID 404 or a complete user reporting disabled
 can block. Only an enabled read by ID can lift a block. A token failure stops
 new lookups while the worker still applies completed results. The worker audits each change as
 `microsoft_directory.account_updated`. A verified administrator add or link applies the same directory profile and membership rules in the transaction that attaches the method.
@@ -1439,7 +1441,8 @@ on-demand renewal of Microsoft group evidence. Sign-in then also requests
 `oidc_membership_renewals` record: the returned refresh token together with the
 sign-in ID token's `sub`, exact `aud`, `azp`, `auth_time` and the SHA-256 of the
 flow's nonce, AES-256-GCM encrypted, or an ended `not_issued` record when no
-usable token came back. Requests then renew that evidence during identity
+usable token came back. On overage the same login can retain a usable earlier
+credential with its original validation context. Requests then renew that evidence during identity
 admission; nothing runs on a timer, so an idle person is never renewed. The
 [operator guide](operator-guide.md#microsoft-membership-renewal) describes the
 operational behavior and outcomes, and [the
@@ -1894,14 +1897,10 @@ that resolve their keys; a service account is known by its principal ID.
 One primary key in `account_usernames` holds both, so a person's name never
 equals a service account's ID in either order of creation, and triggers
 keep the service-account rows. A person's name is decided in one of two
-modes on the account: `from_email`, the default, is the lower-cased local
-part of the profile email while the email's domain is listed in
-`[usernames]`; `manual` is what an administrator set. The name is stored,
-never computed at lookup, and the store keeps it in step in the transaction
-that changes an input: account creation, an email change by an administrator, by Microsoft sign-in while directory integration is off, or by the directory refresh while it is on,
-an administrator change of mode, a sign-in of a person who holds none, and a bounded fill
-after startup and reload that names the accounts a newly listed domain
-covers. The fill runs in its own owner, one bounded batch per transaction
+modes on the account. In `from_email`, the default, a listed email domain
+can supply a missing name. In `manual`, an administrator assigns or
+withholds it. Profile changes, linking, sign-in, changing modes and the
+startup or reload fill all preserve an existing allocation. The fill runs in its own owner, one bounded batch per transaction
 under the reload fence. The first holder keeps a name: a later account
 whose email gives it gets none and shows the conflict. Reserved names and
 names on the operator's list of IDs already in use, which need an

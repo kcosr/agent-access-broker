@@ -1372,8 +1372,9 @@ an instruction source. See [Gmail boundaries](providers-gmail.md).
 ## Microsoft directory account blocks
 
 The directory worker treats an authoritative disabled or missing Microsoft
-user as a local disable, including for the last administrator. Personal sessions,
-tokens and access keys are checked against account status at use. Only a positive
+user as a local disable, including for the last administrator. The first block
+revokes browser sessions even if the account was already disabled locally.
+Otherwise valid personal tokens and keys can resume when the account recovers. Only a positive
 user-by-ID read lifts the directory block. Independent administrator disables remain
 in force. Application-held Broker tokens, OAuth connections and the membership
 renewal token ended by disablement stay ended.

@@ -261,7 +261,7 @@ fn account_creation_names_a_person_from_the_lower_cased_local_part_of_their_emai
 }
 
 #[test]
-fn the_name_of_a_person_who_follows_their_email_follows_an_email_change() {
+fn profile_edits_and_upserts_keep_existing_username_allocations() {
     let (_temp, store) = fixture();
     store.configure_account_usernames(AccountUsernamePolicy::for_test(
         &["example.com", "example.net"],
@@ -272,93 +272,38 @@ fn the_name_of_a_person_who_follows_their_email_follows_an_email_change() {
         .derived_account_username
         .unwrap();
 
-    // A new address renames: the old name is released and the new one
-    // allocated in the same change, under a new incarnation.
-    let renamed = patch_email(&store, "usr-1", Some("Alicia@example.com")).unwrap();
-    assert!(renamed.changed() && renamed.renamed());
-    assert_eq!(renamed.before, Some(first.clone()));
-    let alicia = renamed.after.clone().unwrap();
-    assert_eq!(alicia.account_username, "alicia");
-    assert_eq!(alicia.origin, AccountUsernameOrigin::Derived);
-    assert_eq!(alicia.assigned_by, "admin");
-    assert_ne!(alicia.incarnation, first.incarnation);
-    assert_eq!(renamed.view.name, Some(alicia.clone()));
+    let second = create(&store, "usr-2", "user", Some("alicia@example.com"))
+        .derived_account_username
+        .unwrap();
     assert_eq!(
-        renamed.audit_details()["before"]["accountUsername"],
-        serde_json::json!("alice")
-    );
-    assert_eq!(
-        renamed.audit_details()["after"]["accountUsername"],
-        serde_json::json!("alicia")
-    );
-    // The released name is free for the next account.
-    assert_eq!(
-        create(&store, "usr-2", "user", Some("alice@example.com"))
-            .derived_account_username
-            .unwrap()
-            .account_username,
-        "alice"
-    );
-
-    // The same address again, and an address that derives the same name,
-    // change nothing: the allocation and its incarnation stay.
-    assert_eq!(
-        patch_email(&store, "usr-1", Some("Alicia@example.com")),
+        patch_email(&store, "usr-1", Some("alice@example.com")),
         None
     );
-    let same = patch_email(&store, "usr-1", Some("alicia@example.net")).unwrap();
-    assert!(!same.changed() && !same.renamed());
-    assert_eq!(same.after, Some(alicia.clone()));
-    assert_eq!(same.ended_keys, 0);
-
-    // An address that derives a name someone else holds leaves the person
-    // without one, in conflict; the holder keeps theirs.
-    let conflict = patch_email(&store, "usr-1", Some("alice@example.net")).unwrap();
-    assert_eq!(conflict.before, Some(alicia));
-    assert_eq!(conflict.after, None);
-    assert_eq!(
-        status(&store, "usr-1"),
-        (
-            Some(AccountUsernameMode::FromEmail),
-            PrincipalAccountUsernameState::Conflict,
-            Some(AccountUsernameReason::NameTaken)
-        )
-    );
-    assert_eq!(
-        store.principal_account_username("usr-1").unwrap().conflict,
-        Some(AccountUsernameConflict {
-            account_username: "alice".into(),
-            held_by: "usr-2".into()
-        })
-    );
-    assert_eq!(name(&store, "usr-2").unwrap().account_username, "alice");
-
-    // An address that derives nothing leaves the person without a name.
-    for (email, reason) in [
-        (
-            Some("alicia@example.org"),
-            AccountUsernameReason::DomainNotListed,
-        ),
-        (None, AccountUsernameReason::NoEmail),
-        (
-            Some("root@example.com"),
-            AccountUsernameReason::NameReserved,
-        ),
+    for email in [
+        Some("ALICE@example.net"),
+        Some("amy@example.com"),
+        Some("alicia@example.net"),
+        Some("alicia@example.org"),
+        None,
+        Some("root@example.com"),
     ] {
-        patch_email(&store, "usr-1", Some("alicia@example.com")).unwrap();
-        assert!(name(&store, "usr-1").is_some());
-        let released = patch_email(&store, "usr-1", email).unwrap();
-        assert!(released.renamed());
-        assert_eq!(released.after, None);
-        assert_eq!(
-            status(&store, "usr-1"),
-            (
-                Some(AccountUsernameMode::FromEmail),
-                PrincipalAccountUsernameState::None,
-                Some(reason)
-            )
-        );
+        let kept = patch_email(&store, "usr-1", email).unwrap();
+        assert!(!kept.changed() && !kept.renamed());
+        assert_eq!(kept.before.as_ref(), Some(&first));
+        assert_eq!(kept.after.as_ref(), Some(&first));
+        assert_eq!(kept.view.name.as_ref(), Some(&first));
+        assert_eq!(kept.ended_keys, 0);
+        assert_eq!(name(&store, "usr-2").as_ref(), Some(&second));
     }
+    // A second account can use the old address only as a profile field.
+    create(&store, "usr-3", "user", None);
+    let conflict = patch_email(&store, "usr-3", Some("alice@example.net")).unwrap();
+    assert_eq!(conflict.view.state, PrincipalAccountUsernameState::Conflict);
+    assert_eq!(conflict.view.conflict.unwrap().held_by, "usr-1");
+    let filled = patch_email(&store, "usr-3", Some("amy@example.com")).unwrap();
+    assert!(filled.renamed());
+    assert_eq!(filled.before, None);
+    assert_eq!(filled.after.unwrap().account_username, "amy");
 
     // A change of another profile field renames nobody.
     patch_email(&store, "usr-1", Some("alicia@example.com")).unwrap();
@@ -421,7 +366,7 @@ fn the_name_of_a_person_who_follows_their_email_follows_an_email_change() {
             &test_execution_contexts(),
         )
         .unwrap();
-    assert_eq!(name(&store, "usr-1").unwrap().account_username, "amy");
+    assert_eq!(name(&store, "usr-1"), Some(first));
 }
 
 /// What following the email gives `id` for the email saved on the account.
@@ -457,8 +402,7 @@ fn an_account_s_view_says_what_its_saved_email_gives_whatever_its_mode() {
     assert_eq!(from_email(&store, "usr-1"), gives("alice"));
     assert_eq!(name(&store, "usr-1").unwrap().account_username, "alice");
 
-    // A person whose name is set by hand: what switching would give, which
-    // is then what switching gives.
+    // The candidate stays separate from a manual allocation, even after a mode change.
     store
         .set_account_username("usr-1", "a.example", "admin")
         .unwrap()
@@ -466,7 +410,9 @@ fn an_account_s_view_says_what_its_saved_email_gives_whatever_its_mode() {
     assert_eq!(name(&store, "usr-1").unwrap().account_username, "a.example");
     assert_eq!(from_email(&store, "usr-1"), gives("alice"));
     let switched = setting(&store, "usr-1", AccountUsernameSetting::FromEmail);
-    assert_eq!(switched.after.unwrap().account_username, "alice");
+    assert_eq!(switched.before, switched.after);
+    assert_eq!(switched.after.unwrap().account_username, "a.example");
+    assert_eq!(from_email(&store, "usr-1"), gives("alice"));
 
     // Each reason the saved email gives none, for a person in either mode.
     for (id, email, reason) in [
@@ -501,10 +447,10 @@ fn an_account_s_view_says_what_its_saved_email_gives_whatever_its_mode() {
 
     // A name someone else holds is not given, and the view says who holds
     // it: a person, or the service account whose ID it is.
-    create(&store, "usr-2", "user", Some("alice@example.com"));
+    create(&store, "usr-2", "user", Some("a.example@example.com"));
     create(&store, "robot", "service_account", None);
     create(&store, "usr-3", "user", Some("robot@example.com"));
-    for (id, taken, held_by) in [("usr-2", "alice", "usr-1"), ("usr-3", "robot", "robot")] {
+    for (id, taken, held_by) in [("usr-2", "a.example", "usr-1"), ("usr-3", "robot", "robot")] {
         let expected = AccountUsernameFromEmail {
             account_username: None,
             reason: Some(AccountUsernameReason::NameTaken),
@@ -538,7 +484,7 @@ fn an_account_s_view_says_what_its_saved_email_gives_whatever_its_mode() {
         from_email(&store, "usr-1"),
         gives_none(AccountUsernameReason::DomainNotListed)
     );
-    assert_eq!(name(&store, "usr-1").unwrap().account_username, "alice");
+    assert_eq!(name(&store, "usr-1").unwrap().account_username, "a.example");
 
     // A service account's name is its ID: no email gives it one.
     assert_eq!(
@@ -713,14 +659,12 @@ fn switching_modes_keeps_the_name_or_derives_it_and_a_manual_name_stays() {
     // Asking again changes nothing.
     assert!(!setting(&store, "usr-1", AccountUsernameSetting::Manual).changed());
 
-    // Back to the email: it derives at once. The name it derives is the
-    // one held, so the allocation stays.
+    // Returning to automatic assignment preserves the allocation.
     let followed = setting(&store, "usr-1", AccountUsernameSetting::FromEmail);
     assert!(followed.changed() && !followed.renamed());
     assert_eq!(followed.after, Some(derived.clone()));
 
-    // A name set by hand is another allocation, and switching to the email
-    // replaces it with the derived one at once.
+    // A manually assigned name keeps its incarnation when switching modes.
     let typed = setting(
         &store,
         "usr-1",
@@ -731,30 +675,20 @@ fn switching_modes_keeps_the_name_or_derives_it_and_a_manual_name_stays() {
     assert_eq!(typed.origin, AccountUsernameOrigin::Administrator);
     assert_ne!(typed.incarnation, derived.incarnation);
     let followed = setting(&store, "usr-1", AccountUsernameSetting::FromEmail);
-    assert!(followed.renamed());
+    assert!(followed.changed() && !followed.renamed());
     assert_eq!(followed.before, Some(typed.clone()));
-    let again = followed.after.unwrap();
-    assert_eq!(again.account_username, "bob");
-    assert_eq!(again.origin, AccountUsernameOrigin::Derived);
-    assert_ne!(again.incarnation, derived.incarnation);
-    assert_ne!(again.incarnation, typed.incarnation);
+    assert_eq!(followed.after, Some(typed));
+    assert_eq!(followed.ended_keys, 0);
 
-    // Following an email that derives nothing leaves no name.
+    // The same holds for an address outside the configured domains.
     create(&store, "usr-2", "user", Some("gail@example.org"));
     store
         .set_account_username("usr-2", "gail", "admin")
         .unwrap()
         .unwrap();
     let followed = setting(&store, "usr-2", AccountUsernameSetting::FromEmail);
-    assert_eq!(followed.after, None);
-    assert_eq!(
-        status(&store, "usr-2"),
-        (
-            Some(AccountUsernameMode::FromEmail),
-            PrincipalAccountUsernameState::None,
-            Some(AccountUsernameReason::DomainNotListed)
-        )
-    );
+    assert_eq!(followed.before, followed.after);
+    assert_eq!(followed.after.unwrap().account_username, "gail");
     // No value in manual mode is no name.
     let none = clear(&store, "usr-1");
     assert!(none.renamed());
@@ -815,21 +749,18 @@ fn asking_for_the_mode_a_person_already_follows_takes_no_name_away() {
         )
     );
 
-    // Only a transition to following the email derives at once, and under
-    // these settings the email derives nothing.
+    // Switching modes preserves the old allocation even after delisting.
     let manual = setting(&store, "usr-1", AccountUsernameSetting::Manual);
     assert_eq!(manual.after, Some(derived.clone()));
     let followed = setting(&store, "usr-1", AccountUsernameSetting::FromEmail);
-    assert!(followed.renamed());
+    assert!(!followed.renamed());
     assert_eq!(followed.before, Some(derived.clone()));
-    assert_eq!(followed.after, None);
+    assert_eq!(followed.after, Some(derived.clone()));
+    clear(&store, "usr-1");
+    let empty = setting(&store, "usr-1", AccountUsernameSetting::FromEmail);
     assert_eq!(
-        status(&store, "usr-1"),
-        (
-            Some(AccountUsernameMode::FromEmail),
-            PrincipalAccountUsernameState::None,
-            Some(AccountUsernameReason::DomainNotListed)
-        )
+        empty.view.reason,
+        Some(AccountUsernameReason::DomainNotListed)
     );
 
     // The same request for a person who holds no name fills in what their
@@ -849,7 +780,7 @@ fn asking_for_the_mode_a_person_already_follows_takes_no_name_away() {
     assert_ne!(filled.incarnation, derived.incarnation);
     // It never replaces a name: a name another account took meanwhile is
     // the holder's, and a held name that the email no longer derives stays.
-    create(&store, "usr-2", "user", Some("zed@example.com"));
+    create(&store, "usr-2", "user", None);
     store.configure_account_usernames(delisted());
     patch_email(&store, "usr-2", Some("bob@example.net"));
     assert_eq!(name(&store, "usr-2"), None);
@@ -1645,6 +1576,7 @@ fn migration_names_existing_service_accounts_and_people_are_named_afterwards() {
     assert_eq!(fill.assigned[0].account_username, "alice");
     assert_eq!(fill.assigned[0].assigned_by, "system:startup");
     assert_eq!(name(&current, "usr-1"), Some(fill.assigned[0].clone()));
+    patch_email(&current, "usr-1", Some("updated@example.com")).unwrap();
     current.check_ready(None).unwrap();
     drop(current);
 
@@ -1666,6 +1598,15 @@ fn migration_names_existing_service_accounts_and_people_are_named_afterwards() {
     assert!(!reopened.migration_applied_this_open(MANAGED_STORE_ACCESS_KEYS_VERSION));
     assert_eq!(ledger(&path), after);
     assert_eq!(name(&reopened, "robot"), Some(robot));
+    reopened.configure_account_usernames(policy());
+    assert!(
+        reopened
+            .fill_missing_account_usernames(None, 10, "system:startup")
+            .unwrap()
+            .assigned
+            .is_empty()
+    );
+    assert_eq!(name(&reopened, "usr-1"), Some(fill.assigned[0].clone()));
 }
 
 /// Accounts created while no domain is listed, so that none is named: the

@@ -2171,7 +2171,8 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         false
     );
     assert_eq!(state().groups_received, Some(false));
-    assert!(state().renewal.is_none());
+    assert_eq!(state().valid_until, None);
+    assert!(state().renewal.is_some());
     assert_eq!(
         login_success_audit(&fixture, "oidc-overage")["membershipEvidence"],
         "groups_not_received"

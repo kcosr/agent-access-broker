@@ -724,7 +724,7 @@ async fn an_administrator_sets_how_a_person_s_name_is_decided_and_the_name_itsel
 }
 
 #[tokio::test]
-async fn changing_the_email_of_a_person_who_follows_it_renames_them_and_ends_their_tokens() {
+async fn email_edits_can_name_an_unnamed_person_but_only_explicit_actions_end_keys() {
     let m = management().await;
     let alice = "/v1/admin/principals/alice";
     let patch = async |request_id: &str, body: Value| {
@@ -798,9 +798,25 @@ async fn changing_the_email_of_a_person_who_follows_it_renames_them_and_ends_the
     }
     assert_eq!(m.resolve("resolve-unchanged", &token).await["active"], true);
 
-    // A new email renames her: the old name is released, the new one
-    // allocated, and her token stops working.
-    let renamed = patch("email-changed", json!({"email": "alicia@example.com"})).await;
+    for (id, email) in [
+        ("email-changed", json!("alicia@example.com")),
+        ("email-removed", Value::Null),
+    ] {
+        let kept = patch(id, json!({"email":email})).await;
+        let change = &kept["accountUsernameChange"];
+        assert_eq!(change["before"], change["after"]);
+        assert_eq!(change["after"]["incarnation"], first);
+        assert_eq!(change["renamed"], false);
+        assert_eq!(change["endedKeys"], 0);
+        assert!(m.completion("admin.principals.patch", id)["accountUsername"].is_null());
+        assert_eq!(
+            m.resolve(&format!("resolve-{id}"), &token).await["active"],
+            true
+        );
+    }
+
+    // Only an explicit rename ends the existing key.
+    let renamed = m.set_name("alice", "alicia", "rename").await;
     assert_eq!(
         renamed["accountUsernameChange"]["before"]["accountUsername"],
         "alice"
@@ -815,16 +831,10 @@ async fn changing_the_email_of_a_person_who_follows_it_renames_them_and_ends_the
     );
     assert_eq!(renamed["accountUsernameChange"]["endedKeys"], 1);
     assert_eq!(renamed["accountUsernameChange"]["renamed"], true);
-    let completion = m.completion("admin.principals.patch", "email-changed");
-    assert_eq!(
-        completion["accountUsername"]["before"]["accountUsername"],
-        "alice"
-    );
-    assert_eq!(
-        completion["accountUsername"]["after"]["accountUsername"],
-        "alicia"
-    );
-    assert_eq!(completion["accountUsername"]["endedKeys"], 1);
+    let completion = m.completion("admin.principals.account_username.set", "rename");
+    assert_eq!(completion["before"]["accountUsername"], "alice");
+    assert_eq!(completion["after"]["accountUsername"], "alicia");
+    assert_eq!(completion["endedKeys"], 1);
     assert_eq!(
         m.resolve("resolve-renamed", &token).await,
         json!({
@@ -854,16 +864,24 @@ async fn changing_the_email_of_a_person_who_follows_it_renames_them_and_ends_the
         "alice"
     );
 
-    // An email that derives a name someone holds leaves her without one,
-    // and the conflict is shown on her account: nobody is displaced.
+    // Explicitly release the name and restore automatic assignment.
+    // When the candidate is taken, no other account is displaced.
+    for (id, body) in [
+        ("clear", json!({"mode":"manual","accountUsername":null})),
+        ("automatic", json!({"mode":"from_email"})),
+    ] {
+        m.admin_ok(
+            Method::PUT,
+            "/v1/admin/principals/alice/account-username",
+            id,
+            Some(body),
+        )
+        .await;
+    }
     let conflict = patch("email-conflict", json!({"email": "ALICE@example.com"})).await;
-    assert_eq!(
-        conflict["accountUsernameChange"]["before"]["accountUsername"],
-        "alicia"
-    );
+    assert!(conflict["accountUsernameChange"]["before"].is_null());
     assert!(conflict["accountUsernameChange"]["after"].is_null());
-    // The response says why she has none now, and who holds the name.
-    assert_eq!(conflict["accountUsernameChange"]["renamed"], true);
+    assert_eq!(conflict["accountUsernameChange"]["renamed"], false);
     assert_eq!(conflict["accountUsernameChange"]["reason"], "name_taken");
     assert_eq!(
         conflict["accountUsernameChange"]["conflict"],
@@ -925,7 +943,7 @@ async fn changing_the_email_of_a_person_who_follows_it_renames_them_and_ends_the
     }
 
     // A person whose name is set by hand keeps it whatever their email:
-    // the response says so, and what the new email would give on switching.
+    // the response reports the candidate separately from the held name.
     let manual = m.set_name("alice", "a.manual", "manual").await;
     let unchanged = patch("email-manual", json!({"email": "amy@example.com"})).await;
     assert_eq!(
@@ -983,7 +1001,7 @@ async fn reloadable(configure_names: impl FnOnce(&mut BrokerConfig)) -> (Managem
 }
 
 #[tokio::test]
-async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_email_gives() {
+async fn email_and_mode_changes_preserve_keys_until_explicit_rename_or_release() {
     // Two listed domains, so that one local part is the same username under
     // either.
     let (m, _config) = reloadable(|config| {
@@ -1049,13 +1067,13 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
     let (first, first_id, minted_under) = issue("issue-first").await;
     assert_eq!(minted_under, first_incarnation);
 
-    // An edit that gives the same username keeps the username, its
-    // incarnation and the keys: a change of letter case only, and a move to
-    // another listed domain with the same local part.
+    // Changes of case, local part and domain all keep the allocation.
     for (request_id, email) in [
         ("email-case-only", "ALICE@Example.COM"),
         ("email-other-domain", "alice@example.net"),
         ("email-other-domain-case", "Alice@EXAMPLE.net"),
+        ("email-different", "alicia@example.net"),
+        ("email-unlisted", "alicia@contractor.example"),
     ] {
         let change = patch(request_id, email).await;
         assert_eq!(
@@ -1092,8 +1110,9 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
         assert_eq!(view["name"]["incarnation"], first_incarnation);
     }
 
-    // An edit that gives a different username ends the keys.
-    let change = patch("email-different", "alicia@example.net").await;
+    // An explicit rename ends the key.
+    let renamed = m.set_name("alice", "alicia", "rename").await;
+    let change = &renamed["accountUsernameChange"];
     assert_eq!(
         (&change["renamed"], &change["endedKeys"]),
         (&json!(true), &json!(1)),
@@ -1118,8 +1137,32 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
         "alicia"
     );
 
-    // An edit that gives no username ends them too.
-    let change = patch("email-none", "alicia@contractor.example").await;
+    // Returning to automatic assignment keeps a manual name, too.
+    let automatic = m
+        .admin_ok(
+            Method::PUT,
+            alice_name,
+            "automatic",
+            Some(json!({"mode":"from_email"})),
+        )
+        .await;
+    assert_eq!(automatic["name"]["incarnation"], second_incarnation);
+    assert_eq!(automatic["liveKeys"], 1);
+    assert_eq!(
+        m.resolve("resolve-automatic", &second).await["active"],
+        true
+    );
+
+    // Explicitly releasing the name ends the key.
+    let released = m
+        .admin_ok(
+            Method::PUT,
+            alice_name,
+            "release-second",
+            Some(json!({"mode":"manual", "accountUsername":null})),
+        )
+        .await;
+    let change = &released["accountUsernameChange"];
     assert_eq!(
         (
             &change["renamed"],
@@ -1127,12 +1170,7 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
             &change["after"],
             &change["reason"]
         ),
-        (
-            &json!(true),
-            &json!(1),
-            &Value::Null,
-            &json!("domain_not_listed")
-        ),
+        (&json!(true), &json!(1), &Value::Null, &json!("not_set")),
         "{change}"
     );
     inactive(
@@ -1146,6 +1184,13 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
 
     // A released username taken again has a new incarnation: the key that
     // was minted under the same name before does not come back.
+    m.admin_ok(
+        Method::PUT,
+        alice_name,
+        "auto-again",
+        Some(json!({"mode":"from_email"})),
+    )
+    .await;
     let change = patch("email-again", "alice@example.com").await;
     assert_eq!(change["after"]["accountUsername"], "alice");
     let third_incarnation = change["after"]["incarnation"].clone();
@@ -1193,7 +1238,7 @@ async fn an_email_edit_keeps_or_ends_a_person_s_keys_by_the_username_the_new_ema
     let resolved = m.resolve("resolve-after-manual", &third).await;
     assert_eq!(resolved["active"], true);
     assert_eq!(resolved["usernameIncarnation"], third_incarnation);
-    // Set by hand, the username no longer follows the email either.
+    // Email edits leave manually assigned names unchanged, too.
     let change = patch("email-while-manual", "amy@example.com").await;
     assert_eq!(
         (&change["renamed"], &change["endedKeys"]),

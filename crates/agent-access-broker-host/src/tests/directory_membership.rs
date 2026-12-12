@@ -476,8 +476,8 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
         .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
     let mut config = f.config.clone();
     config.browser_auth.oidc.microsoft.directory_enabled = true;
-    tokio::time::pause();
     f.broker.reload_config(&config).await;
+    tokio::time::pause();
     wait_for_directory_pass(&f).await;
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 1);
     assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
@@ -580,8 +580,8 @@ async fn microsoft_directory_worker_checks_accounts_when_all_mappings_are_refuse
     }
     let mut config = f.config.clone();
     config.browser_auth.oidc.microsoft.directory_enabled = true;
-    tokio::time::pause();
     f.broker.reload_config(&config).await;
+    tokio::time::pause();
     wait_for_directory_pass(&f).await;
     assert_eq!(f.store.principal("disable").unwrap().status, "active");
     assert!(f.store.microsoft_blocked_at("restore").unwrap().is_some());
@@ -677,8 +677,8 @@ async fn microsoft_directory_worker_bounds_graph_refusals_and_retries_in_five_mi
     }
     let mut config = f.config.clone();
     config.browser_auth.oidc.microsoft.directory_enabled = true;
-    tokio::time::pause();
     f.broker.reload_config(&config).await;
+    tokio::time::pause();
     wait_for_directory_pass(&f).await;
     let principals = f.store.list_principals().unwrap();
     let mut expected = mappings;
@@ -2202,7 +2202,15 @@ async fn microsoft_directory_mapping_move_is_atomic_and_removal_withdraws_keys()
     assert!(!active());
     assert_eq!(identity()["groups"], json!([]));
     store.apply_directory_switch().unwrap();
+    assert!(!active());
+    assert_eq!(identity()["groups"], json!([]));
+    // The same list, newly confirmed, must restore key eligibility.
+    f.clock.advance_seconds(1);
+    list(&f, &ids[0], vec![user()]);
+    list(&f, &ids[1], vec![]);
+    pass(&f).await;
     assert!(active());
+    assert_eq!(identity()["groups"], json!([TEAM]));
     // The cap applies to the union even when neither source alone exceeds it.
     for i in 0..64 {
         let local = format!("local-{i}");
@@ -2640,10 +2648,26 @@ async fn microsoft_directory_pending_completion_uses_token_email_to_match_and_gr
         temp_path("directory-pending.audit"),
         |config| {
             config.browser_auth.oidc.microsoft.jit_provisioning = false;
+            config.usernames.email_domains = vec!["example.test".into()];
         },
     )
     .await;
     token(&f, "pending", PrincipalRole::User);
+    f.store
+        .patch_principal(agent_access_core::PrincipalPatchRequest {
+            principal_id: "pending".into(),
+            email: Some(Some("original@example.test".into())),
+            display_name: None,
+            status: None,
+        })
+        .unwrap();
+    let original = f
+        .store
+        .principal_account_username("pending")
+        .unwrap()
+        .name
+        .unwrap();
+    assert_eq!(original.account_username, "original");
     f.store
         .create_microsoft_enrollment(agent_access_core::MicrosoftEnrollmentCreateRequest {
             principal_id: "pending".into(),
@@ -2692,6 +2716,10 @@ async fn microsoft_directory_pending_completion_uses_token_email_to_match_and_gr
     let person = f.store.principal("pending").unwrap();
     assert_eq!(person.display_name.as_deref(), Some("Directory Person"));
     assert_eq!(person.email.as_deref(), Some("person@example.test"));
+    assert_eq!(
+        f.store.principal_account_username("pending").unwrap().name,
+        Some(original)
+    );
     // The mapping has never refreshed successfully, so the person read cannot grant it.
     assert!(evidence(&f, "pending").is_empty());
 }
@@ -2963,21 +2991,18 @@ async fn microsoft_directory_add_and_link_verify_before_writing_and_report_the_o
         f.store.principal("target").unwrap().email.as_deref(),
         Some("linked@example.test")
     );
-    assert!(!key_active());
+    assert!(key_active());
     let records = audit(&body);
     assert_eq!(records.len(), 2);
     let completion = &records[1]["providerAudit"]["management"]["target"];
     assert_eq!(completion["userObjectId"], CLIENT_ID);
     assert_eq!(completion["blocked"], false);
-    assert_eq!(body["result"]["accountUsernameChange"]["renamed"], true);
-    for change in [
-        &body["result"]["accountUsernameChange"],
-        &completion["accountUsernameChange"],
-    ] {
-        assert_eq!(change["before"]["accountUsername"], "original");
-        assert_eq!(change["after"]["accountUsername"], "linked");
-        assert_eq!(change["endedKeys"], 1);
-    }
+    let change = &body["result"]["accountUsernameChange"];
+    assert_eq!(change["renamed"], false);
+    assert_eq!(change["before"]["accountUsername"], "original");
+    assert_eq!(change["before"], change["after"]);
+    assert_eq!(change["endedKeys"], 0);
+    assert!(completion["accountUsernameChange"].is_null());
     let original = f.store.list_login_methods("target").unwrap().remove(0);
     let before = saved_rows(&f);
     let requests = f.provider.state.lock().unwrap().graph_requests.len();
@@ -3245,7 +3270,7 @@ async fn microsoft_directory_admin_person_read_times_out_without_a_write_and_rec
 }
 
 #[tokio::test]
-async fn directory_existing_sign_in_ignores_expired_evidence_but_rejects_malformed_claims() {
+async fn directory_existing_sign_in_ignores_expired_evidence_and_malformed_token_groups() {
     let f = oidc_browser_fixture(false).await;
     link_test_account(&f, "existing", USER_OBJECT_ID);
     enable_directory_with_mappings(&f);
@@ -3254,12 +3279,8 @@ async fn directory_existing_sign_in_ignores_expired_evidence_but_rejects_malform
     let (_, accepted) = sign_in(&f, None, claims.clone(), "expired-evidence").await;
     assert_signed_in(&accepted);
     claims.groups = FakeGroupClaims::Malformed;
-    let (_, refused) = sign_in(&f, None, claims, "malformed-directory-claims").await;
-    assert_callback_error(
-        &refused,
-        "oidc_group_claims_incomplete",
-        "malformed-directory-claims",
-    );
+    let (_, accepted) = sign_in(&f, None, claims, "malformed-directory-claims").await;
+    assert_signed_in(&accepted);
     assert!(f.provider.state.lock().unwrap().graph_requests.is_empty());
 }
 

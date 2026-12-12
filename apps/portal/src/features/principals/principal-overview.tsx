@@ -9,7 +9,7 @@ import { useModal } from "../../app/modal";
 import type { AccessKeyType, PrincipalAccessKeyTypes, PrincipalRecord, PrincipalRole } from "../../types";
 import { AccountUsernameSection, UsernameChangeNotice, type UsernameNotice } from "./account-username";
 import { PrincipalAccessKeyTypeTable } from "./access-key-type-settings";
-import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary, usernameChangeWarning, usernameSectionShown } from "../../lib/access-keys";
+import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, usernameChangeSummary, usernameSectionShown } from "../../lib/access-keys";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { useAccessDraft } from "./use-access-draft";
 import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
@@ -17,8 +17,8 @@ import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from 
 import { localSignInExplanation, LOCAL_SIGN_IN_ACKNOWLEDGMENT } from "./sign-in-methods";
 import { useEffect, useState } from "react";
 import type { LoginMethodRecord, PrincipalDetail } from "../../types";
-import { errorMessage, identityDisplayName, microsoftLoginControl } from "../../lib/helpers";
-import { groupsNotReceived, microsoftRenewalStatus } from "../../lib/microsoft-membership";
+import { errorMessage, microsoftLoginControl } from "../../lib/helpers";
+import { microsoftRenewalStatus } from "../../lib/microsoft-membership";
 import {
   Badge,
   Button,
@@ -64,12 +64,10 @@ export function PrincipalOverview({
   // A refused save may name a type a reload elsewhere removed: reading the list again shows it for removal.
   const refreshTypes = () => void types.refetch();
   const [notice, setNotice] = useState<UsernameNotice>(null);
-  // The email warning and its result read the account's own username, whatever the type list does.
-  const username = principal.kind === "user" ? principal.accountUsername ?? null : null;
   const usernameShown = usernameSectionShown(principal);
   return (
     <SettingsPage>
-      <ProfileSection principal={principal} username={username} notice={notice} onUsernameChange={setNotice} />
+      <ProfileSection principal={principal} notice={notice} onUsernameChange={setNotice} />
       {usernameShown ? <AccountUsernameSection key={`username:${principal.principalId}`} principal={principal} notice={notice} setNotice={setNotice} /> : null}
       {types.isError && principal.kind !== "system" ? (
         <SettingsSection title="Access key types">
@@ -104,9 +102,8 @@ export function PrincipalOverview({
   );
 }
 
-function ProfileSection({ principal, username, notice, onUsernameChange }: { principal: PrincipalDetail; username: PrincipalDetail["accountUsername"]; notice: UsernameNotice; onUsernameChange: (notice: UsernameNotice) => void }) {
+function ProfileSection({ principal, notice, onUsernameChange }: { principal: PrincipalDetail; notice: UsernameNotice; onUsernameChange: (notice: UsernameNotice) => void }) {
   const principals = usePrincipalActions();
-  const { confirm } = useModal();
   const [displayName, setDisplayName] = useState(principal.displayName ?? "");
   const [email, setEmail] = useState(principal.email ?? "");
   const [pending, setPending] = useState(false);
@@ -132,36 +129,17 @@ function ProfileSection({ principal, username, notice, onUsernameChange }: { pri
         onSubmit={async (event) => {
           event.preventDefault();
           if (pending || !dirty) return;
-          const save = async () => {
-            setPending(true);
-            setError(null);
-            try {
-              const saved = await principals.patch(principal.principalId, { ...(directoryName ? {} : { displayName: displayName || null }), ...(directoryEmail ? {} : { email: email || null }) });
-              // Every save replaces the notice: what the server says this save did to the
-              // username when a name was involved, and no notice when there is nothing to report.
-              const change = saved.accountUsernameChange;
-              onUsernameChange(change && (change.before || change.after) ? { principalId: principal.principalId, source: "profile", ...usernameChangeSummary(change) } : null);
-            } catch (failure) {
-              setError(errorMessage(failure));
-              throw failure;
-            } finally {
-              setPending(false);
-            }
-          };
-          // A username that follows the email may change with it: say so before saving.
-          // Only a held name or live keys can be ended; the account's own username data says which.
-          if (username?.mode === "from_email" && (username.name || username.liveKeys > 0) && email !== (principal.email ?? "")) {
-            const who = identityDisplayName(principal.displayName) || principal.principalId;
-            const held = username.name?.accountUsername;
-            confirm({
-              title: "Change the email?",
-              body: emailChangeWarning(who, held, email, username.liveKeys),
-              confirmLabel: "Save email",
-              onConfirm: save
-            });
-            return;
+          setPending(true);
+          setError(null);
+          try {
+            const saved = await principals.patch(principal.principalId, { ...(directoryName ? {} : { displayName: displayName || null }), ...(directoryEmail ? {} : { email: email || null }) });
+            const change = saved.accountUsernameChange;
+            onUsernameChange(change && (change.before || change.after) ? { principalId: principal.principalId, source: "profile", ...usernameChangeSummary(change) } : null);
+          } catch (failure) {
+            setError(errorMessage(failure));
+          } finally {
+            setPending(false);
           }
-          await save().catch(() => undefined);
         }}
       >
         <SettingsRow label="Principal ID" help="The stable identifier; it cannot change.">
@@ -394,7 +372,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled, notice, on
   const enrollment = principal.microsoftEnrollment;
   const control = microsoftLoginControl(microsoft?.status, Boolean(session.loginOptions?.microsoft?.enabled));
   const directoryOn = useConfigStatus().data?.microsoftDirectory?.enabled;
-  const renewal = directoryOn ? null : microsoft?.oidc?.groupsReceived === false ? groupsNotReceived : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal);
+  const renewal = directoryOn ? null : microsoftRenewalStatus(microsoft?.oidc?.membershipRenewal, microsoft?.oidc?.groupsReceived);
   const [objectId, setObjectId] = useState("");
   const [confirmId, setConfirmId] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
@@ -521,8 +499,9 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled, notice, on
               }}
             >
               {directoryOn ? <p className="pt-prose">
-                If Microsoft reports this account disabled or deleted, Broker blocks all sign-in, including local passwords.
-                {principal.accountUsername?.mode === "from_email" && <> Linking updates the email from Microsoft. {usernameChangeWarning(identityDisplayName(principal.displayName) || principal.principalId, principal.accountUsername.liveKeys)}</>}
+                Linking updates the profile from Microsoft and keeps any existing username.
+                If Microsoft reports this account disabled or deleted, Broker blocks all sign-in, including local passwords,
+                and ends browser sessions and provider OAuth connections.
               </p> : localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
                 <Field label={directoryOn ? "Microsoft user" : "Microsoft User Object ID"}>

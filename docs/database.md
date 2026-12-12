@@ -599,12 +599,10 @@ confirmed.
 `principals.account_username_mode` holds how a person's name is decided:
 `from_email` (the default, and the value every existing account starts
 with) or `manual`. The name itself is stored in `account_usernames`, never
-computed when it is read, and is written in the transaction that changes
-an input: the creation of a person; an administrator's change of the
-person's email or mode; a Microsoft sign-in that changes the email; a successful sign-in, local or Microsoft, of a
-`from_email` person who holds no name; and the fill after startup and
-reload, which walks the `from_email` people who hold none in bounded
-batches, one transaction each. Why a person holds no name is not stored: it
+computed when it is read. Automatic writes fill only missing names for
+eligible accounts. Profile updates, mode changes, sign-ins and the bounded
+startup or reload backfill preserve the current allocation and its keys.
+An explicit manual rename or release ends the allocation. Why a person holds no name is not stored: it
 is evaluated from the current email, mode and configuration when the
 account is read. The profile email only names the account it is stored
 on; no lookup by email finds or merges accounts.
@@ -877,21 +875,24 @@ With directory integration off, each accepted complete group claim replaces that
 `external_principal_groups` and refreshes the corresponding completeness window
 in `oidc_membership_refresh_state`. A complete empty group claim is
 authoritative: an already linked user may sign in and the replacement removes
-all Microsoft-derived contributions. At sign-in an explicit overage marker
-clears the contributions and renewal row for an existing or email-prepared user
-and sets `groups_received = 0`. A complete list sets it to 1. Malformed claims
+all Microsoft-derived contributions. An explicit overage at sign-in or renewal clears the
+contributions and sets `groups_received = 0`. A usable renewal credential
+for this login permits a retry after backoff. A complete list sets it to 1. Malformed claims
 refuse sign-in and preserve earlier evidence until its original `valid_until`. The window is `evidence_at = min(iat, now)` plus the
 configured TTL, so a Microsoft clock ahead of the Broker's only shortens it.
 
 With directory integration on and `oidc_provider_state.directory_applied = 1`,
-the same evidence rows count without either expiration check. Token overage does
-not clear contributions or retire renewal in this mode. Switch-on removes
-already lapsed rows before setting the marker. Switch-off clears the marker and
-keeps rows and renewal tokens. Each active mapping's `directory_read_seq` fences
+only directory-confirmed memberships qualify for access keys. Sign-in
+evidence retains its original deadline capped at eight hours from the
+first switch. On switch-off, directory grants expire one membership TTL
+after their last successful read. Preserve the earliest deadline across
+restarts and toggles until a fresh observation replaces it. Each active mapping's `directory_read_seq` fences
 both successes and failures. `directory_refreshed_at` records the last successful
 read start. `directory_error` describes the latest failed attempt.
 
-With `membership_renewal` enabled, a successful sign-in with a complete list also upserts the login
+With `membership_renewal` enabled, overage can reuse the same login's
+valid credential and original context if no successor is returned. A
+successful sign-in with a complete list upserts the login
 method's `oidc_membership_renewals` row: a new `token_version` holding the
 returned refresh token in state `active`, or state `ended` with
 `ended_reason = 'not_issued'` when Microsoft returned none (or one over 16 KiB).

@@ -114,14 +114,31 @@ describe("own Microsoft groups", () => {
     }
   });
 
-  test("report a missing list separately from an empty list", () => {
-    expect(ownMicrosoftMembershipStatus({ ...membership(null), groupsReceived: false }, NOW).text).toBe("Microsoft groups not received at last sign-in");
+  test("missing groups distinguish automatic recovery, persistent overage and required sign-in", () => {
+    const missing = { ...membership(null), validUntil: null, groupsReceived: false };
+    const persistent = renewal({ state: "blocked", lastFailure: { code: "groups_incomplete", at: FAILED } });
+    for (const [record, message] of [
+      [renewal({}), "retry automatically during use"],
+      [renewal({ state: "retrying", nextAttemptAfter: NEXT }), formatDateTime(NEXT)],
+      [persistent, "Too many Microsoft groups. Ask an administrator to review group settings."],
+      [renewal({ state: "blocked", lastFailure: { code: "client_rejected", at: FAILED } }), "Automatic renewal is blocked"],
+      [renewal({ state: "not_issued" }), "new Microsoft sign-in"],
+      [null, "new Microsoft sign-in"]
+    ] as const) {
+      const status = ownMicrosoftMembershipStatus({ ...missing, renewal: record }, NOW);
+      expect(status.tone).toBe("warning");
+      expect(status.text).toContain(message);
+      expect(microsoftRenewalStatus(record, false)).toEqual(status);
+    }
+    expect(ownMicrosoftMembershipStatus({ ...missing, renewal: persistent, directory: true }, NOW).text).toContain("updated from Microsoft");
+    expect(microsoftRenewalStatus(renewal({}), true)?.text).toContain("Groups renew automatically");
   });
 
   test("report expired and absent group evidence", () => {
     expect(ownMicrosoftMembershipStatus(membership("sign_in_required", "2026-10-21T09:00:00Z"), NOW).text).toBe(
       `Sign in with Microsoft again to renew them; expired ${formatDateTime("2026-10-21T09:00:00Z")}`
     );
-    expect(ownMicrosoftMembershipStatus(membership(null, null), NOW).text).toBe("Sign in with Microsoft again when they expire; no current groups");
+    const transferred = { ...membership(null, null), groupsReceived: null };
+    expect(ownMicrosoftMembershipStatus(transferred, NOW).text).toBe("No current group list from Microsoft sign-in. Sign in with Microsoft to refresh it.");
   });
 });

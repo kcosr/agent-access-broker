@@ -7,7 +7,18 @@ import type { MicrosoftMembership, MicrosoftMembershipRenewal, MicrosoftMembersh
 
 export type MicrosoftMembershipLine = { tone: BadgeTone; text: string };
 
-export const groupsNotReceived: MicrosoftMembershipLine = { tone: "warning", text: "Microsoft groups not received at last sign-in" };
+function missingGroupsStatus(renewal: MicrosoftMembershipRenewal | null | undefined): MicrosoftMembershipLine {
+  if (renewal?.lastFailure?.code === "groups_incomplete") {
+    return { tone: "warning", text: "Too many Microsoft groups. Ask an administrator to review group settings." };
+  }
+  if (renewal?.state === "active" || renewal?.state === "retrying") {
+    return { tone: "warning", text: `Microsoft groups unavailable. Broker will retry automatically during use${nextAttempt(renewal)}.` };
+  }
+  if (renewal?.state === "blocked") {
+    return { tone: "warning", text: "Microsoft groups unavailable. Automatic renewal is blocked. Ask an administrator for help." };
+  }
+  return { tone: "warning", text: "Microsoft groups unavailable. A new Microsoft sign-in with a complete group list is required." };
+}
 
 const FAILURE_REASONS: Record<MicrosoftMembershipRenewalFailureCode, string> = {
   groups_incomplete: "Microsoft reported an incomplete group list",
@@ -27,11 +38,11 @@ function failureReason(renewal: MicrosoftMembershipRenewal) {
 }
 
 /**
- * The administrator's line for a Microsoft sign-in method's group renewal;
- * null when the method has no renewal record (renewal is off or the person
- * has not signed in with it on).
+ * Show missing groups even without renewal. Otherwise the administrator
+ * sees the status of the login method’s renewal record, if present.
  */
-export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | null | undefined): MicrosoftMembershipLine | null {
+export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | null | undefined, groupsReceived?: boolean | null): MicrosoftMembershipLine | null {
+  if (groupsReceived === false) return missingGroupsStatus(renewal);
   if (!renewal) return null;
   switch (renewal.state) {
     case "active":
@@ -61,9 +72,9 @@ export function microsoftRenewalStatus(renewal: MicrosoftMembershipRenewal | nul
  */
 export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, now: number = Date.now()): MicrosoftMembershipLine {
   if (membership.directory) return { tone: "neutral", text: "Membership in linked Broker groups is updated from Microsoft." };
-  if (membership.groupsReceived === false) return groupsNotReceived;
+  if (membership.groupsReceived === false) return missingGroupsStatus(membership.renewal);
   const window = !membership.validUntil
-    ? "no current groups"
+    ? "no current group list from Microsoft sign-in"
     : new Date(membership.validUntil).getTime() <= now
       ? `expired ${formatDateTime(membership.validUntil)}`
       : `valid until ${formatDateTime(membership.validUntil)}`;
@@ -79,6 +90,7 @@ export function ownMicrosoftMembershipStatus(membership: MicrosoftMembership, no
       return { tone: "warning", text: `Sign in with Microsoft again to renew them; ${window}` };
     case "not_issued":
     case undefined:
+      if (!membership.validUntil) return { tone: "neutral", text: "No current group list from Microsoft sign-in. Sign in with Microsoft to refresh it." };
       return { tone: "neutral", text: `Sign in with Microsoft again when they expire; ${window}` };
   }
 }

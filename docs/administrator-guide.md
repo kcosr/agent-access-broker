@@ -511,14 +511,12 @@ A person's name is decided in one of two ways, set per account:
 - **From email**, the default. The name is the part of the profile email
   before the `@`, lower-cased, when the operator's
   [`[usernames]`](configuration.md#usernames) lists the email's domain.
-  The name follows the email.
+  A profile edit can fill a missing name. Assigned names stay with the account.
 - **Set by hand.** You type it, and it stays until you change it. Leaving it
   empty means the person has no name.
 
-The Broker keeps the stored name in step itself. A person is named when the
-account is created; when you change their email or their mode; when they
-sign in while they hold no name; and, for accounts that already existed,
-shortly after the Broker starts or reloads with their domain listed. There
+The Broker can fill a missing name at account creation, at sign-in, after
+an email or mode change, and after startup or reload. There
 is no command to run for existing accounts.
 
 ```bash
@@ -557,12 +555,9 @@ agent-access admin principals update usr-6 --email new.name@example.com
   reserved name, or one another principal holds, is refused. A name on the
   operator's list still needs your confirmation afterwards.
 - `clear` leaves the person without a name, in manual mode.
-- `mode ... from_email` derives at once from the email when the person's
-  name was set by hand. For a person already on **From email** it takes no
-  name away: it fills in a missing name and otherwise changes nothing.
-  `mode ... manual` keeps the name held now and stops following the email.
-- Changing the email of a person on **From email** renames them in the
-  same change, unless the new email gives the same name.
+- `mode ... from_email` fills in a missing name when eligible. An assigned
+  name stays with the person across mode switches and email changes.
+  `mode ... manual` keeps the current name or leaves the account unnamed.
 
 Every change of name ends the person's access keys: keys minted under
 the earlier name no longer work. The username's `liveKeys` says how many
@@ -974,9 +969,7 @@ To link an existing user, cancel any pending email reservation first. Select
 the Microsoft user on the Broker account’s Overview page. A conflict identifies
 the account that already owns the object ID or reserved email. Broker checks the
 selected identity again when you confirm. **Linking a disabled identity blocks
-the entire account immediately**, including local password sign-in. If the
-username follows email, a different Microsoft email can rename the account
-and end keys issued under its old name. Check the result for keys to replace.
+the entire account immediately**, including local password sign-in. Linking preserves an existing username and its keys.
 
 Select a security group when creating a group or adding a mapping on its
 Microsoft tab. The preview shows the member count, every local and overlapping
@@ -1077,20 +1070,20 @@ With directory integration off, every successful Microsoft sign-in refreshes the
 usable sanitized `name`, `preferred_username`, or token `email`; with none it
 keeps the current name. An administrator's name edit may be replaced at the next
 sign-in. A sign-in that carries a usable token email restores that email on the
-profile, replacing an administrator's email edit. If the username follows
-email, the change can release the old name and end its keys. To pin or withhold
-a username, set its mode to manual. Microsoft sign-in preserves that setting. The portal tells
-the person how many personal keys need replacement. Failed or superseded
+profile, replacing an administrator's email edit. An existing username stays assigned.
+Manual mode can also leave the account unnamed. Failed or superseded
 callbacks and membership renewal preserve the profile.
 
 With directory integration enabled, the timer updates linked accounts’ names and
 email from Microsoft. Name and email are read-only on a linked account, and a
 pending account’s profile email is read-only. An existing account’s sign-in
-preserves both fields. A usable changed directory email renames a username that
-follows email and ends its old keys. Manual usernames stay as assigned.
+preserves both fields. Directory updates preserve assigned usernames and manual choices.
 
-**Blocked by Microsoft** marks a disabled or missing directory user. This has the
-same effect as disabling the account locally. An enabled response to a later
+**Blocked by Microsoft** marks a disabled or missing directory user. It takes
+effect even if the user was already disabled locally. The block ends browser
+sessions and provider connections. Once access returns, the user signs in
+again and reconnects GitLab and other OAuth providers. Eligible personal
+tokens and access keys can resume. An enabled response to a later
 user-by-ID read lifts Microsoft's block. Choose **Keep disabled locally** on a
 blocked user to require a separate administrator decision before access returns.
 An existing local disable still holds. Enabling a blocked account while the switch is on returns
@@ -1155,8 +1148,10 @@ configured TTL. When the operator enables
 Broker also renews it on demand while the person or their agents use the
 Broker, from the refresh token stored at their last Microsoft sign-in. There is
 no background directory sync or Graph expansion while directory integration is off. On overage, existing or
-email-prepared users sign in without Microsoft groups and their renewal ends.
-A later complete sign-in can restore group access and renewal. JIT still requires a mapped group.
+email-prepared users sign in without Microsoft groups. Automatic renewal
+can retry with a usable credential. A later complete observation restores
+eligible grants. For repeated overage, reduce the groups emitted to this
+application or configure directory integration. JIT still requires a mapped group.
 Local groups, roles, direct grants, and tokens are independent of the directory
 account. Removing local membership may leave an active Microsoft contribution.
 Broker logout does not end Microsoft SSO, and does not stop renewal for the

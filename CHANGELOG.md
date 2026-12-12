@@ -7,13 +7,14 @@ All notable changes to this project are documented in this file.
 ### Breaking Changes
 
 - **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
-- **Microsoft sign-in updates profile email and usernames that follow it.**
-  With directory integration off, an administrator's profile email edit lasts until the next Microsoft sign-in
-  with a usable email. Use manual mode to pin or withhold the username across
-  sign-ins. A username change ends keys minted under its old name. The portal shows the
-  affected person how many personal keys need replacement. A group-overage
-  sign-in admits existing or email-prepared accounts without Microsoft groups
-  and retires membership renewal. Back up before migration `045_microsoft_directory`.
+- **Microsoft sign-in keeps assigned usernames.** Profile updates preserve
+  the allocation and its keys. With directory integration off, a usable Microsoft
+  email replaces an administrator's profile email edit at the next sign-in.
+  Group overage clears Microsoft memberships and permits automatic retry with
+  a valid renewal credential. Directory mode ignores token groups. Review
+  transition deadlines and keep a local administrator available. A confirmed
+  Microsoft block ends browser sessions and provider connections. Back up
+  before migration `045_microsoft_directory`.
   [Upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#160](https://github.com/kcosr/agent-access-broker/pull/160))
 

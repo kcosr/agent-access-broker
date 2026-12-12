@@ -305,15 +305,15 @@
       "file": "guide/admin-username-light.png",
       "theme": "light",
       "viewport": "1440x960",
-      "description": "Browser-only fixture: Username section of a synthetic person following their email",
-      "sha256": "620f4fe5b8b23575f03f41ec489e9e3c4cdaafb9f8971cf2747718ddab864533"
+      "description": "Browser-only fixture showing an assigned username and active access keys for a synthetic person",
+      "sha256": "539e515012a5fe41c39c758e33179f5d5d2b963702b71e5d23093985463979b1"
     },
     {
-      "file": "guide/admin-username-email-change-light.png",
+      "file": "guide/admin-username-rename-light.png",
       "theme": "light",
       "viewport": "1440x960",
-      "description": "Browser-only fixture: unsubmitted email change confirmation for a person whose username follows the email",
-      "sha256": "f700135bd8eb882a2a958fe7a4d30a2443eb265ed67820d2d60a63bd78a8915d"
+      "description": "Browser-only fixture showing an unsubmitted manual rename and the count of affected access keys",
+      "sha256": "07e21d9bc33613adf8e7932048124904f56ed33837f0a62946cacd9f44d0ff94"
     },
     {
       "file": "guide/admin-access-key-types-light.png",

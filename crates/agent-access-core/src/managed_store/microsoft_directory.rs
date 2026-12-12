@@ -296,6 +296,9 @@ impl ManagedStore {
         let mut kept = 0;
         let mut no_active_administrator = false;
         if blocked {
+            // A Microsoft block ends all browser sessions, even if the
+            // account was already disabled locally when Graph confirmed it.
+            revoke_browser_sessions_tx(tx, id, None, actor, now)?;
             let principal = principal_by_id_without_groups(tx, id)?;
             if principal.status == "active" {
                 kept = self.disable_principal_tx(tx, id, now, true)?;
@@ -340,7 +343,7 @@ impl ManagedStore {
             } else {
                 &[]
             },
-            true,
+            OidcMembershipEvidence::Directory,
             window,
         )?;
         self.directory_profile_tx(
@@ -380,12 +383,37 @@ pub(super) fn directory_applied(tx: &Connection) -> Result<Option<bool>, Managed
 /// the OIDC provider before calling this on its own transaction.
 pub(super) fn apply_switch_tx(tx: &Connection, enabled: bool) -> Result<(), ManagedStoreError> {
     if directory_applied(tx)?.is_some_and(|old| old != enabled) {
+        // A login-level token window and a binding-level Graph observation
+        // are independent. Freeze the earlier deadline on transfer, then
+        // never restart that clock until a successful read replaces the row.
+        let now = Utc::now();
         if enabled {
-            tx.execute("DELETE FROM external_principal_groups AS epg
-                    WHERE epg.valid_until <= ?1 OR NOT EXISTS (
-                    SELECT 1 FROM oidc_membership_refresh_state rs WHERE rs.login_method_id=epg.login_method_id AND rs.valid_until > ?1)",
-                    [normalized_now_string()]).map_err(sql_unavailable)?;
+            tx.execute(
+                "UPDATE external_principal_groups AS epg
+                 SET transition_until = min(?1, epg.valid_until, coalesce(epg.transition_until,
+                      (SELECT rs.valid_until FROM oidc_membership_refresh_state rs
+                       WHERE rs.login_method_id=epg.login_method_id AND rs.groups_received=1), ?2))",
+                [normalized_timestamp(now + Duration::hours(8)), normalized_timestamp(now)],
+            ).map_err(sql_unavailable)?;
+        } else {
+            // Every Graph read, including an unchanged list, records its
+            // confirmation plus the membership lifetime in valid_until.
+            tx.execute(
+                "UPDATE external_principal_groups SET transition_until=valid_until
+                 WHERE directory_confirmed=1 AND transition_until IS NULL",
+                [],
+            )
+            .map_err(sql_unavailable)?;
+            // A token window from before the Graph reads must not defer
+            // the first renewal after switch-off, even for an empty list.
+            tx.execute("DELETE FROM oidc_membership_refresh_state", [])
+                .map_err(sql_unavailable)?;
         }
+        tx.execute(
+            "DELETE FROM external_principal_groups WHERE transition_until <= ?1",
+            [normalized_timestamp(now)],
+        )
+        .map_err(sql_unavailable)?;
         tx.execute(
             "UPDATE oidc_provider_state SET directory_applied=?1 WHERE provider_id='microsoft'",
             [enabled],
@@ -646,6 +674,15 @@ impl ManagedStore {
             )?;
             drop(stmt);
             let observed = observed.max(&read.started);
+            let mut confirm = tx.prepare(
+                "INSERT INTO external_principal_groups
+                 (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at,directory_confirmed)
+                 VALUES(?1,?2,?3,?4,?5,?3,1)
+                 ON CONFLICT(login_method_id,binding_id) DO UPDATE SET
+                   observed_at=excluded.observed_at, evidence_at=excluded.evidence_at,
+                   valid_until=excluded.valid_until, updated_at=excluded.updated_at,
+                   directory_confirmed=1, transition_until=NULL",
+            ).map_err(sql_unavailable)?;
             for (method, principal, subject, status, held) in methods {
                 let object = subject.strip_prefix(&prefix);
                 let wanted = match object.and_then(|id| listed.get(id)) {
@@ -653,17 +690,18 @@ impl ManagedStore {
                     Some(Some(enabled)) => status == "active" && *enabled,
                     None => false,
                 };
-                if wanted == held {
-                    continue;
-                }
                 if wanted {
-                    tx.execute("INSERT INTO external_principal_groups(login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at) VALUES(?1,?2,?3,?4,?5,?3)",
-                        params![method,binding,observed,read.started,until]).map_err(sql_unavailable)?;
+                    confirm
+                        .execute(params![method, binding, observed, read.started, until])
+                        .map_err(sql_unavailable)?;
+                    if held {
+                        continue;
+                    }
                     delta.added_count += 1;
                     if delta.added.len() < 20 {
                         delta.added.push(principal);
                     }
-                } else {
+                } else if held {
                     tx.execute("DELETE FROM external_principal_groups WHERE login_method_id=?1 AND binding_id=?2",params![method,binding]).map_err(sql_unavailable)?;
                     delta.removed_count += 1;
                     if delta.removed.len() < 20 {

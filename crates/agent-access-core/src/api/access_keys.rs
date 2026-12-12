@@ -52,7 +52,7 @@ fn account_username_record_schema() -> Value {
 
 fn account_username_mode_schema() -> Value {
     json!({"enum": ["from_email", "manual"],
-        "description": "from_email: the name is the lower-cased local part of the profile email while the email's domain is listed, and follows the email. manual: an administrator sets it, and it stays until an administrator changes it."})
+        "description": "from_email fills missing names from the lower-cased local part of an eligible profile email. manual requires explicit assignment. In either mode only an administrator can change a held name."})
 }
 
 fn account_username_state_schema() -> Value {
@@ -114,7 +114,7 @@ pub(super) fn principal_account_username_schema(extra: &[(&str, Value)]) -> Valu
             "principalId": {"type": "string"},
             "holderKind": {"enum": ["user", "service_account"]},
             "displayName": {"type": ["string", "null"]},
-            "email": {"type": ["string", "null"], "description": "The profile email a from_email name follows. It never finds or merges accounts."},
+            "email": {"type": ["string", "null"], "description": "The profile email used for initial assignment in from_email mode. It never finds or merges accounts."},
             "mode": nullable(account_username_mode_schema()),
             "state": account_username_state_schema(),
             "reason": account_username_reason_schema(),
@@ -128,7 +128,7 @@ pub(super) fn principal_account_username_schema(extra: &[(&str, Value)]) -> Valu
                     "reason": account_username_from_email_reason_schema(),
                     "conflict": account_username_conflict_schema("For name_taken: the name the email derives and who holds it.")
                 },
-                "description": "What from_email gives the person for the email saved on the account now, whatever their mode: for a manual person, what switching to from_email would give. Null for a service account. No other email is evaluated."
+                "description": "Candidate for an initial allocation from the saved email, independent of the current mode. Switching modes preserves any held name. Null for a service account."
             })),
             "liveKeys": {"type": "integer", "minimum": 0,
                 "description": "The account's unexpired, unrevoked access keys minted under the name held: the keys that stop resolving when the name changes or is released."}
@@ -319,7 +319,7 @@ fn options_schema() -> Value {
                             "accountUsername": {"type": ["string", "null"]},
                             "reason": account_username_from_email_reason_schema()
                         },
-                        "description": "What from_email gives the person for the email saved on their account now, or why it gives none."
+                        "description": "Candidate for an initial allocation from the saved email, or why there is none."
                     }))},
                 "description": "The person's own name and where it stands, with the reason when there is none. Who holds a name the person's email would derive is not shown."
             })),
@@ -473,7 +473,7 @@ pub(super) fn route_specs() -> Vec<HttpRouteSpec> {
         "PUT",
         PRINCIPAL_ACCOUNT_USERNAME,
         json!({"type": "object", "additionalProperties": false, "required": ["mode"],
-            "description": "How the person's name is decided, and in manual mode the name. from_email takes no accountUsername: for a person in manual mode it derives at once, and for one already in from_email mode it only fills in a missing name. manual without accountUsername keeps the name held now; with a string it holds that name; with null it holds none.",
+            "description": "from_email takes no accountUsername and fills only a missing name. manual without accountUsername keeps any held name. With a string it assigns that name and with null it releases the name. Renaming or releasing ends access keys issued under the old name.",
             "properties": {
                 "mode": account_username_mode_schema(),
                 "accountUsername": {"type": ["string", "null"], "minLength": 1, "maxLength": 256,

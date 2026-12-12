@@ -2510,7 +2510,7 @@ thresholds; raising invocation limits does not raise login budgets.
 | `oidc_flow_invalid` or `oidc_flow_expired` | Start a new Microsoft login. The flow may have expired, already been consumed, lost its binding cookie, or been invalidated by reload/config generation change. |
 | `oidc_provider_denied` | Review the Entra sign-in result, user/application assignment, consent, and tenant policy. Provider error details are intentionally not echoed as identity data. In an `oidc.membership.renewal_failed` record it means Microsoft rejected the renewal request itself (`request_rejected`); the service log's `error` and `errorCodes` identify the rejection. |
 | `oidc_identity_invalid` | Check the configured tenant/client IDs, exact redirect URI, app registration, and Entra signing-key availability. A token with the wrong issuer, tenant, audience, nonce, subject, signature, or time window is rejected. |
-| `oidc_group_claims_incomplete` | Malformed group claims are refused in both states. With directory integration off, an unprepared user with group overage is also refused. Check app-visible security-group memberships and claim configuration. With integration on, overage is allowed and Broker reads the directory for membership. |
+| `oidc_group_claims_incomplete` | With directory integration off, malformed lists refuse login and an unprepared user cannot enroll on overage. Check the security groups emitted to this application. Directory mode ignores token group fields. |
 | `oidc_admission_denied` | Check whether a matching pending enrollment belongs to a disabled account; its diagnostic outcome is `pending_enrollment_owner_disabled`, and group mappings cannot bypass it. For unmatched `jit_disabled`/`no_mapped_group` denials, review JIT configuration and active Entra-to-Broker group mapping, or explicitly prepare/link an existing principal. With directory integration on, a new user whose only mapping has never refreshed successfully or whose latest refresh failed can sign in once that mapping refreshes successfully. The administrator banner flags failed mappings. Use **Refresh now** on the affected group's Microsoft tab, then retry sign-in. An enabled matching pending owner or existing link permits complete empty/unmapped groups. |
 | `oidc_login_method_conflict` | A Microsoft object or pending tenant/email is reserved elsewhere, the principal has a conflicting method/enrollment, the enrollment ID/revision is stale, or a tenant change conflicts with durable pending enrollments, bindings or methods. Inspect current state and deliberately edit, cancel, unlink or remove the conflicting object. |
 | `oidc.membership.renewal_failed` audit records | A [membership renewal](#microsoft-membership-renewal) failed; `providerAudit.oidc.classification` says why. `oidc_sign_in_required` means Microsoft no longer honours the person's refresh token (inactivity, revoked sessions, a disabled account, removed consent): renewal ended and the person signs in again. `oidc_client_rejected` means Microsoft rejected the client ID or secret: correct `client_secret_ref` and reload; a blocked renewal is eligible again at least one hour after its failure (later for a longer `Retry-After` or a provider-wide 429 pause), when a request next needs it, so recovery can take longer than an hour. `oidc_unavailable`, `oidc_identity_invalid` and `oidc_group_claims_incomplete` keep renewal and retry as described there. |
@@ -2552,7 +2552,10 @@ With directory integration off, `SecurityGroup` can include nested security-grou
 membership. Users with enough
 directory memberships for Entra to emit an overage or distributed-claim marker
 can sign in to an existing or matching email-prepared account with no Microsoft
-groups. This retires renewal until a complete sign-in. An unprepared user cannot
+groups. The Broker clears Microsoft contributions immediately and retains
+a usable renewal credential for retry with backoff. If the list remains too
+large, restrict the groups emitted to the application or enable directory
+integration. An unprepared user cannot
 be provisioned on overage. The broker also rejects a complete claim containing more than 200 group
 entries. A complete empty group list remains valid for an already linked or
 matching email-prepared user and simply removes any prior Microsoft-derived
@@ -2576,14 +2579,18 @@ a Graph read. New and pending accounts are checked against the directory.
 3. Check the tenant and Microsoft user object ID on each linked Broker account
    against the directory. IDs typed before turn-on were never verified. A
    confirmed missing object or disabled account at refresh blocks the whole
-   principal, including local-password sign-in, and ends its OAuth connections
-   and application tokens. Correct mistaken links before turn-on.
+   principal, including local-password sign-in, and ends its browser sessions,
+   OAuth connections and application access tokens. Recovery requires
+   fresh sign-in and reconnecting providers such as GitLab. Correct
+   mistaken links before turn-on.
 4. Set `[browser_auth.oidc.microsoft].directory_enabled = true`, validate the
    config, and reload. Check `microsoftDirectory.failingMappings` in config
    status, the administrator banner, and the service log for
    `microsoft_directory_read_failed`. Turn-on removes lapsed evidence and
-   pauses renewal. If Microsoft cannot be reached, the remaining evidence
-   holds and nobody is blocked by that failure.
+   pauses renewal. An outage alone cannot block a user. Sign-in grants
+   last until their original expiry or eight hours after the switch,
+   whichever comes first. Verify each mapping before that deadline.
+   Only Graph-confirmed contributions qualify for access keys.
 5. Correct consent or connectivity. If Graph refuses a mapping read, the timer
    still checks accounts by ID using the application's user permission. If a
    by-ID account read returns HTTP 401 or 403, the timer starts no further
@@ -2595,8 +2602,11 @@ a Graph read. New and pending accounts are checked against the directory.
    success or permanent mapping errors alone keep the normal interval. Use **Refresh now** on the group's Microsoft tab to
    retry its mappings, or restart to run a full pass immediately. To return
    to token-based membership, turn off only `directory_enabled` and reload.
-   The expiry clock and configured renewal resume. A new sign-in can supply
-   fresh evidence.
+   Microsoft groups immediately stop contributing to key resolution.
+   Other grants expire one configured membership lifetime after the last
+   successful directory read. Old or undated evidence may expire immediately.
+   Restarting or toggling cannot extend an earlier deadline. A fresh
+   sign-in or configured renewal supplies new evidence.
 
 A newly created Entra account can briefly return `Request_ResourceNotFound`
 while Microsoft replicates it. A single such by-ID answer blocks the account.
@@ -2884,7 +2894,8 @@ sign-in check and repeat the original sign-in token's `sub`, `aud`, `azp`
 | Microsoft's answer | Classification | Renewal afterwards | Next attempt |
 | --- | --- | --- | --- |
 | Valid ID token with complete groups | `renewed` | `active`; groups replace the evidence when the token is newer than every token observed for the method, otherwise the stored evidence is kept; a returned refresh token replaces the stored one | When the evidence is next within `ahead` |
-| Valid ID token whose group claim is incomplete (overage or malformed) | `groups_incomplete` | `blocked`; evidence unchanged; a returned refresh token is stored | At least 1 hour, later for a longer `Retry-After` |
+| Newer ID token with recognized group overage | `groups_incomplete` | Microsoft contributions cleared. A usable credential permits retry. | After backoff and any provider delay |
+| Valid ID token with malformed groups | `groups_incomplete` | Existing evidence retains its original deadline | After backoff |
 | Valid ID token for another `sub` or user Object ID | `identity_mismatch` | Ended; token deleted | Next sign-in |
 | Missing, invalid or stale ID token, unusable body, or an unexpected status (1xx, 3xx, a 2xx other than 200) | `invalid_response` | `blocked`; token kept | At least 1 hour, later for a longer `Retry-After` |
 | 4xx `invalid_grant`, `interaction_required`, `consent_required` or `login_required` | `sign_in_required` | Ended; token deleted | Next sign-in |

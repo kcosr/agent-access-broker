@@ -115,28 +115,15 @@ fn microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name()
 
 #[test]
 fn microsoft_email_changes_at_sign_in_respect_username_controls_and_existing_keys() {
-    #[derive(Debug, PartialEq)]
-    enum Allocation {
-        Preserved,
-        Released,
-        AwaitingConfirmation,
-    }
-    use Allocation::*;
-
-    for (case, email, email_updated, allocation) in [
-        ("held", "claimed@example.test", true, Released),
-        ("reserved", "root@example.test", true, Released),
-        (
-            "confirmation",
-            "existing@example.test",
-            true,
-            AwaitingConfirmation,
-        ),
-        ("unlisted", "ada@elsewhere.test", true, Released),
-        ("manual", "changed@example.test", true, Preserved),
-        ("unusable", "not-an-email", false, Preserved),
-        ("unchanged", "ada@example.test", false, Preserved),
-        ("delisted", "Ada@Example.Test", false, Preserved),
+    for (case, email, email_updated) in [
+        ("held", "claimed@example.test", true),
+        ("reserved", "root@example.test", true),
+        ("confirmation", "existing@example.test", true),
+        ("unlisted", "ada@elsewhere.test", true),
+        ("manual", "changed@example.test", true),
+        ("unusable", "not-an-email", false),
+        ("unchanged", "ada@example.test", false),
+        ("delisted", "Ada@Example.Test", false),
     ] {
         let temp = TempDir::new().unwrap();
         let store = ManagedStore::open(
@@ -228,32 +215,12 @@ fn microsoft_email_changes_at_sign_in_respect_username_controls_and_existing_key
                 .unwrap(),
             AccessKeyResolution::Active(_)
         );
-        assert_eq!(active, allocation == Preserved, "{case}");
-        if allocation == Preserved {
-            assert_eq!(view.name.as_ref(), Some(&before), "{case}");
-            assert!(
-                !signed_in
-                    .account_username_change
-                    .is_some_and(|change| change.changed()),
-                "{case}"
-            );
-            continue;
-        }
-        let audit = signed_in.account_username_change.unwrap().audit_details();
-        assert_eq!(
-            audit["before"]["usernameIncarnation"], before.incarnation,
+        assert!(active, "{case}");
+        assert_eq!(view.name.as_ref(), Some(&before), "{case}");
+        assert!(
+            !signed_in.account_username_change.is_some_and(|change| change.changed()),
             "{case}"
         );
-        assert_eq!(audit["endedKeys"], 1, "{case}");
-        if allocation == AwaitingConfirmation {
-            let pending = view.name.unwrap();
-            assert_eq!(pending.account_username, "existing");
-            assert_eq!(pending.state, AccountUsernameState::AwaitingConfirmation);
-            assert_eq!(audit["after"]["state"], "awaiting_confirmation");
-        } else {
-            assert_eq!(view.name, None, "{case}");
-            assert!(audit["after"].is_null(), "{case}");
-        }
     }
 }
 
@@ -428,20 +395,28 @@ fn assert_directory_snapshot_membership(
     check(cut(&on), false);
     check_point(&on, false);
     on.apply_directory_switch().unwrap();
+    check(cut(&on), false);
+    check_point(&on, false);
+    let binding = on.directory_mappings(Some("mapped"), true).unwrap().pop().unwrap();
+    let stamp = normalized_timestamp(Utc::now() + Duration::seconds(1));
+    let refresh = |sequence, users| {
+        let read = MappingRead {
+            binding_id: binding.binding_id.clone(),
+            sequence,
+            started: stamp.clone(),
+            result: Ok(("Microsoft group".into(), users)),
+        };
+        on.apply_mapping_results(generation, &[read], &BTreeMap::new(), &stamp).unwrap();
+    };
+    refresh(binding.read_seq + 1, vec![serde_json::from_value(
+        serde_json::json!({"id":TEST_OIDC_USER,"accountEnabled":true})
+    ).unwrap()]);
     check(cut(&on), true);
     check_point(&on, true);
     check(cut(off), false);
     check_point(off, false);
     let before_removal = cut(&on);
-    let binding = on.directory_mappings(Some("mapped"), true).unwrap().pop().unwrap();
-    let stamp = normalized_timestamp(Utc::now() + Duration::seconds(1));
-    let read = MappingRead {
-        binding_id: binding.binding_id,
-        sequence: binding.read_seq + 1,
-        started: stamp.clone(),
-        result: Ok(("Microsoft group".into(), Vec::new())),
-    };
-    on.apply_mapping_results(generation, &[read], &BTreeMap::new(), &stamp).unwrap();
+    refresh(binding.read_seq + 2, Vec::new());
     check(before_removal, true);
     check(cut(&on), false);
     check_point(&on, false);

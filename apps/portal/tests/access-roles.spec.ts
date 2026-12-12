@@ -856,7 +856,7 @@ for (const role of ["admin","auditor"] as const) {
   });
 }
 
-test("linking warns about Microsoft blocks and username changes and confirms only the selected user", async ({page}) => {
+test("linking preserves the username, warns about Microsoft blocks and confirms only the selected user", async ({page}) => {
   const model = await fixture(page, "admin", false);
   const person = {...principal(), displayName: "Jamie", email: "old@example.test", accountUsername: {
     name: {accountUsername: "old"}, mode: "from_email", liveKeys: 2, state: "usable"
@@ -872,15 +872,16 @@ test("linking warns about Microsoft blocks and username changes and confirms onl
   await page.route("**/target/login-methods/oidc/microsoft", route => {
     writes.push(route.request().postDataJSON());
     return route.fulfill({json: envelope({method: "oidc", status: "active",
-      accountUsernameChange: {before: person.accountUsername.name, after: {accountUsername: "actual"}, renamed: true, endedKeys: 1}
+      accountUsernameChange: {before: person.accountUsername.name, after: person.accountUsername.name, renamed: false, endedKeys: 0}
     })});
   });
   await page.goto(`${baseUrl}/ui/admin/principals/target`);
   const signIn = page.getByRole("region", {name: "Sign-in methods"});
   await expect(signIn).toContainText("Broker blocks all sign-in, including local passwords");
   await expect(signIn).not.toContainText("Linking Microsoft keeps");
-  await expect(signIn).toContainText("This may change Jamie’s username");
-  await expect(signIn).toContainText("2 active access keys stop working");
+  await expect(signIn).toContainText("keeps any existing username");
+  await expect(signIn).toContainText("ends browser sessions and provider OAuth connections");
+  await expect(signIn).not.toContainText("active access keys stop working");
   const picker = signIn.getByRole("combobox", {name: "Microsoft user"});
   const confirmId = signIn.getByLabel("Confirm Principal ID");
   const acknowledge = signIn.getByRole("checkbox", {name: /Allow this Microsoft account/});
@@ -900,7 +901,7 @@ test("linking warns about Microsoft blocks and username changes and confirms onl
   await confirmId.fill("target");
   await acknowledge.check();
   await link.click();
-  await expect(signIn).toContainText("The username changed from old to actual. 1 access key ended.");
+  await expect(signIn).toContainText("The username stayed old. No access keys ended.");
   expect(writes).toEqual([{userObjectId: "enabled"}]);
 });
 

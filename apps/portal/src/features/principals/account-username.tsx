@@ -89,9 +89,15 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
   }
 
   function save() {
+    const endsAllocation = mode === "manual" && Boolean(held) && typedName !== held;
     confirm({
       title: "Save the username?",
-      body: usernameChangeWarning(who, username.liveKeys),
+      tone: endsAllocation ? "danger" : "primary",
+      body: endsAllocation
+        ? usernameChangeWarning(who, username.liveKeys, typedName)
+        : held ? `This keeps ${who}’s username, ${held}, and existing access keys.`
+        : mode === "from_email" ? fromEmailExplanation(username)
+        : typedName ? `Assign ${typedName} to ${who}.` : `Leave ${who} without a username.`,
       confirmLabel: "Save username",
       onConfirm: async () => {
         setPending(true);
@@ -125,9 +131,6 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
     });
   }
 
-  const fromEmailLine = savedMode === "from_email"
-    ? fromEmailExplanation(username)
-    : fromEmail ? `From email would give ${fromEmail}, from the saved email.` : usernameReasonText(username.fromEmail?.reason, username.email);
   return (
     <SettingsSection
       title="Username"
@@ -152,7 +155,7 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
           <span className="wb-mono">{username.name.accountUsername}</span> is a name the operator reserved, so it does not work. Set another by hand.
         </Banner>
       ) : null}
-      <SettingsRow label="Name" group alignTop help="Set from the email or by hand. A change of username ends this person’s access keys.">
+      <SettingsRow label="Name" group alignTop help="From email fills a missing username. Only a manual rename or release ends keys issued under the old name.">
         <div className="wb-form-stack pt-username-name">
           {writable ? (
             <Seg className="self-start" label="How the username is set" value={mode} onChange={(value) => { setMode(value); setError(null); }} options={[{ value: "from_email", label: "From email", disabled: pending }, { value: "manual", label: "Set by hand", disabled: pending }]} />
@@ -161,21 +164,16 @@ export function AccountUsernameSection({ principal, notice, setNotice }: { princ
           )}
           {mode === "from_email" ? (
             <div className="pt-username-value">
-              <span className="wb-field-label">From email</span>
-              <p className={held && savedMode === "from_email" ? "wb-mono" : "wb-muted"}>{savedMode === "from_email" ? held || "None" : fromEmail ?? "None"}</p>
-              <p className="wb-field-hint">
-                {fromEmailLine}{" "}
-                {savedMode === "from_email"
-                  ? "Changing the email may change this person’s username; if it does, their access keys end and their usage starts under the new username."
-                  : "Switching to From email may change this person’s username; if it does, their access keys end and their usage starts under the new username."}
-              </p>
+              <span className="wb-field-label">{held ? "Current username" : "From email"}</span>
+              <p className={held ? "wb-mono" : "wb-muted"}>{held || (savedMode === "manual" && fromEmail) || "None"}</p>
+              <p className="wb-field-hint">{fromEmailExplanation(username)}</p>
             </div>
           ) : (
             <div className="pt-username-value">
               {writable ? <Input mono aria-label="Username set by hand" value={typed} onChange={(event) => setTyped(event.target.value)} disabled={pending} placeholder="No username" /> : <p className="wb-mono">{held || "None"}</p>}
               <p className="wb-field-hint">
                 Stays until an administrator changes it. Changing it ends this person’s access keys.{" "}
-                {fromEmail ? <>From email would give <span className="wb-mono">{fromEmail}</span>, from the saved email.</> : null}
+                {!held && fromEmail ? <>From email would give <span className="wb-mono">{fromEmail}</span>, from the saved email.</> : null}
                 {!held && savedMode === "manual" && username.reason ? ` ${usernameReasonText(username.reason, username.email)}` : ""}
               </p>
             </div>

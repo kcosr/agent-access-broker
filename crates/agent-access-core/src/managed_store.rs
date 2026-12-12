@@ -405,7 +405,7 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
     },
     ManagedStoreMigration {
         version: MANAGED_STORE_MICROSOFT_DIRECTORY_VERSION,
-        checksum: "75e489379af0458a6e7f4cc2cc7cccbed545e97b5bcb9b01e9a1ed543847b9be",
+        checksum: "adbc98415815419af45f1b72dcf875632dfeefd2e2d206fd42d98860452732fc",
         sql: include_str!("managed_store/microsoft_directory.sql"),
         seed: None,
         structural_validation: access_keys::validate_directory_structure,
@@ -2058,7 +2058,7 @@ impl ManagedStore {
             )
             .map_err(sql_unavailable)?;
             if current.email != email {
-                // The name of a person who follows their email follows it.
+                // An eligible profile email can fill a missing username.
                 account_usernames::sync_after_email_change(
                     &conn,
                     &self.account_username_policy(),
@@ -2299,11 +2299,8 @@ impl ManagedStore {
             .map(|patch| patch.principal)
     }
 
-    /// Changes a principal's profile or status. When the email of a person
-    /// who follows it changes, the person is renamed in the same
-    /// transaction, with `actor` as the assigner: the old name is released
-    /// and the one the new email derives is allocated, or none. The change
-    /// is returned for the caller's audit record.
+    /// Change a principal's profile or status and report any initial username
+    /// allocation for the caller's audit record. Existing allocations stay put.
     pub fn patch_principal_with_account_username(
         &self,
         request: PrincipalPatchRequest,
@@ -3974,21 +3971,19 @@ impl ManagedStore {
                 &tx,
                 &method.login_method_id,
                 &matched,
-                request.external_group_ids.is_some(),
+                membership_evidence,
                 &window,
             )?;
         }
-        // Retiring the row also fences an in-flight renewal. A complete claim
-        // can record its token even if a newer group observation was retained.
+        // Every sign-in with renewal replaces the token version, fencing
+        // any earlier attempt even when we keep the same refresh token.
         match request.membership_renewal.as_ref() {
-            _ if !self.microsoft_directory && request.external_group_ids.is_none() => {
-                oidc_membership_renewal::delete_for_method(&tx, &method.login_method_id)?
-            }
             Some(sign_in) => oidc_membership_renewal::record_sign_in(
                 &tx,
                 &method,
                 &provider,
                 sign_in,
+                membership_evidence == OidcMembershipEvidence::GroupsNotReceived,
                 request.issued_at,
                 &callback_now,
             )?,
@@ -4251,7 +4246,7 @@ impl ManagedStore {
         )
         .map_err(sql_unavailable)?;
         local_password_failures::clear_principal(&tx, principal_id)?;
-        revoke_browser_sessions_by_method_tx(&tx, principal_id, "local_password", actor, &now)?;
+        revoke_browser_sessions_tx(&tx, principal_id, Some("local_password"), actor, &now)?;
         let record = login_method_by_id(&tx, &login_method_id)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(record)
@@ -6960,14 +6955,12 @@ pub struct PrincipalPatchRequest {
     pub status: Option<String>,
 }
 
-/// A principal after a profile or status change, with the change of name an
-/// email change caused.
+/// A principal after a profile or status change.
 #[derive(Debug, Clone)]
 pub struct PrincipalPatch {
     pub principal: PrincipalRecord,
-    /// What the email change did to the name of a person who follows their
-    /// email; `None` when the email did not change, the person's name is set
-    /// by hand, or the account is not a person.
+    /// The result of checking for an initial allocation on a person's
+    /// email change. `None` for unchanged email or a service account.
     pub account_username_change: Option<AccountUsernameChange>,
 }
 
@@ -8579,10 +8572,10 @@ fn write_local_password_tx(
         .map_err(sql_unavailable)?;
     }
     local_password_failures::clear_principal(tx, &request.principal_id)?;
-    revoke_browser_sessions_by_method_tx(
+    revoke_browser_sessions_tx(
         tx,
         &request.principal_id,
-        "local_password",
+        Some("local_password"),
         &request.actor,
         &now,
     )?;
@@ -9213,18 +9206,19 @@ where
     })
 }
 
-/// Only a directory-enabled generation consults the switch marker. All
-/// generations use the same joins and expiry rule.
+/// A transferred observation can confer ordinary access only until its
+/// first deadline. Only a current Graph confirmation qualifies for keys.
 fn microsoft_contributions(directory_on: bool) -> String {
-    let applied = if directory_on {
-        "ps.directory_applied"
+    let confirmed = if directory_on {
+        "(ps.directory_applied=1 AND epg.directory_confirmed=1 AND epg.transition_until IS NULL)"
     } else {
         "0"
     };
     format!(
         "
  SELECT lm.principal_id, b.group_id, b.binding_id, b.external_group_id,
-        epg.observed_at, epg.valid_until, {applied} AS directory_applied
+        epg.observed_at, min(epg.valid_until, coalesce(epg.transition_until, epg.valid_until)) AS valid_until,
+        {confirmed} AS directory_applied
  FROM principal_login_methods lm
  JOIN external_principal_groups epg ON epg.login_method_id=lm.login_method_id
  JOIN external_group_bindings b ON b.binding_id=epg.binding_id
@@ -9232,8 +9226,10 @@ fn microsoft_contributions(directory_on: bool) -> String {
  LEFT JOIN oidc_membership_refresh_state rs ON rs.login_method_id=lm.login_method_id
  WHERE lm.method='oidc' AND lm.external_provider='microsoft' AND lm.status='active'
    AND ps.enabled=1 AND b.status='active'
-   AND ((:directory_on AND {applied}=1)
-        OR (rs.valid_until > :now AND epg.valid_until > :now))"
+   AND ((:directory_on AND {confirmed})
+        OR (epg.valid_until > :now AND epg.transition_until > :now)
+        OR (epg.transition_until IS NULL AND epg.directory_confirmed=0 AND ps.directory_applied=0
+            AND rs.groups_received=1 AND rs.valid_until > :now AND epg.valid_until > :now))"
     )
 }
 
@@ -9919,7 +9915,7 @@ fn replace_oidc_membership_evidence_tx(
     conn: &Connection,
     login_method_id: &str,
     matched: &[(String, String)],
-    groups_received: bool,
+    evidence: OidcMembershipEvidence,
     window: &OidcEvidenceWindow<'_>,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
@@ -9930,17 +9926,23 @@ fn replace_oidc_membership_evidence_tx(
     for (binding_id, _) in matched {
         conn.execute(
             "INSERT INTO external_principal_groups
-             (login_method_id, binding_id, observed_at, evidence_at, valid_until, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
+             (login_method_id, binding_id, observed_at, evidence_at, valid_until, updated_at, directory_confirmed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6)",
             params![
                 login_method_id,
                 binding_id,
                 window.observed_at,
                 window.evidence_at,
-                window.valid_until
+                window.valid_until,
+                evidence == OidcMembershipEvidence::Directory
             ],
         )
         .map_err(sql_unavailable)?;
+    }
+    // Directory reads have independent per-binding freshness and cannot
+    // supply a token renewal window after directory sync is switched off.
+    if evidence == OidcMembershipEvidence::Directory {
+        return Ok(());
     }
     conn.execute(
         "INSERT INTO oidc_membership_refresh_state
@@ -9955,7 +9957,7 @@ fn replace_oidc_membership_evidence_tx(
             window.observed_at,
             window.evidence_at,
             window.valid_until,
-            groups_received
+            evidence == OidcMembershipEvidence::Replaced
         ],
     )
     .map_err(sql_unavailable)?;
@@ -10208,10 +10210,10 @@ fn browser_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Browser
     })
 }
 
-fn revoke_browser_sessions_by_method_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn revoke_browser_sessions_tx(
+    tx: &Connection,
     principal_id: &str,
-    login_method: &str,
+    login_method: Option<&str>,
     actor: &str,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
@@ -10222,7 +10224,7 @@ fn revoke_browser_sessions_by_method_tx(
          WHERE token_id IN (
              SELECT token_id
              FROM browser_sessions
-             WHERE principal_id = ?1 AND login_method = ?2
+             WHERE principal_id = ?1 AND (?2 IS NULL OR login_method = ?2)
          )",
         params![principal_id, login_method, actor, now],
     )

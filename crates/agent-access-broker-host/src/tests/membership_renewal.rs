@@ -866,6 +866,71 @@ async fn evidence_inside_the_window_renews_speculatively() {
     assert_eq!(f.provider.refresh_count(), 1);
 }
 
+/// A verified overage, unlike malformed groups, withdraws even unexpired
+/// grants. Retry on activity after the backoff, without another sign-in.
+#[tokio::test]
+async fn renewal_overage_withdraws_access_and_recovers_using_the_rotated_token() {
+    let f = fixture().await;
+    let method = &f.person.method;
+    let membership = || {
+        f.store
+            .microsoft_membership(&f.person.principal)
+            .unwrap()
+            .unwrap()
+    };
+    f.clock.advance_seconds(61);
+    f.expires_in(method, 3600);
+    let before = f.renewal(method).unwrap();
+    f.provider
+        .push_refresh(token(|t| t.claims.groups = FakeGroupClaims::Overage));
+    assert_eq!(
+        f.invoke("renewal-overage-ahead").await.status(),
+        StatusCode::OK
+    );
+    f.state().membership_renewals.wait_idle().await;
+    assert_eq!(membership().groups_received, Some(false));
+    assert_eq!(membership().valid_until, None);
+    let after = f.renewal(method).unwrap();
+    assert_ne!(after.token_version, before.token_version);
+    assert_eq!(
+        after.last_failure_code,
+        Some(OidcMembershipRenewalFailureCode::GroupsIncomplete)
+    );
+    assert_eq!(
+        f.invoke("renewal-overage-wait").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.provider.refresh_arrivals(), 1);
+    f.clock.advance_seconds(3601);
+    f.provider.push_refresh(token(|_| {}));
+    assert_eq!(
+        f.invoke("renewal-overage-retry").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.provider.refresh_arrivals(), 2);
+    assert_eq!(membership().groups_received, Some(true));
+    assert!(membership().valid_until.is_some());
+}
+
+#[tokio::test]
+async fn interactive_overage_renews_on_activity_instead_of_waiting_for_expiry() {
+    let f = fixture().await;
+    f.clock.advance_seconds(1);
+    let mut claims = FakeTokenClaims::valid(f.clock.now_timestamp());
+    claims.groups = FakeGroupClaims::Overage;
+    f.sign_in(claims, "renewal-interactive-overage").await;
+    assert_eq!(f.provider.refresh_arrivals(), 0);
+    f.clock.advance_seconds(1);
+    f.provider.push_refresh(token(|t| {
+        t.claims.groups = FakeGroupClaims::Complete(vec![GROUP_ID.into()]);
+    }));
+    assert_eq!(
+        f.invoke("renewal-interactive-overage-retry").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.provider.refresh_arrivals(), 1);
+}
+
 /// Twenty simultaneous requests with expired evidence share one redemption
 /// and all wait for it; a stale hint afterwards does not redeem again.
 #[tokio::test]
@@ -1320,6 +1385,17 @@ async fn every_classification_writes_its_row_and_audit() {
             Expect::Failed(Code::InvalidResponse, "oidc_identity_invalid"),
         ),
         (
+            "stale-overage",
+            Box::new(|now| {
+                vec![token(move |token| {
+                    token.claims.issued_at = now - 7 * 3600;
+                    token.claims.not_before = Some(now - 7 * 3600);
+                    token.claims.groups = FakeGroupClaims::Overage;
+                })]
+            }),
+            Expect::Failed(Code::InvalidResponse, "oidc_identity_invalid"),
+        ),
+        (
             "overage",
             Box::new(|_| {
                 vec![token(|token| {
@@ -1405,7 +1481,7 @@ async fn every_classification_writes_its_row_and_audit() {
         }
         f.expire(&method);
         match case {
-            "stale-iat" => f.sql(&format!(
+            "stale-iat" | "stale-overage" => f.sql(&format!(
                 "UPDATE oidc_membership_renewals SET observation_iat = 0
                  WHERE login_method_id = '{method}'"
             )),
@@ -1503,7 +1579,10 @@ async fn every_classification_writes_its_row_and_audit() {
                     "{case}"
                 );
                 // A trusted token raises the watermark; others do not.
-                let raised = matches!(case, "stale-iat" | "overage" | "malformed-groups");
+                let raised = matches!(
+                    case,
+                    "stale-iat" | "stale-overage" | "overage" | "malformed-groups"
+                );
                 assert_eq!(
                     row.observation_iat > before.observation_iat,
                     raised,
@@ -2628,17 +2707,17 @@ async fn microsoft_directory_switch_resumes_renewal_from_the_stored_token() {
             let before = f.provider.refresh_arrivals();
             let store = f.broker.runtime().managed_store().unwrap().clone();
             assert!(store.microsoft_directory_enabled());
-            assert_eq!(
+            assert!(
                 store
                     .effective_membership_at(&f.person.principal, "2100-01-01T00:00:00Z")
                     .unwrap()
-                    .policy_groups,
-                ["microsoft-users"]
+                    .policy_groups
+                    .is_empty()
             );
             let result = f.invoke("directory-renewal-paused").await;
             let status = result.status();
             let body = super::response_json(result).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
             assert_eq!(f.provider.refresh_arrivals(), before);
         } else {
             f.clock.advance_seconds(61);

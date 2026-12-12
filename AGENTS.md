@@ -382,7 +382,11 @@ during the person read. Apply any surviving matches.
 
 With the directory switch off, Microsoft sign-in refreshes the sanitized display name and token email, keeping each
 when its claim is unusable. On group overage, admit established or email-prepared
-users with zero Microsoft contributions, delete their renewal row, and refuse JIT.
+users with zero Microsoft contributions and refuse JIT. Keep a usable renewal
+credential bound to this login and retry with backoff. In directory mode ignore
+all token group fields, including malformed ones. Only Graph can establish
+directory membership. Revoke browser sessions on the first confirmed Microsoft
+block, including for users who are also disabled locally.
 Malformed claims still refuse sign-in. Add missing active auto-enrollment groups once while the
 principal's durable processed flag is false, then mark it true even for zero
 groups. Migration marks existing principals processed; post-migration prepared,
@@ -998,7 +1002,7 @@ body's root or a private wire struct, and `deserialize_object_only!` with
 `#[serde(remote = "Self")]` for a struct that is a member of other input
 (`object_only.rs`); the resolution request, both access settings, the
 principal access and group bodies that carry them, the principal create and
-profile PATCH bodies (whose email names or renames a person), the
+profile PATCH bodies (whose email can fill an unassigned username), the
 agent-token issuance settings beside them, every body of the
 account-username and access-key routes, and the `[access_key_types.<id>]`,
 `[usernames]`, trusted-caller and limits tables are read this way. Every
@@ -1082,21 +1086,14 @@ service-account rows and refuse a collision on every path. The first holder
 keeps a name: never move or displace one, and show a later account that
 would derive it as a conflict. A person's name is decided in one of two
 modes on the account (`principals.account_username_mode`): `from_email`, the
-default, follows the profile email; `manual` holds what an administrator
-set, and no value means no name. The name is stored, never computed at
-lookup, and the store keeps it in step in the transaction that changes an
-input: account creation, an off-mode Microsoft sign-in, a verified link or pending completion, directory refresh, or administrator change of the email (a
-`from_email` person is renamed: the old name released and the derived one
-allocated, or none) or of the mode (to manual keeps the name held; from
-manual to `from_email` derives at once, while a request for the mode the
-person already follows only fills in a missing name and never removes or
-replaces one); a sign-in of a `from_email` person who holds
-none; and the fill after startup and reload. Every one of those captures
-the change for its operation's audit record. A name that stays the same
-keeps its allocation; every other change is a new incarnation or none, so
-earlier tokens stop resolving. Never rename at any other moment: removing a
-domain from `email_domains` takes no name away, and a profile change that
-leaves the email as it was renames nobody. Never use an email to find or
+default, can fill an unassigned name from the profile email. `manual`
+keeps the administrator's choice, including an explicit absence. Use
+`fill_missing` for creation, profile updates, directory reads, sign-ins,
+links, mode changes and startup or reload. Keep the existing allocation
+through each automatic operation, even when the current email would yield
+a different name. Only an explicit administrator assignment or release
+may replace it. Audit the change and warn about keys bound to the old
+allocation. Never use an email to find or
 merge accounts. Why a person holds no name is evaluated when the account is
 read, not stored. Evaluate reserved names and unconfirmed listed names
 against the current `[usernames]` at every use; both lists also bar a
@@ -1127,7 +1124,7 @@ owner task that keeps the request's permits and an `OwnerDrain` lease, and
 the local sign-in's completing transaction runs under the reload fence
 (`token_store_call_from_snapshot`) with password hashing before it, so a
 derivation never applies a retired generation's settings. The principal
-PATCH that can rename runs in `committed_identity_mutation` for the same
+PATCH that can assign a missing name runs in `committed_identity_mutation` for the same
 reason.
 
 ## Local identity-token operation and resolution
@@ -1198,7 +1195,7 @@ regenerate it. With directory integration on, capture tokens at sign-in and paus
 the directory for membership, including the one-person read for JIT and pending
 completion. With integration off, sign-in and renewal order evidence by
 Microsoft's raw `iat` against `observation_iat`: only a strictly newer complete
-claim replaces evidence, and every trusted observation, complete or not, raises
+claim or recognized overage replaces evidence, and every trusted observation, complete or not, raises
 the watermark. Every outcome write, success or failure, runs through
 `token_store_call_from_snapshot` with the full fence (current snapshot, provider
 generation, tenant, client, active method and subject, enabled user, token
@@ -1207,8 +1204,10 @@ version) and writes nothing when it fails. Renew only at request admission
 the store mutex or inside a store transaction, at most one wait per request,
 with a post-wait identity check that revalidates attested proofs rather than
 replacing them. Renewal never performs initial group assignment or display-name
-refresh. A sign-in with a complete list records its renewal row in the same transaction as enrollment
-and session creation. Failures never extend evidence. Refresh, ID and access tokens,
+refresh. Save the credential and membership outcome in the sign-in
+transaction. Overage removes contributions and marks evidence missing.
+A usable token can retry on demand with backoff. A complete empty set
+is a successful observation. Failures never extend evidence. Refresh, ID and access tokens,
 response bodies and `error_description` never reach logs, audit, errors or API
 responses.
 

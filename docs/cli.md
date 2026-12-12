@@ -918,16 +918,13 @@ For the next page, pass `--cursor` and optionally `--limit`; do not repeat
 Each command is one request and prints the management envelope. A person's
 Microsoft sign-in updates their profile email when the token supplies one. Their
 name follows their profile email (`from_email`, the default) or is set by
-hand (`manual`). `mode` switches between them: `from_email` derives at once
-for a person whose name was set by hand, and only fills in a missing name
-for one who already follows their email; `manual` keeps the name held now. `set` gives a name by hand and `clear`
+hand (`manual`). `mode` switches between them: `from_email` fills a missing name and keeps any existing allocation. `manual` keeps the name held now. `set` gives a name by hand and `clear`
 leaves the person without one, both in manual mode. `confirm` records that
 the account is the person already known by the name it holds, for a name on
 the operator's list; it names the name, and refuses one the account no
 longer holds with `broker_account_username_conflict`. There is no command that
 names existing accounts: the Broker names them itself after startup and
-reload, and `admin principals update --email` renames a person who follows
-their email. `inspect` and `list` show each account's `mode`, `state` and,
+reload, and `admin principals update --email` preserves assigned usernames. `inspect` and `list` show each account's `mode`, `state` and,
 when it has no name, the `reason`. `access-keys issue` is for a person or
 a service account whose [access key type setting](roles.md#access-key-types)
 allows every requested type, whether or not people may create that type

@@ -108,8 +108,7 @@ pub(crate) struct PrincipalPatchBody {
     email: Option<Option<String>>,
     status: Option<String>,
 }
-// The body is an object: its email renames a person who follows it, so an
-// array of its members in order is refused.
+// An email can trigger an initial username allocation. Require a named patch.
 agent_access_core::deserialize_object_only!(PrincipalPatchBody);
 
 #[derive(Debug, Deserialize)]
@@ -2532,10 +2531,8 @@ pub(crate) async fn admin_principals_patch(
     }
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
-    // A changed email renames a person whose username follows it, in the
-    // same transaction. The owner runs under the reload fence, so the
-    // derivation applies the settings of the generation in force, and it
-    // writes the completion record that carries the rename.
+    // The reload fence keeps any initial username allocation under the
+    // current settings, in the same transaction as the email update.
     super::identity_access::committed_identity_mutation(
         state,
         context,

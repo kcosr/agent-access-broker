@@ -809,8 +809,8 @@ searches and member reads write one audit record without the query or any result
 A malformed page or missing enabled state fails the complete read.
 
 With directory integration off and an explicit group overage marker, an existing or matching email-prepared
-account signs in without Microsoft groups and its renewal is retired. JIT returns
-`oidc_group_claims_incomplete`. In both switch states, malformed claims, including
+account signs in without Microsoft groups. A usable renewal credential permits retry. JIT returns
+`oidc_group_claims_incomplete`. In this mode malformed group claims, including
 lists with more than 200 entries, return that error for every account. An absent groups claim with no overage marker
 is a valid, authoritative empty set.
 For an already-bound or matching email-prepared principal, a complete empty or
@@ -825,7 +825,7 @@ token email leaves pending accounts unchanged. An unmatched subject can be
 JIT-created only when JIT is enabled and at least one Microsoft group has an
 eligible active mapping to an active Broker group. With integration off the group
 comes from the token. With integration on it comes from the one-person directory
-read, and overage affects neither membership nor renewal.
+read. All token group fields are ignored in directory mode.
 
 With directory integration off, every successful Microsoft sign-in refreshes the display name from sanitized
 `name`, `preferred_username`, then token `email`; no usable value leaves it
@@ -3405,7 +3405,7 @@ shape describes a login method's renewal everywhere it appears (`/v1/me`
 | `lastFailure` | `{code, at}` for a `retrying` or `blocked` renewal, `null` otherwise. `code` is `throttled` or `unavailable` (`retrying`), or `groups_incomplete`, `client_rejected`, `request_rejected` or `invalid_response` (`blocked`). |
 
 There are no renewal routes: unlinking the Microsoft method, disabling the
-principal, a group-overage sign-in or turning the setting off stops renewal. The
+principal or turning the setting off stops renewal. The
 login-method listing also reports `oidc.groupsReceived` with the same meaning
 as the caller's `microsoftMembership.groupsReceived`.
 
@@ -5008,22 +5008,14 @@ The name is stored, and the Broker keeps it in step itself, in the audited
 transaction that changes an input:
 
 - **Account creation** names a person whose email derives a free name.
-- **A change of the profile email**
-  (a Microsoft sign-in or `PATCH /v1/admin/principals/{principal}`) renames a person in
-  `from_email` mode: the old name is released and the name the new email
-  derives is allocated, or none when it derives none. An email that derives
-  the name already held changes nothing, and a person in `manual` mode
-  keeps their name. The response carries
+- **A profile email change** fills an eligible missing username in `from_email`
+  mode. Every existing allocation and manual choice stays unchanged. The response carries
   [`accountUsernameChange`](#what-a-change-did) whenever the request changed
   a person's email, also when the name stayed, and null otherwise. The
   change's success audit record carries `accountUsername` when the name or
   the mode was written.
 - **A change of mode** (`PUT .../account-username`). `{"mode":"from_email"}`
-  for a person in `manual` mode derives at once: the person holds what
-  their email derives, or nothing. For a person already in `from_email`
-  mode it takes no name away, because neither the email nor the mode
-  changes: a name stays even when the email would no longer derive it, and
-  only a missing name is filled in. `{"mode":"manual"}` keeps the name held
+  fills only a missing name. `{"mode":"manual"}` keeps the name held
   now as the one set by hand; with `"accountUsername":"a.smith"` the person holds
   that name, and with `"accountUsername":null` none. `accountUsername` is accepted with
   `manual` only, and `mode` is one of the two strings.

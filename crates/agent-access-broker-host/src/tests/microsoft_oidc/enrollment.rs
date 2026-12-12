@@ -753,16 +753,26 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     claims.email = Some("renamed@example.test".into());
     fixture.provider.set_next_claims(claims);
     let flow = start_browser_login(&fixture, None).await;
-    let response = finish_browser_login(&fixture, &flow, "account-username-rename").await;
+    let response = finish_browser_login(&fixture, &flow, "account-profile-update").await;
     let cookie = session_cookie(&response).unwrap();
-    let audit = login_success_audit(&fixture, "account-username-rename");
+    let audit = login_success_audit(&fixture, "account-profile-update");
     assert_eq!(audit["emailUpdated"], true);
-    assert_eq!(audit["accountUsername"]["before"]["accountUsername"], "ada");
+    assert!(audit.get("accountUsername").is_none());
     assert_eq!(
-        audit["accountUsername"]["after"]["accountUsername"],
-        "renamed"
+        fixture
+            .store
+            .principal(&principal.principal_id)
+            .unwrap()
+            .email
+            .as_deref(),
+        Some("renamed@example.test")
     );
-    assert_eq!(audit["accountUsername"]["endedKeys"], 1);
+    let view = fixture
+        .store
+        .principal_account_username(&principal.principal_id)
+        .unwrap();
+    assert_eq!(view.name.as_ref(), Some(&name));
+    assert_eq!(view.live_keys, 1);
     let response = fixture
         .app
         .clone()
@@ -783,7 +793,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await["accountUsernameNotice"],
-        json!({"previousName": "ada", "currentName": "renamed", "endedKeys": 1})
+        Value::Null
     );
 
     let holder = prepare(&fixture, "other", None);
@@ -801,11 +811,15 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     let response = finish_browser_login(&fixture, &flow, "account-username-collision").await;
     assert_signed_in(&response);
     let audit = login_success_audit(&fixture, "account-username-collision");
+    assert!(audit.get("accountUsername").is_none());
     assert_eq!(
-        audit["accountUsername"]["before"]["accountUsername"],
-        "renamed"
+        fixture
+            .store
+            .principal_account_username(&principal.principal_id)
+            .unwrap()
+            .name,
+        Some(name)
     );
-    assert_eq!(audit["accountUsername"]["after"], Value::Null);
     assert_eq!(
         fixture
             .store
@@ -817,16 +831,16 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() {
+async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_write_fails() {
     let fixture = oidc_browser_fixture_custom(
         false,
         false,
-        temp_path("microsoft-rename-audit-failure.audit.sqlite"),
-        |config| config.usernames.email_domains = vec!["example.test".into()],
+        temp_path("microsoft-assignment-audit-failure.audit.sqlite"),
+        |config| config.usernames.email_domains = vec!["listed.test".into()],
     )
     .await;
     let first = start_browser_login(&fixture, None).await;
-    assert_signed_in(&finish_browser_login(&fixture, &first, "before-rename").await);
+    assert_signed_in(&finish_browser_login(&fixture, &first, "before-assignment").await);
     let principal = fixture.store.list_principals().unwrap().remove(0);
     let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     connection.execute_batch(&format!(
@@ -834,7 +848,7 @@ async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() 
         crate::handlers::management::audit_actions::OIDC_LOGIN_SUCCEEDED,
     )).unwrap();
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
-    claims.email = Some("new@example.test".into());
+    claims.email = Some("new@listed.test".into());
     fixture.provider.set_next_claims(claims);
     let flow = start_browser_login(&fixture, None).await;
     let captured = super::super::install_trace_capture().start();
@@ -842,16 +856,16 @@ async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() 
         .run(finish_browser_login(
             &fixture,
             &flow,
-            "rename-audit-failure",
+            "assignment-audit-failure",
         ))
         .await;
-    assert_callback_error(&response, "audit_unavailable", "rename-audit-failure");
+    assert_callback_error(&response, "audit_unavailable", "assignment-audit-failure");
     let events = captured.take_events();
     let callback = events
         .iter()
         .find(|event| {
             event["event"] == "oidc_claims_observed"
-                && event["agentRequestId"] == "rename-audit-failure"
+                && event["agentRequestId"] == "assignment-audit-failure"
         })
         .unwrap();
     let event = events
@@ -859,7 +873,7 @@ async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() 
         .find(|event| event["event"] == "oidc_account_username_audit_failed")
         .unwrap();
     assert_eq!(event["level"], "ERROR");
-    assert_eq!(event["agentRequestId"], "rename-audit-failure");
+    assert_eq!(event["agentRequestId"], "assignment-audit-failure");
     assert!(
         callback["brokerRequestId"]
             .as_str()
@@ -868,7 +882,7 @@ async fn microsoft_sign_in_logs_a_committed_rename_when_the_audit_write_fails() 
     assert_eq!(event["brokerRequestId"], callback["brokerRequestId"]);
     let change: Value = serde_json::from_str(event["accountUsername"].as_str().unwrap()).unwrap();
     assert_eq!(change["principal"], principal.principal_id);
-    assert_eq!(change["before"]["accountUsername"], "ada");
+    assert_eq!(change["before"], Value::Null);
     assert_eq!(change["after"]["accountUsername"], "new");
     assert_eq!(change["endedKeys"], 0);
 }
