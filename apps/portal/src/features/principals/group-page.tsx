@@ -15,7 +15,7 @@ import { AdminButton, AdminForm, AdminIconButton } from "../../components/admin-
 import { useEffect, useState, type ReactNode } from "react";
 import { useLocation, useParams } from "react-router";
 import type { ExternalGroupBinding, GroupDetail, GroupMemberRecord } from "../../types";
-import { errorMessage, identityDisplayName, principalIdentityLabel } from "../../lib/helpers";
+import { DIRECTORY_LIMIT_MESSAGE, errorMessage, identityDisplayName, principalIdentityLabel } from "../../lib/helpers";
 import { urlParam, urlStateSearch, useUrlState } from "../../lib/url-state";
 import { sortRows } from "../../lib/table-sort";
 import { MembershipSource } from "./principal-groups";
@@ -457,7 +457,7 @@ function mappingErrorMessage(binding: ExternalGroupBinding, admin: boolean) {
     case "directory_not_security_group":
       return "Microsoft requires a security group. Check the group type.";
     case "directory_too_large":
-      return "The group exceeds 10,000 members. Link a smaller security group.";
+      return `${DIRECTORY_LIMIT_MESSAGE} Link a smaller security group.`;
     default:
       return "The directory refresh failed.";
   }

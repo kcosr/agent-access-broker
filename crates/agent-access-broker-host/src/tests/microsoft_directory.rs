@@ -392,10 +392,16 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
             actor: "test".into(),
         })
         .unwrap();
-    queue(&f, 200, None, json!({"value":[user()]}));
+    let mut disabled = user();
+    disabled["id"] = json!(CLIENT_ID);
+    disabled["accountEnabled"] = json!(false);
+    disabled["mail"] = Value::Null;
+    queue(&f, 200, None, json!({"value":[user(), disabled]}));
     let (status, answer) = get(&f, &admin, users).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["result"]["results"][0]["objectId"], USER_OBJECT_ID);
+    assert_eq!(answer["result"]["results"][0]["accountEnabled"], true);
+    assert_eq!(answer["result"]["results"][1]["accountEnabled"], false);
     assert_eq!(
         answer["result"]["results"][0]["linkedPrincipalId"],
         "auditor"
@@ -1145,6 +1151,20 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
     assert!(patch("pending", true).is_ok());
     assert!(patch("pending", false).is_err());
     f.clock.advance_seconds(1);
+    let url = format!("/v1/admin/principals/{id}");
+    let set_status = |status: &str| {
+        f.app.clone().oneshot(
+            Request::patch(url.as_str())
+                .header(agent_access_provider::REQUEST_ID_HEADER, "set-status")
+                .extension(ConnectInfo(
+                    "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
+                ))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"status":status}).to_string()))
+                .unwrap(),
+        )
+    };
     // Admin disables both before the block and while already blocked.
     for before in [true, false] {
         if before {
@@ -1157,8 +1177,14 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
             on.set_principal_enabled(&id, true),
             Err(ManagedStoreError::PrincipalBlockedByMicrosoft)
         ));
+        let (_, detail) = get(&f, &admin, &url).await;
+        assert_eq!(detail["result"]["microsoftLiftsDisable"], !before);
         if !before {
-            on.set_principal_enabled(&id, false).unwrap();
+            let response = set_status("disabled").await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let (_, kept) = get(&f, &admin, &url).await;
+            assert!(kept["result"]["microsoftBlockedAt"].is_string());
+            assert_eq!(kept["result"]["microsoftLiftsDisable"], false);
         }
         queue(&f, 200, None, user());
         pass(&f).await;
@@ -1174,22 +1200,7 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
         detail["result"]["microsoftBlockedAt"].is_string(),
         "{detail}"
     );
-    let response = f
-        .app
-        .clone()
-        .oneshot(
-            Request::patch(format!("/v1/admin/principals/{id}"))
-                .header(agent_access_provider::REQUEST_ID_HEADER, "blocked-enable")
-                .extension(ConnectInfo(
-                    "127.0.0.1:19001".parse::<SocketAddr>().unwrap(),
-                ))
-                .header("authorization", format!("Bearer {admin}"))
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"status":"active"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = set_status("active").await.unwrap();
     let status = response.status();
     let body = super::super::response_json(response).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");

@@ -211,9 +211,10 @@ export function usePrincipalActions() {
     }
 
     async function linkMicrosoft(principalId: string, userObjectId: string) {
-      await attempt((current) => brokerApi.adminLinkMicrosoftLogin(current, principalId, userObjectId));
+      const saved = await attempt((current) => brokerApi.adminLinkMicrosoftLogin(current, principalId, userObjectId));
       toast("Microsoft sign-in linked", { tone: "success" });
       refreshMembership();
+      return saved;
     }
 
     async function unlinkMicrosoft(principalId: string) {

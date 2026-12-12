@@ -158,6 +158,7 @@ async fn search(
                         "displayName": user.name(),
                         "mail": user.email(),
                         "userPrincipalName": user.user_principal_name.as_deref().and_then(directory::display_name),
+                        "accountEnabled": user.account_enabled,
                         "linkedPrincipalId": owners.get(&user.id),
                     })
                 })

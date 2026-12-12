@@ -91,7 +91,7 @@ export function CreatePrincipalModal({ kind, onClose }: { kind: "user" | "servic
         {!serviceAccount ? <Checkbox
           label="Create a local account instead"
           checked={localAccount}
-          onChange={(event) => { setLocalAccount(event.target.checked); setAcknowledged(false); setError(null); }}
+          onChange={(event) => { setLocalAccount(event.target.checked); setObjectId(""); setAcknowledged(false); setError(null); }}
         /> : null}
         {enrollMicrosoft ? <>
           {!microsoftAvailable ? <Banner tone="warning" slim>Microsoft account creation requires managed identity and a configured Microsoft tenant. You can explicitly choose a local account instead.</Banner> : null}

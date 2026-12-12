@@ -588,7 +588,7 @@ export const brokerApi = {
       { method: "DELETE" }, session
     ),
   adminLinkMicrosoftLogin: (session: Session, principalId: string, userObjectId: string) =>
-    managementRequest<LoginMethodRecord>(
+    managementRequest<LoginMethodRecord & { accountUsernameChange?: AccountUsernameChange | null }>(
       `/v1/admin/principals/${enc(principalId)}/login-methods/oidc/microsoft`,
       { method: "PUT", body: JSON.stringify({ userObjectId }) },
       session

@@ -773,7 +773,7 @@ before linking its principal. Creating or editing an email reservation returns
 
 | GET route | Result |
 | --- | --- |
-| `/v1/admin/directory/microsoft/users?q=…` | Up to 20 results with `objectId`, `displayName`, `mail`, `userPrincipalName` and `linkedPrincipalId`. An email reservation in the configured tenant counts as linked. |
+| `/v1/admin/directory/microsoft/users?q=…` | Up to 20 results with `objectId`, `displayName`, `mail`, `userPrincipalName`, `accountEnabled` and `linkedPrincipalId`. The boolean `accountEnabled` reflects Microsoft’s status at search time. An email reservation in the configured tenant counts as linked. |
 | `/v1/admin/directory/microsoft/groups?q=…` | Up to 20 security groups with `objectId`, `displayName` and `mappedGroupId`. Text search omits groups that Microsoft reports as non-security groups. A response from Microsoft with more than 20 rows fails the search before filtering. |
 | `/v1/admin/directory/microsoft/groups/{object_id}/members` | `group`, `count` and live transitive `members`, each with `objectId`, `displayName`, `mail`, `accountEnabled` and `principalId`. The preview uses the linked object ID first, then a pending reservation for the same email in the configured tenant. Unmatched members have a null `principalId`. |
 
@@ -795,7 +795,11 @@ switch on, combining it with `autoEnrollNewMicrosoftUsers: true` returns HTTP
 409 `group_membership_managed_by_microsoft`.
 
 The administrator principal list, detail and create responses include `microsoftBlockedAt`, a timestamp
-or null. While directory integration is enabled, a profile PATCH returns
+or null. For a blocked account, the detail response also includes the boolean
+`microsoftLiftsDisable`. When true, lifting the Microsoft block restores the account.
+A PATCH with `{"status":"disabled"}` sets this flag to false and leaves the block in
+place, so the account stays disabled even after Microsoft restores access.
+While directory integration is enabled, a profile PATCH returns
 `input_invalid` for a linked account’s display name or email or a pending
 account’s email. Enabling a blocked account returns HTTP 409
 `principal_blocked_by_microsoft`. Config status exposes `microsoftDirectory.enabled` and the number of active mappings reporting a directory error in `microsoftDirectory.failingMappings`.

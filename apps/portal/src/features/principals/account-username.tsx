@@ -18,12 +18,12 @@ import { useAccountUsernameActions } from "../../mutations/access-keys";
 
 /**
  * What the last saved change did, from the server; shown in the section whose
- * save made it (`profile` for an email, `username` for the name or mode)
- * until dismissed or the next change.
+ * save made it until dismissed or the next change.
  */
-export type UsernameNotice = { principalId: string; source: "profile" | "username"; text: string; changed: boolean } | null;
+type UsernameSource = "profile" | "username" | "microsoft";
+export type UsernameNotice = { principalId: string; source: UsernameSource; text: string; changed: boolean } | null;
 
-export function UsernameChangeNotice({ notice, principalId, source, onDismiss }: { notice: UsernameNotice; principalId: string; source: "profile" | "username"; onDismiss: () => void }) {
+export function UsernameChangeNotice({ notice, principalId, source, onDismiss }: { notice: UsernameNotice; principalId: string; source: UsernameSource; onDismiss: () => void }) {
   if (!notice || notice.principalId !== principalId || notice.source !== source) return null;
   return <Banner tone={notice.changed ? "warning" : "info"} live onDismiss={onDismiss} title="Username after the change">{notice.text}</Banner>;
 }

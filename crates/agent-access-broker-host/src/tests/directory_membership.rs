@@ -202,6 +202,86 @@ async fn microsoft_directory_timer_applies_membership_when_only_profile_fields_d
 }
 
 #[tokio::test]
+async fn microsoft_directory_timer_honors_agreed_disable_without_using_a_disputed_profile() {
+    for (field, alternate) in [
+        ("displayName", "Another Name"),
+        ("mail", "other@example.test"),
+    ] {
+        let f = oidc_browser_fixture(false).await;
+        let mappings = add_mapping(&f, TENANT_ID);
+        link_test_account(&f, "person", USER_OBJECT_ID);
+        enable_directory_with_mappings(&f);
+        for id in &mappings {
+            list(&f, id, vec![member(USER_OBJECT_ID, true)]);
+        }
+        pass(&f).await;
+        assert_eq!(evidence(&f, "person").len(), 2);
+        let before = f.store.principal("person").unwrap();
+
+        // Neither of the two new profiles should replace the last known one.
+        let mut first = member(USER_OBJECT_ID, false);
+        first["displayName"] = json!("New Name");
+        first["mail"] = json!("new@example.test");
+        let mut second = first.clone();
+        second[field] = json!(alternate);
+        list(&f, &mappings[0], vec![first]);
+        list(&f, &mappings[1], vec![second]);
+        queue(&f, 503, None, json!({}));
+        pass(&f).await;
+
+        let after = f.store.principal("person").unwrap();
+        assert!(evidence(&f, "person").is_empty());
+        assert_eq!(after.status, "disabled");
+        assert!(f.store.microsoft_blocked_at("person").unwrap().is_some());
+        assert_eq!(
+            (after.display_name, after.email),
+            (before.display_name, before.email)
+        );
+        assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 9);
+        let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+        let block = audit
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["action"] == "microsoft_directory.account_updated")
+            .unwrap();
+        assert_eq!(
+            block["providerAudit"]["microsoftDirectory"]["blockReason"],
+            "disabled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn microsoft_directory_timer_ignores_superseded_list_disables() {
+    let f = oidc_browser_fixture(false).await;
+    let admin = token(&f, "admin", PrincipalRole::Admin);
+    link_test_account(&f, "person", USER_OBJECT_ID);
+    enable_directory_with_mappings(&f);
+    let gate = hold_graph(&f);
+    queue(&f, 200, None, group());
+    let timer = pass(&f);
+    tokio::pin!(timer);
+    tokio::select! { _=wait_for_graph(&f)=>(), _=&mut timer=>panic!("timer finished unexpectedly") }
+    queue(&f, 503, None, json!({}));
+    let (_, newer) = refresh(&f, &admin).await;
+    assert_eq!(
+        newer["result"][0]["directoryError"],
+        "directory_unavailable"
+    );
+    let first = member(USER_OBJECT_ID, false);
+    let mut second = first.clone();
+    second["displayName"] = json!("Another Name");
+    queue(&f, 200, None, json!({"value":[first, second]}));
+    queue(&f, 503, None, json!({}));
+    gate.add_permits(1);
+    timer.await;
+    assert!(f.store.microsoft_blocked_at("person").unwrap().is_none());
+    assert_eq!(f.store.principal("person").unwrap().status, "active");
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);
+}
+
+#[tokio::test]
 async fn microsoft_directory_refresh_now_preserves_disputed_people_and_applies_other_changes() {
     let f = oidc_browser_fixture(false).await;
     let ids = add_mapping(&f, TENANT_ID);
@@ -458,6 +538,30 @@ async fn microsoft_directory_worker_retries_only_a_pass_that_could_not_reach_mic
         f.provider.state.lock().unwrap().graph_requests.len(),
         before
     );
+}
+
+#[tokio::test]
+async fn microsoft_directory_timer_retries_total_account_outages_without_mappings() {
+    let f = oidc_browser_fixture(false).await;
+    let state = f.broker.state();
+    enable_directory(&f);
+    let run = || crate::directory_refresh::refresh_accounts(&state, state.current());
+    assert_eq!(run().await, RefreshOutcome::Normal);
+    link_test_account(&f, "a", USER_OBJECT_ID);
+    queue(&f, 503, None, json!({}));
+    assert_eq!(run().await, RefreshOutcome::MicrosoftUnavailable);
+    assert!(f.store.microsoft_blocked_at("a").unwrap().is_none());
+
+    // A definitive missing user and a successful read both end the outage.
+    link_test_account(&f, "b", CLIENT_ID);
+    queue(&f, 503, None, json!({}));
+    queue(&f, 404, None, resource_not_found());
+    assert_eq!(run().await, RefreshOutcome::Normal);
+    assert!(f.store.microsoft_blocked_at("b").unwrap().is_some());
+    queue(&f, 200, None, user());
+    queue(&f, 503, None, json!({}));
+    assert_eq!(run().await, RefreshOutcome::Normal);
+    assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 5);
 }
 
 #[tokio::test]
@@ -1720,6 +1824,47 @@ async fn microsoft_directory_token_failure_stops_later_reads_and_applies_complet
     let fake = f.provider.state.lock().unwrap();
     assert_eq!(fake.app_tokens, 3);
     assert_eq!(fake.graph_requests.len(), 2);
+}
+
+#[tokio::test]
+async fn microsoft_directory_token_failure_on_a_dispute_preserves_other_completed_disables() {
+    for covered in ["a-covered", "z-covered"] {
+        let f = oidc_browser_fixture(false).await;
+        let ids = add_mapping(&f, TENANT_ID);
+        link_test_account(&f, "disputed", USER_OBJECT_ID);
+        link_test_account(&f, covered, CLIENT_ID);
+        link_test_account(&f, "uncovered", GROUP_ID);
+        enable_directory_with_mappings(&f);
+        {
+            let mut fake = f.provider.state.lock().unwrap();
+            // The two groups each use a token for the object and member reads.
+            for _ in 0..4 {
+                fake.app_token_responses.push_back(fake_response(
+                    200,
+                    None,
+                    FakeBody::Json(json!({
+                        "access_token":"fixture-graph-token","token_type":"Bearer","expires_in":30
+                    })),
+                ));
+            }
+            fake.app_token_responses
+                .push_back(fake_response(503, None, FakeBody::Json(json!({}))));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            list(
+                &f,
+                id,
+                vec![member(USER_OBJECT_ID, i == 0), member(CLIENT_ID, false)],
+            );
+        }
+        pass(&f).await;
+        assert!(f.store.microsoft_blocked_at(covered).unwrap().is_some());
+        assert!(f.store.microsoft_blocked_at("disputed").unwrap().is_none());
+        assert!(f.store.microsoft_blocked_at("uncovered").unwrap().is_none());
+        let fake = f.provider.state.lock().unwrap();
+        assert_eq!(fake.app_tokens, 5);
+        assert_eq!(fake.graph_requests.len(), 4);
+    }
 }
 
 #[tokio::test]

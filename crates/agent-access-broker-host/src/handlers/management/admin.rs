@@ -2257,7 +2257,7 @@ pub(crate) async fn admin_principals_get(
             store.access_key_account_problem(&principal_for_store)?,
         );
         Ok((
-            store.microsoft_blocked_at(&principal_for_store)?,
+            store.microsoft_block_state(&principal_for_store)?,
             principal,
             membership,
             policy_grants,
@@ -2268,7 +2268,7 @@ pub(crate) async fn admin_principals_get(
     .await
     {
         Ok((
-            blocked_at,
+            (blocked_at, lifts_disable),
             principal,
             membership,
             policy_grants,
@@ -2317,6 +2317,9 @@ pub(crate) async fn admin_principals_get(
             );
             let mut detail = json!(detail);
             detail["microsoftBlockedAt"] = json!(blocked_at);
+            if blocked_at.is_some() {
+                detail["microsoftLiftsDisable"] = json!(lifts_disable);
+            }
             detail["agentTokenIssuancePolicy"] = json!(issuance_policy);
             detail["accessKeyTypes"] = json!(access_key_facts.0);
             detail["accessKeyTypePolicy"] = json!(access_key_facts.1);

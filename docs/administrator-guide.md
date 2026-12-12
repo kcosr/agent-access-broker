@@ -967,15 +967,22 @@ assign fresh administrative credentials after a promotion. See [roles](roles.md)
 
 With directory integration on, select **Create user** and search for the Microsoft
 user by name, email or object ID. The account gets the directory name, email and
-linked groups. Microsoft-disabled users are created blocked. To link an existing
-user, select the Microsoft user on its Overview page. Cancel any pending email
-reservation first. A conflict identifies the account that already owns the object
-ID or reserved email.
+linked groups. Search results flag disabled Microsoft users. You can prepare
+their accounts, but they start blocked.
+
+To link an existing user, cancel any pending email reservation first. Select
+the Microsoft user on the Broker account’s Overview page. A conflict identifies
+the account that already owns the object ID or reserved email. Broker checks the
+selected identity again when you confirm. **Linking a disabled identity blocks
+the entire account immediately**, including local password sign-in. If the
+username follows email, a different Microsoft email can rename the account
+and end keys issued under its old name. Check the result for keys to replace.
 
 Select a security group when creating a group or adding a mapping on its
-Microsoft tab. The preview shows the member count and compares members against
-the local group. You can confirm a link even when the preview is unavailable or
-exceeds 10,000 members. A failing mapping grants no new membership.
+Microsoft tab. The preview shows the member count, every local and overlapping
+member, and the first 500 remaining Microsoft members. You can link without
+a preview. If the list exceeds 10,000 members or 100 pages, refreshes
+also fail until the group is within both limits. A failing mapping grants no new membership.
 
 
 The operator configures single-tenant Microsoft sign-in and a recovery local login
@@ -1084,8 +1091,9 @@ follows email and ends its old keys. Manual usernames stay as assigned.
 
 **Blocked by Microsoft** marks a disabled or missing directory user. This has the
 same effect as disabling the account locally. An enabled response to a later
-user-by-ID read lifts Microsoft's block. A separate administrator disable still
-holds. Enabling a blocked account while the switch is on returns
+user-by-ID read lifts Microsoft's block. Choose **Keep disabled locally** on a
+blocked user to require a separate administrator decision before access returns.
+An existing local disable still holds. Enabling a blocked account while the switch is on returns
 `principal_blocked_by_microsoft`. With the switch off, an administrator may enable
 it and clear the block. Unlinking clears the Microsoft markers and keeps the
 current account status.

@@ -66,6 +66,7 @@ async function fixture(page: Page, pending = true) {
       result = write ? principal : [principal];
     } else if (path === `/v1/admin/principals/${principal.principalId}`) {
       if (write) Object.assign(principal, body);
+      if (write && body.status === "disabled" && principal.microsoftBlockedAt) principal.microsoftLiftsDisable = false;
       result = principal;
     } else if (path === endpoint) {
       if (method === "POST") principal.microsoftEnrollment = { ...reservation(), matchEmail: body.email as string };
@@ -356,6 +357,7 @@ test("directory profiles show their block and protect only the fields managed by
   model.linked = true;
   model.principal.signInMethods.microsoft = "active";
   model.principal.microsoftBlockedAt = stamp.updatedAt;
+  model.principal.microsoftLiftsDisable = true;
   model.principal.status = "disabled";
   await page.reload();
   await expect(page.getByText("Blocked by Microsoft", {exact:true})).toBeVisible();
@@ -407,6 +409,31 @@ test("directory profiles show their block and protect only the fields managed by
     }
     await expect(page.getByRole("columnheader", {name:"Groups",exact:true})).toBeInViewport({ratio:1});
   }
+});
+
+test("an administrator can keep a Microsoft-blocked user disabled locally", async ({page}) => {
+  const model = await fixture(page, false);
+  model.directoryEnabled = model.linked = true;
+  model.principal.signInMethods.microsoft = "active";
+  model.principal.microsoftBlockedAt = stamp.updatedAt;
+  model.principal.microsoftLiftsDisable = true;
+  model.principal.status = "disabled";
+  await page.goto(assets.baseUrl + "/ui/admin/principals/prepared");
+  const keep = page.getByRole("button", {name: "Keep disabled locally", exact: true});
+  const enable = page.getByRole("button", {name: "Enable user", exact: true});
+  await keep.click();
+  const dialog = page.getByRole("alertdialog", {name: "Keep disabled locally?"});
+  await expect(dialog).toContainText("will stay disabled even if Microsoft restores access");
+  expect(model.writes).toEqual([]);
+  await dialog.getByRole("button", {name: "Keep disabled locally"}).click();
+  await expect(page.getByText(/An administrator also disabled this account/)).toBeVisible();
+  expect(model.writes).toEqual([{method: "PATCH", path: "/v1/admin/principals/prepared", body: {status: "disabled"}}]);
+  await expect(keep).toHaveCount(0);
+  await expect(enable).toHaveCount(0);
+  model.directoryEnabled = false;
+  await page.reload();
+  await expect(enable).toBeVisible();
+  await expect(keep).toHaveCount(0);
 });
 
 test("an unlinked user's profile help follows the directory switch", async ({page}) => {

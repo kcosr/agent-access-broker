@@ -122,10 +122,14 @@ pub struct MicrosoftDirectoryAccountChange {
 }
 
 pub(super) fn blocked_at(conn: &Connection, id: &str) -> Result<Option<String>, ManagedStoreError> {
+    Ok(block_state(conn, id)?.0)
+}
+
+fn block_state(conn: &Connection, id: &str) -> Result<(Option<String>, bool), ManagedStoreError> {
     conn.query_row(
-        "SELECT microsoft_blocked_at FROM principals WHERE principal_id=?1",
+        "SELECT microsoft_blocked_at, microsoft_lifts_disable FROM principals WHERE principal_id=?1",
         [id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .map_err(sql_unavailable)
 }
@@ -152,6 +156,14 @@ impl ManagedStore {
             .map_err(sql_unavailable)?
             .collect::<Result<_, _>>()
             .map_err(sql_unavailable)
+    }
+
+    /// Read the block and whether lifting it will restore access together.
+    pub fn microsoft_block_state(
+        &self,
+        id: &str,
+    ) -> Result<(Option<String>, bool), ManagedStoreError> {
+        block_state(&self.connection.lock().unwrap(), id)
     }
 
     pub fn microsoft_blocked_at(&self, id: &str) -> Result<Option<String>, ManagedStoreError> {
@@ -193,7 +205,8 @@ impl ManagedStore {
         )
     }
 
-    /// A missing user represents a confirmed 404 on the by-ID user request.
+    /// A missing profile is a confirmed by-ID 404 or an agreed list disable
+    /// with conflicting profile fields. Neither case changes the stored profile.
     pub fn apply_microsoft_directory_account(
         &self,
         generation: u64,
@@ -235,7 +248,7 @@ impl ManagedStore {
         update.wake_revocations();
         Ok(update.changed().then(|| MicrosoftDirectoryAccountChange {
             blocked: update.blocked,
-            block_reason: update.blocked.then_some(if user.is_some() {
+            block_reason: update.blocked.then_some(if user.is_some() || !by_id {
                 "disabled"
             } else {
                 "not_found"

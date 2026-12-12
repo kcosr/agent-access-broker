@@ -1,9 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, brokerApi } from "../../api";
 import { useSession } from "../../app/session";
 import { FormError } from "../../components/form";
-import { errorMessage, identityDisplayName } from "../../lib/helpers";
+import { DIRECTORY_LIMIT_MESSAGE, errorMessage, identityDisplayName } from "../../lib/helpers";
 import { portalQueryKeys, viewerKey } from "../../lib/portal-queries";
 import type { DirectoryChoice, DirectoryMemberList, GroupMemberRecord, GroupRecord, PrincipalRecord } from "../../types";
 import { Badge, Banner, Button, Combobox, type ComboOption, DataTable, Modal, plural } from "../../workbench";
@@ -49,7 +49,9 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
         return {
           value: row.objectId,
           label: kind === "groups" && linked ? `${row.displayName} · ${linked}` : row.displayName,
-          description: kind === "users" && linked ? `${identity} · ${linked}` : identity,
+          description: kind === "users"
+            ? [identity, row.accountEnabled === false && "Disabled in Microsoft", linked].filter(Boolean).join(" · ")
+            : identity,
           disabled: Boolean(owner && owner !== allowOwner),
         };
       }));
@@ -77,10 +79,12 @@ export function DirectoryPicker({ kind, value, onChange, disabled, allowOwner }:
     {detail && detail !== picked?.displayName ? <div className="mt-1 break-all wb-muted">
       {detail === picked?.objectId ? <span className="wb-num">{detail}</span> : detail}
     </div> : null}
+    {picked?.objectId === value && picked.accountEnabled === false &&
+      <Banner tone="warning" slim live>Disabled in Microsoft. Saving will immediately block this Broker account.</Banner>}
   </div>;
 }
 
-export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, onConfirm }: {
+export function ConfirmDirectoryGroup({ objectId, name, members, onClose, onConfirm }: {
   objectId: string; name: string; members?: GroupMemberRecord[]; onClose: () => void;
   onConfirm: () => Promise<void>;
 }) {
@@ -118,7 +122,7 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
       <p className="pt-prose">{list.count} {plural(list.count, "member")} in Microsoft</p>
       <DirectoryMembersTable list={list} members={members} preview />
     </> : readError === "too-large" ? (
-      <Banner tone="info">This group exceeds the 10,000-member limit. You can link it without a preview.</Banner>
+      <Banner tone="warning">{DIRECTORY_LIMIT_MESSAGE} Linking it prevents manual additions, and membership cannot sync while the group exceeds either limit.</Banner>
     ) : readError ? (
       <Banner tone="danger" live>Microsoft could not return the member list. Choose Link group to continue without a preview.</Banner>
     ) : <p role="status">Reading members from Microsoft…</p>}
@@ -126,16 +130,26 @@ export function ConfirmDirectoryGroup({ objectId, name, members = [], onClose, o
   </Modal>;
 }
 
-export function DirectoryMembersTable({ list, members, preview = false }: {
-  list: DirectoryMemberList; members: GroupMemberRecord[]; preview?: boolean;
+const PREVIEW_ENTRA_LIMIT = 500;
+
+export const DirectoryMembersTable = memo(function DirectoryMembersTable({ list, members = [], preview = false }: {
+  list: DirectoryMemberList; members?: GroupMemberRecord[]; preview?: boolean;
 }) {
   const memberships = new Map(members.map(member => [member.principalId, member.membership]));
-  const rows = list.members.map(member => {
-    const membership = member.principalId ? memberships.get(member.principalId) : null;
-    const local = membership?.source === "local" || membership?.source === "local_and_microsoft";
+  function isLocal(principalId: string | null) {
+    const source = principalId ? memberships.get(principalId)?.source : null;
+    return source === "local" || source === "local_and_microsoft";
+  }
+  // Keep the comparison complete for every local member, even at the end of a large group.
+  let entraOnly = 0;
+  const visible = preview
+    ? list.members.filter(member => isLocal(member.principalId) || ++entraOnly <= PREVIEW_ENTRA_LIMIT)
+    : list.members;
+  const omitted = list.members.length - visible.length;
+  const rows = visible.map(member => {
     let source = "Entra";
-    if (local) source = "Both";
-    else if (!preview && member.principalId && !membership) source = "Not in group";
+    if (isLocal(member.principalId)) source = "Both";
+    else if (!preview && member.principalId && !memberships.get(member.principalId)) source = "Not in group";
     return {
       id: member.objectId, name: member.displayName, email: member.mail, principal: member.principalId,
       status: member.accountEnabled ? "Enabled" : "Disabled", source,
@@ -144,20 +158,22 @@ export function DirectoryMembersTable({ list, members, preview = false }: {
   if (preview) {
     const listed = new Set(rows.map(row => row.principal));
     for (const member of members) {
-      const source = member.membership?.source;
-      if (listed.has(member.principalId) || (source !== "local" && source !== "local_and_microsoft")) continue;
+      if (listed.has(member.principalId) || !isLocal(member.principalId)) continue;
       rows.push({ id: `local:${member.principalId}`, name: member.displayName || member.principalId, email: member.email ?? null,
         principal: member.principalId, status: "—", source: "Local" });
     }
   }
-  return <DataTable label={preview ? "Microsoft group preview" : "Members in Microsoft"} rows={rows} rowId={row => row.id}
-    columns={[
-      {key:"name",header:"Name",wrap:true,grow:1,cell:row=>row.name},
-      {key:"email",header:"Email",wrap:true,grow:2,cell:row=>row.email},
-      {key:"status",header:"Microsoft account",cell:row=>row.status === "Disabled" ? <Badge tone="danger">Disabled</Badge> : row.status},
-      {key:"principal",header:"Broker account",cell:row=>row.principal
-        ? <span className="pt-directory-account-id wb-num" title={row.principal}>{row.principal}</span>
-        : "No Broker account"},
-      {key:"source",header:"Membership",cell:row=>row.source === "Not in group" ? row.source : <Badge>{row.source}</Badge>},
-    ]} />;
-}
+  return <>
+    {omitted > 0 && <p className="pt-prose">Showing all local members and the first {PREVIEW_ENTRA_LIMIT} Entra-only members. {omitted} more {plural(omitted, "member")} in Microsoft.</p>}
+    <DataTable label={preview ? "Microsoft group preview" : "Members in Microsoft"} rows={rows} rowId={row => row.id}
+      columns={[
+        {key:"name",header:"Name",wrap:true,grow:1,cell:row=>row.name},
+        {key:"email",header:"Email",wrap:true,grow:2,cell:row=>row.email},
+        {key:"status",header:"Microsoft account",cell:row=>row.status === "Disabled" ? <Badge tone="danger">Disabled</Badge> : row.status},
+        {key:"principal",header:"Broker account",cell:row=>row.principal
+          ? <span className="pt-directory-account-id wb-num" title={row.principal}>{row.principal}</span>
+          : "No Broker account"},
+        {key:"source",header:"Membership",cell:row=>row.source === "Not in group" ? row.source : <Badge>{row.source}</Badge>},
+      ]} />
+  </>;
+});

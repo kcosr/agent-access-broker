@@ -269,7 +269,47 @@ impl MappingPass {
         disputed
     }
 }
-type CoveredAccounts = BTreeMap<String, Option<User>>;
+
+#[derive(Default)]
+enum ListedAccount {
+    #[default]
+    Missing,
+    Profile(User),
+    ConflictingProfile {
+        disabled: bool,
+    },
+}
+
+// Only the timer needs profiles. Ignore superseded lists, and always use a
+// direct read for blocked accounts and contradictory enabled states.
+fn listed_accounts(
+    accepted: Vec<Vec<User>>,
+    accounts: &[MicrosoftDirectoryAccount],
+    disputed: &BTreeSet<String>,
+) -> BTreeMap<String, ListedAccount> {
+    if accepted.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut covered: BTreeMap<_, _> = accounts
+        .iter()
+        .filter(|a| !a.blocked && !disputed.contains(&a.object_id))
+        .map(|a| (a.object_id.clone(), ListedAccount::Missing))
+        .collect();
+    for user in accepted.into_iter().flatten() {
+        if let Some(entry) = covered.get_mut(&user.id) {
+            match entry {
+                ListedAccount::Missing => *entry = ListedAccount::Profile(user),
+                ListedAccount::Profile(prior) if *prior != user => {
+                    *entry = ListedAccount::ConflictingProfile {
+                        disabled: !user.account_enabled,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    covered
+}
 
 /// The same owner holds the commit and the audit if its HTTP or timer waiter goes away.
 pub(crate) async fn apply_mappings(
@@ -277,9 +317,11 @@ pub(crate) async fn apply_mappings(
     snapshot: &Arc<RuntimeSnapshot>,
     pass: MappingPass,
     actor: String,
-) -> Result<CoveredAccounts, ManagedStoreError> {
+) -> Result<(), ManagedStoreError> {
     let disputed = pass.disputes();
-    let result = commit_mappings(state, snapshot, pass, disputed, actor).await;
+    let result = commit_mappings(state, snapshot, pass, disputed, actor)
+        .await
+        .map(drop);
     state
         .current()
         .warn_if_no_active_administrator("refresh")
@@ -292,7 +334,7 @@ async fn commit_mappings(
     pass: MappingPass,
     disputed: BTreeMap<String, Option<bool>>,
     actor: String,
-) -> Result<CoveredAccounts, ManagedStoreError> {
+) -> Result<Vec<Vec<User>>, ManagedStoreError> {
     let provider = provider(snapshot).ok_or(ManagedStoreError::OidcProviderUnavailable)?;
     let generation = provider.provider_generation();
     let clock = provider.clock_arc();
@@ -316,11 +358,11 @@ async fn commit_mappings(
                     Ok((applied, pass.reads))
                 })
                 .await?;
-            let reads: BTreeMap<_, _> = reads
+            let mut reads: BTreeMap<_, _> = reads
                 .into_iter()
                 .map(|r| (r.binding_id, r.result))
                 .collect();
-            let mut covered = CoveredAccounts::new();
+            let mut accepted = Vec::new();
             for (binding, change) in applied {
                 if let Some(change) = change {
                     audit_directory(
@@ -332,20 +374,11 @@ async fn commit_mappings(
                     )
                     .await;
                 }
-                if let Some(Ok((_, users))) = reads.get(&binding) {
-                    for user in users {
-                        covered
-                            .entry(user.id.clone())
-                            .and_modify(|previous| {
-                                if previous.as_ref() != Some(user) {
-                                    *previous = None;
-                                }
-                            })
-                            .or_insert_with(|| Some(user.clone()));
-                    }
+                if let Some(Ok((_, users))) = reads.remove(&binding) {
+                    accepted.push(users);
                 }
             }
-            Ok(covered)
+            Ok(accepted)
         }
         .in_current_span()
         .with_current_subscriber(),
@@ -415,8 +448,9 @@ async fn refresh_accounts_inner(
             return RefreshOutcome::Normal;
         }
     };
+    let no_mappings = pass.reads.is_empty();
     let any_mapping_succeeded = pass.reads.iter().any(|read| read.result.is_ok());
-    let all_mappings_unavailable = !pass.reads.is_empty()
+    let all_mappings_unavailable = !no_mappings
         && pass
             .reads
             .iter()
@@ -455,7 +489,7 @@ async fn refresh_accounts_inner(
         }
     }
     let disputed_ids: BTreeSet<_> = disputed.keys().cloned().collect();
-    let covered = match commit_mappings(
+    let accepted = match commit_mappings(
         state,
         snapshot,
         pass,
@@ -464,7 +498,7 @@ async fn refresh_accounts_inner(
     )
     .await
     {
-        Ok(covered) => covered,
+        Ok(accepted) => accepted,
         Err(ManagedStoreError::VersionConflict | ManagedStoreError::OidcProviderUnavailable) => {
             return RefreshOutcome::SnapshotChanged;
         }
@@ -477,60 +511,65 @@ async fn refresh_accounts_inner(
             return outcome(token_failed);
         }
     };
+    let mut covered = listed_accounts(accepted, &accounts, &disputed_ids);
     // Check just before starting each request, including futures already buffered.
     // Completed member lists and by-ID answers can still be applied after a refusal.
     let allow_by_id = AtomicBool::new(!token_failed && !account_read_refused);
     let reads = stream::iter(accounts)
         .map(|account| {
-            let from_list = (!account.blocked)
-                .then(|| covered.get(&account.object_id))
-                .flatten()
-                .and_then(Option::as_ref)
-                .cloned();
+            let listed = covered.remove(&account.object_id).unwrap_or_default();
             let decision = decisions.remove(&account.object_id);
             let disputed = disputed_ids.contains(&account.object_id);
             let allow_by_id = &allow_by_id;
             async move {
-                let by_id = decision.is_some() || from_list.is_none();
-                let result = match (decision, from_list) {
-                    (Some(read), _) => read,
-                    (_, Some(user)) if !disputed => Ok(user),
-                    _ if !disputed && allow_by_id.load(Ordering::Relaxed) => {
-                        provider.directory_user(&account.object_id).await
+                let lookup = match decision {
+                    None if !matches!(listed, ListedAccount::Profile(_))
+                        && !disputed
+                        && allow_by_id.load(Ordering::Relaxed) =>
+                    {
+                        Some(provider.directory_user(&account.object_id).await)
                     }
-                    _ => return None,
+                    other => other,
                 };
-                Some((account, result, by_id))
+                (account, listed, lookup)
             }
         })
-        .buffer_unordered(4)
-        .filter_map(std::future::ready);
+        .buffer_unordered(4);
     tokio::pin!(reads);
-    while let Some((account, read, by_id)) = reads.next().await {
+    let mut account_answered = false;
+    let mut account_unavailable = false;
+    while let Some((account, listed, lookup)) = reads.next().await {
         if !Arc::ptr_eq(&state.current(), snapshot) {
             return RefreshOutcome::SnapshotChanged;
         }
-        let user = match read {
-            Ok(user) => Some(user),
-            Err(failure)
+        let (user, by_id) = match lookup {
+            Some(Ok(user)) => (Some(user), true),
+            Some(Err(failure))
                 if failure.kind == DirectoryError::NotFound
                     && failure.endpoint == Endpoint::Graph =>
             {
-                None
+                (None, true)
             }
-            Err(failure) => {
-                tracing::warn!(event="microsoft_directory_account_read_failed",principalId=%account.principal_id,
-                    reasonCode=failure.kind.reason().as_str(),httpStatus=failure.status,"Could not read Microsoft account");
-                if failure.graph_access_refused() {
-                    allow_by_id.store(false, Ordering::Relaxed);
+            other => {
+                if let Some(Err(failure)) = other {
+                    tracing::warn!(event="microsoft_directory_account_read_failed",principalId=%account.principal_id,
+                        reasonCode=failure.kind.reason().as_str(),httpStatus=failure.status,"Could not read Microsoft account");
+                    account_unavailable |= failure.kind == DirectoryError::Unavailable;
+                    token_failed |= failure.endpoint == Endpoint::Token;
+                    if token_failed || failure.graph_access_refused() {
+                        allow_by_id.store(false, Ordering::Relaxed);
+                    }
                 }
-                if failure.endpoint == Endpoint::Token {
-                    token_failed = true;
-                    break;
+                match listed {
+                    ListedAccount::Profile(user) => (Some(user), false),
+                    // All accepted lists agree on the disable. Leave disputed
+                    // profile fields untouched until an individual read succeeds.
+                    ListedAccount::ConflictingProfile { disabled: true } => (None, false),
+                    _ => continue,
                 }
-                continue;
             }
         };
+        account_answered = true;
         if !account.changed(user.as_ref()) {
             continue;
         }
@@ -563,7 +602,15 @@ async fn refresh_accounts_inner(
             Err(error) => tracing::error!(%error, "Microsoft directory account owner failed"),
         }
     }
-    outcome(token_failed)
+    if no_mappings {
+        if account_unavailable && !account_answered {
+            RefreshOutcome::MicrosoftUnavailable
+        } else {
+            RefreshOutcome::Normal
+        }
+    } else {
+        outcome(token_failed)
+    }
 }
 
 async fn apply_and_audit(

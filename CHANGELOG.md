@@ -327,7 +327,8 @@ All notable changes to this project are documented in this file.
 
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,
-  and preview the members of a group before linking it. If every qualifying mapping
+  and preview group members. The portal flags disabled users before linking and
+  reports username changes and keys ended by the link. If every qualifying mapping
   changes during a first sign-in, add or link, retry the operation. Broker saves the
   account change only when its membership check completes. The CLI accepts
   `admin principals create --microsoft-user-object-id`. The existing sign-in
@@ -338,7 +339,8 @@ All notable changes to this project are documented in this file.
 - **Linked-group access and account status follow Entra while directory integration is on.**
   The hourly refresh reconciles membership for existing accounts and access keys,
   updates names and emails, and blocks disabled or deleted users. Administrators
-  can refresh a group immediately. When lists disagree about whether a person is enabled,
+  can refresh a group immediately and keep a blocked user disabled locally after
+  Microsoft restores the account. When lists disagree about whether a person is enabled,
   a successful list that omits them still removes its membership. A pass that cannot reach Microsoft retries
   after five minutes or the configured interval if shorter. Account checks continue when Graph
   refuses a group read. If Graph refuses an individual account read, the timer stops starting

@@ -1395,8 +1395,8 @@ once per configured interval. A generation-fenced transaction rechecks the tenan
 object ID, method ID and creation time before applying each response. The refresh
 writes the profile, any email-derived username change, and the Microsoft block
 together. Only a definitive user-by-ID 404 or a complete user reporting disabled
-can block. Only that user read reporting enabled can lift. A failed or incomplete
-read preserves the last account state. The worker audits each change as
+can block. Only an enabled read by ID can lift a block. A token failure stops
+new lookups while the worker still applies completed results. The worker audits each change as
 `microsoft_directory.account_updated`. A verified administrator add or link applies the same directory profile and membership rules in the transaction that attaches the method.
 
 #### Directory-backed group membership
@@ -1415,7 +1415,8 @@ fails, or the trigger only reads groups, each mapping that listed the person
 keeps its prior evidence for them. A successful list that omitted the person
 removes its evidence. Differences in name or email alone leave membership
 decisions to the lists. The timer reads the profile by ID to resolve those
-differences. Only an authoritative by-ID read can lift a block.
+differences. If the lookup fails, the stored profile stays unchanged. A unanimous
+disable from the accepted lists still blocks the account.
 
 Existing-account sign-in makes no directory request. JIT and pending completion
 use a bounded person read before the store transaction. Only mappings whose latest

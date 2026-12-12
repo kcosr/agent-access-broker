@@ -2587,10 +2587,12 @@ a Graph read. New and pending accounts are checked against the directory.
 5. Correct consent or connectivity. If Graph refuses a mapping read, the timer
    still checks accounts by ID using the application's user permission. If a
    by-ID account read returns HTTP 401 or 403, the timer starts no further
-   account reads in that pass. When no mapping succeeded, an app-token
-   failure or an unavailable response from every mapping schedules another pass
-   in five minutes (or the configured interval if shorter). A partial success
-   or permanent mapping errors alone keep the normal interval. Use **Refresh now** on the group's Microsoft tab to
+   account reads in that pass. Completed results still apply if a token request
+   fails. When no mapping succeeded, an app-token failure or an unavailable
+   response from every mapping schedules another pass in five minutes (or the
+   configured interval if shorter). The same retry applies when there are no
+   active mappings and every individual account lookup is unavailable. A partial
+   success or permanent mapping errors alone keep the normal interval. Use **Refresh now** on the group's Microsoft tab to
    retry its mappings, or restart to run a full pass immediately. To return
    to token-based membership, turn off only `directory_enabled` and reload.
    The expiry clock and configured renewal resume. A new sign-in can supply

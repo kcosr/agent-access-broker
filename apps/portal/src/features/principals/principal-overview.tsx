@@ -9,7 +9,7 @@ import { useModal } from "../../app/modal";
 import type { AccessKeyType, PrincipalAccessKeyTypes, PrincipalRecord, PrincipalRole } from "../../types";
 import { AccountUsernameSection, UsernameChangeNotice, type UsernameNotice } from "./account-username";
 import { PrincipalAccessKeyTypeTable } from "./access-key-type-settings";
-import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary, usernameSectionShown } from "../../lib/access-keys";
+import { accessKeyTypeSettingBlocker, accessKeyTypesSettingEqual, emailChangeWarning, usernameChangeSummary, usernameChangeWarning, usernameSectionShown } from "../../lib/access-keys";
 import { accessDraftPatch } from "../../lib/access-draft";
 import { useAccessDraft } from "./use-access-draft";
 import { AccessDraftConflict, TokenIssuanceControls, useIssuanceRegistry } from "./token-issuance-controls";
@@ -90,7 +90,7 @@ export function PrincipalOverview({
         <>
           <RoleSection key={principal.principalId} principal={principal} keyTypes={principal.kind === "user" ? keyTypes : []} refreshTypes={refreshTypes} />
           {principal.role === "service_policy_manager" ? <ManagedServicesSection principal={principal} /> : null}
-          <SignInSection principal={principal} loginMethods={loginMethods} groupWritesEnabled={groupWritesEnabled} />
+          <SignInSection principal={principal} loginMethods={loginMethods} groupWritesEnabled={groupWritesEnabled} notice={notice} onUsernameChange={setNotice} />
           {principal.kind === "user" ? (
             <>
               <IdentityAccessSection key={`access:${principal.principalId}`} principalId={principal.principalId} principalActive={principal.status === "active"} />
@@ -378,7 +378,13 @@ function ManagedServicesSection({ principal }: { principal: PrincipalDetail }) {
   </SettingsSection>;
 }
 
-function SignInSection({ principal, loginMethods, groupWritesEnabled }: { principal: PrincipalDetail; loginMethods: LoginMethodRecord[]; groupWritesEnabled: boolean }) {
+function SignInSection({ principal, loginMethods, groupWritesEnabled, notice, onUsernameChange }: {
+  principal: PrincipalDetail;
+  loginMethods: LoginMethodRecord[];
+  groupWritesEnabled: boolean;
+  notice: UsernameNotice;
+  onUsernameChange: (notice: UsernameNotice) => void;
+}) {
   const { session } = useSession();
   const principals = usePrincipalActions();
   const runner = useActionRunner();
@@ -400,12 +406,14 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
   const [enableError, setEnableError] = useState<string | null>(null);
   const localActive = localPassword?.status === "active";
   const enableLabel = localPassword ? "Re-enable local password sign-in" : "Enable local password sign-in";
-  useEffect(() => {
-    setObjectId("");
+  function selectIdentity(id: string) {
+    setObjectId(id);
     setConfirmId("");
     setAcknowledged(false);
-  }, [principal.principalId]);
-  const canLink = !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
+    setLinkError(null);
+  }
+  useEffect(() => { selectIdentity(""); }, [principal.principalId, directoryOn]);
+  const canLink = !linking && !enrollment && groupWritesEnabled && objectId.trim() && confirmId === principal.principalId && acknowledged;
   return (
     <SettingsSection title="Sign-in methods" description="Enrollment is separate from user status and broker-wide sign-in availability.">
       {session.loginOptions?.localPassword?.enabled === false ? <p className="pt-prose">Local password sign-in is disabled for this broker. Enrolled methods are retained.</p> : null}
@@ -491,6 +499,7 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
             )}
           </div>
           {renewal ? <StateCell label={renewal.text} tone={renewal.tone} /> : null}
+          <UsernameChangeNotice notice={notice} principalId={principal.principalId} source="microsoft" onDismiss={() => onUsernameChange(null)} />
           {!microsoft && principal.kind === "user" ? <MicrosoftEnrollmentControls principal={principal} /> : null}
           {control === "link" && !enrollment && (!directoryOn || canWriteAdmin(session)) ? (
             <AdminForm
@@ -501,10 +510,9 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 setLinking(true);
                 setLinkError(null);
                 try {
-                  await principals.linkMicrosoft(principal.principalId, objectId.trim());
-                  setObjectId("");
-                  setConfirmId("");
-                  setAcknowledged(false);
+                  const { accountUsernameChange } = await principals.linkMicrosoft(principal.principalId, objectId.trim());
+                  onUsernameChange(accountUsernameChange ? { principalId: principal.principalId, source: "microsoft", ...usernameChangeSummary(accountUsernameChange) } : null);
+                  selectIdentity("");
                 } catch (failure) {
                   setLinkError(errorMessage(failure));
                 } finally {
@@ -512,10 +520,13 @@ function SignInSection({ principal, loginMethods, groupWritesEnabled }: { princi
                 }
               }}
             >
-              {localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
+              {directoryOn ? <p className="pt-prose">
+                If Microsoft reports this account disabled or deleted, Broker blocks all sign-in, including local passwords.
+                {principal.accountUsername?.mode === "from_email" && <> Linking updates the email from Microsoft. {usernameChangeWarning(identityDisplayName(principal.displayName) || principal.principalId, principal.accountUsername.liveKeys)}</>}
+              </p> : localActive ? <p className="pt-prose">Linking Microsoft keeps this user’s independent local password sign-in enabled.</p> : null}
               <div className="pt-form-row">
                 <Field label={directoryOn ? "Microsoft user" : "Microsoft User Object ID"}>
-                  {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={setObjectId} disabled={!groupWritesEnabled} /> : <Input mono placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => setObjectId(event.target.value)} disabled={!groupWritesEnabled} />}
+                  {directoryOn ? <DirectoryPicker kind="users" value={objectId} allowOwner={microsoft?.status === "disabled" ? principal.principalId : undefined} onChange={selectIdentity} disabled={!groupWritesEnabled || linking} /> : <Input mono placeholder="00000000-0000-0000-0000-000000000000" value={objectId} onChange={(event) => selectIdentity(event.target.value)} disabled={!groupWritesEnabled || linking} />}
                 </Field>
                 <Field label="Confirm Principal ID">
                   <Input mono className="pt-confirm-principal-id" placeholder="Type the principal ID" value={confirmId} onChange={(event) => setConfirmId(event.target.value)} disabled={!groupWritesEnabled} />

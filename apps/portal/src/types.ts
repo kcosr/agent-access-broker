@@ -487,6 +487,8 @@ export type GroupMemberRecord = {
 export type DirectoryChoice = {
   objectId: string;
   displayName: string;
+  /** User search results only. */
+  accountEnabled?: boolean;
   mail?: string | null;
   userPrincipalName?: string | null;
   linkedPrincipalId?: string | null;
@@ -559,6 +561,8 @@ export type GroupDetail = GroupRecord & {
 };
 
 export type PrincipalDetail = PrincipalRecord & {
+  /** Present during a Microsoft block. False when an administrator also disabled the account. */
+  microsoftLiftsDisable?: boolean;
   agentTokenIssuancePolicy: AgentTokenIssuancePolicy;
   /** The server's per-type decision for every configured access key type. */
   accessKeyTypePolicy?: AccessKeyTypePolicy;
