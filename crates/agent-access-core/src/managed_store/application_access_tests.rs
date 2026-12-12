@@ -78,6 +78,22 @@ fn principal(store: &ManagedStore, id: &str, kind: &str) {
         .unwrap();
 }
 
+fn historical_user(store: &ManagedStore, id: &str) {
+    // Current principal creation reads membership columns introduced in 045.
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO principals
+             (principal_id, kind, display_name, status, created_at, updated_at, created_by, role,
+              self_service_enabled, agent_token_issuance)
+             VALUES (?1, 'user', ?2, 'active', ?3, ?3, 'admin', 'user', 0, 'disabled')",
+            params![id, (id == "alice").then_some("Alex Example"), now_string()],
+        )
+        .unwrap();
+}
+
 fn fixture() -> (TempDir, ManagedStore) {
     let temp = temp();
     let store = store_at(&temp.path().join("store.sqlite"), None);
@@ -508,7 +524,7 @@ fn application_key_migration_preserves_keys_and_enforces_immutable_private_links
     let temp = temp();
     let path = temp.path().join("store.sqlite");
     let old = store_at(&path, Some(MANAGED_STORE_ACCESS_KEYS_VERSION));
-    principal(&old, "alice", "user");
+    historical_user(&old, "alice");
     sql(
         &old,
         "INSERT INTO access_keys
@@ -1751,20 +1767,7 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
     let temp = temp();
     let path = temp.path().join("store.sqlite");
     let old = store_at(&path, Some(MANAGED_STORE_MICROSOFT_ENROLLMENTS_VERSION));
-    // Principal creation reads columns of later migrations, so the historical
-    // schema receives the row `principal` would have written.
-    old.connection
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO principals
-             (principal_id, kind, display_name, status, created_at, updated_at, created_by, role,
-              self_service_enabled, agent_token_issuance)
-             VALUES ('alice', 'user', 'Alex Example', 'active', ?1, ?1, 'admin', 'user', 0,
-                     'disabled')",
-            [now_string()],
-        )
-        .unwrap();
+    historical_user(&old, "alice");
     // The historical schema has no resource rows. Supply its empty catalog
     // explicitly so this fixture does not invoke the current resource reader.
     let issued = old
@@ -1791,7 +1794,6 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
     );
     let kept = store.broker_token(&issued.record.token_id).unwrap();
     assert_eq!(kept, issued.record);
-    assert!(resolves(&store, &issued.token).is_ok());
     assert_eq!(
         store
             .list_self_agent_tokens("alice", true, true)
@@ -1799,6 +1801,8 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
             .len(),
         1
     );
+    // Keep the original token for a resolution check after the full upgrade.
+    sql(&store, "BEGIN");
     // Seed this historical schema directly: current mint/retention operations
     // also require the application-key table introduced by later migrations.
     sql(
@@ -1849,6 +1853,11 @@ fn migration_037_adds_application_access_and_preserves_existing_tokens() {
         assert_eq!(count_table(&conn, table).unwrap(), 0, "{table}");
     }
     validate_structure(&conn).unwrap();
+    conn.execute_batch("ROLLBACK").unwrap();
+    drop(conn);
+    drop(store);
+    // Resolution reads membership columns that were added after this migration.
+    assert!(resolves(&store_at(&path, None), &issued.token).is_ok());
 }
 
 fn principal_insert_robot(conn: &Connection) {
