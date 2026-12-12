@@ -4533,7 +4533,7 @@ its parser against the answer fixtures using
 valid requests and requests expected to return 400, the endpoint's inactive
 answer forms, and expected caller outcomes for the answer fixtures.
 
-An active key answers 200 with its facts, at most 16 KiB:
+An active key answers 200 with its facts, at most 64 KiB:
 
 ```json
 {"active":true,
@@ -4551,7 +4551,7 @@ An active key answers 200 with its facts, at most 16 KiB:
 | --- | --- |
 | `subject.kind`, `subject.id` | `user` with the person's username, or `service_account` with the account's principal ID. |
 | `usernameIncarnation` | 1 to 64 characters of letters, digits, `_` and `-`; a new value whenever the subject's name is allocated again. |
-| `groups` | At most 64 groups the subject holds by active local membership. Membership that comes only from Microsoft group evidence is not returned. |
+| `groups` | All distinct groups the subject holds by active local membership, up to 256 IDs of at most 128 bytes each. Membership that comes only from Microsoft group evidence is not returned. |
 | `types` | 1 to 16 entries the key may currently use, each exactly `{name, validUntil}`. `name` is the access key type ID, distinct within the list. `validUntil` is the earlier of the key's expiry and its mint time plus the type's current maximum, as an RFC 3339 UTC string; it is null only when the key has no expiry and that maximum is unlimited. A finite `expiresAt` requires every `validUntil` to be finite and no later. The answer carries no contexts: the resolving service decides where a type works. |
 | `origin` | `portal`, `administrator` or `application`: how the key was issued. |
 | `application` | The registration ID for an application key; `null` for other origins. |
@@ -4597,7 +4597,7 @@ is disabled, or identity access is paused or missing.
 | `account_username_awaiting_confirmation` | The username needs administrator confirmation. |
 | `account_username_reserved` | The current configuration reserves the username. |
 | `username_incarnation_changed` | The name was changed or allocated again after the key was issued. |
-| `group_limit_exceeded` | The owner holds more than 64 active local groups. |
+| `group_limit_exceeded` | The owner holds more than 256 active local groups. |
 | `no_access_key_type` | No carried type remains configured, within its lifetime and allowed by the owner's [access key types](roles.md#access-key-types), or the application's registration is absent or does not allow connecting. |
 
 These informational members identify the inactive key for the trusted resolving
@@ -4698,10 +4698,10 @@ by the answer's informational members. If its rate is spent, a stored key is
 still answered and an unknown key is refused with 429. The route resolves a
 presented 256-bit key value; it provides no key-listing operation.
 
-An answer never exceeds 16 KiB and no part of a larger one is given. The
-largest answer the [limits](configuration.md#access-key-types) allow is
-10,804 bytes, so 503 `broker_access_key_answer_too_large` is not expected in
-operation.
+The Broker caps each answer at 64 KiB (65,536 bytes). The largest answer the
+[limits](configuration.md#access-key-types) allow is 35,956 bytes. If
+serialization exceeds the cap, the Broker returns 503
+`broker_access_key_answer_too_large` without a partial identity.
 
 ### Access-key resolution snapshots
 
@@ -4711,7 +4711,7 @@ operation.
 {"version":1,"scope":{"types":["batch","interactive","preview"],"origins":["portal","administrator"]}}
 ```
 
-Request 1–64 distinct type names. The JSON response echoes `version` and `scope`. Its `coveredTypes` contains exactly the intersection of the request and caller grant. Each eligible key appears once, with `cacheFingerprint` (SHA-256 of the full ASCII bearer, lowercase hex prefixed with `sha256:`) and its ordinary active `answer`. Only eligible types in that intersection appear. Ordinary key, identity, membership and validity checks are evaluated at one UTC `asOf`. Reading a snapshot leaves the recorded last use alone.
+Request 1–64 distinct type names. The JSON response echoes `version` and `scope`. Its `coveredTypes` contains exactly the intersection of the request and caller grant. Each eligible key appears once, with `cacheFingerprint` (SHA-256 of the full ASCII bearer, lowercase hex prefixed with `sha256:`) and its ordinary active `answer`. The same 256-group and 64 KiB limits apply to each embedded answer. Only eligible types in that intersection appear. Ordinary key, identity, membership and validity checks are evaluated at one UTC `asOf`. Reading a snapshot leaves the recorded last use alone.
 
 A successful response has `complete: true`, an exact `entryCount`, and an `entries` array. An empty array with count zero withdraws all older grants in the covered scope. The opaque `streamId` and strictly increasing decimal-string `generation` identify the cut. Consumers compare generations only within one stream and install a complete validated response atomically. See the [complete example](../tests/fixtures/access-key-snapshots/complete.json) and [empty example](../tests/fixtures/access-key-snapshots/empty.json).
 
@@ -4748,7 +4748,7 @@ incarnation and complete local group bounds apply as for keys. There are no
 key-only members: no `keyId`, `types`, `origin`, `application` or `expiresAt`.
 The Broker checks account standing in the same order as for access keys:
 enabled human, present and unpaused identity access, usable confirmed username,
-and at most 64 active local groups. The identity token’s **Broker tools**
+and at most 256 active local groups. The identity token’s **Broker tools**
 (`enabled`) and **Read-only** settings do not affect this lookup.
 
 A stored token whose owner fails those checks returns exactly `active`, `owner`
@@ -4767,7 +4767,7 @@ inactive form is unknown for the route’s rate bound; the absence of a `keyId`
 does not make a stored inactive token unknown. Stored active and inactive tokens
 are bounded by capacity alone. Malformed requests and failed lookups remain
 rate-counted as above. The same unaudited behavior, 4 KiB request limit,
-16 KiB response limit, deadlines and exclusion from discovery apply to both
+64 KiB response limit, deadlines and exclusion from discovery apply to both
 forms. Identity-token lookup writes no last-used time.
 
 ## Local identity token
@@ -4862,7 +4862,7 @@ in the way:
 | `no_account_username` | holds no username |
 | `account_username_awaiting_confirmation` | holds a username that awaits an administrator's confirmation |
 | `account_username_reserved` | holds a username, or for a service account an ID, that the operator reserved |
-| `group_limit_exceeded` | is in more than 64 local groups |
+| `group_limit_exceeded` | is in more than 256 active local groups |
 
 While it is not null no key is issued for the account: a
 [mint](#access-key-administration) is refused with the same code. A principal's username is:
@@ -5034,7 +5034,7 @@ theirs can work now when only an administrator can remove the cause. It
 carries exactly these codes: `no_account_username`,
 `account_username_awaiting_confirmation` or `account_username_reserved`,
 which an administrator sets or confirms, or `group_limit_exceeded`, more
-than 64 local groups. The value is the `status`
+than 256 active local groups. The value is the `status`
 every key of theirs lists. It is null for a person who can create no key
 and owns none (`hasSelfServiceType` and `hasKeys` both false), whatever
 their name and groups: nothing of theirs is stopped. It is also null when
@@ -5149,7 +5149,7 @@ Revocation is final. Revoking a revoked key changes nothing and answers
 No key is issued that could not work. Before any requested type is judged,
 a mint requires an account whose keys resolve: enabled, for a person with
 identity access that is neither paused nor missing, with a usable username
-and in at most 64 local groups. These are the states a
+and in at most 256 active local groups. These are the states a
 [resolution](#access-key-resolution) answers inactive for whatever the key,
 found in the same order and refused with the same codes that `problem`,
 `accessKeyProblem` and a key's `status` report. Because they come first, a
@@ -5166,7 +5166,7 @@ A refused mint answers 403 `broker_access_key_denied` with
 | `principal_disabled` | The owner's account is disabled. |
 | `identity_access_paused`, `identity_access_missing` | The owner is a person whose identity access is paused, or has no record. |
 | `no_account_username`, `account_username_awaiting_confirmation`, `account_username_reserved` | The owner has no usable username; an administrator sets or confirms one. |
-| `group_limit_exceeded` | The owner is in more than 64 local groups, so no key of theirs resolves; an administrator reduces the memberships. |
+| `group_limit_exceeded` | The owner belongs to more than 256 active local groups. Reduce memberships to 256 or fewer to restore resolution for otherwise valid keys. |
 | `owner_kind` | The owner is neither a person nor a service account, or a person's own route was used for another kind of account. |
 | `access_key_type_not_eligible` | The access key type in `details.accessKeyType` is not one the owner may hold. On a person's own request this is also the answer for a type that is not configured: a type they may not hold cannot be told from one that does not exist. |
 | `access_key_type_not_self_service` | The person may hold the type in `details.accessKeyType`, and people do not create it themselves; their options list it with `selfService: false`. |

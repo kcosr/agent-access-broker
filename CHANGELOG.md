@@ -461,7 +461,12 @@ All notable changes to this project are documented in this file.
   independent `allow_identity_token_resolution` capability accepts an identity
   token fingerprint on the same route and returns its human username and local
   groups, or a stored-inactive owner and reason without key fields. Only the
-  bare inactive answer counts as unknown. Identity-token resolution and the
+  bare inactive answer counts as unknown. Upgrade resolving services first
+  to handle up to 256 active local groups and 64 KiB per answer, including
+  answers in snapshots. Otherwise valid credentials previously blocked only by
+  the 64-group limit can work again without reissue. See
+  [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
+  Identity-token resolution and the
   local helper require managed identity/storage and credential encryption, not
   `[broker_tokens]`; without it, `identity.mode = "required"` or `"optional"`
   still needs a trusted caller that forwards or asserts identity, otherwise the
@@ -508,7 +513,7 @@ All notable changes to this project are documented in this file.
   carries and whether it still holds it; and a person's options name the
   problem only an administrator can remove. No key is issued for an
   account whose keys could not resolve (disabled, identity access paused,
-  no usable username, more than 64 local groups): both mints refuse with
+  no usable username, more than 256 active local groups): both mints refuse with
   the code the account's keys list as their status. Accounts may hold at most
   100 unrevoked, unexpired keys across origins; both lists return bounded pages
   with `limit` and `nextCursor`.
