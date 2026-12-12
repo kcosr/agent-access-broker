@@ -106,8 +106,8 @@ Username and access-key tests run against the managed store alone
 They cover migration `040_access_keys` from the previous schema; the two
 modes of a person's name: a name derived at account creation, preserved through
 email edits and mode switches, and set or taken away by
-hand; a sign-in, local or Microsoft, naming a person who follows their email
-and holds no name
+hand; a local or Microsoft sign-in naming a person in `from_email` mode
+who holds no name
 (`managed_store::tests::microsoft_sign_in_names_a_person_at_creation_and_whenever_they_hold_no_name`);
 the fill of missing names, including a population larger than one batch in
 which nobody can be named, walked in bounded steps; the first holder keeping

@@ -1139,7 +1139,8 @@ with 429 while stored keys can still be resolved. The route works from a
 presented 256-bit key value and offers no key listing.
 
 **The username follows the configured naming policy.** By default it comes
-from the profile email, which can be shared by accounts. Administrators can update local accounts. For Microsoft-linked accounts, sign-in updates the email while directory integration is off, and the directory refresh updates it while integration is on. Only listed domains give a name; the first holder keeps it and a
+from the profile email, which can be shared by accounts. Administrators can update local accounts. For Microsoft-linked accounts, sign-in updates the email while directory integration is off, and the directory refresh updates it while integration is on. A later email change preserves the allocated name and its keys.
+Only listed domains give a name. The first holder keeps it and a
 later account is shown the conflict; reserved names are never given; a name
 on the operator's list of IDs already in use works only after an
 administrator confirms that the account is that person; every change of

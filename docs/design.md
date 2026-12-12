@@ -1513,8 +1513,9 @@ difference is an invalid response. Classification follows the precedence in
 the operator guide's outcome table.
 
 **Ordering and fences.** The record's `observation_iat` is the highest raw `iat`
-of any trusted observation by either writer. A successful sign-in with no group
-list deletes the renewal record and its issue-time watermark. Complete groups replace the
+of any trusted observation by either writer. A trusted overage clears Microsoft grants and preserves the watermark.
+The Broker keeps a usable renewal credential for the same identity and retries
+with backoff when renewal is enabled. Complete groups replace the
 evidence only from a strictly newer token, every trusted observation raises the
 watermark, and the TTL still counts from `min(iat, now)`, so a Microsoft clock
 ahead of the Broker's can neither reorder observations nor lengthen evidence.
@@ -2672,7 +2673,8 @@ email canonicalizer trims whitespace, lowercases ASCII letters and accepts only
 an email-shaped value with a dotted domain, no control characters and at most
 320 UTF-8 bytes. It never truncates into a match. With directory integration off, a successful Microsoft
 sign-in refreshes the name from sanitized `name`, `preferred_username`, then
-token `email`, keeping the current name when none is usable. A usable token email updates the profile email and any username that follows it.
+token `email`, keeping the current name when none is usable. A usable token email updates the profile and can supply a missing username.
+An allocated username stays fixed until an administrator changes or releases it.
 With directory integration on, the directory refresh writes the existing account’s name and email.
 Failed or superseded callbacks and renewal preserve the profile. The
 Broker does not query Microsoft Graph at sign-in while directory integration is off.
@@ -2680,11 +2682,11 @@ Broker does not query Microsoft Graph at sign-in while directory integration is 
 An administrator can link a principal directly to a Microsoft user object ID or
 unlink that method, or prepare an account through pending email enrollment.
 For an unmatched subject, a first successful login creates a principal only
-when at least one claimed Microsoft group has an active mapping to an active
-managed group. An existing binding may log in with a complete empty or unmapped
-group list. Successful callbacks atomically refresh Microsoft-derived group
-evidence for the configured finite TTL, unless a renewal already stored evidence
-from a newer token, and create the browser session. The
+when at least one Microsoft group from the configured source has an active
+mapping to an active managed group. An existing binding may log in with a complete empty or unmapped
+group list. With directory integration off, a successful callback creates the browser
+session and applies token groups for the configured lifetime, subject to the
+issue-time checks above. With integration on, only Graph supplies groups. The
 resulting effective groups combine current Microsoft evidence with explicit
 local memberships; neither an external mapping nor an OIDC login method grants
 the managed `admin` role.

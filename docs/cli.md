@@ -915,10 +915,9 @@ have three command groups:
 For the next page, pass `--cursor` and optionally `--limit`; do not repeat
 `--principal`, `--include-revoked` or `--include-expired`.
 
-Each command is one request and prints the management envelope. A person's
-Microsoft sign-in updates their profile email when the token supplies one. Their
-name follows their profile email (`from_email`, the default) or is set by
-hand (`manual`). `mode` switches between them: `from_email` fills a missing name and keeps any existing allocation. `manual` keeps the name held now. `set` gives a name by hand and `clear`
+Each command is one request and prints the management envelope. With directory integration off,
+Microsoft sign-in can update the profile email. With it on, Graph supplies
+profile updates. An allocated username survives either change. The default `from_email` fills a missing name and keeps any existing allocation. `manual` keeps the name held now. `set` gives a name by hand and `clear`
 leaves the person without one, both in manual mode. `confirm` records that
 the account is the person already known by the name it holds, for a name on
 the operator's list; it names the name, and refuses one the account no

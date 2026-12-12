@@ -1836,9 +1836,9 @@ renewal record:
 `displayName`, `email`, and `status`. `displayName` or `email` set to `null`
 clears the value; `status` is `active` or `disabled`. Principal id, kind, and
 external subject are not patchable through this route. A changed `email`
-renames a person whose [username](#usernames) follows it, in the same
-transaction: the response's `accountUsernameChange` is `{before, after,
-endedKeys}` when the name changed and null otherwise. The change writes a
+can supply a missing [username](#usernames) in `from_email` mode. Existing
+allocations stay in place. The response includes the [username change](#what-a-change-did)
+whenever the email changes. The change writes a
 success audit record and answers 409 `version_conflict` when it began under
 a configuration a reload has since replaced.
 
@@ -4996,12 +4996,12 @@ While it is not null no key is issued for the account: a
 | Member | Meaning |
 | --- | --- |
 | `holderKind` | `user` or `service_account`. A service account's name is its principal ID; its `mode` is null and no route here changes it. |
-| `mode` | How a person's name is decided. `from_email`, the default: the lower-cased local part of the profile email, while the email's domain is [listed](configuration.md#usernames); the name follows the email. `manual`: an administrator sets it, and it stays until an administrator changes it. |
+| `mode` | The default `from_email` mode fills a missing name from the lower-cased local part of a profile email with a [listed domain](configuration.md#usernames). In `manual` mode an administrator supplies the name. Both preserve allocated names through email changes. |
 | `state` | `usable`; `awaiting_confirmation`, a held name on the operator's list that no administrator has confirmed; `reserved`, a held name the operator reserved; `conflict`, no name because another principal holds the one the email derives; or `none`. Only a usable name mints or resolves access keys. |
 | `reason` | Why no name is held, null while one is: `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved`, `name_taken` (the `conflict` state), `not_set` (manual mode with no value), `not_yet_assigned` (the email derives a free name, allocated at the person's next sign-in or the next startup or reload) or `id_unusable` (a service account whose principal ID is not a valid name). |
 | `name` | The allocation the principal holds, or null. `origin` says where it came from: `derived` from the email, `administrator` when set by hand, `service_account`. `incarnation` is new for every allocation. |
 | `conflict` | In the `conflict` state: `{accountUsername, heldBy}`, the name the email derives and the principal that holds it. Null otherwise. |
-| `fromEmail` | What `from_email` gives a person for the email saved on the account now, whatever their mode: `{accountUsername, reason, conflict}`. `accountUsername` is the name, which a person in `from_email` mode holds or is about to be given and a person in `manual` mode would hold on switching; or null with `reason`: `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved` or `name_taken`, the last with `conflict` `{accountUsername, heldBy}`. Null for a service account. Only the saved email is evaluated: no route previews another. |
+| `fromEmail` | The derivation for the currently saved email, regardless of mode or existing allocation. The result is `{accountUsername, reason, conflict}`. `accountUsername` is the candidate name. It can differ from the name held. A null candidate has a `reason` of `no_email`, `email_unusable`, `domain_not_listed`, `name_invalid`, `name_reserved` or `name_taken`, the last with `conflict` `{accountUsername, heldBy}`. Null for a service account. Only the saved email is evaluated: no route previews another. |
 | `liveKeys` | The account's unrevoked access keys minted under the name held, with a future expiry or no expiry: the keys that stop resolving when the name changes or is released, which a change then reports as `endedKeys`. |
 
 The name is stored, and the Broker keeps it in step itself, in the audited
@@ -5045,13 +5045,13 @@ holder. Email is never used to find or merge accounts.
 
 #### What a change did
 
-The two requests that can change or release a person's name answer with the
-same member, `accountUsernameChange`: `PUT .../account-username`, beside the
-members of the username, and `PATCH /v1/admin/principals/{principal}` when
-it changed a person's email.
+`PUT .../account-username` includes `accountUsernameChange` alongside the username.
+`PATCH /v1/admin/principals/{principal}` includes it when the email changes.
+Only an explicit administrative rename or release ends existing keys.
+This example shows an administrator choosing a new name.
 
 ```json
-{"previousMode":"from_email","mode":"from_email",
+{"previousMode":"from_email","mode":"manual",
  "before":{"accountUsername":"alice","incarnation":"7b0c2f...", "...":"..."},
  "after":{"accountUsername":"alice.example","incarnation":"91d4e0...", "...":"..."},
  "renamed":true,"endedKeys":3,"reason":null,"conflict":null}
@@ -5061,7 +5061,7 @@ it changed a person's email.
 | --- | --- |
 | `previousMode`, `mode` | How the name was decided before the request and is decided after it. |
 | `before`, `after` | The allocation held before and after, each the `name` object of a username or null. |
-| `renamed` | True when the name held is another allocation or none: another name, the same name allocated again, or no name. False when the name and its incarnation stayed, as when only the mode changed, an email derives the same name, or a person in `manual` mode had their email changed. |
+| `renamed` | True when the name held is another allocation or none: another name, the same name allocated again, or no name. False when the name and its incarnation stayed, as when only the mode changed or a person with a username had their email changed. |
 | `endedKeys` | The unrevoked access keys of the previous name with a future expiry or no expiry, which no longer resolve: what `liveKeys` counted before the request. Zero unless `renamed`. |
 | `reason`, `conflict` | Why the person holds no name after the request, as in the username; null while they hold one. |
 
