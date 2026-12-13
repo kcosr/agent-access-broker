@@ -2360,6 +2360,57 @@ fn initial_admin_rejects_only_the_known_sample_password_placeholders() {
 }
 
 #[test]
+fn browser_session_lifetime_is_bounded_independently_of_other_durations() {
+    let mut config = microsoft_oidc_broker();
+    assert_eq!(config.browser_auth.session_ttl, "8h");
+    config.browser_auth.local_password.lockout_ttl = "1m".into();
+    config.browser_auth.oidc.microsoft.flow_ttl = "2m".into();
+    for ttl in [
+        "300s", "5m", " 007d ", "7d", "2160h", "129600m", "90d", "7776000s",
+    ] {
+        config.browser_auth.session_ttl = ttl.into();
+        validate_broker_config(&config).unwrap();
+    }
+    for ttl in [
+        "0s",
+        "299s",
+        "4m",
+        "7776001s",
+        "91d",
+        "18446744073709551615d",
+        "",
+        "never",
+        "300",
+        "7D",
+        "-1h",
+        "0.5h",
+        "1h30m",
+        "7 d",
+    ] {
+        config.browser_auth.session_ttl = ttl.into();
+        let errors = validation_errors(validate_broker_config(&config));
+        assert_contains(&errors, "browser_auth.session_ttl");
+    }
+
+    config.browser_auth.session_ttl = "7d".into();
+    config
+        .browser_auth
+        .oidc
+        .microsoft
+        .directory_refresh_interval = "7d".into();
+    config.browser_auth.oidc.microsoft.external_membership_ttl = "7d".into();
+    let errors = validation_errors(validate_broker_config(&config));
+    assert_contains(
+        &errors,
+        "browser_auth.oidc.microsoft.directory_refresh_interval",
+    );
+    assert_contains(
+        &errors,
+        "browser_auth.oidc.microsoft.external_membership_ttl",
+    );
+}
+
+#[test]
 fn browser_auth_validation_requires_backing_store_and_secret_refs() {
     let mut config = sample_broker();
     config.browser_auth.enabled = true;

@@ -1382,9 +1382,18 @@ fn assert_callback_error(response: &axum::response::Response, reason_code: &str,
 
 #[tokio::test]
 async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_rejects_replay() {
-    let fixture = oidc_browser_fixture(false).await;
+    let fixture = oidc_browser_fixture_custom(
+        false,
+        false,
+        temp_path("oidc-happy.audit.jsonl"),
+        |config| {
+            config.browser_auth.session_ttl = "7d".into();
+        },
+    )
+    .await;
     let pending = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &pending, "oidc-happy-callback").await;
+    super::assert_weeklong_browser_session(&fixture.broker, &response);
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers().get(LOCATION).unwrap(),
