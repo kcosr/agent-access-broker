@@ -1106,6 +1106,7 @@ All notable changes to this project are documented in this file.
 - Broker token checks now report and authorize group memberships from the
   same observation. A failed membership or renewal lookup leaves the token's
   last-used time unchanged. See [Broker tokens](docs/database.md#broker-tokens).
+  ([#165](https://github.com/kcosr/agent-access-broker/pull/165))
 
 - Editing the Microsoft Object ID when linking a login in the portal now
   clears both the principal ID confirmation and the acknowledgment.
