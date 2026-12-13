@@ -1011,8 +1011,15 @@ directory_refresh_interval = "1h"        # default, 5m..24h
   `X-Agent-Access-Context`.
 - `csrf_key_ref` and `local_password.pepper_ref` are `env:`/`file:` refs whose
   runtime values must decode from unpadded base64url to exactly 32 bytes.
-- `session_ttl` and `local_password.lockout_ttl` use the same `s`/`m`/`h`/`d`
-  duration syntax as broker-token TTLs.
+- `session_ttl` sets an absolute lifetime for new browser sessions, including
+  local and Microsoft sign-ins. Use a whole number followed by `s`, `m`, `h`
+  or `d`, from `5m` through `90d` inclusive. The default is `8h`. For example,
+  `session_ttl = "7d"` sets the stored expiry and the cookie lifetime to
+  seven days. Activity does not extend the deadline. Existing sessions keep
+  their original expiry. Microsoft group membership and separately issued
+  tokens have their own lifetimes.
+- `local_password.lockout_ttl` accepts a positive duration in the same units
+  and has its own default of `15m`.
 - `allowed_return_paths` must contain literal absolute paths under `/ui`; query
   strings, fragments, backslashes, empty path segments, dot segments, and
   percent-encoded characters are rejected.

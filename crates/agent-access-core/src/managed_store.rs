@@ -8026,9 +8026,11 @@ fn validate_browser_session_issue_request(
     if let Some(login_method_id) = request.login_method_id.as_deref() {
         validate_uuid_id(login_method_id, "loginMethodId")?;
     }
-    if request.ttl_seconds == 0 {
+    if !(crate::MIN_BROWSER_SESSION_TTL_SECONDS..=crate::MAX_BROWSER_SESSION_TTL_SECONDS)
+        .contains(&request.ttl_seconds)
+    {
         return Err(input_invalid(
-            "browser session ttl must be greater than zero",
+            "browser session ttl must be between 5m and 90d",
         ));
     }
     Ok(())
@@ -13702,14 +13704,15 @@ PRAGMA foreign_keys = ON;
                 .is_ok()
         );
         // A replacement-session failure rolls back the password and revocations.
-        let mut invalid = local_change("changed-password", true);
-        invalid.session_ttl_seconds = 0;
-        assert!(
-            store
-                .change_local_password(&hasher, &tokens, invalid, None)
-                .is_err()
-        );
-        assert!(store.resolve_browser_session(&tokens, &new.token).is_ok());
+        for ttl in [0, 299, 7_776_001] {
+            let mut invalid = local_change("changed-password", true);
+            invalid.session_ttl_seconds = ttl;
+            assert!(matches!(
+                store.change_local_password(&hasher, &tokens, invalid, None),
+                Err(ManagedStoreError::InputInvalid(_))
+            ));
+            assert!(store.resolve_browser_session(&tokens, &new.token).is_ok());
+        }
     }
 
     #[test]

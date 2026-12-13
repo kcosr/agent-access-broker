@@ -12063,6 +12063,33 @@ async fn browser_login_audit_failure_does_not_issue_cookie() {
     );
 }
 
+/// Resolve the actual cookie against the managed store to check the persisted
+/// expiry independently of the sign-in response.
+fn assert_weeklong_browser_session(broker: &TestBroker, response: &axum::response::Response) {
+    let cookie = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| value.strip_prefix("aab_session="))
+        .expect("browser session cookie");
+    let (token, attributes) = cookie.split_once(';').unwrap();
+    assert!(
+        attributes
+            .split(';')
+            .any(|part| part.trim() == "Max-Age=604800")
+    );
+    let runtime = broker.runtime();
+    let session = runtime
+        .managed_store()
+        .unwrap()
+        .resolve_browser_session(runtime.broker_token_hasher().unwrap(), token)
+        .unwrap();
+    let issued = chrono::DateTime::parse_from_rfc3339(&session.auth_time).unwrap();
+    let expires = chrono::DateTime::parse_from_rfc3339(&session.expires_at.unwrap()).unwrap();
+    assert_eq!(expires - issued, chrono::Duration::days(7));
+}
+
 #[tokio::test]
 async fn browser_login_enforces_origin_and_sets_session_cookie() {
     use base64::Engine;
@@ -12111,7 +12138,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
         session_cookie_name: "aab_session".to_string(),
         csrf_header: "X-Agent-Access-CSRF".to_string(),
         csrf_key_ref: Some(format!("file:{}", csrf_key_path.display())),
-        session_ttl: "8h".to_string(),
+        session_ttl: "7d".to_string(),
         allowed_return_paths: vec!["/ui".to_string()],
         local_password: agent_access_core::LocalPasswordConfig {
             enabled: true,
@@ -12240,7 +12267,7 @@ async fn browser_login_enforces_origin_and_sets_session_cookie() {
     assert!(set_cookie.contains("Path=/v1"));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
-    assert!(set_cookie.contains("Max-Age=28800"));
+    assert_weeklong_browser_session(&broker, &login);
     assert!(!set_cookie.contains("Secure"));
     let body = response_json(login).await;
     assert_eq!(body["result"]["authenticated"], true);

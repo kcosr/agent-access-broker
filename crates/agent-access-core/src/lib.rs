@@ -1123,6 +1123,9 @@ fn default_csrf_header() -> String {
     "x-agent-access-csrf".to_string()
 }
 
+const MIN_BROWSER_SESSION_TTL_SECONDS: u64 = 5 * 60;
+const MAX_BROWSER_SESSION_TTL_SECONDS: u64 = 90 * 24 * 60 * 60;
+
 fn default_browser_session_ttl() -> String {
     "8h".to_string()
 }
@@ -3022,12 +3025,13 @@ fn validate_browser_auth(config: &BrokerConfig, errors: &mut Vec<String>) {
             "browser_auth.csrf_key_ref is required when browser_auth.enabled is true".to_string(),
         ),
     }
-    match parse_ttl_seconds(&browser_auth.session_ttl) {
-        Some(_) => {}
-        None => errors.push(
-            "browser_auth.session_ttl must use a positive duration like 8h or 30m".to_string(),
-        ),
-    }
+    validate_bounded_ttl(
+        "browser_auth.session_ttl",
+        &browser_auth.session_ttl,
+        MIN_BROWSER_SESSION_TTL_SECONDS,
+        MAX_BROWSER_SESSION_TTL_SECONDS,
+        errors,
+    );
     if let Some(origin) = &browser_auth.public_origin {
         validate_public_origin("browser_auth.public_origin", origin, errors);
     } else if config.deployment.environment == "production" {

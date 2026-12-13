@@ -161,7 +161,7 @@ public_origin = "https://broker.example.com"
 session_cookie_name = "aab_session"
 csrf_header = "X-Agent-Access-CSRF"
 csrf_key_ref = "file:/etc/agent-access-broker/secrets/browser-csrf-key"
-session_ttl = "8h"
+session_ttl = "8h"  # Absolute lifetime for new browser sessions, 5m to 90d (e.g. "7d").
 allowed_return_paths = ["/ui"]
 
 [browser_auth.local_password]
