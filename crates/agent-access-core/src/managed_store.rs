@@ -3009,8 +3009,13 @@ impl ManagedStore {
             return Err(ManagedStoreError::BrokerTokenNotFound);
         }
         let token_hash = hasher.hash(raw_token)?;
-        let conn = self.connection.lock().unwrap();
-        let Some(record) = broker_token_by_hash(&conn, &token_hash)? else {
+        // A successful check records use. Wait for the writer before reading
+        // revocation and expiring membership, including across store reloads.
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_unavailable)?;
+        let Some(record) = broker_token_by_hash(&tx, &token_hash)? else {
             return Err(ManagedStoreError::BrokerTokenNotFound);
         };
         if !constant_time_eq(record.token_hash.as_bytes(), token_hash.as_bytes()) {
@@ -3025,35 +3030,36 @@ impl ManagedStore {
         if record.paused_at.is_some() {
             return Err(ManagedStoreError::BrokerTokenPaused);
         }
-        let principal = principal_by_id(self.microsoft_directory, &conn, &record.principal_id)?;
-        if principal.status == "disabled" {
-            return Err(ManagedStoreError::PrincipalDisabled);
-        }
-        if principal.kind == "service_account"
+        let principal = active_token_principal(&tx, &record.principal_id)?;
+        if principal.kind == crate::PrincipalKind::ServiceAccount
             && record.token_class != BrokerTokenClass::AgentInvoke
         {
             return Err(ManagedStoreError::BrokerTokenClassDenied);
         }
         if record.token_class == BrokerTokenClass::Admin
-            && (principal.kind != "user" || !principal.role.can_read_admin())
+            && (principal.kind != crate::PrincipalKind::User || !principal.role.can_read_admin())
         {
             return Err(ManagedStoreError::BrokerTokenClassDenied);
         }
-        conn.execute(
+        let membership = effective_membership_at_conn(
+            self.microsoft_directory,
+            &tx,
+            &record.principal_id,
+            &normalized_now_string(),
+        )?;
+        let membership_renewal = oidc_membership_renewal::renewal_hint(&tx, &record.principal_id)?;
+        tx.execute(
             "UPDATE broker_tokens SET last_used_at = ?2 WHERE token_id = ?1",
             params![record.token_id, now_string()],
         )
         .map_err(sql_unavailable)?;
+        tx.commit().map_err(sql_unavailable)?;
         Ok(BrokerTokenIdentity {
-            principal_id: record.principal_id.clone(),
-            principal_kind: principal.principal_kind(),
-            policy_groups: principal_policy_groups(
-                self.microsoft_directory,
-                &conn,
-                &record.principal_id,
-            )?,
-            membership_renewal: oidc_membership_renewal::renewal_hint(&conn, &record.principal_id)?,
-            groups: principal.groups,
+            principal_id: record.principal_id,
+            principal_kind: Some(principal.kind),
+            policy_groups: membership.policy_groups,
+            membership_renewal,
+            groups: membership.groups,
             role: principal.role,
             self_service_enabled: principal.self_service_enabled,
             token_class: record.token_class,
@@ -8615,6 +8621,46 @@ fn write_local_password_tx(
     login_method_by_id(tx, &method_id)
 }
 
+/// Account fields needed to resolve an existing token. Issuance policy,
+/// sign-in methods and pending enrollments belong to their respective flows.
+struct TokenPrincipal {
+    kind: crate::PrincipalKind,
+    role: PrincipalRole,
+    self_service_enabled: bool,
+}
+
+fn active_token_principal(
+    conn: &Connection,
+    principal_id: &str,
+) -> Result<TokenPrincipal, ManagedStoreError> {
+    let (kind, status, role, self_service_enabled): (String, String, String, i64) = conn
+        .query_row(
+            "SELECT kind, status, role, self_service_enabled FROM principals WHERE principal_id = ?1",
+            [principal_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(sql_unavailable)?
+        .ok_or(ManagedStoreError::PrincipalNotFound)?;
+    if status != "active" {
+        return Err(ManagedStoreError::PrincipalDisabled);
+    }
+    let invalid = || ManagedStoreError::SchemaInvalid("invalid token principal access".into());
+    let role = role.parse().map_err(|_| invalid())?;
+    // SQLite's bool conversion would grant self-service for any nonzero integer.
+    let self_service_enabled = match self_service_enabled {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    validate_principal_access(&kind, role, self_service_enabled).map_err(|_| invalid())?;
+    Ok(TokenPrincipal {
+        kind: crate::PrincipalKind::from_stored(&kind).ok_or_else(invalid)?,
+        role,
+        self_service_enabled,
+    })
+}
+
 fn principal_by_id(
     directory_on: bool,
     conn: &Connection,
@@ -10941,6 +10987,7 @@ mod tests {
         )
     }
     include!("managed_store/principal_access_tests.rs");
+    include!("managed_store/broker_token_resolution_tests.rs");
     include!("managed_store/identity_access_tests.rs");
     include!("managed_store/group_auto_enrollment_tests.rs");
     include!("managed_store/account_username_sign_in_tests.rs");
