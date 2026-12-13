@@ -10,6 +10,7 @@ All notable changes to this project are documented in this file.
   With browser sign-in enabled, adjust any out-of-range
   `[browser_auth].session_ttl` before upgrading. The default remains `8h`.
   See [browser configuration](docs/configuration.md#browser_auth).
+  ([#164](https://github.com/kcosr/agent-access-broker/pull/164))
 
 - **Managed-store migration `044_access_key_snapshots`.** New portal and administrator keys can be included in explicitly authorized, type-scoped exports. Existing keys keep their point lookup and can require reissue for export. See [the upgrade procedure](docs/operator-guide.md#upgrade-and-rollback) and [wire contract](docs/http-api.md#access-key-resolution-snapshots). ([#159](https://github.com/kcosr/agent-access-broker/pull/159))
 - **Microsoft sign-in keeps assigned usernames.** Profile updates preserve
