@@ -373,6 +373,12 @@ historical and paused state. Rotating the broker-token hash key without a token
 migration makes existing token hashes unresolvable, so the hash key should be
 backed up and rotated only with an explicit operational plan.
 
+Each Broker token check evaluates local and Microsoft membership once. The
+reported groups include disabled groups, but only active groups can authorize
+access. Resolution writes `last_used_at` after the account, membership and
+renewal reads succeed. It records use of the token even if a later rate or
+policy check denies the request. Admission rechecks resolve the token again.
+
 `agent_invoke` token `scopes_json` requires a Boolean `readOnly` and the finite
 `allowedExecutionContexts` caveat; it may contain `allowedServices` and a canonical
 `serviceRestrictions` map. True admits only actions currently classified as
