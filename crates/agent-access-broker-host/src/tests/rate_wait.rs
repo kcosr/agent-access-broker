@@ -633,12 +633,16 @@ async fn bearer_store_outage_after_rate_wait_keeps_the_charge_without_reading_th
         |config| config.identity.sources[0].header = "Authorization".into(),
     )
     .await;
+    let agent = super::identity_outage::activate_agent_snapshot(&fixture).await;
     let token = &fixture.agent_tokens[0];
     complete(pending(&fixture.app, "outage-wait-seed", token).0).await;
     let id = "outage-wait-queued";
     let (waiting, polls) = pending(&fixture.app, id, token);
     queued(&fixture.app, "Authorization", token, 1).await;
 
+    // The queued request started warm. Pause and resume invalidate its
+    // original selection so a fresh, guarded token lookup is required.
+    super::identity_outage::require_live_recheck(&fixture, &agent).await;
     // Fail Alice's token recheck, leaving the admin token usable to wake
     // the queue without having to wait for the rate window to expire.
     let conn = fixture.database.store().pg_client().await;

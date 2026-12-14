@@ -581,7 +581,8 @@ pub enum HostPort {
     /// rejecting and recovering a delegated credential.
     DelegatedLease,
     /// Host ownership checks at the boundary of an outbound request or
-    /// command. Only the host can classify a failure on this port.
+    /// command, including revalidation of an admitted identity or selected
+    /// credential. Only the host can classify a failure on this port.
     ManagedTransfer,
     /// The admitted operation the host hands a provider: its authority
     /// accessors and its provider state. A provider that asks for an
@@ -620,6 +621,17 @@ impl HostPort {
                     ReasonCode::ManagedStoreUnavailable
                         | ReasonCode::ManagedStoreOutcomeUnknown
                         | ReasonCode::OperationFailed
+                ) | (
+                    Decision::Deny,
+                    ReasonCode::BrokerTokenNotFound
+                        | ReasonCode::BrokerTokenExpired
+                        | ReasonCode::BrokerTokenPaused
+                        | ReasonCode::BrokerTokenRevoked
+                        | ReasonCode::PrincipalRequired
+                        | ReasonCode::PrincipalDisabled
+                        | ReasonCode::IdentityInvalid
+                        | ReasonCode::CredentialInvalid
+                        | ReasonCode::CredentialExpired
                 )
             ),
             Self::AdmittedOperation => matches!(

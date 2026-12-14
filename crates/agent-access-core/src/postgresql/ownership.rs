@@ -17,12 +17,14 @@ use super::{
 };
 
 mod control;
+mod elapsed;
 mod gate;
 mod offer;
 mod reload;
 mod sql;
 mod supervisor;
 
+pub use elapsed::Elapsed;
 pub use gate::{Permit, Term, Transfer};
 pub(crate) use offer::OFFER_DDL;
 pub use offer::RouteObserver;
@@ -42,7 +44,9 @@ mod tests;
 
 const LEASE: Duration = Duration::from_secs(30);
 const MARGIN: Duration = Duration::from_secs(5);
-const RENEW_AFTER: Duration = Duration::from_secs(10);
+const RENEW_AFTER: Duration = Duration::from_secs(5);
+const RESERVE: Duration = Duration::from_secs(3);
+const WATCHDOG: Duration = Duration::from_secs(1);
 
 /// Only the full pair distinguishes a prior claim by this same process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -86,8 +90,7 @@ impl Term {
             key_set_revision: approved.key_set_revision,
             admission_revision: approved.admission_revision,
             last_renewal_age_ms: self
-                .confirmed()
-                .elapsed()
+                .confirmation_age()
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
@@ -172,13 +175,21 @@ async fn transact<T>(
 /// including checkout, waits and commit. A late reply is never a new lease.
 struct Confirmation {
     id: TermId,
-    started: Instant,
+    started: Elapsed,
     remaining: Duration,
 }
 
 impl Confirmation {
+    fn budget(&self) -> Duration {
+        self.remaining.min(LEASE).saturating_sub(MARGIN)
+    }
+
     fn deadline(&self) -> Instant {
-        self.started + self.remaining.min(LEASE).saturating_sub(MARGIN)
+        self.started.monotonic + self.budget()
+    }
+
+    fn left(&self) -> Duration {
+        self.budget().saturating_sub(self.started.elapsed())
     }
 }
 
@@ -195,6 +206,21 @@ async fn approval(
 }
 
 impl Permit {
+    /// The active owner's periodic dependency check. Keep typed failures so
+    /// a shared transport outage cannot mask a bad deployment or schema.
+    pub async fn check_data_ready(&self, driver: &super::driver::Driver) -> Result<()> {
+        let tx = driver.begin(super::driver::Class::Read).await?;
+        transact(tx, async |tx| {
+            self.check(tx).await?;
+            schema::check_ledger(tx).await?;
+            Ok(())
+        })
+        .await?;
+        self.can_commit()
+            .then_some(())
+            .ok_or(OwnershipError::Closed)
+    }
+
     fn snapshot_approval(
         &self,
         row: Option<tokio_postgres::Row>,

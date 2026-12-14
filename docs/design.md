@@ -3427,6 +3427,16 @@ of a policy or catalog publication cannot be established, the current
 runtime stops admitting work. A replacement loads the committed state
 before serving.
 
+The [request snapshot](availability.md#request-snapshots) is a separate
+in-memory view for local agent requests. Each eligible process loads the
+revision, local identities, limits and encrypted records in one repeatable
+read. The owner validates a standby view after reconciliation. Publication
+registers credential versions under the same lock as material retirement.
+A change marks its affected entries unavailable before the transaction
+commits. A canceled or uncertain commit keeps them unavailable until an
+ordered receipt read and a new publication. Other requests can still use
+clean entries. Polls and full replacements never grant or extend ownership.
+
 Before each outbound operation the host checks its authority and tracks
 the transfer through completion or cancellation. Suspension interrupts
 transfers. A request paused after its final check can still reach an

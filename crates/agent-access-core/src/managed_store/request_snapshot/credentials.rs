@@ -1,0 +1,150 @@
+//! Only encrypted material is staged. Proofs are registered on publication
+//! and pinned per selected operation, including across a routine reload.
+use super::*;
+
+impl CredentialMaterialProofs {
+    pub(super) fn register_view(&mut self, records: &Records) -> BTreeMap<String, Arc<AtomicU8>> {
+        self.current.retain(|_, proof| proof.strong_count() > 0);
+        records
+            .credentials
+            .values()
+            .map(|row| {
+                let proof = self.capture_live(&row.credential_id, &row.material_version);
+                (row.credential_id.clone(), proof)
+            })
+            .collect()
+    }
+}
+
+type Selected = (ExecutionCredential, CredentialMaterialFence);
+
+impl View {
+    fn material(&self, key: &loader::Key) -> Option<(Arc<EncryptedCredentialRow>, Arc<AtomicU8>)> {
+        let row = self.credentials.get(key)?;
+        if self.dirty_material.contains(&row.credential_id) {
+            return None;
+        }
+        let proof = self.proofs.get(&row.credential_id)?;
+        (proof.load(Ordering::Acquire) == MATERIAL_CURRENT).then(|| (row.clone(), proof.clone()))
+    }
+}
+
+fn selectable(
+    fence: &CredentialMaterialFence,
+    now: DateTime<Utc>,
+) -> Result<bool, ManagedStoreError> {
+    match fence.validate_current_at(now) {
+        Ok(()) => Ok(true),
+        Err(ManagedStoreError::CredentialInvalid(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl ManagedStore {
+    pub(in crate::managed_store) fn snapshot_credential(
+        &self,
+        ring: &CredentialKeyRing,
+        accepted_profiles: &[String],
+        principal: &str,
+        service: &str,
+        name: &str,
+    ) -> Result<Option<Selected>, ManagedStoreError> {
+        if !self.snapshot_credential_selection(principal) {
+            return Ok(None);
+        }
+        let key = (principal.to_owned(), service.to_owned(), name.to_owned());
+        let Some(((row, current), now)) = self
+            .with_request_view(|view| {
+                if view
+                    .credentials
+                    .get(&key)
+                    .is_some_and(|row| view.dirty_material.contains(&row.credential_id))
+                {
+                    self.binding
+                        .requests
+                        .fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                view.material(&key).map(|material| (material, view.now()))
+            })
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let fence = CredentialMaterialFence {
+            current,
+            expires_at: credential_metadata_expires_at(&row.metadata),
+            credential_id: row.credential_id.clone(),
+            material_version: row.material_version.clone(),
+            owner_principal_id: key.0,
+            service: key.1,
+            name: key.2,
+        };
+        // Only a new selection can retry a race against rotation. The
+        // returned fence pins the operation to exactly this version.
+        if !selectable(&fence, now)? {
+            return Ok(None);
+        }
+        let opened = execution_credential_from_encrypted_row_with_imported_contract(
+            ring,
+            &row,
+            accepted_profiles,
+            None,
+        );
+        if !selectable(&fence, now.max(Utc::now()))? {
+            return Ok(None);
+        }
+        Ok(Some((opened?, fence)))
+    }
+
+    /// Check the original selection. An operation must never acquire a new
+    /// credential as a side effect of checking a redirect or retry.
+    pub(crate) fn snapshot_fence_current(&self, fence: &CredentialMaterialFence) -> bool {
+        if !self.snapshot_principal(&fence.owner_principal_id) {
+            return false;
+        }
+        let key = (
+            fence.owner_principal_id.clone(),
+            fence.service.clone(),
+            fence.name.clone(),
+        );
+        self.with_request_view(|view| {
+            view.material(&key).is_some_and(|(row, proof)| {
+                Arc::ptr_eq(&proof, &fence.current)
+                    && row.material_version == fence.material_version
+                    && row.credential_id == fence.credential_id
+            })
+        })
+        .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_expiry_is_final_but_rotation_before_selection_requests_a_live_read() {
+        let now = Utc::now();
+        let fence = CredentialMaterialFence {
+            credential_id: "credential".into(),
+            material_version: "version".into(),
+            owner_principal_id: "alice".into(),
+            service: "gitlab".into(),
+            name: "default".into(),
+            current: Arc::new(AtomicU8::new(MATERIAL_CURRENT)),
+            expires_at: Some(now + Duration::minutes(1)),
+        };
+        assert!(selectable(&fence, now).unwrap());
+        assert!(matches!(
+            selectable(&fence, now + Duration::minutes(1)),
+            Err(ManagedStoreError::CredentialExpired)
+        ));
+        for state in [MATERIAL_COMMITTING, MATERIAL_RETIRED] {
+            fence.current.store(state, Ordering::Release);
+            assert!(!selectable(&fence, now).unwrap());
+            assert!(fence.validate_current_at(now).is_err());
+        }
+    }
+}

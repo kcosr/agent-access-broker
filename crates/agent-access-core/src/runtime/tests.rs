@@ -6558,7 +6558,7 @@ async fn gateway_operation_preparation_authorizes_policy_and_resolves_credential
     assert_eq!(prepared.service, "gitlab_git");
     assert_eq!(prepared.action, "repo.fetch");
     assert_eq!(prepared.credential_mode, "service");
-    let super::gateway_access::GatewayAccess::Static(credential) = &prepared.access else {
+    let super::gateway_access::GatewayAccess::Static(credential, None) = &prepared.access else {
         panic!("a service credential is presented as stored");
     };
     assert_eq!(credential.kind().as_str(), "bearer_token");

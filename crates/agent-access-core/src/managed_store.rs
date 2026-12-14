@@ -95,6 +95,7 @@ pub use resources::*;
 pub(crate) mod commit_fault;
 mod credential_rewrap;
 mod query;
+mod request_snapshot;
 pub(super) mod rewrap;
 mod storage;
 use crate::postgresql::{
@@ -479,6 +480,10 @@ struct CredentialMaterialProofs {
 impl CredentialMaterialProofs {
     fn capture(&mut self, credential_id: &str, version: &str) -> Arc<AtomicU8> {
         self.current.retain(|_, proof| proof.strong_count() > 0);
+        self.capture_live(credential_id, version)
+    }
+
+    fn capture_live(&mut self, credential_id: &str, version: &str) -> Arc<AtomicU8> {
         let key = (credential_id.to_owned(), version.to_owned());
         if let Some(proof) = self.current.get(&key).and_then(Weak::upgrade)
             && Self::still_registered(&proof)
@@ -2617,12 +2622,46 @@ impl ManagedStore {
         raw_token: &str,
     ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
         let token_hash = hasher.lookup_hash(raw_token)?;
+        self.resolve_live_broker_token(&token_hash).await
+    }
+
+    /// Request admission only. A keyed hash can be carried to a later
+    /// recheck only when this lookup selected a clean local agent token.
+    pub(crate) async fn resolve_broker_token_for_request(
+        &self,
+        hasher: &BrokerTokenHasher,
+        raw_token: &str,
+    ) -> Result<(BrokerTokenIdentity, Option<String>), ManagedStoreError> {
+        let hash = hasher.lookup_hash(raw_token)?;
+        let (identity, local) = self.recheck_broker_token(&hash).await?;
+        if local {
+            self.binding.touches.token(&identity.token_id);
+        }
+        Ok((identity, local.then_some(hash)))
+    }
+
+    /// Never infer denial from a miss. A paused, expired or revoked token
+    /// needs its precise refusal, and excluded identities still resolve live.
+    pub(crate) async fn recheck_broker_token(
+        &self,
+        hash: &str,
+    ) -> Result<(BrokerTokenIdentity, bool), ManagedStoreError> {
+        if let Some(identity) = request_snapshot::identity::lookup(self, hash).transpose()? {
+            return Ok((identity, true));
+        }
+        Ok((self.resolve_live_broker_token(hash).await?, false))
+    }
+
+    async fn resolve_live_broker_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
         // A successful check records use. Wait for the writer before reading
         // revocation and expiring membership, including across store reloads.
         let (tx, locked) = self
-            .begin_usage(UsageLookup::BrokerToken(&token_hash))
+            .begin_usage(UsageLookup::BrokerToken(token_hash))
             .await?;
-        let result = self.resolve_locked_token(&tx, locked, &token_hash).await;
+        let result = self.resolve_locked_token(&tx, locked, token_hash).await;
         tx.finish(result).await
     }
 
@@ -2811,7 +2850,10 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = now_string();
-        let conn = self.begin(Class::Exclusive).await?;
+        let conn = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.to_owned()));
         let result = async {
             let changed = conn
                 .execute(
@@ -4600,7 +4642,10 @@ impl ManagedStore {
         validate_uuid_id(token_id, "tokenId")?;
         validate_actor(actor)?;
         let now = normalized_now_string();
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Token(token_id.to_owned()));
         let result = async {
             if purpose == AgentTokenManagementPurpose::Personal {
                 let record = broker_token_by_id(&tx, token_id).await?;
@@ -5193,6 +5238,23 @@ impl ManagedStore {
         accepted_profiles: &[String],
         requirement: Option<&crate::imports::ImportedCredentialRequirement>,
     ) -> Result<(ExecutionCredential, CredentialMaterialFence), ManagedStoreError> {
+        if requirement.is_none() {
+            validate_principal_id(owner_principal_id)?;
+            validate_service_and_name(service, name)?;
+            validate_profiles(accepted_profiles)?;
+            if let Some((credential, fence)) = self.snapshot_credential(
+                key_ring,
+                accepted_profiles,
+                owner_principal_id,
+                service,
+                name,
+            )? {
+                self.binding
+                    .touches
+                    .credential(&fence.credential_id, &fence.material_version);
+                return Ok((credential, fence));
+            }
+        }
         self.use_personal_credential(
             owner_principal_id,
             service,
@@ -5353,6 +5415,19 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
+        if requirement.is_none()
+            && self
+                .snapshot_credential(
+                    key_ring,
+                    accepted_profiles,
+                    owner_principal_id,
+                    service,
+                    name,
+                )?
+                .is_some()
+        {
+            return Ok(());
+        }
         let conn = self.begin(Class::Snapshot).await?;
         let result = async {
             if imported_store::contains_service(&conn, service).await? != requirement.is_some() {
@@ -7134,12 +7209,16 @@ pub(crate) struct CredentialMaterialFence {
 }
 impl CredentialMaterialFence {
     pub(crate) fn validate_current(&self) -> Result<(), ManagedStoreError> {
+        self.validate_current_at(Utc::now())
+    }
+
+    pub(crate) fn validate_current_at(&self, now: DateTime<Utc>) -> Result<(), ManagedStoreError> {
         if self.current.load(Ordering::Acquire) != MATERIAL_CURRENT {
             return Err(ManagedStoreError::CredentialInvalid(
                 "selected credential material is no longer available".into(),
             ));
         }
-        if self.expires_at.is_some_and(|expires| expires <= Utc::now()) {
+        if self.expires_at.is_some_and(|expires| expires <= now) {
             return Err(ManagedStoreError::CredentialExpired);
         }
         Ok(())

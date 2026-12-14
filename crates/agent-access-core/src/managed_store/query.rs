@@ -2,7 +2,11 @@
 //! parameters of a PostgreSQL extended query. Booleans in the business schema
 //! are constrained bigint flags. Boolean *expressions* return native bools.
 
-use super::{ManagedStore, ManagedStoreError, sql_unavailable};
+use super::{
+    ManagedStore, ManagedStoreError,
+    request_snapshot::{Cache, Change, Revision},
+    sql_unavailable,
+};
 use crate::postgresql::{
     driver::{Class, Driver, DriverError, Outcome, Transaction, UsageLookup},
     ownership::{OwnershipError, Permit},
@@ -142,7 +146,7 @@ fn typed<'a>(values: &'a [Argument<'_>]) -> Result<Vec<Typed<'a>>, DriverError> 
         .collect()
 }
 
-pub(super) struct Record(Row);
+pub(super) struct Record(pub(super) Row);
 pub(super) trait Decode: Sized {
     fn column(row: &Row, index: usize) -> Result<Option<Self>, DriverError>;
 }
@@ -243,6 +247,7 @@ const APPLIED: u8 = 1;
 const NOT_APPLIED: u8 = 2;
 struct Receipt {
     id: Uuid,
+    requests: Arc<Cache>,
     result: AtomicU8,
 }
 
@@ -254,6 +259,7 @@ impl PendingMutation {
                 if applied { APPLIED } else { NOT_APPLIED },
                 Ordering::Release,
             );
+            receipt.requests.settle(receipt.id, applied);
             *pending = None;
         }
     }
@@ -282,29 +288,43 @@ impl PendingMutation {
         Ok(())
     }
 
-    async fn record(&self, tx: &Transaction, permit: &Permit) -> Result<Arc<Receipt>, DriverError> {
+    async fn record(
+        &self,
+        tx: &Transaction,
+        permit: &Permit,
+        requests: Arc<Cache>,
+        change: Change,
+    ) -> Result<Arc<Receipt>, DriverError> {
         let term = permit.term().id();
         let id = Uuid::new_v4();
-        tx.execute_typed(
-            "INSERT INTO main.broker_mutation (singleton, holder_id, generation, operation_id)
+        // The business statements and their immediate triggers have run.
+        // Observe the new revision while still holding the writer guard.
+        let revision = tx
+            .query_typed_one(
+                "INSERT INTO main.broker_mutation (singleton, holder_id, generation, operation_id)
              VALUES (true,$1,$2,$3) ON CONFLICT (singleton) DO UPDATE
              SET holder_id=EXCLUDED.holder_id, generation=EXCLUDED.generation,
-                 operation_id=EXCLUDED.operation_id",
-            &[
-                (&term.holder_id, Type::UUID),
-                (&term.generation, Type::INT8),
-                (&id, Type::UUID),
-            ],
-        )
-        .await?;
+                 operation_id=EXCLUDED.operation_id
+             RETURNING (SELECT revision FROM main.request_snapshot_revision WHERE singleton),
+                       (SELECT tag FROM main.request_snapshot_revision WHERE singleton)",
+                &[
+                    (&term.holder_id, Type::UUID),
+                    (&term.generation, Type::INT8),
+                    (&id, Type::UUID),
+                ],
+            )
+            .await?;
+        let revision = Revision::decode(&revision)?;
         let receipt = Arc::new(Receipt {
             id,
+            requests,
             result: AtomicU8::new(PENDING),
         });
         let mut pending = self.0.lock().expect("pending mutation");
         if pending.is_some() {
             return Err(DriverError::failed());
         }
+        receipt.requests.committing(id, revision, change);
         *pending = Some(receipt.clone());
         Ok(receipt)
     }
@@ -315,6 +335,7 @@ impl PendingMutation {
 pub(crate) struct Session {
     tx: Transaction,
     owner: Option<(ManagedStore, Permit)>,
+    change: Change,
 }
 
 impl ManagedStore {
@@ -352,6 +373,7 @@ impl ManagedStore {
         let session = Session {
             tx,
             owner: Some((self.clone(), permit)),
+            change: Change::All,
         };
         Ok((session, row))
     }
@@ -384,9 +406,14 @@ impl ManagedStore {
             if !Arc::ptr_eq(self.term(), permit.term()) {
                 return Err(ManagedStoreError::StaleOwner);
             }
-            permit.check(&tx).await?;
             if tx.class() == Class::Exclusive {
+                let (number, tag) = permit.checked_writer(&tx).await?;
                 self.binding.pending.resolve(&tx, &permit).await?;
+                self.binding
+                    .requests
+                    .observe_writer(Revision { number, tag });
+            } else {
+                permit.check(&tx).await?;
             }
             Ok(())
         }
@@ -398,6 +425,7 @@ impl ManagedStore {
         Ok(Session {
             tx,
             owner: Some((self.clone(), permit)),
+            change: Change::All,
         })
     }
 }
@@ -408,6 +436,11 @@ tokio::task_local! {
 }
 
 impl Session {
+    pub(super) fn changing(mut self, change: Change) -> Self {
+        self.change = change;
+        self
+    }
+
     pub(crate) fn raw(&self) -> &Transaction {
         &self.tx
     }
@@ -423,12 +456,17 @@ impl Session {
         Ok(Self {
             tx: driver.begin(Class::Offline).await?,
             owner: None,
+            change: Change::All,
         })
     }
 
     pub(super) async fn verify(driver: &Driver) -> Result<Self, ManagedStoreError> {
         let tx = driver.begin(Class::Integrity).await?;
-        Ok(Self { tx, owner: None })
+        Ok(Self {
+            tx,
+            owner: None,
+            change: Change::All,
+        })
     }
 
     pub(super) async fn rollback(self) -> Result<(), DriverError> {
@@ -541,6 +579,14 @@ impl Session {
                 return Err(error);
             }
         };
+        let _preparing = self
+            .owner
+            .as_ref()
+            .ok_or(ManagedStoreError::StaleOwner)?
+            .0
+            .binding
+            .requests
+            .preparing();
         let commit = self
             .owner
             .as_ref()
@@ -551,7 +597,9 @@ impl Session {
             .lock()
             .expect("credential proofs")
             .prepare_commit(&metadata.credential_id);
-        commit.publish(self).await?;
+        commit
+            .publish(self.changing(Change::Material(metadata.credential_id.clone())))
+            .await?;
         Ok(metadata)
     }
 
@@ -593,7 +641,7 @@ impl Session {
     }
 
     pub(super) async fn commit(self) -> Result<(), DriverError> {
-        let Self { tx, owner } = self;
+        let Self { tx, owner, change } = self;
         let Some((store, permit)) = owner else {
             return tx.commit().await;
         };
@@ -608,7 +656,12 @@ impl Session {
                 .then_some(())
                 .ok_or_else(DriverError::replaced);
         }
-        let receipt = match store.binding.pending.record(&tx, &permit).await {
+        let receipt = match store
+            .binding
+            .pending
+            .record(&tx, &permit, store.binding.requests.clone(), change)
+            .await
+        {
             Ok(receipt) => receipt,
             Err(error) => {
                 let _ = tx.rollback().await;

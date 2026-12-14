@@ -21,7 +21,7 @@ pub use outbound_tls::{
     parse_strict_certificate_pem_bundle,
 };
 
-use crate::{DeploymentConfig, HostConfigError};
+use crate::{DeploymentConfig, HostConfigError, runtime::dispatch::RequestDispatch};
 use agent_access_provider::host::{
     ClientTransportSpec, TransportClient, UpstreamClientFactory, UpstreamClientFactoryError,
     configure_client_profile,
@@ -85,6 +85,7 @@ pub(crate) fn development_fixtures_enabled(deployment: &DeploymentConfig) -> boo
 /// captured at startup.
 #[derive(Clone)]
 pub(crate) struct HostNetwork {
+    generation: Arc<()>,
     limits: ProviderLimits,
     outbound_tls: PreparedOutboundTls,
     egress: EgressProxyResolver,
@@ -99,6 +100,7 @@ impl HostNetwork {
         global_proxy: Option<EgressProxyConfig>,
     ) -> Self {
         Self {
+            generation: Arc::new(()),
             limits,
             outbound_tls,
             egress: EgressProxyResolver::new(environment, global_proxy),
@@ -109,6 +111,10 @@ impl HostNetwork {
     pub(crate) fn with_managed_store(mut self, store: Option<crate::ManagedStore>) -> Self {
         self.store = store;
         self
+    }
+
+    pub(crate) fn generation(&self) -> Arc<()> {
+        self.generation.clone()
     }
 
     pub(crate) fn limits(&self) -> &ProviderLimits {
@@ -190,6 +196,14 @@ impl HostNetwork {
         Ok(match &self.store {
             Some(store) => transport.with_authority(Arc::new(ManagedDispatch {
                 store: store.clone(),
+                native: matches!(
+                    caller,
+                    ClientCaller::Native {
+                        kind: "gitlab",
+                        development: false
+                    }
+                )
+                .then(|| self.generation()),
                 bounded_oauth: matches!(caller, ClientCaller::HostOAuth),
             })),
             None => transport,
@@ -232,13 +246,22 @@ impl HostNetwork {
 }
 
 struct ManagedDispatch {
+    native: Option<Arc<()>>,
     store: crate::ManagedStore,
     bounded_oauth: bool,
 }
 
 struct ManagedTransfer {
+    proof: Option<Arc<RequestDispatch>>,
     transfer: crate::postgresql::ownership::Transfer,
     bounded_oauth: bool,
+}
+
+fn dispatch_refused(
+    error: agent_access_provider::ProviderError,
+) -> agent_access_provider::ProviderError {
+    use agent_access_provider::host::{HostPort, port_failure};
+    port_failure(HostPort::ManagedTransfer, error)
 }
 
 fn unavailable() -> agent_access_provider::ProviderError {
@@ -263,12 +286,17 @@ impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
         Arc<dyn agent_access_provider::host::OutboundTransfer>,
         agent_access_provider::ProviderError,
     > {
-        let transfer = self
-            .store
-            .start_transfer()
-            .await
-            .map_err(|_| unavailable())?;
+        let proof = self.native.as_ref().and_then(RequestDispatch::for_client);
+        let transfer = match &proof {
+            Some(proof) => proof.start(&self.store).await.map_err(dispatch_refused)?,
+            None => self
+                .store
+                .start_transfer()
+                .await
+                .map_err(|_| unavailable())?,
+        };
         Ok(Arc::new(ManagedTransfer {
+            proof,
             transfer,
             bounded_oauth: self.bounded_oauth,
         }))
@@ -278,6 +306,9 @@ impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
 #[async_trait::async_trait]
 impl agent_access_provider::host::OutboundTransfer for ManagedTransfer {
     fn check_dispatch(&self) -> Result<(), agent_access_provider::ProviderError> {
+        if let Some(proof) = &self.proof {
+            proof.check_selected().map_err(dispatch_refused)?;
+        }
         self.transfer
             .can_dispatch()
             .then_some(())

@@ -114,6 +114,22 @@ impl BrokerRuntime {
         service: &str,
         identity: &IdentityContext,
     ) -> Result<ExecutionCredential, ProviderError> {
+        self.resolve_connection_token_with_fence(service, identity)
+            .await
+            .map(|(credential, _)| credential)
+    }
+
+    pub(super) async fn resolve_connection_token_with_fence(
+        &self,
+        service: &str,
+        identity: &IdentityContext,
+    ) -> Result<
+        (
+            ExecutionCredential,
+            crate::managed_store::CredentialMaterialFence,
+        ),
+        ProviderError,
+    > {
         let (connection, selection) = self
             .personal_selection(service, identity)
             .ok_or_else(personal_credential_unconfigured)?;
@@ -127,7 +143,7 @@ impl BrokerRuntime {
             }
             Selection::Unavailable => return Err(personal_method_unavailable()),
         };
-        self.resolve_stored_connection_token(connection.id, profiles, identity)
+        self.resolve_stored_connection_token_with_fence(connection.id, profiles, identity)
             .await
     }
 
@@ -164,17 +180,6 @@ impl BrokerRuntime {
 
     /// Reads and records the use of `identity`'s token row for
     /// `connection`, whose stored profile must be one of `profiles`.
-    async fn resolve_stored_connection_token(
-        &self,
-        connection: &str,
-        profiles: &[String],
-        identity: &IdentityContext,
-    ) -> Result<ExecutionCredential, ProviderError> {
-        self.resolve_stored_connection_token_with_fence(connection, profiles, identity)
-            .await
-            .map(|(credential, _)| credential)
-    }
-
     async fn resolve_stored_connection_token_with_fence(
         &self,
         connection: &str,

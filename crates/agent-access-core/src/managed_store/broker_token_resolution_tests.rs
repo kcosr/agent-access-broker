@@ -327,3 +327,207 @@ async fn broker_token_resolution_checks_current_account_access_before_reading_me
     ));
     assert_eq!(last_use().await, Some(original));
 }
+
+async fn count_token_reads<T>(operation: impl Future<Output = T>) -> (T, usize) {
+    query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let result = operation.await;
+            let reads = query::BUSINESS_READS.with(|reads| reads.borrow().len());
+            (result, reads)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authority_without_reads() {
+    let (_temp, store) = identity_test_store().await;
+    access_principal(&store, "alice", "user", PrincipalRole::Auditor, Some(false))
+        .await
+        .unwrap();
+    access_principal(&store, "job", "service_account", PrincipalRole::User, None)
+        .await
+        .unwrap();
+    for group in ["third", "second", "first"] {
+        create_test_group(&store, group).await;
+        store.add_group("alice", group, "admin").await.unwrap();
+    }
+    let mut patch = enrollment_group_patch("second", None);
+    patch.status = Some("disabled".into());
+    store
+        .patch_group(patch, &test_execution_contexts())
+        .await
+        .unwrap();
+    let hasher = broker_token_hasher_for_test(9);
+    let limited = store
+        .issue_broker_token(
+            &hasher,
+            BrokerTokenIssueRequest {
+                principal_id: "alice".into(),
+                name: "limited".into(),
+                token_class: BrokerTokenClass::AgentInvoke,
+                scopes: json!({"readOnly":true,"allowedExecutionContexts":["default"],
+                                "allowedServices":["jira"]}),
+                expires_at: None,
+                created_by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let other = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    let job = access_token(&store, "job", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    for issued in [&limited, &other, &job] {
+        let (resolved, reads) =
+            count_token_reads(store.resolve_broker_token_for_request(&hasher, &issued.token)).await;
+        let (identity, hash) = resolved.unwrap();
+        assert_eq!(reads, 0);
+        let hash = hash.unwrap();
+        assert!(hash == issued.record.token_hash);
+        assert_eq!(identity.scopes, issued.record.scopes);
+        assert!(store.snapshot_token_matches(&hash, &identity));
+        let mut changed = identity.clone();
+        changed.policy_groups.push("unexpected".into());
+        assert!(!store.snapshot_token_matches(&hash, &changed));
+        let (checked, reads) = count_token_reads(store.recheck_broker_token(&hash)).await;
+        assert_eq!(reads, 0);
+        assert_eq!(checked.unwrap(), (identity.clone(), true));
+        let (live, reads) =
+            count_token_reads(store.resolve_broker_token(&hasher, &issued.token)).await;
+        assert_eq!(reads, 2);
+        assert_eq!(live.unwrap(), identity);
+        if identity.principal_id == "alice" {
+            assert_eq!(identity.groups, ["first", "second", "third"]);
+            assert_eq!(identity.policy_groups, ["first", "third"]);
+            assert_eq!(identity.role, PrincipalRole::Auditor);
+        }
+    }
+
+    store
+        .pause_broker_token(&limited.record.token_id, "admin")
+        .await
+        .unwrap();
+    let (paused, reads) =
+        count_token_reads(store.recheck_broker_token(&limited.record.token_hash)).await;
+    assert!(matches!(paused, Err(ManagedStoreError::BrokerTokenPaused)));
+    assert_eq!(reads, 1);
+    let (clean, reads) =
+        count_token_reads(store.recheck_broker_token(&other.record.token_hash)).await;
+    assert!(clean.unwrap().1);
+    assert_eq!(reads, 0);
+    store
+        .resume_broker_token(&limited.record.token_id, "admin")
+        .await
+        .unwrap();
+    let (_, proof) = store
+        .resolve_broker_token_for_request(&hasher, &limited.token)
+        .await
+        .unwrap();
+    assert!(
+        proof.is_none(),
+        "resume must wait for a fresh complete snapshot"
+    );
+    store.refresh_request_snapshot().await.unwrap();
+    assert!(
+        store
+            .recheck_broker_token(&limited.record.token_hash)
+            .await
+            .unwrap()
+            .1
+    );
+    store
+        .revoke_broker_token(&limited.record.token_id, "admin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.recheck_broker_token(&limited.record.token_hash).await,
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+    store.remove_group("alice", "first").await.unwrap();
+    let (changed, local) = store
+        .recheck_broker_token(&other.record.token_hash)
+        .await
+        .unwrap();
+    assert!(!local);
+    assert_eq!(changed.policy_groups, ["third"]);
+}
+
+#[tokio::test]
+async fn broker_token_request_snapshot_misses_keep_live_checks_and_never_mint_proofs() {
+    let (_temp, store) = identity_test_store().await;
+    let hasher = broker_token_hasher_for_test(9);
+    access_principal(&store, "alice", "user", PrincipalRole::Admin, None)
+        .await
+        .unwrap();
+    let admin = access_token(&store, "alice", BrokerTokenClass::Admin)
+        .await
+        .unwrap();
+    let management = access_token(&store, "alice", BrokerTokenClass::UserManage)
+        .await
+        .unwrap();
+    let application = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    let expired = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    let reserved = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    let client = store.pg_client().await;
+    client
+        .execute(
+            "UPDATE main.broker_tokens SET application_access_id='app' WHERE token_id=$1",
+            &[&application.record.token_id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE main.broker_tokens SET expires_at='2000-01-01T00:00:00Z' WHERE token_id=$1",
+            &[&expired.record.token_id],
+        )
+        .await
+        .unwrap();
+    let key = "aab_ak_reserved";
+    client
+        .execute(
+            "UPDATE main.broker_tokens SET token_hash=$1 WHERE token_id=$2",
+            &[&hasher.hash(key).unwrap(), &reserved.record.token_id],
+        )
+        .await
+        .unwrap();
+    store.refresh_request_snapshot().await.unwrap();
+    for token in [admin, management, application] {
+        let (resolved, reads) =
+            count_token_reads(store.resolve_broker_token_for_request(&hasher, &token.token)).await;
+        let (identity, proof) = resolved.unwrap();
+        assert_eq!(identity.token_id, token.record.token_id);
+        assert!(proof.is_none());
+        assert_eq!(reads, 2);
+    }
+    let (expired, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, &expired.token)).await;
+    assert!(matches!(
+        expired,
+        Err(ManagedStoreError::BrokerTokenExpired)
+    ));
+    assert_eq!(reads, 1);
+    let (unknown, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, "aab_unknown")).await;
+    assert!(matches!(
+        unknown,
+        Err(ManagedStoreError::BrokerTokenNotFound)
+    ));
+    assert_eq!(reads, 1);
+    let (reserved, reads) =
+        count_token_reads(store.resolve_broker_token_for_request(&hasher, key)).await;
+    assert!(matches!(
+        reserved,
+        Err(ManagedStoreError::BrokerTokenNotFound)
+    ));
+    assert_eq!(reads, 0);
+}

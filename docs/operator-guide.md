@@ -841,7 +841,12 @@ expired lease when PostgreSQL is reachable and conflicting transactions
 have finished. A paused former owner cannot resume managed writes under a
 superseded generation. See [readiness and recovery](postgresql-commands.md#readiness-and-recovery).
 
-A failed ownership check closes new dispatch, including queued commands
+Direct local agent lookups can use [request snapshots](availability.md#request-snapshots).
+Plan for a short interval during a database outage when these reads and
+eligible native operations can succeed while management calls fail.
+A 200 readiness result alone cannot prove a management write will work.
+
+Confirmed ownership loss closes new dispatch, including queued commands
 and gateway retries. During reconfirmation an operation already started
 may continue up to its last confirmed cutoff. A successful renewal of the
 same uninterrupted term can extend the cutoff. On suspension, the Broker
@@ -1854,8 +1859,9 @@ Check Jira's own versus all permissions, particularly for deletion.
    only for an explicitly tested pair with unchanged settings and keys.
 4. For an existing PostgreSQL deployment, follow the
    [migration and approval instructions](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
-   Startup and reload require an initialized, supported schema. The initial
-   PostgreSQL baseline is `001_managed_postgresql`. For a SQLite installation,
+   Startup and reload require `002_request_snapshot_revision`. Stop all
+   candidates before upgrading `001_managed_postgresql` and approving the
+   next configuration revision. For a SQLite installation,
    follow the [one-way import procedure](postgresql-commands.md#import-a-stopped-sqlite-copy),
    including the pinned SQLite build for source upgrades through
    `046_microsoft_membership_lifetime`.

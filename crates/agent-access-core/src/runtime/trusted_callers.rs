@@ -108,6 +108,11 @@ impl IngressAdmission {
     pub fn caller_binding(&self) -> Option<&[u8]> {
         self.caller.as_ref().map(|caller| caller.binding.as_slice())
     }
+    /// A trusted edge may supply execution context while the principal
+    /// still presents its own Broker token.
+    pub(super) fn is_ordinary(&self) -> bool {
+        matches!(self.identity, IngressIdentity::Ordinary)
+    }
     pub fn is_username(&self) -> bool {
         matches!(self.identity, IngressIdentity::Username { .. })
     }
@@ -621,6 +626,7 @@ impl BrokerRuntime {
         headers: &HeaderMap,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let mut resolved = if admission.is_username() {
             self.resolve_username_identity(admission).await?
         } else {
@@ -663,6 +669,7 @@ impl BrokerRuntime {
         &self,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let IngressIdentity::Fingerprint(fingerprint) = &admission.identity else {
             return Err(IdentityFailure::Required);
         };
@@ -685,6 +692,7 @@ impl BrokerRuntime {
         proof: &crate::AttestedIdentityProof,
         admission: &IngressAdmission,
     ) -> Result<IdentityContext, IdentityFailure> {
+        super::dispatch::clear_request_agent();
         let failure = if admission.is_username() {
             IdentityFailure::AssertionDenied
         } else {

@@ -82,9 +82,32 @@ impl DriverError {
         self.fault == Fault::ProbeDial
     }
 
-    /// The control lane may perform a bounded, newly authorized renewal
-    /// after a disrupted connection. This never establishes the outcome
-    /// of the earlier transaction or permits replaying business writes.
+    /// A disrupted connection, lock wait or temporary loss of the writable
+    /// primary can qualify for another same-term renewal. This never
+    /// establishes an earlier outcome or permits replay of a business write.
+    /// A fresh probe timing out is inconclusive. A rejected login, an
+    /// incompatible TLS configuration or a protocol violation is not.
+    pub fn is_transient_contact_failure(&self) -> bool {
+        self.fault == Fault::Primary
+            || (self.outcome == Outcome::NotApplied
+                && self.code() == Some(&SqlState::LOCK_NOT_AVAILABLE))
+            || (self.transient_connection_failure()
+                && matches!(
+                    self.code().map(SqlState::code),
+                    None | Some(
+                        "08000"
+                            | "08001"
+                            | "08003"
+                            | "08006"
+                            | "53300"
+                            | "57P01"
+                            | "57P02"
+                            | "57P03"
+                            | "57P05"
+                    )
+                ))
+    }
+
     pub(crate) fn transient_connection_failure(&self) -> bool {
         matches!(
             self.fault,
@@ -259,4 +282,39 @@ fn tls_failure(error: &tokio_postgres::Error) -> bool {
         next = cause.source();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renewal_and_probe_retries_exclude_configuration_and_authentication_errors() {
+        for fault in [
+            Fault::Configuration,
+            Fault::Certificate,
+            Fault::Login,
+            Fault::CredentialFile,
+            Fault::Statement,
+            Fault::Authority,
+        ] {
+            let failure = DriverError::new(Outcome::Unavailable, fault);
+            assert!(!failure.is_transient_contact_failure(), "{fault:?}");
+        }
+        for fault in [
+            Fault::Primary,
+            Fault::ProbeDial,
+            Fault::Deadline,
+            Fault::ConnectionLimit,
+        ] {
+            let failure = DriverError::new(Outcome::Unavailable, fault);
+            assert!(failure.is_transient_contact_failure(), "{fault:?}");
+        }
+        let mut interrupted = DriverError::new(Outcome::Unavailable, Fault::Connect);
+        assert!(interrupted.is_transient_contact_failure());
+        interrupted.code = Some(SqlState::PROTOCOL_VIOLATION);
+        assert!(!interrupted.is_transient_contact_failure());
+        interrupted.code = Some(SqlState::CANNOT_CONNECT_NOW);
+        assert!(interrupted.is_transient_contact_failure());
+    }
 }

@@ -1495,9 +1495,14 @@ authority for each send, including retries and redirects. The resulting
 are in flight. It can interrupt an active stream when ownership ends.
 
 Provider implementations must propagate `UpstreamError::Authorization`
-with its original host error. In particular, a `HostPort::ManagedTransfer`
-refusal is a host decision. Do not refresh a credential, reconnect to a
-provider or replay the operation in response. An uncertain managed write
+with its original host error. A `HostPort::ManagedTransfer` refusal is
+a host decision. It can report that the Broker lost authority, the
+caller's token expired or was paused, identity changed, or the selected
+personal credential expired or was replaced. These checks apply to each
+attempt, including a lookup, redirect or retry. A refusal means the host
+stopped that particular send. Preserve the outcomes of any earlier sends.
+Do not refresh a credential, reconnect to a provider or replay the
+operation in response. An uncertain managed write
 (`managed_store_outcome_unknown`) needs reconciliation before retrying.
 
 Build every upstream client in `BackendConfig::build` through the host's factory:

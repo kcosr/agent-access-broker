@@ -386,12 +386,18 @@ async fn spec_access(
             "visibility must be caller or all",
         )));
     }
-    let managed = effective_management_authority(&context.snapshot, &context.identity)
-        .await
-        .ok();
+    // An agent token can never obtain management visibility. This applies
+    // even if its principal is also an administrator.
+    let class = token_class(context);
+    let managed = if class == Some(BrokerTokenClass::AgentInvoke) {
+        None
+    } else {
+        effective_management_authority(&context.snapshot, &context.identity)
+            .await
+            .ok()
+    };
     let enabled = context.snapshot.runtime.config().management.enabled;
     let config = &context.snapshot.runtime.config().management;
-    let class = token_class(context);
     let browser = context.browser_session.is_some();
     let classless_admin = class.is_none()
         && config.allow_classless_admin_identities

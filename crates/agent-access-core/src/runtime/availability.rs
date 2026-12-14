@@ -308,8 +308,11 @@ impl BrokerRuntime {
                 }
                 let mut usable = true;
                 for needed_mode in needed {
-                    let static_lookup =
-                        needed_mode == "per_user" && action.lookup.credential_required();
+                    // A lookup needs a separate check only when the execution
+                    // check would otherwise skip this personal credential.
+                    let static_lookup = needed_mode == "per_user"
+                        && !descriptor.credentials.execution_required
+                        && action.lookup.credential_required();
                     let result = match checks.entry((needed_mode, static_lookup)) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -537,8 +540,10 @@ impl BrokerRuntime {
                 ) else {
                     return Err(UnavailableCredential::missing());
                 };
-                store
-                    .check_user_credential_with_imported_contract(
+                self.select_request_credential(
+                    service,
+                    identity,
+                    store.check_user_credential_with_imported_contract(
                         ring,
                         &identity.principal,
                         connection.id,
@@ -547,9 +552,10 @@ impl BrokerRuntime {
                         self.imported_connection_requirement(connection.id)
                             .map_err(UnavailableCredential::from_store)?
                             .as_ref(),
-                    )
-                    .await
-                    .map_err(UnavailableCredential::from_store)
+                    ),
+                )
+                .await
+                .map_err(UnavailableCredential::from_store)
             }
         }
     }

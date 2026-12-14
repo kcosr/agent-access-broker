@@ -5,13 +5,13 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use rand::Rng;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    LocalDeployment, OwnershipError, RENEW_AFTER, Result, RouteObserver, Term, control::Control,
-    gate::Phase, offer,
+    LocalDeployment, OwnershipError, RENEW_AFTER, Result, RouteObserver, Term, WATCHDOG,
+    control::Control, gate::Phase, offer,
 };
 use crate::postgresql::driver::Driver;
 
@@ -133,8 +133,12 @@ impl Supervisor {
                 Ok(Some(term)) => {
                     retry = RETRY_INITIAL;
                     let _retirement = RetireOnDrop(term.clone());
-                    let end = self.own(host, term.clone()).await;
-                    self.retire(host, term, end).await?;
+                    let end = watch_cutoff(&term, async {
+                        let end = self.own(host, term.clone()).await;
+                        self.retire(host, term.clone(), end).await?;
+                        Ok(end)
+                    })
+                    .await?;
                     if let Some(route) = &self.control.route {
                         route.reset(end == End::Handoff);
                     }
@@ -181,7 +185,7 @@ impl Supervisor {
                         biased;
                         _ = stop.cancelled() => return End::Stop,
                         _ = term.changed() => continue,
-                        _ = sleep_until(term.confirmed() + RENEW_AFTER) => {}
+                        _ = renewal_due(&term) => {}
                     }
                     false
                 }
@@ -387,7 +391,7 @@ impl Supervisor {
             }
             tokio::select! {
                 result = &mut work => return result,
-                _ = sleep_until(term.confirmed() + RENEW_AFTER) => {}
+                _ = renewal_due(term) => {}
             }
             let renewal = self.control.renew(term, false, startup);
             tokio::pin!(renewal);
@@ -412,6 +416,29 @@ impl Supervisor {
     }
 }
 
+async fn renewal_due(term: &Term) {
+    loop {
+        let until = RENEW_AFTER.saturating_sub(term.confirmation_age());
+        if until.is_zero() {
+            return;
+        }
+        sleep(until.min(WATCHDOG)).await;
+    }
+}
+
+// Keep checking even when every socket is idle, a renewal is blocked, or
+// a lifecycle callback is waiting for I/O. The synchronous checks in Term
+// also run on first use after a stopped executor resumes.
+async fn watch_cutoff<T>(term: &Term, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            outcome = &mut work => return outcome,
+            _ = sleep(WATCHDOG) => { term.phase(); }
+        }
+    }
+}
+
 fn lost(error: &OwnershipError) -> bool {
     matches!(
         error,
@@ -429,4 +456,28 @@ fn retry_delay(retry: &mut Duration) -> Duration {
         .min(RETRY_MAX);
     *retry = retry.saturating_mul(2).min(RETRY_MAX);
     delay
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn idle_supervisor_wakes_for_renewal_and_suspends_stalled_work() {
+    let term = super::tests::term();
+    term.publish(term.admission_generation()).unwrap();
+    let start = Instant::now();
+    renewal_due(&term).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    // Nothing in this future polls the gate or the transfer for expiry.
+    // The watchdog alone must wake it.
+    timeout(
+        Duration::from_secs(21),
+        watch_cutoff(&term, async {
+            term.changed().await;
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(25));
+    assert_eq!(term.phase(), Phase::Suspended);
 }

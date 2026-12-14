@@ -211,7 +211,7 @@ mod tests {
             execution_context: None,
         };
         assert!(matches!(
-            broker_tokens.resolve(&issued.key).await,
+            broker_tokens.resolve(&issued.key, true).await,
             Err(IdentityFailure::BrokerTokenNotFound)
         ));
         let static_principals = StaticPrincipalsSource {
@@ -234,7 +234,7 @@ mod tests {
         };
         assert!(matches!(
             static_principals.resolve("static-principal-token").await,
-            Ok(SourceResolution::Resolved(identity)) if identity.principal == "robot"
+            Ok(SourceResolution::Resolved(identity, None)) if identity.principal == "robot"
         ));
         assert!(matches!(
             static_principals.resolve(&issued.key).await,

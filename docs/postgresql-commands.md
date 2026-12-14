@@ -45,14 +45,15 @@ settings apply and an aborted transaction that has lost its local settings.
 Check effective values on the actual route, including an import rehearsal.
 A local client timeout cannot immediately release a remote backend's locks.
 
-Budget up to **13 simultaneous database connections per Broker**. Each
+Budget up to **14 simultaneous database connections per Broker**. Each
 process has eight data connections and one each for ownership control,
-snapshot export, integrity checks and standby offers. A fresh connection
+snapshot export, integrity checks, standby offers and request snapshot
+loading. A fresh connection
 probe can temporarily add one. Pools open on demand. A standby normally
 uses fewer connections and can retain idle ones after it stops serving.
 Allow for all candidates, replacement connections during outages, service
 rollouts and independent administrative commands. For example, budget
-26 connections for two Brokers before adding that extra capacity.
+28 connections for two Brokers before adding that extra capacity.
 
 Add these sections to the complete Broker configuration. The
 [production sample](../agent-access-broker.production.sample.toml) includes
@@ -73,7 +74,12 @@ user = "broker_service"
 tls = "verify"
 ca_file = "/run/broker/database/ca.pem"
 password_file = "/run/broker/database/password"
+request_snapshot_poll_interval = "5s"
 ```
+
+The [request snapshot interval](availability.md#refresh-and-size) is a
+local setting. Changing it requires a restart on that host. Candidates can
+use different intervals under one shared approval.
 
 Specify one hostname or IP address and separate database and user names.
 The port defaults to 5432. Broker rejects connection strings, inline
@@ -287,9 +293,28 @@ supported schema progression.
 agent-access-broker store migrate
 ```
 
-The first PostgreSQL baseline has no earlier PostgreSQL migration path.
-This command verifies the existing baseline and refuses an uninitialized,
-unrecognized, incomplete, active or pending deployment.
+Run this command as the schema owner with the original deployment ID.
+It verifies an existing current installation or upgrades the exact
+`001_managed_postgresql` baseline to `002_request_snapshot_revision`.
+Fresh initialization and SQLite import install both records. The command
+refuses an uninitialized, unrecognized, incomplete, active or pending
+deployment. After an interrupted run, check the reported schema before
+proceeding.
+
+This upgrade needs a maintenance window. The new version adds a revision
+table and triggers and retains business rows and the existing deployment
+approval. Apply service-role grants to the new objects as well. In
+particular, the trigger functions need the writer to have `SELECT` and
+`UPDATE (revision, tag)` on `main.request_snapshot_revision`. Verify
+function execution rights and default privileges if the schema owner and
+service account differ.
+
+The earlier executable cannot serve the upgraded schema. For a change
+from baseline to this build, follow the stopped approval procedure below
+with the next configuration revision, even if the only change is the
+executable. Use the new binary on every candidate. Rollback requires the
+pre-upgrade backup, matching files and earlier binary. Keep starts disabled
+until verification and approval succeed.
 
 For a restart-only settings change, use exactly the next
 `configuration_revision`. Keep `key_set_revision` monotonic and increment

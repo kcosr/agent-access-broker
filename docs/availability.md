@@ -59,6 +59,76 @@ Restarting the original process makes it a candidate again. There is no
 automatic move back to the previous site. With several eligible standbys
 any of them can win.
 
+## Request snapshots
+
+A Broker can answer the first request from a local agent without opening
+a transaction for it. After preflight, each eligible process loads a
+consistent view from PostgreSQL. Only the current owner can use that view.
+A standby cannot answer requests, run providers or report usage. After it
+wins ownership and reconciles the configuration it checks the staged
+revision, random tag, deployment and age before publishing. A missing,
+incomplete or outdated view leaves normal database lookups available
+while the owner rebuilds. Promotion still requires the normal startup
+checks, including a full integrity scan.
+
+| Work | Where the owner looks |
+| --- | --- |
+| Directly issued agent token for an active local account | Keyed token hash, scopes, account, local groups and per-service limits in memory. Expiration is checked on use. |
+| Native GitLab REST and Git HTTP with a matching agent and static credential | Policy and registration checks in memory. For a personal credential, Broker checks its version and expiry and decrypts the selected bytes for that operation. |
+| HTTP MCP and the CLI's stdio MCP bridge | The same rules apply to each Broker request. A catalog spanning other providers or an operation requiring a live dependency can still reach the database. |
+| Unknown token hash, dirty record or unsupported identity | Normal live lookup. An absent hash alone cannot establish that a token is invalid. |
+| Management, browser sessions, application-issued identities, external identity and delegated OAuth | Live database checks. The snapshot does not authorize imported adapters or command execution to skip their live send checks. |
+
+This removes database exchanges from eligible requests. Background
+ownership, health, snapshot and usage tasks still run. Each request
+presents its own token. Broker never stores the submitted bearer or a
+decrypted secret in the view. It rechecks the selected identity and
+credential before a supported dispatch, including redirects and retries.
+An operation that loses its selected material cannot switch credentials
+midway through a transfer. A new operation may select the replacement.
+
+### Refresh and size
+
+Set the optional `[postgresql].request_snapshot_poll_interval` on each
+host from `1s` through `1m` inclusive. The default is `5s`. Restart that
+process to change the interval. This sets the delay between background
+revision checks. It has no effect on election, lease or proxy timing.
+Use a longer interval to reduce background reads on standbys. They may
+need to reload more often on promotion.
+
+The owner sets aside affected records before submitting a change for
+commit. It uses live lookups for these records until a fresh read succeeds.
+A failed or interrupted commit cannot republish an older view. The owner
+coalesces edit notifications and refreshes without waiting for the next
+poll. A revision change of unknown origin invalidates the entire view.
+Use Broker APIs for updates. Direct SQL edits bypass the normal publication
+and audit mechanisms.
+
+An unchanged revision skips the full read. Each process independently
+schedules a full replacement after four to four and a half minutes. A
+view expires five minutes after its read began, even if every poll still
+matches. A slow or failed refresh never extends a token, credential, view
+or ownership deadline. Budget for the old and new view during replacement.
+Broker rejects an incomplete view or a projection exceeding 250,000 rows,
+128 MiB of input or 1 MiB in one row. Decoded values, indexes, transient
+allocations and request work add memory beyond those input limits.
+
+Monitor `broker_request_snapshot_loaded` for role, revision, row and byte
+counts and load duration. Investigate `broker_request_snapshot_unavailable`
+and `broker_standby_snapshot_unavailable` alongside database load and
+authorization latency. A ready Broker can be using the live lookup path.
+
+### Usage times
+
+Token and personal credential `lastUsedAt` values are approximate for
+snapshot hits. Broker combines reports in a bounded, in-memory queue and
+normally updates an active record at most once per five minutes. It
+checks the exact credential version before writing. Contention, outages,
+queue pressure, shutdown or takeover can lose a report. A reporting
+failure does not fail the original request. Use the local audit stream
+for individual operations. Usage reporting does not advance the snapshot
+revision or change the expiry and rotation rules for application grants.
+
 ## Route and monitor traffic
 
 Use an ordinary public-listener readiness check on **each backend**, even
@@ -69,33 +139,48 @@ select a serving backend. Disable transparent retries of interrupted
 operations. Keep the load balancer from serving a backend solely because
 all its peers failed their checks.
 
-* The Broker checks the local role, stop state, admission generation and
-  conservative lease deadline on every readiness request. A standby skips
-  storage work. Healthy lightweight dependency results can be shared for
-  one second. These checks cover audit, spool, credentials and a managed
-  schema read.
-* Each new ownership term requires a successful fresh PostgreSQL login.
-  The active Broker checks again about every five seconds using the
-  current credentials and trust files. Contact evidence lasts at most
-  20 seconds. Persistent failures withdraw readiness and can cause the
-  process to yield ownership.
-* An owner can stay ready if a **new** TCP connection is refused, times
+**Readiness means this owner can accept eligible requests.** During a
+database outage, a native request using a verified snapshot can succeed
+while an operation requiring live storage returns 503 on the same host.
+Monitor database connectivity separately from the load balancer.
+
+* Every readiness request checks the local role, stop state, admission
+  generation and lease reserve. A standby returns 503 without doing
+  storage work for the probe. The active owner can share successful audit,
+  spool and local credential checks for one second. Probes never start a
+  database query or wait for an integrity scan.
+* Every new ownership term requires a fresh PostgreSQL login. The active
+  owner checks again about every five seconds using current credentials
+  and trust files. It also checks approval, ownership and the schema
+  ledger through the ordinary data pool. A successful check normally
+  covers up to 20 seconds.
+* The owner can refresh contact if a **new** TCP connection is refused, times
   out or reports the host or network as unreachable. PostgreSQL's explicit
   connection limit at login (SQLSTATE `53300`) also qualifies. The same
   driver must already have completed a fresh login in this term. The
   owner must still confirm authority through its regular data pool and
-  pass all local dependency checks. A stalled or failed dependency check
-  counts against readiness and cannot refresh contact. Once the dependency
-  recovers, the owner can use its previously verified login for the next
-  check in the same term. Fresh login probes continue on schedule. This
-  never extends the lease. DNS failures, TLS or login timeouts, credential
-  and role errors, a read-only server and ambiguous protocol failures
-  require a successful fresh login before the exception
-  can apply again. PgBouncer 1.25.1 can report `08P01` for both exhausted
-  client slots and an incorrect password. Reserve client slots for probes
-  and replacement connections. Investigate
+  pass all local dependency checks. Fresh login probes continue on
+  schedule. This never extends the lease. Investigate
   `broker_postgresql_connection_limit` or
   `broker_postgresql_probe_dial_unavailable` even while traffic is flowing.
+* A handshake timeout or a read-only server during promotion cannot
+  refresh contact. A rejected login, invalid TLS material or a protocol
+  violation withdraws readiness immediately and requires a fresh
+  successful login. PgBouncer 1.25.1 can report `08P01` for both exhausted
+  client slots and an incorrect password. Reserve client slots for probes
+  and replacement connections.
+* During a possible shared outage, a timeout, transport failure or
+  read-only server can leave the route ready while the same owner can
+  still admit new requests. This requires valid local dependencies and
+  integrity evidence. It allows up to 25 extra seconds for previously
+  valid contact evidence in that admission generation. No failed check
+  refreshes a timestamp. The lease reserve still closes admission.
+* To distinguish a data-only outage, the Broker waits for a confirmed
+  renewal that **started after** the first transient failure. A subsequent
+  failed data check then counts against the owner. Two such failures
+  withdraw readiness and four cause the process to drain and yield. A
+  successful check resets its failure count. A failed local check or
+  invalid material cannot use this grace period.
 * A new owner requires a full managed integrity and key check. The active
   owner schedules the next pass about a minute after completion on a
   separate reader. A pass has up to ten minutes. When the same process
@@ -123,9 +208,9 @@ all its peers failed their checks.
 Readiness controls routing. A failed dependency check can turn it off
 while the lease is still confirmed. A request already routed to that
 backend can still finish if it needs none of the failed dependencies.
-Once authority becomes uncertain the process rejects new business work,
-including requests on persistent connections. The Broker rechecks managed
-authority independently of probe results.
+The Broker checks authority independently of probe results, including on
+persistent connections. Evidence of displacement or incompatible approval
+can stop admission before the normal deadline.
 
 ### Optional handoff when the proxy loses the owner
 
@@ -165,17 +250,29 @@ loss even when optional handoff is enabled.
 | Event | Expected behavior |
 | --- | --- |
 | Clean owner stop | A gap while work drains, an eligible candidate claims, the new runtime starts and probes pass. |
-| Owner loses PostgreSQL | Storage calls can fail immediately. A missed renewal can suspend new work before expiry. If the lease expires an eligible candidate can take over, even if nobody can contact the previous site. |
+| Owner loses PostgreSQL | Calls needing live storage can fail immediately. Eligible operations can continue until the lease reserve. Once the database lease expires an eligible candidate can take over, even if nobody can contact the previous site. |
 | All sites lose PostgreSQL | No candidate can acquire fresh authority. The same process can recover a still-live term or retire it and win a new generation after expiry. |
 | Owner loses only its ingress path | Clients may see an outage while the owner continues renewing. Use the optional route signal or intervene as described above. |
 | Former owner returns | It must confirm its exact term or retire it. A later generation supersedes every earlier one. A returning process cannot clear its successor's lease. |
 
-The lease lasts 30 seconds. Renewal normally starts every ten seconds,
-with a five-second local safety margin. If the renewal connection breaks,
-the owner can make one fresh attempt within the existing local deadline.
+The lease lasts 30 seconds. Renewal normally starts every five seconds.
+After a connection failure or a read-only response, the owner waits
+roughly a second between attempts within the existing local deadline.
 It must lock the ownership row, verify the schema and deployment approval
-again and confirm the same unexpired term. Only a confirmed renewal extends
-the local deadline. This recovery never resubmits a business operation.
+again and confirm the same unexpired term. Only a confirmed renewal
+extends the local deadline. This recovery never resubmits a business
+operation.
+
+Times below run from **before the last confirmed exchange**, including
+the time spent waiting for the database. A cut shortly after renewal can
+leave about 22 seconds for eligible requests. A cut just before the next
+renewal can leave about 17 seconds. Slow exchanges can leave less.
+
+| Elapsed | If renewal has not succeeded |
+| --- | --- |
+| About 22 seconds | Withdraw readiness and refuse new work and outbound sends. Reserve the final three seconds of local authority for in-flight transfers. A timely confirmation can reopen admission. |
+| About 25 seconds | Suspend and interrupt remaining transfers. Preserve a five-second safety margin before database expiry. Even the same term requires fresh checks and a new admission generation after suspension. |
+| Database expiry | An eligible candidate can claim a new generation. Even a sole Broker must win a new term and pass activation checks to serve again. |
 
 Eligible standbys usually poll every 4.5 to 5.5 seconds. After retiring
 because of a local failure the former owner waits six seconds to give
@@ -186,13 +283,19 @@ conflicting locks, slow integrity checks or probe thresholds can add
 substantially more. Measure last successful response through first
 successful response on the actual client path.
 
-Monitor time on every potential primary. Expiry uses the
+Monitor time on every possible primary and Broker host. Expiry uses the
 [PostgreSQL clock](https://www.postgresql.org/docs/16/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
-and the Broker estimates remaining time with a local
-[monotonic clock](https://doc.rust-lang.org/std/time/struct.Instant.html).
+and the Broker measures elapsed time locally. It uses a
+[monotonic clock](https://doc.rust-lang.org/std/time/struct.Instant.html)
+and, on Linux, [`CLOCK_BOOTTIME`](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+to include time spent suspended. A forward wall-clock step can shorten
+local validity. A backward step cannot extend it. The Broker checks time
+at use and runs an idle watchdog about once a second.
+
 A database clock jump forward can consume the safety margin. A jump
-backward can delay takeover. System suspend can leave local timers behind.
-Stop the Broker before suspending a host. Start a fresh process after
+backward can delay takeover. Restoring a VM with all guest clocks stale
+can let an old process act after another owner takes over. Stop the
+Broker before suspending or restoring a host. Start a fresh process after
 resumption and keep saved process images out of the deployment.
 
 * A client can receive 502, 503, 504, a disconnect or a partial stream.
@@ -270,7 +373,7 @@ ordinary platform probes cannot establish the serving route.
 * Monitor external route success, per-node readiness, last confirmed
   renewal, generation changes and each standby's waiting events. Investigate
   frequent elections, pending approval, stale or absent summaries,
-  `broker_ownership_ineligible`, `broker_renewal_failed`,
+  `broker_ownership_ineligible`, `broker_renewal_retry`, `broker_renewal_failed`,
   `broker_readiness_check_failed` and `broker_ownership_drain_incomplete`.
   Collect each host's audit separately. Rate counters and process-local
   sessions do not transfer between hosts.

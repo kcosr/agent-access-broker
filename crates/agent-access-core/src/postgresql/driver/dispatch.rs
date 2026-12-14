@@ -122,9 +122,19 @@ impl Transaction {
         holder: Uuid,
         generation: i64,
     ) -> Result<Option<Row>, DriverError> {
+        static WRITER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT a.*, r.revision, r.tag FROM ({AUTHORITY}) a
+                     LEFT JOIN main.request_snapshot_revision r ON r.singleton"
+            )
+        });
         let row = self
             .query_typed_opt(
-                AUTHORITY,
+                if self.class() == Class::Exclusive {
+                    &WRITER
+                } else {
+                    AUTHORITY
+                },
                 &[(&holder, Type::UUID), (&generation, Type::INT8)],
             )
             .await?;

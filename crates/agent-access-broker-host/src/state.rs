@@ -594,7 +594,7 @@ pub(crate) struct ReadinessCache {
 }
 
 struct VerifiedMaterial {
-    completed: tokio::time::Instant,
+    completed: agent_access_core::postgresql::ownership::Elapsed,
     term: Weak<agent_access_core::postgresql::ownership::Term>,
     generation: u64,
 }
@@ -648,14 +648,16 @@ impl RuntimeSnapshot {
             return Err(ManagedStoreError::StaleOwner);
         }
         *record = Some(VerifiedMaterial {
-            completed: tokio::time::Instant::now(),
+            completed: agent_access_core::postgresql::ownership::Elapsed::now(),
             term: Arc::downgrade(store.term()),
             generation,
         });
         Ok(())
     }
 
-    pub(crate) fn verified_material_at(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn verified_material_at(
+        &self,
+    ) -> Option<agent_access_core::postgresql::ownership::Elapsed> {
         let store = self.runtime.managed_store()?;
         let record = self.readiness_cache.integrity.lock().unwrap();
         let proof = record.as_ref()?;

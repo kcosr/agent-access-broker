@@ -1,16 +1,19 @@
-//! Local admission and cancellation. A missed renewal invalidates queued
-//! work, even if reconnection later confirms the same holder. A transfer
-//! already dispatched has its own, shorter-lived right to finish.
+//! Admission and sends stop before the lease cutoff. Already dispatched
+//! transfers may finish during this reserve. Suspension invalidates queued
+//! work even if reconnection later confirms the same holder.
 use std::{
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{Confirmation, LocalDeployment, OwnershipError, Result, TermId, Transaction};
+use super::{
+    Confirmation, LocalDeployment, OwnershipError, RESERVE, Result, TermId, Transaction, WATCHDOG,
+};
 use crate::postgresql::driver::{Class, Driver, UsageLookup};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,8 +33,8 @@ struct Gate {
     local: Arc<LocalDeployment>,
     staged: Option<Arc<LocalDeployment>>,
     phase: Phase,
-    deadline: Instant,
-    confirmed: Instant,
+    confirmation: Confirmation,
+    reserved: bool,
     admission: u64,
     transfers: CancellationToken,
     registered: usize,
@@ -57,6 +60,7 @@ pub struct Term {
     stop: CancellationToken,
     state: Mutex<Gate>,
     changed: Notify,
+    republished: Notify,
     empty: Notify,
 }
 
@@ -81,13 +85,14 @@ impl Term {
                 local,
                 staged: None,
                 phase: Phase::Activating,
-                deadline: active.deadline(),
-                confirmed: active.started,
+                confirmation: active,
+                reserved: false,
                 admission: 1,
                 transfers: CancellationToken::new(),
                 registered: 0,
             }),
             changed: Notify::new(),
+            republished: Notify::new(),
             empty: Notify::new(),
         })
     }
@@ -96,9 +101,11 @@ impl Term {
     // cannot create extra admission time by delaying the watchdog task.
     fn gate(&self) -> MutexGuard<'_, Gate> {
         let mut gate = self.state.lock().unwrap();
-        if Instant::now() >= gate.deadline
-            && !matches!(gate.phase, Phase::Suspended | Phase::Retired)
-        {
+        let left = gate.confirmation.left();
+        // Once reached, only another confirmed renewal may leave the
+        // reserve, even if the wall clock is corrected backwards.
+        gate.reserved |= left <= RESERVE;
+        if left.is_zero() && !matches!(gate.phase, Phase::Suspended | Phase::Retired) {
             // A drain or a partially published target is final for this
             // runtime. Same-term recovery must never revive the old snapshot.
             let next = match gate.phase {
@@ -128,6 +135,13 @@ impl Term {
 
     pub fn serving(&self) -> bool {
         self.gate().phase == Phase::Serving && !self.stop.is_cancelled()
+    }
+
+    /// The serving owner still renews during the transfer reserve, but
+    /// neither advertises readiness nor starts new work.
+    pub fn accepts_work(&self) -> bool {
+        let gate = self.gate();
+        gate.phase == Phase::Serving && !gate.reserved && !self.stop.is_cancelled()
     }
 
     pub fn outstanding(&self) -> usize {
@@ -173,13 +187,14 @@ impl Term {
         } else {
             Phase::Serving
         };
-        if gate.phase != expected || self.stop.is_cancelled() {
+        if gate.phase != expected || self.stop.is_cancelled() || (!startup && gate.reserved) {
             return Err(OwnershipError::Closed);
         }
         gate.registered += 1;
         Ok(Permit(Arc::new(Registration {
             term: self.clone(),
             generation: gate.admission,
+            request_agent: Mutex::default(),
             startup,
         })))
     }
@@ -199,6 +214,7 @@ impl Term {
         let mut gate = self.gate();
         if gate.phase != Phase::Serving
             || gate.admission != caller.generation()
+            || gate.reserved
             || self.stop.is_cancelled()
         {
             return Err(OwnershipError::Closed);
@@ -209,6 +225,7 @@ impl Term {
         Ok(Permit(Arc::new(Registration {
             term: self.clone(),
             generation: gate.admission,
+            request_agent: Mutex::default(),
             startup: true,
         })))
     }
@@ -241,6 +258,9 @@ impl Term {
         } else {
             Phase::Draining
         };
+        if resume {
+            self.republished.notify_one();
+        }
         self.changed.notify_one();
         resume
     }
@@ -281,6 +301,7 @@ impl Term {
             return Err(OwnershipError::Closed);
         }
         gate.phase = Phase::Serving;
+        self.republished.notify_one();
         Ok(())
     }
 
@@ -309,12 +330,24 @@ impl Term {
         self.gate().phase
     }
 
-    pub(super) fn confirmed(&self) -> Instant {
-        self.gate().confirmed
+    /// Start of the last positively acknowledged claim or renewal. A
+    /// confirmation that began before a data failure cannot disambiguate it.
+    pub fn confirmed(&self) -> Instant {
+        self.gate().confirmation.started.monotonic
+    }
+
+    pub(super) fn confirmation_age(&self) -> Duration {
+        self.gate().confirmation.started.elapsed()
     }
 
     pub(super) fn cutoff(&self) -> Instant {
-        self.gate().deadline
+        self.gate().confirmation.deadline()
+    }
+
+    // The snapshot worker is the only receiver. Do not consume a
+    // notification intended for the ownership supervisor.
+    pub(crate) async fn republished(&self) {
+        self.republished.notified().await;
     }
 
     pub(super) async fn changed(&self) {
@@ -331,7 +364,7 @@ impl Term {
                 gate.phase,
                 Phase::UnconfirmedDrain | Phase::Discarding | Phase::Retired
             )
-            || renewal.deadline() <= Instant::now()
+            || renewal.left().is_zero()
         {
             return Err(OwnershipError::Closed);
         }
@@ -341,8 +374,8 @@ impl Term {
         if matches!(gate.phase, Phase::Reconfirming | Phase::Suspended) {
             gate.phase = Phase::Activating;
         }
-        gate.deadline = renewal.deadline();
-        gate.confirmed = renewal.started;
+        gate.reserved = false;
+        gate.confirmation = renewal;
         Ok(())
     }
 
@@ -389,6 +422,9 @@ impl Term {
 }
 
 struct Registration {
+    // Only the authentication result belongs to the request. Authorizing a
+    // send also requires the exact operation and its selected credential.
+    request_agent: Mutex<Option<Arc<crate::runtime::dispatch::RequestAgent>>>,
     term: Arc<Term>,
     generation: u64,
     startup: bool,
@@ -414,6 +450,21 @@ tokio::task_local! {
 pub struct Permit(Arc<Registration>);
 
 impl Permit {
+    pub(crate) fn request_agent(&self) -> Option<Arc<crate::runtime::dispatch::RequestAgent>> {
+        self.0
+            .request_agent
+            .lock()
+            .expect("request identity")
+            .clone()
+    }
+
+    pub(crate) fn set_request_agent(
+        &self,
+        agent: Option<Arc<crate::runtime::dispatch::RequestAgent>>,
+    ) {
+        *self.0.request_agent.lock().expect("request identity") = agent;
+    }
+
     pub fn current() -> Option<Self> {
         CURRENT.try_with(Clone::clone).ok()
     }
@@ -461,6 +512,21 @@ impl Permit {
 
     pub(crate) async fn check(&self, tx: &Transaction) -> Result<()> {
         self.checked_approval(tx, self.0.startup).await.map(drop)
+    }
+
+    /// Read the initial request revision in the same statement that
+    /// checks ownership under the exclusive guard, before any edits.
+    pub(crate) async fn checked_writer(&self, tx: &Transaction) -> Result<(i64, uuid::Uuid)> {
+        if !self.can_commit() || tx.class() != Class::Exclusive {
+            return Err(OwnershipError::Closed);
+        }
+        let id = self.term().id();
+        let row = tx.authority_snapshot(id.holder_id, id.generation).await?;
+        let revision = row
+            .as_ref()
+            .and_then(|r| Some((r.try_get("revision").ok()?, r.try_get("tag").ok()?)));
+        self.validate_approval(tx.class(), row, self.0.startup)?;
+        revision.ok_or(OwnershipError::Invalid)
     }
 
     pub(super) async fn checked_approval(
@@ -539,6 +605,7 @@ impl Permit {
     pub fn can_dispatch(&self) -> bool {
         let gate = self.term().gate();
         !self.0.startup
+            && !gate.reserved
             && gate.phase == Phase::Serving
             && !self.term().stop.is_cancelled()
             && gate.admission == self.generation()
@@ -549,6 +616,7 @@ impl Permit {
     pub fn start_transfer(&self) -> Result<Transfer> {
         let gate = self.term().gate();
         if self.0.startup
+            || gate.reserved
             || gate.phase != Phase::Serving
             || self.term().stop.is_cancelled()
             || gate.admission != self.generation()
@@ -592,10 +660,10 @@ impl Transfer {
     /// asleep. Always consult the current cutoff before producing a chunk.
     pub async fn cancelled(&self) {
         loop {
-            let deadline = self.registration.term.gate().deadline;
+            let deadline = self.registration.term.cutoff();
             tokio::select! {
                 _ = self.interrupted.cancelled() => return,
-                _ = tokio::time::sleep_until(deadline) => {}
+                _ = tokio::time::sleep_until(deadline.min(Instant::now() + WATCHDOG)) => {}
             }
         }
     }

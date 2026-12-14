@@ -51,6 +51,9 @@ impl ManagedStore {
     ) -> Result<Option<PrincipalServiceLimitRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_limit_service(service)?;
+        if let Some(result) = self.snapshot_limit(principal_id, service) {
+            return Ok(result);
+        }
         self.service_limit_row(principal_id, service)
             .await?
             .as_ref()
@@ -92,7 +95,13 @@ impl ManagedStore {
         validate_principal_id(&request.principal_id)?;
         validate_limit_service(&request.service)?;
         validate_actor(&request.actor)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Limit(
+                request.principal_id.clone(),
+                request.service.clone(),
+            ));
         let result = async {
             principal_by_id_without_groups(&tx, &request.principal_id).await?;
             let now = normalized_now_string();
@@ -135,7 +144,13 @@ impl ManagedStore {
     ) -> Result<Option<PrincipalServiceLimitRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_limit_service(service)?;
-        let tx = self.begin(Class::Exclusive).await?;
+        let tx = self
+            .begin(Class::Exclusive)
+            .await?
+            .changing(request_snapshot::Change::Limit(
+                principal_id.into(),
+                service.into(),
+            ));
         let result = async {
             let existing = select_one(&tx, principal_id, service).await?;
             if existing.is_some() {
@@ -167,7 +182,7 @@ async fn select_one(
     .map_err(sql_unavailable)
 }
 
-fn record_from_row(row: &Record) -> Decoded<PrincipalServiceLimitRecord> {
+pub(super) fn record_from_row(row: &Record) -> Decoded<PrincipalServiceLimitRecord> {
     Ok(PrincipalServiceLimitRecord {
         principal_id: row.get(0)?,
         service: row.get(1)?,

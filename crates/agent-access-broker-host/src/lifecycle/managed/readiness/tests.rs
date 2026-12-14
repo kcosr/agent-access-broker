@@ -15,6 +15,35 @@ fn observations(broker: &TestBroker) -> Published {
     }
 }
 
+#[test]
+fn data_only_failures_require_a_new_renewal_followed_by_a_new_failed_check() {
+    let mut streak = Streak::default();
+    let previous = Instant::now();
+    assert!(streak.failed(Failure::Contact, previous, true));
+    let first = streak.first_interruption.unwrap();
+    // Delayed acknowledgements of older work and checks already running
+    // when the new renewal completed cannot establish a data-only outage.
+    for confirmed in [previous, first, first, previous] {
+        assert!(streak.failed(Failure::Contact, confirmed, true));
+        assert_eq!(streak.failures, 0);
+    }
+    let newer = first + Duration::from_millis(1);
+    for count in 1..=4 {
+        assert!(!streak.failed(Failure::Contact, newer, true));
+        assert_eq!(streak.failures, count);
+    }
+    for (kind, verified) in [
+        (Failure::Contact, false),
+        (Failure::Invalid, true),
+        (Failure::Local, true),
+    ] {
+        let mut streak = Streak::default();
+        assert!(!streak.failed(kind, previous, verified));
+        assert!(streak.first_interruption.is_none());
+        assert_eq!(streak.failures, 1);
+    }
+}
+
 #[tokio::test]
 async fn recovery_cannot_extend_a_scan_or_reuse_invalidated_material() {
     let site = Site::new().await;
@@ -115,7 +144,7 @@ async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_pass
         .unwrap();
     let stalled = permit.scope(owner.contact()).await;
     client.batch_execute("ROLLBACK").await.unwrap();
-    assert!(stalled.is_err());
+    assert_eq!(stalled, Err(Failure::Contact));
     assert!(
         owner
             .checks
@@ -131,7 +160,7 @@ async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_pass
     std::fs::write(path, "invalid-test-password").unwrap();
     let refused = permit.scope(owner.contact()).await;
     std::fs::write(path, password).unwrap();
-    assert!(refused.is_err());
+    assert_eq!(refused, Err(Failure::Invalid));
     assert!(
         owner
             .checks
@@ -237,8 +266,10 @@ async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() 
     let missing = token.with_extension("unavailable");
     std::fs::rename(token, &missing).unwrap();
     let unavailable = permit.scope(owner.contact()).await;
+    let ready = permit.scope(owner.ready()).await;
     std::fs::rename(&missing, token).unwrap();
-    assert!(unavailable.is_err());
+    assert_eq!(unavailable, Err(Failure::Local));
+    assert!(!ready);
     assert_eq!(last_contact(), before);
     assert!(permit.scope(owner.contact()).await.unwrap());
     // The failure threshold can withdraw readiness without discarding
@@ -253,7 +284,7 @@ async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() 
         .unwrap();
     let stalled = permit.scope(owner.contact()).await;
     admin.batch_execute("ROLLBACK").await.unwrap();
-    assert!(stalled.is_err());
+    assert_eq!(stalled, Err(Failure::Contact));
     assert_eq!(last_contact(), before);
     assert!(
         owner
@@ -265,8 +296,15 @@ async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() 
     );
     // Even with a verified login, losing every established socket prevents
     // the pooled authority check and must never refresh contact.
+    let proof = owner.state.current().verified_material_at().unwrap();
     streams.shutdown().await;
-    assert!(permit.scope(owner.contact()).await.is_err());
+    assert_eq!(permit.scope(owner.contact()).await, Err(Failure::Contact));
+    assert_eq!(permit.scope(owner.scan()).await, Err(Failure::Contact));
+    // A cold local probe can still succeed. Neither the old contact nor
+    // the last successful integrity pass acquires a newer timestamp.
+    assert!(owner.checks.cheap.lock().await.is_none());
+    assert!(permit.scope(owner.ready()).await);
+    assert_eq!(owner.state.current().verified_material_at(), Some(proof));
     assert_eq!(last_contact(), before);
     drop((owner, other, cold, permit));
     assert!(broker.stop().await.is_clean());

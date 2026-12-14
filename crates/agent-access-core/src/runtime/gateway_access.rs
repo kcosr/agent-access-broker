@@ -45,7 +45,10 @@ const PORTAL_RECONNECT: &str = "under My access > Credentials in the Agent Acces
 /// The credential a prepared gateway request presents upstream.
 pub(super) enum GatewayAccess {
     None,
-    Static(ExecutionCredential),
+    Static(
+        ExecutionCredential,
+        Option<std::sync::Arc<super::dispatch::RequestDispatch>>,
+    ),
     ImportedStatic {
         credential: ExecutionCredential,
         placement: agent_access_provider::CredentialPlacement,
@@ -60,6 +63,13 @@ pub(super) enum GatewayAccess {
 }
 
 impl GatewayAccess {
+    pub(super) fn dispatch(&self) -> Option<&super::dispatch::RequestDispatch> {
+        match self {
+            Self::Static(_, proof) => proof.as_deref(),
+            _ => None,
+        }
+    }
+
     async fn recheck_imported_material(&self) -> Result<(), ProviderError> {
         if let Self::ImportedStatic {
             personal_fence: Some(material),
@@ -201,7 +211,7 @@ impl BrokerRuntime {
                 )),
                 _ => None,
             });
-        let access = self
+        let (access, material) = self
             .resolve_execution_credential_after_policy(
                 descriptor,
                 service,
@@ -224,7 +234,10 @@ impl BrokerRuntime {
             }
             (ExecutionAccess::Static(credential), _) => {
                 self.check_gateway_presentable(&credential)?;
-                Ok(GatewayAccess::Static(credential))
+                Ok(GatewayAccess::Static(
+                    credential,
+                    self.selected_dispatch(service, identity, credential_mode, material),
+                ))
             }
             (ExecutionAccess::Delegated(credential), Some((oauth, connection))) => {
                 let audience = self
@@ -288,7 +301,10 @@ impl BrokerRuntime {
 impl PreparedGatewayOperation {
     /// Host-only final check against the captured publication and personal
     /// material proofs. This performs no locking or database work.
-    pub fn validate_imported_dispatch(&self) -> Result<(), ProviderError> {
+    pub fn validate_dispatch(&self) -> Result<(), ProviderError> {
+        if let Some(proof) = self.access.dispatch() {
+            proof.check_selected()?;
+        }
         if let Some(fence) = &self.imported_fence {
             fence.validate()?;
         }
@@ -322,13 +338,13 @@ impl PreparedGatewayOperation {
         &self,
         gateway: &GatewayConfig,
     ) -> Result<GatewayUpstreamPresentation, ProviderError> {
-        self.validate_imported_dispatch()?;
+        self.validate_dispatch()?;
         match &self.access {
             GatewayAccess::None => Ok(GatewayUpstreamPresentation {
                 authorization: None,
                 delegated_version: None,
             }),
-            GatewayAccess::Static(credential) => Ok(GatewayUpstreamPresentation {
+            GatewayAccess::Static(credential, _) => Ok(GatewayUpstreamPresentation {
                 authorization: Some(gateway_upstream_authorization(
                     &gateway.upstream_token_auth,
                     credential,
@@ -424,7 +440,7 @@ impl PreparedGatewayOperation {
         {
             let method = match self.access {
                 GatewayAccess::None => "none",
-                GatewayAccess::Static(_) | GatewayAccess::ImportedStatic { .. } => "token",
+                GatewayAccess::Static(..) | GatewayAccess::ImportedStatic { .. } => "token",
                 GatewayAccess::Delegated(_) => "oauth",
             };
             gateway.insert("credentialMethod".to_string(), json!(method));

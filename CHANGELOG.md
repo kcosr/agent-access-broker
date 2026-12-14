@@ -11,8 +11,10 @@ All notable changes to this project are documented in this file.
   [SQLite upgrade build](docs/postgresql-commands.md#import-a-stopped-sqlite-copy).
   Stop all writers, import a checked copy into a fresh database and verify
   before admitting traffic. Replace managed file and automatic migration
-  settings with the PostgreSQL connection and deployment settings. Upgrade
-  Broker, CLI and portal together. Audit stays local. Static configurations
+  settings with the PostgreSQL connection and deployment settings. If already
+  on PostgreSQL schema `001`, [stop and migrate](docs/postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+  to `002` and approve the new build. Upgrade Broker, CLI and portal together.
+  Audit stays local. Static configurations
   can still run without a managed database. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
   ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#167](https://github.com/kcosr/agent-access-broker/pull/167))
@@ -352,6 +354,11 @@ All notable changes to this project are documented in this file.
 
 - **One or more Brokers can share a managed deployment.** Route only to
   the ready owner. Standbys take over automatically on release or expiry.
+  Brokers preload [request snapshots](docs/availability.md#request-snapshots)
+  for local agents. Eligible Git HTTP and GitLab operations can continue
+  through a brief database interruption. Token and credential usage times
+  for these requests are approximate. Configure background refresh checks
+  with `[postgresql].request_snapshot_poll_interval` (default `5s`).
   Reconcile uncertain writes before retrying. See
   [availability and recovery](docs/availability.md).
   ([#167](https://github.com/kcosr/agent-access-broker/pull/167))

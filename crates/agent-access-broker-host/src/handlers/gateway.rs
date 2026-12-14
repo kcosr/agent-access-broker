@@ -1204,32 +1204,29 @@ async fn gateway_identity(
     let token = basic_broker_token(headers, matched_gateway)?;
     let resolve = |token: String| {
         let snapshot = Arc::clone(snapshot);
-        let caller_id = admission.caller_id().map(str::to_owned);
+        let admission = admission.clone();
         async move {
-            let mut resolved = snapshot
+            snapshot
                 .runtime
-                .resolve_gateway_basic_broker_token(&token)
+                .resolve_gateway_basic_broker_token(&token, &admission)
                 .await
-                .map_err(|failure| gateway_auth_error(failure, "gateway auth is invalid"))?;
-            resolved.identity.caller_id = caller_id;
-            Ok(resolved)
+                .map_err(|failure| gateway_auth_error(failure, "gateway auth is invalid"))
         }
     };
     let resolved = resolve(token.clone()).await?;
     let recheck = resolve(token.clone());
     let rate_recheck = resolve(token.clone());
     let dispatch_state = state.reloadable.clone();
-    let dispatch_caller = admission.caller_id().map(str::to_owned);
-    let dispatch_epoch = dispatch_caller
-        .as_ref()
+    let dispatch_admission = admission.clone();
+    let dispatch_epoch = admission
+        .caller_id()
         .map(|_| snapshot.caller_security_epoch);
     let dispatch_recheck = async move {
         let check = move |current: Arc<RuntimeSnapshot>| async move {
-            let mut resolved = current
+            let resolved = current
                 .runtime
-                .resolve_gateway_basic_broker_token(&token)
+                .resolve_gateway_basic_broker_token(&token, &dispatch_admission)
                 .await?;
-            resolved.identity.caller_id = dispatch_caller;
             Ok((current, resolved.identity))
         };
         let (current, identity) = match dispatch_epoch {
@@ -1452,7 +1449,7 @@ async fn forward_prepared_gateway(
     // revoked without publishing a new snapshot while this check waits.
     // The transport will recheck the transfer locally before sending.
     let transfer = match material {
-        Ok(()) => attempt_audit.start_transfer().await,
+        Ok(()) => attempt_audit.start_transfer(&prepared).await,
         Err(error) => Err(error),
     };
     // Generated gateways must keep the original identity and generation through
@@ -1500,7 +1497,7 @@ async fn forward_prepared_gateway(
     // No further waits between checking the final identity/material
     // proofs and handing this one transfer to the transport.
     let validated = transfer.and_then(|transfer| {
-        prepared.validate_imported_dispatch()?;
+        prepared.validate_dispatch()?;
         if let Some(proof) = &dispatch_proof {
             proof.validate(&prepared.identity)?;
         }
@@ -1706,16 +1703,11 @@ struct GatewayAttemptAudit<'a> {
 }
 
 impl GatewayAttemptAudit<'_> {
-    async fn start_transfer(&self) -> Result<Option<Transfer>, ProviderError> {
-        self.runtime
-            .start_managed_transfer()
-            .await
-            .map_err(|error| {
-                ProviderError::error(
-                    error.reason_code(),
-                    "gateway dispatch authority unavailable",
-                )
-            })
+    async fn start_transfer(
+        &self,
+        prepared: &PreparedGatewayOperation,
+    ) -> Result<Option<Transfer>, ProviderError> {
+        self.runtime.start_gateway_transfer(prepared).await
     }
 
     /// The gateway audit value before any response bytes.
@@ -1925,7 +1917,7 @@ async fn retry_bodyless_gateway(
             .recover_upstream_presentation(gateway, rejected_presentation)
             .await?;
         // A completed 401 never admits a replay under the first transfer.
-        let transfer = audit.start_transfer().await?;
+        let transfer = audit.start_transfer(prepared).await?;
         Ok((presentation, transfer))
     })
     .await

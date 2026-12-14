@@ -4,15 +4,18 @@ use super::*;
 use std::sync::atomic::AtomicU64;
 
 pub struct StorageScope {
-    driver: Driver,
+    pub(super) driver: Driver,
     pub(super) password_work: Arc<LocalPasswordWork>,
     binding: Mutex<Weak<Binding>>,
     oauth_returns: crate::oauth::returns::ReturnTasks,
+    pub(super) standby: request_snapshot::Standby,
 }
 
 pub(super) struct Binding {
     pub(super) term: Arc<Term>,
     pub(super) pending: query::PendingMutation,
+    pub(super) requests: Arc<request_snapshot::Cache>,
+    pub(super) touches: Arc<request_snapshot::touches::Touches>,
     pub(super) proofs: Mutex<CredentialMaterialProofs>,
     pub(super) integrity: AtomicU64,
     // True until the last possible rewrap commit is known to be ordered
@@ -33,6 +36,7 @@ impl StorageScope {
             }),
             binding: Mutex::default(),
             oauth_returns: Default::default(),
+            standby: Default::default(),
         }
     }
 
@@ -49,8 +53,10 @@ impl StorageScope {
                 binding
             } else {
                 let binding = Arc::new(Binding {
+                    touches: Arc::new(request_snapshot::touches::Touches::new(&term)),
                     term,
                     pending: query::PendingMutation::default(),
+                    requests: Arc::default(),
                     proofs: Mutex::default(),
                     integrity: AtomicU64::new(1),
                     rewrap: tokio::sync::Mutex::new(false),
@@ -202,7 +208,7 @@ async fn inspect(tx: Session, keys: Option<&CredentialKeyRing>) -> Result<(), Ma
     tx.finish(result).await
 }
 
-fn map_schema(error: schema::SchemaError) -> ManagedStoreError {
+pub(super) fn map_schema(error: schema::SchemaError) -> ManagedStoreError {
     match error {
         schema::SchemaError::Driver(e) => e.into(),
         other => ManagedStoreError::SchemaInvalid(other.to_string()),

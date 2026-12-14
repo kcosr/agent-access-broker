@@ -1457,8 +1457,19 @@ async fn prepare_gateway_request_body_streams_upload_pack_posts() {
 
 #[tokio::test]
 async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_late_bytes() {
-    let (state, _) = managed_gateway_body_fixture("repo.push", None, |_| {}).await;
+    let (state, authorization) = managed_gateway_body_fixture("repo.push", None, |_| {}).await;
     let runtime = state.current().runtime.clone();
+    let token = basic_broker_token(
+        &HeaderMap::from_iter([(
+            AUTHORIZATION,
+            HeaderValue::from_str(&authorization).unwrap(),
+        )]),
+        &MatchedGateway {
+            service: "gitlab_git".into(),
+            config: runtime.gateway_config("gitlab_git").unwrap().clone(),
+        },
+    )
+    .unwrap();
     let store = runtime.managed_store().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -1480,7 +1491,29 @@ async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_
         response_body_max_bytes: 1024,
         idle_timeout: Duration::from_secs(60),
     };
-    let upload = audit.start_transfer().await.unwrap().unwrap();
+    let prepared = runtime
+        .prepare_gateway_operation(
+            test_governed_operation(OperationContext {
+                agent_request_id: "gateway-cancellation".into(),
+                broker_request_id: "broker-cancellation".into(),
+                identity: runtime
+                    .resolve_gateway_basic_broker_token(
+                        &token,
+                        &runtime.admit_ingress(&HeaderMap::new()).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .identity,
+                service: "gitlab_git".into(),
+                action: "repo.push".into(),
+                source: agent_access_core::SourceContext::unknown(),
+            }),
+            ResourceScopes::from([("repository".to_string(), vec!["sip/service".to_string()])]),
+            &[],
+        )
+        .await
+        .unwrap();
+    let upload = audit.start_transfer(&prepared).await.unwrap().unwrap();
     let (body, _, progress) = gateway_request_stream_body(
         Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()),
         &limits,
@@ -1491,7 +1524,7 @@ async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_
     assert!(futures_util::poll!(&mut read).is_pending());
 
     let send = send_gateway_upstream(
-        audit.start_transfer().await.unwrap(),
+        audit.start_transfer(&prepared).await.unwrap(),
         reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -1530,7 +1563,7 @@ async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_
     assert!(read.is_err());
     assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
     assert!(!upload.can_continue());
-    assert!(audit.start_transfer().await.is_err());
+    assert!(audit.start_transfer(&prepared).await.is_err());
 
     // The client can poll an upload on an unrelated task after suspension.
     let (ready, _, progress) = gateway_request_stream_body(Body::from("late"), &limits);

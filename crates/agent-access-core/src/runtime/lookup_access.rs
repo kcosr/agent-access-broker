@@ -81,15 +81,29 @@ fn personal_lookup_from_execution(
 /// Return only host failures that describe access and reveal no resource
 /// details. A transfer refusal means the host could not authorize a send.
 /// A delegated lease can also report connection state or retry metadata.
-/// Provider failures using the same reason codes remain concealed.
+/// Only the host port can authorize these exceptions. The ordinary
+/// lookup rules still apply independently to provider failures.
 pub(super) fn is_public_access_failure(error: &ProviderError) -> bool {
     use agent_access_provider::host::HostPort;
 
     let reason = error.reason_code();
     match reason.host_port() {
-        Some(HostPort::ManagedTransfer) => {
-            reason.standard() == Some(ReasonCode::ManagedStoreUnavailable)
-        }
+        Some(HostPort::ManagedTransfer) => matches!(
+            reason.standard(),
+            Some(
+                ReasonCode::ManagedStoreUnavailable
+                    | ReasonCode::ManagedStoreOutcomeUnknown
+                    | ReasonCode::BrokerTokenNotFound
+                    | ReasonCode::BrokerTokenExpired
+                    | ReasonCode::BrokerTokenPaused
+                    | ReasonCode::BrokerTokenRevoked
+                    | ReasonCode::PrincipalRequired
+                    | ReasonCode::PrincipalDisabled
+                    | ReasonCode::IdentityInvalid
+                    | ReasonCode::CredentialInvalid
+                    | ReasonCode::CredentialExpired
+            )
+        ),
         Some(HostPort::DelegatedLease) => matches!(
             reason.standard(),
             Some(
@@ -144,9 +158,9 @@ impl BrokerRuntime {
         service: &str,
         action: &str,
         correlation: &CorrelationContext,
-    ) -> Result<PreScopeLookup, ProviderError> {
+    ) -> Result<dispatch::Selection<PreScopeLookup>, ProviderError> {
         if !lookup.before_policy() {
-            return Ok(PreScopeLookup::None);
+            return Ok((PreScopeLookup::None, None));
         }
         match self.plan_pre_scope_lookup(
             policy_snapshot,
@@ -163,11 +177,16 @@ impl BrokerRuntime {
                 self.check_action_credential_eligibility(service, action, "per_user", identity)?;
                 self.personal_pre_scope_lookup(service, action, identity, correlation)
                     .await
-                    .map(PreScopeLookup::PerUser)
+                    .map(|(access, material)| (PreScopeLookup::PerUser(access), material))
             }
-            PreScopeLookupPlan::UseSharedLookupCredential => self
-                .resolve_lookup_credential(service)
-                .map(|credential| PreScopeLookup::Shared(LookupAccess::Static(credential))),
+            PreScopeLookupPlan::UseSharedLookupCredential => {
+                self.resolve_lookup_credential(service).map(|credential| {
+                    (
+                        PreScopeLookup::Shared(LookupAccess::Static(credential)),
+                        None,
+                    )
+                })
+            }
         }
     }
 
@@ -195,7 +214,7 @@ impl BrokerRuntime {
         action: &str,
         identity: &IdentityContext,
         correlation: &CorrelationContext,
-    ) -> Result<LookupAccess, ProviderError> {
+    ) -> Result<dispatch::Selection<LookupAccess>, ProviderError> {
         if let Some((_, crate::Selection::OAuth(oauth))) =
             self.personal_selection(service, identity)
         {
@@ -211,11 +230,11 @@ impl BrokerRuntime {
                 ),
             )
             .await
-            .map(LookupAccess::Delegated);
+            .map(|credential| (LookupAccess::Delegated(credential), None));
         }
         self.resolve_execution_credential(service, "per_user", identity)
             .await
-            .map(LookupAccess::Static)
+            .map(|(credential, material)| (LookupAccess::Static(credential), material))
     }
 
     pub(super) fn plan_pre_scope_lookup(
@@ -399,7 +418,7 @@ mod tests {
             LookupAccess::Delegated(lease()),
         ] {
             let lookup = PreScopeLookup::PerUser(personal);
-            let execution = runtime
+            let Err(execution) = runtime
                 .resolve_execution_credential_after_policy(
                     None,
                     "fake",
@@ -410,7 +429,9 @@ mod tests {
                     &lookup,
                 )
                 .await
-                .unwrap_err();
+            else {
+                panic!("personal lookup cannot switch to a service credential")
+            };
             let execution_lookup = runtime
                 .resolve_lookup_access_if_required(
                     LookupRequirement::ScopeResolution,
@@ -437,8 +458,42 @@ mod tests {
             ReasonCode::ManagedStoreUnavailable,
             "outbound request owner unavailable",
         );
+        for reason in [
+            ReasonCode::BrokerTokenNotFound,
+            ReasonCode::BrokerTokenExpired,
+            ReasonCode::BrokerTokenPaused,
+            ReasonCode::BrokerTokenRevoked,
+            ReasonCode::PrincipalRequired,
+            ReasonCode::PrincipalDisabled,
+            ReasonCode::IdentityInvalid,
+            ReasonCode::CredentialInvalid,
+            ReasonCode::CredentialExpired,
+        ] {
+            assert!(HostPort::ManagedTransfer.permits(&Decision::Deny, reason));
+            assert!(!HostPort::ManagedTransfer.permits(&Decision::Error, reason));
+            let same_reason = ProviderError::deny(reason, "identity or credential changed");
+            let refusal = port_failure(HostPort::ManagedTransfer, same_reason.clone());
+            assert!(is_public_access_failure(&refusal));
+            assert!(!is_public_access_failure(&same_reason));
+            assert_eq!(public_lookup_scope_error(refusal.clone()), refusal);
+            // Existing discovery rules independently allow value-free
+            // credential refusals from providers.
+            let expected = match reason {
+                ReasonCode::CredentialInvalid | ReasonCode::CredentialExpired => reason,
+                _ => ReasonCode::ScopeUnresolved,
+            };
+            assert_eq!(
+                public_lookup_scope_error(same_reason).reason_code(),
+                expected
+            );
+        }
         let refusal = port_failure(HostPort::ManagedTransfer, error.clone());
         assert_eq!(public_lookup_scope_error(refusal.clone()), refusal);
+        let unknown = port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(ReasonCode::ManagedStoreOutcomeUnknown, "unconfirmed commit"),
+        );
+        assert_eq!(public_lookup_scope_error(unknown.clone()), unknown);
         let other = port_failure(
             HostPort::ManagedTransfer,
             ProviderError::error(ReasonCode::OperationFailed, "private detail"),

@@ -8,8 +8,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Confirmation, DeploymentApproval, LocalDeployment, OwnershipError, Result, RouteObserver, Term,
-    TermId, approval, offer::Offer, prepare_transaction, schema, sql, transact,
+    Confirmation, DeploymentApproval, Elapsed, LocalDeployment, OwnershipError, Result,
+    RouteObserver, Term, TermId, approval, gate::Phase, offer::Offer, prepare_transaction, schema,
+    sql, transact,
 };
 use crate::postgresql::driver::{Class, Driver, Outcome};
 
@@ -19,6 +20,16 @@ pub(super) struct Control {
     pub node_id: String,
     pub route: Option<Arc<RouteObserver>>,
     pub stop: CancellationToken,
+}
+
+// Publication and admission are independent from the ability to renew.
+// A suspended process must first take the ordered recovery path.
+fn can_renew(term: &Term, reconnect: bool) -> bool {
+    match term.phase() {
+        Phase::Activating | Phase::Serving | Phase::Reloading | Phase::Draining => true,
+        Phase::Reconfirming | Phase::Suspended => reconnect,
+        Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired => false,
+    }
 }
 
 impl Control {
@@ -62,7 +73,7 @@ impl Control {
         }
 
         let id = observed.proposed(self.process_id)?;
-        let started = Instant::now();
+        let started = Elapsed::now();
         let tx = self.driver.begin(Class::Control).await?;
         let (tx, acquired) = prepare_transaction(tx, async |tx| {
             schema::admit(tx).await?;
@@ -83,7 +94,7 @@ impl Control {
             remaining,
         };
         match tx.commit().await {
-            Ok(()) if proposed.deadline() > Instant::now() => Ok(Some(proposed)),
+            Ok(()) if !proposed.left().is_zero() => Ok(Some(proposed)),
             Ok(()) => self.resolve(local, id, pending).await.map(Some),
             Err(error) if error.outcome() == Outcome::Unknown => {
                 tracing::warn!(
@@ -121,7 +132,7 @@ impl Control {
         if observed.generation >= id.generation && observed.owner() != Some(id) {
             return Err(OwnershipError::Replaced);
         }
-        let started = Instant::now();
+        let started = Elapsed::now();
         let tx = self.driver.begin(Class::Control).await?;
         let remaining = transact(tx, async |tx| {
             sql::lock_slot(tx).await?;
@@ -135,7 +146,7 @@ impl Control {
             started,
             remaining,
         };
-        if confirmation.deadline() <= Instant::now() {
+        if confirmation.left().is_zero() {
             return Err(OwnershipError::Closed);
         }
         Ok(confirmation)
@@ -144,10 +155,7 @@ impl Control {
     /// After a missed renewal, repeat complete schema admission and wait
     /// for a still-live lease. No other authority decision shares this lane.
     pub async fn renew(&self, term: &Term, reconnect: bool, allow_pending: bool) -> Result<()> {
-        let retry_until = term
-            .cutoff()
-            .checked_sub(Duration::from_secs(3))
-            .unwrap_or_else(Instant::now);
+        let retry_until = term.cutoff();
         let mut interrupted = false;
         loop {
             let result = self
@@ -158,31 +166,40 @@ impl Control {
                     (!reconnect).then_some(retry_until),
                 )
                 .await;
-            if reconnect || Instant::now() >= retry_until {
+            if reconnect || Instant::now() >= retry_until || !can_renew(term, false) {
                 return result;
             }
             if !busy(&result) {
-                // Allow one fresh check after a broken connection, even
-                // if the first renewal's COMMIT reply was lost. The next
-                // attempt waits for that transaction on the same row,
-                // rechecks schema and approval, and can only extend our
-                // exact, still-live term. No local deadline changes until
-                // a positive acknowledgement. Never retry a claim here.
-                if interrupted
-                    || !matches!(&result, Err(OwnershipError::Driver(error))
-                        if error.transient_connection_failure())
+                // This is a new, ordered renewal of the *same* live term.
+                // Neither a failed exchange nor an unknown COMMIT extends
+                // the cutoff. Recheck schema and approval on every retry.
+                if !matches!(&result, Err(OwnershipError::Driver(error))
+                        if error.is_transient_contact_failure())
                 {
                     return result;
                 }
+                if !interrupted {
+                    tracing::warn!(
+                        event = "broker_renewal_retry",
+                        generation = term.id().generation
+                    );
+                }
                 interrupted = true;
             }
-            // A confirmed lock timeout may repeat while a bounded
-            // exclusive writer finishes. Leave room to close admission.
-            let delay = Duration::from_millis(60 + rand::random::<u64>() % 90);
-            if Instant::now() + delay >= retry_until {
+            let delay = if interrupted {
+                Duration::from_millis(800 + rand::random::<u64>() % 400)
+            } else {
+                // A short retry after a known lock refusal also allows
+                // bounded exclusive writers to complete during activation.
+                Duration::from_millis(60 + rand::random::<u64>() % 90)
+            };
+            tokio::select! {
+                _ = self.stop.cancelled() => return result,
+                _ = tokio::time::sleep_until((Instant::now() + delay).min(retry_until)) => {}
+            }
+            if Instant::now() >= retry_until || !can_renew(term, false) {
                 return result;
             }
-            tokio::time::sleep(delay).await;
         }
     }
 
@@ -193,18 +210,11 @@ impl Control {
         allow_pending: bool,
         retry_until: Option<Instant>,
     ) -> Result<()> {
-        use super::gate::Phase;
-
         let admission = term.admission_generation();
-        if matches!(
-            term.phase(),
-            Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
-        ) || (retry_until.is_some()
-            && matches!(term.phase(), Phase::Suspended | Phase::Reconfirming))
-        {
+        if !can_renew(term, retry_until.is_none()) {
             return Err(OwnershipError::Closed);
         }
-        let started = Instant::now();
+        let started = Elapsed::now();
         let tx = if let Some(until) = retry_until {
             self.driver.begin_until(Class::Renewal, until).await?
         } else {
@@ -223,10 +233,7 @@ impl Control {
             }
             let id = term.id();
             let remaining = sql::extend_locked(tx, id).await?;
-            if matches!(
-                term.phase(),
-                Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
-            ) {
+            if !can_renew(term, retry_until.is_none()) {
                 return Err(OwnershipError::Closed);
             }
             Ok((id, remaining))

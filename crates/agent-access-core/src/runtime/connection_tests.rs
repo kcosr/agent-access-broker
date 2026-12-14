@@ -2,6 +2,9 @@
 //! selects the method, and token rows are read as `(connection, default)`.
 use super::*;
 
+#[path = "dispatch_tests.rs"]
+mod dispatch_tests;
+
 const PROFILE: &str = "atlassian-api-token";
 
 /// A connection's basic token as the runtime lends it: as its stored
@@ -719,7 +722,10 @@ async fn every_ingress_carries_the_principal_kind_that_selects_the_connection() 
         assert_selected(&runtime, &observations, identity, Some(principal), "bearer").await;
         // Git Basic with the Broker token as the password.
         let identity = runtime
-            .resolve_gateway_basic_broker_token(&token)
+            .resolve_gateway_basic_broker_token(
+                &token,
+                &runtime.admit_ingress(&HeaderMap::new()).unwrap(),
+            )
             .await
             .unwrap()
             .identity;
@@ -942,7 +948,11 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
 /// A personal Git token for `agent-one` through the connection `gitlab`,
 /// stored as `profile`: basic for `git-basic-api-token`, bearer otherwise.
 async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
-    let store = runtime.managed_store().unwrap();
+    ensure_git_principal(runtime.managed_store().unwrap()).await;
+    store_git_material(runtime, "gitlab", profile).await;
+}
+
+async fn ensure_git_principal(store: &ManagedStore) {
     store
         .create_or_update_principal(
             crate::PrincipalWriteRequest {
@@ -960,6 +970,10 @@ async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
         )
         .await
         .unwrap();
+}
+
+async fn store_git_material(runtime: &BrokerRuntime, connection: &str, profile: &str) {
+    let store = runtime.managed_store().unwrap();
     let basic = matches!(
         profile,
         "git-basic-api-token" | "atlassian-api-token" | "atlassian-scoped-api-token"
@@ -977,7 +991,7 @@ async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
             runtime.credential_key_ring().unwrap(),
             crate::CredentialWriteRequest {
                 owner_principal_id: "agent-one".into(),
-                service: "gitlab".into(),
+                service: connection.into(),
                 name: "default".into(),
                 profile: profile.into(),
                 credential_kind: credential_kind.into(),
@@ -996,7 +1010,7 @@ async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
 /// `machines` unless empty, with a fetch grant for `agent-one`. Nothing
 /// listens at the upstream it is then pointed at: a request that got
 /// through would fail to connect instead of being refused.
-async fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRuntime {
+async fn git_connection_config(people: &[&str], machines: &[&str]) -> BrokerConfig {
     let identity_token_path = write_temp_secret("agent-one-token");
     let mut config = base_fake_config();
     config.identity =
@@ -1041,6 +1055,11 @@ async fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRun
         credential_mode: "per_user".into(),
         priority: None,
     });
+    config
+}
+
+async fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRuntime {
+    let config = git_connection_config(people, machines).await;
     let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut unreachable = (*runtime.config).clone();
     let gateway = unreachable.gateways.get_mut("gitlab_git").unwrap();
@@ -1084,7 +1103,9 @@ async fn git_fetch_credential(
         )
         .await?;
     match &prepared.access {
-        super::super::gateway_access::GatewayAccess::Static(credential) => Ok(credential.clone()),
+        super::super::gateway_access::GatewayAccess::Static(credential, _) => {
+            Ok(credential.clone())
+        }
         _ => panic!("a stored token is presented as stored"),
     }
 }

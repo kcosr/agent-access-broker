@@ -20,6 +20,18 @@ export AGENT_ACCESS_TEST_PG_BIN="$(dirname "$(command -v postgres)")"
 cargo test --locked -p agent-access-core --lib postgresql::schema::tests::fresh_store_is_explicit_once_and_refuses_a_live_migration -- --exact
 ```
 
+For [request snapshots](availability.md#request-snapshots), exercise both
+the live and preloaded paths against private databases. The worker tests
+hold a commit in PostgreSQL, cancel the calling future and verify that
+only an ordered receipt check permits a new publication. Dispatch tests
+hold the live lookup tables while making requests.
+
+```bash
+cargo test --locked -p agent-access-core --lib request_snapshot
+cargo test --locked -p agent-access-core --lib dispatch_tests
+cargo test --locked -p agent-access-core --lib postgresql::schema::tests
+```
+
 If available, `pg_config --bindir` can help locate the directory.
 A client-only installation can have `pg_config` without the server
 executables. Each managed fixture owns its temporary server and

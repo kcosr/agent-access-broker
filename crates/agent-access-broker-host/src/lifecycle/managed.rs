@@ -187,6 +187,18 @@ pub(super) async fn serve(
         site.listen(&mut servers, &coordinator, gateway, true)?;
     }
 
+    let standby = site.storage.clone();
+    let stopped = coordinator.clone();
+    servers.tasks.spawn(
+        async move {
+            tokio::select! {
+                _ = stopped.wait() => Ok(()),
+                _ = standby.preload_request_snapshots() => Ok(()),
+            }
+        }
+        .with_current_subscriber(),
+    );
+
     let SignalSource {
         mut shutdown,
         mut reload,
@@ -422,7 +434,7 @@ impl Lifecycle for Service {
     async fn preflight(&self) -> RoleResult<Arc<LocalDeployment>> {
         self.settle_reload().await?;
         let staged = self.staged.load_full();
-        tokio::task::spawn_blocking(move || {
+        let measured = tokio::task::spawn_blocking(move || {
             #[cfg(target_os = "linux")]
             if staged.config.local_socket.path.is_some() {
                 crate::local_socket::BoundLocalSocket::preflight(&staged.config.local_socket)?;
@@ -430,9 +442,11 @@ impl Lifecycle for Service {
             measure(&staged)
         })
         .await
-        .map_err(|_| OwnershipError::Ineligible)?
-        .map(Arc::new)
-        .map_err(|_| OwnershipError::Ineligible)
+        .ok()
+        .and_then(Result::ok)
+        .map(Arc::new);
+        self.storage.stage_request_snapshots(measured.clone());
+        measured.ok_or(OwnershipError::Ineligible)
     }
 
     async fn activate(&self, term: Arc<Term>) -> RoleResult<()> {
@@ -487,7 +501,12 @@ impl Lifecycle for Service {
                 .ok_or(OwnershipError::Closed)?
                 .local = Some(local);
         }
-        published.verify().await
+        published.verify().await?;
+        let snapshot = published.state.current();
+        if let Some(store) = snapshot.runtime.managed_store() {
+            store.activate_request_snapshot().await;
+        }
+        Ok(())
     }
 
     async fn recover(&self, term: Arc<Term>) -> RoleResult<()> {
@@ -520,6 +539,18 @@ impl Lifecycle for Service {
             return Err(OwnershipError::Closed);
         }
         start_workers(state);
+        if let Some(store) = state.current().runtime.managed_store().cloned() {
+            let shutdown = cycle.shutdown.clone();
+            cycle.tasks.tasks.spawn(
+                async move {
+                    tokio::select! {
+                        _ = shutdown.wait() => Ok(()),
+                        _ = store.maintain_request_snapshots() => Ok(()),
+                    }
+                }
+                .with_current_subscriber(),
+            );
+        }
         #[cfg(target_os = "linux")]
         if let Some(listener) = cycle.local.take() {
             cycle

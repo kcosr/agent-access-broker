@@ -897,6 +897,8 @@ async fn logout_reports_failed_session_lookup_and_allows_retry_after_recovery() 
     for fail_schema_read in [false, true] {
         let fixture = browser_rate_fixture(test_limits()).await;
         let conn = fixture.database.store().pg_client().await;
+        // Browser sessions always resolve live, even on a warm owner.
+        fixture.database.store().activate_request_snapshot().await;
         let (fail, recover, expected_status, reason) = if fail_schema_read {
             (
                 "ALTER TABLE browser_sessions RENAME TO private_unavailable_sessions;",

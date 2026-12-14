@@ -32,6 +32,7 @@ mod containment;
 use containment::{candidate_is_universe, containment_contract_error};
 mod access_keys;
 mod discovery;
+pub(crate) mod dispatch;
 
 mod gateway_access;
 mod gateway_verification;
@@ -2110,6 +2111,7 @@ impl ProviderFixtureSlot {
 /// that resolved and admitted it, so provider state never reaches another
 /// generation's provider.
 pub struct PreparedInvocation {
+    dispatch: Option<Arc<dispatch::RequestDispatch>>,
     resource_binding: Option<crate::ResourceAttributeBinding>,
     provider: Arc<dyn Provider>,
     /// The domain reasons the provider's backend registered, pinned with
@@ -3581,7 +3583,7 @@ impl BrokerRuntime {
     }
 
     pub async fn readiness(&self) -> Result<(), RuntimeError> {
-        self.check_local_state(true).await?;
+        self.active_readiness().await?;
         if let Some(store) = self.managed_store() {
             store
                 .check_schema_ready()
@@ -3603,6 +3605,12 @@ impl BrokerRuntime {
 
     pub async fn local_state_readiness(&self) -> Result<(), RuntimeError> {
         self.check_local_state(false).await
+    }
+
+    /// A serving managed owner verifies database contact and material on
+    /// separate schedules. Probes still require every local dependency.
+    pub async fn active_readiness(&self) -> Result<(), RuntimeError> {
+        self.check_local_state(true).await
     }
 
     async fn check_local_state(&self, include_credentials: bool) -> Result<(), RuntimeError> {
@@ -3712,23 +3720,13 @@ impl BrokerRuntime {
                     token
                 }
             };
-            let resolved = match source.resolve(&token).await? {
+            let resolved = match source.resolve(&token, admission.is_ordinary()).await? {
                 SourceResolution::NoMatch => continue,
-                SourceResolution::Resolved(resolved) => *resolved,
+                SourceResolution::Resolved(resolved, token) => {
+                    self.admit_token_identity(source, *resolved, token, admission)
+                }
             };
-            let source_audit = source.audit(&resolved);
-            return Ok(AdmittedIdentity {
-                identity: self.identity_from_principal_groups(
-                    resolved.principal,
-                    resolved.principal_kind,
-                    resolved.subject,
-                    resolved.groups,
-                    Some(resolved.policy_groups),
-                    Some(source_audit),
-                ),
-                proof: None,
-                membership_renewal: resolved.membership_renewal,
-            });
+            return Ok(resolved);
         }
 
         if seen_identity_header {
@@ -4523,7 +4521,9 @@ impl BrokerRuntime {
     pub async fn resolve_gateway_basic_broker_token(
         &self,
         token: &str,
+        admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
+        dispatch::clear_request_agent();
         if token.trim().is_empty() {
             return Err(IdentityFailure::Invalid);
         }
@@ -4531,23 +4531,16 @@ impl BrokerRuntime {
             let IdentitySourceResolverKind::BrokerTokens(broker_tokens) = &source.resolver else {
                 continue;
             };
-            let resolved = match broker_tokens.resolve(token).await? {
+            let resolved = match broker_tokens
+                .resolve(token, admission.is_ordinary())
+                .await?
+            {
                 SourceResolution::NoMatch => continue,
-                SourceResolution::Resolved(resolved) => *resolved,
+                SourceResolution::Resolved(resolved, token) => {
+                    self.admit_token_identity(source, *resolved, token, admission)
+                }
             };
-            let source_audit = source.audit(&resolved);
-            return Ok(AdmittedIdentity {
-                identity: self.identity_from_principal_groups(
-                    resolved.principal,
-                    resolved.principal_kind,
-                    resolved.subject,
-                    resolved.groups,
-                    Some(resolved.policy_groups),
-                    Some(source_audit),
-                ),
-                proof: None,
-                membership_renewal: resolved.membership_renewal,
-            });
+            return Ok(resolved);
         }
         Err(IdentityFailure::Invalid)
     }
@@ -4696,7 +4689,7 @@ impl BrokerRuntime {
                     "gateway authenticated identity is required",
                 ));
             }
-            self.enforce_invocation_identity_admission(&identity)
+            self.enforce_invocation_identity_admission(&service, &identity)
                 .await?;
             let token_caveats = parsed_agent_invoke_token_caveats(&identity)?;
             self.enforce_agent_invoke_token_caveats_with(
@@ -5200,7 +5193,10 @@ impl BrokerRuntime {
                 )),
             )));
         };
-        if let Err(error) = self.enforce_invocation_identity_admission(&identity).await {
+        if let Err(error) = self
+            .enforce_invocation_identity_admission(&service, &identity)
+            .await
+        {
             return Err(Box::new(owned::PreparationFailure::new(
                 FinalizeContext {
                     required_actions: Vec::new(),
@@ -5472,7 +5468,7 @@ impl BrokerRuntime {
             None
         };
 
-        let pre_scope_lookup = match self
+        let (pre_scope_lookup, pre_scope_material) = match self
             .resolve_pre_scope_lookup_if_required(
                 &policy_snapshot,
                 action_descriptor.lookup,
@@ -5702,20 +5698,28 @@ impl BrokerRuntime {
                         HookPhase::ScopeResolution,
                         domain_reasons,
                     ),
-                    provider.resolve_scopes(agent_access_provider::host::scope_request(
-                        agent_access_provider::host::ScopeRequestParts {
-                            service: &service,
-                            action: &action,
-                            inputs: &request.inputs,
-                            execution_context: execution_context.as_str(),
-                            identity: &scope_identity,
-                            correlation: &correlation,
-                            lookup_access: pre_scope_lookup.access(),
-                            containment_evidence_level,
-                            containment_roots: &containment_roots,
-                            locator_state: locator_state.as_ref(),
-                        },
-                    )),
+                    dispatch::native_hook(
+                        self.lookup_dispatch(
+                            &service,
+                            &identity,
+                            &pre_scope_lookup,
+                            pre_scope_material.as_ref(),
+                        ),
+                        provider.resolve_scopes(agent_access_provider::host::scope_request(
+                            agent_access_provider::host::ScopeRequestParts {
+                                service: &service,
+                                action: &action,
+                                inputs: &request.inputs,
+                                execution_context: execution_context.as_str(),
+                                identity: &scope_identity,
+                                correlation: &correlation,
+                                lookup_access: pre_scope_lookup.access(),
+                                containment_evidence_level,
+                                containment_roots: &containment_roots,
+                                locator_state: locator_state.as_ref(),
+                            },
+                        )),
+                    ),
                 ),
             )
             .await
@@ -5974,11 +5978,11 @@ impl BrokerRuntime {
         // after the concurrency permit; admission checks only that they are
         // present (the command-enforced plan already checked its grants').
         let credentials = match &command {
-            Some(_) if command_enforced => Ok(ExecutionAccess::None),
+            Some(_) if command_enforced => Ok((ExecutionAccess::None, None)),
             Some(_) => self
                 .command_credential_admitted(&service, &policy.credential_mode, &identity)
                 .await
-                .map(|()| ExecutionAccess::None),
+                .map(|()| (ExecutionAccess::None, None)),
             None => {
                 self.resolve_execution_credential_after_policy(
                     service_descriptor
@@ -5994,7 +5998,7 @@ impl BrokerRuntime {
                 .await
             }
         };
-        let credentials = match credentials {
+        let (credentials, execution_material) = match credentials {
             Ok(credentials) => credentials,
             Err(error) => {
                 return Err(Box::new(owned::PreparationFailure::new(
@@ -6142,6 +6146,15 @@ impl BrokerRuntime {
                 &policy.credential_mode,
             ),
         };
+        let dispatch = match &credentials {
+            ExecutionAccess::Static(_) => self.selected_dispatch(
+                &service,
+                &identity,
+                &policy.credential_mode,
+                execution_material.or(pre_scope_material),
+            ),
+            _ => None,
+        };
         let admitted = agent_access_provider::host::admitted_request(
             agent_access_provider::host::AdmittedRequestParts {
                 service: service.clone(),
@@ -6162,6 +6175,7 @@ impl BrokerRuntime {
             },
         );
         Ok(PreparedInvocation {
+            dispatch,
             resource_binding,
             provider,
             domain_reasons,
@@ -6277,6 +6291,7 @@ impl BrokerRuntime {
         require_stream: bool,
     ) -> (FinalizeContext, Result<ProviderResult, ProviderError>) {
         let PreparedInvocation {
+            dispatch,
             resource_binding,
             provider,
             domain_reasons,
@@ -6395,12 +6410,15 @@ impl BrokerRuntime {
                     let inputs = agent_access_provider::host::admitted_inputs(&request);
                     let outcome = run_provider_hook(
                         hook.clone(),
-                        provider.invoke(agent_access_provider::host::invocation(
-                            request,
-                            body_parts,
-                            resource_attributes,
-                            state,
-                        )),
+                        dispatch::native_hook(
+                            dispatch,
+                            provider.invoke(agent_access_provider::host::invocation(
+                                request,
+                                body_parts,
+                                resource_attributes,
+                                state,
+                            )),
+                        ),
                     )
                     .await;
                     #[cfg(any(test, feature = "test-support"))]
@@ -6779,16 +6797,16 @@ impl BrokerRuntime {
         identity: &IdentityContext,
         correlation: &CorrelationContext,
         pre_scope_lookup: &PreScopeLookup,
-    ) -> Result<ExecutionAccess, ProviderError> {
+    ) -> Result<dispatch::Selection<ExecutionAccess>, ProviderError> {
         if matches!(pre_scope_lookup, PreScopeLookup::PerUser(_)) && credential_mode == "service" {
             return Err(policy_planning_drift_error());
         }
         if !descriptor.is_none_or(|descriptor| descriptor.execution_required) {
-            return Ok(ExecutionAccess::None);
+            return Ok((ExecutionAccess::None, None));
         }
         if credential_mode == "per_user" {
             if let Some(execution) = pre_scope_lookup.personal_execution() {
-                return execution;
+                return execution.map(|access| (access, None));
             }
             if let Some((_, crate::Selection::OAuth(oauth))) =
                 self.personal_selection(service, identity)
@@ -6807,12 +6825,12 @@ impl BrokerRuntime {
                     ),
                 )
                 .await
-                .map(ExecutionAccess::Delegated);
+                .map(|credential| (ExecutionAccess::Delegated(credential), None));
             }
         }
         self.resolve_execution_credential(service, credential_mode, identity)
             .await
-            .map(ExecutionAccess::Static)
+            .map(|(credential, material)| (ExecutionAccess::Static(credential), material))
     }
 
     async fn acquire_delegated_credential(
@@ -6851,6 +6869,7 @@ impl BrokerRuntime {
 
     async fn enforce_invocation_identity_admission(
         &self,
+        service: &str,
         identity: &IdentityContext,
     ) -> Result<(), ProviderError> {
         if let Some(token_class) = identity
@@ -6869,6 +6888,7 @@ impl BrokerRuntime {
             .managed_store
             .as_ref()
             .is_some_and(|config| config.require_registered_principal_for_invocation)
+            || self.snapshot_registration(service, identity)
         {
             return Ok(());
         }
@@ -7310,11 +7330,12 @@ impl BrokerRuntime {
         service: &str,
         credential_mode: &str,
         identity: &IdentityContext,
-    ) -> Result<ExecutionCredential, ProviderError> {
+    ) -> Result<dispatch::Selection<ExecutionCredential>, ProviderError> {
         if self.imported_catalog.service(service).is_some() {
             return self
                 .resolve_imported_execution_credential(service, credential_mode, identity)
-                .await;
+                .await
+                .map(|credential| (credential, None));
         }
         let credential = match credential_mode {
             "service" => self.effective_credentials.service.get(service),
@@ -7328,9 +7349,17 @@ impl BrokerRuntime {
             )
         })?;
         if credential.kind == "connection" {
-            return self.resolve_connection_token(service, identity).await;
+            return self
+                .select_request_credential(
+                    service,
+                    identity,
+                    self.resolve_connection_token_with_fence(service, identity),
+                )
+                .await
+                .map(|(credential, material)| (credential, Some(material)));
         }
         load_execution_credential(service, credential_mode, credential, Some(identity))
+            .map(|credential| (credential, None))
     }
 
     async fn finalize(
@@ -8398,7 +8427,10 @@ enum TokenExtraction {
 
 enum SourceResolution {
     NoMatch,
-    Resolved(Box<ResolvedTokenIdentity>),
+    Resolved(
+        Box<ResolvedTokenIdentity>,
+        Option<Box<dispatch::RequestToken>>,
+    ),
 }
 
 struct IdentitySourceResolver {
@@ -8431,10 +8463,14 @@ impl IdentitySourceResolver {
         Ok(TokenExtraction::Token(token))
     }
 
-    async fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
+    async fn resolve(
+        &self,
+        token: &str,
+        direct: bool,
+    ) -> Result<SourceResolution, IdentityFailure> {
         match &self.resolver {
             IdentitySourceResolverKind::Static(source) => source.resolve(token).await,
-            IdentitySourceResolverKind::BrokerTokens(source) => source.resolve(token).await,
+            IdentitySourceResolverKind::BrokerTokens(source) => source.resolve(token, direct).await,
         }
     }
 
@@ -8474,8 +8510,8 @@ impl StaticPrincipalsSource {
                 .map_err(|_| IdentityFailure::Unavailable)?,
             None => None,
         };
-        Ok(SourceResolution::Resolved(Box::new(
-            ResolvedTokenIdentity {
+        Ok(SourceResolution::Resolved(
+            Box::new(ResolvedTokenIdentity {
                 principal: identity.principal.clone(),
                 principal_kind,
                 subject: Some(identity.principal.clone()),
@@ -8485,8 +8521,9 @@ impl StaticPrincipalsSource {
                 token_id: None,
                 token_scopes: None,
                 membership_renewal: None,
-            },
-        )))
+            }),
+            None,
+        ))
     }
 }
 
@@ -8502,28 +8539,39 @@ struct BrokerTokensSource {
 }
 
 impl BrokerTokensSource {
-    async fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
+    async fn resolve(
+        &self,
+        token: &str,
+        direct: bool,
+    ) -> Result<SourceResolution, IdentityFailure> {
         if !token.starts_with("aab_") {
             return Ok(SourceResolution::NoMatch);
         }
-        let identity = self
-            .store
-            .resolve_broker_token(&self.hasher, token)
-            .await
-            .map_err(|error| match error {
-                ManagedStoreError::BrokerTokenNotFound => IdentityFailure::BrokerTokenNotFound,
-                ManagedStoreError::BrokerTokenExpired => IdentityFailure::BrokerTokenExpired,
-                ManagedStoreError::BrokerTokenPaused => IdentityFailure::BrokerTokenPaused,
-                ManagedStoreError::BrokerTokenRevoked => IdentityFailure::BrokerTokenRevoked,
-                ManagedStoreError::PrincipalRequired | ManagedStoreError::PrincipalNotFound => {
-                    IdentityFailure::PrincipalRequired
-                }
-                ManagedStoreError::PrincipalDisabled => IdentityFailure::PrincipalDisabled,
-                // As with browser cookies, failed storage or key operations
-                // cannot establish whether the presented credential is valid.
-                error if error.reason_code().http_status() >= 500 => IdentityFailure::Unavailable,
-                _ => IdentityFailure::Invalid,
-            })?;
+        let (identity, hash) = if direct {
+            self.store
+                .resolve_broker_token_for_request(&self.hasher, token)
+                .await
+        } else {
+            self.store
+                .resolve_broker_token(&self.hasher, token)
+                .await
+                .map(|identity| (identity, None))
+        }
+        .map_err(|error| match error {
+            ManagedStoreError::BrokerTokenNotFound => IdentityFailure::BrokerTokenNotFound,
+            ManagedStoreError::BrokerTokenExpired => IdentityFailure::BrokerTokenExpired,
+            ManagedStoreError::BrokerTokenPaused => IdentityFailure::BrokerTokenPaused,
+            ManagedStoreError::BrokerTokenRevoked => IdentityFailure::BrokerTokenRevoked,
+            ManagedStoreError::PrincipalRequired | ManagedStoreError::PrincipalNotFound => {
+                IdentityFailure::PrincipalRequired
+            }
+            ManagedStoreError::PrincipalDisabled => IdentityFailure::PrincipalDisabled,
+            // As with browser cookies, failed storage or key operations
+            // cannot establish whether the presented credential is valid.
+            error if error.reason_code().http_status() >= 500 => IdentityFailure::Unavailable,
+            _ => IdentityFailure::Invalid,
+        })?;
+        let request_token = dispatch::RequestToken::from_snapshot(hash, &identity).map(Box::new);
         let token_class = identity.token_class;
         let token_scopes = if token_class == BrokerTokenClass::AgentInvoke {
             normalized_stored_agent_invoke_caveats(
@@ -8533,8 +8581,8 @@ impl BrokerTokensSource {
         } else {
             identity.scopes
         };
-        Ok(SourceResolution::Resolved(Box::new(
-            ResolvedTokenIdentity {
+        Ok(SourceResolution::Resolved(
+            Box::new(ResolvedTokenIdentity {
                 principal: identity.principal_id,
                 principal_kind: identity.principal_kind,
                 subject: None,
@@ -8544,8 +8592,9 @@ impl BrokerTokensSource {
                 token_id: Some(identity.token_id),
                 token_scopes: Some(token_scopes),
                 membership_renewal: identity.membership_renewal,
-            },
-        )))
+            }),
+            request_token,
+        ))
     }
 }
 

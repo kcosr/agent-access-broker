@@ -12,13 +12,13 @@ use crate::postgresql::{
 
 mod rollback;
 
-fn term() -> Arc<Term> {
+pub(super) fn term() -> Arc<Term> {
     let active = Confirmation {
         id: TermId {
             holder_id: Uuid::new_v4(),
             generation: 1,
         },
-        started: Instant::now(),
+        started: Elapsed::now(),
         remaining: LEASE,
     };
     Term::new(
@@ -31,7 +31,7 @@ fn term() -> Arc<Term> {
 fn renewal(term: &Term) -> Confirmation {
     Confirmation {
         id: term.id(),
-        started: Instant::now(),
+        started: Elapsed::now(),
         remaining: LEASE,
     }
 }
@@ -99,6 +99,46 @@ async fn startup_is_exclusive_and_recovery_never_resurrects_old_permissions() {
     publish(&site);
     assert!(site.serving());
     assert!(!in_flight.can_continue());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reserve_stops_admission_and_new_sends_until_a_timely_renewal() {
+    let site = term();
+    publish(&site);
+    let permit = site.admit().unwrap();
+    let transfer = permit.start_transfer().unwrap();
+    let generation = site.admission_generation();
+    advance(Duration::from_millis(21_999)).await;
+    assert!(site.accepts_work());
+    assert!(permit.can_dispatch());
+    advance(Duration::from_millis(1)).await;
+    assert!(site.serving());
+    assert!(!site.accepts_work());
+    assert!(site.admit().is_err());
+    assert!(!permit.can_dispatch());
+    assert!(permit.start_transfer().is_err());
+    assert!(!transfer.can_dispatch());
+    assert!(transfer.can_continue());
+    assert!(permit.can_commit());
+
+    let next = renewal(&site);
+    advance(Duration::from_millis(2_999)).await;
+    site.confirmed_renewal(generation, next).unwrap();
+    assert_eq!(site.admission_generation(), generation);
+    assert!(permit.can_dispatch());
+    assert!(site.admit().is_ok());
+    assert!(transfer.can_continue());
+
+    // The next deadline runs from before the exchange, not its reply.
+    advance(Duration::from_millis(19_001)).await;
+    assert!(!site.accepts_work());
+    let late = renewal(&site);
+    advance(Duration::from_secs(3)).await;
+    assert!(site.confirmed_renewal(generation, late).is_err());
+    assert!(!permit.can_commit());
+    assert!(!transfer.can_continue());
+    assert_ne!(site.admission_generation(), generation);
+    assert!(site.admit().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -831,7 +871,7 @@ async fn confirmed_lock_timeout_does_not_revoke_a_still_live_permission() {
 }
 
 #[tokio::test]
-async fn contention_retries_stop_before_the_cutoff_and_cannot_extend_local_time() {
+async fn contention_retries_stop_at_the_cutoff_and_cannot_extend_local_time() {
     let (db, writer, local) = database().await;
     let control = control::Control {
         driver: Driver::new(db.config()),
@@ -841,23 +881,133 @@ async fn contention_retries_stop_before_the_cutoff_and_cannot_extend_local_time(
         stop: CancellationToken::new(),
     };
     let mut claim = control.elect(&local, &mut None).await.unwrap().unwrap();
-    claim.remaining = Duration::from_millis(9700);
+    claim.remaining = Duration::from_millis(8_500);
     let term = Term::new(claim, Arc::new(local), control.stop.clone());
     publish(&term);
     let cutoff = term.cutoff();
+    let permit = term.admit().unwrap();
+    let transfer = permit.start_transfer().unwrap();
     let blocker = writer.begin(Class::Control).await.unwrap();
     let (renewed, ()) = tokio::join!(control.renew(&term, false, false), async {
         blocker
-            .query_typed_one("SELECT pg_sleep(2.4)", &[])
+            .query_typed_one("SELECT pg_sleep(4)", &[])
             .await
             .unwrap();
         blocker.commit().await.unwrap();
     });
     assert!(renewed.is_err());
-    term.reconfirm();
     assert_eq!(term.cutoff(), cutoff);
-    assert!(Instant::now() < cutoff);
+    assert!(Instant::now() >= cutoff);
     assert!(!term.serving());
+    assert!(!transfer.can_continue());
+}
+
+#[tokio::test]
+async fn a_broken_connection_during_activation_reload_or_drain_retries_the_same_term() {
+    let (mut db, driver, local) = database().await;
+    let control = control::Control {
+        driver,
+        process_id: Uuid::new_v4(),
+        node_id: "primary".into(),
+        route: None,
+        stop: CancellationToken::new(),
+    };
+    let claim = control.elect(&local, &mut None).await.unwrap().unwrap();
+    let term = Term::new(claim, Arc::new(local), control.stop.clone());
+    for phase in [
+        gate::Phase::Activating,
+        gate::Phase::Reloading,
+        gate::Phase::Draining,
+    ] {
+        let permitted = match phase {
+            gate::Phase::Activating => Some(term.startup().unwrap()),
+            gate::Phase::Reloading => Some(term.begin_reload(term.local()).unwrap()),
+            _ => {
+                term.drain();
+                None
+            }
+        };
+        let generation = term.admission_generation();
+        let before = term.confirmed();
+        db.stop();
+        let (result, ()) = tokio::join!(
+            control.renew(&term, false, phase == gate::Phase::Activating),
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!(term.confirmed(), before);
+                assert_eq!(term.phase(), phase);
+                assert!(term.admit().is_err());
+                db.start();
+            }
+        );
+        result.unwrap();
+        assert_eq!(term.phase(), phase);
+        assert_eq!(term.admission_generation(), generation);
+        assert!(term.confirmed() > before);
+        if let Some(permit) = permitted {
+            assert!(permit.can_commit());
+            assert!(!permit.can_dispatch());
+            if phase == gate::Phase::Activating {
+                publish(&term);
+            } else {
+                assert!(term.end_reload(generation, true));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_read_only_primary_preserves_a_live_lease_without_extending_it() {
+    use std::io::Write;
+
+    let (mut db, driver, local) = database().await;
+    let mut settings = std::fs::OpenOptions::new()
+        .append(true)
+        .open(
+            db.config()
+                .ca_file
+                .as_ref()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("data/postgresql.conf"),
+        )
+        .unwrap();
+    let control = control::Control {
+        driver,
+        process_id: Uuid::new_v4(),
+        node_id: "primary".into(),
+        route: None,
+        stop: CancellationToken::new(),
+    };
+    let claim = control.elect(&local, &mut None).await.unwrap().unwrap();
+    let term = Term::new(claim, Arc::new(local), control.stop.clone());
+    publish(&term);
+    let permit = term.admit().unwrap();
+    let before = term.confirmed();
+    let cutoff = term.cutoff();
+    db.stop();
+    writeln!(settings, "\ndefault_transaction_read_only=on").unwrap();
+    db.start();
+    let failure = control.driver.probe().await.unwrap_err();
+    assert!(failure.is_transient_contact_failure());
+    let (renewal, ()) = tokio::join!(control.renew(&term, false, false), async {
+        // More than one retry interval. A read-only endpoint cannot
+        // replenish the lease or authorize new database work.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(permit.check_data_ready(&control.driver).await.is_err());
+        assert!(permit.can_dispatch());
+        assert_eq!(term.confirmed(), before);
+        assert_eq!(term.cutoff(), cutoff);
+        db.stop();
+        writeln!(settings, "default_transaction_read_only=off").unwrap();
+        db.start();
+    });
+    renewal.unwrap();
+    assert!(permit.can_dispatch());
+    assert!(term.confirmed() > before);
+    assert_eq!(term.admission_generation(), permit.generation());
+    permit.check_data_ready(&control.driver).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
