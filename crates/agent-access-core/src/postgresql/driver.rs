@@ -95,6 +95,14 @@ impl Driver {
         self.pools.probe().await
     }
 
+    /// Generation shared by this driver's pools and clones. A pool-wide
+    /// invalidation after an observed transport fault expires readiness
+    /// evidence from the old generation. Only compare values from the same
+    /// driver. Changes on disk still require a fresh [Self::probe].
+    pub fn pool_epoch(&self) -> u64 {
+        self.pools.epoch()
+    }
+
     pub(crate) async fn begin(&self, class: Class) -> Result<Transaction, DriverError> {
         self.begin_until(class, Instant::now() + class.budget())
             .await

@@ -41,6 +41,7 @@ struct State {
     /// the checkout and permanently prevents further SQL on this transaction.
     socket: Option<Lease>,
     error: Option<DriverError>,
+    #[cfg(test)]
     depth: u32,
     sealed: bool,
 }
@@ -70,11 +71,24 @@ impl Drop for Transaction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Statement,
+    #[cfg(test)]
     Savepoint,
+    #[cfg(test)]
     RollbackTo,
+    #[cfg(test)]
     Release,
     Commit,
     Rollback,
+}
+
+impl Action {
+    fn can_recover(self) -> bool {
+        #[cfg(test)]
+        if self == Self::RollbackTo {
+            return true;
+        }
+        self == Self::Rollback
+    }
 }
 
 impl Transaction {
@@ -83,6 +97,7 @@ impl Transaction {
         let state = Arc::new(Mutex::new(State {
             socket: Some(lease),
             error: None,
+            #[cfg(test)]
             depth: 0,
             sealed: false,
         }));
@@ -124,6 +139,7 @@ impl Transaction {
         self.class
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_witness(&self) -> CommitWitness {
         self.witness.clone()
     }
@@ -134,10 +150,11 @@ impl Transaction {
             return Err(state.error.clone().unwrap_or_else(DriverError::not_applied));
         }
         if let Some(first) = &state.error
-            && !matches!(action, Action::RollbackTo | Action::Rollback)
+            && !action.can_recover()
         {
             return Err(first.clone());
         }
+        #[cfg(test)]
         if matches!(action, Action::RollbackTo | Action::Release) && state.depth == 0 {
             return Err(state.error.get_or_insert_with(DriverError::failed).clone());
         }
@@ -227,6 +244,7 @@ impl Transaction {
                 Ok(value)
             }
             Ok(value) => {
+                #[cfg(test)]
                 match action {
                     Action::Savepoint => state.depth += 1,
                     Action::RollbackTo => state.error = None,
@@ -300,6 +318,9 @@ impl Transaction {
         Ok(())
     }
 
+    /// Constraint tests can inspect a failed statement and continue the
+    /// same transaction. Production callers must roll back the whole unit.
+    #[cfg(test)]
     pub(crate) async fn savepoint(&self) -> Result<()> {
         self.command(Action::Savepoint, "SAVEPOINT broker_nested", || true)
             .await
@@ -307,6 +328,7 @@ impl Transaction {
 
     /// Roll back through the innermost savepoint. Release it explicitly
     /// after handling the error. PostgreSQL keeps the savepoint active.
+    #[cfg(test)]
     pub(crate) async fn rollback_to(&self) -> Result<()> {
         self.command(
             Action::RollbackTo,
@@ -316,6 +338,7 @@ impl Transaction {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn release_savepoint(&self) -> Result<()> {
         self.command(Action::Release, "RELEASE SAVEPOINT broker_nested", || true)
             .await

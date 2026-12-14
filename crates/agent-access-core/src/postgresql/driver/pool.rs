@@ -35,12 +35,17 @@ impl Manager for Factory {
 
     async fn create(&self) -> Result<Physical, DriverError> {
         let epoch = self.epoch.load(Ordering::Acquire);
-        timeout(
-            CONNECT,
-            Physical::connect(self.config.clone(), self.connecting.clone(), epoch),
-        )
-        .await
-        .map_err(|_| DriverError::new(Outcome::Unavailable, Fault::Deadline))?
+        // Deadpool carries creation and timeout state through every checkout.
+        // Keep the much larger TLS handshake out of callers' futures, paying
+        // one allocation only when we open a new physical connection.
+        let connect = Box::pin(Physical::connect(
+            self.config.clone(),
+            self.connecting.clone(),
+            epoch,
+        ));
+        timeout(CONNECT, connect)
+            .await
+            .map_err(|_| DriverError::new(Outcome::Unavailable, Fault::Deadline))?
     }
 
     async fn recycle(
@@ -156,7 +161,7 @@ impl Pools {
         }
     }
 
-    fn epoch(&self) -> u64 {
+    pub(super) fn epoch(&self) -> u64 {
         self.data.manager().epoch.load(Ordering::Acquire)
     }
 

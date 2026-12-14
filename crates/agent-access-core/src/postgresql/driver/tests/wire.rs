@@ -1,6 +1,7 @@
 //! Break one private loopback socket without reading or faking PostgreSQL
 //! messages. TLS is end-to-end. A separate connection checks actual effects.
 use super::{Class, Database, Driver, Outcome, committed, deadline, fixture, insert};
+use crate::postgresql::config::PostgresqlConfig;
 use std::{
     future::pending,
     net::Ipv4Addr,
@@ -43,9 +44,22 @@ impl Drop for Relay {
 
 impl Relay {
     pub(crate) async fn new(db: &Database) -> Self {
-        let target = (Ipv4Addr::LOCALHOST, db.config().port);
+        Self::for_config(db.config()).await
+    }
+
+    pub(crate) async fn for_config(config: &PostgresqlConfig) -> Self {
+        Self::build(config, Class::Read).await
+    }
+
+    pub(crate) async fn control(db: &Database) -> Self {
+        Self::build(db.config(), Class::ControlRead).await
+    }
+
+    async fn build(config: &PostgresqlConfig, class: Class) -> Self {
+        assert_eq!(config.host, "127.0.0.1");
+        let target = (Ipv4Addr::LOCALHOST, config.port);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut config = db.config().clone();
+        let mut config = config.clone();
         config.port = listener.local_addr().unwrap().port();
         let pause = Arc::new(Pause::default());
         let task = tokio::spawn({
@@ -73,13 +87,7 @@ impl Relay {
             }
         });
         let driver = Driver::new(&config);
-        driver
-            .begin(Class::Read)
-            .await
-            .unwrap()
-            .commit()
-            .await
-            .unwrap();
+        driver.begin(class).await.unwrap().commit().await.unwrap();
         Self {
             driver,
             pause,
@@ -91,13 +99,13 @@ impl Relay {
         assert_eq!(self.pause.direction.swap(direction, SeqCst), 0);
     }
 
-    /// Suppress server replies on the first data connection. Use begin_until
+    /// Suppress server replies on the first connection. Use begin_until
     /// with a short deadline. New connections remain independent.
     pub(crate) fn lose_commit_reply(&self) {
         self.cut(REPLIES);
     }
 
-    async fn observed(&self) {
+    pub(crate) async fn observed(&self) {
         timeout(Duration::from_secs(2), self.pause.observed.notified())
             .await
             .unwrap();
@@ -240,6 +248,8 @@ async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
     let (db, observer) = fixture().await;
     let route = crate::postgresql::driver::FaultRelay::new(&db).await;
     let driver = &route.driver;
+    let readiness = driver.clone();
+    let epoch = readiness.pool_epoch();
     driver
         .begin(Class::ControlRead)
         .await
@@ -254,6 +264,7 @@ async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
         .unwrap();
     insert(&tx, 1).await;
     let witness = tx.commit_witness();
+    assert_eq!(driver.pool_epoch(), epoch);
     route.lose_commit_reply();
     let completion = tokio::spawn(async move { tx.commit_if(|| true).await });
     route.observed().await;
@@ -263,6 +274,7 @@ async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
         completion.await.unwrap().unwrap_err().outcome(),
         Outcome::Unknown
     );
+    assert_ne!(readiness.pool_epoch(), epoch);
     assert_eq!(driver.pools.size(Class::ControlRead), 0);
     assert_eq!(driver.pools.size(Class::Exclusive), 0);
     assert_eq!(super::count(&active).await, 1);
