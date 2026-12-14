@@ -2577,6 +2577,8 @@ impl core::default::Default for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for agent_access_provider::AttachmentLimitsConfig
+pub fn agent_access_provider::AttachmentLimitsConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::AttachmentLimitsConfig
 pub fn agent_access_provider::AttachmentLimitsConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::AttachmentLimitsConfig
@@ -3885,6 +3887,8 @@ pub fn agent_access_provider::MediaTypePolicyConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::MediaTypePolicyConfig
 pub fn agent_access_provider::MediaTypePolicyConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for agent_access_provider::MediaTypePolicyConfig
+impl serde_core::ser::Serialize for agent_access_provider::MediaTypePolicyConfig
+pub fn agent_access_provider::MediaTypePolicyConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::MediaTypePolicyConfig
 pub fn agent_access_provider::MediaTypePolicyConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::MediaTypePolicyConfig
@@ -5177,6 +5181,8 @@ impl core::default::Default for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::default() -> Self
 impl core::fmt::Debug for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for agent_access_provider::SearchLimitsConfig
+pub fn agent_access_provider::SearchLimitsConfig::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for agent_access_provider::SearchLimitsConfig
 pub fn agent_access_provider::SearchLimitsConfig::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for agent_access_provider::SearchLimitsConfig
@@ -5698,6 +5704,7 @@ pub const agent_access_provider::VALIDATION_MESSAGE_MAX_PARTS: usize
 pub static agent_access_provider::GIT_REPOSITORY_RESOURCE: agent_access_provider::ResourceTypeDescriptor
 pub trait agent_access_provider::BackendConfig: core::any::Any + core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn agent_access_provider::BackendConfig::build(&self, &agent_access_provider::BuildContext<'_>) -> core::result::Result<alloc::sync::Arc<dyn agent_access_provider::Provider>, agent_access_provider::ProviderBuildError>
+pub fn agent_access_provider::BackendConfig::deployment_settings(&self) -> serde_json::value::Value
 pub fn agent_access_provider::BackendConfig::descriptor(&self) -> agent_access_provider::ServiceDescriptor
 pub fn agent_access_provider::BackendConfig::egress_proxies(&self) -> alloc::vec::Vec<(alloc::string::String, &agent_access_provider::EgressProxyConfig)>
 pub fn agent_access_provider::BackendConfig::kind(&self) -> &'static str
@@ -5714,6 +5721,7 @@ pub fn agent_access_provider::DelegatedLease::recover_after_unauthorized<'life0,
 pub fn agent_access_provider::DelegatedLease::revalidate<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait agent_access_provider::GatewayConfig: core::fmt::Debug + core::marker::Send + core::marker::Sync
 pub fn agent_access_provider::GatewayConfig::build(&self, &agent_access_provider::GatewayServiceContext) -> core::result::Result<alloc::sync::Arc<dyn agent_access_provider::GatewayProtocol>, agent_access_provider::ProviderBuildError>
+pub fn agent_access_provider::GatewayConfig::deployment_settings(&self) -> serde_json::value::Value
 pub fn agent_access_provider::GatewayConfig::descriptor(&self, &agent_access_provider::GatewayServiceContext) -> agent_access_provider::ServiceDescriptor
 pub fn agent_access_provider::GatewayConfig::validate(&self, &agent_access_provider::GatewayServiceContext, &mut alloc::vec::Vec<alloc::string::String>)
 pub trait agent_access_provider::GatewayProtocol: core::fmt::Debug + core::marker::Send + core::marker::Sync
@@ -6069,6 +6077,7 @@ struct agent_access_provider::test_support::TraceCapture: named fields, private 
 struct agent_access_provider::test_support::TraceCaptureDispatcher: named fields, private fields
 trait agent_access_provider::BackendConfig: dyn-compatible
 trait agent_access_provider::BackendConfig::build: required fn
+trait agent_access_provider::BackendConfig::deployment_settings: required fn
 trait agent_access_provider::BackendConfig::descriptor: required fn
 trait agent_access_provider::BackendConfig::egress_proxies: required fn
 trait agent_access_provider::BackendConfig::kind: required fn
@@ -6083,6 +6092,7 @@ trait agent_access_provider::DelegatedLease::recover_after_unauthorized: require
 trait agent_access_provider::DelegatedLease::revalidate: required fn
 trait agent_access_provider::GatewayConfig: dyn-compatible
 trait agent_access_provider::GatewayConfig::build: required fn
+trait agent_access_provider::GatewayConfig::deployment_settings: required fn
 trait agent_access_provider::GatewayConfig::descriptor: required fn
 trait agent_access_provider::GatewayConfig::validate: required fn
 trait agent_access_provider::GatewayProtocol: dyn-compatible

@@ -22,6 +22,11 @@ static NAMING_BACKEND: BackendRegistration = BackendRegistration::new(
 .development_only();
 
 impl BackendConfig for NamingBackend {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { collision } = self;
+        serde_json::json!({"collision": collision})
+    }
+
     fn kind(&self) -> &'static str {
         "fake"
     }

@@ -62,6 +62,11 @@ struct FixtureConfig {
     roots: Vec<String>,
 }
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { roots } = self;
+        serde_json::json!({"roots": roots})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

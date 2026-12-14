@@ -51,6 +51,11 @@ pub static GMAIL_BACKEND: BackendRegistration = BackendRegistration::new(
     parse_backend_config::<GmailConfig>,
 );
 impl BackendConfig for GmailConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {} = self;
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "gmail"
     }

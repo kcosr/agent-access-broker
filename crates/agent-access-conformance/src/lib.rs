@@ -146,6 +146,24 @@ fn default_max_upload_bytes() -> u64 {
 }
 
 impl BackendConfig for ConformanceConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            base_url,
+            allowed_upstream_hosts,
+            egress_proxy: _,
+            max_upload_bytes,
+            endpoints,
+            shelves,
+        } = self;
+        serde_json::json!({
+            "base_url": base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+            "max_upload_bytes": max_upload_bytes,
+            "endpoints": endpoints,
+            "shelves": shelves,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

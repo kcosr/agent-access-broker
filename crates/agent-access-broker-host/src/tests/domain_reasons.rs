@@ -41,6 +41,10 @@ static VERIFIER_BACKEND: BackendRegistration = BackendRegistration::new(
 pub(super) struct VerifierConfig {}
 
 impl BackendConfig for VerifierConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

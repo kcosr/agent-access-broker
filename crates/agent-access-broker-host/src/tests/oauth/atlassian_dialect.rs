@@ -59,6 +59,11 @@ static ATLASSIAN_SITE_CONSUMER: BackendRegistration = BackendRegistration::new(
 .development_only();
 
 impl BackendConfig for AtlassianSiteConsumer {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { cloud_id } = self;
+        serde_json::json!({"cloud_id": cloud_id})
+    }
+
     fn kind(&self) -> &'static str {
         "oauth_stub"
     }

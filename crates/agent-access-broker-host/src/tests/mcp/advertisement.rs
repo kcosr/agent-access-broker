@@ -450,6 +450,10 @@ static PAGED_BACKEND: agent_access_provider::BackendRegistration =
     .development_only();
 
 impl agent_access_provider::BackendConfig for PagedBackend {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "fake"
     }

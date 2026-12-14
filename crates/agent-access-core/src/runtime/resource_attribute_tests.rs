@@ -34,6 +34,10 @@ struct FixtureConfig {
     observed: Arc<Mutex<Vec<String>>>,
 }
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         "attribute_fixture"
     }

@@ -18,6 +18,10 @@ static BACKEND: BackendRegistration = BackendRegistration::new(
 struct PathControlConfig {}
 
 impl BackendConfig for PathControlConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

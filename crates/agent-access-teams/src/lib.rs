@@ -126,6 +126,14 @@ impl TeamsConfig {
 }
 
 impl BackendConfig for TeamsConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            allowed_upstream_hosts,
+            egress_proxy: _,
+        } = self;
+        serde_json::json!({"allowed_upstream_hosts": allowed_upstream_hosts})
+    }
+
     fn kind(&self) -> &'static str {
         "teams"
     }

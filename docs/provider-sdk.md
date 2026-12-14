@@ -183,6 +183,21 @@ implements `BackendConfig`. `parse_backend_config::<T>` serves any `T` that
 derives `Deserialize`. Reject unknown fields with
 `#[serde(deny_unknown_fields)]`.
 
+Both `BackendConfig` and `GatewayConfig` implement `deployment_settings`.
+Broker compares the result when deciding whether a process may serve a
+managed deployment. Return a JSON object containing the module's shared
+settings after defaults. Destructure the typed configuration exhaustively
+so each added field gets a decision. Use strings, integers, booleans, null,
+arrays and objects. Preserve order where it affects behavior. An empty
+configuration returns an empty object. The host handles egress proxies
+from `egress_proxies` and common gateway fields separately.
+
+Include logical credential bindings and whether optional secrets are
+configured. Never include secret values, hashes of secrets, raw secret
+references or local filenames. Keep this method deterministic and offline.
+Qualify changes to the meaning of these settings before allowing two
+versions to serve the same managed data.
+
 `BackendConfig` methods run offline, at startup, on reload and in
 `config validate`:
 
@@ -2541,6 +2556,14 @@ pub struct NotesConfig {
 }
 
 impl BackendConfig for NotesConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { base_url, allowed_upstream_hosts, egress_proxy: _ } = self;
+        serde_json::json!({
+            "base_url": base_url,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         KIND
     }

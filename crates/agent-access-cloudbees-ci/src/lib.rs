@@ -1334,7 +1334,7 @@ pub struct CloudbeesCiProviderConfig {
     pub allowed_upstream_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudbeesCiControllerConfig {
     pub base_url: String,
@@ -1367,6 +1367,22 @@ pub static CLOUDBEES_CI_BACKEND: BackendRegistration = BackendRegistration::new(
 ]);
 
 impl BackendConfig for CloudbeesCiProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self {
+            listing,
+            max_log_scan_bytes,
+            controllers,
+            egress_proxy: _,
+            allowed_upstream_hosts,
+        } = self;
+        serde_json::json!({
+            "listing": listing,
+            "max_log_scan_bytes": max_log_scan_bytes,
+            "controllers": controllers,
+            "allowed_upstream_hosts": allowed_upstream_hosts,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         "cloudbees_ci"
     }

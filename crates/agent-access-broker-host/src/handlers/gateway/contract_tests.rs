@@ -31,6 +31,10 @@ fn parse_fixture(value: toml::Value) -> Result<Arc<dyn ProtocolConfig>, String> 
     Ok(Arc::new(HttpFixture))
 }
 impl ProtocolConfig for HttpFixture {
+    fn deployment_settings(&self) -> serde_json::Value {
+        json!({})
+    }
+
     fn validate(&self, _: &GatewayServiceContext, _: &mut Vec<String>) {}
     fn descriptor(&self, context: &GatewayServiceContext) -> ServiceDescriptor {
         ServiceDescriptor::new(&context.service, &context.display_name)

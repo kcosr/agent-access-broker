@@ -83,6 +83,11 @@ impl OAuthStubProviderConfig {
 }
 
 impl BackendConfig for OAuthStubProviderConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        let Self { base_url } = self;
+        serde_json::json!({"base_url": base_url})
+    }
+
     fn kind(&self) -> &'static str {
         "oauth_stub"
     }

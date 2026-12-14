@@ -27,7 +27,7 @@ const TOKEN_SCOPES: &[&str] = &[
     "self_rotate",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GitlabProvisioningConfig {
     pub enabled: bool,

@@ -27,6 +27,10 @@ static BACKEND: BackendRegistration = BackendRegistration::new(
 #[serde(deny_unknown_fields)]
 struct FixtureConfig;
 impl BackendConfig for FixtureConfig {
+    fn deployment_settings(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
     fn kind(&self) -> &'static str {
         SERVICE
     }

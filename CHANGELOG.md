@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Provider and gateway configurations declare shared settings.** Implement
+  `deployment_settings` on `BackendConfig` and `GatewayConfig` for managed
+  deployment checks. See the [provider SDK](docs/provider-sdk.md).
+
 - **Provider SDK rejection handling is asynchronous.** Implement
   `DelegatedLease::mark_rejected` as an `async fn` in hosts and test doubles.
   Await `DelegatedCredential::mark_rejected` with the version sent upstream
