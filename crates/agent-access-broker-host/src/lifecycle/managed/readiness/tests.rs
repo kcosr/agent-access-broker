@@ -116,6 +116,14 @@ async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_pass
     let stalled = permit.scope(owner.contact()).await;
     client.batch_execute("ROLLBACK").await.unwrap();
     assert!(stalled.is_err());
+    assert!(
+        owner
+            .checks
+            .contact
+            .lock()
+            .unwrap()
+            .verified(runtime.managed_store().unwrap().driver())
+    );
     client.batch_execute(open).await.unwrap();
     assert!(permit.scope(owner.contact()).await.unwrap());
     let path = pg.password_file.as_ref().unwrap();
@@ -124,6 +132,15 @@ async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_pass
     let refused = permit.scope(owner.contact()).await;
     std::fs::write(path, password).unwrap();
     assert!(refused.is_err());
+    assert!(
+        owner
+            .checks
+            .contact
+            .lock()
+            .unwrap()
+            .verified_driver
+            .is_none()
+    );
     client.batch_execute(limited).await.unwrap();
     assert!(permit.scope(owner.contact()).await.is_err());
     client.batch_execute(open).await.unwrap();
@@ -181,26 +198,55 @@ async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() 
     let permit = owner.term.admit().unwrap();
     assert!(permit.scope(owner.contact()).await.unwrap());
     assert!(permit.scope(other.contact()).await.unwrap());
-    other
-        .checks
-        .contact
-        .lock()
-        .unwrap()
-        .latest
-        .as_mut()
-        .unwrap()
-        .driver = Driver::new(config.postgresql.as_ref().unwrap());
+    other.checks.contact.lock().unwrap().verified_driver =
+        Some(Driver::new(config.postgresql.as_ref().unwrap()));
     stop.send(()).unwrap();
-    let streams = relay.await.unwrap();
+    let mut streams = relay.await.unwrap();
     assert!(permit.scope(cold.contact()).await.is_err());
     assert!(permit.scope(other.contact()).await.is_err());
     for _ in 0..3 {
         assert!(permit.scope(owner.contact()).await.unwrap());
         assert!(matches!(
-            owner.checks.contact.lock().unwrap().probe,
-            PhysicalProbe::DialUnavailable
+            owner.checks.contact.lock().unwrap().last_success,
+            Some(PhysicalProbe::DialUnavailable)
         ));
     }
+
+    // A single local dependency failure must not turn a refused new dial
+    // into a requirement to replace healthy authenticated connections.
+    let last_contact = || {
+        owner
+            .checks
+            .contact
+            .lock()
+            .unwrap()
+            .latest
+            .as_ref()
+            .unwrap()
+            .at
+    };
+    let before = last_contact();
+    let token = std::path::Path::new(
+        config.credentials.service["fake"]
+            .token_ref
+            .as_deref()
+            .unwrap()
+            .strip_prefix("file:")
+            .unwrap(),
+    );
+    let missing = token.with_extension("unavailable");
+    std::fs::rename(token, &missing).unwrap();
+    let unavailable = permit.scope(owner.contact()).await;
+    std::fs::rename(&missing, token).unwrap();
+    assert!(unavailable.is_err());
+    assert_eq!(last_contact(), before);
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    // The failure threshold can withdraw readiness without discarding
+    // the login. A full successful dependency check is still required.
+    owner.checks.contact.lock().unwrap().latest = None;
+    assert!(!owner.eligible());
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    let before = last_contact();
     admin
         .batch_execute("BEGIN; LOCK TABLE main.schema_migrations IN ACCESS EXCLUSIVE MODE")
         .await
@@ -208,8 +254,20 @@ async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() 
     let stalled = permit.scope(owner.contact()).await;
     admin.batch_execute("ROLLBACK").await.unwrap();
     assert!(stalled.is_err());
+    assert_eq!(last_contact(), before);
+    assert!(
+        owner
+            .checks
+            .contact
+            .lock()
+            .unwrap()
+            .verified(broker.runtime().managed_store().unwrap().driver())
+    );
+    // Even with a verified login, losing every established socket prevents
+    // the pooled authority check and must never refresh contact.
+    streams.shutdown().await;
     assert!(permit.scope(owner.contact()).await.is_err());
+    assert_eq!(last_contact(), before);
     drop((owner, other, cold, permit));
     assert!(broker.stop().await.is_clean());
-    drop(streams);
 }

@@ -41,15 +41,22 @@ pub(super) struct Checks {
 #[derive(Default)]
 struct Contact {
     latest: Option<Evidence>,
-    // A hard failure requires a successful fresh login before another
-    // capacity or TCP dial failure can rely on pooled checks.
-    probe: PhysicalProbe,
+    // A failed dependency check cannot renew contact, but tells us
+    // nothing about the outcome of the separate physical login.
+    verified_driver: Option<Driver>,
+    last_success: Option<PhysicalProbe>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+impl Contact {
+    fn verified(&self, driver: &Driver) -> bool {
+        self.verified_driver
+            .as_ref()
+            .is_some_and(|previous| previous.shares_pools_with(driver))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PhysicalProbe {
-    #[default]
-    Unverified,
     Verified,
     AtCapacity,
     DialUnavailable,
@@ -199,20 +206,20 @@ impl Published {
             .runtime
             .managed_store()
             .ok_or(OwnershipError::Invalid)?;
-        let result = timeout(CONTACT_TARGET, async {
-            let probe = match store.driver().probe().await {
-                Ok(()) => PhysicalProbe::Verified,
-                Err(error) if error.is_connection_limit() || error.is_probe_dial_failure() => {
-                    // The same driver must already have proved a fresh login
-                    // in this term. Still require live data-lane authority
-                    // and dependency checks below, within the same budget.
-                    let previous = self.checks.contact.lock().unwrap();
-                    if previous.probe == PhysicalProbe::Unverified
-                        || !previous
-                            .latest
-                            .as_ref()
-                            .is_some_and(|contact| contact.driver.shares_pools_with(store.driver()))
-                    {
+        let deadline = Instant::now() + CONTACT_TARGET;
+        let fresh = timeout_at(deadline, store.driver().probe()).await;
+        let probe = {
+            let mut contact = self.checks.contact.lock().unwrap();
+            if !permit.can_commit() || !item.same_publication(self, &self.state.current()) {
+                return Ok(false);
+            }
+            match fresh {
+                Ok(Ok(())) => {
+                    contact.verified_driver = Some(store.driver().clone());
+                    PhysicalProbe::Verified
+                }
+                Ok(Err(error)) if error.is_connection_limit() || error.is_probe_dial_failure() => {
+                    if !contact.verified(store.driver()) {
                         return Err(error.into());
                     }
                     if error.is_connection_limit() {
@@ -221,26 +228,30 @@ impl Published {
                         PhysicalProbe::DialUnavailable
                     }
                 }
-                Err(error) => return Err(error.into()),
-            };
-            snapshot
-                .runtime
-                .readiness()
-                .await
-                .map_err(|_| OwnershipError::Closed)?;
-            Ok(probe)
-        })
-        .await
-        .unwrap_or(Err(OwnershipError::Closed));
+                Ok(Err(error)) => {
+                    contact.verified_driver = None;
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    contact.verified_driver = None;
+                    return Err(OwnershipError::Closed);
+                }
+            }
+        };
+        // The original deadline includes both the dial and the live
+        // data-lane authority and dependency checks.
+        let result = timeout_at(deadline, snapshot.runtime.readiness()).await;
         let mut contact = self.checks.contact.lock().unwrap();
         if !permit.can_commit() || !item.same_publication(self, &self.state.current()) {
             return Ok(false);
         }
-        let probe = result.inspect_err(|_| contact.probe = PhysicalProbe::Unverified)?;
+        if !matches!(result, Ok(Ok(()))) || !contact.verified(store.driver()) {
+            return Err(OwnershipError::Closed);
+        }
         if !item.current(self, CONTACT_TTL, false) {
             return Ok(false);
         }
-        if contact.probe != probe {
+        if contact.last_success != Some(probe) {
             match probe {
                 PhysicalProbe::AtCapacity => {
                     tracing::warn!(event = "broker_postgresql_connection_limit")
@@ -251,7 +262,7 @@ impl Published {
                 _ => {}
             }
         }
-        contact.probe = probe;
+        contact.last_success = Some(probe);
         contact.latest = Some(item);
         Ok(true)
     }
@@ -351,7 +362,7 @@ impl Published {
                 } else {
                     let mut contact = self.checks.contact.lock().unwrap();
                     if permit.can_dispatch() {
-                        *contact = Contact::default();
+                        contact.latest = None;
                     }
                 }
             }

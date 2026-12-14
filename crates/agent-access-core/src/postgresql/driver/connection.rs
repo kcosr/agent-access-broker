@@ -99,7 +99,10 @@ async fn probe_dial(
         Ok(Err(error))
             if !matches!(
                 error.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::TimedOut
             ) =>
         {
             Err(connect_error())
@@ -110,22 +113,21 @@ async fn probe_dial(
 
 #[cfg(test)]
 #[tokio::test]
-async fn only_tcp_refusal_or_timeout_during_the_actual_dial_qualifies() {
+async fn only_tcp_refusal_unreachable_or_timeout_during_the_actual_dial_qualifies() {
     use std::{future, io::ErrorKind};
-    for kind in [
-        ErrorKind::ConnectionRefused,
-        ErrorKind::TimedOut,
-        ErrorKind::ConnectionReset,
-        ErrorKind::UnexpectedEof,
-        ErrorKind::PermissionDenied,
+    for (kind, qualifies) in [
+        (ErrorKind::ConnectionRefused, true),
+        (ErrorKind::HostUnreachable, true),
+        (ErrorKind::NetworkUnreachable, true),
+        (ErrorKind::TimedOut, true),
+        (ErrorKind::ConnectionReset, false),
+        (ErrorKind::UnexpectedEof, false),
+        (ErrorKind::PermissionDenied, false),
     ] {
         let error = probe_dial(Instant::now() + CONNECT, future::ready(Err(kind.into())))
             .await
             .unwrap_err();
-        assert_eq!(
-            error.is_probe_dial_failure(),
-            matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::TimedOut)
-        );
+        assert_eq!(error.is_probe_dial_failure(), qualifies, "{kind:?}");
         assert!(!error.is_connection_limit());
     }
     let expired = probe_dial(Instant::now(), future::pending())
