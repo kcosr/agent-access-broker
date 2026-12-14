@@ -11,8 +11,9 @@ use crate::observability;
 use crate::state::{AppState, RequestPermits, RuntimeSnapshot};
 use agent_access_core::{
     BrokerResponse, BrokerRuntime, ExecutionContext, GatewayConfig, GatewayRequestBodyAudit,
-    GovernedOperationContext, IdentityContext, IdentityFailure, OperationContext,
-    PreparedGatewayOperation, REASON_CODE_HEADER, new_broker_request_id,
+    GatewayUpstreamPresentation, GatewayUpstreamRejection, GovernedOperationContext,
+    IdentityContext, IdentityFailure, OperationContext, PreparedGatewayOperation,
+    REASON_CODE_HEADER, new_broker_request_id,
 };
 use agent_access_provider::{
     BROKER_REQUEST_ID_HEADER, ProviderError, REQUEST_ID_HEADER, ReasonCode, ReasonCodeId,
@@ -1531,11 +1532,13 @@ async fn forward_prepared_gateway(
     if upstream_response.response.status() == reqwest::StatusCode::UNAUTHORIZED
         && presentation.is_delegated()
     {
+        let response_ms = elapsed_millis(started);
         drop(upstream_response);
         let outcome = match discovery_retry {
             Some(retry) => {
                 retry_bodyless_gateway(
                     &prepared,
+                    &presentation,
                     &gateway,
                     retry,
                     limits.idle_timeout,
@@ -1544,14 +1547,15 @@ async fn forward_prepared_gateway(
                 )
                 .await
             }
-            None => Err(prepared
-                .reject_upstream_presentation(
-                    &presentation,
-                    agent_access_core::GatewayUpstreamRejection::NotReplayed,
-                )
-                .await
-                .with_upstream(Some(401), Some(elapsed_millis(started)))
-                .with_audit(attempt_audit.value())),
+            None => Err(terminal_gateway_rejection(
+                &prepared,
+                &presentation,
+                GatewayUpstreamRejection::NotReplayed,
+                limits.idle_timeout,
+            )
+            .await
+            .with_upstream(Some(401), Some(response_ms))
+            .with_audit(attempt_audit.value())),
         };
         upstream_response = match outcome {
             Ok(response) => response,
@@ -1785,27 +1789,71 @@ async fn send_gateway_upstream(
     }
 }
 
+/// Rejection and recovery share one wait budget. A late success cannot
+/// authorize another upstream request after the caller's deadline.
+async fn gateway_lease_wait<T>(
+    idle_timeout: Duration,
+    work: impl Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    let lifetime = crate::ingress::request_lifetime::RequestLifetime::current();
+    let idle = tokio::time::Instant::now() + idle_timeout;
+    let deadline = lifetime.deadline().map_or(idle, |limit| idle.min(limit.at));
+    let cancellation = lifetime.cancellation();
+    let result = tokio::select! {
+        biased;
+        result = tokio::time::timeout_at(deadline, work) => result.ok(),
+        _ = cancellation.cancelled() => None,
+    };
+    match result {
+        Some(result)
+            if cancellation.reason().is_none() && tokio::time::Instant::now() < deadline =>
+        {
+            result
+        }
+        _ => Err(timeout_error("gateway OAuth access check timed out")),
+    }
+}
+
+async fn terminal_gateway_rejection(
+    prepared: &PreparedGatewayOperation,
+    presentation: &GatewayUpstreamPresentation,
+    rejection: GatewayUpstreamRejection,
+    idle_timeout: Duration,
+) -> ProviderError {
+    // The upstream outcome and the decision against replay are already final.
+    let _ = gateway_lease_wait(
+        idle_timeout,
+        prepared.reject_upstream_presentation(presentation),
+    )
+    .await;
+    prepared.upstream_rejection_error(rejection)
+}
+
 /// Ref discovery's one recovery after the upstream answered its OAuth access
 /// with 401: the access is replaced, reusing a successor another request
 /// already obtained, and the request is sent once more. A second 401 rejects
 /// the replacement too and fails the request.
 async fn retry_bodyless_gateway(
     prepared: &PreparedGatewayOperation,
+    rejected_presentation: &GatewayUpstreamPresentation,
     gateway: &GatewayConfig,
     retry: reqwest::RequestBuilder,
     idle_timeout: Duration,
     audit: &GatewayAttemptAudit<'_>,
     started: Instant,
 ) -> Result<GatewayUpstreamResponse, ProviderError> {
-    let rejected = |error: ProviderError| {
+    let rejected = |error: ProviderError, response_ms| {
         error
-            .with_upstream(Some(401), Some(elapsed_millis(started)))
+            .with_upstream(Some(401), Some(response_ms))
             .with_audit(audit.value())
     };
-    let presentation = prepared
-        .recover_upstream_presentation(gateway)
-        .await
-        .map_err(rejected)?;
+    let response_ms = elapsed_millis(started);
+    let presentation = gateway_lease_wait(
+        idle_timeout,
+        prepared.recover_upstream_presentation(gateway, rejected_presentation),
+    )
+    .await
+    .map_err(|error| rejected(error, response_ms))?;
     let retry = match presentation.authorization() {
         Some(authorization) => {
             agent_access_provider::host::authorize_host_request(retry, authorization)
@@ -1814,13 +1862,17 @@ async fn retry_bodyless_gateway(
     };
     let response = send_gateway_upstream(retry, None, None, idle_timeout, audit, started).await?;
     if response.response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let response_ms = elapsed_millis(started);
+        drop(response);
         return Err(rejected(
-            prepared
-                .reject_upstream_presentation(
-                    &presentation,
-                    agent_access_core::GatewayUpstreamRejection::AfterRecovery,
-                )
-                .await,
+            terminal_gateway_rejection(
+                prepared,
+                &presentation,
+                GatewayUpstreamRejection::AfterRecovery,
+                idle_timeout,
+            )
+            .await,
+            response_ms,
         ));
     }
     Ok(response)

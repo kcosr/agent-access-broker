@@ -242,7 +242,9 @@ impl DelegatedCredential {
     }
 
     /// Records a rejection of the exact access version sent upstream.
-    /// Await this before recovery and propagate any lease failure.
+    /// Await this before recovery and propagate any lease failure to stop replay.
+    /// A terminal transport may preserve its known rejection and mutation
+    /// outcome when no recovery or replay will follow.
     pub async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.0.mark_rejected(version).await
     }

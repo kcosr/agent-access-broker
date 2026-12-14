@@ -352,13 +352,30 @@ impl PreparedGatewayOperation {
         }
     }
 
-    /// Host-only: after the upstream answered ref discovery's OAuth access
-    /// with 401, replaces that access once, reusing a successor another
-    /// request already obtained, and presents the replacement. The request's
-    /// lease recovers at most once.
+    /// Record the exact version sent upstream. A newer version installed by
+    /// another request is unaffected. A failed write must stop recovery.
+    pub async fn reject_upstream_presentation(
+        &self,
+        presentation: &GatewayUpstreamPresentation,
+    ) -> Result<(), ProviderError> {
+        let (GatewayAccess::Delegated(delegated), Some(version)) =
+            (&self.access, presentation.delegated_version.as_deref())
+        else {
+            return Err(ProviderError::deny(
+                ReasonCode::CredentialInvalid,
+                "the upstream rejected the gateway credential",
+            ));
+        };
+        delegated.credential.mark_rejected(version).await
+    }
+
+    /// Ref discovery only. Record the rejection before replacing the access,
+    /// reusing a successor another request already obtained when possible.
+    /// The request's lease recovers at most once.
     pub async fn recover_upstream_presentation(
         &self,
         gateway: &GatewayConfig,
+        presentation: &GatewayUpstreamPresentation,
     ) -> Result<GatewayUpstreamPresentation, ProviderError> {
         let GatewayAccess::Delegated(delegated) = &self.access else {
             return Err(ProviderError::deny(
@@ -366,6 +383,7 @@ impl PreparedGatewayOperation {
                 "a static gateway credential is not recovered",
             ));
         };
+        self.reject_upstream_presentation(presentation).await?;
         delegated
             .credential
             .recover_after_unauthorized()
@@ -374,27 +392,15 @@ impl PreparedGatewayOperation {
         delegated.present(gateway).await
     }
 
-    /// Host-only: the failure for an upstream 401 to `presentation`, after
-    /// rejecting the OAuth access version it presented so later requests
-    /// renew it. Rejecting a version another request already replaced
-    /// changes nothing. The failure is `credential_invalid` (HTTP 403) and
-    /// names the portal reconnect.
-    pub async fn reject_upstream_presentation(
-        &self,
-        presentation: &GatewayUpstreamPresentation,
-        rejection: GatewayUpstreamRejection,
-    ) -> ProviderError {
+    /// A definitive 401 remains a terminal denial even when recording the
+    /// rejected version fails. Keep Git from prompting for another token.
+    pub fn upstream_rejection_error(&self, rejection: GatewayUpstreamRejection) -> ProviderError {
         let GatewayAccess::Delegated(delegated) = &self.access else {
             return ProviderError::deny(
                 ReasonCode::CredentialInvalid,
                 "the upstream rejected the gateway credential",
             );
         };
-        if let Some(version) = &presentation.delegated_version {
-            // A failure to record the rejection leaves the access in place
-            // until it expires; the request fails either way.
-            let _ = delegated.credential.mark_rejected(version).await;
-        }
         let connection = &delegated.connection;
         ProviderError::deny(
             ReasonCode::CredentialInvalid,

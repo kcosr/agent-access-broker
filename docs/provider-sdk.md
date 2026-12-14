@@ -1340,8 +1340,11 @@ a provider cannot report itself.
 
 On an upstream 401, use the version sent with that request. Another call
 might already have replaced it. Await `credential.mark_rejected(version)`
-before attempting recovery and return any lease failure unchanged. This
-invalidates only that version for later calls. Implement
+for each rejected attempt, including a failed retry. This invalidates only
+that version for later calls. Before recovery, propagate a lease failure
+unchanged and stop the request. A terminal transport that will never retry
+may preserve its definitive upstream failure and mutation receipt if
+recording fails. Imported MCP and Git pack POSTs follow this rule. Implement
 `DelegatedLease::mark_rejected` as an `async fn` in hosts and test doubles.
 
 Recording a rejection never refreshes access or replays the request.

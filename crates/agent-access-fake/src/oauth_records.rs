@@ -438,11 +438,17 @@ impl Provider for OAuthRecordsProvider {
             url.query_pairs_mut().append_pair("collection", collection);
         }
         let started = Instant::now();
-        let mut response = self.send(&url, &delegated.access(), 1).await?;
+        let access = delegated.access();
+        let mut response = self.send(&url, &access, 1).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-            let access = delegated.recover_after_unauthorized().await?;
-            response = self.send(&url, &access, 2).await?;
+            drop(response);
+            delegated.mark_rejected(access.version()).await?;
+            let replacement = delegated.recover_after_unauthorized().await?;
+            response = self.send(&url, &replacement, 2).await?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                delegated.mark_rejected(replacement.version()).await?;
+            }
         }
         let status = response.status().as_u16();
         let result = self.read_body(response).await?;

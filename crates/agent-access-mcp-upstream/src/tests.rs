@@ -15,7 +15,7 @@ use rmcp::{
     },
     service::RequestContext,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::task::JoinHandle;
 
 mod compatibility;
@@ -837,6 +837,7 @@ struct TestLease {
     recoveries: AtomicUsize,
     rejected: Mutex<Vec<String>>,
     reject_after: AtomicUsize,
+    fail_rejection: AtomicBool,
 }
 #[async_trait]
 impl DelegatedLease for TestLease {
@@ -844,7 +845,11 @@ impl DelegatedLease for TestLease {
         agent_access_provider::test_support::delegated_binding_id("mcp-test-binding")
     }
     async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+        tokio::task::yield_now().await;
         self.rejected.lock().unwrap().push(version.into());
+        if self.fail_rejection.load(Ordering::SeqCst) {
+            return Err(credential_error());
+        }
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {
@@ -903,6 +908,7 @@ fn leased_invocation(
         validations: AtomicUsize::new(0),
         recoveries: AtomicUsize::new(0),
         rejected: Mutex::new(Vec::new()),
+        fail_rejection: AtomicBool::new(false),
         reject_after: AtomicUsize::new(if reject_after_handshake {
             1
         } else {
@@ -1048,7 +1054,11 @@ async fn a_busy_refresh_passes_through_as_the_leases_concurrency_limit() {
 
 #[tokio::test]
 async fn oauth_lease_revalidates_every_post_and_never_recovers_or_replays_a_401_write() {
-    for status in [StatusCode::OK, StatusCode::UNAUTHORIZED] {
+    for (status, fail_rejection) in [
+        (StatusCode::OK, false),
+        (StatusCode::UNAUTHORIZED, false),
+        (StatusCode::UNAUTHORIZED, true),
+    ] {
         let fixture = Fixture::new(FixtureState {
             status,
             ..Default::default()
@@ -1067,6 +1077,7 @@ async fn oauth_lease_revalidates_every_post_and_never_recovers_or_replays_a_401_
             .checked()
             .unwrap();
         let (request, lease) = leased_invocation(&fixture.endpoint, false);
+        lease.fail_rejection.store(fail_rejection, Ordering::SeqCst);
         let result = provider.invoke(request).await;
         if status == StatusCode::OK {
             assert!(result.is_ok());

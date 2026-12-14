@@ -273,12 +273,19 @@ impl GmailProvider {
             budget.last_status = Some(response.status().as_u16());
             // A 401 explicitly rejected authentication. Only that response may
             // repeat an operation; transport errors, 403, 429 and 5xx never do.
-            if response.status().as_u16() == 401 && attempt == 1 {
-                complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-                credential.recover_after_unauthorized().await?;
-                continue;
-            }
             let status = response.status().as_u16();
+            if status == 401 {
+                complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
+                drop(response);
+                // Fence even the last attempt, including a detail request
+                // whose earlier page already consumed the shared recovery.
+                credential.mark_rejected(access.version()).await?;
+                if attempt == 1 {
+                    credential.recover_after_unauthorized().await?;
+                    continue;
+                }
+                return Err(api_error(status, &Value::Null, None));
+            }
             let trace = take_upstream_trace(&mut response);
             let result = if !(200..300).contains(&status) {
                 let retry_after = UpstreamRetryAfter::from_headers(response.headers());
@@ -582,6 +589,11 @@ impl Provider for GmailProvider {
         let result = tokio::time::timeout(DEADLINE, self.execute(&invocation, &mut budget))
             .await
             .unwrap_or_else(|_| {
+                // The last completed response explicitly rejected the request.
+                // A later send clears this status before it can go in flight.
+                if budget.last_status == Some(401) {
+                    return Err(api_error(401, &Value::Null, None));
+                }
                 let error = ProviderError::error(
                     ReasonCode::UpstreamTimeout,
                     if mutation { "Gmail operation exceeded its deadline; mutation outcome may be unknown, inspect before retrying" } else { "Gmail operation exceeded its deadline" },

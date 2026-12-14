@@ -23,13 +23,23 @@ struct Lease {
     audience: &'static str,
     recovers_to: Option<&'static str>,
     recovered: AtomicBool,
+    rejected: Mutex<Vec<String>>,
+    fail_rejection: bool,
 }
 #[async_trait]
 impl DelegatedLease for Lease {
     fn binding_identity(&self) -> DelegatedBindingId {
         self.binding
     }
-    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+        tokio::task::yield_now().await;
+        self.rejected.lock().unwrap().push(version.to_owned());
+        if self.fail_rejection {
+            return Err(agent_access_provider::host::port_failure(
+                agent_access_provider::host::HostPort::DelegatedLease,
+                ProviderError::error(ReasonCode::ConcurrencyLimited, "oauth_refresh_busy"),
+            ));
+        }
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {
@@ -116,6 +126,8 @@ fn lease(binding: &str, token: &str) -> Lease {
         audience: GMAIL_AUDIENCE,
         recovers_to: None,
         recovered: AtomicBool::new(false),
+        rejected: Mutex::default(),
+        fail_rejection: false,
     }
 }
 fn delegated(lease: Lease) -> DelegatedCredential {
@@ -993,6 +1005,48 @@ async fn search_continuations_are_purpose_separated_expiring_and_tamper_evident(
     p.checked_invoke(builder.input("pageToken", json!(valid)).build())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn gmail_marks_each_401_and_rejection_failure_stops_recovery_and_replay() {
+    for (spent, fail_rejection) in [(false, false), (true, false), (false, true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let mut access = lease(BINDING, "first");
+        access.recovers_to = Some("second");
+        access.recovered.store(spent, Ordering::SeqCst);
+        access.fail_rejection = fail_rejection;
+        let lease = Arc::new(access);
+        let request = request("message.trash", json!({"id":"abc"}))
+            .delegated(agent_access_provider::host::delegated_credential(
+                lease.clone(),
+            ))
+            .build();
+        let error = provider(&server).checked_invoke(request).await.unwrap_err();
+        assert_eq!(error.upstream_status, Some(401));
+        assert_eq!(
+            error.reason_code(),
+            if fail_rejection {
+                ReasonCode::ConcurrencyLimited
+            } else {
+                ReasonCode::CredentialInvalid
+            }
+        );
+        assert_eq!(lease.recovered.load(Ordering::SeqCst), !fail_rejection);
+        let expected = if spent || fail_rejection {
+            vec!["version-first"]
+        } else {
+            vec!["version-first", "version-second"]
+        };
+        assert_eq!(*lease.rejected.lock().unwrap(), expected);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            expected.len()
+        );
+    }
 }
 
 #[tokio::test]

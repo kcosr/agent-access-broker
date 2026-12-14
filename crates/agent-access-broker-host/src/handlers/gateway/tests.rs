@@ -23,6 +23,42 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
+#[tokio::test(start_paused = true)]
+async fn gateway_lease_wait_obeys_idle_and_request_deadlines_and_cancellation() {
+    use crate::ingress::request_lifetime::RequestLifetime;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    for (idle, total, expected) in [(10, 50, 10), (50, 10, 10)] {
+        let start = Instant::now();
+        let lifetime = RequestLifetime::default().with_operation(
+            start + Duration::from_millis(total),
+            CancellationToken::new(),
+        );
+        let error = lifetime
+            .scope(gateway_lease_wait::<()>(
+                Duration::from_millis(idle),
+                std::future::pending(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::UpstreamTimeout);
+        assert_eq!(start.elapsed(), Duration::from_millis(expected));
+    }
+
+    let cancelled = CancellationToken::new();
+    let lifetime = RequestLifetime::default()
+        .with_operation(Instant::now() + Duration::from_secs(10), cancelled.clone());
+    let error = lifetime
+        .scope(gateway_lease_wait(Duration::from_secs(1), async move {
+            cancelled.cancel();
+            Ok(())
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason_code(), ReasonCode::UpstreamTimeout);
+}
+
 #[test]
 fn execution_context_rejection_is_not_a_basic_auth_challenge() {
     let response = gateway_error_response(

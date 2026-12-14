@@ -981,6 +981,85 @@ async fn pack_posts_answered_401_are_not_replayed() {
     );
 }
 
+#[tokio::test]
+async fn discovery_rejection_failure_stops_recovery_and_replay() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    gitlab.revoke_access();
+    let mut held = gitlab.hold(|state| &mut state.hold_git);
+    let discovery = tokio::spawn(send_git(
+        fixture.broker.gateway_app(),
+        git_request(
+            &fixture.agent_token,
+            Git::Discovery,
+            "gitlab-discovery-after-disconnect",
+        ),
+    ));
+    held.arrived().await;
+    fixture
+        .runtime
+        .oauth_manager()
+        .unwrap()
+        .disconnect("alice", "gitlab")
+        .await
+        .unwrap();
+    let before_release = gitlab.requests().len();
+    held.release();
+
+    let answer = discovery.await.unwrap();
+    assert_eq!(answer.status, StatusCode::FORBIDDEN, "{}", answer.body);
+    assert_eq!(answer.reason(), "credential_invalid");
+    assert!(!answer.headers.contains_key(WWW_AUTHENTICATE));
+    assert!(gitlab.routes_since(before_release).is_empty());
+    assert_eq!(gitlab.refreshes(), 0);
+}
+
+/// Disconnect while GitLab is processing the request. The late 401 cannot
+/// invalidate the old slot. Its known outcome must still reach the client
+/// and audit, with no recovery or replay of the pack POST.
+#[tokio::test]
+async fn pack_401_survives_rejection_failure_after_disconnect() {
+    let gitlab = FakeGitlab::start();
+    let fixture = gateway_fixture(&gitlab).await;
+    connect_gitlab(&fixture).await;
+    gitlab.revoke_access();
+    let mut held = gitlab.hold(|state| &mut state.hold_git);
+    let request_id = "gitlab-git-pack-after-disconnect";
+    let fetch = tokio::spawn(send_git(
+        fixture.broker.gateway_app(),
+        git_request(&fixture.agent_token, Git::UploadPack, request_id),
+    ));
+    held.arrived().await;
+    fixture
+        .runtime
+        .oauth_manager()
+        .unwrap()
+        .disconnect("alice", "gitlab")
+        .await
+        .unwrap();
+    let before_release = gitlab.requests().len();
+    held.release();
+    fetch.await.unwrap().assert_reconnect(&format!(
+        "GitLab rejected the connected account's access and the Git request was not replayed; retry, and if it is rejected again, reconnect it {PORTAL}"
+    ));
+    assert!(gitlab.routes_since(before_release).is_empty());
+    assert_eq!(gitlab.refreshes(), 0);
+
+    fixture
+        .runtime
+        .shutdown_audit(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let record = read_audit_records(&fixture.audit_path)
+        .into_iter()
+        .rfind(|record| record["agentRequestId"] == request_id)
+        .unwrap();
+    assert_eq!(record["decision"], "deny");
+    assert_eq!(record["reasonCode"], "credential_invalid");
+    assert_eq!(record["upstreamStatus"], 401);
+}
+
 /// GitLab revokes earlier tokens on every refresh. A refresh by another
 /// request while a Git request is in flight makes GitLab reject that
 /// request's access: ref discovery recovers with the successor, without a

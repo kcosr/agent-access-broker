@@ -30,6 +30,7 @@ struct Lease {
     recovered: AtomicBool,
     recoveries: AtomicUsize,
     rejected: Mutex<Vec<String>>,
+    rejection_failure: Option<ProviderError>,
 }
 
 impl Lease {
@@ -44,6 +45,7 @@ impl Lease {
             recovered: AtomicBool::new(false),
             recoveries: AtomicUsize::new(0),
             rejected: Mutex::default(),
+            rejection_failure: None,
         }
     }
 
@@ -89,6 +91,10 @@ impl DelegatedLease for Lease {
     }
     async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_owned());
+        if let Some(failure) = &self.rejection_failure {
+            tokio::task::yield_now().await;
+            return Err(failure.clone());
+        }
         Ok(())
     }
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -312,6 +318,25 @@ fn gitlab_rest_declares_delegated_access_beside_its_token_profile() {
         descriptor.credential_profile_kind("gitlab-access-token"),
         Some("bearer_token")
     );
+}
+
+#[tokio::test]
+async fn lookup_rejection_failure_stops_recovery_and_replay() {
+    let server = MockServer::start().await;
+    answer(&server, "GET", PROJECT_PATH, "oauth-1", 401, json!({})).await;
+    let [failure, _] = lease_failures();
+    let mut lease = Lease::new(&server.uri());
+    lease.rejection_failure = Some(failure.clone());
+    let lease = Arc::new(lease);
+    let credential = delegated_credential(lease.clone());
+
+    let error = resolve(&provider(&server), "project.view", &credential)
+        .await
+        .unwrap_err();
+    assert_eq!(error, failure);
+    assert_eq!(lease.rejected(), ["v1"]);
+    assert_eq!(lease.recoveries.load(Ordering::SeqCst), 0);
+    assert_eq!(requests(&server).await.len(), 1);
 }
 
 /// A lookup's 401 spends the operation's one recovery: the rejected version

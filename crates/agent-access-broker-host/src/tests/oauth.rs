@@ -884,6 +884,32 @@ async fn unauthorized_access_is_replaced_once_and_retried() {
 }
 
 #[tokio::test]
+async fn oauth_records_marks_the_second_401_before_the_next_invocation() {
+    let fixture = oauth_fixture().await;
+    fixture.connect("").await;
+    fixture.account("stub-access-1", 401).await;
+    fixture.account("stub-access-2", 401).await;
+    fixture.refreshes().await;
+
+    let (status, _) = fixture
+        .invoke("account.view", "twice-rejected", json!({}))
+        .await;
+    assert!(!status.is_success());
+    let first = fixture.requests_after_consent().await;
+    assert_eq!(
+        first.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+        ["/me", "/oauth/token", "/targets", "/me"]
+    );
+
+    // Neither rejected version is lent to another invocation.
+    let _ = fixture
+        .invoke("account.view", "after-rejection", json!({}))
+        .await;
+    let all = fixture.requests_after_consent().await;
+    assert_eq!(all[first.len()].url.path(), "/oauth/token");
+}
+
+#[tokio::test]
 async fn denied_invocations_never_refresh_the_connection() {
     let fixture = oauth_fixture().await;
     fixture.connect_expiring("", 1).await;
