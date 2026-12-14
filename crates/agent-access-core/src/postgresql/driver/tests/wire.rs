@@ -368,6 +368,7 @@ async fn stalled_new_handshake_does_not_retire_a_live_connection() {
     assert_eq!(error.outcome(), Outcome::Unavailable);
     assert!(error.transient_connection_failure());
     assert!(!error.is_connection_limit());
+    assert!(!error.is_probe_dial_failure());
     assert_eq!(driver.pool_epoch(), epoch);
     assert_eq!(driver.pools.size(Class::Read), 1);
     driver

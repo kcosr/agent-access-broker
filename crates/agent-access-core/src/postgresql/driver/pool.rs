@@ -110,16 +110,19 @@ impl Pools {
 
     pub(super) async fn probe(&self) -> Result<(), DriverError> {
         let epoch = self.epoch();
-        self.data
-            .manager()
-            .create()
-            .await
-            .map(drop)
-            .inspect_err(|error| {
-                if error.invalidates_pool() {
-                    self.invalidate(epoch);
-                }
-            })
+        let factory = self.data.manager();
+        Box::pin(Physical::probe(
+            factory.config.clone(),
+            factory.connecting.clone(),
+            epoch,
+        ))
+        .await
+        .map(drop)
+        .inspect_err(|error| {
+            if error.invalidates_pool() {
+                self.invalidate(epoch);
+            }
+        })
     }
 
     fn lane(&self, class: Class) -> &Pool<Factory> {

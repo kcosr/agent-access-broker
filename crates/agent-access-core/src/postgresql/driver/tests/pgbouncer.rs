@@ -1,7 +1,7 @@
 //! Optional real transaction-pool test. Point AGENT_ACCESS_TEST_PGBOUNCER_BIN
 //! at a PgBouncer executable. No preexisting server or INI file is used.
 
-use super::{Class, Driver, Transaction, committed, fixture, insert};
+use super::{Class, Database, Driver, Transaction, committed, fixture, insert};
 use crate::postgresql::{
     config::PostgresqlConfig, ownership::OwnershipError, test_support::ManagedFixture,
 };
@@ -22,7 +22,7 @@ impl Drop for Pooler {
     }
 }
 
-fn start(settings: &PostgresqlConfig) -> (Pooler, Driver) {
+fn start(settings: &PostgresqlConfig, max_clients: u16) -> (Pooler, Driver) {
     let mut config = settings.clone();
     let root = config.ca_file.as_ref().unwrap().parent().unwrap();
     let password = fs::read_to_string(config.password_file.as_ref().unwrap()).unwrap();
@@ -48,6 +48,7 @@ listen_addr=127.0.0.1
 listen_port={port}
 unix_socket_dir=
 pool_mode=transaction
+max_client_conn={max_clients}
 max_prepared_statements=0
 default_pool_size=2
 auth_type=scram-sha-256
@@ -86,7 +87,7 @@ async fn pid(tx: &Transaction) -> i32 {
 }
 
 async fn ready(config: &PostgresqlConfig) -> (Pooler, Driver) {
-    let (mut pooler, driver) = start(config);
+    let (mut pooler, driver) = start(config, 100);
     timeout(Duration::from_secs(10), async {
         loop {
             assert!(
@@ -102,6 +103,31 @@ async fn ready(config: &PostgresqlConfig) -> (Pooler, Driver) {
     .await
     .expect("transaction pool did not become available");
     (pooler, driver)
+}
+
+#[tokio::test]
+#[ignore = "requires a local PgBouncer 1.25.1 executable"]
+async fn ambiguous_startup_refusal_cannot_substitute_an_existing_session() {
+    let db = Database::new().await;
+    let (mut pooler, driver) = start(db.config(), 1);
+    let held = timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(pooler.0.try_wait().unwrap().is_none());
+            if let Ok(tx) = driver.begin(Class::Read).await {
+                break tx;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("first client connected");
+    let backend = pid(&held).await;
+    let error = driver.probe().await.unwrap_err();
+    assert_eq!(error.code().map(|s| s.code()), Some("08P01"));
+    assert!(!error.is_probe_dial_failure());
+    assert!(!error.is_connection_limit());
+    assert_eq!(pid(&held).await, backend);
+    held.rollback().await.unwrap();
 }
 
 #[tokio::test]

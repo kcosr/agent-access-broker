@@ -23,6 +23,8 @@ pub(super) enum Fault {
     Primary,
     Pool,
     Connect,
+    ConnectionLimit,
+    ProbeDial,
     Transport,
     Deadline,
     Statement,
@@ -71,7 +73,13 @@ impl DriverError {
     /// its connection limit. Existing sessions may still be usable. The
     /// same SQLSTATE on an established session never qualifies.
     pub fn is_connection_limit(&self) -> bool {
-        self.fault == Fault::Connect && self.code() == Some(&SqlState::TOO_MANY_CONNECTIONS)
+        self.fault == Fault::ConnectionLimit
+    }
+
+    /// A fresh probe failed specifically while opening the TCP socket.
+    /// This never includes DNS, TLS negotiation, login or the admission query.
+    pub fn is_probe_dial_failure(&self) -> bool {
+        self.fault == Fault::ProbeDial
     }
 
     /// The control lane may perform a bounded, newly authorized renewal
@@ -80,7 +88,12 @@ impl DriverError {
     pub(crate) fn transient_connection_failure(&self) -> bool {
         matches!(
             self.fault,
-            Fault::Connect | Fault::Pool | Fault::Transport | Fault::Deadline
+            Fault::Connect
+                | Fault::ConnectionLimit
+                | Fault::ProbeDial
+                | Fault::Pool
+                | Fault::Transport
+                | Fault::Deadline
         )
     }
 
@@ -121,6 +134,16 @@ impl DriverError {
             },
             Fault::Deadline,
         )
+    }
+
+    pub(super) fn startup(error: tokio_postgres::Error) -> Self {
+        let mut failure = Self::connect(error);
+        if failure.fault == Fault::Connect
+            && failure.code() == Some(&SqlState::TOO_MANY_CONNECTIONS)
+        {
+            failure.fault = Fault::ConnectionLimit;
+        }
+        failure
     }
 
     pub(super) fn connect(error: tokio_postgres::Error) -> Self {

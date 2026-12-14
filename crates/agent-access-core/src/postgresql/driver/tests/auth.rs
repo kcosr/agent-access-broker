@@ -226,6 +226,7 @@ async fn verified_client_certificate_mapping_and_same_path_rotation() {
     let untrusted = Driver::new(&settings).probe().await.unwrap_err();
     assert!(!untrusted.transient_connection_failure());
     assert!(!untrusted.is_connection_limit());
+    assert!(!untrusted.is_probe_dial_failure());
     settings.ca_file.clone_from(&config.ca_file);
     settings.host = "localhost".into(); // server certificate only contains the IP SAN
     assert!(Driver::new(&settings).probe().await.is_err());

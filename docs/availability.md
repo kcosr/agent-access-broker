@@ -79,15 +79,19 @@ all its peers failed their checks.
   current credentials and trust files. Contact evidence lasts at most
   20 seconds. Persistent failures withdraw readiness and can cause the
   process to yield ownership.
-* If PostgreSQL refuses a **new** connection at its limit (SQLSTATE
-  `53300`), an owner with a previously verified login on this runtime can
-  stay ready. It must still confirm its authority through the regular data
-  pool and pass the local dependency checks. The Broker continues trying
-  fresh logins. A renewal alone cannot establish readiness. A TLS,
-  authentication or other probe failure requires a successful fresh login
-  before this exception can apply again. Investigate
-  `broker_postgresql_connection_limit` even if traffic is still flowing.
-  Standbys and replacement connections may be unable to connect.
+* If a **new** TCP connection is refused or times out, or PostgreSQL
+  reports its connection limit at login (SQLSTATE `53300`), an owner can
+  stay ready after a verified fresh login with the same driver in this
+  term. It must still confirm authority through its regular data pool and
+  pass all local dependency checks. Fresh login probes continue on
+  schedule. This never extends the lease. DNS failures, TLS or login
+  timeouts, credential and role errors, a read-only server and ambiguous
+  protocol failures require a successful fresh login before the exception
+  can apply again. PgBouncer 1.25.1 can report `08P01` for both exhausted
+  client slots and an incorrect password. Reserve client slots for probes
+  and replacement connections. Investigate
+  `broker_postgresql_connection_limit` or
+  `broker_postgresql_probe_dial_unavailable` even while traffic is flowing.
 * A new owner requires a full managed integrity and key check. The active
   owner schedules the next pass about a minute after completion on a
   separate reader. A pass has up to ten minutes. When the same process

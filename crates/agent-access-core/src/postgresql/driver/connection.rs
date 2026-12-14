@@ -10,12 +10,15 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::Semaphore,
+    net::{TcpStream, lookup_host},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
+    time::{Instant, timeout_at},
 };
 use tokio_postgres::{
     Client, Config, Connection, NoTls,
     config::{ChannelBinding, SslMode},
+    tls::MakeTlsConnect,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::task::AbortOnDropHandle;
@@ -63,33 +66,153 @@ where
     })
 }
 
+async fn prepare_attempt(
+    settings: Arc<PostgresqlConfig>,
+    capacity: Arc<Semaphore>,
+) -> Result<(Config, Option<MakeRustlsConnect>, OwnedSemaphorePermit), DriverError> {
+    // If the async attempt times out during file I/O, retain its capacity
+    // in the blocking worker until it actually exits.
+    let permit = capacity
+        .acquire_owned()
+        .await
+        .map_err(|_| DriverError::unavailable())?;
+    tokio::task::spawn_blocking(move || prepare(&settings).map(|(cfg, tls)| (cfg, tls, permit)))
+        .await
+        .map_err(|_| DriverError::unavailable())?
+}
+
+fn connect_error() -> DriverError {
+    DriverError::new(Outcome::Unavailable, Fault::Connect)
+}
+
+async fn probe_dial(
+    deadline: Instant,
+    dial: impl Future<Output = std::io::Result<TcpStream>>,
+) -> Result<TcpStream, DriverError> {
+    use std::io::ErrorKind;
+
+    if Instant::now() >= deadline {
+        return Err(connect_error());
+    }
+    match timeout_at(deadline, dial).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(error))
+            if !matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::TimedOut
+            ) =>
+        {
+            Err(connect_error())
+        }
+        _ => Err(DriverError::new(Outcome::Unavailable, Fault::ProbeDial)),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_tcp_refusal_or_timeout_during_the_actual_dial_qualifies() {
+    use std::{future, io::ErrorKind};
+    for kind in [
+        ErrorKind::ConnectionRefused,
+        ErrorKind::TimedOut,
+        ErrorKind::ConnectionReset,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::PermissionDenied,
+    ] {
+        let error = probe_dial(Instant::now() + CONNECT, future::ready(Err(kind.into())))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.is_probe_dial_failure(),
+            matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::TimedOut)
+        );
+        assert!(!error.is_connection_limit());
+    }
+    let expired = probe_dial(Instant::now(), future::pending())
+        .await
+        .unwrap_err();
+    assert!(!expired.is_probe_dial_failure());
+    let timed_out = probe_dial(
+        Instant::now() + Duration::from_millis(30),
+        future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert!(timed_out.is_probe_dial_failure());
+}
+
 impl Physical {
     pub(super) async fn connect(
         settings: Arc<PostgresqlConfig>,
         capacity: Arc<Semaphore>,
         epoch: u64,
     ) -> Result<Self, DriverError> {
-        // If the async attempt times out during file I/O, retain its capacity
-        // in the blocking worker until it actually exits.
-        let permit = capacity
-            .acquire_owned()
-            .await
-            .map_err(|_| DriverError::unavailable())?;
-        let ((cfg, tls), _permit) = tokio::task::spawn_blocking(move || {
-            prepare(&settings).map(|settings| (settings, permit))
-        })
-        .await
-        .map_err(|_| DriverError::unavailable())??;
+        let (cfg, tls, _permit) = prepare_attempt(settings, capacity).await?;
         let (client, task) = match tls {
             Some(tls) => {
-                let (client, conn) = cfg.connect(tls).await.map_err(DriverError::connect)?;
+                let (client, conn) = cfg.connect(tls).await.map_err(DriverError::startup)?;
                 (client, pump(conn))
             }
             None => {
-                let (client, conn) = cfg.connect(NoTls).await.map_err(DriverError::connect)?;
+                let (client, conn) = cfg.connect(NoTls).await.map_err(DriverError::startup)?;
                 (client, pump(conn))
             }
         };
+        Self::admit(client, task, epoch).await
+    }
+
+    // Config::connect combines the dial, TLS and login behind the same error
+    // type. Keep the fresh probe's TCP phase explicit, using the same config,
+    // TLS server name, admission checks and one deadline for the whole probe.
+    pub(super) async fn probe(
+        settings: Arc<PostgresqlConfig>,
+        capacity: Arc<Semaphore>,
+        epoch: u64,
+    ) -> Result<Self, DriverError> {
+        let deadline = Instant::now() + CONNECT;
+        let (cfg, tls, _permit) = timeout_at(deadline, prepare_attempt(settings.clone(), capacity))
+            .await
+            .map_err(|_| connect_error())??;
+        let addresses = timeout_at(
+            deadline,
+            lookup_host((settings.host.as_str(), settings.port)),
+        )
+        .await
+        .map_err(|_| connect_error())?
+        .map_err(|_| connect_error())?
+        .collect::<Vec<_>>();
+        let socket = probe_dial(deadline, TcpStream::connect(addresses.as_slice())).await?;
+        socket.set_nodelay(true).map_err(|_| connect_error())?;
+        let login = async {
+            let (client, task) = match tls {
+                Some(mut connector) => {
+                    let tls = <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
+                        &mut connector,
+                        &settings.host,
+                    )
+                    .map_err(|_| cert_error())?;
+                    let (client, conn) = cfg
+                        .connect_raw(socket, tls)
+                        .await
+                        .map_err(DriverError::startup)?;
+                    (client, pump(conn))
+                }
+                None => {
+                    let (client, conn) = cfg
+                        .connect_raw(socket, NoTls)
+                        .await
+                        .map_err(DriverError::startup)?;
+                    (client, pump(conn))
+                }
+            };
+            Self::admit(client, task, epoch).await
+        };
+        timeout_at(deadline, login)
+            .await
+            .map_err(|_| connect_error())?
+    }
+
+    async fn admit(client: Client, task: JoinHandle<()>, epoch: u64) -> Result<Self, DriverError> {
         let socket = Self {
             client,
             task: AbortOnDropHandle::new(task),

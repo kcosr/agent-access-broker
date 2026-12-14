@@ -131,3 +131,85 @@ async fn connection_limit_requires_a_verified_login_and_does_not_mask_a_bad_pass
     drop((owner, permit, runtime));
     assert!(broker.stop().await.is_clean());
 }
+
+#[tokio::test]
+async fn refused_new_tcp_dials_require_the_same_verified_driver_and_live_data() {
+    use std::net::Ipv4Addr;
+    use tokio::{
+        io::copy_bidirectional,
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        task::JoinSet,
+    };
+
+    // Reopen the commissioned test deployment through a loopback relay.
+    // Stopping only the listener leaves the authenticated TLS streams intact.
+    let site = Site::new().await;
+    let first = site.start().await;
+    let mut config = first.runtime().config().clone();
+    assert!(first.stop().await.is_clean());
+    let target = config.postgresql.as_ref().unwrap().clone();
+    let admin = agent_access_core::postgresql::test_support::test_client(&target).await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    config.postgresql.as_mut().unwrap().port = listener.local_addr().unwrap().port();
+    let (stop, mut stopped) = oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let mut streams = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stopped => return streams,
+                accepted = listener.accept() => {
+                    let (mut inbound, _) = accepted.unwrap();
+                    streams.spawn(async move {
+                        let mut outbound = TcpStream::connect((Ipv4Addr::LOCALHOST, target.port))
+                            .await.unwrap();
+                        let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+                    });
+                }
+            }
+        }
+    });
+    let broker = timeout(
+        Duration::from_secs(40),
+        TestBroker::start_with(TestBroker::config_builder(&config).body_hard_cap(4096)),
+    )
+    .await
+    .expect("the owner reopens through the relay");
+    let owner = observations(&broker);
+    let cold = observations(&broker);
+    let other = observations(&broker);
+    let permit = owner.term.admit().unwrap();
+    assert!(permit.scope(owner.contact()).await.unwrap());
+    assert!(permit.scope(other.contact()).await.unwrap());
+    other
+        .checks
+        .contact
+        .lock()
+        .unwrap()
+        .latest
+        .as_mut()
+        .unwrap()
+        .driver = Driver::new(config.postgresql.as_ref().unwrap());
+    stop.send(()).unwrap();
+    let streams = relay.await.unwrap();
+    assert!(permit.scope(cold.contact()).await.is_err());
+    assert!(permit.scope(other.contact()).await.is_err());
+    for _ in 0..3 {
+        assert!(permit.scope(owner.contact()).await.unwrap());
+        assert!(matches!(
+            owner.checks.contact.lock().unwrap().probe,
+            PhysicalProbe::DialUnavailable
+        ));
+    }
+    admin
+        .batch_execute("BEGIN; LOCK TABLE main.schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let stalled = permit.scope(owner.contact()).await;
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    assert!(stalled.is_err());
+    assert!(permit.scope(owner.contact()).await.is_err());
+    drop((owner, other, cold, permit));
+    assert!(broker.stop().await.is_clean());
+    drop(streams);
+}

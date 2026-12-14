@@ -97,6 +97,12 @@ impl Driver {
         self.pools.probe().await
     }
 
+    /// Clones share established connections. A new driver with identical
+    /// settings still has to prove its own login.
+    pub fn shares_pools_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pools, &other.pools)
+    }
+
     /// Generation shared by this driver's pools and clones. A pool-wide
     /// invalidation after an observed transport fault expires readiness
     /// evidence from the old generation. Only compare values from the same

@@ -41,8 +41,8 @@ pub(super) struct Checks {
 #[derive(Default)]
 struct Contact {
     latest: Option<Evidence>,
-    // A failed physical check other than connection saturation must see a
-    // real success before a working pooled connection can stand in again.
+    // A hard failure requires a successful fresh login before another
+    // capacity or TCP dial failure can rely on pooled checks.
     probe: PhysicalProbe,
 }
 
@@ -52,6 +52,7 @@ enum PhysicalProbe {
     Unverified,
     Verified,
     AtCapacity,
+    DialUnavailable,
 }
 
 struct ApprovalChange<'a>(Option<&'a Checks>);
@@ -73,6 +74,7 @@ struct Evidence {
     admission: u64,
     invalidations: u64,
     integrity: u64,
+    driver: Driver,
     pool_epoch: u64,
 }
 
@@ -85,6 +87,7 @@ impl Evidence {
             admission: site.term.admission_generation(),
             invalidations: site.checks.invalidations.load(Ordering::Acquire),
             integrity: store.integrity_generation(),
+            driver: store.driver().clone(),
             pool_epoch: store.driver().pool_epoch(),
         }
     }
@@ -136,6 +139,7 @@ impl Published {
         // requires the same endpoint, login and TLS configuration. Preserve
         // only contact with that driver. The new configuration still needs
         // its own full scan and a new lightweight dependency check.
+        let snapshot = self.state.current();
         self.checks
             .contact
             .lock()
@@ -145,6 +149,10 @@ impl Published {
             .is_some_and(|item| {
                 item.at.elapsed() < age
                     && item.invalidations == self.checks.invalidations.load(Ordering::Acquire)
+                    && snapshot
+                        .runtime
+                        .managed_store()
+                        .is_some_and(|store| item.driver.shares_pools_with(store.driver()))
             })
     }
 
@@ -194,15 +202,24 @@ impl Published {
         let result = timeout(CONTACT_TARGET, async {
             let probe = match store.driver().probe().await {
                 Ok(()) => PhysicalProbe::Verified,
-                Err(error) if error.is_connection_limit() => {
-                    // A new connection was refused at capacity. An earlier
-                    // working login on this publication is required. Never
-                    // skip the live data-lane authority and dependency check.
+                Err(error) if error.is_connection_limit() || error.is_probe_dial_failure() => {
+                    // The same driver must already have proved a fresh login
+                    // in this term. Still require live data-lane authority
+                    // and dependency checks below, within the same budget.
                     let previous = self.checks.contact.lock().unwrap();
-                    if previous.probe == PhysicalProbe::Unverified {
+                    if previous.probe == PhysicalProbe::Unverified
+                        || !previous
+                            .latest
+                            .as_ref()
+                            .is_some_and(|contact| contact.driver.shares_pools_with(store.driver()))
+                    {
                         return Err(error.into());
                     }
-                    PhysicalProbe::AtCapacity
+                    if error.is_connection_limit() {
+                        PhysicalProbe::AtCapacity
+                    } else {
+                        PhysicalProbe::DialUnavailable
+                    }
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -223,8 +240,16 @@ impl Published {
         if !item.current(self, CONTACT_TTL, false) {
             return Ok(false);
         }
-        if probe == PhysicalProbe::AtCapacity && contact.probe != probe {
-            tracing::warn!(event = "broker_postgresql_connection_limit");
+        if contact.probe != probe {
+            match probe {
+                PhysicalProbe::AtCapacity => {
+                    tracing::warn!(event = "broker_postgresql_connection_limit")
+                }
+                PhysicalProbe::DialUnavailable => {
+                    tracing::warn!(event = "broker_postgresql_probe_dial_unavailable")
+                }
+                _ => {}
+            }
         }
         contact.probe = probe;
         contact.latest = Some(item);

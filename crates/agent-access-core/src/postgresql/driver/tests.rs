@@ -420,6 +420,7 @@ async fn insufficient_database_privileges_are_not_a_transient_connection_failure
     assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
     assert!(!denied.transient_connection_failure());
     assert!(!denied.is_connection_limit());
+    assert!(!denied.is_probe_dial_failure());
 }
 
 #[tokio::test]
@@ -435,11 +436,13 @@ async fn probe_reloads_files_and_reconnects_to_the_same_primary() {
     assert_eq!(absent.code(), None);
     assert!(!absent.transient_connection_failure());
     assert!(!absent.is_connection_limit());
+    assert!(!absent.is_probe_dial_failure());
     fs::write(&path, b"synthetic-wrong-password\n").unwrap();
     let bad = driver.probe().await.unwrap_err();
     assert_eq!(bad.code(), Some(&SqlState::INVALID_PASSWORD));
     assert!(!bad.transient_connection_failure());
     assert!(!bad.is_connection_limit());
+    assert!(!bad.is_probe_dial_failure());
     assert_eq!(driver.pool_epoch(), epoch);
     assert_eq!(bad.outcome(), Outcome::Unavailable);
     assert!(!format!("{bad:?} {bad} {driver:?}").contains("synthetic-wrong-password"));
@@ -454,6 +457,14 @@ async fn probe_reloads_files_and_reconnects_to_the_same_primary() {
     let disconnected = driver.probe().await.unwrap_err();
     assert!(disconnected.transient_connection_failure());
     assert!(!disconnected.is_connection_limit());
+    assert!(disconnected.is_probe_dial_failure());
+    assert!(
+        !driver
+            .begin(Class::Integrity)
+            .await
+            .unwrap_err()
+            .is_probe_dial_failure()
+    );
     assert_eq!(driver.pool_epoch(), epoch);
     db.start();
     driver.probe().await.unwrap();
@@ -491,6 +502,7 @@ async fn read_only_errors_evict_the_connection_and_a_read_only_endpoint_fails_ad
     assert_eq!(denied.outcome(), Outcome::Unavailable);
     assert!(!denied.transient_connection_failure());
     assert!(!denied.is_connection_limit());
+    assert!(!denied.is_probe_dial_failure());
     assert_ne!(driver.pool_epoch(), epoch);
     assert_eq!(driver.pools.size(Class::Read), 0);
     assert_eq!(
