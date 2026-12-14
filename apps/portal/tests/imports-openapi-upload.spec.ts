@@ -172,6 +172,40 @@ test("new import lets the administrator close and retry unavailable settings fro
   expect(api.errors).toEqual([]);
 });
 
+test("new import keeps the recovered operator settings visible on the next refresh", async ({ page }) => {
+  const api = await mockApi(page);
+  api.availableKinds = [];
+  await page.route("**/v1/admin/imports", (route) =>
+    route.fulfill({ status: 503, json: { ok: false, error: { message: "Settings unavailable" } } }), { times: 1 });
+  await page.goto(`${assets.baseUrl}/ui/admin/catalog?import=1`);
+  const dialog = page.getByRole("dialog", { name: "Import service", exact: true });
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  const notice = dialog.getByRole("status");
+  await expect(notice).toContainText("No import types are enabled");
+
+  let release!: () => void;
+  const settings = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/v1/admin/imports", async (route) => {
+    await settings;
+    await route.fallback();
+  }, { times: 1 });
+  api.availableKinds = ["openapi_http"];
+  try {
+    const refresh = page.waitForRequest("**/v1/admin/imports");
+    await page.clock.setFixedTime(new Date(await page.evaluate(() => Date.now()) + 120_000));
+    await page.evaluate(() => { window.dispatchEvent(new Event("offline")); window.dispatchEvent(new Event("online")); });
+    await refresh;
+    await expect(page.locator("main .wb-progress.is-active")).toHaveCount(1);
+    await expect(notice).toContainText("No import types are enabled");
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(dialog.getByLabel("API base URL")).toBeVisible();
+  expect(api.created).toEqual([]);
+  expect(api.errors).toEqual([]);
+});
+
 test("new import preserves the current draft when the operator changes the available types", async ({ page }) => {
   const api = await mockApi(page);
   const dialog = await openCreate(page);

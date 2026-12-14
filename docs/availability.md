@@ -202,6 +202,12 @@ resumption and keep saved process images out of the deployment.
   Keep valid browser cookies during transient failures. A session
   retained in the shared store can be checked by the successor. Ordinary
   expiration, revocation and reauthentication rules still apply.
+* During a [compatible patch rollout](postgresql-commands.md#roll-out-a-compatible-patch),
+  a browser can fetch the page from one build and request its script after
+  another takes over. If the script name changed, the browser can receive
+  HTML in place of JavaScript and show an empty page. Reload the page when
+  the new owner is ready. A tab already running the portal can keep its
+  session. Verify the outcome of an interrupted save before submitting again.
 * Reinitialize HTTP MCP sessions and start fresh transfers when appropriate.
   The successor never resumes a stream, forwards a stranded request or
   replays an operation. A command or upstream request already dispatched

@@ -345,6 +345,13 @@ with the same storage, security semantics, settings and key set. Freeze
 shared configuration changes until the rollout finishes. Use a stopped
 upgrade for incompatible changes.
 
+When the portal is enabled, stage each executable with its matching static
+files in a separate directory. Keep both directories intact throughout the
+rollback window. Approval of two releases covers those exact pairs. Mixing
+one executable with the other release's assets fails verification.
+[Check the client impact](availability.md#what-clients-experience) when the
+two portals have different script names.
+
 1. Configure the serving process with a fixed private request path such as
    `serve --release-approval /private/release.json` before the rollout.
    Keep the path absent during ordinary operation. Only an explicit process

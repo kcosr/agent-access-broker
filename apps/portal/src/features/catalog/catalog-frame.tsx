@@ -136,7 +136,7 @@ function NewImportDialog({ query, onClose }: { query: CatalogIndex["importsQuery
             retrying={query.isFetching}
             onRetry={() => {
               setRetryError(error);
-              void query.refetch();
+              void query.refetch().finally(() => setRetryError(null));
             }}
           />
         ) : (
