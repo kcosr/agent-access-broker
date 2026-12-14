@@ -1,7 +1,7 @@
 //! Connection settings for a single PostgreSQL endpoint. The driver reads the
 //! files at connection time so that rotating them needs no configuration change.
 
-use std::{fmt, net::IpAddr, path::PathBuf};
+use std::{fmt, net::IpAddr, path::PathBuf, time::Duration};
 
 use serde::Deserialize;
 
@@ -72,6 +72,13 @@ pub struct PostgresqlConfig {
     pub client_cert_file: Option<PathBuf>,
     pub client_key_file: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
+    /// Local cadence for checking the request snapshot revision on active
+    /// and standby instances. Compare the effective duration on reload.
+    #[serde(
+        default = "default_request_snapshot_poll_interval",
+        deserialize_with = "deserialize_poll_interval"
+    )]
+    pub request_snapshot_poll_interval: Duration,
     #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
     pub fixture: Option<super::test_support::ManagedFixture>,
@@ -87,6 +94,27 @@ impl fmt::Debug for PostgresqlConfig {
 
 const fn default_port() -> u16 {
     5432
+}
+
+pub(super) const fn default_request_snapshot_poll_interval() -> Duration {
+    Duration::from_secs(5)
+}
+
+const POLL_INTERVAL_ERROR: &str =
+    "postgresql.request_snapshot_poll_interval must be a whole-second duration from 1s to 1m";
+
+fn valid_poll_interval(interval: Duration) -> bool {
+    interval.subsec_nanos() == 0 && (1..=60).contains(&interval.as_secs())
+}
+
+fn deserialize_poll_interval<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Duration, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    crate::parse_ttl_seconds(&value)
+        .map(Duration::from_secs)
+        .filter(|interval| valid_poll_interval(*interval))
+        .ok_or_else(|| serde::de::Error::custom(POLL_INTERVAL_ERROR))
 }
 
 fn valid_host(host: &str) -> bool {
@@ -114,6 +142,9 @@ impl PostgresqlConfig {
         }
         if self.port == 0 {
             errors.push("postgresql.port must be between 1 and 65535".into());
+        }
+        if !valid_poll_interval(self.request_snapshot_poll_interval) {
+            errors.push(POLL_INTERVAL_ERROR.into());
         }
         for (field, value) in [("database", &self.database), ("user", &self.user)] {
             if value.trim().is_empty() || value.contains(char::is_control) {
@@ -193,6 +224,61 @@ mod tests {
 
     fn config(extra: &str) -> PostgresqlConfig {
         toml::from_str(&format!("{BASE}{extra}")).unwrap()
+    }
+
+    #[test]
+    fn request_snapshot_poll_interval_uses_effective_seconds() {
+        let setting = |value: &str| config(&format!("request_snapshot_poll_interval='{value}'"));
+        assert_eq!(config(""), setting("5s"));
+        assert_eq!(setting("60s"), setting("1m"));
+        assert_ne!(setting("1s"), setting("5s"));
+        for (value, seconds) in [("1s", 1), ("5s", 5), ("59s", 59), ("60s", 60), ("1m", 60)] {
+            let cfg = setting(value);
+            cfg.validate(true).unwrap();
+            assert_eq!(
+                cfg.request_snapshot_poll_interval,
+                Duration::from_secs(seconds)
+            );
+        }
+    }
+
+    #[test]
+    fn request_snapshot_poll_interval_rejects_non_durations_and_out_of_range_values() {
+        for value in [
+            "5",
+            "5.0",
+            "true",
+            "''",
+            "'5'",
+            "'0s'",
+            "'-1s'",
+            "'+1s'",
+            "'1.5s'",
+            "'1000ms'",
+            "'1 s'",
+            "'1S'",
+            "'1s1s'",
+            "'61s'",
+            "'2m'",
+            "'1h'",
+            "'18446744073709551615d'",
+        ] {
+            let raw = format!("{BASE}request_snapshot_poll_interval={value}");
+            let error = toml::from_str::<PostgresqlConfig>(&raw).unwrap_err();
+            assert!(
+                error.to_string().contains("request_snapshot_poll_interval"),
+                "{value}"
+            );
+        }
+        let mut cfg = config("");
+        for interval in [
+            Duration::ZERO,
+            Duration::from_millis(1500),
+            Duration::from_secs(61),
+        ] {
+            cfg.request_snapshot_poll_interval = interval;
+            assert!(cfg.validate(false).is_err());
+        }
     }
 
     #[test]

@@ -180,18 +180,21 @@ database and deployment ID. A new process gets a fresh holder ID. The
 human-readable `node_id` has no role in election. PostgreSQL serializes
 claims for one lease, so two running Brokers need no peer list, site
 designation or application quorum. The serving Broker renews a 30-second
-lease about every ten seconds. Its local authority ends conservatively
-before expiry if renewal fails. A clean service stop can release the lease
-early. On an unclean loss, a compatible standby can claim after expiry
-and conflicting database locks clear. Returning hosts compete on the same
-terms, with no automatic return to a preferred host.
+lease about every five seconds. It retries transient renewal failures
+within the current lease. If renewal still fails, it stops admitting
+work before expiry. A clean service stop can release the lease early.
+After an unclean loss, a compatible standby can claim once the lease
+expires and conflicting database locks clear. Returning hosts
+compete on the same terms, with no automatic return to a preferred host.
 
 Use the **main listener** for these probes. Route all client and gateway
 traffic only to a backend returning HTTP 200 on `GET /v1/readyz`.
-Continue checking backups when they return 503. Readiness can fail before
-lease renewal. During this interval a direct request that needs no database
-access can still complete on the owner. Restrict direct connections and
-route through the balancer. `GET /v1/healthz` can remain healthy on a
+Continue checking backups when they return 503. During a brief PostgreSQL
+interruption, the owner can remain ready for requests it can authorize
+locally while requests that need the database return 503. See the
+[availability guide](availability.md) for outage behavior and the limits
+on new requests and transfers. Restrict direct connections and route
+through the balancer. `GET /v1/healthz` can remain healthy on a
 standby or during a database outage. Use that endpoint for process
 liveness. During a switch an operation can fail, and a commit
 can have an unknown outcome. The Broker reconnects for subsequent work.
@@ -920,6 +923,7 @@ user = "broker_service"
 tls = "verify"
 ca_file = "/etc/broker/db-roots.pem"
 password_file = "/run/broker/database-password"
+request_snapshot_poll_interval = "5s"  # optional, per instance
 # client_cert_file = "/run/broker/db-client.pem"
 # client_key_file = "/run/broker/db-client-key.pem"
 ```
@@ -949,6 +953,7 @@ password_file = "/run/broker/database-password"
 | `ca_file` | Optional PEM trust bundle for `verify`. This replaces platform roots for this database connection |
 | `client_cert_file`, `client_key_file` | Optional client certificate chain in PEM, leaf first, and one corresponding unencrypted PEM private key. Set both together with TLS enabled |
 | `password_file` | File containing the password if required by server authentication. One final LF or CRLF is removed. Other whitespace is significant |
+| `request_snapshot_poll_interval` | How often this instance checks the request snapshot revision. Optional, default `"5s"`. Use a whole-number duration from `"1s"` through `"1m"` inclusive |
 
 Connection strings, driver option strings and inline passwords are
 rejected. Use readable regular files. On Unix, stage passwords and private
@@ -962,6 +967,41 @@ Check rotation with `store verify` under the service account. Changes to
 the connection settings themselves require a restart. Database credentials
 and trust are independent of HTTP egress proxy and TLS configuration.
 
+#### Request snapshot checks
+
+Each eligible Broker, including a standby, loads an in-memory view of local
+accounts, group memberships, service limits and encrypted personal
+credentials. It indexes directly issued agent tokens by their keyed
+hashes. The owner can then authorize eligible native requests locally.
+A standby must win ownership and verify its staged view before using it.
+Neither polling nor loading renews a lease or extends a token or
+credential deadline.
+
+In steady state each poll checks one revision row. At the default `"5s"`,
+two Brokers make about 24 checks per minute in total, even without client
+traffic. A longer interval reduces these checks but can leave a standby
+more work at promotion. Changes made through the owner invalidate affected
+data locally without waiting for a poll. Startup, promotion, edits, retries
+and periodic full reads can add database traffic.
+
+Each instance schedules a full refresh 240–270 seconds after the start
+of the last successful load, even when the revision stays the same.
+The view expires at five minutes. Matching polls cannot extend that
+deadline. When a view is missing, stale or incomplete, Broker uses
+guarded database reads for the affected requests.
+
+Polls and full reads share one dedicated connection per process,
+separate from lease renewal. Budget up to 14 connections per Broker
+including the readiness probe, or 28 for a pair, plus
+[replacement and rollout capacity](postgresql-commands.md#prepare-the-endpoint).
+
+Use a quoted duration. `config validate` rejects bare numbers, fractions,
+zero and values outside the range. Reload compares effective durations,
+so omitting the field is equivalent to `"5s"` and `"60s"` equals `"1m"`.
+To change the interval, restart only that instance. Hosts can use different
+intervals under the same deployment approval without changing either
+revision.
+
 ### Managed configuration changes
 
 Broker compares the deployment UUID, approved settings and exact installed
@@ -970,10 +1010,11 @@ defaults, including enabled listener modes, the body cap, identity and
 policy, provider and gateway settings, rate limits, audit policy, egress
 routes, trust roots, key IDs and compatibility versions. It excludes
 database-managed rows, host identifiers, local bind addresses, connection
-credentials and local file paths. A different local file must still supply
-the required role and material. Run `store` commands with the same listener
-flags and environment used by `serve`. Put the listener flags before the
-store subcommand. The [command reference](postgresql-commands.md) covers
+credentials, the request snapshot poll interval and local file paths.
+A different local file must still supply the required role and material.
+Run `store` commands with the same environment and listener flags used
+by `serve`. Put the flags before the store subcommand.
+The [command reference](postgresql-commands.md) covers
 verification, protected reports and deployment changes.
 
 | Change | Procedure |

@@ -42,6 +42,7 @@ database = "broker"
 user = "broker_service"
 tls = "verify"
 password_file = "/tmp/agent-access-broker-demo/state/database-password"
+request_snapshot_poll_interval = "5s"
 
 [credential_encryption]
 active_key = "demo"

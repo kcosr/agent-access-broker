@@ -4,7 +4,7 @@ use super::Class;
 
 pub(super) fn begin(class: Class) -> String {
     let isolation = match class {
-        Class::Snapshot | Class::Integrity | Class::Export => "REPEATABLE READ",
+        Class::Snapshot | Class::Integrity | Class::Export | Class::Preload => "REPEATABLE READ",
         _ => "READ COMMITTED",
     };
     let access = if class.read_only() {
@@ -15,7 +15,7 @@ pub(super) fn begin(class: Class) -> String {
     let (statement, idle) = match class {
         Class::Offline => (60, 60),
         Class::Integrity => (60, 30),
-        Class::Export => (30, 15),
+        Class::Export | Class::Preload => (30, 15),
         _ => (5, 2),
     };
     let guard = match class {
@@ -30,6 +30,7 @@ pub(super) fn begin(class: Class) -> String {
         | Class::Snapshot
         | Class::Integrity
         | Class::Export
+        | Class::Preload
         | Class::Auxiliary
         | Class::Offer => "",
     };

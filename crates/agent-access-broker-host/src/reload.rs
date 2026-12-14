@@ -354,9 +354,9 @@ fn admit_candidate_config(
     })
 }
 
-/// Rejects changes that only a restart may make: the local socket, audit backend type
-/// (including enabling or disabling audit) and the effective node ID. Returns
-/// the candidate's effective node ID.
+/// Rejects changes to managed storage, the local socket, audit backend type
+/// (including enabling or disabling audit) or effective node ID that need
+/// a restart. Returns the candidate's effective node ID.
 fn admit_restart_only_settings(
     previous: &BrokerRuntime,
     candidate: &BrokerConfig,
@@ -364,7 +364,7 @@ fn admit_restart_only_settings(
     let mut errors = Vec::new();
     if !same_storage(previous.config(), candidate) {
         errors.push(
-            "changing the managed deployment, endpoint or route check requires a restart"
+            "changing the managed deployment, PostgreSQL settings (including request_snapshot_poll_interval) or route check requires a restart"
                 .to_string(),
         );
     }

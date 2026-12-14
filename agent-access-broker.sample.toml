@@ -163,6 +163,8 @@ default_context = "default"
 # user = "broker_service"
 # tls = "verify"
 # password_file = "/etc/agent-access-broker/secrets/database-password"
+# Optional on each instance. Use 1s to 1m and restart that instance after changes.
+# request_snapshot_poll_interval = "5s"
 #
 # Configuring managed_store requires credential_encryption for identity inventory.
 # [credential_encryption]

@@ -264,6 +264,7 @@ impl Database {
             client_cert_file: None,
             client_key_file: None,
             password_file: Some(password_file),
+            request_snapshot_poll_interval: super::config::default_request_snapshot_poll_interval(),
             fixture: None,
         };
         let mut db = Self {

@@ -158,6 +158,43 @@ async fn switches_postgresql_backends_on_the_same_connection() {
 
 #[tokio::test]
 #[ignore = "requires a local PgBouncer executable"]
+async fn preload_streams_share_one_snapshot_after_a_backend_swap() {
+    let (db, _) = fixture().await;
+    let (_pooler, driver) = ready(db.config()).await;
+    let initial = driver.begin(Class::Preload).await.unwrap();
+    let first = pid(&initial).await;
+    initial.rollback().await.unwrap();
+
+    let writer = driver.begin(Class::Control).await.unwrap();
+    assert_eq!(pid(&writer).await, first);
+    insert(&writer, 1).await;
+    // The reused preload frontend must get a different backend, and
+    // must hold it until every stream in this transaction has finished.
+    fs::remove_file(db.config().password_file.as_ref().unwrap()).unwrap();
+    let preload = driver.begin(Class::Preload).await.unwrap();
+    assert_ne!(pid(&preload).await, first);
+    let values = async |tx: &Transaction| {
+        let mut ids = Vec::new();
+        tx.stream::<crate::postgresql::driver::DriverError>("SELECT id FROM event", |row| {
+            ids.push(row.get::<_, i32>(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        ids
+    };
+    assert!(values(&preload).await.is_empty());
+    writer.commit().await.unwrap();
+    assert!(values(&preload).await.is_empty());
+    preload.rollback().await.unwrap();
+    let latest = driver.begin(Class::Preload).await.unwrap();
+    assert_eq!(values(&latest).await, [1]);
+    latest.rollback().await.unwrap();
+    assert_eq!(driver.pools.size(Class::Preload), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a local PgBouncer executable"]
 async fn projected_reads_remain_scoped_to_the_current_transaction_after_a_backend_swap() {
     let fixture = ManagedFixture::new().await;
     let store = fixture.store();

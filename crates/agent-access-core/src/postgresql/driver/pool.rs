@@ -70,6 +70,7 @@ pub(super) struct Pools {
     control: Pool<Factory>,
     export: Pool<Factory>,
     integrity: Pool<Factory>,
+    preload: Pool<Factory>,
     offer: Pool<Factory>,
 }
 
@@ -104,6 +105,7 @@ impl Pools {
             ),
             export: build(shared.clone(), 1, CHECKOUT),
             integrity: build(shared.clone(), 1, CHECKOUT),
+            preload: build(shared.clone(), 1, CHECKOUT),
             offer: build(shared, 1, CHECKOUT),
         }
     }
@@ -131,6 +133,7 @@ impl Pools {
             Class::Offer => &self.offer,
             Class::Export => &self.export,
             Class::Integrity => &self.integrity,
+            Class::Preload => &self.preload,
             _ => &self.data,
         }
     }
@@ -170,6 +173,10 @@ impl Pools {
         self.data.manager().epoch.load(Ordering::Acquire)
     }
 
+    pub(super) fn request_snapshot_poll_interval(&self) -> Duration {
+        self.preload.manager().config.request_snapshot_poll_interval
+    }
+
     fn invalidate(&self, epoch: u64) {
         // Only the first fault of an epoch purges idle sockets. A late fault
         // on another old socket cannot tear down its replacements.
@@ -190,6 +197,7 @@ impl Pools {
                 &self.control,
                 &self.export,
                 &self.integrity,
+                &self.preload,
                 &self.offer,
             ] {
                 drop(pool.retain(|client, _| client.epoch != epoch));

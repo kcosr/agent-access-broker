@@ -683,6 +683,7 @@ fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlCo
         client_cert_file,
         client_key_file,
         password_file,
+        request_snapshot_poll_interval,
         fixture: _,
     } = config;
     let path = |p: &std::path::PathBuf| {
@@ -707,6 +708,10 @@ fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlCo
         .opt("client_cert_file", client_cert_file.as_ref().map(path))
         .opt("client_key_file", client_key_file.as_ref().map(path))
         .opt("password_file", password_file.as_ref().map(path))
+        .put(
+            "request_snapshot_poll_interval",
+            format!("{}s", request_snapshot_poll_interval.as_secs()),
+        )
         .value()
 }
 

@@ -89,6 +89,46 @@ impl Site {
 }
 
 #[tokio::test]
+async fn request_snapshot_poll_interval_reload_compares_effective_durations() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let original = site.approval().await;
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace(
+            "[postgresql]",
+            "[postgresql]\nrequest_snapshot_poll_interval = \"5s\"",
+        )
+    });
+    let equivalent = broker.running().reload().await.unwrap();
+    assert!(equivalent.is_success(), "{equivalent:?}");
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace(
+            "request_snapshot_poll_interval = \"5s\"",
+            "request_snapshot_poll_interval = \"1m\"",
+        )
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    let reason = denied.message().unwrap();
+    assert!(reason.contains("request_snapshot_poll_interval") && reason.contains("restart"));
+    assert_eq!(site.approval().await, original);
+    assert_eq!(
+        broker
+            .state()
+            .current()
+            .runtime
+            .config()
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .request_snapshot_poll_interval,
+        Duration::from_secs(5)
+    );
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
 async fn only_an_approved_reconciled_target_is_published_and_ready() {
     let site = Site::new().await;
     let broker = site.start().await;

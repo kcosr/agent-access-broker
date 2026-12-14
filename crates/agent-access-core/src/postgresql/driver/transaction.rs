@@ -1,3 +1,4 @@
+use futures_util::TryStreamExt;
 use std::{
     fmt,
     future::Future,
@@ -324,6 +325,56 @@ impl Transaction {
             .wait(Action::Statement, lease.client().query_typed(sql, params))
             .await;
         self.complete(lease, Action::Statement, result)
+    }
+
+    /// Visit a fixed preload query without buffering its result set.
+    /// The visitor must bound the bytes and rows it retains. Refusal or
+    /// cancellation discards this connection and ends the transaction.
+    pub(crate) async fn stream<E: From<DriverError>>(
+        &self,
+        sql: &str,
+        mut visit: impl FnMut(Row) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if self.class != Class::Preload {
+            return Err(self.reject_command().into());
+        }
+        let lease = self.statement(sql)?;
+        let result = self
+            .wait(Action::Statement, async {
+                let rows = lease
+                    .client()
+                    .query_typed_raw::<&(dyn ToSql + Sync), _>(sql, [])
+                    .await?;
+                let mut rows = std::pin::pin!(rows);
+                let mut batch = 0;
+                while let Some(row) = rows.try_next().await? {
+                    if let Err(error) = visit(row) {
+                        return Ok(Some(error));
+                    }
+                    // Buffered rows may never return Pending. Give timers
+                    // and lease renewal a turn even on a single worker.
+                    batch += 1;
+                    if batch == 256 {
+                        batch = 0;
+                        tokio::task::yield_now().await;
+                    }
+                }
+                Ok(None)
+            })
+            .await;
+        match result {
+            Ok(Some(error)) => {
+                // The server may still be streaming. A ROLLBACK queued
+                // behind unread rows can time out and invalidate healthy
+                // pools. Close only this read-only checkout instead.
+                self.state.lock().expect("transaction state").sealed = true;
+                drop(lease);
+                Err(error)
+            }
+            result => self
+                .complete(lease, Action::Statement, result.map(drop))
+                .map_err(E::from),
+        }
     }
 
     pub(crate) async fn query_typed_one(&self, sql: &str, params: Params<'_>) -> Result<Row> {

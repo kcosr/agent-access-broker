@@ -585,6 +585,12 @@ initial_password = "PRIVATE_BOOTSTRAP"
         db.user = "standby".into();
         db.password_file = Some("/PRIVATE_OTHER".into());
         assert_eq!(baseline, local(&config));
+        config
+            .postgresql
+            .as_mut()
+            .unwrap()
+            .request_snapshot_poll_interval = std::time::Duration::from_secs(60);
+        assert_eq!(baseline, local(&config));
         assert!(
             !shared_settings(&config)
                 .unwrap()

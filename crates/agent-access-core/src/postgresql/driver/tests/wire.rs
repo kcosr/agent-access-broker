@@ -504,6 +504,7 @@ async fn a_lost_read_only_commit_is_unavailable_and_a_new_read_can_recover() {
         Class::Snapshot,
         Class::Integrity,
         Class::Export,
+        Class::Preload,
     ] {
         let route = Relay::build(db.config(), class).await;
         let driver = &route.driver;

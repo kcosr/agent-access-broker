@@ -63,6 +63,9 @@ pub(crate) enum Class {
     Offline,
     Integrity,
     Export,
+    /// One independent reader for request snapshot checks and full loads.
+    /// Standbys may also use this lane without taking an ownership guard.
+    Preload,
 }
 
 impl Class {
@@ -72,7 +75,7 @@ impl Class {
             Self::Offer => 2,
             Self::Offline => 3600,
             Self::Integrity => 600,
-            Self::Export => 60,
+            Self::Export | Self::Preload => 60,
             _ => 10,
         })
     }
@@ -80,7 +83,12 @@ impl Class {
     fn read_only(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::ControlRead | Self::Snapshot | Self::Integrity | Self::Export
+            Self::Read
+                | Self::ControlRead
+                | Self::Snapshot
+                | Self::Integrity
+                | Self::Export
+                | Self::Preload
         )
     }
 
@@ -108,6 +116,11 @@ impl Driver {
     /// settings still has to prove its own login.
     pub fn shares_pools_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pools, &other.pools)
+    }
+
+    /// The local request snapshot check frequency, fixed at startup.
+    pub fn request_snapshot_poll_interval(&self) -> Duration {
+        self.pools.request_snapshot_poll_interval()
     }
 
     /// Generation shared by this driver's pools and clones. A pool-wide
