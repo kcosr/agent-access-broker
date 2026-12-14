@@ -7,12 +7,26 @@ Start or reseed the local managed portal demo:
 ```
 
 The launcher supports macOS and Linux. Install Rust/Cargo, Node.js/npm,
-Python 3, `curl`, and `jq`, then run `npm --prefix apps/portal ci` before the
+Python 3, OpenSSL, PostgreSQL 16 or later, `curl`, and `jq`, then run `npm --prefix apps/portal ci` before the
 first launch. On macOS, also install the Xcode Command Line Tools. The launcher
 builds a release broker and portal assets when they are missing. To reuse a
 debug build or a custom Cargo target directory, set `AAB_DEMO_BROKER_BIN` to
 the executable's absolute path. It checks port availability and the identity
 of an existing broker without requiring Linux `ss`, `setsid`, or `/proc`.
+
+Run as an ordinary user. The launcher finds local PostgreSQL server tools
+through `PATH` or `pg_config`. You can set `AGENT_ACCESS_TEST_PG_BIN` to their
+directory. It starts a private TLS server on a loopback port, initializes a
+new deployment with `store init`, and waits for Broker readiness. Its data,
+generated server identity and database password live under
+`$AAB_DEMO_BASE/state/postgresql`. Protect the entire demo directory.
+
+After stopping the Broker and waiting for exit, stop the private server
+with the command printed at launch. For the default directory, run
+
+```bash
+python3 scripts/local_postgresql.py stop /tmp/agent-access-broker-demo/state/postgresql
+```
 
 Use:
 
@@ -97,7 +111,9 @@ pairs share broker request IDs so request timelines have multiple events.
 These are presentation fixtures: the seeder does not invoke upstream services
 or change managed users, grants, credentials, or tokens.
 
-Stop the demo, seed its audit database, and resume the retained state:
+Stop the Broker and wait for it to exit. Leave the private PostgreSQL
+server running so the seeder can read the demo metadata through `libpq`.
+Seed the local SQLite audit database, then resume the retained deployment.
 
 ```bash
 kill "$(cat /tmp/agent-access-broker-demo/broker.pid)"
@@ -106,7 +122,7 @@ python3 demo/seed-audit-showcase.py
 ```
 
 The seeder refuses a running broker or an unsupported database schema, holds
-both state locks while writing, and creates an owner-readable SQLite backup
+the local audit writer lock while writing, and creates an owner-readable SQLite backup
 beside the audit database. Repeating it replaces only records carrying its
 `demo-showcase` marker. Use `--dry-run` to inspect fixture counts without writing
 and `--demo-dir` for an isolated demo directory. Python 3 with SQLite 3.43 or
@@ -117,7 +133,8 @@ records have `started` and `completed` phases; management records have
 `preflight` and `success` phases. Search, service, principal, decision, and
 reason filters operate on the same populated database as the portal.
 
-`resume-managed-web-demo.sh` retains the database, generated configuration,
+`resume-managed-web-demo.sh` starts the private PostgreSQL server if needed
+and retains both databases, generated configuration,
 passwords, tokens, portal assets, and log. The initial launcher saves the
 settings needed to resume in its private credentials file. Use the initial
 `start-managed-web-demo.sh` only when you intend to wipe and reseed the demo.

@@ -4,6 +4,7 @@
 // the supplied normal production-feature Broker build. All keys, credentials,
 // databases, sockets and processes belong to this run and are removed on exit.
 import { spawn, execFileSync } from "node:child_process";
+import { initializeManagedStore, managedSettings, stopAllManagedStores, stopManagedStore } from "./postgresql-fixture.mjs";
 import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { constants, createReadStream, promises as fs } from "node:fs";
@@ -261,7 +262,7 @@ async function h2Request(session, endpoint, path, { method = "GET", headers = {}
   finally { if (!stream.closed) stream.close(); }
 }
 
-function baseConfig(directory, upstreamPort, caPath, initialPassword) {
+function baseConfig(directory, upstreamPort, caPath, initialPassword, database) {
   return `[deployment]\nenvironment = "test"\nnode_id = "listener-test"\nenable_fake_service = true
 [identity]
 mode = "required"
@@ -271,10 +272,7 @@ name = "fixture"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${JSON.stringify(join(directory, "store.sqlite"))}
-auto_migrate = true
+${database}
 [credential_encryption]
 active_key = "k1"
 [[credential_encryption.keys]]
@@ -369,7 +367,8 @@ async function fixture(material, { publicTls = false, gatewayTls = false, gatewa
   await writePrivate(gatewayFiles.key, material.identities[1].key);
   const configPath = join(directory, "broker.toml");
   const initialPassword = secret(`fixture-initial-${randomBytes(18).toString("hex")}`);
-  let config = baseConfig(directory, upstream.port, material.caPath, initialPassword);
+  const database = managedSettings(directory);
+  let config = baseConfig(directory, upstream.port, material.caPath, initialPassword, database);
   if (browser) {
     const portal = join(directory, "portal");
     await fs.mkdir(portal, { mode: 0o700 });
@@ -383,10 +382,7 @@ name = "managed"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${JSON.stringify(join(directory, "store.sqlite"))}
-auto_migrate = true
+${database}
 [credential_encryption]
 active_key = "k1"
 [[credential_encryption.keys]]
@@ -422,10 +418,12 @@ path = ${JSON.stringify(join(directory, "audit.jsonl"))}
 `;
   }
   await writePrivate(configPath, config);
-  const args = ["--config", configPath, "serve", "--listen", "127.0.0.1:0", "--shutdown-timeout-ms", "600"];
+  const args = ["--config", configPath, "serve", "--listen", "127.0.0.1:0"];
   if (publicTls) args.push("--tls-cert-chain", publicFiles.cert, "--tls-private-key", publicFiles.key);
   if (gateway) args.push("--gateway-listen", "127.0.0.1:0");
   if (gatewayTls) args.push("--gateway-tls-cert-chain", gatewayFiles.cert, "--gateway-tls-private-key", gatewayFiles.key);
+  initializeManagedStore(options.broker, configPath, args.slice(3), REPO, environment);
+  args.push("--shutdown-timeout-ms", "600");
   return { directory, configPath, config, token, initialPassword, environment, args, publicFiles, gatewayFiles,
     publicTls, gatewayTls, gateway, browser, ca: material.ca };
 }
@@ -479,7 +477,7 @@ async function start(fixture) {
     check(/^127\.0\.0\.1:\d+$/.test(event.address), "Fixture must bind a loopback address");
     running[name] = { host, port: Number(event.address.split(":").at(-1)), secure, ca: fixture.ca };
   }
-  check((await request(running.public, "/v1/readyz")).status === 200, "Broker fixture must be ready");
+  await until(async () => (await request(running.public, "/v1/readyz")).status === 200, "Broker fixture readiness", START_TIMEOUT);
   if (!fixture.browser) await bootstrap(running);
   return running;
 }
@@ -519,6 +517,8 @@ async function stop(running, requireGraceful = true) {
     if (!running.exited) running.child.kill("SIGKILL");
     await running.closed;
     throw error;
+  } finally {
+    stopManagedStore(running.fixture.directory);
   }
 }
 
@@ -760,7 +760,7 @@ async function transportAndRotation(material) {
       check(await fingerprint(running.gateway) === material.identities[5].fingerprint, "Admin reload must publish the gateway identity");
     });
     await test("TLS preserves explicitly trusted client-address forwarding", async () => {
-      await replacePrivate(running.fixture.configPath, `${running.fixture.config}\n[network]\ntrusted_proxies = ["127.0.0.1/32"]\n`);
+      await replacePrivate(running.fixture.configPath, `${running.fixture.config.replace("configuration_revision = 1", "configuration_revision = 2")}\n[network]\ntrusted_proxies = ["127.0.0.1/32"]\n`);
       await reload(running, true);
       const requestId = randomUUID();
       const response = await request(running.public, "/v1/invoke/fake/echo", { method: "POST",
@@ -872,6 +872,7 @@ async function invalidStartups(material) {
       await prepare(value);
       const running = launch(value);
       const result = await bounded(running.closed, START_TIMEOUT, "Invalid TLS startup");
+      stopManagedStore(value.directory);
       check(result.code !== null && result.code !== 0, "Invalid TLS configuration must fail startup");
       check(!running.events.some((event) => event.event === "broker_listening"), "Invalid TLS configuration must not activate any listener");
       check(!running.log.includes("-----BEGIN PRIVATE KEY-----"), "Startup error must not expose private-key material");
@@ -885,6 +886,7 @@ async function invalidStartups(material) {
       value.args[value.args.indexOf("--gateway-listen") + 1] = `127.0.0.1:${occupied.address().port}`;
       const running = launch(value);
       const result = await bounded(running.closed, START_TIMEOUT, "Occupied-port startup");
+      stopManagedStore(value.directory);
       check(result.code !== null && result.code !== 0, "Occupied port must fail startup");
       check(!running.events.some((event) => event.event === "broker_listening"), "All binds must succeed before a listener is activated");
     } finally { await new Promise((done) => occupied.close(done)); }
@@ -936,6 +938,7 @@ async function cleanup() {
   for (const running of children) {
     try { await stop(running, false); } catch { /* stop already escalated and joined. */ }
   }
+  stopAllManagedStores();
   await upstream?.close();
   try {
     if (options?.output) {

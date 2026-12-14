@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -34,10 +34,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["default", "internal"]
 default_context = "default"

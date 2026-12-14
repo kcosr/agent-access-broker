@@ -28,10 +28,20 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = "/tmp/agent-access-broker-demo/state/managed-store.sqlite3"
+type = "postgresql"
+# Replace the example UUID with the one returned by store init or store import-sqlite.
+deployment_id = "f1360199-2eaa-4b21-8918-3ce4748932af"
+configuration_revision = 1
+key_set_revision = 1
 require_registered_principal_for_invocation = true
-auto_migrate = true
+
+[postgresql]
+host = "127.0.0.1"
+port = 5432
+database = "broker"
+user = "broker_service"
+tls = "verify"
+password_file = "/tmp/agent-access-broker-demo/state/database-password"
 
 [credential_encryption]
 active_key = "demo"

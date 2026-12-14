@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 // A real Broker imports the reference command,
@@ -48,10 +48,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [execution_context]
 allowed_values = ["internal"]
 default_context = "internal"

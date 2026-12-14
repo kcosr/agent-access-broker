@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, setLookupFailure, startBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -2070,11 +2070,8 @@ test("an identity store outage keeps the signed-in account and Retry reuses its 
   expect(Boolean(original)).toBe(true);
 
   // Fail the use record written by the real Broker on each token lookup.
-  const { DatabaseSync } = await import("node:sqlite");
-  const store = new DatabaseSync(path.join(tempDir, "managed-store.sqlite3"), { timeout: 5_000 });
+  setLookupFailure(tempDir, true);
   try {
-    store.exec(`CREATE TRIGGER fail_session_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
-                BEGIN SELECT RAISE(ABORT, 'synthetic lookup failure'); END;`);
     const change = page.waitForResponse(baseUrl + "/v1/auth/local/password/change");
     await page.getByRole("button", { name: "Update password", exact: true }).click();
     expect((await change).status()).toBe(503);
@@ -2088,8 +2085,7 @@ test("an identity store outage keeps the signed-in account and Retry reuses its 
     await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
     expect(await sessionCookie() === original).toBe(true);
   } finally {
-    store.exec("DROP TRIGGER IF EXISTS fail_session_lookup");
-    store.close();
+    setLookupFailure(tempDir, false);
   }
 
   const recovered = page.waitForResponse(baseUrl + "/v1/auth/session");
@@ -3172,11 +3168,8 @@ username_namespace = "managed_linux"
 context_mode = "fixed"
 execution_context = "default"
 
-[managed_store]
-type = "sqlite"
-path = ${tomlString(path.join(root, "managed-store.sqlite3"))}
+${managedSettings(root)}
 require_registered_principal_for_invocation = false
-auto_migrate = true
 
 [execution_context]
 allowed_values = ["default", "internal", "external"]
@@ -3448,7 +3441,7 @@ test("mixed group contexts and registry reload preserve a personal draft for exp
     const configPath = path.join(tempDir, "broker.toml");
     const config = await fs.readFile(configPath, "utf8");
     expect(config).toContain('allowed_values = ["default", "internal", "external"]');
-    await fs.writeFile(configPath, config.replace('allowed_values = ["default", "internal", "external"]', 'allowed_values = ["default", "internal", "external", "future"]'));
+    await fs.writeFile(configPath, config.replace("configuration_revision = 1", "configuration_revision = 2").replace('allowed_values = ["default", "internal", "external"]', 'allowed_values = ["default", "internal", "external", "future"]'));
     await browserManagementRequest(page, "/v1/admin/config/reload", { method: "POST" });
     await addGrant("future");
     await browserManagementRequest(page, `/v1/admin/groups/${readers}`, { method: "PATCH", body: { agentTokenIssuance: { mode: "read_only", allowedExecutionContexts: ["external", "future"] } } });

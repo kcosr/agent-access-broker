@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Populate a stopped, disposable managed-web demo with synthetic audit records.
 
-Requires Python 3 with SQLite >= 3.43 (contentless-delete FTS5), and lsof.
+Requires Python 3 with SQLite >= 3.43 (contentless-delete FTS5), lsof,
+and the running private PostgreSQL demo server with libpq.
 This does not invoke providers or change principals, grants, tokens, or credentials.
 Records explicitly identify themselves by the demo-showcase fixture marker.
 """
@@ -20,7 +21,10 @@ import subprocess
 import sys
 import uuid
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from local_postgresql import LocalPostgres
 
 MARKER = "demo-showcase"
 NAMESPACE = uuid.UUID("3a940c59-cc0d-4722-944c-0477c2485d53")
@@ -43,14 +47,15 @@ def demo_paths(directory):
     ):
         raise ValueError("Use a disposable /tmp/agent-access-broker-demo[-…] or /tmp/aab-demo-* directory")
     audit = directory / "state/audit.sqlite"
-    managed = directory / "state/managed-store.sqlite3"
-    for path in (audit, managed):
-        if path.is_symlink() or not path.is_file() or path.resolve().parent != directory / "state":
-            raise ValueError(f"Expected an existing, regular demo database: {path}")
+    managed = directory / "state/postgresql"
+    if audit.is_symlink() or not audit.is_file() or audit.resolve().parent != directory / "state":
+        raise ValueError(f"Expected an existing, regular demo audit database: {audit}")
+    if managed.is_symlink() or not managed.is_dir() or managed.resolve().parent != directory / "state":
+        raise ValueError("Expected a private demo PostgreSQL directory")
     return directory, audit, managed
 
 
-def require_stopped(directory, audit, managed):
+def require_stopped(directory, audit):
     pid_file = directory / "broker.pid"
     if pid_file.exists():
         pid = pid_file.read_text().strip()
@@ -64,9 +69,8 @@ def require_stopped(directory, audit, managed):
             raise ValueError(f"Demo broker PID {pid} is still running; stop it before seeding")
     executable = shutil.which("lsof")
     if not executable:
-        raise ValueError("lsof is required to verify that both demo databases are offline")
-    paths = [str(path) for base in (audit, managed)
-             for path in (base, Path(str(base) + "-wal"), Path(str(base) + "-shm"))
+        raise ValueError("lsof is required to verify that the demo audit database is offline")
+    paths = [str(path) for path in (audit, Path(str(audit) + "-wal"), Path(str(audit) + "-shm"))
              if path.exists()]
     result = subprocess.run([executable, "-t", "--", *paths], capture_output=True, text=True)
     if result.returncode not in (0, 1) or result.stdout.strip():
@@ -101,32 +105,45 @@ def validate_schema(connection):
 
 
 def demo_context(managed):
-    with read_only(managed) as connection:
-        principals = {row[0] for row in connection.execute("SELECT principal_id FROM principals")}
-        if not {"admin", ALICE, BOB, VIEWER}.issubset(principals):
-            raise ValueError("Run start-managed-web-demo.sh first: standard demo principals are missing")
-        groups = {principal: [] for principal in principals}
-        for principal, group in connection.execute("SELECT principal_id, group_id FROM principal_groups ORDER BY group_id"):
-            groups[principal].append(group)
-        generation = connection.execute("SELECT generation FROM policy_revisions WHERE id=1").fetchone()[0]
-        grants = {}
-        for grant, service, resources, version, mode in connection.execute(
-            "SELECT grant_id, service, resources_json, version, credential_mode FROM policy_grants WHERE status='active'"
-        ):
-            subjects = [r[0] for r in connection.execute(
-                "SELECT subject FROM policy_grant_subjects WHERE grant_id=? ORDER BY subject_order", (grant,))]
-            grants[service] = {"grantId": grant, "grantVersion": version,
-                               "policyGeneration": generation, "subject": subjects[0],
-                               "resources": json.loads(resources), "executionContexts": ["default"]}
-        if not {"jira", "confluence", "gitlab", "fake"}.issubset(grants):
-            raise ValueError("Standard demo service grants are missing")
-        tokens = {}
-        for principal, token, token_class, name in connection.execute(
-            "SELECT principal_id, token_id, token_class, name FROM broker_tokens "
-            "WHERE revoked_at IS NULL AND paused_at IS NULL ORDER BY created_at"
-        ):
-            if name == "demo-agent-token" or name == "local_password:browser-session":
-                tokens[(principal, "agent" if token_class == "agent_invoke" else "browser")] = token
+    # One read-only statement gives all metadata the same snapshot. Avoid
+    # selecting passwords, token hashes, credential ciphertext or secret keys.
+    [(snapshot,)] = LocalPostgres(managed).query("""
+        SELECT json_build_object(
+            'groups', (
+                SELECT json_object_agg(principal_id, ARRAY(
+                    SELECT group_id FROM main.principal_groups AS g
+                    WHERE g.principal_id=p.principal_id ORDER BY group_id
+                )) FROM main.principals AS p
+            ),
+            'generation', (SELECT generation FROM main.policy_revisions WHERE id=1),
+            'grants', ARRAY(
+                SELECT json_build_array(grant_id, service, resources_json::json, version, (
+                    SELECT subject FROM main.policy_grant_subjects AS s
+                    WHERE s.grant_id=g.grant_id ORDER BY subject_order LIMIT 1
+                )) FROM main.policy_grants AS g WHERE status='active' ORDER BY grant_order
+            ),
+            'tokens', ARRAY(
+                SELECT json_build_array(principal_id, token_id, token_class)
+                FROM main.broker_tokens WHERE revoked_at IS NULL AND paused_at IS NULL
+                    AND name IN ('demo-agent-token', 'local_password:browser-session')
+                ORDER BY created_at
+            )
+        )
+    """)
+    data = json.loads(snapshot)
+    groups = data["groups"] or {}
+    if not {"admin", ALICE, BOB, VIEWER}.issubset(groups):
+        raise ValueError("Run start-managed-web-demo.sh first. Standard demo principals are missing.")
+    generation = data["generation"]
+    grants = {}
+    for grant, service, resources, version, subject in data["grants"]:
+        grants[service] = {"grantId": grant, "grantVersion": version,
+                           "policyGeneration": generation, "subject": subject,
+                           "resources": resources, "executionContexts": ["default"]}
+    if not {"jira", "confluence", "gitlab", "fake"}.issubset(grants):
+        raise ValueError("Standard demo service grants are missing")
+    tokens = {(principal, "agent" if token_class == "agent_invoke" else "browser"): token
+              for principal, token, token_class in data["tokens"]}
     return {"groups": groups, "generation": generation, "grants": grants, "tokens": tokens}
 
 
@@ -345,13 +362,10 @@ def main():
     parser.add_argument("--now", help="UTC RFC3339 reference time (default: current UTC time)")
     args = parser.parse_args()
     directory, audit, managed = demo_paths(args.demo_dir)
-    # ExitStack retains the two writer locks through reads, backup, insertion,
-    # verification, and checkpoint; a concurrent restart cannot acquire them.
-    with ExitStack() as locks:
+    # Prevent a Broker restart from racing backup, insertion and checkpoint.
+    with nullcontext() if args.dry_run else writer_lock(audit):
         if not args.dry_run:
-            locks.enter_context(writer_lock(managed))
-            locks.enter_context(writer_lock(audit))
-            require_stopped(directory, audit, managed)
+            require_stopped(directory, audit)
         run(args, audit, managed)
 
 
@@ -391,5 +405,5 @@ def run(args, audit, managed):
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, sqlite3.Error, OSError) as error:
+    except (ValueError, RuntimeError, sqlite3.Error, OSError) as error:
         sys.exit(f"Audit showcase seeding failed: {error}")

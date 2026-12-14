@@ -121,7 +121,7 @@ configuration, the five-minute last-used interval with a refused write, and
 that no broker-token path accepts an access key, including planted matching
 hashes in live Broker/browser rows and in the static identity map
 (`runtime::access_keys::tests`). Key list tests traverse tied timestamps and
-empty filtered pages, and bound SQLite VM work against a large expired history.
+empty filtered pages, and check bounded work against a large expired history.
 Concurrent portal/administrator mints share the 100-live-key account cap,
 revocation releases a slot, and expired history does not consume it. They also cover a person's paused identity access, both
 reservation lists against service accounts, and refusal of the access-key
@@ -346,7 +346,7 @@ hash admission survives reload. CLI redirect tests
 use two origins for JSON, upload, and download requests. Gateway caching tests
 combine a real TLS upstream and two Broker tokens with an RFC-aware cache-storage
 fixture. Management tests assert no-store on each token issuance route and
-exercise a real SQLite failure without exposing its diagnostic in HTTP output.
+exercise a real managed-store failure without exposing its diagnostic in HTTP output.
 Snapshot tests confirm prepared operations may finish after revocation while
 fresh requests fail; delegated OAuth/private-resource fences retain separate
 coverage.
@@ -690,6 +690,21 @@ and npm 11.16.0; these pins record reproducible validation, not minimum supporte
 versions. Commands below run locally. An available configured
 [build service](../AGENTS.md#build-service) can wrap the Cargo commands instead.
 
+For managed-store tests, install PostgreSQL 16 or later with its server
+tools and OpenSSL. Run as an ordinary user with a writable temporary
+directory. You can set `AGENT_ACCESS_TEST_PG_BIN` to the directory containing
+`initdb`, `pg_ctl` and `postgres`. Each private fixture uses a loopback
+server with its own data and credentials. Leave installed services alone.
+
+The real-Broker portal specs, listener TLS smoke and local demo launchers
+use Python 3 and [the same PostgreSQL helper](../scripts/local_postgresql.py).
+It supports server tools on `PATH` or under `pg_config --bindir`. The portal
+lookup fault and demo audit seeder also need the `libpq` client library.
+Each new fixture creates its own trust root, TLS certificate, SCRAM password
+and deployment ID. The harness runs `store init` with the listener settings
+used by `serve`, then waits for `/v1/readyz`. Mocked API specs can still use
+their static asset servers. SQLite continues to store local audit records.
+
 Install the tested cargo-nextest version before running the Rust suite:
 
 ```bash
@@ -966,7 +981,9 @@ The prebuilt broker must include every server change the portal under test
 relies on; use a fresh build when a change touches both.
 
 Each real-Broker spec keeps its Broker state in a private `aab-*` directory
-under the OS temporary directory (`TMPDIR`). Teardown stops the Broker and the
+under the OS temporary directory (`TMPDIR`). Treat retained directories as
+sensitive because they include the private database and credential files.
+Teardown stops the Broker, the private PostgreSQL server and the
 spec's fixture servers, then deletes the directory if setup and the spec's tests
 passed. After a failure it keeps the directory, prints the path, and writes the
 Broker's output to its `broker.log` where the spec records that output. If the
@@ -1836,8 +1853,7 @@ databases and files:
   probe (`sqlite_support/lock_probe.rs`) re-runs the test binary to read SQLite's
   `-shm` dead-man-switch and database shared locks with `fcntl(F_GETLK)` from
   another process, proving that startup, reload admission beside a live
-  generation, and recovery's permission repair keep them; the same probe covers
-  managed-store startup and reload opens and `restrict_sqlite_files`. An online
+  generation, and recovery's permission repair keep them. An online
   backup from another process while the writer appends leaves the live database
   intact and every acknowledged record in a later backup. Fault
   injection (a test-only commit-failure hook and `max_page_count` for a full

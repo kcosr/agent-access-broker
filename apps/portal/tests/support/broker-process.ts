@@ -4,6 +4,9 @@
 // take it in between; only that failure is retried.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
+import { dirname } from "node:path";
+import { initializeManagedStore, stopManagedStore } from "../../../../scripts/postgresql-fixture.mjs";
+export { managedSettings, setLookupFailure } from "../../../../scripts/postgresql-fixture.mjs";
 import { createServer, type AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -16,6 +19,8 @@ export interface StartedBroker {
 
 export interface BrokerStart {
   binary: string;
+  /** The process-only unit fixture is a stand-in with no database. */
+  processOnly?: boolean;
   /** Writes the configuration of a Broker served at `baseUrl` on `port` and returns its path. */
   configure(port: number, baseUrl: string): Promise<string>;
   cwd: string;
@@ -68,7 +73,7 @@ export function failedWithAddressInUse(output: string): boolean {
 }
 
 /**
- * Starts the Broker on a fresh loopback port and waits until `/v1/healthz`
+ * Starts the Broker on a fresh loopback port and waits until `/v1/readyz`
  * answers. A Broker that exits first fails the start at once, unless its own
  * startup event shows that another process took the port; that startup is
  * retried on a new port, up to `attempts` startups in all. `timeoutMs`
@@ -97,12 +102,16 @@ async function startOnce(options: BrokerStart, port: number, deadline: number): 
   }
   const gatewayBaseUrl = gatewayPort === undefined ? undefined : `http://127.0.0.1:${gatewayPort}`;
   const config = await options.configure(port, baseUrl);
+  const listeners = ["--listen", `127.0.0.1:${port}`, ...(gatewayPort === undefined ? [] : ["--gateway-listen", `127.0.0.1:${gatewayPort}`])];
+  if (!options.processOnly) {
+    initializeManagedStore(options.binary, config, listeners, options.cwd, options.env ?? process.env);
+  }
   const output: string[] = [];
   const record = (text: string) => {
     output.push(text);
     options.onOutput?.(text);
   };
-  const child = spawn(options.binary, ["--config", config, "serve", "--listen", `127.0.0.1:${port}`, ...(gatewayPort === undefined ? [] : ["--gateway-listen", `127.0.0.1:${gatewayPort}`])], {
+  const child = spawn(options.binary, ["--config", config, "serve", ...listeners], {
     cwd: options.cwd,
     env: options.env ?? process.env
   });
@@ -131,7 +140,7 @@ async function startOnce(options: BrokerStart, port: number, deadline: number): 
       if (remaining <= 0) throw new Error(`broker did not become ready\n${output.join("")}`);
       const headers = options.readinessHeaders?.() ?? {};
       try {
-        const response = await fetch(`${baseUrl}/v1/healthz`, {
+        const response = await fetch(`${baseUrl}/v1/readyz`, {
           headers,
           signal: AbortSignal.any([ended.signal, AbortSignal.timeout(remaining)])
         });
@@ -144,6 +153,7 @@ async function startOnce(options: BrokerStart, port: number, deadline: number): 
     }
   } catch (error) {
     await stopBroker(child);
+    stopManagedStore(dirname(config));
     throw error;
   }
 }

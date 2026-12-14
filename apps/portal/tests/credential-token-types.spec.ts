@@ -12,7 +12,7 @@ import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
-import { startBroker } from "./support/broker-process";
+import { managedSettings, startBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 test.use({ actionTimeout: 15_000 });
@@ -50,10 +50,7 @@ name = "broker"
 type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
-[managed_store]
-type = "sqlite"
-path = ${quoted("store.sqlite")}
-auto_migrate = true
+${managedSettings(root)}
 [credential_encryption]
 active_key = "k1"
 [[credential_encryption.keys]]

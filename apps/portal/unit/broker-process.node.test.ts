@@ -96,6 +96,7 @@ async function start(plan: string, { attempts, timeoutMs = 10_000, readinessHead
   const ports: number[] = [];
   const error = await startBroker({
     binary,
+    processOnly: true,
     configure: async (port, baseUrl) => {
       expect(baseUrl).toBe(`http://127.0.0.1:${port}`);
       ports.push(port);
