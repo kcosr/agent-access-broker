@@ -3,10 +3,14 @@
 use super::Class;
 
 pub(super) fn begin(class: Class) -> String {
-    let mode = match class {
-        Class::Snapshot | Class::Integrity | Class::Export => "REPEATABLE READ READ ONLY",
-        Class::Read | Class::ControlRead => "READ COMMITTED READ ONLY",
-        _ => "READ COMMITTED READ WRITE",
+    let isolation = match class {
+        Class::Snapshot | Class::Integrity | Class::Export => "REPEATABLE READ",
+        _ => "READ COMMITTED",
+    };
+    let access = if class.read_only() {
+        "READ ONLY"
+    } else {
+        "READ WRITE"
     };
     let (statement, idle) = match class {
         Class::Offline => (60, 60),
@@ -30,7 +34,7 @@ pub(super) fn begin(class: Class) -> String {
         | Class::Offer => "",
     };
     format!(
-        "BEGIN ISOLATION LEVEL {mode};
+        "BEGIN ISOLATION LEVEL {isolation} {access};
         SET LOCAL search_path=pg_catalog,main,pg_temp;
         SET LOCAL standard_conforming_strings='on';
         SET LOCAL lock_timeout='1s';

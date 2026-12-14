@@ -496,6 +496,45 @@ async fn timeout_before_submit_evicts_locally_but_server_lock_lasts_to_idle_time
 }
 
 #[tokio::test]
+async fn a_lost_read_only_commit_is_unavailable_and_a_new_read_can_recover() {
+    let (db, _) = fixture().await;
+    for class in [
+        Class::Read,
+        Class::ControlRead,
+        Class::Snapshot,
+        Class::Integrity,
+        Class::Export,
+    ] {
+        let route = Relay::build(db.config(), class).await;
+        let driver = &route.driver;
+        let tx = driver.begin_until(class, deadline(1000)).await.unwrap();
+        let row = tx
+            .query_typed_one("SELECT current_setting('transaction_read_only')", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, &str>(0), "on");
+        let epoch = driver.pool_epoch();
+        let witness = tx.commit_witness();
+        // Lose the whole reply on the material scan. Exercise transport
+        // failure at the same boundary on the other read-only lanes.
+        if class == Class::Integrity {
+            route.lose_commit_reply();
+        } else {
+            route.cut(DAMAGED_TLS);
+        }
+        let error = tx.commit().await.unwrap_err();
+        route.observed().await;
+        assert!(witness.possibly_sent());
+        assert_eq!(error.outcome(), Outcome::Unavailable);
+        assert_ne!(driver.pool_epoch(), epoch);
+        assert_eq!(driver.pools.size(class), 0);
+        let replacement = driver.begin(class).await.unwrap();
+        assert_eq!(super::count(&replacement).await, 0);
+        replacement.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
     let (db, observer) = fixture().await;
     let route = crate::postgresql::driver::FaultRelay::new(&db).await;

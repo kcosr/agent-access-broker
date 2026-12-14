@@ -105,6 +105,16 @@ impl DriverError {
         Self::new(Outcome::Replaced, Fault::Authority)
     }
 
+    /// A lost COMMIT reply on a read-only transaction loses the result,
+    /// but cannot leave a durable mutation in doubt. Retain the original
+    /// fault and SQLSTATE for connection invalidation and diagnostics.
+    pub(super) fn read_only_commit(mut self) -> Self {
+        if self.outcome == Outcome::Unknown {
+            self.outcome = Outcome::Unavailable;
+        }
+        self
+    }
+
     pub(crate) fn not_applied() -> Self {
         Self::new(Outcome::NotApplied, Fault::Sealed)
     }

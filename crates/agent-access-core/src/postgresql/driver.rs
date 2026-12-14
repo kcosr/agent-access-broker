@@ -77,6 +77,13 @@ impl Class {
         })
     }
 
+    fn read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Read | Self::ControlRead | Self::Snapshot | Self::Integrity | Self::Export
+        )
+    }
+
     fn needs_permit(self) -> bool {
         matches!(self, Self::Exclusive | Self::Usage)
     }

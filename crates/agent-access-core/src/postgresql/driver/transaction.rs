@@ -396,7 +396,12 @@ impl Transaction {
     }
 
     pub(crate) async fn commit_if(self, permitted: impl FnOnce() -> bool) -> Result<()> {
-        self.command(Action::Commit, FINISH, permitted).await
+        let result = self.command(Action::Commit, FINISH, permitted).await;
+        if self.class.read_only() {
+            result.map_err(DriverError::read_only_commit)
+        } else {
+            result
+        }
     }
 }
 
