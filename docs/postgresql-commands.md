@@ -1,0 +1,364 @@
+# PostgreSQL setup and store commands
+
+Use a dedicated PostgreSQL database for managed access. Every Broker for a
+deployment uses the same writable endpoint and deployment UUID. A static
+installation can omit both `[managed_store]` and `[postgresql]`. Keep the
+[audit database](database.md#audit-database) and upload spool private to
+each host.
+
+| Task | Command under `agent-access-broker store` | May a Broker be serving? |
+| --- | --- | --- |
+| Create an empty deployment | `init` | No |
+| Check a SQLite backup without contacting PostgreSQL | `verify --source FILE` | Yes, using an independent copy |
+| Transfer a stopped SQLite backup | `import-sqlite --source FILE` | No |
+| Check schema, retained material and approval | `verify` | Yes |
+| Inspect proposed settings or a staged build | `verify --candidate --report FILE` | Yes |
+| Apply supported schema changes | `migrate` | No |
+| Approve a restart-only change | `approve --expected-approval FILE` | No |
+| Abandon OAuth returns after an emergency key retirement | `abandon-oauth-returns` | No |
+| Prepare an exact build admission or retirement | `plan-release` | Yes, an active owner applies it separately |
+
+For a stopped operation, stop all instances and inhibit automatic starts
+and restarts first. Include scheduled jobs, standby services and replacement
+Pods. Keep them stopped until verification succeeds. The database guard
+prevents conflicting operations and rejects a live lease during an offline
+approval or migration. It cannot disable external supervisors.
+
+## Prepare the endpoint
+
+Use PostgreSQL 16 or later with UTF-8 server and client encodings. Provide
+a non-superuser owner for provisioning. This role needs permission to create
+the `main` schema or must own an empty `main` schema where nobody else can
+create objects. Initialization revokes public access to the managed objects.
+Grant the service role `USAGE` on `main`, `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` on its tables, `USAGE` and `SELECT` on its sequences and `EXECUTE`
+on its functions. Reserve `CREATE` for the owner. Rehearse with the exact
+service credentials and permissions before cutover.
+
+Route every transaction to the same authoritative writable database,
+including reads. If a pooler terminates TLS, Broker verifies that endpoint.
+Configure the pooler's onward TLS and authentication independently. Bound
+its queues and reserve capacity for ownership control. Configure finite
+role or database defaults for `statement_timeout`, `lock_timeout` and
+`idle_in_transaction_session_timeout`. They cover work before transaction
+settings apply and an aborted transaction that has lost its local settings.
+Check effective values on the actual route, including an import rehearsal.
+A local client timeout cannot immediately release a remote backend's locks.
+
+Add these sections to the complete Broker configuration. The
+[production sample](../agent-access-broker.production.sample.toml) includes
+the other required settings, including `[credential_encryption]`.
+
+```toml
+[managed_store]
+type = "postgresql"
+configuration_revision = 1
+key_set_revision = 1
+# Set deployment_id to the printed UUID after init or import-sqlite.
+
+[postgresql]
+host = "db.example.test"
+port = 5432
+database = "broker"
+user = "broker_service"
+tls = "verify"
+ca_file = "/run/broker/database/ca.pem"
+password_file = "/run/broker/database/password"
+```
+
+Specify one hostname or IP address and separate database and user names.
+The port defaults to 5432. Broker rejects connection strings, inline
+passwords, startup options and the old managed SQLite path and migration
+switch. Preserve your existing `require_registered_principal_for_invocation`
+policy.
+
+- `verify` is the default and is mandatory in production. Broker requires a
+  trusted server certificate for the configured host. Omit `ca_file` to
+  use platform roots.
+- To send a client certificate, configure both `client_cert_file` and
+  `client_key_file` in PEM format. Supply the certificate chain leaf first.
+  The server's authentication rule determines whether it checks the
+  certificate, a password or both. Check the role mapping with that rule.
+- Use `password_file` when password authentication is needed. Broker
+  removes one final LF or CRLF and preserves spaces. It rereads credentials
+  and trust files for every physical connection. During rotation, check a
+  new connection with `store verify` under the service identity.
+- Limit password files to 64 KiB including any line ending. At least one
+  password byte must remain. PEM private keys may be at most 1 MiB. The CA
+  and client certificate files may each be at most 4 MiB. On Unix, use
+  regular, single-link files owned by the service user with mode `0400` or
+  `0600` for the password and private key. Broker rejects symlinks for those
+  files. Stage mounted secrets as protected files if the volume uses links.
+- **Use `on` or `off` only in an isolated non-production environment.**
+  `on` encrypts traffic without authenticating the server. `off` disables
+  TLS. A server can request a plaintext password. With `off` that password
+  travels unencrypted. Neither mode accepts a CA file, and `off` rejects
+  client identities.
+
+Use the same executable, enabled modules, command artifacts, portal,
+trust settings, proxy environment and shared key set as the intended
+service. Supply the same listener flags **before the store subcommand**.
+For instance, a service with the additional plaintext gateway listener
+uses the following verification command.
+
+```sh
+export AGENT_ACCESS_BROKER_CONFIG=/etc/agent-access/broker.toml
+agent-access-broker store --gateway-listen 127.0.0.1:8788 verify
+```
+
+Also match public and gateway TLS flags, `--local-socket` and
+`--max-http-body-hard-cap-bytes` when used. Store commands measure the
+listener modes without binding ports or validating listener certificate
+files. Test those files during service startup. The remaining examples
+assume default listener settings.
+
+## Initialize an empty deployment
+
+For a fresh installation, omit `deployment_id` or provide a new, nonzero
+UUID. Run the following command once with the provisioning role.
+
+```sh
+agent-access-broker store init
+```
+
+The command prints the requested `deployment_id` before changing the
+database so you can investigate an interrupted operation. Save that line
+under `[managed_store]` on every host and check the exit status. The line
+alone does not confirm a commit. Rehearsals and independent deployments
+need different IDs. Never copy a sample ID into a live deployment.
+
+Switch to the intended service credentials and
+[verify the deployment](#verify-a-deployment). An empty database remains
+unusable until explicit initialization or a complete import.
+
+## Import a stopped SQLite copy
+
+This is a one-way transfer of managed data. Leave local audit history in
+place. **Choose import instead of initializing the target first.**
+
+Rehearse several days before the outage. Run a source check on a standalone
+copy, then complete a full import and verification in an isolated database
+that will never serve requests. Match the intended PostgreSQL version,
+settings and role permissions. Source checks alone cannot predict every
+target constraint, such as the maximum size of an index entry. Repeat the
+procedure with a fresh backup and a separate empty target at cutover.
+
+1. Confirm the source has the complete SQLite ledger through
+   `046_microsoft_membership_lifetime`. Finish any earlier upgrades with
+   the corresponding SQLite release. Collect the original Broker token
+   hash key and every key needed to read retained material. Preserve key
+   IDs, secret references and shared security settings.
+2. Make a consistent standalone SQLite backup. For early rehearsal, use
+   SQLite's backup mechanism on a separate destination. For final cutover
+   first stop every source writer. Never take only the main file from
+   a running WAL database. Use a private directory with mode `0700`.
+   Supply a closed, checkpointed, regular, single-link file owned by the
+   effective user with mode `0600` or `0400` on Unix. Symlinks and any
+   `-wal`, `-shm` or `-journal` sidecar prevent import. Never discard
+   sidecars to satisfy this check. Make a new consistent standalone backup.
+3. Run the source check with the new Broker configuration and the original
+   credential keys. It loads the typed configuration and keys and does not
+   connect to the target. The optional report contains sensitive row counts
+   and per-table fingerprints. Use a new filename in a protected directory.
+
+   ```sh
+   agent-access-broker store verify --source /private/copy.sqlite \
+     --report /private/source.json
+   ```
+
+4. Resolve every reported blocker on the source installation and make a
+   new consistent backup. Invalid text, literal NUL in text, inconsistent
+   records, missing keys and unsupported schemas stop the transfer.
+   Historical text such as `rights.reason` or `principals.external_subject`
+   can contain a NUL byte. Inspect sensitive values only on the protected
+   source. Broker does not repair the backup or discard incompatible values.
+5. With starts still inhibited, import the final stopped copy into a fresh
+   target. Provide a new deployment UUID or omit it for this step.
+
+   ```sh
+   agent-access-broker store import-sqlite --source /private/copy.sqlite \
+     --report /private/copied.json
+   ```
+
+6. Retain the deployment ID, set it on all hosts and check the exit status.
+   Compare the reports' `tables` and `counters` for the same final copy.
+   The target report also contains the completed schema and operation ID.
+   Verify the installation with the service identity before starting it.
+
+If PostgreSQL rejects a page of rows, the error identifies the table and the
+inclusive range of rows in full primary-key order. The range locates the
+page in the exact backup used for that run. It does not identify a single
+bad row. Keep the backup unchanged for diagnosis.
+
+If import fails, preserve the source and target for investigation. A partial
+copy is ineligible for service. Never run `init` or `migrate` to complete
+it. After a lost reply, verify the intended target before deciding what
+happened. Use a separate empty target for a fresh import. After PostgreSQL
+accepts changes, returning to an earlier SQLite copy can revive revoked
+access. See [backup and recovery](database.md#backup-and-recovery).
+
+## Verify a deployment
+
+```sh
+agent-access-broker config validate
+agent-access-broker store verify
+```
+
+Configuration validation is offline. Target verification checks the named
+deployment, schema and recorded migration, retained encrypted material and
+the exact local settings and build against approval. It runs without claiming
+the serving lease, starting workers or publishing configuration. Each
+verification is a point-in-time check. Use the actual service readiness
+probe to determine whether to route requests.
+
+`store verify --report FILE` writes a protected comparison. The `expected`
+object captures the complete existing approval. The `candidate` object
+captures the locally measured target. A normal verification rejects an
+unapproved target. Add `--candidate` with `--report` for an explicit staging
+check. In that mode a successful check with `candidate admitted = false`
+allows review only. It never makes the candidate eligible to serve.
+
+Reports and requests use new files up to 4 MiB and never overwrite
+existing paths. Keep them in operator-controlled directories. On Unix
+the user reading an approval must own the regular file. Use mode `0600`
+or `0400`, with a single link and no symlink. Store output and protected
+reports are for local administration. Keep them out of client responses
+and telemetry.
+
+## Migrate or approve a stopped installation
+
+Back up the [database and required keys](database.md#backup-and-recovery).
+Stop all processes and disable restarts for the change. Apply only a
+supported schema progression.
+
+```sh
+agent-access-broker store migrate
+```
+
+The first PostgreSQL baseline has no earlier PostgreSQL migration path.
+This command verifies the existing baseline and refuses an uninitialized,
+unrecognized, incomplete, active or pending deployment.
+
+For a restart-only settings change, use exactly the next
+`configuration_revision`. Keep `key_set_revision` monotonic and increment
+it for shared secret changes. Stage the new configuration, key set and
+executable on every host. Run the following commands with the proposed
+target settings.
+
+```sh
+agent-access-broker store verify --candidate --report /private/change.json
+agent-access-broker store approve --expected-approval /private/change.json
+agent-access-broker store verify
+```
+
+Review the measured predecessor and target before approval. The approval
+command remeasures the actual candidate and checks the exact predecessor
+under the database guard. A stale report or changed candidate fails. An
+offline change admits only that target build. Confirm every host before
+enabling starts. If the outcome is uncertain, inspect the current state
+before generating a new plan.
+
+## Abandon OAuth returns in an emergency
+
+Ordinary key rotation preserves the [late OAuth returns](database.md#delegated-oauth-state).
+Keep old keys loaded until all references have been rewrapped or settled.
+Use the following command only if a retired key makes outstanding returns
+untrustworthy. The operation permanently discards matching permits and
+returns. A provider may still have a valid token. Arrange provider-side
+review and revocation for affected accounts.
+
+1. Approve and activate the replacement key with the retired key still in
+   the ring. Rewrap retained material. Complete reconciliation and verify
+   the approved configuration.
+2. Stop all Brokers, inhibit restarts and back up the deployment and key
+   material under the incident recovery procedure.
+3. Identify the retained **inactive** key by its configured ID. Review the
+   loss of revocation evidence before confirming.
+
+   ```sh
+   agent-access-broker store abandon-oauth-returns \
+     --retired-key-id old-key --confirm-abandonment
+   agent-access-broker store verify
+   ```
+
+4. Record the returned count of discarded permits. Affected refreshes
+   remain uncertain. The count says nothing about provider revocation.
+   Check all remaining key references before approving any key removal.
+   If the outcome is unknown, inspect the deployment before proceeding.
+
+## Roll out a compatible patch
+
+Use this procedure only for a specific pair tested in **both** directions
+with the same storage, security semantics, settings and key set. Freeze
+shared configuration changes until the rollout finishes. Use a stopped
+upgrade for incompatible changes.
+
+1. Configure the serving process with a fixed private request path such as
+   `serve --release-approval /private/release.json` before the rollout.
+   Keep the path absent during ordinary operation. Only an explicit process
+   reload on the active owner applies a request. Starting a process,
+   changing files or observing a candidate cannot approve a build.
+2. Use the exact staged patch executable to measure and prepare admission.
+
+   ```sh
+   /staged/agent-access-broker store verify --candidate --report /private/patch.json
+   /staged/agent-access-broker store plan-release \
+     --expected-approval /private/patch.json \
+     --action admit-bidirectional-patch-v1 --output /private/release.json
+   ```
+
+3. If staging elsewhere, securely install the complete request file at
+   the active host's fixed path. On Unix, signal that process with
+   `SIGUSR2`. When the file is present, the signal handles only the release
+   request. It neither reloads settings nor deletes the file. Invalid or
+   stale input rejects the request. Check the admission revision and both
+   exact builds with a fresh protected report. Remove the delivered file
+   after confirmation so subsequent reloads resume normal processing.
+4. Upgrade the standby, verify its eligibility and stop the former owner
+   normally. Wait for the upgraded process to become ready. Upgrade the
+   remaining host. Both approved images remain eligible during this window.
+5. With the retained build active and verified on every host, prepare a
+   fresh retirement request using that build.
+
+   ```sh
+   agent-access-broker store verify --report /private/mixed.json
+   agent-access-broker store plan-release \
+     --expected-approval /private/mixed.json \
+     --action retire-other-build --output /private/release.json
+   ```
+
+6. Deliver and signal the active owner as above. Verify the new admission
+   revision, the single retained build and every host's eligibility.
+   Remove the delivered file after confirmation. A missing reply calls for
+   a fresh inspection before any further change.
+
+## Readiness and recovery
+
+See [managed Broker availability](availability.md) for deployment,
+warm standby routing, planned handoff and recovery exercises.
+
+Route business traffic to a process returning HTTP 200 from `/v1/readyz`.
+A standby can return 200 from `/v1/healthz` while returning 503 from
+readiness. Keep the standby running. A clean stop can release ownership
+early. After a crash, an eligible standby can claim an expired lease once
+the database is reachable and any conflicting locks have cleared. No
+application quorum or site inventory is required.
+
+Use the authenticated `GET /v1/admin/config/status` response to check
+the serving owner. Its `result.ownership` object reports `role` as
+`serving`, the lease `generation`, `approvedConfigurationRevision`,
+`appliedConfigurationRevision`, `keySetRevision`, `admissionRevision`,
+`lastRenewalAgeMs` and `reconciliation`. A serving owner reports completed
+reconciliation. Static deployments return `null` for ownership. A parked
+standby has no serving status. Check its readiness and use `store verify`
+to check admission.
+
+During a database endpoint switch an interrupted request can fail. Later
+operations use replacement connections to the same endpoint. Confirm a
+write's outcome before repeating it, particularly for token issuance,
+rotation and credential changes. An apparent disconnection cannot establish
+whether the server applied a commit.
+
+Store commands use exit code 0 for success, 1 for operational or verification
+failure, 2 for usage errors and 3 for invalid Broker configuration. Keep
+starts inhibited when a stopped change returns an uncertain outcome.

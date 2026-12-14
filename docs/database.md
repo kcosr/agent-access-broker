@@ -1,17 +1,14 @@
 # Managed Store Database, Encryption, and Audit Database
 
-This document describes the SQLite managed store used for broker-issued tokens,
-managed principals, account roles, self-service rights, encrypted credentials,
-identity tokens, OAuth state, private resource attributes, and imported-service slots,
-and the separate SQLite audit database. It is a reference for operators,
-security reviewers, and contributors who need to understand what durable state
-the broker owns.
+Broker stores managed principals, policies, tokens, OAuth state, imported
+services and encrypted credentials in a dedicated PostgreSQL database.
+[Provision or import a deployment](postgresql-commands.md) before enabling
+the managed store. Installations that use only static configuration can omit
+the managed store.
 
-The managed store is separate from the audit store, static `env:`/`file:`
-credential references, and provider APIs. Managed secret material is encrypted
-and stored in SQLite. When `[audit]` uses
-`type = "sqlite"`, audit records live in a separate SQLite database described
-in [Audit database](#audit-database).
+Each host keeps its own audit history in a local SQLite database or JSON Lines
+files. See [Audit database](#audit-database). Importing managed data leaves
+audit history in place.
 
 ## Runtime Boundaries
 
@@ -21,7 +18,7 @@ flowchart LR
     User[User principal] --> UserAPI[Self-service API]
     Agent[Agent runtime] --> InvokeAPI[Invoke API]
 
-    AdminAPI --> Store[(SQLite managed store)]
+    AdminAPI --> Store[(PostgreSQL managed store)]
     UserAPI --> Store
     InvokeAPI --> Store
 
@@ -35,110 +32,42 @@ flowchart LR
     InvokeAPI --> Audit
 ```
 
-The managed store is operational state. It answers questions such as:
-
-- Is this principal active?
-- Does this broker token admit this request class?
-- Has this principal been granted a right to manage this credential?
-- Which encrypted credential should be selected for this principal and the
-  service's credential connection?
-
-It does not replace provider-side authorization or the audit log. In
-`policy.authority = "managed"` mode, it is the source of truth for broker service
-policy grants; in `policy.authority = "toml"` mode, service policy grants remain
-in broker TOML. It also does not give agents direct access to Jira, Confluence,
-GitLab REST, or Git HTTP credentials. The agent receives only
-broker responses.
+Broker checks a principal's status, token class, policy and credential
+eligibility before invoking a service. With `policy.authority = "managed"`,
+Broker reads policy grants from PostgreSQL. With `policy.authority = "toml"`,
+it reads them from the configuration. Provider-side authorization still
+applies. Agents receive Broker responses and have no direct access to the
+provider credentials stored here.
 
 ## Schema Model
 
-The schema catalog starts at `014_resource_policy_baseline` and applies
-`015_identity_tokens`, `016_cloudbees_ci_job_namespace`,
-`017_remove_shell_approval`, `018_oauth_foundation`,
-`019_registered_resource_types`, `020_resource_attributes`,
-`021_local_password_failures`, `022_principal_service_limits`, and
-`023_imported_services`, `024_oauth_discovery_revision`, and
-`025_principal_access`, `026_trusted_user_identity`,
-`027_command_imports`, `028_oauth_revocations`,
-`029_identity_access_path_controls`, `030_group_auto_enrollment`,
-`031_oidc_membership_renewal`, `032_imported_source_documents`,
-`033_agent_token_issuance`, `034_agent_token_issuance_contexts`,
-`035_imported_gateway_routes`, `036_microsoft_enrollments`, and
-`037_application_access`, `038_confluence_content_resources`,
-`039_resource_browser_urls`, `040_access_keys`,
-`041_application_access_keys`, `042_application_grants`,
-`043_application_client_ids`, `044_access_key_snapshots`,
-`045_microsoft_directory`, then `046_microsoft_membership_lifetime` in order. The
-`schema_migrations` ledger records each identifier,
-immutable SQL checksum, and application timestamp. `schemaChecksum` hashes the
-ordered catalog checksums.
+The PostgreSQL baseline is `001_managed_postgresql`. The schema lives in
+`main`. Its [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
+[triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql)
+and control tables share a checksummed ledger. Each completed change has a
+unique operation ID, a catalog fingerprint and a database timestamp. A
+missing or incomplete ledger prevents serving.
 
-Migration `038_confluence_content_resources` adds the stored `subtree` selector
-kind. It preserves resource rows, memberships and private attribute ciphertext
-without changing policy revision. Registered types still enforce which selector
-kinds are valid. Older binaries reject the advanced ledger; rollback requires
-a matched pre-migration backup. See [content access](confluence-content-access.md#upgrade-and-qualification).
+[Import](postgresql-commands.md#import-a-stopped-sqlite-copy) reads only a
+complete managed SQLite backup through `046_microsoft_membership_lifetime`.
+The source's migration history remains with the backup. A successful copy
+establishes the PostgreSQL baseline with its own history. Upgrade an older
+SQLite installation with its matching release before taking the final copy.
 
-Migration `039_resource_browser_urls` adds nullable `resources.browser_url`
-navigation metadata without changing existing selectors, membership or policy
-revision. Existing rows have no saved URL. Browser links are ordinary resource
-metadata, preserved in catalog export, with the same optimistic version check
-as other resource edits. Their values are excluded from audit snapshots.
+The 54 business tables preserve existing IDs, counters, timestamps, key
+identifiers and encrypted material. Binary data uses `bytea`, including the
+eight-byte unsigned snapshot generation. Integer flags retain their 0/1
+constraints. Text has bytewise `C` collation. Business timestamps retain
+the original offset and fractional digits, including nanoseconds in
+rotating-grant retry state. Control deadlines use the database clock.
+Broker imports the high-water marks for browser authorization requests
+and OIDC flows so a deleted sequence value is never reused.
 
-Migration `040_access_keys` adds the `account_usernames`, `access_keys`,
-`access_key_type_links`, `principal_access_key_types` and
-`group_access_key_types` tables and the column
-`principals.account_username_mode`. It gives every existing service account its
-username, names no person, gives no account or group any access key
-access, and changes no other row. See
-[Access keys and usernames](#access-keys-and-usernames). Older
-binaries reject the advanced ledger; rollback requires a matched
-pre-migration backup.
-
-Migration `041_application_access_keys` adds the nullable immutable
-`access_keys.application_access_id` link and `broker_tools_fingerprint`.
-Existing key rows keep NULL values for both. The link has no foreign key so
-ended keys survive removal of their access. The fingerprint is nullable,
-unique and allowed only for `application` origin; mint stores it only for a
-Broker-tools key. No raw key is stored. Older binaries reject the advanced
-ledger; rollback requires the matching pre-migration database and binary.
-
-Migration `042_application_grants` moves each connected access's refresh-token
-hash to a non-rotating grant and links its existing Broker tokens and
-application keys to that grant. It preserves access settings, credential
-state and open authorizations. It also creates
-`application_grant_retired_tokens` for the rotation retry window. See
-[application access storage](#application-access) and the
-[upgrade and rollback procedure](operator-guide.md#upgrade-and-rollback).
-
-Migration `043_application_client_ids` renames the grant's client binding
-column to `client_id` and removes four unused columns from the application
-grants, codes and pending requests. Existing client bindings, refresh
-state, codes and requests are preserved. Older binaries reject the newer
-ledger. See [upgrade and rollback](operator-guide.md#upgrade-and-rollback).
-
-Migration `044_access_key_snapshots` records an immutable SHA-256 cache fingerprint at portal and administrator issuance, and initializes the durable export stream and generation. Existing rows retain their ordinary lookup HMAC and a NULL export fingerprint. Application forwarded identity uses its existing separate field. A qualifying legacy row needs reissuance or retirement before its scope can be exported completely. See [access-key resolution snapshots](http-api.md#access-key-resolution-snapshots).
-
-Migration `045_microsoft_directory` preserves existing mappings and membership evidence.
-Existing evidence defaults to `groups_received = 1`. The directory fields begin
-inactive. Each verified attachment samples the Microsoft login method’s creation time
-under the mutation lock. Reactivating a disabled method records a new creation time
-so a previously started refresh cannot overwrite its evidence. Prior username releases have no recorded name and produce no notice.
-
-Migration `046_microsoft_membership_lifetime` makes the provider's
-`external_membership_ttl_s` and both membership tables' `valid_until`
-nullable. It preserves every existing observation and deadline. The new
-nullable `principal_login_methods.microsoft_observation_iat` starts at the
-existing renewal watermark or the legacy evidence time as a lower bound. A null
-provider lifetime selects `"never"`. Check source, `groups_received` and
-`transition_until` before interpreting an absent deadline. Rollback
-requires the [matched backup](operator-guide.md#upgrade-and-rollback).
-
-A new empty database can be initialized, and the supported resource-policy
-baseline can be upgraded with `auto_migrate`. Databases predating that baseline
-or with incompatible schemas are rejected without conversion or modification.
-Before applying pending migrations, review [CHANGELOG.md](../CHANGELOG.md) for
-schema-change effects and follow the [upgrade runbook](operator-guide.md#upgrade-and-rollback).
+Resource selectors and live imported-action sources have digest indexes
+to accommodate long values. Broker checks the complete text on a match.
+A digest collision is an integrity failure. Existing rows without a cache
+fingerprint keep their lookup HMAC. Reissue or retire a qualifying legacy
+key before exporting its complete [resolution snapshot](http-api.md#access-key-resolution-snapshots).
 
 ```mermaid
 erDiagram
@@ -190,7 +119,13 @@ erDiagram
 
 | Table | Purpose | Important fields |
 | --- | --- | --- |
-| `schema_migrations` | Append-only catalog migration ledger. | `version`, per-migration `checksum`, `applied_at` |
+| `schema_migrations` | Completed PostgreSQL schema changes. | `version`, `checksum`, `catalog_digest`, `operation_id`, `applied_at` |
+| `deployment_approval` | One approved deployment and its exact eligible builds. | `deployment_id`, `configuration_revision`, `key_set_revision`, `settings_digest`, `admission_revision`, `allowed_builds`, `pending` |
+| `broker_ownership` | Single serving owner and database lease. | `holder_id`, `generation`, `lease_until`, `holder_node_id`, `preferred_holder_id`, `prefer_until` |
+| `broker_route_offer` | Optional, short-lived indication of another eligible route. | Deployment and approval revisions, holder and candidate IDs, observed time |
+| `broker_mutation` | Latest exclusive business mutation receipt. | `holder_id`, `generation`, `operation_id` |
+| `oauth_refresh_permits` | Scoped permission for a refresh result, including late results. | `attempt_id`, `family_id`, `capability_hash`, `attempt_until`, `accept_until` |
+| `oauth_refresh_results` | One encrypted result for an authorized attempt. | `attempt_id`, `key_id`, `nonce`, `ciphertext`, `received_at` |
 | `principals` | Managed identities that can own tokens, rights, and credentials. `kind = service_account` is noninteractive and agent-token-only. | `principal_id`, `kind`, `role`, `self_service_enabled`, `agent_token_issuance`, `status`, `display_name`, `email`, `external_subject`, `microsoft_group_enrollment_processed`, `account_username_mode`, timestamps |
 | `principal_agent_token_issuance_contexts` | Explicit issuance contexts paired with the principal's mode; cascades on principal deletion. | `principal_id`, `execution_context` (composite primary key) |
 | `group_agent_token_issuance_contexts` | Explicit issuance contexts paired with the group's mode; cascades on group deletion. | `group_id`, `execution_context` (composite primary key) |
@@ -286,9 +221,9 @@ uniqueness also prevents duplicate all entries. Resource-group membership uses
 `include` or `exclude`; groups have neither nesting nor enabled state.
 
 Grant `resources_json` and token `scopes_json` store strict reference selections.
-The store validates references under the same SQLite transaction/connection lock
-as mutations. Used by combines these JSON references with group membership;
-there is no cascade deletion of policy or live token references.
+The writer checks references and applies the mutation in the same exclusive
+transaction. The “Used by” view combines JSON references with group membership.
+Deleting a resource never silently removes policy or live token references.
 
 Resource, group, and grant writes increment the shared policy generation and
 validate the entire candidate graph before publication. Startup/reload reads the
@@ -298,35 +233,33 @@ outside that snapshot.
 
 ## Store Admission
 
-The broker opens the SQLite database with:
+Use a writable PostgreSQL 16 or later endpoint and a UTF-8 database.
+The [store commands](postgresql-commands.md) perform offline provisioning,
+verification, import, approval and migration. Neither startup nor reload
+creates or upgrades the managed schema. The public store location consists
+of the backend type and deployment UUID. Keep endpoint details, key files
+and private verification reports with the operators.
 
-- foreign keys enabled;
-- a five-second busy timeout;
-- WAL journaling.
+A candidate verifies the current deployment, settings and build before
+claiming ownership. Each process generates a new holder UUID. An eligible
+candidate can claim a free or expired lease under the exclusive transaction
+guard. The database advances the generation for each claim. Both identifiers
+must match before a writer can change managed authority.
 
-Around the open, startup and reload restrict the database and any `-wal`/`-shm`
-sidecars to owner read/write (`0600`) regular files with a single hard link,
-without following symlinks. They inspect and change the files by path and never
-open them: on Unix, closing any descriptor for a file releases every POSIX lock
-the process holds on it, including the SQLite locks of connections that stay
-open (a reload runs while the previous generation's store is live), and another
-process such as an online backup would then treat the live WAL index as unused.
+Most mutations take the exclusive transaction guard. Independent usage
+updates and lease renewals take it in shared mode. A renewal also locks
+the ownership row before checking time and eligibility. The ordered snapshot
+export pins a separate repeatable-read transaction under its writer guard
+and releases the writer before enumeration. Rate histories remain local
+to the process.
 
-`managed_store.auto_migrate` defaults to `false`. With the default, startup and
-reload admit only a current, structurally valid database. When enabled, startup
-may initialize an empty store or apply pending migrations to a supported schema.
-Unsupported schemas are rejected without modification. Reload never creates or
-migrates a database. Baseline initialization, foreign key checks, structural validation, and ledger insertion commit together.
-Each migration commits separately. A concurrent startup that cannot obtain the
-write lock within the busy timeout keeps waiting while the other initializer's
-ledger advances, and fails only if a whole busy timeout passes without progress.
-
-Admission also validates live SQLite structure, not just the ledger checksum.
-The broker checks required tables, columns, foreign keys, indexes, check
-constraints, unknown tables/views/triggers/indexes, active credential material
-linkage, `PRAGMA foreign_key_check`, and `PRAGMA quick_check`. Hot readiness
-checks are cheaper: they verify the admitted latest migration row, basic SQLite
-liveness, and credential key readiness without running the full structural scan.
+The application VIP should direct business traffic only to a host returning
+200 from `/v1/readyz`. A live standby can answer `/v1/healthz` while returning
+503 from readiness. A lost database connection can fail an operation. Broker
+discards unusable connections and connects again through the configured
+endpoint. If a commit reply is lost, a fresh, ordered check must resolve
+the original outcome before a conflicting change. Never assume the
+interrupted operation rolled back or automatically repeat an issuance.
 
 The six OIDC tables above enforce
 one Microsoft OIDC method per principal and support pending-flow expiry,
@@ -391,7 +324,7 @@ and enabled state resolve against the captured runtime policy snapshot.
 
 Selected IDs are immutable on issued tokens. Policy changes do not rewrite token
 rows. Invalid stored caveats fail closed. Catalog deletion checks live token
-references in the same SQLite transaction discipline used by token insertion.
+references under the same exclusive guard as token insertion.
 Paused tokens block deletion; expired/revoked tokens do not. Historical rows can
 retain references without live authority, and cannot be reactivated with dangling
 references. See [resources.md](resources.md).
@@ -442,7 +375,7 @@ credentials while retaining their grants under `~unlisted`.
 Codes and refresh tokens use the prefixes `aac_` and `aar_`, outside the
 `aab_` token namespace, and no identity path resolves them.
 
-Exchange and refresh use immediate transactions. Confidential exchange
+Exchange and refresh use exclusive writer transactions. Confidential exchange
 replaces every prior grant on the access, ends their credentials and
 cancels other codes. Installed exchange adds a grant. At 64 grants it
 ends the least recently used grant with its tokens, ordered by last use,
@@ -462,7 +395,7 @@ null `application_access_id`. The access reports the count of its unrevoked,
 unexpired Broker tokens and application keys in `liveTokenCount`. Each kind has
 its own minting cap. Application keys have no stored type links and resolve
 against the current registration's eligible types. They have an independent cap
-of 256 live keys per access, counted and inserted in one immediate transaction.
+of 256 live keys per access, counted and inserted in one exclusive writer transaction.
 Portal and administrator key lists and key-id operations exclude them; the
 per-account cap of 100 excludes them, while username key counts include them.
 The trigger `application_access_tokens_on_principal_disable`
@@ -501,58 +434,24 @@ or their grant no longer belongs to the client after a change to its type
 or client address. Reconciliation sets
 `revoked_by` to `system:application_registration` and counts both credential
 kinds in `revokedTokens`. The key evaluator checks the current registration
-even if reconciliation fails. Older binaries refuse the advanced ledger; rollback
-requires the matching pre-migration database and binary.
+even if reconciliation fails.
 
 ### Agent token issuance storage and upgrade
 
-Migration `033_agent_token_issuance` adds checked `agent_token_issuance` TEXT
-columns: principals default to `inherit`, groups to `disabled`. Migration 034
-pairs these modes with explicit context rows as described below. New accounts
-use Inherit with an empty context list, and new groups use Disabled with an empty
-list. The current policy is resolved per context from the explicit account pair
-or active effective managed memberships inside the issuance transaction. No
-issuance policy is consulted when an existing token is used.
+The checked `agent_token_issuance` mode defaults to `inherit` for principals
+and `disabled` for groups. Each starts with an empty context list.
+Read-only and Write-capable policies reference their explicit context rows.
+Each context table has a cascading foreign key to the owner and a composite
+primary key. Broker resolves the applicable mode and contexts inside the
+issuance transaction from account policy or active managed memberships.
+Existing tokens carry their own contexts and `readOnly` value.
 
-The one-time transactional seed adds `readOnly: false` to old `agent_invoke`
-scopes objects, preserving existing behavior and every other member, token ID,
-hash, owner, creator, name, timestamp, expiry and lifecycle field. It includes
-active, paused, expired and revoked rows. Management tokens and credentials are
-untouched. Malformed JSON and non-object roots remain byte-for-byte unchanged
-and denied; missing contexts, unknown members and invalid restrictions are not
-repaired. The current parser strictly requires valid contexts and `readOnly`.
-
-Before rewriting any row, the seed scans every old object for a top-level
-`readOnly` collision. Any unrevoked collision aborts startup, including paused
-or expired tokens. The diagnostic lists every colliding unrevoked token ID and
-no scopes/token material. Irrevocably revoked colliding rows are preserved
-byte-for-byte and denied by revocation. SQL, seed, structural validation and
-ledger advance commit together; failure leaves schema 032 unchanged. Current
-schema opens never repeat the rewrite. Do not edit stored JSON or the ledger.
-
-A pre-upgrade backup is required. Follow the exact
-[collision recovery procedure](operator-guide.md#read-only-token-backfill-and-collision-recovery)
-using the previous binary on the unchanged schema-032 store, revoke the named
-token IDs, back up again and retry. Rollback after successful upgrade requires
-the matching pre-upgrade backup and binary.
-
-Migration `034_agent_token_issuance_contexts` adds the two context tables, each
-with an owner foreign key, cascade deletion, and a composite primary key. The
-one-time seed copies every context from the validated startup configuration into
-each existing Read-only or Write-capable account/group policy, including disabled
-owners and owners without grants. Inherit and Disabled have no rows. An absent
-`[execution_context]` means the one real context `default`. Apply this migration
-with the unchanged pre-upgrade registry; it snapshots the configuration supplied
-to the first successful migration, not an earlier configuration stored elsewhere.
-
-SQL, seed, row/foreign-key validation and ledger advance commit atomically.
-Concurrent initializers recheck the ledger under the write lock; only one seeds.
-A failed 034 transaction leaves schema 033 intact. Reopens, reloads and later
-context additions never reseed. Migration 034 preserves modes, timestamps,
-roles, memberships, grants and all token bytes, including hashes and scopes.
-Pending migration requires startup with `auto_migrate = true`; reload and
-`auto_migrate = false` refuse it. Older binaries refuse schema 034, and rollback
-requires the matching pre-upgrade backup and binary.
+SQLite source versions 033 and 034 introduced the token scope field and
+explicit context lists. Import copies the resulting rows, hashes and scope
+bytes unchanged. It never seeds new contexts, rewrites JSON or repairs
+collisions. Complete those upgrades using the previous installation before
+creating the SQLite backup. Later changes to the context registry do not
+expand stored grants or tokens.
 
 All stored policies enforce mode/list invariants, unique canonical names and
 at most 64 contexts. There is no persisted effective-policy cache or copy of the
@@ -627,9 +526,8 @@ account. `microsoft_lifts_disable` records that this block disabled an active
 account. An administrator's disable clears this flag. A lift only reactivates
 the account when the flag is still set.
 
-Since migration 045, releasing an account username writes the released name to
-`principals.previous_account_username`. It is null until the first release
-after upgrade. `/v1/me` reads it for `accountUsernameNotice` when the person
+Releasing an account username writes the released name to
+`principals.previous_account_username`. An unrecorded earlier release leaves this field null. `/v1/me` reads it for `accountUsernameNotice` when the person
 still has affected personal keys.
 
 ### Access keys
@@ -675,8 +573,7 @@ or null when neither limit is finite.
 one row for each access key type an account allows or denies and for each
 access key type a group allows. The primary key keeps an account from allowing
 and denying the same access key type. Rows name access key type IDs only, and every
-ID must be defined by the configuration at startup and at reload. Migration
-`040` creates both tables empty.
+ID must be defined by the configuration at startup and at reload.
 
 A key is active only while all of these hold: it is not revoked or expired;
 its owner is enabled; a person's
@@ -730,13 +627,6 @@ remain limited by the live role. Disabling a principal prevents token/session ad
 without revoking token rows. The store protects the last active human administrator
 against demotion, disable and loss of the final local-password sign-in path.
 
-Applying `025_principal_access` preserves principal foreign keys and dependent
-data, retains existing administrator access, and sets kind-specific role and
-self-service defaults. The pre-upgrade manager-assignment table must be empty;
-unexpected assignments stop the upgrade without discarding them. Follow the
-[upgrade runbook](operator-guide.md#upgrade-and-rollback) and take a database
-backup before applying pending migrations.
-
 When `[management.initial_admin]` uses `mode = "create_if_empty"`, startup
 creates the configured principal with role `admin` and self-service enabled, and creates an active
 local-password method with `must_change_password = true` only if the principal
@@ -749,7 +639,7 @@ immutable, use the normal safe identifier syntax, and reserve `anonymous` for
 the virtual unauthenticated subject. `display_name` and `description` are
 metadata only; they never affect authorization.
 
-`auto_enroll_new_microsoft_users` is a non-null 0/1 column, checked by SQLite
+`auto_enroll_new_microsoft_users` is a non-null 0/1 column, checked by PostgreSQL
 and defaulted to 0. When set to 1 on an active group, principals whose
 `microsoft_group_enrollment_processed` marker is false receive missing ordinary
 local memberships at successful Microsoft sign-in. The marker becomes true in
@@ -783,8 +673,7 @@ a disabled principal. Microsoft linking creates an independent OIDC row bound
 to the configured tenant and an
 exact Microsoft user Object ID. The stored local-password material is an
 Argon2id PHC string over an HMAC-SHA-256 peppered password digest; the pepper is
-loaded from `browser_auth.local_password.pepper_ref` and is not stored in
-SQLite. New hashes use at least 64 MiB memory and 3 iterations. API responses
+loaded from `browser_auth.local_password.pepper_ref` and kept outside PostgreSQL. New hashes use at least 64 MiB memory and 3 iterations. API responses
 serialize login-method metadata but omit the PHC hash and expose OIDC identity
 as structured tenant and user Object IDs rather than the internal subject.
 
@@ -836,17 +725,16 @@ flag when setting the password.
 A successful browser login creates a normal `broker_tokens` row with
 `token_class = "user_manage"` plus a `browser_sessions` row referencing the
 token id. The raw token is returned only as an HttpOnly cookie and is never
-stored. Password hashing runs outside the managed-store connection lock and
-SQLite transactions. Local login and password-change requests reserve one of two
+stored. Password hashing runs outside PostgreSQL transactions. Local login and password-change requests reserve one of two
 password request slots before starting blocking work; saturation returns HTTP 429
 (`concurrency_limited`) without queuing a password job. The store also limits
 real/dummy verification and password changes to two hash jobs, and reserves one
 separate hash slot for administrative enrollment, reset and initial bootstrap.
 Login load cannot consume this administrative slot. Combined peak Argon2 working
-memory is 192 MiB per managed store. All pools are shared by database path across
-runtime reloads; an old snapshot keeps
+memory is 192 MiB per process for the managed store. Runtime reloads share
+these limits. An old snapshot keeps
 its permits until its blocking work finishes, even if the HTTP request is cancelled.
-After verification, an immediate transaction checks the current active user and
+After verification, an exclusive writer transaction checks the current active user and
 login method, matches the exact salted password hash, and issues the session or
 changes the password atomically. A concurrent administrator reset or disable
 cannot authorize a fresh session with the retired password. Password change and authenticated logout persist an
@@ -971,8 +859,8 @@ profile email from usable claims. With integration on, a first attachment or JIT
 creation uses the directory profile. The timer then updates the profile and
 existing-account sign-in leaves it alone. Initial local-group assignment then selects all active groups
 whose `auto_enroll_new_microsoft_users` flag is set when the principal's durable
-processed marker is false. New principals start false; migration marks all
-existing principals true. This includes post-migration email-prepared,
+processed marker is false. Import preserves the marker for existing principals.
+New principals start with it unset. They include email-prepared,
 Object-ID-linked and JIT-created accounts, even an established local account's
 first Microsoft sign-in. Inserts preserve existing membership attribution and
 stamp new rows with callback time and Microsoft sign-in source. The marker
@@ -982,7 +870,7 @@ assignment nor display-name refresh.
 
 Enrollment consumption, name refresh, group selection/inserts and marker,
 principal/login method, Microsoft evidence, subject watermark, browser session
-and optional renewal record commit in the same immediate transaction.
+and optional renewal record commit in the same exclusive writer transaction.
 Concurrent group edits serialize before or after it; a failure rolls it back in
 full. The commit is the once-only boundary even if later audit or cookie delivery
 fails. Login audit receives the sorted actual `autoEnrolledGroupIds`, `jitCreated`,
@@ -1007,7 +895,10 @@ are current its provenance is `local_and_microsoft`.
 
 Managed credential secrets are JSON payloads for supported credential kinds such
 as `basic_api_token` and `bearer_token`. Secret payloads are encrypted before
-they are written to SQLite.
+they are written to PostgreSQL. The historical `sqlite_encrypted` backend
+label and `sqlite:` secret references are part of the authenticated
+credential format. They remain valid in PostgreSQL. Changing those labels
+would invalidate the authenticated data.
 
 The credential key ring is configured by `[credential_encryption]`. Each key is
 loaded from `env:` or `file:` secret references and must decode from base64url
@@ -1050,12 +941,16 @@ With the runtime key ring loaded, each active encrypted credential is also
 decrypted and its authenticated payload validated, independently of expiry or
 configured provider profile. A wrong key value under an otherwise valid key ID
 or corrupted ciphertext therefore fails readiness and configuration admission.
-Metadata-only store opening without a key ring performs structural checks and
-cannot establish cryptographic readiness.
+The offline `store verify` command also rejects missing keys for retained
+material. A structural schema check alone cannot establish that the key
+ring can read the data.
 
-Key inventory and readiness also include all retained identity-token, OAuth,
-pending OAuth revocation, Microsoft membership-renewal, private-resource-attribute,
-and imported-service secret slots. Disabling a
+The authenticated `GET /v1/admin/store/status` response lists required
+key IDs in `result.keyIdsInUse`. Inventory and readiness also include all
+retained identity-token, OAuth, pending OAuth revocation, Microsoft
+membership-renewal, private-resource-attribute and imported-service secret
+slots. Empty OAuth return permits still require their issuing key. After
+receipt, the current wrapping key protects the stored result. Disabling a
 resource or imported service does not remove its key requirement. Readiness
 decrypts every membership-renewal row that holds a token and checks its payload
 against the row's login method, subject, token version and key and the
@@ -1155,8 +1050,7 @@ The managed store is stateful rather than append-only:
 - managed policy grant creation, edits, and status changes update
   `policy_revisions.generation`;
 - principal service limit overrides are replaced or deleted in place and do
-  not change `policy_revisions.generation`; limiter history is in memory, not
-  in SQLite;
+  not change `policy_revisions.generation`. Each host keeps its own limiter history.
 - invocation, management, and reload audit records are written to the `[audit]`
   store, not to the managed store.
 
@@ -1174,15 +1068,16 @@ state; the audit store contains event history and applies its own
 
 ## Backup and Recovery
 
-A usable backup requires:
+Protect each deployment with a consistent PostgreSQL backup that includes
+the full managed schema, identity sequences, ledger, operational state and
+deployment approval. Also retain these inputs in protected storage.
 
-- the SQLite database and its WAL/SHM files or a consistent SQLite online
-  backup;
-- the broker-token hash key referenced by `broker_tokens.hash_key_ref`;
-- every credential encryption key id still used by active credential material;
-- the Microsoft OIDC flow key if pending authorization flows must survive the
-  restore, plus the configured Microsoft client secret for new exchanges;
-- the broker configuration needed to admit the database.
+- The approved build, configuration, configured artifacts and trust settings.
+- The Broker-token hash key, password pepper and other shared login secrets.
+- All credential encryption keys needed by retained material, including
+  retry secrets, pending revocations and encrypted refresh results.
+- Microsoft OIDC flow and client secrets if pending sessions must survive.
+- The keys, credentials and references needed to reconnect to PostgreSQL.
 
 Losing the broker-token hash key prevents existing broker tokens from resolving.
 Losing a credential encryption key prevents decryption of active credential
@@ -1191,7 +1086,7 @@ counts and active credential key ids so operators can confirm which keys are
 still needed.
 
 Restored group bindings, login links, subject watermarks, and current membership
-evidence are part of the SQLite backup. The broker still evaluates restored
+evidence are part of the PostgreSQL backup. The broker still evaluates restored
 membership against its stored expiry and the reconciled provider configuration;
 backup/restore does not extend an evidence window. Membership-renewal rows are
 restored with their encrypted refresh tokens and need the credential key IDs
@@ -1202,34 +1097,33 @@ Losing or rotating the OIDC flow key makes authorization flows captured in the
 backup unusable, but users can start new login flows after the current key is
 configured.
 
-On Unix, newly created managed-store directories are owner-only (`0700`) and the
-SQLite database plus WAL/SHM sidecar files are owner read/write only (`0600`).
-Backups should preserve or reapply equivalent ownership and permissions.
-Do not include `*.agent-access.lock` lock files as required backup artifacts;
-they are operational state-lock files and may be stale after restore. Restoring
-with leftover unlocked lock files is safe because advisory lock ownership, not
-file existence, determines whether a broker can serve.
+Stop every candidate and inhibit restarts before restoring. Make sure the
+former owner and any other copy cannot serve. Restore a matching database,
+build, settings and key set. A backup can include a still-current lease or
+an earlier generation. An independent copy with the same deployment ID
+must remain isolated from all serving candidates.
 
-Restore a database only with a binary and configuration that support its schema.
-The resource-policy baseline does not upgrade older databases. Keep any old
-installation and its backup separate from the fresh store if rollback is needed.
-Never delete ledger rows or alter tables to force admission.
+Run [target verification](postgresql-commands.md#verify-a-deployment)
+before allowing starts. Reconcile changes since the backup, including
+revocations, consumed one-time codes, retired credentials and rotations at
+upstream services. Starting an old SQLite database after PostgreSQL has
+accepted writes can restore access that an operator revoked. Recover from
+the current authoritative state. Never edit ledger rows or force a lease
+to make a restored deployment eligible.
 
 A managed-store backup does not contain audit history. Back up the audit store
 separately (see [Audit database](#audit-database) for the SQLite backend).
 
 ## Configuration and Commands
 
-The relevant configuration sections are:
+See [PostgreSQL setup and store commands](postgresql-commands.md) for
+configuration, provisioning, verification and cutover. The main settings are
+`[managed_store]` for deployment identity and revisions, `[postgresql]` for
+the connection, `[broker_tokens]` for hashing and token lifetimes,
+`[credential_encryption]` for the active and retained keys, `[management]`
+for administration and self-service and `[audit]` for local history.
 
-- `[managed_store]` for SQLite enablement, path, registration behavior, and
-  migration admission;
-- `[broker_tokens]` for the broker-token hash key and token TTL limits;
-- `[credential_encryption]` for active and retained credential encryption keys;
-- `[management]` for managed-store administrator and self-service admission;
-- `[audit]` for the separate audit store (see [Audit database](#audit-database)).
-
-Useful operator commands:
+The following commands use the running management API.
 
 ```bash
 agent-access admin store status
@@ -1272,91 +1166,31 @@ UUID. Removing a namespace from configuration keeps its rows, unavailable for
 admission until configured again. No identity lookup is inferred from principal
 IDs, display names, emails or OS users.
 
-Migration `026_trusted_user_identity`, appended after `025_principal_access`,
-creates gates for all existing humans, preserves existing inventory pause state
-including removed inventory, creates an empty binding table, and rebuilds token
-inventory with a positive revision. It preserves encrypted material, fingerprints,
-nonces, key references and timestamps and checks gate coverage, human targets,
-foreign keys, uniqueness and schema structure transactionally. Failure leaves the
-previous store intact. It enrolls no usernames. Follow the
-[upgrade runbook](operator-guide.md#upgrade-and-rollback); rollback requires a
-pre-migration backup, not an older binary against the migrated schema.
+The SQLite copy retains identity-access gates, username bindings,
+identity-token revisions, pause states and path-specific access flags.
+A principal with no identity token has an explicit unconfigured inventory
+row. Triggers create that row with every new human in the same transaction
+and reject rows for other principal kinds.
 
-Migration `027_command_imports`, appended after `026_trusted_user_identity`,
-adds the nullable `imported_services.accepted_metadata_json` column and rebuilds
-`imported_secret_material` so its `credential_kind` admits `basic_api_token`
-beside `bearer_token`. Every existing slot row is copied unchanged: service,
-purpose, kind, material version, key ID, nonce and ciphertext, so stored import
-credentials decrypt under the same authenticated data without reentry. Existing
-imports keep a `NULL` metadata column. Rollback requires a pre-migration backup.
+`oidc_membership_renewals` records state created at Microsoft sign-in
+when renewal is active and directory integration is off. Each row belongs
+to one login method and is deleted with it. A present refresh token is
+encrypted with AES-256-GCM. The authenticated data binds
+`("aab-oidc-membership-renewal", 1, login_method_id, external_subject, tenant_id, client_id, token_version, key_id)`.
+A token moved to another method, subject, tenant, client or version fails
+authentication. These rows participate in key readiness, inventory and
+rewrapping, which preserves the token version. See [Microsoft OIDC
+state](#microsoft-oidc-state-and-membership) and [retention](#lifecycle-and-retention).
 
-Migration `028_oauth_revocations`, appended after `027_command_imports`, adds
-the `oauth_revocations` table for pending
-[remote revocations](oauth.md#remote-revocation) and changes no existing table
-or row. Its structural validator compares the whole schema with the catalog
-through `028`. Rollback requires a pre-migration backup: an older binary
-refuses the newer ledger.
+`imported_source_documents` holds up to 4 MiB of raw uploaded document
+bytes per service with a safe filename, byte length and SHA-256 digest.
+URL, MCP and command imports have no uploaded document. Replacement writes
+the source in the same transaction as the preview and quarantine changes.
+Only document metadata is projected onto the imported service record.
 
-Migration `029_identity_access_path_controls`, appended after
-`028_oauth_revocations`, adds `read_only` to `principal_username_bindings` and
-`enabled` and `read_only` to `principal_identity_tokens`, as 0/1 columns.
-Existing binding `enabled` values and shared pauses are preserved, identity-token
-`enabled` defaults to 1, and both `read_only` columns default to 0. It inserts a
-not-configured identity-token row (no secret, revision 1, the principal's
-`updated_at`) for every human without one and leaves existing rows' secrets,
-fingerprints and revisions unchanged. Triggers create that row with every new
-human, in the creating transaction, and reject rows for other principals. From
-`029`, structural validation and readiness require exactly one row for every
-human; the validators of `026` through `028` still admit humans without one, so
-those stores upgrade. Rollback requires a pre-migration backup: an older binary
-refuses the newer ledger.
-
-Migration `030_group_auto_enrollment`, appended after
-`029_identity_access_path_controls`, adds
-`groups.auto_enroll_new_microsoft_users` with `NOT NULL DEFAULT 0` and a 0/1
-check. Existing groups remain opted out and existing memberships are unchanged.
-Its structural validator checks the full schema and preserves the requirement
-for exactly one identity-token row per human introduced in `029`. Rollback
-requires a pre-migration backup; the previous binary refuses the newer ledger.
-
-Migration `031_oidc_membership_renewal`, appended after
-`030_group_auto_enrollment`, adds the `oidc_membership_renewals` table
-and changes no existing table or row; no row exists until a Microsoft sign-in
-with renewal active and directory integration off. Each row belongs to one Microsoft login
-method (deleted with it) and holds the refresh token that sign-in returned,
-AES-256-GCM encrypted under the credential key ring's active key with the
-values of its ID token, or records that none was issued. The ciphertext's
-authenticated data is the JSON tuple `("aab-oidc-membership-renewal", 1,
-login_method_id, external_subject, tenant_id, client_id, token_version,
-key_id)` of stored facts, so a payload moved to another method, subject,
-tenant, client or token version fails authentication. Rows join key
-readiness, the used-key inventory and `admin credentials rewrap`, which keeps
-their token version. Their states, ordering and lifecycle are described in
-[Microsoft OIDC state](#microsoft-oidc-state-and-membership) and
-[lifecycle](#lifecycle-and-retention). Its structural validator compares the
-whole schema with the catalog through `031`, including the `030` group setting,
-checks every renewal row's state, reason, payload and failure columns and that
-it belongs to a Microsoft login method, and still requires one identity-token
-row for every human. Rollback requires a pre-migration backup: an older binary
-refuses the newer ledger.
-
-Migration `032_imported_source_documents`, appended after
-`031_oidc_membership_renewal`, adds `imported_source_documents` for retained
-uploaded import definitions. It changes no existing rows; URL, MCP and command
-imports have no source-document row. Each source belongs to one imported service
-and holds at most 4 MiB of raw document bytes with safe filename, length and SHA-256
-metadata. A successful upload writes it in the same transaction as the preview
-and quarantine changes. The metadata is projected on the service record as
-optional `document`; bytes never enter that record. Rollback requires a
-pre-migration backup because an older binary refuses the newer ledger.
-
-Migration `035_imported_gateway_routes` adds `imported_gateway_routes`, keyed
-by service with a foreign key to `imported_services`. Each row contains a
-versioned JSON envelope, its lowercase SHA-256 content hash and a positive,
-monotonically increasing generation. The encoded envelope is bounded to 4 MiB.
-Existing accepted action plans and credential rows are unchanged. Automatic
-migration requires `managed_store.auto_migrate = true` at startup; reload and
-startup without migration admission refuse the pending migration.
+`imported_gateway_routes` references `imported_services`. Each retained
+route manifest contains a versioned JSON envelope of at most 4 MiB, a
+lowercase SHA-256 hash and a positive, increasing generation.
 
 The route manifest is independent of expiring previews and uploaded source bytes.
 It retains historical path guards, including removed or unaccepted operations.
@@ -1367,18 +1201,9 @@ coherence offline. Unknown protocol/envelope versions or a missing module make
 the retained service unavailable. Corrupt hashes or structural database/ledger
 failures reject store startup.
 
-An older binary refuses the unknown `035` migration ledger. Roll back using the
-matching pre-upgrade database backup, configuration, keys, binary and portal.
-Do not delete the route table or edit the ledger to attempt an in-place downgrade.
-
-Migration `036_microsoft_enrollments` adds `pending_microsoft_enrollments` and
-the non-null Boolean `principals.microsoft_group_enrollment_processed`. All
-existing principals are marked processed atomically, including accounts with
-unused Microsoft links; new principals default to unprocessed. No profile email
-becomes a pending reservation and no group membership is backfilled. Existing
-identity, credential and policy records are preserved. Apply through normal
-startup migration admission after a backup. Rollback requires that matching
-pre-migration database and binary, since older binaries reject the newer ledger.
+Import preserves the Microsoft enrollment reservations and each principal's
+processed marker. It creates no new reservations or group assignments.
+A profile email alone cannot reserve an enrollment.
 
 ### Identity-token inventory
 
@@ -1502,11 +1327,11 @@ fingerprint, the family ID, the cause (`disconnect`, `superseded`,
 `principal_disabled` or `refresh_uncertain`), the state (`pending`, `revoked`,
 `failed` or `unconfirmed`), `refresh_attempt_id` and the Unix time `due_at` at
 which the revocation worker next looks at it: the earliest of its pending
-tokens' next tries and the expiry of a refresh it awaits. `refresh_attempt_id`
-names a refresh that was in flight when the family ended, or whose outcome
-another process presumed lost, until the process that sent it reports what it
-did; it outlives the payload, so a late successor is still captured, and only a
-`pending` or `unconfirmed` row names one. While any token is still to be
+tokens' next tries and the expiry of a refresh it awaits. Only a `pending`
+or `unconfirmed` row can name a `refresh_attempt_id`. This identifies a
+refresh that was in flight when the family ended or whose outcome another
+process presumed lost. The ID can outlive the payload so the serving owner
+can match a late result to this family. While any token is still to be
 revoked, the row holds an encrypted payload (`payload_version`, `key_id`,
 `nonce`, `ciphertext`): the family's known tokens with each one's outcome, tries
 and next try, until when a refresh in flight at the fence is awaited, and
@@ -1518,19 +1343,47 @@ payload. The fence that ends a family writes its row in the same transaction:
 disconnect, a replacing consent, an uncertain refresh's failure transition and
 principal disablement. Pending rows join key readiness, the used-key inventory
 and rewrap, which keeps their state, schedule and outcomes. Once every token
-has an outcome the payload is erased, and the row answers for 30 days before
-the worker prunes it; a late successor reported meanwhile gives it a new
-payload. The rows have no foreign key to `principals`, so a revocation outlives
+has an outcome the payload is erased. The worker retains the finished
+row for 30 days and defers pruning while a matching return permit remains.
+Merging a late successor can give the revocation a new payload.
+The rows have no foreign key to `principals`, so a revocation outlives
 its owner's removal. Disabling OAuth gives pending rows a final state without a
 request and stops naming refresh attempts.
+
+The serving owner issues a return permit only if the provider dialect
+supports revocation and consumes the previous refresh token on use. It
+records the exact attempt and issuing term in `oauth_refresh_permits`
+in the same transaction as the refresh attempt. Installing the returned
+tokens consumes that permit.
+
+If the sender loses ownership or cannot confirm installation, the permit
+allows it to deposit one matching encrypted outcome in
+`oauth_refresh_results` for revocation. PostgreSQL checks the time under
+the permit lock. The deposit must pass this check within five minutes of
+permit issuance, even if the commit completes later. Retaining attempt
+history never extends that deadline. An accepted receipt stays available
+past the deadline until the serving owner merges it into revocation state,
+unless an administrator changes or retires the registration or explicitly
+abandons the return. See [late refresh results](oauth.md#late-refresh-results).
+Depositing a receipt cannot publish usable credentials or change the
+current grant. Without a confirmed outcome, remote revocation remains
+uncertain.
+
+Keep the associated encryption keys available while results can still
+arrive or remain stored. Normal key rotation preserves these records.
+If an emergency retirement makes a key untrustworthy, the
+[offline abandonment procedure](postgresql-commands.md#abandon-oauth-returns-in-an-emergency)
+discards affected returns without decrypting them and preserves uncertainty
+about provider revocation.
 
 ## Audit database
 
 With `[audit] type = "sqlite"`, the broker writes audit records to a standalone
-SQLite database at `audit.path`. It is separate from the managed store: it
-shares no file, connection, migration ledger, or backup with it, and
-`audit.path` must not resolve to `managed_store.path`. With `type = "jsonl"`
-there is no audit database; records go to size-rotated JSON Lines files. See
+SQLite database at `audit.path`. Each host owns a separate file, writer,
+ledger and backup. Broker takeover leaves the previous host's audit records
+where they were written. If the host is lost, those records are available
+only from a separate backup or external collection. With `type = "jsonl"`,
+records go to size-rotated JSON Lines files. See
 [configuration](configuration.md#audit) for the settings and
 [design](design.md#audit-storage-backends) for the writer model.
 
@@ -1557,8 +1410,8 @@ there is no audit database; records go to size-rotated JSON Lines files. See
 ### Schema and migrations
 
 The audit database has its own migration catalog and `schema_migrations`
-ledger, with the managed store's design: ordered migrations with immutable SQL
-checksums, and a ledger that must be a prefix of the catalog. The catalog
+ledger. Its ordered migrations have immutable SQL checksums. The audit
+ledger must be a prefix of that catalog. The catalog
 contains `001_audit_baseline`.
 
 - There is no `auto_migrate` switch. `serve` creates a missing database, sets

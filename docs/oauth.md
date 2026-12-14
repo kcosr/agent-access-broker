@@ -15,6 +15,13 @@ an upstream account grants the Broker access to that account. An agent continues
 to present its ordinary Broker invocation token and never receives upstream
 access tokens, refresh tokens, client secrets or authorization codes.
 
+Delegated OAuth requires the [PostgreSQL managed store](postgresql-commands.md)
+and a credential encryption key ring. All eligible Broker instances use the same
+deployment, registration settings and keys. Each host keeps its own local
+SQLite audit history. Only the serving Broker accepts requests and runs the
+revocation worker. See [ownership and recovery](#ownership-and-recovery) for
+what happens when that changes.
+
 ## Supported integrations
 
 | Adapter | Purpose | Setup |
@@ -1040,15 +1047,24 @@ disconnect control. Connect and reconnect remain owner-only browser operations.
 
 ## Refresh, durability and recovery
 
-The managed store persists registration fences and encrypted owner/registration
-slots. AES-GCM associated data binds owner,
-registration, generation, configuration fingerprint and encryption key ID.
-Key readiness and rewrap include these rows. Back up the database and encryption
-key ring together using the existing managed-store procedures.
+PostgreSQL stores the active registration fingerprints and one encrypted slot
+per owner and registration. AES-GCM associated data binds owner, registration,
+generation, configuration fingerprint and encryption key ID. Key readiness
+and rewrap include these rows. Preserve every required key with the
+[database backup](database.md#backup-and-recovery).
+
+Moving an installation from SQLite requires a
+[one-way offline import](postgresql-commands.md#import-a-stopped-sqlite-copy)
+through migration `046_microsoft_membership_lifetime`. It preserves encrypted
+slots and revocations, their original key IDs, and pending attempt IDs and
+deadlines. Use the original keys and registration settings. Import creates
+no new right to submit a late response for an earlier attempt. Stop the
+source writers before final cutover. Starting the old database after new
+writes could restore a revoked connection.
 
 Pending [remote revocations](#remote-revocation) are encrypted the same way,
 with associated data binding the revocation ID, owner, registration,
-fingerprint, cause and key ID, and join key readiness, the used-key
+fingerprint, family ID, cause and key ID, and join key readiness, the used-key
 inventory and rewrap until every token has a final outcome.
 
 Removing every credential connection that uses a registration does not remove
@@ -1064,21 +1080,32 @@ leases, including connection-bound import discovery evidence. Explicit profiles
 have the same fingerprint whether their default `scope_mode` is omitted or written
 as `"explicit"`, so an unchanged explicit registration retains its connections.
 
-An in-process shared refresh task plus a durable attempt fence prevents
-concurrent requests from independently spending the same refresh token. An
-HTTP caller disconnecting does not cancel an already-started refresh task. A
-successful rotated successor is committed before fallible target discovery;
-discovery can be retried without repeating that token exchange. A lease carries
+Concurrent calls on the same connection share a refresh in that process.
+Before sending, the Broker commits an attempt ID, material version and a
+45-second deadline based on the database clock. It releases the database
+transaction before contacting the provider. An HTTP caller disconnecting
+does not cancel an already-started refresh. A successful replacement token
+is committed before target discovery. Discovery can be retried without
+repeating the token exchange.
+
+A lease carries
 the configuration fingerprint, connection generation and access version. The
 runtime acquires it once a candidate grant exists: when policy has admitted the
 invocation, or earlier when an action's pre-authorization metadata lookup uses
 the caller's `per_user` credential. The same lease then serves the
 invocation's lookups and its execution, and the runtime checks it again just
-before dispatch: access revoked, disconnected, or awaiting new consent since
-then stops the invocation, and access another invocation's refresh superseded
-moves to the current version. A provider receives only this lease, never the
-manager; after an upstream 401 it may replace the access once per invocation,
-whether the 401 answered a lookup or execution, and retry. A
+before dispatch. The check refuses a disconnected connection or pending
+consent. If a concurrent refresh supersedes the selected version, the
+invocation can join that refresh once under its original connection and
+generation. A check that completed before a revocation can still allow the
+already authorized request through. The Broker cannot recall it.
+
+A provider receives only this lease. After an explicit upstream 401 the
+Broker marks the exact rejected access version. A delayed 401 for a prior
+version leaves newer access intact. The bounded invalidation task can
+finish if its caller goes away. While its outcome is unknown the lease
+cannot recover or supply revalidated access. A provider may recover once
+per invocation, shared across lookups and execution. A
 pre-authorization lookup that fails because the connection awaits new consent,
 is being refreshed or has its refresh throttled reports that failure, with any
 retry time, instead of the concealed `scope_unresolved`.
@@ -1135,6 +1162,49 @@ server-error replay occurs.
 Leases stay pinned to their original connection/generation across both revalidation
 and unauthorized recovery.
 
+### Ownership and recovery
+
+A database endpoint switch can interrupt the current operation. Later
+operations reconnect to the same endpoint. The Broker does not automatically
+repeat a token exchange or a provider operation to resolve a storage error.
+
+| Signal | How to respond |
+| --- | --- |
+| HTTP 503, `managed_store_unavailable` | Wait for [readiness](postgresql-commands.md#readiness-and-recovery), then read the connection status again. A failed read does not establish that the person disconnected. |
+| HTTP 503, `managed_store_outcome_unknown` | A commit may have succeeded. Check the saved connection and revocation state before repeating a management action. Start a new consent flow if necessary. Never replay a callback or reuse a consuming refresh token. |
+| `operation_failed` with `oauth_storage_invalid` | Inspect the managed store and required key IDs. Restore valid material before serving the affected data. |
+| `oauth_refresh_busy` | Another request or an unexpired attempt owns the refresh. Retry the operation only if it is safe to do so. |
+
+An unconfirmed attempt start never authorizes sending a token. If the reply
+to an installation commit is lost, the Broker checks the transaction record
+under the writer lock. A confirmed commit can stand. Otherwise the caller
+can fail even if the provider rotated a token. Cleanup checks the exact
+attempt, connection, grant and access versions before touching a returned
+token. Installation consumes its single-use return permit. If the permit
+is gone, the sender stops even when another rotation or a disconnect has
+already changed the saved versions. It never revokes a later grant to
+resolve an earlier reply.
+
+For a consuming registration with provider revocation, the original
+owner can prove rollback by locking the exact unspent permit and matching
+the original attempt. With the complete provider reply in hand it closes
+the failed connection immediately, queues all known old and new tokens
+for revocation in one transaction and requires reconnect. A disconnect
+or disabled account permits only an update to the matching historical
+revocation. A replacement owner cannot use a late response to close an
+unexpired attempt.
+
+During a planned stop the Broker withdraws readiness and stops new outbound
+requests. Already admitted work has a bounded time to settle. Pending
+revocations survive shutdown. After an unclean stop an eligible standby
+can claim the expired lease, even if the old sender is alive or its provider
+call has no known outcome. The new owner never resumes the original request.
+An unexpired attempt blocks just its connection. On expiry, consuming
+material requires reconnect. Reusable material follows the persisted
+cooldown. The serving owner processes
+[late refresh results](#late-refresh-results) without waiting for the old
+host to recover.
+
 Reload prepares configuration without changing the active manager. Activation
 fences removed/changed registrations and deactivates the old dispatcher. Client
 secret rotation preserves the connection when its authority/client/configuration
@@ -1170,8 +1240,8 @@ see.
 ## Remote revocation
 
 A dialect declares whether it revokes tokens at its authorization server
-(`OAuthDialect::supports_revocation`). GitLab does; Google, imported MCP OAuth
-and the development stub do not, and their connections always report
+(`OAuthDialect::supports_revocation`). GitLab does. Google, Atlassian, imported
+MCP OAuth and the development stub do not, and their connections always report
 `remoteRevocation: "not_requested"`.
 
 When the Broker ends a family of a revoking registration, it fences it locally
@@ -1198,27 +1268,60 @@ answer for, or rejects the client authentication of (see the dialect, such as
 one hour, or after the provider's longer `Retry-After`, and fails after its
 fifth try. A token added later, such as a late refresh's successor, is tried at
 once without trying another token before its wait ends. Disconnect makes the
-first pass before it responds. A background worker in each serving Broker
-process makes the others: once at startup, which resumes revocations a stopped
-or crashed process left pending, then whenever a family is kept and whenever a
-token or an awaited refresh falls due. Shutdown stops the worker and cancels a
-pass in progress; its tokens stay pending and the next process revokes them
-again, which is harmless. A remote failure never restores local access.
+first pass before it responds. The active owner's worker resumes outstanding
+revocations at startup, on local notifications and when an attempt falls due.
+It also polls at least once a minute while idle so another host's deposit
+can be found. Shutdown can interrupt an in-progress pass. Unrecorded token
+revocations stay pending and a subsequent pass can safely repeat the
+idempotent revocation request. A remote failure never restores local access.
 
-A consuming refresh in flight when a fence ends its family is recorded with the
-pending revocation, which waits for it until the attempt expires and keeps
-naming it until the process that sent it reports what it did. Its successful
-response is never installed: the successor tokens join the revocation instead.
-That holds even when the response arrives after another process presumed the
-attempt lost or every other token of the family already has its outcome; the
-revocation then reopens for the successor and stays `unconfirmed`. If its
-outcome is lost, or the attempt expires without a result, for example after a
-process loss, the provider may have issued a successor the Broker never
-learned. The same holds when a refresh response is lost while the connection
-stays active: the Broker keeps the predecessor before clearing it and the
-connection needs reconnect; when another process presumed the refresh lost at
-its expiry, the process that sent it still reports a late successor. Revoking
-the known tokens then cannot prove the family is revoked.
+### Late refresh results
+
+For a consuming registration with provider revocation, the same transaction
+that starts the refresh issues a single-use return permit. The original
+sender can deposit one encrypted response **for cleanup only** if it loses
+ownership or cannot confirm installation. The permit is bound to the exact
+attempt, original owner term, registration, family and intended token
+versions. The sender cannot use this permit to recover a connection,
+publish tokens, change cooldowns or ask the new owner to replay a request.
+
+The Broker reserves one of 64 process slots before starting such a refresh.
+If the database is unavailable, the sender retries the same encrypted
+response with increasing delays until the permit deadline. A retry can
+confirm an identical saved response, but can never replace it. The request
+waits up to half a second for this submission. A background task retains
+the encrypted response and its single-use authorization in memory without
+holding the old ownership term or delaying takeover. If all slots are
+occupied, another consuming refresh that needs a slot reports
+`oauth_refresh_busy` before sending to the provider.
+
+| Time measured from the saved attempt | What the serving owner does |
+| --- | --- |
+| Before the 45-second attempt deadline | An early return alone cannot end an active family. If disconnect, disablement or replacement has already ended it, attach the returned tokens only to that family's revocation. |
+| After the attempt expires | If no current local refresh is running, retire the predecessor and require reconnect. Keep the attempt ID on the revocation to receive a late result, even after the known tokens have been revoked. |
+| At five minutes | Refuse new deposits. If nothing arrived, retire the permit and keep the outcome `unconfirmed`. A result accepted under the database lock before the cutoff remains eligible even if the commit finishes later. |
+
+A received result stays encrypted until the current owner can match it to
+the ended family, or an administrator explicitly abandons it. A late success
+can reopen a finished revocation to clean up newly learned tokens. A family
+already marked `unconfirmed` remains so. On shutdown, the process uses
+the remaining shutdown budget for pending submissions and logs
+`broker_oauth_returns_unconfirmed` if any are still outstanding. If the
+sender exits before saving the response, another process cannot recover
+it. A lost response or expired permit can also leave a live token at the
+provider. Follow the provider-side instructions below when cleanup cannot
+be confirmed.
+
+A pending empty permit still needs its issuing key. After receipt, the
+stored result needs its current wrapping key. Rewrap retained material and
+recheck key inventory before removing the old key. If a compromised key
+makes a result untrustworthy, the
+[offline abandonment procedure](postgresql-commands.md#abandon-oauth-returns-in-an-emergency)
+permanently discards matching permits and returns. The Broker records the
+affected outcome as unconfirmed. Changing or retiring a registration also
+invalidates its outstanding permits before the configuration can be reused.
+
+### Revocation status
 
 `remoteRevocation` reports what the Broker knows about the owner's ended families
 for the registration, the most severe state first when there are several. It
@@ -1235,7 +1338,9 @@ can be a different account:
 | `not_requested` | Nothing was kept for revocation. |
 
 Pending revocations hold their tokens only until each has a final outcome; a
-finished revocation keeps its state for 30 days and is then pruned.
+finished revocation keeps its state for 30 days. This history never extends
+the five-minute deposit window. Pruning preserves an outstanding match until
+the result has been resolved or abandoned.
 `GET /v1/oauth/connections`, the owner's `GET /v1/credentials` and an
 administrator's principal credential list keep a registration whose state is
 `pending`, `failed` or `unconfirmed` listed, as a cleanup-only row when its owner
@@ -1244,7 +1349,12 @@ cleanup it may need stays visible.
 Service logs record `remote_revocation_requested`, `remote_revocation` (one per
 pass, with the revocation ID, cause, request count and resulting state) and
 `remote_revocation_refresh_settled` events under `agent_access_core::oauth`,
-without tokens.
+without tokens. The same log target reports `oauth_return_unconfirmed`
+when a sender cannot confirm a deposit, `oauth_return_deferred` when the
+worker must finish it, and `oauth_return_quarantined` for a result it
+cannot safely match or authenticate. Check the attempt ID, active
+registration, encryption key inventory and provider-side account before
+taking recovery action.
 
 ## Supported boundaries
 
@@ -1281,7 +1391,10 @@ npm --prefix apps/portal ci
 npm --prefix apps/portal run build
 ```
 
-With the independent stub repository checked out separately, run its harness:
+Use a non-root account with OpenSSL and PostgreSQL 16 or newer. Put
+`initdb` and `postgres` on `PATH` or set `AGENT_ACCESS_TEST_PG_BIN` to their
+directory. With the independent stub repository checked out separately,
+run its harness.
 
 ```bash
 python3 /path/to/oauth-provider-stub/scripts/broker_e2e.py \
@@ -1290,8 +1403,8 @@ python3 /path/to/oauth-provider-stub/scripts/broker_e2e.py \
   --portal-dir /path/to/agent-access-broker/apps/portal/dist
 ```
 
-The harness starts isolated processes on free loopback ports, initializes an
-encrypted managed store, connects an account through browser HTTP requests,
+The harness starts isolated processes on free loopback ports, initializes a
+private PostgreSQL cluster with verified TLS, connects an account through browser HTTP requests,
 and invokes the actual CLI. It exercises readiness, configuration reload,
 denial, replay, refresh, concurrent requests, restart, transient and uncertain
 token responses, recovery after cancelled consent, revocation, setup-grant

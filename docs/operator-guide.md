@@ -20,11 +20,11 @@ suitable to hand to users after onboarding.
 
 ## Operating model
 
-The broker has two pieces of durable state:
+The Broker keeps managed data and audit history separately.
 
 | State | Location | Notes |
 | --- | --- | --- |
-| Managed store | `[managed_store].path` SQLite database | Principals, groups, rights, broker-token hashes, credential metadata, and encrypted credential material. |
+| Managed store | PostgreSQL database and deployment ID in `[postgresql]` and `[managed_store]` | Principals, groups, rights, broker-token hashes, credential metadata, and encrypted credential material. |
 | Audit store | `[audit].path`: a SQLite audit database (`type = "sqlite"`) or JSONL files (`type = "jsonl"`) | Invocation, management, and reload audit records, separate from the managed store. The SQLite backend also serves audit queries (portal Audit and Activity pages, `agent-access audit`, `/v1/audit/*`). |
 
 The managed store keeps operational state until an operator or principal deletes
@@ -40,7 +40,7 @@ flowchart LR
     User[Users and admins] --> Public
     AdminOps[Operator reload tooling] --> Public
     Public --> Broker[Broker runtime]
-    Broker --> Store[(SQLite managed store)]
+    Broker --> Store[(PostgreSQL managed store)]
     Broker --> Audit[(Audit store: SQLite or JSONL)]
     Broker --> Spool[Upload spool]
     Broker --> Jira[Jira]
@@ -56,8 +56,8 @@ supervisor. Keep the broker, CLI/MCP agent images, and portal from the same revi
 source revision. Use [native listener TLS](#listener-tls) or terminate HTTPS at
 controlled ingress and restrict direct access to the loopback/backend port.
 
-1. Provision a dedicated service account and broker-owned directories for managed
-   state, audit, and upload spool. Use owner-only directory permissions (`0700`)
+1. Provision a dedicated service account, a PostgreSQL database and separate
+   Broker-owned directories on each node for local audit and upload spooling. Use owner-only directory permissions (`0700`)
    and owner-only secret/database files (`0600`). Install code and portal assets
    separately, readable by the broker and writable only by deployment owners.
 2. Copy the [production sample](../agent-access-broker.production.sample.toml) to
@@ -75,18 +75,23 @@ controlled ingress and restrict direct access to the loopback/backend port.
    browser CSRF, and local-password pepper. The sample uses protected files under
    `/etc/agent-access-broker/secrets`. See [secret keys](#secret-keys). Supply any
    provider/OIDC/OAuth secrets through configured secret references as well.
-4. For a new empty store only, set `managed_store.auto_migrate = true` and replace
-   the initial-admin table with `mode = "create_if_empty"`, a principal ID, and a
-   unique generated initial password. Replace the sample placeholder; configuration
-   validation rejects it. Keep ingress restricted during bootstrap.
-5. Run offline config validation as the intended service user, start one broker,
-   and check readiness. Validation checks the config contract; it does not create
-   databases, resolve every runtime dependency, test permissions/locks, or contact
-   an upstream provider.
-6. Complete the first password change in `/ui`, verify administrator access,
-   then set `auto_migrate = false`. Disable initial-admin mode and remove both
-   `principal_id` and `initial_password`; disabled mode rejects those fields.
-   Validate and reload the steady-state config.
+4. Follow [PostgreSQL setup and store commands](postgresql-commands.md).
+   Keep every service stopped. For a new deployment, set
+   `[management.initial_admin]` to `mode = "create_if_empty"` and supply a
+   principal ID and a unique generated initial password. Replace the sample
+   placeholder before validation. Run `store init` with the provisioning
+   credentials. To transfer existing users instead, keep initial administration
+   disabled and [import a stopped SQLite copy](postgresql-commands.md#import-a-stopped-sqlite-copy)
+   into an empty target.
+5. Save the returned deployment UUID in every configuration. Run `config validate`
+   and `store verify` with the intended service credentials and listener settings.
+   Offline validation checks the configuration contract. Verification checks
+   the target and approval. Start one Broker and check readiness with ingress
+   restricted to administrators.
+6. For a new administrator, complete the password change in `/ui` and verify
+   access. Disable initial-admin mode and remove both `principal_id` and
+   `initial_password`. Apply the change as a [new configuration revision](#config-reload-operations).
+   Verify every standby against the approved deployment before enabling it.
 7. Configure provider integrations and onboard principals/resources/grants using
    the [administrator guide](administrator-guide.md). Verify a read with a bounded
    invocation token through the intended ingress before handing the service over.
@@ -159,7 +164,10 @@ Before starting a managed deployment:
   Verify both authorized and unknown-name cases and shared identity-access pause.
 - Configure a `broker_tokens` identity source when users and agents will
   authenticate with managed broker tokens.
-- Configure `[managed_store]` with an absolute SQLite path.
+- Set `[managed_store].type = "postgresql"` and configure the same writable
+  endpoint, deployment ID, configuration revision and key-set revision on
+  every host. Follow the [endpoint and TLS instructions](postgresql-commands.md#prepare-the-endpoint).
+  A static deployment can omit both tables when no feature needs managed data.
 - Configure `[broker_tokens]` with a 32-byte base64url hash key secret.
 - Configure `[credential_encryption]` with at least one 32-byte base64url
   encryption key whenever `[managed_store]` is configured. Managed identity
@@ -234,15 +242,12 @@ Before starting a managed deployment:
   (containers) or not unique. It names the broker in every audit record and
   defaults to the host name; uniqueness across brokers is the operator's
   responsibility.
-- Use dedicated broker-owned directories for the managed store, audit store, and
-  upload spool. The broker creates new managed-store, audit, and spool paths with
-  owner-only permissions on Unix (`0700` directories and `0600` files). Existing
-  configured directories must already be broker-owned, owner-only, real
-  directories; do not place managed-store, audit, or spool files directly in
-  shared locations such as `/tmp`.
-- Run one broker service instance for each managed-store/audit/spool state set.
-  Multiple instances may run on the same host only when all three local state
-  paths are disjoint.
+- Keep audit data and the upload spool in dedicated Broker-owned directories.
+  Existing directories must be private and real. The Broker creates new
+  directories with mode `0700` and files with mode `0600` on Unix.
+- Use distinct local audit and spool paths for each instance. A deployment
+  shares its PostgreSQL database and admits one active Broker. Each standby
+  needs the same approved configuration, build and key set.
 - Before personal OAuth onboarding, enable the owner's self-service setting,
   configure a personal binding and assign a matching active `per_user` action
   grant directly or through a current group. See
@@ -745,13 +750,12 @@ still open, within the remaining budget and at least 100 ms, without cancelling
 admitted operations; a close that does not finish is logged as
 `mcp_session_shutdown_unfinished`. Unix `SIGUSR2` reloads continue to work before shutdown starts; once
 shutdown has started, reload signal handling exits and no new reload is
-admitted. After in-flight operations drain, the broker stops command-import
-processes, which can outlive the call that started them: every command process
-group still running, including one whose call has already ended, is killed
-with `SIGKILL`. Calls waiting for a concurrency slot keep waiting during the
-operation drain; one its deadline stops reports the usual `unknown` outcome.
-`operation_cancelled` with nothing applied is only the backstop for a call that
-reaches its command after the command drain has begun. The broker waits within the
+admitted. A managed owner stops authorizing new command launches when
+drain begins. Existing commands can outlive the calls that started them.
+After the operation drain the Broker sends `SIGKILL` to each process group
+still running. A call whose operation deadline elapses can report `unknown`
+even while waiting for a concurrency slot. A call reaching the closed command
+registry reports `operation_cancelled` with nothing applied. The broker waits within the
 remaining budget, and at least 100 ms, until each process is reaped and its
 concurrency slot released, then drains audit; processes still unreaped are logged as
 `command_process_shutdown_unfinished`. A descendant that left its command's
@@ -818,25 +822,38 @@ The optional gateway listener has no `/gateway-healthz` or `/gateway-readyz`
 routes today. Do not point health probes at the gateway listener; use TCP or
 edge reachability there and the public `/v1/readyz` route for broker readiness.
 
-## Single-node ownership locks
+## PostgreSQL ownership and local locks
 
-`serve` fails closed before binding listeners unless it owns exclusive advisory
-state locks for:
+See [managed Broker availability](availability.md) for single-instance and
+warm standby deployment, routing and client recovery.
 
-- `[managed_store].path`, when `[managed_store]` is configured;
-- `[audit].path`, when `[audit]` is configured;
-- `[limits].upload_spool_dir`, always.
+Use the public readiness route to select the active Broker. A standby can
+be healthy while returning HTTP 503 from `/v1/readyz`. A clean stop can
+release ownership early. After a crash an eligible standby can acquire an
+expired lease when PostgreSQL is reachable and conflicting transactions
+have finished. A paused former owner cannot resume managed writes under a
+superseded generation. See [readiness and recovery](postgresql-commands.md#readiness-and-recovery).
 
-The broker uses small sibling lock files for managed-store and audit files
-(`<file>.agent-access.lock`) and `.agent-access-broker.spool.lock` inside the
-upload spool directory. Lock files are owner-only regular files and contain
-non-secret diagnostic metadata such as the holding executable's assembly name
-and version (`program`, `programVersion`), PID, hostname, node ID, config path,
-target paths, and lock file path. Lock file names do not depend on the
-executable, so differently named broker executables cannot own the same state
-at once. The offline
-`agent-access-broker audit verify` command takes the audit lock too, so it
-fails while a broker owns the audit database.
+A failed ownership check closes new dispatch, including queued commands
+and gateway retries. During reconfirmation an operation already started
+may continue up to its last confirmed cutoff. A successful renewal of the
+same uninterrupted term can extend the cutoff. On suspension, the Broker
+interrupts blocked gateway uploads and downloads and asks each command
+supervisor to kill and reap its process group.
+
+A paused process cannot run cleanup. A pause between a check and a send
+or spawn can delay that action until after a replacement starts. A remote
+service may have accepted a write even if the Broker has no response.
+Keep independent limits on command runtimes and descendants. Check upstream
+state before retrying a write. The replacement never replays interrupted work.
+
+Each instance takes local advisory locks on its configured audit file and
+upload spool. The lock paths are `<audit-file>.agent-access.lock` and
+`.agent-access-broker.spool.lock` inside the spool directory. The owner-only
+lock files record diagnostic metadata including executable name and version,
+PID, hostname, node ID, configuration path and target paths. Offline
+`agent-access-broker audit verify` also takes the audit lock and fails while
+the database is in use.
 
 Lock-file existence alone is not a failure. If a broker exits or the host is
 restored from backup, stale unlocked lock files can remain and the next broker
@@ -875,9 +892,28 @@ For headless service-manager reloads on Unix, send `SIGUSR2` to the broker
 process. This is the preferred hook for `systemd` `ExecReload` because it does
 not require an HTTP client.
 
-Reload is atomic for new requests: a successful reload swaps in a new snapshot,
-and a failed reload leaves the active snapshot unchanged. Concurrent reload
-attempts return `reload_in_progress`.
+A successful reload publishes a new snapshot. Concurrent reload attempts
+return `reload_in_progress`. A candidate rejected before approval leaves the
+active snapshot unchanged.
+
+For a shared settings change, stage the candidate on every host using the
+same deployment UUID and exactly the next `configuration_revision`. Advance
+`key_set_revision` for a shared key change. Keep those revisions unchanged
+for a local-only change. Validate the candidate and review
+`store verify --candidate --report /private/change.json`. Send the reload
+to the active owner, then run `store verify` on each host. A staged candidate
+cannot serve until the owner approves it. Freeze shared changes during a
+mixed-build rollout.
+
+Approval can commit before reconciliation or runtime publication finishes.
+A pending or uncertain result can close admission. Keep the staged files in
+place, inspect the approval with `store verify --report` using a fresh output
+file, and correct the cause before activating an eligible instance. Check
+readiness and the active revision before resuming traffic. An HTTP failure
+alone does not establish which revision PostgreSQL accepted. Changing
+the database endpoint, deployment ID or route-check peers requires a restart.
+Follow the [stopped approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+for changes to measured settings that cannot be reloaded.
 
 The same reload path also rotates [listener TLS identities](#listener-tls) at
 the process's configured file paths, even when the TOML content is unchanged.
@@ -1341,9 +1377,12 @@ to `repo.fetch` or `repo.push` with `reasonCode = gateway_header_denied`.
 
 Back up these items together:
 
-- A consistent managed-store SQLite backup. Use SQLite online backup while
-  running, or stop the broker before copying the database and any WAL/SHM files.
-  Copying the database file alone during writes is not a consistent backup.
+- A consistent PostgreSQL backup covering the whole managed database,
+  including the `main` schema, deployment approval, sequences, constraints
+  and functions. Preserve role mappings and privileges as part of the restore
+  plan. Record the database recovery point, deployment UUID, configuration
+  and key-set revisions and approved executables. Rehearse recovery on an
+  isolated restore with its own network and files.
 - The broker token hash key secret.
 - Every credential encryption key still used by stored credentials, identity
   inventory, delegated connections, imported secret slots, or private resources,
@@ -1354,12 +1393,11 @@ Back up these items together:
   must survive restoration.
 - The broker config and CLI config used for the deployment, plus all referenced
   provider, OAuth client, and trusted-caller secrets needed to restore service.
-- The audit store, if audit history must survive loss of the host. The managed
-  store backup does not contain it.
+- Each node’s local audit store. PostgreSQL does not contain the audit history.
 
 Losing the credential encryption keys makes managed credential material
 undecryptable. Losing the broker token hash key prevents stored broker tokens
-from resolving. Losing only the SQLite file removes principals, rights, token
+from resolving. Losing the managed database removes principals, rights, token
 records, credential metadata, encrypted credential material, Microsoft login
 links, external-group mappings, membership evidence, stored Microsoft refresh
 tokens, and pending OIDC flows.
@@ -1369,8 +1407,6 @@ runs, for example as the broker user, after provisioning the owner-only backup d
 
 ```bash
 umask 077
-sqlite3 /var/lib/agent-access-broker/state/managed-store.sqlite3 \
-  ".backup '/var/backups/agent-access/managed-store.sqlite3'"
 sqlite3 /var/lib/agent-access-broker/audit/audit.sqlite3 \
   ".backup '/var/backups/agent-access/audit.sqlite3'"
 ```
@@ -1382,7 +1418,7 @@ on a restored SQLite database before starting the broker. A restored copy keeps
 its `database_id`, so audit query cursors issued for it remain valid. Do not
 back up `*.agent-access.lock` files.
 
-Restore the SQLite backup, broker config, and broker-token key as one matched
+Restore the PostgreSQL backup, Broker config and broker-token key as one matched
 state set. A current valid Microsoft client secret and a new OIDC flow key may
 be used if pending login flows are intentionally discarded; changing either
 invalidates those flows. Changing `public_origin` also invalidates pending
@@ -1402,24 +1438,29 @@ broker-token hash key preserves their token lookup, while normal session and
 Microsoft-membership expiry checks still apply.
 ### Restore verification
 
-1. Stop the broker and prevent automatic restart. Restore into broker-owned,
-   owner-only directories with the matched configuration and secret material.
-   An online-backup database is self-contained; do not pair it with unrelated
-   stale WAL/SHM files from another snapshot.
-2. Check the restored managed database using SQLite `PRAGMA integrity_check`;
-   verify the audit database with `agent-access-broker --config <config> audit verify`
-   while stopped. Do not modify schema ledgers or delete state to clear failures.
-3. Validate configuration and start exactly one broker using a binary compatible
-   with the restored schema. Check readiness, authenticated store/config status,
-   release identity, local administrator login, credential-key readiness, and a
-   representative authorized read through intended ingress.
+1. Stop every instance and inhibit automatic starts, including standbys.
+   Isolate the original database and fence every former process before
+   replacing an endpoint. A restored lease cannot protect against a second
+   writable copy. Restore the database and matching files without exposing
+   either copy to live traffic. Restore audit files separately with owner-only
+   permissions and without unrelated WAL or shared-memory files.
+2. Run `config validate` and `store verify` against the restored deployment
+   with the approved binary and credentials. Check the deployment UUID,
+   revisions and build. Run `agent-access-broker --config <config> audit verify`
+   on each restored SQLite audit database with that service stopped. Preserve
+   evidence of failures and leave schema ledgers intact.
+3. If exports may have advanced since the backup, [reset the snapshot stream](#restore-an-access-key-snapshot-stream)
+   before resuming resolution. Start one compatible Broker. Check readiness,
+   authenticated store and configuration status, release identity, local
+   administrator login, credential-key readiness and a representative
+   authorized read through the intended ingress.
 4. Inspect retained tokens, disabled principals, Microsoft membership expiry,
    OAuth connections, private destinations, and audit continuity. A backup can
    resurrect tokens or grants changed after it was taken; reconcile those changes
    before reopening traffic. Revoke or replace credentials if exposure is possible.
 5. Record the recovery point and any lost audit interval or unverified upstream
    mutations. Test recovery regularly using independent paths and an isolated
-   listener; a second broker cannot share the production state set.
+   listener. Verify each standby before enabling automatic starts.
 
 ## Management bootstrap
 
@@ -1445,63 +1486,67 @@ route when another active user can still sign in. It works with saved access-key
 types. The blocked administrator remains disabled and directory integration
 stays on.
 
-Before you need recovery, rehearse the SQL steps once on a disposable copy
-restored from a managed-store backup, using the recovery host’s own `sqlite3`.
-Use the copy’s path in the command below. If the copy has an active
-administrator, the final query should return no row. End the rehearsal with
-`ROLLBACK;`.
+Rehearse the SQL on an isolated PostgreSQL restore before you need it.
+If the deployment already has an active administrator, the last query returns
+no row. End the rehearsal with `ROLLBACK;`.
 
-1. Confirm the user's principal ID and that their sign-in method works.
-   Stop the Broker and [back up the managed store](#backup-and-restore).
-2. Save the SQL below in `promotion.sql`. Replace `<PRINCIPAL_ID>` with the
-   verified Broker ID, keeping the single quotes. Check `sqlite3 -version`.
-   The managed store uses partial indexes and requires SQLite 3.8.0 or later.
-   If the system shell is older, use the path to a newer `sqlite3` executable
-   in step 3. Keep one connection open for the entire transaction.
-   [SQLite partial index support](https://www.sqlite.org/partialindex.html#supported_versions).
+1. Verify the principal ID and sign-in method. Stop **every** Broker for this
+   deployment, inhibit automatic starts and [take a backup](#backup-and-restore).
+   Confirm all old processes are gone, including any paused or isolated owner.
+   Keep the services stopped until the recovery transaction is resolved.
+2. Save this SQL as `promotion.sql`. Use the service's deployment UUID and
+   the verified user ID in step 3. The transaction checks both the deployment
+   and the absence of an active administrator under the Broker's writer lock.
 
 ```sql
-BEGIN IMMEDIATE;
-CREATE TEMP TABLE recovery_user AS
+BEGIN;
+SET LOCAL lock_timeout = '10s';
+SET LOCAL search_path = pg_catalog, pg_temp;
+SELECT pg_advisory_xact_lock(1094795856, 1);
+CREATE TEMP TABLE recovery_user ON COMMIT DROP AS
 SELECT principal_id, role AS previous_role,
-       strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS changed_at
-FROM principals
-WHERE principal_id = '<PRINCIPAL_ID>' AND kind = 'user' AND status = 'active'
+       to_char(clock_timestamp() AT TIME ZONE 'UTC',
+               'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS changed_at
+FROM main.principals
+WHERE principal_id = :'principal_id' AND kind = 'user' AND status = 'active'
   AND role <> 'admin'
-  AND NOT EXISTS (SELECT 1 FROM principals WHERE kind = 'user'
+  AND EXISTS (SELECT 1 FROM main.deployment_approval
+              WHERE deployment_id = :'deployment_id'::uuid AND NOT pending)
+  AND NOT EXISTS (SELECT 1 FROM main.principals WHERE kind = 'user'
                   AND status = 'active' AND role = 'admin');
-UPDATE principals SET role = 'admin', updated_at = (SELECT changed_at FROM recovery_user)
+UPDATE main.principals SET role = 'admin', updated_at = (SELECT changed_at FROM recovery_user)
 WHERE principal_id IN (SELECT principal_id FROM recovery_user);
-CREATE TEMP VIEW promoted_user AS
+CREATE TEMP TABLE promoted_user ON COMMIT DROP AS
 SELECT r.principal_id, r.previous_role, r.changed_at
 FROM recovery_user r JOIN main.principals p ON p.principal_id = r.principal_id
 WHERE p.role = 'admin' AND p.updated_at = r.changed_at;
-SELECT service FROM service_policy_management_assignments
-WHERE principal_id IN (SELECT principal_id FROM promoted_user);
-DELETE FROM service_policy_management_assignments
-WHERE principal_id IN (SELECT principal_id FROM promoted_user);
-UPDATE broker_tokens
+DELETE FROM main.service_policy_management_assignments
+WHERE principal_id IN (SELECT principal_id FROM promoted_user)
+RETURNING service;
+UPDATE main.broker_tokens
 SET revoked_at = (SELECT changed_at FROM promoted_user), revoked_by = 'operator-database-recovery'
 WHERE principal_id IN (SELECT principal_id FROM promoted_user)
   AND token_class = 'admin' AND revoked_at IS NULL;
 SELECT principal_id AS promoted_principal_id, previous_role, changed_at FROM promoted_user;
 ```
 
-3. Run the file in batch mode with `-bail`. From a terminal, run the command
-   below with the configured managed database path. It reads the SQL file first
-   and then waits for your final statement on the same connection. Batch mode
-   stops at the first SQL error and closing that connection rolls back the open
-   transaction. An interactive shell can continue after errors.
+3. Open `psql` on a direct connection to the writable database. Use a protected
+   PostgreSQL service entry with certificate verification, the necessary table
+   permissions and permission to create temporary tables. Substitute your
+   service name and set the two shell variables to the verified values.
 
    ```sh
-   { cat promotion.sql && cat; } | stdbuf -oL sqlite3 -batch -bail /path/to/managed.sqlite
+   psql -X --set=ON_ERROR_STOP=on --set=deployment_id="$DEPLOYMENT_ID" \
+     --set=principal_id="$PRINCIPAL_ID" --dbname='service=broker-recovery'
    ```
 
-   Record any service names printed first. The final query must print exactly
-   one row with the chosen ID, previous role and timestamp. Only after verifying
-   that row and seeing no errors, type `COMMIT;`, press Enter, then Ctrl-D.
-   For an empty or unexpected result, or any failed statement, type `ROLLBACK;`
-   if the connection is still open, then Ctrl-D. Resolve the cause before retrying.
+   At the prompt run `\i promotion.sql`. Record the service names returned by
+   the delete. Only if every statement succeeded and the last query returned
+   exactly one row with the intended ID, previous role and timestamp, enter
+   `COMMIT;` in the same session and confirm the server reports `COMMIT`.
+   On any unexpected result or statement failure, enter `ROLLBACK;` and
+   investigate before retrying. If the commit reply was lost, use a new
+   connection to verify the role, assignments and revocations before proceeding.
 
 4. Record the principal ID, previous role and assignments, operator, time and
    reason in your incident log. Direct SQL produces no Broker audit record.
@@ -1538,8 +1583,10 @@ sign-in to establish automatic renewal.
    Removing the registration ends its connections and users must
    reconnect after restoration. Removing application registrations also ends
    their application-issued access keys. Validate with
-   `agent-access-broker --config <recovery-config> config validate`, then start
-   a single Broker on the existing store with that configuration.
+   `agent-access-broker --config <recovery-config> config validate`, then apply
+   the [stopped approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+   with a new configuration revision and updated key-set revision. Start one
+   Broker on the existing store with that configuration.
 4. Authenticate to the management API with the temporary static token. Create
    a new local user with DB role `admin` using `POST /v1/admin/principals`.
    Enable its local password using
@@ -1549,7 +1596,8 @@ sign-in to establish automatic renewal.
 5. Restore and validate the saved configuration with managed identity, the
    `broker_tokens` source, Microsoft sign-in and directory integration on,
    classless administration off, and no static source or static admin list.
-   Restart the Broker, retire the temporary static token, and verify the new
+   Stop the recovery Broker, approve the restored settings as the next revision,
+   retire the temporary static token, restart and verify the new
    administrator can sign in locally, change the password, and open an admin
    page. Verify linked membership after the startup refresh.
 
@@ -1781,180 +1829,34 @@ assets, configuration, and persisted schema. Use matching clients that consume
    secret keys. Confirm that the previous artifacts and backup can be restored.
    Exercise the upgrade against an independent restore with isolated paths and
    no production write credentials before the maintenance window.
-3. Stop routing new agent work, drain/stop the broker, and deploy the matching
-   binary and portal/client artifacts. One process must own the state set; this
-   is not a shared-database rolling deployment.
-4. Validate the new configuration with the new executable's `config validate`,
-   which reports settings the release requires. For a supported managed-store
-   forward migration, temporarily set `auto_migrate = true` for startup. Reload
-   never migrates. Review startup migration output and authenticated
-   `admin store status`.
-5. Check liveness/readiness, admin/local login, release provenance, configured
-   integrations, representative authorized reads and safe denial probes, and audit
-   correlation. Test optional MCP/Git ingress separately if used.
-6. Return `auto_migrate` to `false`, remove temporary bootstrap/recovery settings,
-   validate/reload, confirm status, and resume traffic. Retain the pre-upgrade
-   backup under your normal recovery policy.
+3. For an incompatible change, stop routing work, drain every instance and
+   inhibit automatic restarts. Use the [compatible patch procedure](postgresql-commands.md#roll-out-a-compatible-patch)
+   only for an explicitly tested pair with unchanged settings and keys.
+4. For an existing PostgreSQL deployment, follow the
+   [migration and approval instructions](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
+   Startup and reload require an initialized, supported schema. The initial
+   PostgreSQL baseline is `001_managed_postgresql`. For a SQLite installation,
+   complete prior upgrades using its own release through
+   `046_microsoft_membership_lifetime`. Then follow the
+   [one-way import procedure](postgresql-commands.md#import-a-stopped-sqlite-copy).
+   Keep the original store offline. A partial or unknown source ledger cannot
+   be imported.
+5. Verify each staged host using the production listener options and service
+   credentials. Check readiness, authenticated `agent-access admin store status`,
+   deployment ID, schema version, release provenance, local administrator
+   login, audit health and representative allow and deny cases. Enable routing
+   only to the ready owner.
 
-Migration `026_trusted_user_identity` follows `025_principal_access`. It creates a
-shared identity-access gate for every human, preserves existing inventory pause
-state (including removed inventory), preserves encrypted inventory with an initial
-revision, and creates no username bindings. Inspect gate metadata after upgrade,
-then add intended exact namespace/name bindings explicitly. Inventory changes do
-not pause or disable username access. Deploy matching portal/CLI artifacts for the
-separate **Identity access**, bindings and **Identity token** controls. Review
-[management API](http-api.md#administrator-identity-access-and-bindings) automation
-against the current version-checked routes and
-[breaking changes](../CHANGELOG.md) before enabling traffic.
-
-Migration `027_command_imports` follows `026_trusted_user_identity`. It adds the
-nullable accepted-metadata column for command imports and widens imported
-credential slots to `basic_api_token`, copying every existing slot row unchanged.
-Stored import credentials keep working without reentry; no operator action is
-needed beyond the usual forward-migration steps.
-
-Migration `028_oauth_revocations` follows `027_command_imports`. It adds the
-`oauth_revocations` table, which keeps the encrypted tokens of OAuth families
-the Broker ends until they are revoked at the provider (see
-[remote revocation](oauth.md#remote-revocation)), and changes no existing row.
-No operator action is needed beyond the usual forward-migration steps. Pending
-revocations join key readiness, the used-key inventory and rewrap, so keep an
-encryption key until `admin credentials rewrap` has moved them and readiness
-passes without it. Rolling back across `028` needs the backup taken before it:
-the previous binary refuses the migrated store. Revocations that were pending at
-rollback are lost with the restored backup, and their tokens stay valid at the
-provider; revoke the application there for the affected people.
-
-Migration `029_identity_access_path_controls` follows `028_oauth_revocations`.
-It adds the per-path **Enabled** and **Read-only** settings of
-[managed identity](managed-identity.md#access-path-controls): `read_only` on
-username bindings, and `enabled` and `read_only` on identity-token records. Access
-is unchanged: existing binding Enabled values and shared pauses are kept, identity
-tokens default to enabled, and Read-only defaults to off. It adds a
-not-configured identity-token record (no secret) for each human without one and
-leaves existing secrets, fingerprints and revisions unchanged; from this version
-every human must have exactly one record, and a missing record fails readiness.
-No operator action is needed beyond the usual forward-migration steps. Deploy the
-matching portal and CLI, which change these settings with
-`identity-bindings update` and `identity-token update`. Review CLI scripts that
-change bindings against [breaking changes](../CHANGELOG.md). Rolling back
-across `029` needs the backup taken before it: the previous binary refuses the
-migrated store, and settings changed after the upgrade are lost with the restored
-backup.
-
-Migration `030_group_auto_enrollment` follows `029_identity_access_path_controls`.
-It adds the managed-group setting for automatically adding new Microsoft users,
-defaulting to off for every existing group. It does not change existing group
-memberships or JIT admission. Deploy matching portal and CLI artifacts to manage
-the setting. Administrators enable it per group after upgrade; no TOML change or
-reload is needed. Rolling back across `030` requires the pre-migration backup,
-as the previous binary refuses the migrated store.
-
-Migration `031_oidc_membership_renewal` follows `030_group_auto_enrollment`.
-It adds an empty table for the Microsoft refresh tokens that sign-in stores when
-`browser_auth.oidc.microsoft.membership_renewal` is enabled, and changes no
-existing data; no operator action is needed beyond the usual forward-migration
-steps. Check the current
-[membership renewal defaults](#microsoft-membership-renewal). The stored
-tokens are encrypted under the credential key ring and join key readiness and
-`admin credentials rewrap`. Rolling back across `031` needs the backup taken
-before it: the previous binary refuses the migrated store. The restored backup
-holds no tokens stored after it, but those tokens stay valid at Microsoft:
-deleting the Broker's copy of a refresh token does not revoke it there, so
-follow [revoking stored refresh tokens](#revoking-stored-refresh-tokens) when
-that matters.
-
-Migration `032_imported_source_documents` follows `031_oidc_membership_renewal`.
-It adds an empty table for uploaded Swagger/OpenAPI definitions and leaves
-existing imports unchanged. Apply the usual backup and forward-migration steps,
-and deploy matching Broker, CLI and portal artifacts for the upload flow.
-Uploaded documents are retained in the database and its backups; URL imports
-continue to fetch only for discovery or manual refresh. Rolling back across
-`032` requires the pre-migration backup, even if no document has been uploaded.
-See [uploaded documents](imported-openapi.md#uploading-and-replacing-a-document).
-
-Migration `035_imported_gateway_routes` adds durable routing generations for
-OpenAPI HTTP gateway imports without rewriting existing plans or credential
-rows. Back up the managed database before first startup with this binary;
-`auto_migrate = true` admits the additive migration. Upgrade the Broker, CLI and
-portal together for the explicit gateway and verification-capability contracts.
-Retained gateway routes are rebuilt offline; a missing adapter/module leaves its
-imports unavailable. Older binaries reject the newer migration ledger. Rollback
-requires restoring the matching pre-upgrade database, configuration, keys,
-binary and portal together; do not remove the table or edit migration history.
-See [gateway route persistence](database.md#imported-service-records).
-
-Migration `036_microsoft_enrollments` adds explicit pending tenant/email
-reservations and the principal's durable Microsoft initial-group-assignment
-marker. It creates no enrollment from existing profile email and marks every
-existing principal processed, including never-used Microsoft links, without
-backfilling groups. New principals start unprocessed and receive then-current
-defaults at their first successful Microsoft sign-in, including prepared and
-Object-ID-linked accounts. Back up before startup with `auto_migrate = true` and
-upgrade Broker, CLI and portal together. Older binaries reject the newer ledger;
-rollback requires the matching pre-migration database, configuration, keys and
-binary. Do not drop the new table/column or edit migration history.
-
-Migration `037_application_access` adds the tables behind
-[registered applications](applications.md) and the nullable
-`broker_tokens.application_access_id`. It changes no existing row, token or
-setting, and nothing uses it until an `[applications.<id>]` table is
-configured. Back up before startup with `auto_migrate = true` and upgrade
-Broker and CLI together: the runtime catalog gains the `account_management`
-route access, which an older CLI does not parse. Older binaries reject the
-newer ledger; rollback requires the matching pre-migration database,
-configuration, keys and binary. See
-[application access storage](database.md#application-access).
-
-Migration `040_access_keys` adds the tables for
-[access keys and usernames](database.md#access-keys-and-usernames) and
-the column `principals.account_username_mode`, in which every existing person
-starts on `from_email`. The migration gives each existing service account
-its username when its principal ID is valid and outside the reserved `aab_`
-namespace, and names no person itself.
-Nothing is derived until `[usernames].email_domains` is configured. Once
-it is, the Broker names the existing people whose email is in a listed
-domain shortly after it starts or reloads, in batches beside serving, and
-writes a `account_usernames.assigned` audit record for each batch that named
-somebody; a failed fill is logged as `account_username_fill_failed`, audited, and
-tried again at the next reload or startup. Shutdown stops the fill between
-batches after the committed batch's audit completes. Names on
-`[usernames].existing_usernames` are allocated but usable only after an
-administrator confirms each account (see the
-[administrator guide](administrator-guide.md#how-people-get-their-usernames)).
-Once a person holds a username, a service account cannot be created under
-that ID. It also adds
-the tables for [access key types](roles.md#access-key-types), empty: no
-account or group may hold any access key type until an administrator allows
-it. Back up before startup with `auto_migrate = true`. Older binaries reject
-the newer ledger; rollback requires the matching pre-migration database,
-configuration, keys and binary.
-
-Migration `041_application_access_keys` adds nullable immutable access links
-and Broker-tools fingerprints to `access_keys`, with indexes for lookup,
-per-access caps and retention. Existing keys and type links are unchanged.
-Back up before startup with `auto_migrate = true` and upgrade Broker and portal
-together for consent's `accessKeyTypes`. Older binaries reject the newer
-ledger; rollback requires the matching pre-migration database, configuration,
-keys and binary. Do not remove columns or edit the ledger. See
-[application access storage](database.md#application-access).
-
-Migration `042_application_grants` stores each connected access as a grant and
-keeps its existing refresh token, Broker tokens and application keys usable.
-Back up before starting the new Broker with `auto_migrate = true`. Upgrade
-the Broker, CLI and portal together for sign-in listing and removal. Check
-`agent-access admin store status` for `042_application_grants` and verify
-refresh on the isolated restored copy. For rollback, restore the pre-042
-database with its matching executable, configuration and keys. See
-[application access storage](database.md#application-access).
-
-Migration `043_application_client_ids` preserves existing sign-ins,
-credentials and pending authorizations. It renames the grant's client
-binding to `client_id` and removes unused columns. Back up before startup
-with `auto_migrate = true` and check `agent-access admin store status` for
-`043_application_client_ids`. For rollback, restore the matching pre-043
-database, configuration, keys and executable. See
-[application access storage](database.md#application-access).
+**Account usernames and access-key types.** [Usernames](database.md#access-keys-and-usernames)
+are derived after `[usernames].email_domains` is configured. After startup
+or reload, the Broker processes eligible accounts in batches alongside serving.
+It records `account_usernames.assigned` for each batch that assigned names.
+A failed fill logs `account_username_fill_failed`, is audited and retries at
+the next reload or startup. Shutdown stops between batches after completing
+the committed batch’s audit. Names on `[usernames].existing_usernames` need
+administrator confirmation before use. Once a person holds a username,
+a service account cannot be created under that ID. Verify
+[access key type permissions](roles.md#access-key-types) separately.
 
 **Credential resolution capacity.** Upgrade resolving services before the
 Broker. Both access keys and identity tokens can now resolve for owners in
@@ -1973,27 +1875,35 @@ with stale permissions. Verify fresh lookups and successful snapshot
 replacement. On rollback, downgrade the Broker first and reconcile large
 cache entries, snapshots and consumer settings before downgrading consumers.
 
-Back up before applying `044_access_key_snapshots` with `auto_migrate = true`. Existing access keys keep working on individual lookup. Before granting an export, account for any eligible older keys in that caller’s types. An export returning 409 `snapshot_incomplete` identifies a scope containing an eligible key that requires retirement or reissuance. A 409 `snapshot_capacity_exceeded` means the complete export exceeds its configured capacity. Adjust the scope or the limits before retrying. An older binary requires its matching pre-migration store and configuration. If restoring an older store loses export history, stop all serving instances, make a backup and reset the restored store’s export sequence before serving queries:
+Before granting an export, account for any eligible older keys. A 409
+`snapshot_incomplete` identifies a scope containing an eligible key that
+requires retirement or reissuance. A 409 `snapshot_capacity_exceeded` means
+the complete export exceeds configured capacity. Adjust the scope or limits
+before retrying.
+
+### Restore an access key snapshot stream
+
+If a restore loses export history, keep all serving instances stopped,
+verify the restored target and back it up. In a direct connection to that
+deployment run the following transaction.
 
 ```sql
-BEGIN IMMEDIATE;
-UPDATE access_key_snapshot_sequence
-SET stream_id = lower(hex(randomblob(16))), generation = zeroblob(8)
-WHERE singleton = 1;
-COMMIT;
+BEGIN;
+SET LOCAL lock_timeout = '10s';
+SELECT pg_catalog.pg_advisory_xact_lock(1094795856, 1);
+UPDATE main.access_key_snapshot_sequence
+SET stream_id = replace(gen_random_uuid()::text, '-', ''),
+    generation = decode('0000000000000000', 'hex')
+WHERE singleton = 1
+RETURNING stream_id;
 ```
 
-Verify one updated row. Have consuming resolvers retire the prior binding and establish a fresh online baseline. See [snapshot storage](database.md#schema-model).
+Verify that exactly one row returned a new stream ID. Enter `COMMIT;` in
+that session only after this check, otherwise enter `ROLLBACK;`. Have
+consuming resolvers retire the prior binding and establish a fresh online
+baseline before using cached results. See [snapshot storage](database.md#schema-model).
 
-Migrations `045_microsoft_directory` and `046_microsoft_membership_lifetime`
-preserve existing mappings and deadlines. Back up before upgrading with
-`auto_migrate = true`. Upgrade the Broker and portal together. After startup,
-check `agent-access admin store status` for `046_microsoft_membership_lifetime`.
-For rollback, restore the matching pre-upgrade database, configuration, keys
-and executable together. If the backup is at 044 or later and the Broker
-served exports after it was taken, follow the
-044 procedure above to reset the export sequence and establish a fresh baseline
-with each consuming resolver before resuming queries.
+### Verify integrations during upgrade
 
 **Before upgrading a Microsoft sign-in installation**, check
 `[browser_auth.oidc.microsoft]`. An omitted `membership_renewal` now enables
@@ -2003,8 +1913,8 @@ credential encryption and backups first. To keep interactive refresh only,
 set `membership_renewal = false` before startup. Existing `false` settings
 are respected. Neither Microsoft sign-in nor directory integration turns on
 automatically. Anyone partway through Microsoft sign-in during the upgrade
-may need to start that sign-in again. The migration preserves existing
-browser sessions.
+may need to start that sign-in again. An import preserves existing browser sessions subject to their normal expiry
+and policy checks.
 
 For [automatic renewal](#microsoft-membership-renewal), have users who rely
 on Microsoft groups check **Account → Microsoft groups**. Anyone without a
@@ -2012,11 +1922,6 @@ usable credential signs in to the Broker with Microsoft once before the
 displayed deadline. An existing browser session, a local login, consent to
 another application or a GitLab connection cannot supply this credential.
 Local-only users and service accounts require no action.
-
-If a pre-release build recorded `044_microsoft_directory`, Broker refuses
-startup with “managed store schema is not supported by this broker” and leaves
-the database untouched. Restore the backup taken before that pre-release
-upgrade, then upgrade the restored store with this build.
 
 Accepted HTTP gateway response declarations containing `*/*` or `type/*` require
 a Broker with [response media range support](http-gateway-setup.md#response-media-declarations),
@@ -2027,8 +1932,7 @@ does not remove its stored plan. Before downgrading, restore a compatible pre-wi
 managed-state backup with matching configuration, keys and binaries using the
 matched-backup procedure above.
 
-Migrations `033_agent_token_issuance` and `034_agent_token_issuance_contexts`
-require explicit context permission for new personal issuance; follow the
+New personal issuance requires explicit context permission. Follow the
 [issuance upgrade and recovery procedures](#agent-token-issuance-upgrade).
 
 Command imports can opt resource types out of exclusions with
@@ -2078,13 +1982,7 @@ cap and encoded length or a labeled lower bound; it records no metadata contents
 Sensitive binary downloads carry `Cache-Control: no-store`. See
 [raw download negotiation](http-api.md#raw-download-negotiation).
 
-Databases predating `014_resource_policy_baseline` cannot be upgraded in place.
-They are rejected without modification even with `auto_migrate = true`. Create a
-fresh store at a new path, then reconstruct principals, credentials, resources,
-groups, grants, and tokens through supported administration. Keep the previous
-installation/state separately for rollback.
-
-If verification fails, stop the new broker and restore the previous binary,
+If verification fails, keep all instances stopped. Restore the previous binary,
 portal/client artifacts, matching config, managed-store backup, and keys. Restore
 or preserve audit history according to the incident/recovery plan. Do not start
 an older binary against a database that the new version migrated. There is no
@@ -2161,15 +2059,10 @@ To upgrade:
    selects. They remain listed for their owners and administrators until
    deleted.
 
-Credential connections add no migration of their own, so rolling back follows
-the [general rollback rule](#upgrade-and-rollback): the store refuses a binary
-whose schema predates the database's, and rolling back across any migration
-needs the backup taken before it.
+Follow the [general rollback rule](#upgrade-and-rollback). Use matching
+artifacts, approvals, configuration, backups and keys. Review credentials
+that could become active again when an earlier configuration returns.
 
-- **Immediate rollback**, before anything is written under the new version, is
-  the previous binary with its previous configuration. Tokens the new
-  configuration did not read become active again as stored, tokens stored under
-  new connection IDs are ignored, and credential rights keep their stored keys.
 - **Rollback after writes is not lossless.** Saving a connection's token
   replaces the principal's row for that connection in place, including its
   profile and secret. Deleting unselected tokens removes them, and reconnecting
@@ -2313,23 +2206,10 @@ group IDs per enabled context. API and CLI policy writes replace the complete
 pair and are last-writer-wins. See [HTTP contracts](http-api.md) and
 [CLI commands](cli.md).
 
-Migration `034_agent_token_issuance_contexts` follows 033. Take the matched
-pre-upgrade backup and retain the previous binary. Apply 034 at startup with
-`auto_migrate = true` and the **unchanged pre-upgrade context registry**. The
-transaction seeds each existing enabled account/group policy with all contexts
-in that configuration, including inactive owners and groups without grants.
-Inherit and Disabled retain empty lists. With no `[execution_context]` section,
-the seed writes the real context `default`. Verify the resulting policies before
-changing the registry, then return `auto_migrate` to `false`.
-
-The seed runs only once, atomically with SQL, validation and the ledger update.
-A failed 034 transaction leaves schema 033 intact; a concurrent initializer must
-recheck the ledger before applying it. It preserves modes, account data and all
-token rows byte-for-byte. Reopening, reloading or adding a context never expands
-the saved lists. New accounts default to Inherit with no contexts and new groups
-to Disabled with no contexts. Reload cannot apply pending migrations, and an
-older binary refuses schema 034. Rollback requires the matching pre-upgrade backup
-and binary, never a manual ledger edit.
+The import preserves saved issuance modes and context selections. Reopening,
+reloading and adding a context do not expand those selections. New accounts
+default to Inherit with no contexts and new groups to Disabled with no
+contexts. Verify effective policies before changing the registry.
 
 ### Issuance context retirement and recovery
 
@@ -2412,20 +2292,13 @@ current maximum, for accounts that are allowed it then: no saved setting
 names the restored ID, so it is on for nobody until an
 administrator allows it again.
 
-### Read-only token backfill and collision recovery
+### Read-only tokens and personal issuance
 
-Migration `033_agent_token_issuance` follows `032_imported_source_documents`.
-Take the matched pre-upgrade backup described above before attempting it, and
-retain the previous binary. Deploy matching Broker, CLI and portal artifacts:
-agent-token issue and preview bodies now require an explicit Boolean `readOnly`,
-and CLI issuance requires `--read-only true|false` for `agent_invoke`.
-Management token classes reject that flag/field.
-
-Migration 033 initializes account modes to Inherit and group modes to Disabled.
-After the complete upgrade, these have empty context lists. An administrator
-must explicitly grant personal issuance permission, including for administrator
-accounts. Roles, self-service and existing tokens remain unchanged. Configure
-intended access after startup, for example (with `default` configured):
+Agent-token issue and preview bodies require an explicit Boolean `readOnly`.
+The CLI requires `--read-only true|false` for `agent_invoke`. Management token
+classes reject that field. An administrator must grant personal issuance
+permission explicitly, including for administrator accounts. The following
+example assumes the `default` execution context is configured.
 
 ```bash
 agent-access admin groups update engineering-readers --agent-token-issuance read_only --agent-token-issuance-context default
@@ -2440,47 +2313,10 @@ not contribute. See
 [issuance rules](roles.md#agent-token-issuance). Administrative issuance remains
 available under administrator write authority independently of personal mode.
 
-The migration adds `readOnly: false` to existing agent-token scopes objects to
-preserve their behavior, including paused, expired and revoked tokens. It does
-not repair malformed JSON, non-object scopes, missing/invalid contexts, unknown
-members or invalid restrictions. These remain denied. After migration, the
-current parser requires the Boolean; current-schema opens do not rewrite rows.
-
-Before changing any token, the migration scans for an already present top-level
-`readOnly` key. Any unrevoked collision aborts the whole migration, including
-paused or expired tokens, and reports every colliding unrevoked token ID only.
-A previously unsupported key must not become valid authority through the upgrade.
-Already irrevocably revoked colliding rows remain byte-for-byte unchanged and
-unusable. The migration never automatically repairs, revokes or deletes them.
-
-For a collision failure:
-
-1. Preserve failed startup evidence and the original store. Stop the failed new
-   process. SQL, seed work, validation and ledger advancement have rolled back;
-   the original store is unchanged at schema 032.
-2. Start the previous binary against that unchanged store using its matching
-   configuration. If the original store is suspect, restore the matched
-   pre-upgrade backup first. Keep agent traffic drained during recovery.
-3. Using administrator credentials and the previous CLI, revoke every reported
-   ID; no owner lookup or direct database edit is needed:
-
-   ```bash
-   /path/to/previous/agent-access --config /secure/operator.toml \
-     admin tokens revoke <token_id>
-   ```
-
-   The equivalent authenticated HTTP operation is
-   `DELETE /v1/admin/tokens/{token_id}`. Revocation is permanent; do not attempt
-   to alter the unsupported scopes or enable the token.
-4. Stop the previous process, take a fresh matched pre-upgrade backup, then
-   retry startup with the new binary and temporary `auto_migrate = true`.
-   Irrevocably revoked collisions are preserved and no longer block migration.
-5. Complete the usual readiness and access checks and restore `auto_migrate = false`.
-
-After a successful migration the older binary refuses the newer schema.
-Rollback requires the matching pre-upgrade database backup and binary; never
-lower the ledger version in place.
-
+The transfer preserves token hashes, scopes, pauses, revocations and expiry.
+Resolve any earlier token-scope migration failure under the matching SQLite
+release before taking the final source copy. Never edit a migration ledger
+to force acceptance.
 
 ## Common failures
 
@@ -2516,9 +2352,10 @@ thresholds; raising invocation limits does not raise login budgets.
 
 | Reason code | Operator action |
 | --- | --- |
-| `managed_store_migration_required` | For a supported forward migration, back up the store and start once with `auto_migrate = true`; return it to `false` afterward. Reload does not migrate. For an unsupported older schema, restore a compatible backup or deliberately initialize a fresh empty store. See [database migrations](database.md#schema-model). |
-| `managed_store_unavailable` | Check the SQLite path, parent directory, file permissions, locks, and disk health. |
-| `config_admission_failed` during reload | Check candidate config runtime admission errors. If the error mentions a state lock, stop the process holding the candidate managed-store, audit, or upload-spool path, or change the candidate paths to a disjoint state set. Changes to `audit.type` or the node ID, and a SQLite `audit.path` that is missing or needs migration, require a restart. |
+| `managed_store_migration_required` | Verify the deployment and schema with `store verify`. Follow the [stopped migration procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation) for supported changes. |
+| `managed_store_unavailable` | Check PostgreSQL reachability, TLS, authentication, connection limits, locks, writable routing and the active owner's readiness. |
+| `managed_store_outcome_unknown` | Check durable state from the ready owner before repeating a write. An unconfirmed token issue or credential change can already have committed. |
+| `config_admission_failed` during reload | Review the approval, deployment UUID, candidate revision and local audit and spool locks. A changed database endpoint, audit backend, node ID or route-check configuration needs a restart. SQLite audit files must already be initialized for reload. |
 | `encryption_key_missing` | Restore or configure the key id referenced by stored credential material. |
 | `encryption_key_invalid` | Replace malformed key material with a 32-byte base64url value. |
 | `credential_decrypt_failed` | Check that the correct encryption key is configured and that the store was not restored from mismatched key material. |
@@ -3208,24 +3045,21 @@ independently to the usual defaults. See
   cannot refresh under the changed registration. The person signs in again.
   Each reload or startup that ended credentials writes one
   `applications.tokens.reconciled` audit record per application and reason.
-  Its `revokedTokens` counts both Broker tokens and keys. The step runs once the new configuration
-  is active and holds off token requests and further reloads until it has
-  finished, even when the reload request itself is abandoned; a rejected
-  reload ends nothing. If the step fails, the reload still succeeds, reports
-  `applicationTokens.status: "failed"` in its result and in
-  `lastReloadAttempt.message`, logs `application_token_reconciliation_failed`
-  and writes an `applications.tokens.reconciled` audit record with decision
-  `error`. Tokens minted from then on already follow the new registration;
-  reload again, or restart, to end the remaining ones. Key evaluation always
-  checks current access and registration state, so a failed reconciliation
-  cannot keep a key active after its registration is removed or disabled.
+  Its `revokedTokens` counts both Broker tokens and keys. The Broker
+  reconciles under the mutation lock before publishing the candidate, even
+  if the reload caller disconnects. Failure blocks publication, logs
+  `application_token_reconciliation_failed` and attempts to record
+  `applications.tokens.reconciled` with decision `error`. A pending approval
+  requires the target configuration for recovery. Inspect the durable
+  approval, repair the cause and confirm successful reconciliation and
+  readiness before restoring traffic.
 - At startup the same step must succeed before the Broker serves. If it
   fails, startup stops with `application token reconciliation failed at
   startup`, after logging `application_token_reconciliation_failed` and
   writing the audit record: a token minted under an earlier registration
   would otherwise keep authority the configuration no longer grants. Restore
-  write access to the managed store (a locked or read-only database is the
-  usual cause) and start again; nothing needs to be repaired by hand.
+  PostgreSQL access, check the rejected records and retry with the approved
+  configuration after resolving the cause.
 - Shutdown waits, within `--shutdown-timeout-ms`, for token requests,
   revocations and a reload's reconciliation that are still completing, so
   that their audit records are written before the audit store closes, also

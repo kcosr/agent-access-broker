@@ -7,8 +7,9 @@ Start or reseed the local managed portal demo:
 ```
 
 The launcher supports macOS and Linux. Install Rust/Cargo, Node.js/npm,
-Python 3, OpenSSL, PostgreSQL 16 or later, `curl`, and `jq`, then run `npm --prefix apps/portal ci` before the
-first launch. On macOS, also install the Xcode Command Line Tools. The launcher
+Python 3, OpenSSL, PostgreSQL 16 or later, `curl`, and `jq`, then run
+`npm --prefix apps/portal ci` before the first launch. On macOS, also
+install the Xcode Command Line Tools. The launcher
 builds a release broker and portal assets when they are missing. To reuse a
 debug build or a custom Cargo target directory, set `AAB_DEMO_BROKER_BIN` to
 the executable's absolute path. It checks port availability and the identity
@@ -125,8 +126,8 @@ The seeder refuses a running broker or an unsupported database schema, holds
 the local audit writer lock while writing, and creates an owner-readable SQLite backup
 beside the audit database. Repeating it replaces only records carrying its
 `demo-showcase` marker. Use `--dry-run` to inspect fixture counts without writing
-and `--demo-dir` for an isolated demo directory. Python 3 with SQLite 3.43 or
-newer and `lsof` are required.
+and `--demo-dir` for an isolated demo directory. Install Python 3 with
+SQLite 3.43 or newer, the PostgreSQL client library `libpq` and `lsof`.
 
 Open Audit and search for `demo-showcase` to isolate the samples. Download
 records have `started` and `completed` phases; management records have
@@ -136,8 +137,10 @@ reason filters operate on the same populated database as the portal.
 `resume-managed-web-demo.sh` starts the private PostgreSQL server if needed
 and retains both databases, generated configuration,
 passwords, tokens, portal assets, and log. The initial launcher saves the
-settings needed to resume in its private credentials file. Use the initial
-`start-managed-web-demo.sh` only when you intend to wipe and reseed the demo.
+settings needed to resume in its private credentials file. Resume with the
+same Broker executable and portal assets. A different build requires
+[deployment approval](../docs/postgresql-commands.md) before it can serve.
+Use `start-managed-web-demo.sh` only when you intend to wipe and reseed the demo.
 
 ## Capture showcase and walkthrough images
 

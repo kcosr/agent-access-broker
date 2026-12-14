@@ -27,8 +27,11 @@ Release preparation stamps these notes as the release notes. See the
   broker/CLI upgrade; do not reuse an older CLI or portal asset directory.
 - Review the [release notes](../CHANGELOG.md), the current
   [database migration contract](database.md), and the installed configuration.
-  Remove obsolete fields before validation. Back up existing managed and audit
-  databases and all required keys before starting a newer binary.
+  Remove obsolete fields before validation. Back up the managed database,
+  each local audit store and all required keys. Record the deployment ID,
+  approved settings and build identities for recovery. Review the
+  [PostgreSQL command reference](postgresql-commands.md) before changing
+  the approved release or importing a stopped SQLite store.
 - Plan the [upgrade and rollback](operator-guide.md#upgrade-and-rollback) together.
   An older binary may reject an upgraded database; restore the matched pre-upgrade
   configuration, state, keys, binaries, and portal when rollback requires it.
@@ -253,9 +256,12 @@ Validate all three published configuration templates:
 
 Configuration validation checks schema and supported local validation rules.
 It does not create a managed store, bootstrap an administrator, test a user's
-credential, or prove the production ingress is secure. Complete a fresh-store
-bootstrap test and an upgrade/restore rehearsal using a protected copy of existing
-state when accepting an upgrade.
+credential, or prove the production ingress is secure. Rehearse a fresh
+bootstrap with `store init`. For a SQLite migration, run `store import-sqlite`
+against a separate empty PostgreSQL target and a protected copy of the stopped
+source. Never initialize the import target first. Rehearse upgrades and
+restores with isolated copies of existing state. Run `store verify` with the
+same listener flags as `serve` and check the deployment ID on each host.
 
 Complete qualification against the final clean candidate commit and freshly
 built Broker, CLI, and portal from that commit. Preserve the receipt, each command
@@ -376,16 +382,20 @@ Follow the [operator guide](operator-guide.md) and
 [administrator guide](administrator-guide.md) to verify the deployed environment:
 
 1. Confirm the HTTPS origin, restricted listener access, immutable portal assets,
-   owner-only state/key directories, and required identity. Confirm `/v1/healthz`
-   and `/v1/readyz`, then check authenticated broker status and provenance.
+   owner-only state/key directories, and required identity. Check `/v1/healthz`
+   on each host. Expect `/v1/readyz` to return 200 only on the serving Broker
+   and 503 on each standby. Verify authenticated status and build provenance.
    When using ingress, verify `network.trusted_proxies` names its exact peers,
    ingress strips client-supplied forwarded-address headers and sets verified
    addresses, and audit distinguishes clients through that ingress. Direct
    connections retain their TCP peer address. Confirm a client's failed
    logins do not lock out the same account from a different resolved source.
-2. Bootstrap the first administrator, change its initial password, create a second
-   recovery administrator, remove the bootstrap fields, and return
-   `managed_store.auto_migrate` to `false` after successful startup/migration.
+2. For a new store using `[management.initial_admin]`, change the initial
+   password and create a second recovery administrator. Remove the bootstrap
+   fields on every host and advance `managed_store.configuration_revision`
+   once. Apply the [configuration change](configuration.md#managed-configuration-changes)
+   and verify administrator access. After an import, verify the retained
+   administrators and their recovery access.
 3. Add one integration, a narrowly scoped resource and read grant, a user-owned
    credential or approved service credential, and explicit personal Read-only
    issuance permission for an explicit configured context. Verify a mixed-group
@@ -403,9 +413,14 @@ Follow the [operator guide](operator-guide.md) and
 5. Pause or revoke the test token and confirm access stops. Confirm the audit trail
    contains the intended principal, context, decision, and request identifiers
    without passwords, execution credentials, or private resource attributes.
-6. Verify a stopped-store backup and restore, audit verification, and restart.
-   Confirm recovery retains principals, grants, encrypted credentials, and key
-   readiness. Record the recovery owners and retention policy.
+6. Restore PostgreSQL and the local audit stores separately in isolation.
+   Verify audit integrity. Confirm that the approved deployment can start
+   and read the restored principals, grants and encrypted credentials with
+   the retained keys. Record the recovery owners and retention policy.
+7. For a multi-host deployment, follow the [availability guide](availability.md)
+   to stop the serving Broker during a controlled test. Confirm traffic
+   reaches the newly ready Broker, only one host serves after the original
+   returns and the proxy never retries a mutation.
 
 ## Publishing
 
