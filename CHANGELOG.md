@@ -17,7 +17,7 @@ All notable changes to this project are documented in this file.
   Audit stays local. Static configurations
   can still run without a managed database. See
   [upgrade and rollback](docs/operator-guide.md#upgrade-and-rollback).
-  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#167](https://github.com/kcosr/agent-access-broker/pull/167))
+  ([#134](https://github.com/kcosr/agent-access-broker/pull/134), [#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))
 
 - **Update provider SDK implementations.** Implement `deployment_settings`
   on backend and gateway configurations and make `DelegatedLease::mark_rejected`
@@ -361,7 +361,7 @@ All notable changes to this project are documented in this file.
   with `[postgresql].request_snapshot_poll_interval` (default `5s`).
   Reconcile uncertain writes before retrying. See
   [availability and recovery](docs/availability.md).
-  ([#167](https://github.com/kcosr/agent-access-broker/pull/167))
+  ([#167](https://github.com/kcosr/agent-access-broker/pull/167), [#169](https://github.com/kcosr/agent-access-broker/pull/169))
 
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
   for individual entries and notes. With both grants, request the first page
