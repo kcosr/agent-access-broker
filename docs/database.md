@@ -1568,8 +1568,11 @@ without recompiling or fetching the document. Store integrity validation also
 checks the retained bytes against their recorded length and digest.
 
 Source replacement and its preview/quarantine commit together under service and
-catalog revision checks. Failed preparation or publication rolls back the
-replacement. Empty-draft scheme/delivery edits retain uploaded bytes; changing
+catalog revision checks. Failed preparation rolls back the replacement.
+If the commit could have reached PostgreSQL and Broker cannot establish
+which catalog to publish, the process closes admission. A fresh activation
+loads the committed catalog before serving. Empty-draft scheme and delivery
+edits retain uploaded bytes. Changing
 the draft away from upload deletes the row in that same update transaction.
 
 `imported_gateway_routes` stores the complete current and historical routing

@@ -1121,7 +1121,7 @@
           <text class="d-title" x="904" y="256">Upstream call</text>
           <text class="d-small" x="904" y="274">configured auth</text>
         </svg>
-        <figcaption><b>Figure 4.</b> Credentials are encrypted in the database and decrypted for authorized use. Encryption keys are stored separately.</figcaption>
+        <figcaption><b>Figure 4.</b> Managed credentials are encrypted in PostgreSQL and decrypted for authorized use. Encryption keys are stored separately.</figcaption>
       </figure>
 
       <div class="cols2" style="margin-top:28px">
@@ -1479,7 +1479,7 @@
         <ul class="list" style="margin-top:16px">
           <li><b>Invocation limits.</b> Personal and shared service caps apply together. Changing tokens or clients does not reset the principal's allowance.</li>
           <li><b>Admission.</b> Excess requests wait within configured limits or are rejected before execution. Upstream throttling is reported separately.</li>
-          <li><b>Scope.</b> Counters are local to one Broker process, not distributed quotas. See <a href="configuration.md#service-invocation-limits">invocation limits</a> for configuration and queuing behavior.</li>
+          <li><b>Scope.</b> One Broker serves at a time. Local counters can reset on <a href="availability.md">takeover</a>. See <a href="configuration.md#service-invocation-limits">invocation limits</a> for configuration and queuing behavior.</li>
           <li><b>Access key resolution.</b> <code>POST /v1/access-keys/resolve</code> takes no capacity or authentication budget from other routes. A stored key is never refused on rate, so a resolving service's rechecks are bounded only by the pool and the caller's share of it. Unknown keys, malformed requests and failed lookups count against the caller's rate; a full pool, a spent share or a spent rate answers 429. See <a href="administrator-guide.md#size-the-resolution-route">sizing the route</a>.</li>
         </ul>
       </div>
@@ -1487,7 +1487,7 @@
         <h3 style="margin-top:0">Audit</h3>
         <ul class="list">
           <li><b>Records.</b> Invocation outcomes and management changes include identity, action and policy context. Streams and credentialed gateways also record their start. Routine successful management reads are not audited.</li>
-          <li><b>Storage.</b> Audit can use searchable SQLite or rotated JSONL. Retention and durability are configured; local records are not tamper-evident against host administrators.</li>
+          <li><b>Storage.</b> Each host keeps its own searchable SQLite or rotated JSONL history. Local records offer no tamper evidence against host administrators.</li>
           <li><b>Failures.</b> Audit readiness checks and required preflights fail closed. A final audit failure can occur after an upstream change; it does not make retrying safe.</li>
           <li><b>Access keys.</b> Resolution writes no audit record for any outcome and never depends on the audit store; the resolving service logs its own decisions and refusals. Issuing and revoking keys, access key type settings and username changes are audited.</li>
           <li><b>Visibility.</b> Administrators and auditors see all records, service managers see their services, and self-service users see their own activity. Agent tokens cannot read audit.</li>

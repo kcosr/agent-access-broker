@@ -45,6 +45,15 @@ settings apply and an aborted transaction that has lost its local settings.
 Check effective values on the actual route, including an import rehearsal.
 A local client timeout cannot immediately release a remote backend's locks.
 
+Budget up to **13 simultaneous database connections per Broker**. Each
+process has eight data connections and one each for ownership control,
+snapshot export, integrity checks and standby offers. A fresh connection
+probe can temporarily add one. Pools open on demand. A standby normally
+uses fewer connections and can retain idle ones after it stops serving.
+Allow for all candidates, replacement connections during outages, service
+rollouts and independent administrative commands. For example, budget
+26 connections for two Brokers before adding that extra capacity.
+
 Add these sections to the complete Broker configuration. The
 [production sample](../agent-access-broker.production.sample.toml) includes
 the other required settings, including `[credential_encryption]`.
@@ -140,12 +149,17 @@ Rehearse several days before the outage. Run a source check on a standalone
 copy, then complete a full import and verification in an isolated database
 that will never serve requests. Match the intended PostgreSQL version,
 settings and role permissions. Source checks alone cannot predict every
-target constraint, such as the maximum size of an index entry. Repeat the
-procedure with a fresh backup and a separate empty target at cutover.
+target constraint, such as the maximum size of an index entry. Each page
+has a 20-second budget including checkout and lock waits. After acquiring
+the guard the loader sets a 10-second statement timeout and a 5-second
+idle transaction timeout. Rehearse over the intended network and pooler
+route with a representative copy of the data. Repeat the procedure with a fresh backup and a separate empty target at cutover.
 
 1. Confirm the source has the complete SQLite ledger through
    `046_microsoft_membership_lifetime`. Finish any earlier upgrades with
-   the corresponding SQLite release. Collect the original Broker token
+   a SQLite build that supports that ledger. The backup must be UTF-8 and
+   match the expected schema. Even an extra user-defined index or trigger
+   can prevent admission. Collect the original Broker token
    hash key and every key needed to read retained material. Preserve key
    IDs, secret references and shared security settings.
 2. Make a consistent standalone SQLite backup. For early rehearsal, use
@@ -190,6 +204,11 @@ inclusive range of rows in full primary-key order. The range locates the
 page in the exact backup used for that run. It does not identify a single
 bad row. Keep the backup unchanged for diagnosis.
 
+The report is written after the database operation. If the output file
+cannot be created, the database can already contain a completed deployment.
+Use the printed deployment UUID and `store verify` to establish the result
+before attempting another import.
+
 If import fails, preserve the source and target for investigation. A partial
 copy is ineligible for service. Never run `init` or `migrate` to complete
 it. After a lost reply, verify the intended target before deciding what
@@ -224,6 +243,22 @@ the user reading an approval must own the regular file. Use mode `0600`
 or `0400`, with a single link and no symlink. Store output and protected
 reports are for local administration. Keep them out of client responses
 and telemetry.
+
+### Test a PostgreSQL restore
+
+Restore into an isolated database with no old or new Broker running
+against it. Restore roles and privileges, including restrictions on public
+function execution. Options such as `pg_restore --no-privileges` can leave
+a database that loads successfully but fails Broker admission. Preserve
+the database contents, sequences and ownership records. Rehearse the
+specific server and client versions you will use. The server's rendering
+of schema objects participates in the catalog check.
+
+Using the restored deployment ID and the matching executable, settings
+and keys, run `store verify` with the service role before directing clients
+to the restored database. An earlier backup can undo revocations. Follow
+the [operator's recovery procedure](operator-guide.md#upgrade-and-rollback)
+before restoring access.
 
 ## Migrate or approve a stopped installation
 

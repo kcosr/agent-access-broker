@@ -1482,6 +1482,19 @@ and keep the raw responses out of verification metadata and audit.
 
 ### Upstream clients and profiles
 
+A managed host attaches its `TransferAuthority` with
+`host::TransportClient::with_authority`. Use `route()` to inspect the
+selected egress route. Keep the transport intact so the SDK can check
+authority for each send, including retries and redirects. The resulting
+`OutboundTransfer` remains registered while request or response bytes
+are in flight. It can interrupt an active stream when ownership ends.
+
+Provider implementations must propagate `UpstreamError::Authorization`
+with its original host error. In particular, a `HostPort::ManagedTransfer`
+refusal is a host decision. Do not refresh a credential, reconnect to a
+provider or replay the operation in response. An uncertain managed write
+(`managed_store_outcome_unknown`) needs reconciliation before retrying.
+
 Build every upstream client in `BackendConfig::build` through the host's factory:
 
 ```text
