@@ -1,6 +1,8 @@
 -- Business data only. Load explicit source rows before installing user triggers.
 -- Text has bytewise ordering, including timestamp and JSON spellings used by the application.
 -- Digests limit index entry size. Always check full equality before treating a match as a duplicate.
+-- In compound checks, spell out both bounds. Combining BETWEEN with AND
+-- changes the parentheses in pg_get_constraintdef after a logical restore.
 CREATE FUNCTION main.value_digest(text) RETURNS bytea
 LANGUAGE sql IMMUTABLE STRICT SECURITY INVOKER
 SET search_path = pg_catalog, pg_temp
@@ -205,8 +207,8 @@ CREATE TABLE main.resource_groups (
 
 CREATE TABLE main.resources (
     resource_id text COLLATE "C" PRIMARY KEY,
-    resource_type text COLLATE "C" NOT NULL CHECK ( length(resource_type) BETWEEN 1 AND 64 AND
-        resource_type ~ '^[a-z]' AND resource_type !~ '[^a-z0-9_]' ),
+    resource_type text COLLATE "C" NOT NULL CHECK (length(resource_type) >= 1 AND
+        length(resource_type) <= 64 AND resource_type ~ '^[a-z]' AND resource_type !~ '[^a-z0-9_]'),
     selector_kind text COLLATE "C" NOT NULL CHECK (selector_kind IN ('exact', 'namespace', 'all',
         'subtree')),
     selector_value text COLLATE "C" NOT NULL,
@@ -248,14 +250,14 @@ CREATE TABLE main.service_policy_management_assignments (
 );
 
 CREATE TABLE main.access_keys (
-    key_id text COLLATE "C" PRIMARY KEY CHECK (length(key_id) BETWEEN 4 AND 63 AND substr(key_id, 1, 3) =
-        'ak_' AND substr(key_id, 4) !~ '[^A-Za-z0-9_-]'),
+    key_id text COLLATE "C" PRIMARY KEY CHECK (length(key_id) >= 4 AND length(key_id) <= 63 AND
+        substr(key_id, 1, 3) = 'ak_' AND substr(key_id, 4) !~ '[^A-Za-z0-9_-]'),
     key_hash text COLLATE "C" NOT NULL UNIQUE CHECK (length(key_hash) = 43),
     principal_id text COLLATE "C" NOT NULL REFERENCES main.principals(principal_id) ON DELETE CASCADE,
     name text COLLATE "C" NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 128),
     origin text COLLATE "C" NOT NULL CHECK (origin IN ('portal', 'administrator', 'application')),
-    username_incarnation text COLLATE "C" NOT NULL CHECK (length(username_incarnation) BETWEEN 1 AND 64
-        AND username_incarnation !~ '[^A-Za-z0-9_-]'),
+    username_incarnation text COLLATE "C" NOT NULL CHECK (length(username_incarnation) >= 1 AND
+        length(username_incarnation) <= 64 AND username_incarnation !~ '[^A-Za-z0-9_-]'),
     created_at text COLLATE "C" NOT NULL,
     created_by text COLLATE "C" NOT NULL,
     expires_at text COLLATE "C",
@@ -274,14 +276,15 @@ CREATE TABLE main.access_keys (
 );
 
 CREATE TABLE main.account_usernames (
-    account_username text COLLATE "C" PRIMARY KEY CHECK (octet_length(account_username) BETWEEN 1 AND 256
-        AND account_username !~ '[^A-Za-z0-9._@+-]' AND account_username <> 'anonymous' AND
+    account_username text COLLATE "C" PRIMARY KEY CHECK (octet_length(account_username) >= 1 AND
+        octet_length(account_username) <= 256 AND account_username !~ '[^A-Za-z0-9._@+-]' AND
+        account_username <> 'anonymous' AND
         substr(account_username, 1, 4) <> 'aab_'),
     principal_id text COLLATE "C" NOT NULL UNIQUE REFERENCES main.principals(principal_id) ON DELETE
         CASCADE,
     holder_kind text COLLATE "C" NOT NULL CHECK (holder_kind IN ('user', 'service_account')),
-    incarnation text COLLATE "C" NOT NULL UNIQUE CHECK (length(incarnation) BETWEEN 1 AND 64 AND
-        incarnation !~ '[^A-Za-z0-9_-]'),
+    incarnation text COLLATE "C" NOT NULL UNIQUE CHECK (length(incarnation) >= 1 AND
+        length(incarnation) <= 64 AND incarnation !~ '[^A-Za-z0-9_-]'),
     origin text COLLATE "C" NOT NULL CHECK (origin IN ('derived', 'administrator', 'service_account')),
     assigned_at text COLLATE "C" NOT NULL,
     assigned_by text COLLATE "C" NOT NULL,
@@ -403,8 +406,8 @@ CREATE TABLE main.external_group_bindings (
 
 CREATE TABLE main.group_access_key_types (
     group_id text COLLATE "C" NOT NULL REFERENCES main.groups(group_id) ON DELETE CASCADE,
-    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) BETWEEN 1 AND 64 AND
-        access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
+    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) >= 1 AND
+        length(access_key_type) <= 64 AND access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
     PRIMARY KEY (group_id, access_key_type)
 );
 
@@ -497,8 +500,8 @@ CREATE TABLE main.policy_grant_subjects (
 
 CREATE TABLE main.principal_access_key_types (
     principal_id text COLLATE "C" NOT NULL REFERENCES main.principals(principal_id) ON DELETE CASCADE,
-    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) BETWEEN 1 AND 64 AND
-        access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
+    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) >= 1 AND
+        length(access_key_type) <= 64 AND access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
     decision text COLLATE "C" NOT NULL CHECK (decision IN ('allow', 'deny')),
     PRIMARY KEY (principal_id, access_key_type)
 );
@@ -608,8 +611,8 @@ CREATE TABLE main.resource_secret_material (
 
 CREATE TABLE main.access_key_type_links (
     key_id text COLLATE "C" NOT NULL REFERENCES main.access_keys(key_id) ON DELETE CASCADE,
-    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) BETWEEN 1 AND 64 AND
-        access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
+    access_key_type text COLLATE "C" NOT NULL CHECK (length(access_key_type) >= 1 AND
+        length(access_key_type) <= 64 AND access_key_type ~ '^[a-z]' AND access_key_type !~ '[^a-z0-9_-]'),
     access_key_type_order bigint NOT NULL CHECK (access_key_type_order BETWEEN 0 AND 15),
     PRIMARY KEY (key_id, access_key_type),
     UNIQUE (key_id, access_key_type_order)

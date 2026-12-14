@@ -80,6 +80,33 @@ async fn fresh_store_is_explicit_once_and_refuses_a_live_migration() {
 }
 
 #[tokio::test]
+async fn logical_restore_of_check_constraints_preserves_the_catalog_digest() {
+    let (db, driver, approval) = empty().await;
+    let info = initialize(&driver, &approval).await.unwrap();
+    // Reparse the same definitions used by pg_dump, without requiring client
+    // binaries. The ledger and its structural fingerprint must stay untouched.
+    crate::postgresql::test_support::test_client(db.config())
+        .await
+        .batch_execute(
+            "DO $$
+             DECLARE c record;
+             BEGIN
+               FOR c IN SELECT conrelid::regclass AS relation, conname,
+                               pg_get_constraintdef(oid) AS definition
+                        FROM pg_constraint
+                        WHERE connamespace='main'::regnamespace AND contype='c'
+               LOOP
+                 EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I, ADD CONSTRAINT %I %s',
+                                c.relation, c.conname, c.conname, c.definition);
+               END LOOP;
+             END $$",
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify(&driver).await.unwrap(), info);
+}
+
+#[tokio::test]
 async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
     let (_db, driver, approval) = empty().await;
     let info = initialize(&driver, &approval).await.unwrap();
