@@ -2557,7 +2557,11 @@ pub struct NotesConfig {
 
 impl BackendConfig for NotesConfig {
     fn deployment_settings(&self) -> serde_json::Value {
-        let Self { base_url, allowed_upstream_hosts, egress_proxy: _ } = self;
+        let Self {
+            base_url,
+            allowed_upstream_hosts,
+            egress_proxy: _,
+        } = self;
         serde_json::json!({
             "base_url": base_url,
             "allowed_upstream_hosts": allowed_upstream_hosts,
