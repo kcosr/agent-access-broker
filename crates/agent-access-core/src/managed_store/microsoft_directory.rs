@@ -588,6 +588,46 @@ pub(super) async fn matched_directory_groups(
     Ok(matched)
 }
 
+// One round trip per complete group, independent of the number of users. All
+// changes and both bounded audit samples use the same pre-write membership.
+// A missing object removes evidence. A listed object with a null decision is
+// disputed, so neither the upsert nor the delete may touch it.
+const APPLY_DIRECTORY_GROUP: &str = "
+    WITH accepted AS (
+        UPDATE external_group_bindings
+        SET directory_read_seq=$2, directory_name=$3, directory_refreshed_at=$4, directory_error=NULL
+        WHERE binding_id=$1 AND status='active' AND directory_read_seq<$2
+        RETURNING group_id
+    ), listed AS (
+        SELECT $5 || key AS subject, value::boolean AS enabled FROM jsonb_each_text($6::jsonb)
+    ), decisions AS MATERIALIZED (
+        SELECT m.login_method_id, m.principal_id, e.login_method_id IS NOT NULL AS held,
+               CASE WHEN l.subject IS NULL THEN false
+                    WHEN l.enabled IS NULL THEN NULL
+                    ELSE m.status='active' AND l.enabled END AS wanted
+        FROM accepted CROSS JOIN principal_login_methods m
+        LEFT JOIN listed l ON l.subject=m.external_subject
+        LEFT JOIN external_principal_groups e ON e.login_method_id=m.login_method_id AND e.binding_id=$1
+        WHERE m.method='oidc' AND m.external_provider='microsoft' AND m.created_at<$4
+          AND (l.subject IS NOT NULL OR e.login_method_id IS NOT NULL)
+    ), confirmed AS (
+        INSERT INTO external_principal_groups
+            (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at,directory_confirmed)
+        SELECT login_method_id,$1,$7,$4,NULL,$7,1 FROM decisions WHERE wanted
+        ON CONFLICT(login_method_id,binding_id) DO UPDATE SET
+            observed_at=excluded.observed_at, evidence_at=excluded.evidence_at,
+            valid_until=NULL, updated_at=excluded.updated_at, directory_confirmed=1, transition_until=NULL
+    ), removed AS (
+        DELETE FROM external_principal_groups e USING decisions d
+        WHERE e.binding_id=$1 AND e.login_method_id=d.login_method_id AND d.held AND NOT d.wanted
+    )
+    SELECT group_id,
+           (SELECT count(*) FROM decisions WHERE wanted AND NOT held),
+           (SELECT count(*) FROM decisions WHERE held AND NOT wanted),
+           ARRAY(SELECT principal_id FROM decisions WHERE wanted AND NOT held ORDER BY principal_id LIMIT 20),
+           ARRAY(SELECT principal_id FROM decisions WHERE held AND NOT wanted ORDER BY principal_id LIMIT 20)
+    FROM accepted";
+
 impl ManagedStore {
     pub async fn directory_mappings(
         &self,
@@ -681,25 +721,24 @@ impl ManagedStore {
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
             let provider = require_oidc_provider_generation(&tx, generation).await?;
+            let prefix = format!("entra:v1:{}:", provider.tenant_id);
             let mut applied = Vec::new();
             for read in reads {
                 let binding = &read.binding_id;
-                let group: Option<String> = tx.fetch_optional("UPDATE external_group_bindings SET directory_read_seq=$2 WHERE binding_id=$1 AND status='active' AND directory_read_seq<$2 RETURNING group_id",
-                    bind![binding,read.sequence], |r|r.get(0)).await.map_err(sql_unavailable)?;
-                let Some(group) = group else { continue };
                 let (name, users) = match &read.result {
                     Ok(result) => result,
                     Err(error) => {
-                        tx.execute(
-                            "UPDATE external_group_bindings SET directory_error=$2 WHERE binding_id=$1",
-                            bind![binding, error.reason().as_str()],
-                        ).await
-                        .map_err(sql_unavailable)?;
-                        applied.push((binding.clone(), None));
+                        let changed = tx.execute(
+                            "UPDATE external_group_bindings SET directory_read_seq=$2, directory_error=$3
+                             WHERE binding_id=$1 AND status='active' AND directory_read_seq<$2",
+                            bind![binding, read.sequence, error.reason().as_str()],
+                        ).await?;
+                        if changed != 0 {
+                            applied.push((binding.clone(), None));
+                        }
                         continue;
                     }
                 };
-                let prefix = format!("entra:v1:{}:", provider.tenant_id);
                 let listed: BTreeMap<_, _> = users
                     .iter()
                     .map(|user| {
@@ -710,64 +749,25 @@ impl ManagedStore {
                         (user.id.as_str(), enabled)
                     })
                     .collect();
+                let payload = serde_json::to_string(&listed)
+                    .map_err(|_| ManagedStoreError::StorageFailure)?;
+                let delta = tx.fetch_optional(
+                    APPLY_DIRECTORY_GROUP,
+                    bind![binding, read.sequence, name, read.started, prefix, payload, observed.max(&read.started)],
+                    |row| Ok(MembershipDelta {
+                        binding_id: binding.clone(),
+                        group_id: row.get(0)?,
+                        added_count: row.get(1)?,
+                        removed_count: row.get(2)?,
+                        added: row.get(3)?,
+                        removed: row.get(4)?,
+                    }),
+                ).await?;
+                let Some(delta) = delta else { continue };
+                // A stale read is ignored. Invalid time on an accepted read
+                // rolls back this entire pass, including earlier groups.
                 DateTime::parse_from_rfc3339(&read.started)
                     .map_err(|_| input_invalid("directory read time is invalid"))?;
-                let mut delta = MembershipDelta {
-                    binding_id: binding.clone(),
-                    group_id: group,
-                    ..Default::default()
-                };
-                let stmt = "SELECT m.login_method_id,m.principal_id,m.external_subject,m.status,e.login_method_id IS NOT NULL
-                    FROM principal_login_methods m LEFT JOIN external_principal_groups e ON e.login_method_id=m.login_method_id AND e.binding_id=$1
-                    WHERE m.method='oidc' AND m.external_provider='microsoft' AND m.created_at<$2 ORDER BY m.principal_id";
-                let methods = collect_rows(
-                    tx.fetch(stmt, bind![binding, read.started], |r| {
-                        Ok((
-                            r.get::<String>(0)?,
-                            r.get::<String>(1)?,
-                            r.get::<String>(2)?,
-                            r.get::<String>(3)?,
-                            r.get::<bool>(4)?,
-                        ))
-                    }).await
-                    .map_err(sql_unavailable)?,
-                )?;
-
-                let observed = observed.max(&read.started);
-                let confirm = "INSERT INTO external_principal_groups
-                     (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at,directory_confirmed)
-                     VALUES($1,$2,$3,$4,NULL,$3,1)
-                     ON CONFLICT(login_method_id,binding_id) DO UPDATE SET
-                       observed_at=excluded.observed_at, evidence_at=excluded.evidence_at,
-                       valid_until=excluded.valid_until, updated_at=excluded.updated_at,
-                       directory_confirmed=1, transition_until=NULL";
-                for (method, principal, subject, status, held) in methods {
-                    let object = subject.strip_prefix(&prefix);
-                    let wanted = match object.and_then(|id| listed.get(id)) {
-                        Some(None) => continue, // This list named the person and the conflict is unresolved.
-                        Some(Some(enabled)) => status == "active" && *enabled,
-                        None => false,
-                    };
-                    if wanted {
-                        tx.execute(confirm, bind![method, binding, observed, read.started]).await
-                            .map_err(sql_unavailable)?;
-                        if held {
-                            continue;
-                        }
-                        delta.added_count += 1;
-                        if delta.added.len() < 20 {
-                            delta.added.push(principal);
-                        }
-                    } else if held {
-                        tx.execute("DELETE FROM external_principal_groups WHERE login_method_id=$1 AND binding_id=$2",bind![method,binding]).await.map_err(sql_unavailable)?;
-                        delta.removed_count += 1;
-                        if delta.removed.len() < 20 {
-                            delta.removed.push(principal);
-                        }
-                    }
-                }
-                tx.execute("UPDATE external_group_bindings SET directory_name=$2,directory_refreshed_at=$3,directory_error=NULL WHERE binding_id=$1",
-                    bind![binding,name,read.started]).await.map_err(sql_unavailable)?;
                 let changed = delta.added_count != 0 || delta.removed_count != 0;
                 applied.push((binding.clone(), changed.then_some(delta)));
             }
@@ -874,3 +874,7 @@ impl ManagedStore {
         Ok((method, change))
     }
 }
+
+#[cfg(test)]
+#[path = "microsoft_directory_tests.rs"]
+mod tests;
