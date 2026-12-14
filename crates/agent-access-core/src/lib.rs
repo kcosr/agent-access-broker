@@ -49,6 +49,7 @@ mod node_identity;
 pub mod oauth;
 mod object_only;
 pub mod output_schema;
+pub mod postgresql;
 mod resource_policy;
 mod runtime;
 mod sqlite_support;
