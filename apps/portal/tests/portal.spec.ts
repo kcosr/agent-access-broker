@@ -3460,3 +3460,49 @@ test("mixed group contexts and registry reload preserve a personal draft for exp
     expect(records[0].scopes).toEqual({ readOnly: true, allowedExecutionContexts: ["external"] });
   } finally { await userContext.close(); }
 });
+
+for (const outage of ["empty", "proxy HTML", "Broker JSON"]) {
+  test(`handoff with ${outage} 503 keeps the cookie and recovers without replaying a change`, async ({ page }) => {
+    await signInAsAdmin(page);
+    await page.goto(`${baseUrl}/ui/account`);
+    const current = page.getByLabel("Current password", { exact: true });
+    await current.fill(updatedAdminPassword);
+    await page.getByLabel("New password", { exact: true }).fill("unused-new-password");
+    await page.getByLabel("Confirm new password", { exact: true }).fill("unused-new-password");
+    const sessionUrl = baseUrl + "/v1/auth/session";
+    const sessionCookie = async () => (await page.context().cookies(sessionUrl))
+      .find(cookie => cookie.name === "aab_session")?.value;
+    const original = await sessionCookie();
+    expect(Boolean(original)).toBe(true);
+
+    // Real login, cookie and recovery. Intercept only the unavailable interval.
+    const failed = (reasonCode: string) => outage === "Broker JSON"
+      ? { status: 503, json: { ok: false, reasonCode, error: { message: "Store unavailable" } } }
+      : { status: 503, contentType: "text/html", body: outage === "empty" ? "" : "<html>Private proxy details</html>" };
+    let writes = 0;
+    await page.route(baseUrl + "/v1/auth/local/password/change", route => {
+      writes++;
+      return route.fulfill(failed("managed_store_outcome_unknown"));
+    });
+    await page.getByRole("button", { name: "Update password", exact: true }).click();
+    await expect(page.locator("form").getByRole("alert")).toContainText(
+      outage === "Broker JSON" ? "Check the current state" : "temporarily unavailable"
+    );
+    await expect(current).toBeVisible();
+    expect(writes).toBe(1);
+
+    await page.route(sessionUrl, route => route.fulfill(failed("managed_store_unavailable")));
+    await page.reload();
+    await expect(page.getByText("Couldn’t connect to the broker", { exact: true })).toBeVisible();
+    await expect(page.getByText("Private proxy details")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
+    expect(await sessionCookie() === original).toBe(true);
+    await page.unroute(sessionUrl);
+    const recovered = page.waitForResponse(sessionUrl);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    expect((await recovered).status()).toBe(200);
+    await expect(current).toBeVisible();
+    expect(await sessionCookie() === original).toBe(true);
+    expect(writes).toBe(1);
+  });
+}

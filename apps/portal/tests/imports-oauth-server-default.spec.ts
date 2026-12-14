@@ -289,7 +289,8 @@ test("server-default discovery and group-granted personal connections need no cr
   await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "Enable", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Enable metrics?", exact: true }).getByRole("button", { name: "Enable service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
   expect(calls.some((call) => call.method === "tools/list")).toBe(true);
   expect(calls.every((call) => call.account === "discovery")).toBe(true);
 

@@ -530,9 +530,12 @@ function invocationAuth(running) {
   return { Authorization: `Bearer ${running.fixture.token}` };
 }
 
-async function status(running) {
+async function status(running, { pollingReload = false } = {}) {
   const response = await request(running.public, "/v1/admin/config/status", { headers: auth(running) });
-  check(response.status === 200, "Admin config status must succeed");
+  // SIGUSR2 closes admission while it switches the live configuration.
+  // Poll this read only. Never repeat a reload or an invocation.
+  if (pollingReload && response.status === 503) return null;
+  check(response.status === 200, `Admin config status must succeed (HTTP ${response.status})`);
   return json(response).result;
 }
 
@@ -724,7 +727,12 @@ async function transportAndRotation(material) {
       await replaceIdentity(running.fixture.publicFiles, material.identities[2]);
       await replaceIdentity(running.fixture.gatewayFiles, material.identities[3]);
       running.child.kill("SIGUSR2");
-      const after = await until(async () => { const value = await status(running); return value.generation === before.generation + 1 ? value : null; }, "SIGUSR2 certificate publication");
+      const after = await until(async () => {
+        const value = await status(running, { pollingReload: true });
+        return value?.generation === before.generation + 1 ? value : null;
+      }, "SIGUSR2 certificate publication");
+      check(after.ownership.role === "serving" && after.ownership.generation === before.ownership.generation,
+        "Certificate rotation must preserve the serving lease");
       check(after.configHash === before.configHash, "Certificate-only rotation must not require changed TOML");
       check(await fingerprint(running.public) === material.identities[2].fingerprint, "New public connections must use the replacement identity");
       check(await fingerprint(running.gateway) === material.identities[3].fingerprint, "New gateway connections must use the replacement identity");
@@ -957,7 +965,7 @@ async function cleanup() {
 async function main() {
   options = argumentsOf(process.argv.slice(2));
   if (options.help) {
-    console.log("Usage: node scripts/verify-listener-tls.mjs --broker /absolute/path/to/fresh/agent-access-broker [--output-dir /new-or-empty/evidence]\nRequires Unix, Node.js and openssl. Runs isolated executable acceptance; does not build or deploy.");
+    console.log("Usage: node scripts/verify-listener-tls.mjs --broker /absolute/path/to/fresh/agent-access-broker [--output-dir /new-or-empty/evidence]\nRequires Unix, Node.js, Python 3, OpenSSL and PostgreSQL 16+ server tools. Runs isolated executable acceptance without building or deploying.");
     return;
   }
   check(process.platform !== "win32", "This executable harness requires Unix SIGUSR2/SIGTERM; it is not Windows qualification");

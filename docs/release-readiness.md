@@ -80,6 +80,16 @@ checks the version and exercises table creation, insertion, and deletion, so
 required audit smoke coverage cannot silently skip on an older or feature-limited
 SQLite build.
 
+Install PostgreSQL 16 or later with its server tools, the `libpq` client
+library and OpenSSL. Run qualification as a non-root user with a writable
+temporary directory and loopback networking. Set `AGENT_ACCESS_TEST_PG_BIN`
+to the directory containing `postgres`, `initdb` and `pg_ctl` if auto-discovery
+through `PATH` or `pg_config --bindir` would select the wrong installation.
+Preflight creates a temporary isolated server, connects as an unprivileged
+role over verified TLS with SCRAM, checks the server version and shuts it
+down. Qualification records the version number, TLS result and binary
+directory and passes that directory to the Rust and portal tests.
+
 Unix qualification also requires the `openssl` executable on `PATH` for the
 native listener TLS gate. Preflight runs `openssl version` and records the
 version in `qualification.json` before any gate starts; install OpenSSL if

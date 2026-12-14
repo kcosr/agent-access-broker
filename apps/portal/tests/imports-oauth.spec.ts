@@ -339,7 +339,8 @@ test("administrator connects an OAuth discovery draft, reviews tools and explici
   await dialog.getByRole("button", { name: "Accept selected tools" }).click(); await expect(dialog).not.toBeVisible();
   await page.getByRole("button", { name: "Enable", exact: true }).click();
   await page.getByRole("alertdialog", { name: "Enable metrics?", exact: true }).getByRole("button", { name: "Enable service" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(page.getByRole("alertdialog")).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Disable", exact: true })).toBeVisible();
   await managementRequest(page, "/v1/admin/policy/grants", { grantId: "metrics-user", service: "metrics", subjects: ["user:admin"], actions: ["query", "update"], credentialMode: "per_user", executionContexts: ["internal"], resources: { resourceIds: [], resourceGroupIds: [] }, status: "active" });
   await managementRequest(page, "/v1/admin/principals/admin/access", { agentTokenIssuance: { mode: "write_capable", allowedExecutionContexts: ["internal"] } }, "PATCH");
   const issued = await managementRequest(page, "/v1/tokens", { readOnly: false, name: "oauth-browser-agent", ttl: "8h", allowedServices: ["metrics"], allowedExecutionContexts: ["internal"] }) as { token: string };

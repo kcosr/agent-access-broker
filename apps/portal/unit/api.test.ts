@@ -38,6 +38,23 @@ test("a broken JSON success response is reported as unreadable", async () => {
   await expect(brokerApi.session()).rejects.toThrow("unreadable response (HTTP 200)");
 });
 
+test.each(["", "<html>private proxy diagnostics</html>"])("unstructured 503 responses report an outage without replaying a write", async (body) => {
+  const fetch = vi.fn().mockResolvedValue(new Response(body, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(brokerApi.changePassword({ authenticated: true, role: "admin" }, "old", "new"))
+    .rejects.toMatchObject({ status: 503, message: "The broker is temporarily unavailable (HTTP 503)." });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("structured 503 errors preserve the server's reason and identifiers", async () => {
+  const body = { ok: false, reasonCode: "managed_store_outcome_unknown", brokerRequestId: "fixture",
+    error: { message: "The commit result is unknown" } };
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body, { status: 503 })));
+  await expect(brokerApi.session()).rejects.toMatchObject({
+    status: 503, reasonCode: body.reasonCode, brokerRequestId: "fixture", message: body.error.message
+  });
+});
+
 test("refused import changes carry the grants and resources that block them", async () => {
   const affectedGrants = [{ id: "grant-search", reasonCode: "credential_mode_unsupported", reason: "managed policy grant grant-search uses an unsupported credential mode" }];
   const resources = [{ type: "ticketing_project", id: "legacy" }];

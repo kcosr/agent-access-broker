@@ -159,12 +159,15 @@ function jsonHeaders(session?: Session, body?: BodyInit | null) {
 
 async function parseJson<T>(response: Response): Promise<T | null> {
   const text = await response.text();
-  if (!text) {
-    return null;
-  }
+  if (!text && response.status !== 503) return null;
   try {
     return JSON.parse(text) as T;
   } catch {
+    // During a handoff the listener can return an empty response or the
+    // proxy can serve its own HTML. Preserve structured Broker errors above.
+    if (response.status === 503) {
+      throw new ApiError("The broker is temporarily unavailable (HTTP 503).", 503);
+    }
     throw new ApiError(
       `The broker returned an unreadable response (HTTP ${response.status}). Check the broker or its reverse proxy.`,
       response.status

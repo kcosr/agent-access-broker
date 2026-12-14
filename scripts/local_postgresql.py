@@ -92,7 +92,9 @@ class LocalPostgres:
         if major < 16:
             raise RuntimeError("PostgreSQL 16 or later is required")
         password = secrets.token_hex(32)
-        (self.root / "password").write_text(password + "\n")
+        fd = os.open(self.root / "password", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as output:
+            output.write(password + "\n")
         with tempfile.TemporaryFile(dir=self.root) as commands:
             commands.write((
                 f"CREATE ROLE broker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}';\n"

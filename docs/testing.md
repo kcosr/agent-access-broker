@@ -692,14 +692,16 @@ versions. Commands below run locally. An available configured
 
 For managed-store tests, install PostgreSQL 16 or later with its server
 tools and OpenSSL. Run as an ordinary user with a writable temporary
-directory. You can set `AGENT_ACCESS_TEST_PG_BIN` to the directory containing
-`initdb`, `pg_ctl` and `postgres`. Each private fixture uses a loopback
+directory. For Rust tests, set `AGENT_ACCESS_TEST_PG_BIN` to the directory
+containing `initdb`, `pg_ctl` and `postgres` unless all three are on `PATH`.
+Each private fixture uses a loopback
 server with its own data and credentials. Leave installed services alone.
 
 The real-Broker portal specs, listener TLS smoke and local demo launchers
 use Python 3 and [the same PostgreSQL helper](../scripts/local_postgresql.py).
 It supports server tools on `PATH` or under `pg_config --bindir`. The portal
-lookup fault and demo audit seeder also need the `libpq` client library.
+lookup fault, demo audit seeder and release preflight also need the `libpq`
+client library.
 Each new fixture creates its own trust root, TLS certificate, SCRAM password
 and deployment ID. The harness runs `store init` with the listener settings
 used by `serve`, then waits for `/v1/readyz`. Mocked API specs can still use
@@ -879,10 +881,11 @@ node scripts/verify-listener-tls.mjs \
   --output-dir /absolute/new-or-empty/listener-tls-evidence
 ```
 
-The `--broker` path is required; `--output-dir` is optional. Use a freshly built
-executable from the candidate revision. The harness uses Node.js built-ins and
-the `openssl` executable to create a temporary private CA and server identities;
-it needs no npm packages, external services or live credentials. Its signal
+The `--broker` path is required and `--output-dir` is optional. Use a freshly built
+executable from the candidate revision. The harness uses Node.js built-ins,
+`openssl`, Python 3 and PostgreSQL 16+ server tools to create temporary
+identities and a private database. It needs no npm packages, external services
+or live credentials. Its signal
 tests require Unix and it rejects Windows instead of silently skipping them.
 
 The smoke covers the independent main/gateway HTTP and HTTPS combinations,
@@ -979,6 +982,15 @@ npm --prefix apps/portal run test:e2e
 
 The prebuilt broker must include every server change the portal under test
 relies on; use a fresh build when a change touches both.
+
+The session outage cases in `portal.spec.ts` exercise real login and recovery.
+One test temporarily revokes the PostgreSQL role's token update permission
+on its private server. Three more intercept the outage interval to simulate
+an empty HTTP 503 from a closed listener gate, an HTML 503 from a proxy and
+a structured Broker error. They check that the browser keeps its original
+cookie, sends the failed change once and retries only the session read when
+the user chooses **Retry**. The simulated responses cover the portal's
+behavior without starting a load balancer or switching between Brokers.
 
 Each real-Broker spec keeps its Broker state in a private `aab-*` directory
 under the OS temporary directory (`TMPDIR`). Treat retained directories as
