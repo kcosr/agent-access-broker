@@ -109,6 +109,8 @@ impl UnavailableCredential {
         let unknown = matches!(
             error,
             OAuthError::Storage
+                | OAuthError::StorageInvalid
+                | OAuthError::CommitUnknown
                 | OAuthError::Stale
                 | OAuthError::RefreshBusy
                 | OAuthError::Provider

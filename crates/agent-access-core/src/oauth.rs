@@ -4,6 +4,7 @@
 //! Provider material never crosses the Broker credential boundary.
 mod lease;
 mod login_binding;
+pub(crate) mod returns;
 pub(crate) mod revocation;
 
 pub(crate) use lease::ManagedOAuthLease;
@@ -185,6 +186,10 @@ pub enum OAuthError {
     ApplicationCredential,
     #[error("OAuth storage is unavailable")]
     Storage,
+    #[error("OAuth storage contains invalid state")]
+    StorageInvalid,
+    #[error("OAuth write outcome is unknown")]
+    CommitUnknown,
     #[error("OAuth principal is unavailable")]
     Principal,
     #[error("OAuth browser transaction is invalid or expired")]
@@ -243,6 +248,8 @@ impl OAuthError {
             Self::Configuration => "oauth_configuration_invalid",
             Self::ApplicationCredential => "oauth_application_credential",
             Self::Storage => "oauth_storage_unavailable",
+            Self::StorageInvalid => "oauth_storage_invalid",
+            Self::CommitUnknown => "oauth_commit_unknown",
             Self::Principal => "oauth_principal_unavailable",
             Self::InvalidFlow => "oauth_flow_invalid",
             Self::Stale => "oauth_stale",
@@ -286,8 +293,25 @@ impl From<OAuthDialectError> for OAuthError {
     }
 }
 impl From<ManagedStoreError> for OAuthError {
-    fn from(_: ManagedStoreError) -> Self {
-        Self::Storage
+    fn from(error: ManagedStoreError) -> Self {
+        match error {
+            ManagedStoreError::SchemaInvalid(_)
+            | ManagedStoreError::CredentialDecryptFailed
+            | ManagedStoreError::CredentialEncryptFailed
+            | ManagedStoreError::EncryptionKeyMissing(_)
+            | ManagedStoreError::EncryptionKeyInvalid(_) => Self::StorageInvalid,
+            _ => Self::Storage,
+        }
+    }
+}
+impl From<crate::postgresql::driver::DriverError> for OAuthError {
+    fn from(error: crate::postgresql::driver::DriverError) -> Self {
+        use crate::postgresql::driver::Outcome;
+        match error.outcome() {
+            Outcome::Unknown => Self::CommitUnknown,
+            Outcome::Failed => Self::StorageInvalid,
+            _ => Self::Storage,
+        }
     }
 }
 
@@ -580,6 +604,30 @@ struct RefreshAttempt {
     id: String,
     material_version: String,
     expires_at: i64,
+}
+
+impl RefreshAttempt {
+    /// Both persistence and installation must find the original slot,
+    /// registration, connection and family. Never retarget an in-flight
+    /// refresh to another consent with the same public binding.
+    fn matching_connection<'a>(
+        &self,
+        observed: &SlotState,
+        current: &'a mut SlotState,
+    ) -> Result<&'a mut ConnectionState, OAuthError> {
+        let before = observed.connection.as_ref().ok_or(OAuthError::Stale)?;
+        let connection = current.connection.as_mut().ok_or(OAuthError::Stale)?;
+        if current.generation != observed.generation
+            || current.config_fingerprint != observed.config_fingerprint
+            || connection.id != before.id
+            || connection.family.id != before.family.id
+            || connection.family.material_version != self.material_version
+            || connection.status != OAuthConnectionStatus::Ready
+        {
+            return Err(OAuthError::Stale);
+        }
+        Ok(connection)
+    }
 }
 
 struct ResolvedRegistration {
@@ -1603,13 +1651,11 @@ impl OAuthManager {
         self.update(owner, &binding.registration, |_, current| {
             let mut current = current.ok_or(OAuthError::Stale)?;
             current.flows.retain(|_, flow| flow.expires_at > now());
-            let c = current.connection.as_mut().ok_or(OAuthError::Stale)?;
-            if !current.flows.is_empty()
-                || current.generation != slot.generation
-                || c.family.material_version != attempt.material_version
-                || c.family.attempt.is_some()
-                || c.status != OAuthConnectionStatus::Ready
-            {
+            if !current.flows.is_empty() {
+                return Err(OAuthError::Stale);
+            }
+            let c = attempt.matching_connection(&slot, &mut current)?;
+            if c.family.attempt.is_some() {
                 return Err(OAuthError::Stale);
             }
             c.family.attempt = Some(attempt.clone());
@@ -1690,20 +1736,19 @@ impl OAuthManager {
         // A fence that ended the family while this refresh was in flight
         // keeps the successor for revocation; it is never installed.
         let successor = (next_refresh.clone(), entry.token.clone());
+        let successor_material_version = Uuid::new_v4().to_string();
         // Once rotation succeeds, persist the successor before any fallible target API call. Never repeat refresh to retry discovery.
         self.update(owner, &binding.registration, |_, current| {
             let mut current = current.ok_or(OAuthError::Stale)?;
             current.flows.retain(|_, flow| flow.expires_at > now());
-            let c = current.connection.as_mut().ok_or(OAuthError::Stale)?;
-            if current.generation != slot.generation
-                || !c.family.attempt.as_ref().is_some_and(|a| {
-                    a.id == attempt.id && a.material_version == attempt.material_version
-                })
-            {
+            let c = attempt.matching_connection(&slot, &mut current)?;
+            if !c.family.attempt.as_ref().is_some_and(|a| {
+                a.id == attempt.id && a.material_version == attempt.material_version
+            }) {
                 return Err(OAuthError::Stale);
             }
             c.family.refresh_token = next_refresh;
-            c.family.material_version = Uuid::new_v4().to_string();
+            c.family.material_version = successor_material_version;
             c.family.attempt = None;
             c.family.reset_failures();
             c.reason = None;
@@ -4399,6 +4444,88 @@ pub(crate) mod tests {
             access.version(),
             access.expires_at(),
         )
+    }
+
+    #[tokio::test]
+    async fn delegated_rejection_marks_only_sent_access_and_allows_one_pinned_recovery() {
+        let (_dir, _store, _ring, manager, server) = fixture().await;
+        connected(&manager, &server).await;
+        successive_refreshes(&server).await;
+        let acquire = || {
+            ManagedOAuthLease::acquire(manager.clone(), "records".into(), "user".into(), binding())
+        };
+        let credential = acquire().await.unwrap();
+        let old = acquire().await.unwrap();
+        let first = manager.acquire("user", &binding()).await.unwrap();
+        credential.mark_rejected("different-version").await.unwrap();
+        manager.validate_lease(&first).unwrap();
+        credential
+            .mark_rejected(first.access_version())
+            .await
+            .unwrap();
+        assert_eq!(manager.validate_lease(&first), Err(OAuthError::Stale));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let recovered = credential.recover_after_unauthorized().await.unwrap();
+        assert_ne!(recovered.version(), first.access_version());
+        assert_eq!(recovered, presenting(&recovered, "protected-access-1"));
+        // The same invocation now holds newer access, while another lease
+        // still holds the old version. Neither late 401 may remove the new one.
+        credential
+            .mark_rejected(first.access_version())
+            .await
+            .unwrap();
+        old.mark_rejected(first.access_version()).await.unwrap();
+        let live = manager.acquire("user", &binding()).await.unwrap();
+        assert_eq!(live.access_version(), recovered.version());
+        assert_eq!(
+            credential
+                .recover_after_unauthorized()
+                .await
+                .unwrap_err()
+                .reason_code(),
+            ReasonCode::CredentialInvalid
+        );
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/oauth/token")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_rejection_propagates_revoked_or_inactive_lease() {
+        for inactive in [false, true] {
+            let (_dir, _store, _ring, manager, server) = fixture().await;
+            connected(&manager, &server).await;
+            let credential = ManagedOAuthLease::acquire(
+                manager.clone(),
+                "records".into(),
+                "user".into(),
+                binding(),
+            )
+            .await
+            .unwrap();
+            let access = credential.access();
+            if inactive {
+                manager.deactivate();
+            } else {
+                manager.disconnect("user", "stub").await.unwrap();
+            }
+            server.reset().await;
+            let error = credential
+                .mark_rejected(access.version())
+                .await
+                .unwrap_err();
+            assert_eq!(error.reason_code(), ReasonCode::CredentialInvalid);
+            assert_eq!(error.message, OAuthError::Stale.code());
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -542,6 +542,8 @@ impl HostPort {
                         | ReasonCode::UpstreamProtocolFailed
                         | ReasonCode::UpstreamRateLimited
                         | ReasonCode::ConcurrencyLimited
+                        | ReasonCode::ManagedStoreUnavailable
+                        | ReasonCode::OperationFailed
                 ) | (
                     Decision::Deny,
                     ReasonCode::VersionConflict | ReasonCode::CredentialInvalid

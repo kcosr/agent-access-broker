@@ -205,6 +205,12 @@ fn oauth_provider_error(service: &str, error: OAuthError) -> ProviderError {
 
 fn oauth_failure(service: &str, error: OAuthError) -> ProviderError {
     match error {
+        OAuthError::Storage | OAuthError::CommitUnknown => {
+            ProviderError::error(ReasonCode::ManagedStoreUnavailable, error.code())
+        }
+        OAuthError::StorageInvalid => {
+            ProviderError::error(ReasonCode::OperationFailed, error.code())
+        }
         OAuthError::BeforeSend | OAuthError::Provider => {
             ProviderError::error(ReasonCode::UpstreamConnectionFailed, error.code())
         }
@@ -283,6 +289,31 @@ mod tests {
             HostPort::DelegatedLease.permits(&error.decision(), reason.standard().unwrap()),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn storage_failures_never_report_a_rejected_credential() {
+        for (failure, expected, status) in [
+            (
+                OAuthError::Storage,
+                ReasonCode::ManagedStoreUnavailable,
+                503,
+            ),
+            (
+                OAuthError::CommitUnknown,
+                ReasonCode::ManagedStoreUnavailable,
+                503,
+            ),
+            (OAuthError::StorageInvalid, ReasonCode::OperationFailed, 500),
+        ] {
+            let code = failure.code();
+            let error = oauth_provider_error("service", failure);
+            assert_eq!(error.decision(), Decision::Error);
+            assert_eq!(error.reason_code(), expected);
+            assert_eq!(error.reason_code().http_status(), status);
+            assert_eq!(error.message, code);
+            assert_delegated_lease_failure(&error);
+        }
     }
 
     #[test]

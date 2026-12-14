@@ -429,6 +429,63 @@ pub(super) enum FencedRefresh {
     Uncertain,
 }
 
+/// Applies only the outcome of a refresh already correlated to this ended
+/// family. Check that every member can be retained before clearing the
+/// attempt. On error the existing row, including all retries, is unchanged.
+pub(super) fn settle_outcome(
+    row: &mut RevocationRow,
+    outcome: FencedRefresh,
+    now: i64,
+) -> Result<(), ManagedStoreError> {
+    if let FencedRefresh::Succeeded { refresh, access } = &outcome {
+        let members = row
+            .material
+            .as_ref()
+            .map_or(&[][..], |material| material.members.as_slice());
+        let incoming = refresh
+            .iter()
+            .chain(std::iter::once(access))
+            .collect::<BTreeSet<_>>();
+        let additional = incoming
+            .iter()
+            .filter(|token| !members.iter().any(|member| &member.token == **token))
+            .count();
+        if members.len() + additional > MAX_MEMBERS
+            || incoming
+                .iter()
+                .any(|token| !bounded(token, MAX_TOKEN_BYTES))
+        {
+            return Err(ManagedStoreError::SchemaInvalid(
+                "OAuth revocation cannot retain the refresh result".into(),
+            ));
+        }
+    }
+    row.refresh_attempt = None;
+    if row.material.is_none() {
+        // A completed family can reopen only for newly learned tokens.
+        if !matches!(outcome, FencedRefresh::Succeeded { .. }) {
+            return Ok(());
+        }
+        let mut material = RevocationMaterial::new();
+        material.unknown_successor = true;
+        row.material = Some(material);
+    }
+    let material = row.material.as_mut().expect("open revocation");
+    material.refresh_awaited_until = None;
+    match outcome {
+        FencedRefresh::Succeeded { refresh, access } => {
+            if let Some(refresh) = &refresh {
+                material.add(refresh, MemberType::RefreshToken, now);
+            }
+            material.add(&access, MemberType::AccessToken, now);
+        }
+        FencedRefresh::Uncertain => material.unknown_successor = true,
+        FencedRefresh::NotConsumed => {}
+    }
+    schedule(row, now);
+    Ok(())
+}
+
 struct Coordination {
     signal: tokio::sync::Notify,
     claims: Mutex<BTreeSet<String>>,
@@ -670,34 +727,7 @@ impl OAuthManager {
             &self.inner.ring,
             (owner, registration, family),
             attempt,
-            |row| {
-                row.refresh_attempt = None;
-                let now = now();
-                if row.material.is_none() {
-                    // The attempt was presumed lost and every other token
-                    // has its outcome: only a successor reopens the
-                    // revocation, which stays unconfirmed.
-                    if !matches!(outcome, FencedRefresh::Succeeded { .. }) {
-                        return;
-                    }
-                    let mut material = RevocationMaterial::new();
-                    material.unknown_successor = true;
-                    row.material = Some(material);
-                }
-                let material = row.material.as_mut().expect("open revocation");
-                material.refresh_awaited_until = None;
-                match outcome {
-                    FencedRefresh::Succeeded { refresh, access } => {
-                        if let Some(refresh) = &refresh {
-                            material.add(refresh, MemberType::RefreshToken, now);
-                        }
-                        material.add(&access, MemberType::AccessToken, now);
-                    }
-                    FencedRefresh::Uncertain => material.unknown_successor = true,
-                    FencedRefresh::NotConsumed => {}
-                }
-                schedule(row, now);
-            },
+            |row| settle_outcome(row, outcome, now()),
         );
         match result {
             Ok(Some(row)) => {

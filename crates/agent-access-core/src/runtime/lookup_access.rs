@@ -82,7 +82,8 @@ fn personal_lookup_from_execution(
 /// passes on, because it describes the caller's OAuth connection rather than
 /// the resource a lookup named: consent pending (`version_conflict`), a
 /// refresh in progress (`concurrency_limited`) or a throttled refresh
-/// (`upstream_rate_limited`, with its retry metadata). A reconnect
+/// (`upstream_rate_limited`, with its retry metadata), or managed storage
+/// failing to validate or persist access. A reconnect
 /// requirement (`credential_invalid`) passes for every origin. A provider's
 /// own failure with one of these reasons stays concealed.
 pub(super) fn is_public_lease_failure(error: &ProviderError) -> bool {
@@ -93,6 +94,8 @@ pub(super) fn is_public_lease_failure(error: &ProviderError) -> bool {
                 ReasonCode::VersionConflict
                     | ReasonCode::ConcurrencyLimited
                     | ReasonCode::UpstreamRateLimited
+                    | ReasonCode::ManagedStoreUnavailable
+                    | ReasonCode::OperationFailed
             )
         )
 }
@@ -436,6 +439,8 @@ mod tests {
         let lease_failures = [
             ProviderError::deny(ReasonCode::VersionConflict, "oauth_consent_pending"),
             ProviderError::error(ReasonCode::ConcurrencyLimited, "oauth_refresh_busy"),
+            ProviderError::error(ReasonCode::ManagedStoreUnavailable, "oauth_commit_unknown"),
+            ProviderError::error(ReasonCode::OperationFailed, "oauth_storage_invalid"),
             throttled(),
         ];
         for failure in lease_failures.clone() {
