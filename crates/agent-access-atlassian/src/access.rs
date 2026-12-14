@@ -239,13 +239,13 @@ impl AtlassianCredential {
         replay: Option<T>,
         product: &str,
     ) -> Result<T, AtlassianAccessError> {
-        self.mark_rejected(presented, product)?;
+        self.mark_rejected(presented, product).await?;
         self.recover_rejected(replay, product).await
     }
 
     /// Fences the exact rejected access version before consuming a 401 body.
     /// A bounded body read may fail; that must not leave rejected access usable.
-    pub fn mark_rejected(
+    pub async fn mark_rejected(
         &self,
         presented: &PresentedAccess,
         product: &str,
@@ -260,6 +260,7 @@ impl AtlassianCredential {
         };
         credential
             .mark_rejected(version)
+            .await
             .map_err(AtlassianAccessError::Credential)
     }
 

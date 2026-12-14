@@ -109,7 +109,7 @@ impl Provider for InstanceConsumer {
         let mut access = self.pinned(credential).await?;
         if request.inputs()["recover"] == true {
             // As after an upstream 401: reject this access and replace it once.
-            credential.mark_rejected(access.version())?;
+            credential.mark_rejected(access.version()).await?;
             credential.recover_after_unauthorized().await?;
             access = self.pinned(credential).await?;
         }

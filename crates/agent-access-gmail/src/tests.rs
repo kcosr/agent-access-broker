@@ -29,7 +29,7 @@ impl DelegatedLease for Lease {
     fn binding_identity(&self) -> DelegatedBindingId {
         self.binding
     }
-    fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {
@@ -60,7 +60,7 @@ impl DelegatedLease for BusyLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         lease(BINDING, "secret").binding_identity()
     }
-    fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {

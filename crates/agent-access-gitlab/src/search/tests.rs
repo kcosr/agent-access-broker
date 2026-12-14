@@ -2151,7 +2151,7 @@ impl DelegatedLease for Lease {
     async fn revalidate(&self) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_string());
         Ok(())
     }

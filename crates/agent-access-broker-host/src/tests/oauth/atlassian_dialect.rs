@@ -145,7 +145,7 @@ impl Provider for AtlassianSiteConsumer {
         let mut access = self.pinned(credential).await?;
         let first = access.version().to_owned();
         if request.inputs()["recover"] == true {
-            credential.mark_rejected(access.version())?;
+            credential.mark_rejected(access.version()).await?;
             credential.recover_after_unauthorized().await?;
             access = self.pinned(credential).await?;
         }

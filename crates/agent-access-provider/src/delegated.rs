@@ -158,8 +158,9 @@ pub trait DelegatedLease: Send + Sync + 'static {
     async fn revalidate(&self) -> Result<(), ProviderError>;
 
     /// Invalidates only the upstream-rejected access version for later calls.
-    /// This never refreshes credentials or replays the current request.
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError>;
+    /// Await completion before attempting recovery. Marking a rejection
+    /// never refreshes credentials or replays the current request.
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError>;
 
     /// Replaces access the upstream rejected as unauthorized. An invocation
     /// may recover once; later calls fail.
@@ -240,8 +241,10 @@ impl DelegatedCredential {
         }
     }
 
-    pub fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
-        self.0.mark_rejected(version)
+    /// Records a rejection of the exact access version sent upstream.
+    /// Await this before recovery and propagate any lease failure.
+    pub async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+        self.0.mark_rejected(version).await
     }
 
     pub async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
@@ -284,8 +287,10 @@ mod tests {
             self.validations.fetch_add(1, Ordering::SeqCst);
             if self.revoked { Err(revoked()) } else { Ok(()) }
         }
-        fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
-            Ok(())
+        async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+            tokio::task::yield_now().await;
+            assert_eq!(version, "sent-version");
+            if self.revoked { Err(revoked()) } else { Ok(()) }
         }
         async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
             Err(revoked())
@@ -308,6 +313,25 @@ mod tests {
             validations: AtomicUsize::new(0),
         });
         (DelegatedCredential::new(lease.clone()), lease)
+    }
+
+    #[tokio::test]
+    async fn rejection_awaits_the_sent_version_and_returns_the_lease_result() {
+        for revoked_lease in [false, true] {
+            let (credential, lease) = credential(TARGET, AUDIENCE, revoked_lease);
+            // The lease now holds another version. Reject only what was sent.
+            assert_ne!(credential.access().version(), "sent-version");
+            let rejection = credential.mark_rejected("sent-version");
+            tokio::pin!(rejection);
+            assert!(futures_util::poll!(&mut rejection).is_pending());
+            let expected = if revoked_lease {
+                Err(revoked())
+            } else {
+                Ok(())
+            };
+            assert_eq!(rejection.await, expected);
+            assert_eq!(lease.validations.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

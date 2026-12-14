@@ -3321,7 +3321,7 @@ impl agent_access_provider::DelegatedCredential
 pub fn agent_access_provider::DelegatedCredential::access(&self) -> agent_access_provider::DelegatedAccess
 pub fn agent_access_provider::DelegatedCredential::access_for(&self, &str, &str) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::DelegatedAccessError>
 pub fn agent_access_provider::DelegatedCredential::binding_identity(&self) -> agent_access_provider::DelegatedBindingId
-pub fn agent_access_provider::DelegatedCredential::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
+pub async fn agent_access_provider::DelegatedCredential::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::recover_after_unauthorized(&self) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::revalidate(&self) -> core::result::Result<(), agent_access_provider::ProviderError>
 pub async fn agent_access_provider::DelegatedCredential::revalidated_access_for(&self, &str, &str) -> core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::DelegatedAccessError>
@@ -5709,7 +5709,7 @@ impl agent_access_provider::ContinuationStage for agent_access_provider::ScopeRe
 pub trait agent_access_provider::DelegatedLease: core::marker::Send + core::marker::Sync + 'static
 pub fn agent_access_provider::DelegatedLease::access(&self) -> agent_access_provider::DelegatedAccess
 pub fn agent_access_provider::DelegatedLease::binding_identity(&self) -> agent_access_provider::DelegatedBindingId
-pub fn agent_access_provider::DelegatedLease::mark_rejected(&self, &str) -> core::result::Result<(), agent_access_provider::ProviderError>
+pub fn agent_access_provider::DelegatedLease::mark_rejected<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn agent_access_provider::DelegatedLease::recover_after_unauthorized<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<agent_access_provider::DelegatedAccess, agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn agent_access_provider::DelegatedLease::revalidate<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), agent_access_provider::ProviderError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait agent_access_provider::GatewayConfig: core::fmt::Debug + core::marker::Send + core::marker::Sync

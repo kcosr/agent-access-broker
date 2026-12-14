@@ -843,7 +843,7 @@ impl DelegatedLease for TestLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         agent_access_provider::test_support::delegated_binding_id("mcp-test-binding")
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.into());
         Ok(())
     }
@@ -980,7 +980,7 @@ impl DelegatedLease for BusyLease {
     fn binding_identity(&self) -> DelegatedBindingId {
         agent_access_provider::test_support::delegated_binding_id("mcp-busy-binding")
     }
-    fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
         Ok(())
     }
     fn access(&self) -> DelegatedAccess {

@@ -103,7 +103,7 @@ impl DelegatedLease for ManagedOAuthLease {
         self.binding
     }
 
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         let lease = self.current();
         if lease.access_version() != version {
             return Ok(());

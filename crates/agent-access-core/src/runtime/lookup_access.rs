@@ -294,7 +294,7 @@ mod tests {
         async fn revalidate(&self) -> Result<(), ProviderError> {
             panic!("lookup selection must not revalidate the lease");
         }
-        fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+        async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
             panic!("lookup selection must not mark access rejected");
         }
         async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {

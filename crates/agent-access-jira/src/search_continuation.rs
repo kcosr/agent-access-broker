@@ -506,7 +506,7 @@ mod tests {
         async fn revalidate(&self) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
+        async fn mark_rejected(&self, _: &str) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {

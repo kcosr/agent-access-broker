@@ -1549,6 +1549,7 @@ async fn forward_prepared_gateway(
                     &presentation,
                     agent_access_core::GatewayUpstreamRejection::NotReplayed,
                 )
+                .await
                 .with_upstream(Some(401), Some(elapsed_millis(started)))
                 .with_audit(attempt_audit.value())),
         };
@@ -1813,10 +1814,14 @@ async fn retry_bodyless_gateway(
     };
     let response = send_gateway_upstream(retry, None, None, idle_timeout, audit, started).await?;
     if response.response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(rejected(prepared.reject_upstream_presentation(
-            &presentation,
-            agent_access_core::GatewayUpstreamRejection::AfterRecovery,
-        )));
+        return Err(rejected(
+            prepared
+                .reject_upstream_presentation(
+                    &presentation,
+                    agent_access_core::GatewayUpstreamRejection::AfterRecovery,
+                )
+                .await,
+        ));
     }
     Ok(response)
 }

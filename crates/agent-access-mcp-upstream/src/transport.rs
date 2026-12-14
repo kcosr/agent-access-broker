@@ -439,7 +439,7 @@ impl OperationContext {
         {
             // Only normal-operation 401s reject this exact access version. No
             // refresh or replay here; cleanup never runs this code.
-            let _ = credential.mark_rejected(&version);
+            let _ = credential.mark_rejected(&version).await;
         }
         let outcome = self.read_response(&mut response, method).await;
         complete_upstream_trace(

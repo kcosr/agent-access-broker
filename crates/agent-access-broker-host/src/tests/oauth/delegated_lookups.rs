@@ -129,7 +129,7 @@ async fn rejected(
     credential: &DelegatedCredential,
     access: &DelegatedAccess,
 ) -> Result<(), ProviderError> {
-    credential.mark_rejected(access.version())?;
+    credential.mark_rejected(access.version()).await?;
     credential.recover_after_unauthorized().await.map(drop)
 }
 

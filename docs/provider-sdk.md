@@ -1242,6 +1242,14 @@ async fn delegated_authorization(
         })?;
     Ok((access.authorization(), access.version().to_owned()))
 }
+
+/// A 401 applies to the version returned alongside the authorization sent.
+async fn record_rejection(
+    credential: &DelegatedCredential,
+    sent_version: &str,
+) -> Result<(), ProviderError> {
+    credential.mark_rejected(sent_version).await
+}
 ```
 
 A download that follows redirects revalidates the access for each authorized
@@ -1315,10 +1323,15 @@ the other lease methods with `?`. They are host-origin failures; a refresh
 already in progress, for example, reports `concurrency_limited` (HTTP 429), which
 a provider cannot report itself.
 
-An upstream 401 does not license a retry. `mark_rejected(version)` invalidates
-only the rejected access version for later calls, without refreshing or
-replaying. `recover_after_unauthorized()` obtains replacement access once per
-invocation and its clones; a second call fails. Repeating a request after that
+On an upstream 401, use the version sent with that request. Another call
+might already have replaced it. Await `credential.mark_rejected(version)`
+before attempting recovery and return any lease failure unchanged. This
+invalidates only that version for later calls. Implement
+`DelegatedLease::mark_rejected` as an `async fn` in hosts and test doubles.
+
+Recording a rejection never refreshes access or replays the request.
+`recover_after_unauthorized().await` obtains replacement access once per
+invocation across all clones. A second call fails. Repeating a request after
 recovery is a deliberate, documented provider decision. Gmail repeats a
 subrequest once after a received HTTP 401, never after a transport error, 403,
 429, 5xx or malformed response. Imported MCP never repeats.

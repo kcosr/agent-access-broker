@@ -134,7 +134,7 @@ impl DelegatedLease for Lease {
             None => Ok(()),
         }
     }
-    fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
+    async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
         self.rejected.lock().unwrap().push(version.to_owned());
         Ok(())
     }

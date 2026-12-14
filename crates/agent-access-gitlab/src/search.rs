@@ -536,6 +536,7 @@ impl HttpSearchBackend {
             if status == 401 && presented.is_delegated() {
                 credential
                     .mark_rejected(&presented)
+                    .await
                     .map_err(gitlab_backend_error)?;
             }
             let body =

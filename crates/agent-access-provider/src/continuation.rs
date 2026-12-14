@@ -1857,7 +1857,7 @@ mod tests {
             Ok(())
         }
 
-        fn mark_rejected(&self, _version: &str) -> Result<(), ProviderError> {
+        async fn mark_rejected(&self, _version: &str) -> Result<(), ProviderError> {
             Ok(())
         }
 

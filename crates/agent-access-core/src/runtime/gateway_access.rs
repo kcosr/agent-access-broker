@@ -379,7 +379,7 @@ impl PreparedGatewayOperation {
     /// renew it. Rejecting a version another request already replaced
     /// changes nothing. The failure is `credential_invalid` (HTTP 403) and
     /// names the portal reconnect.
-    pub fn reject_upstream_presentation(
+    pub async fn reject_upstream_presentation(
         &self,
         presentation: &GatewayUpstreamPresentation,
         rejection: GatewayUpstreamRejection,
@@ -393,7 +393,7 @@ impl PreparedGatewayOperation {
         if let Some(version) = &presentation.delegated_version {
             // A failure to record the rejection leaves the access in place
             // until it expires; the request fails either way.
-            let _ = delegated.credential.mark_rejected(version);
+            let _ = delegated.credential.mark_rejected(version).await;
         }
         let connection = &delegated.connection;
         ProviderError::deny(

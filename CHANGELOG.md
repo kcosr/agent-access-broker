@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Provider SDK rejection handling is asynchronous.** Implement
+  `DelegatedLease::mark_rejected` as an `async fn` in hosts and test doubles.
+  Await `DelegatedCredential::mark_rejected` with the version sent upstream
+  before attempting recovery. See [delegated access](docs/provider-sdk.md#delegated-access).
+
 - **Browser sign-in sessions now require a lifetime from `5m` to `90d` inclusive.**
   With browser sign-in enabled, adjust any out-of-range
   `[browser_auth].session_ttl` before upgrading. The default remains `8h`.
