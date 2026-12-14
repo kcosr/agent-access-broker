@@ -66,11 +66,11 @@ pub(super) struct Pools {
     offer: Pool<Factory>,
 }
 
-fn build(factory: Factory, size: usize) -> Pool<Factory> {
+fn build(factory: Factory, size: usize, wait: Duration) -> Pool<Factory> {
     Pool::builder(factory)
         .max_size(size)
         .runtime(Runtime::Tokio1)
-        .wait_timeout(Some(CHECKOUT))
+        .wait_timeout(Some(wait))
         .build()
         .expect("pool timeouts configured with Tokio runtime")
 }
@@ -83,18 +83,21 @@ impl Pools {
             connecting: Arc::new(Semaphore::new(3)),
         };
         Self {
-            data: build(shared.clone(), 8),
+            data: build(shared.clone(), 8, CHECKOUT),
             // Keep a connection and a replacement permit out of the data queue.
+            // A renewal waiting behind control work can use its remaining
+            // overall budget. checkout() enforces the earlier caller deadline.
             control: build(
                 Factory {
                     connecting: Arc::new(Semaphore::new(1)),
                     ..shared.clone()
                 },
                 1,
+                Class::Renewal.budget(),
             ),
-            export: build(shared.clone(), 1),
-            integrity: build(shared.clone(), 1),
-            offer: build(shared, 1),
+            export: build(shared.clone(), 1, CHECKOUT),
+            integrity: build(shared.clone(), 1, CHECKOUT),
+            offer: build(shared, 1, CHECKOUT),
         }
     }
 

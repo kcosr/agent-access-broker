@@ -57,6 +57,11 @@ impl fmt::Display for DriverError {
 impl std::error::Error for DriverError {}
 
 impl DriverError {
+    #[cfg(test)]
+    pub(super) fn fault_for_test(&self) -> Fault {
+        self.fault
+    }
+
     pub fn outcome(&self) -> Outcome {
         self.outcome
     }
@@ -129,9 +134,23 @@ impl DriverError {
             )
         });
         let (outcome, fault) = match code.as_ref().map(SqlState::code) {
-            None if !committing && !error.is_closed() && !is_io(&error) => {
-                (Outcome::Failed, Fault::Statement)
+            state
+                if state.is_some_and(|s| s.starts_with("53") || s.starts_with("58"))
+                    || tls_failure(&error)
+                    || error.is_closed()
+                    || is_io(&error) =>
+            {
+                // Resource exhaustion, server system faults and a broken TLS
+                // channel cannot establish a COMMIT outcome. The pump can
+                // observe the TLS error while the client sees only closure.
+                let outcome = if committing {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Unavailable
+                };
+                (outcome, Fault::Transport)
             }
+            None if !committing => (Outcome::Failed, Fault::Statement),
             None => (uncertain, Fault::Transport),
             Some(s)
                 if fatal
@@ -169,10 +188,17 @@ fn is_io(error: &tokio_postgres::Error) -> bool {
 
 fn tls_failure(error: &tokio_postgres::Error) -> bool {
     use std::error::Error;
-    error.source().is_some_and(|e| {
-        e.is::<rustls::Error>()
-            || e.downcast_ref::<std::io::Error>()
+    let mut next = error.source();
+    while let Some(cause) = next {
+        if cause.is::<rustls::Error>()
+            || cause
+                .downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
                 .is_some_and(|inner| inner.is::<rustls::Error>())
-    })
+        {
+            return true;
+        }
+        next = cause.source();
+    }
+    false
 }

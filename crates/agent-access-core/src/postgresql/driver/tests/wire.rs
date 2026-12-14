@@ -20,6 +20,7 @@ use tokio::{
 
 const REQUESTS: u8 = 1;
 const REPLIES: u8 = 2;
+const DAMAGED_TLS: u8 = 3;
 
 #[derive(Default)]
 struct Pause {
@@ -28,8 +29,8 @@ struct Pause {
     resume: Notify,
 }
 
-struct Relay {
-    driver: Driver,
+pub(crate) struct Relay {
+    pub(crate) driver: Driver,
     pause: Arc<Pause>,
     task: JoinHandle<()>,
 }
@@ -41,7 +42,7 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    async fn new(db: &Database) -> Self {
+    pub(crate) async fn new(db: &Database) -> Self {
         let target = (Ipv4Addr::LOCALHOST, db.config().port);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut config = db.config().clone();
@@ -90,6 +91,12 @@ impl Relay {
         assert_eq!(self.pause.direction.swap(direction, SeqCst), 0);
     }
 
+    /// Suppress server replies on the first data connection. Use begin_until
+    /// with a short deadline. New connections remain independent.
+    pub(crate) fn lose_commit_reply(&self) {
+        self.cut(REPLIES);
+    }
+
     async fn observed(&self) {
         timeout(Duration::from_secs(2), self.pause.observed.notified())
             .await
@@ -129,6 +136,12 @@ async fn relay(mut source: TcpStream, mut target: TcpStream, pause: Arc<Pause>) 
             }
             match pause.direction.load(SeqCst) {
                 REPLIES => pause.observed.notify_one(),
+                DAMAGED_TLS => {
+                    // Deliberately corrupt an encrypted record in transit.
+                    bytes[0] ^= 0xff;
+                    to_client.write_all(&bytes[..n]).await?;
+                    pause.observed.notify_one();
+                }
                 0 => to_client.write_all(&bytes[..n]).await?,
                 _ => {}
             }
@@ -146,6 +159,33 @@ async fn unlocked(driver: &Driver) -> bool {
         .get(0);
     tx.rollback().await.unwrap();
     ok
+}
+
+#[tokio::test]
+async fn damaged_tls_channel_is_unavailable_before_commit_and_unknown_after_submit() {
+    let (db, observer) = fixture().await;
+    for submitted in [false, true] {
+        let route = Relay::new(&db).await;
+        let tx = route.driver.begin(Class::Exclusive).await.unwrap();
+        insert(&tx, 1).await;
+        route.cut(DAMAGED_TLS);
+        let error = if submitted {
+            tx.commit_if(|| true).await.unwrap_err()
+        } else {
+            tx.query_typed_one("SELECT 1", &[]).await.unwrap_err()
+        };
+        route.observed().await;
+        assert_eq!(
+            error.outcome(),
+            if submitted {
+                Outcome::Unknown
+            } else {
+                Outcome::Unavailable
+            }
+        );
+        assert_eq!(route.driver.pools.size(Class::Exclusive), 0);
+        assert_eq!(committed(&observer).await, i64::from(submitted));
+    }
 }
 
 #[tokio::test]
@@ -198,7 +238,7 @@ async fn timeout_before_submit_evicts_locally_but_server_lock_lasts_to_idle_time
 #[tokio::test]
 async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
     let (db, observer) = fixture().await;
-    let route = Relay::new(&db).await;
+    let route = crate::postgresql::driver::FaultRelay::new(&db).await;
     let driver = &route.driver;
     driver
         .begin(Class::ControlRead)
@@ -214,7 +254,7 @@ async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
         .unwrap();
     insert(&tx, 1).await;
     let witness = tx.commit_witness();
-    route.cut(REPLIES);
+    route.lose_commit_reply();
     let completion = tokio::spawn(async move { tx.commit_if(|| true).await });
     route.observed().await;
     assert!(witness.possibly_sent());

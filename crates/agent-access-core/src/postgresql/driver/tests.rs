@@ -7,7 +7,8 @@ use super::{Class, Driver, Outcome, Transaction, sql};
 use crate::postgresql::{config::PostgresqlTls, test_support::Database};
 
 mod auth;
-mod wire;
+mod pgbouncer;
+pub(crate) mod wire;
 
 const SCHEMA: &str = "
     CREATE SCHEMA main;
@@ -204,6 +205,63 @@ async fn writer_reserves_both_connections_before_pinning_the_snapshot() {
     assert!(snapshot.commit().await.is_err());
     assert_eq!(driver.pools.size(Class::Integrity), 0);
     assert_eq!(committed(&driver).await, 2);
+}
+
+#[tokio::test]
+async fn renewal_can_wait_past_the_ordinary_pool_checkout_deadline() {
+    let (_db, driver) = fixture().await;
+    let occupied = driver.begin(Class::ControlRead).await.unwrap();
+    let release = async move {
+        occupied
+            .query_typed_one("SELECT pg_sleep(1.2)", &[])
+            .await
+            .unwrap();
+        occupied.commit().await.unwrap();
+    };
+    let (renewal, ()) = tokio::join!(driver.begin(Class::Renewal), release);
+    renewal.unwrap().commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_and_system_faults_discard_sockets_and_preserve_commit_uncertainty() {
+    let (_db, driver) = fixture().await;
+    let setup = driver.begin(Class::Offline).await.unwrap();
+    setup
+        .batch_execute(
+            "
+        CREATE FUNCTION main.deny_write(code text) RETURNS void LANGUAGE plpgsql AS $fn$
+          BEGIN RAISE EXCEPTION USING ERRCODE = code, MESSAGE = 'sensitive'; END;
+        $fn$;
+        CREATE FUNCTION main.deny_event() RETURNS trigger LANGUAGE plpgsql AS $fn$
+          BEGIN PERFORM main.deny_write(NEW.value); RETURN NEW; END;
+        $fn$;
+        CREATE CONSTRAINT TRIGGER deferred_failure AFTER INSERT ON event
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION main.deny_event();
+    ",
+        )
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+    for code in ["53100", "58030"] {
+        let tx = driver.begin(Class::Read).await.unwrap();
+        let error = tx
+            .query_typed_one("SELECT main.deny_write($1)", &[(&code, Type::TEXT)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Unavailable);
+        assert_eq!(error.code().unwrap().code(), code);
+        assert_eq!(driver.pools.size(Class::Read), 0);
+        let tx = driver.begin(Class::Exclusive).await.unwrap();
+        tx.execute_typed("INSERT INTO event VALUES (1, $1)", &[(&code, Type::TEXT)])
+            .await
+            .unwrap();
+        let error = tx.commit_if(|| true).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Unknown);
+        assert_eq!(error.code().unwrap().code(), code);
+        assert!(!format!("{error:?} {error}").contains("sensitive"));
+        assert_eq!(driver.pools.size(Class::Exclusive), 0);
+    }
+    assert_eq!(committed(&driver).await, 0);
 }
 
 #[tokio::test]

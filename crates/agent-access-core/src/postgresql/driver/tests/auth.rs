@@ -4,6 +4,95 @@ use super::{Class, Database, Driver, Outcome, PostgresqlTls, Transaction};
 use crate::postgresql::config::PostgresqlConfig;
 use std::{fs, io::Write, path::Path, process::Command};
 
+#[tokio::test]
+async fn empty_and_oversized_credentials_are_rejected_before_authentication() {
+    use crate::postgresql::driver::Fault;
+    let db = Database::new().await;
+    let password = db.config().password_file.as_ref().unwrap();
+    let ca = db.config().ca_file.as_ref().unwrap();
+    let valid = fs::read(password).unwrap();
+    let driver = Driver::new(db.config());
+    for bytes in [b"".as_slice(), b"\n", b"\r\n", &vec![b'x'; 65_537]] {
+        fs::write(password, bytes).unwrap();
+        assert_eq!(
+            driver.probe().await.unwrap_err().fault_for_test(),
+            Fault::CredentialFile
+        );
+    }
+    // A space is a real password byte. PostgreSQL rejects this fixture's
+    // changed password at login instead of accepting a trimmed value.
+    fs::write(password, [valid.as_slice(), b" \n"].concat()).unwrap();
+    assert_eq!(
+        driver.probe().await.unwrap_err().fault_for_test(),
+        Fault::Login
+    );
+    fs::write(password, valid).unwrap();
+    driver.probe().await.unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(ca)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        driver.probe().await.unwrap_err().fault_for_test(),
+        Fault::CredentialFile
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_key_and_password_file_permissions_are_checked_without_repair() {
+    use crate::postgresql::driver::Fault;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let (mut db, mut config) = tokio::task::spawn_blocking(fixture).await.unwrap();
+    let key = config.client_key_file.as_ref().unwrap();
+    let password = db.config().password_file.as_ref().unwrap();
+    config.password_file = Some(password.clone());
+    for path in [password, key] {
+        let settings = Driver::new(&config);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            settings.probe().await.unwrap_err().fault_for_test(),
+            Fault::CredentialFile
+        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        settings.probe().await.unwrap();
+        let alias = path.with_extension("alias");
+        fs::hard_link(path, &alias).unwrap();
+        assert_eq!(
+            settings.probe().await.unwrap_err().fault_for_test(),
+            Fault::CredentialFile
+        );
+        fs::remove_file(&alias).unwrap();
+        fs::rename(path, &alias).unwrap();
+        symlink(&alias, path).unwrap();
+        assert_eq!(
+            settings.probe().await.unwrap_err().fault_for_test(),
+            Fault::CredentialFile
+        );
+        fs::remove_file(path).unwrap();
+        fs::rename(alias, path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(key)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        Driver::new(&config)
+            .probe()
+            .await
+            .unwrap_err()
+            .fault_for_test(),
+        Fault::CredentialFile
+    );
+    db.stop();
+}
+
 fn openssl(root: &Path, args: &[&str]) {
     let result = Command::new("openssl")
         .current_dir(root)

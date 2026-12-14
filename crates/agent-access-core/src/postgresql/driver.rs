@@ -18,12 +18,16 @@ mod transaction;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::wire::Relay as FaultRelay;
 
 use std::{fmt, sync::Arc, time::Duration};
 
 use tokio::time::Instant;
 
 use super::config::PostgresqlConfig;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use connection::test_client;
 use error::Fault;
 pub use error::{DriverError, Outcome};
 use pool::Pools;

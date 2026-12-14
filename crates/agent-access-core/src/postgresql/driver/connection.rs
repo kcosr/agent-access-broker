@@ -1,13 +1,6 @@
 //! A physical client owns exactly one protocol task. Cancelling a checkout,
 //! failing admission, or evicting the client also tears down that task.
-use std::{
-    fs::{File, OpenOptions},
-    future::poll_fn,
-    io::Read,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs::OpenOptions, future::poll_fn, io::Read, path::Path, sync::Arc, time::Duration};
 
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -25,24 +18,37 @@ use tokio_postgres::{
     config::{ChannelBinding, SslMode},
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
 use super::{DriverError, Outcome, error::Fault};
 use crate::postgresql::config::{PostgresqlConfig, PostgresqlTls};
 
 pub(super) const CONNECT: Duration = Duration::from_secs(3);
+const PASSWORD_BYTES: u64 = 64 * 1024;
+const KEY_BYTES: u64 = 1024 * 1024;
+const CERT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(super) struct Physical {
     pub(super) client: Client,
-    pub(super) task: JoinHandle<()>,
+    pub(super) task: AbortOnDropHandle<()>,
     pub(super) epoch: u64,
     pub(super) lifetime: Duration,
 }
 
-impl Drop for Physical {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn test_client(config: &PostgresqlConfig) -> Client {
+    let socket = tokio::time::timeout(
+        CONNECT,
+        Physical::connect(Arc::new(config.clone()), Arc::new(Semaphore::new(1)), 0),
+    )
+    .await
+    .expect("PostgreSQL fixture connect timeout")
+    .expect("PostgreSQL fixture connection");
+    // Test callers need a raw connection to inspect durable state. The
+    // normal protocol pump ends when the last client is dropped.
+    drop(socket.task.detach());
+    socket.client
 }
 
 fn pump<S, T>(mut connection: Connection<S, T>) -> JoinHandle<()>
@@ -86,7 +92,7 @@ impl Physical {
         };
         let socket = Self {
             client,
-            task,
+            task: AbortOnDropHandle::new(task),
             epoch,
             lifetime: Duration::from_secs(300 - u64::from(rand::random::<u8>() % 31)),
         };
@@ -125,23 +131,67 @@ fn cert_error() -> DriverError {
     DriverError::new(Outcome::Unavailable, Fault::Certificate)
 }
 
-fn open(path: &Path) -> Result<File, DriverError> {
+fn read_file(path: &Path, limit: u64, secret: bool) -> Result<Zeroizing<Vec<u8>>, DriverError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK | if secret { libc::O_NOFOLLOW } else { 0 });
     }
-    let file = options.open(path).map_err(|_| file_error())?;
-    if !file.metadata().map_err(|_| file_error())?.is_file() {
+    #[cfg(not(unix))]
+    if secret
+        && path
+            .symlink_metadata()
+            .map_err(|_| file_error())?
+            .is_symlink()
+    {
         return Err(file_error());
     }
-    Ok(file)
+    let file = options.open(path).map_err(|_| file_error())?;
+    let metadata = file.metadata().map_err(|_| file_error())?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(file_error());
+    }
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || !matches!(metadata.mode() & 0o7777, 0o400 | 0o600)
+        {
+            return Err(file_error());
+        }
+    }
+    read_bounded(file, limit)
+}
+
+fn read_bounded(reader: impl Read, limit: u64) -> Result<Zeroizing<Vec<u8>>, DriverError> {
+    // A prior metadata check cannot bound growth after open.
+    let mut bytes = Zeroizing::new(Vec::new());
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| file_error())?;
+    if bytes.len() as u64 > limit {
+        return Err(file_error());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn an_input_growing_after_open_stops_at_limit_plus_one() {
+    let mut input = std::io::Cursor::new(vec![0; 64]);
+    assert!(read_bounded(&mut input, 10).is_err());
+    assert_eq!(input.position(), 11);
+    assert_eq!(read_bounded(&mut input, 53).unwrap().len(), 53);
 }
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, DriverError> {
-    let certs = CertificateDer::pem_reader_iter(open(path)?)
+    let bytes = read_file(path, CERT_BYTES, false)?;
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| cert_error())?;
     if certs.is_empty() {
@@ -186,14 +236,14 @@ fn prepare(
         .keepalives_retries(3)
         .tcp_user_timeout(Duration::from_secs(15));
     if let Some(path) = &settings.password_file {
-        let mut password = Zeroizing::new(Vec::new());
-        open(path)?
-            .read_to_end(&mut password)
-            .map_err(|_| file_error())?;
+        let password = read_file(path, PASSWORD_BYTES, true)?;
         let bytes = password
             .strip_suffix(b"\r\n")
             .or_else(|| password.strip_suffix(b"\n"))
             .unwrap_or(&password);
+        if bytes.is_empty() {
+            return Err(file_error());
+        }
         cfg.password(bytes);
     }
     if settings.tls == PostgresqlTls::Off {
@@ -215,7 +265,8 @@ fn prepare(
     };
     let client = match (&settings.client_cert_file, &settings.client_key_file) {
         (Some(cert), Some(key)) => {
-            let mut keys = PrivateKeyDer::pem_reader_iter(open(key)?);
+            let bytes = read_file(key, KEY_BYTES, true)?;
+            let mut keys = PrivateKeyDer::pem_slice_iter(&bytes);
             let Some(Ok(key)) = keys.next() else {
                 return Err(cert_error());
             };
