@@ -395,6 +395,22 @@ async fn new_connection_refusals_preserve_established_control_and_data_sessions(
         assert_eq!(pid(Class::Renewal).await, control);
         assert_eq!(pid(Class::Read).await, data);
     }
+    // A guard timeout during BEGIN must not force an otherwise healthy
+    // session to log in again. Replacements are still refused here.
+    admin
+        .batch_execute("BEGIN; SELECT pg_advisory_xact_lock(1094795856, 1)")
+        .await
+        .unwrap();
+    let (renewal, usage) = tokio::join!(driver.begin(Class::Renewal), driver.begin(Class::Usage));
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    for rejected in [renewal, usage] {
+        let error = rejected.unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
+        assert_eq!(error.outcome(), Outcome::NotApplied);
+    }
+    assert_eq!(pid(Class::Renewal).await, control);
+    assert_eq!(pid(Class::Usage).await, data);
+    assert_eq!(driver.pool_epoch(), epoch);
     admin
         .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
         .await

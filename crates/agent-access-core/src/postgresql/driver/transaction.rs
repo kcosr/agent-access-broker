@@ -130,8 +130,16 @@ impl Transaction {
             witness,
             watchdog,
         };
-        tx.command(Action::Statement, &sql::begin(class), || true)
-            .await?;
+        if let Err(error) = tx
+            .command(Action::Statement, &sql::begin(class), || true)
+            .await
+        {
+            // A guard timeout aborts the open transaction, even though
+            // the caller has not received it yet. Reuse the connection
+            // only after ROLLBACK succeeds. Transport failures seal it.
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
         Ok(tx)
     }
 
