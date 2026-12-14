@@ -5629,7 +5629,9 @@ impl ManagedStore {
                     credential_rewrap::rotate(self, key_ring, from_key, to_key).await?;
                 rewrapped += identity_tokens::rewrap(self, key_ring, from_key, to_key).await?;
                 rewrapped += oauth::rewrap(self, key_ring, from_key, to_key).await?;
-                rewrapped += oauth_revocation::rewrap(self, key_ring, from_key, to_key).await?;
+                let (revocations, revocation_conflicts) =
+                    oauth_revocation::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += revocations;
                 rewrapped +=
                     oidc_membership_renewal::rewrap(self, key_ring, from_key, to_key).await?;
                 rewrapped += resource_attributes::rewrap(self, key_ring, from_key, to_key).await?;
@@ -5639,7 +5641,7 @@ impl ManagedStore {
                     from_key: from_key.to_string(),
                     to_key: to_key.to_string(),
                     rewrapped,
-                    conflicts,
+                    conflicts: conflicts + revocation_conflicts,
                 })
             }))
             .await

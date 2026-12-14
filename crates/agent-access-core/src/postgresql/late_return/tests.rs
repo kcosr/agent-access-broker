@@ -253,6 +253,69 @@ async fn rewrap_pages_advance_past_a_locked_receipt_without_retiring_its_issuing
 }
 
 #[tokio::test]
+async fn rewrap_summary_counts_a_locked_receipt_and_retries_only_that_receipt() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let keys = ring(&["old", "new"]);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let permit = issue(store.driver(), &keys).await;
+        let deposit = permit.seal(&keys, &successor()).unwrap();
+        ids.push(deposit.attempt_id());
+        assert_eq!(
+            deposit.submit(store.driver(), deadline()).await.unwrap(),
+            DepositStatus::Accepted
+        );
+    }
+    ids.sort();
+    let mut client = store.pg_client().await;
+    let sender = client.transaction().await.unwrap();
+    sender
+        .query_one(
+            "SELECT 1 FROM main.oauth_refresh_permits WHERE attempt_id=$1 FOR UPDATE",
+            &[&ids[0]],
+        )
+        .await
+        .unwrap();
+
+    let summary = store
+        .rewrap_credentials(&keys, "old", "new", "admin")
+        .await
+        .unwrap();
+    assert_eq!((summary.rewrapped, summary.conflicts), (1, 1));
+    let rows = sender
+        .query(
+            "SELECT key_id FROM main.oauth_refresh_results ORDER BY attempt_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, &str>(0), "old");
+    assert_eq!(rows[1].get::<_, &str>(0), "new");
+    sender.rollback().await.unwrap();
+
+    let retry = store
+        .rewrap_credentials(&keys, "old", "new", "admin")
+        .await
+        .unwrap();
+    assert_eq!((retry.rewrapped, retry.conflicts), (1, 0));
+    assert_eq!(store.active_credential_key_ids().await.unwrap(), ["new"]);
+
+    // An unfilled permit retains its issuing key but has no receipt to skip.
+    let _unfilled = issue(store.driver(), &keys).await;
+    let empty = store
+        .rewrap_credentials(&keys, "old", "new", "admin")
+        .await
+        .unwrap();
+    assert_eq!((empty.rewrapped, empty.conflicts), (0, 0));
+    assert_eq!(
+        store.active_credential_key_ids().await.unwrap(),
+        ["new", "old"]
+    );
+}
+
+#[tokio::test]
 async fn rewrap_a_received_result_without_reviving_a_used_permit() {
     let (_db, driver) = fixture().await;
     let keys = ring(&["old", "new"]);

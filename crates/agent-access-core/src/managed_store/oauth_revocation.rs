@@ -410,14 +410,15 @@ pub(super) async fn check_ready(
     Ok(())
 }
 
-/// Re-encrypts every payload under `from` with `to`, keeping its state,
-/// schedule and outcomes.
+/// Re-encrypt revocations and deposited successors, keeping their state,
+/// schedule and outcomes. A busy permit skips its receipt for this pass.
+/// Return that conflict so the operator knows to retry before key retirement.
 pub(super) async fn rewrap(
     store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
-) -> Result<u64, ManagedStoreError> {
+) -> Result<(u64, u64), ManagedStoreError> {
     let statement = format!(
         "SELECT {COLUMNS} FROM oauth_revocations
          WHERE key_id=$1 AND ($2 IS NULL OR revocation_id>$2)
@@ -465,7 +466,7 @@ pub(super) async fn rewrap(
         .await;
         pages.finish(transaction, result).await?;
     }
-    let (written, _) = pages.counts();
+    let (written, conflicts) = pages.counts();
     let mut pages = rewrap::Pages::<Uuid>::new(
         store,
         from,
@@ -492,8 +493,8 @@ pub(super) async fn rewrap(
         .await;
         pages.finish(transaction, result).await?;
     }
-    let (returns, _) = pages.counts();
-    Ok(written + returns)
+    let (returns, return_conflicts) = pages.counts();
+    Ok((written + returns, conflicts + return_conflicts))
 }
 
 /// A removed or replaced registration can no longer safely revoke. Clear
