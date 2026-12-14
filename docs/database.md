@@ -959,9 +959,17 @@ provider's tenant and client; ended rows hold no token and need no key.
 The admin rewrap operation decrypts active credentials and retained secret slots
 under a source key id and rewrites their encrypted material under a target key id.
 It does not change credential metadata, material versions, resource versions,
-Microsoft membership-renewal token versions, or imported service/action revisions. Rewrap includes disabled resources and imports.
-Keep each old key until the used-key inventory confirms that no required material
-uses it, and preserve keys needed to decrypt retained backups.
+Microsoft membership-renewal token versions, or imported service/action
+revisions. Rewrap includes disabled resources and imports.
+
+Rotation commits up to 32 records per transaction. A later error leaves
+previously committed batches intact. A stale credential reference counts as a
+conflict. A single pass can miss new records written under the old key.
+Keep both keys available, check inventory and rerun from the old key after
+resolving any errors. An empty OAuth return permit can keep its original
+key in use until it settles, expires and is cleaned up, or is explicitly
+abandoned. Keep each old key until the inventory is clear and preserve
+keys needed to decrypt retained backups.
 
 ## Access Flow
 

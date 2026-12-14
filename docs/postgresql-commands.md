@@ -153,11 +153,21 @@ target constraint, such as the maximum size of an index entry. Each page
 has a 20-second budget including checkout and lock waits. After acquiring
 the guard the loader sets a 10-second statement timeout and a 5-second
 idle transaction timeout. Rehearse over the intended network and pooler
-route with a representative copy of the data. Repeat the procedure with a fresh backup and a separate empty target at cutover.
+route with a representative copy of the data. Repeat the procedure with
+a fresh backup and a separate empty target at cutover.
 
 1. Confirm the source has the complete SQLite ledger through
-   `046_microsoft_membership_lifetime`. Finish any earlier upgrades with
-   a SQLite build that supports that ledger. The backup must be UTF-8 and
+   `046_microsoft_membership_lifetime`. If the ledger ends earlier, such as
+   `031` in v0.2.0, first follow the
+   [SQLite upgrade instructions at revision 4cb8795f](https://github.com/kcosr/agent-access-broker/blob/4cb8795f6e1d6e36b0b2d9576dfab495d5204f95/docs/operator-guide.md#upgrade-and-rollback)
+   with a Broker built from that revision. Protect the original backup.
+   Upgrade a separate copy in isolation using the SQLite configuration
+   for that build. Keep the execution-context registry unchanged while
+   migration `034` seeds token issuance policies. Verify the resulting
+   schema with `admin store status` and stop the SQLite Broker. The
+   PostgreSQL executable cannot perform those SQLite migrations.
+
+   The backup must be UTF-8 and
    match the expected schema. Even an extra user-defined index or trigger
    can prevent admission. Collect the original Broker token
    hash key and every key needed to read retained material. Preserve key

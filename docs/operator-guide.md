@@ -328,8 +328,12 @@ When rotating credential encryption keys:
 3. Reload or restart the broker.
 4. Run `agent-access admin credentials rewrap --from-key <old-id> --to-key <new-id>`
    for each retained old key. Inspect the result and current used-key inventory.
-5. Keep old keys configured until all credential material has been rewrapped and
-   verified.
+5. Keep both keys configured during rotation. Broker commits
+   [small batches](database.md#key-readiness-and-rewrap) independently.
+   On interruption or a reported conflict, check the used-key inventory,
+   resolve the failure and repeat the command for the old key. Check
+   pending OAuth returns before removing a key. Verify readiness and
+   preserve the keys for any backups still in retention.
 
 This operation also rewraps identity inventory, OAuth state, and private resource
 attributes. Disabled Teams destinations still retain encrypted URLs and require
@@ -1836,9 +1840,9 @@ assets, configuration, and persisted schema. Use matching clients that consume
    [migration and approval instructions](postgresql-commands.md#migrate-or-approve-a-stopped-installation).
    Startup and reload require an initialized, supported schema. The initial
    PostgreSQL baseline is `001_managed_postgresql`. For a SQLite installation,
-   complete prior upgrades using its own release through
-   `046_microsoft_membership_lifetime`. Then follow the
-   [one-way import procedure](postgresql-commands.md#import-a-stopped-sqlite-copy).
+   follow the [one-way import procedure](postgresql-commands.md#import-a-stopped-sqlite-copy),
+   including the pinned SQLite build for source upgrades through
+   `046_microsoft_membership_lifetime`.
    Keep the original store offline. A partial or unknown source ledger cannot
    be imported.
 5. Verify each staged host using the production listener options and service
@@ -1847,8 +1851,12 @@ assets, configuration, and persisted schema. Use matching clients that consume
    login, audit health and representative allow and deny cases. Enable routing
    only to the ready owner.
 
-**Account usernames and access-key types.** [Usernames](database.md#access-keys-and-usernames)
-are derived after `[usernames].email_domains` is configured. After startup
+**Account usernames and access-key types.** A v0.2.0 user account does
+not acquire a username simply by upgrading. Check the affected accounts
+before enabling identity-token resolution. An otherwise valid fingerprint
+can return `no_account_username` until a usable name has been assigned.
+[Usernames](database.md#access-keys-and-usernames) are derived after
+`[usernames].email_domains` is configured. After startup
 or reload, the Broker processes eligible accounts in batches alongside serving.
 It records `account_usernames.assigned` for each batch that assigned names.
 A failed fill logs `account_username_fill_failed`, is audited and retries at
