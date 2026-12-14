@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
-use super::{DeploymentApproval, OwnershipError, Result, TermId, sql::Slot};
+use super::{DeploymentApproval, OwnershipError, Result, TermId, sql::Slot, transact};
 use crate::postgresql::driver::{Class, Driver};
 
 pub(crate) const OFFER_DDL: &str = r#"
@@ -139,9 +139,7 @@ impl RouteObserver {
         if sample.owner.holder_id == me {
             return Ok(());
         }
-        let tx = driver.begin(Class::Offer).await?;
-        tx.execute_typed(
-            "WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
+        const WRITE_OFFER: &str = "WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
              INSERT INTO main.broker_route_offer AS old
                     (deployment_id, configuration_revision, key_set_revision, admission_revision,
                      holder_id, generation, candidate_id, observed_at)
@@ -160,20 +158,26 @@ impl RouteObserver {
                     admission_revision = EXCLUDED.admission_revision,
                     holder_id = EXCLUDED.holder_id, generation = EXCLUDED.generation,
                     candidate_id = EXCLUDED.candidate_id, observed_at = EXCLUDED.observed_at
-              WHERE (old.generation, old.observed_at) < (EXCLUDED.generation, EXCLUDED.observed_at)",
-            &[
-                (&sample.deployment_id, Type::UUID),
-                (&sample.configuration_revision, Type::INT8),
-                (&sample.key_set_revision, Type::INT8),
-                (&sample.admission_revision, Type::INT8),
-                (&sample.owner.holder_id, Type::UUID),
-                (&sample.owner.generation, Type::INT8),
-                (&me, Type::UUID),
-                (&sample.at, Type::TIMESTAMPTZ),
-            ],
-        ).await?;
-        tx.commit().await?;
-        Ok(())
+              WHERE (old.generation, old.observed_at) < (EXCLUDED.generation, EXCLUDED.observed_at)";
+        let tx = driver.begin(Class::Offer).await?;
+        transact(tx, async |tx| {
+            tx.execute_typed(
+                WRITE_OFFER,
+                &[
+                    (&sample.deployment_id, Type::UUID),
+                    (&sample.configuration_revision, Type::INT8),
+                    (&sample.key_set_revision, Type::INT8),
+                    (&sample.admission_revision, Type::INT8),
+                    (&sample.owner.holder_id, Type::UUID),
+                    (&sample.owner.generation, Type::INT8),
+                    (&me, Type::UUID),
+                    (&sample.at, Type::TIMESTAMPTZ),
+                ],
+            )
+            .await?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -186,9 +190,7 @@ pub(super) struct Offer {
 /// No lock of either kind on ownership. The releasing transaction must
 /// check the copied offer's age and admission revision again before use.
 pub(super) async fn candidate(driver: &Driver, term: TermId) -> Result<Option<Offer>> {
-    let tx = driver.begin(Class::Offer).await?;
-    let row = tx.query_typed_opt(
-        "WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
+    const READ_OFFER: &str = "WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)
          SELECT r.candidate_id, r.observed_at, r.admission_revision
            FROM main.broker_route_offer AS r
            JOIN main.deployment_approval AS a
@@ -197,10 +199,20 @@ pub(super) async fn candidate(driver: &Driver, term: TermId) -> Result<Option<Of
            CROSS JOIN t
           WHERE r.singleton AND NOT a.pending AND r.holder_id = $1 AND r.generation = $2
             AND o.lease_until > t.at AND o.claimed_at <= r.observed_at
-            AND r.observed_at <= t.at AND r.observed_at > t.at - interval '12 seconds'",
-        &[(&term.holder_id, Type::UUID), (&term.generation, Type::INT8)],
-    ).await?;
-    tx.commit().await?;
+            AND r.observed_at <= t.at AND r.observed_at > t.at - interval '12 seconds'";
+    let tx = driver.begin(Class::Offer).await?;
+    let row = transact(tx, async |tx| {
+        Ok(tx
+            .query_typed_opt(
+                READ_OFFER,
+                &[
+                    (&term.holder_id, Type::UUID),
+                    (&term.generation, Type::INT8),
+                ],
+            )
+            .await?)
+    })
+    .await?;
     let invalid = |_| OwnershipError::Invalid;
     row.map(|r| {
         Ok(Offer {

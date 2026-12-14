@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{DeploymentApproval, DeploymentError, LocalDeployment, ReleaseApproval};
 use crate::postgresql::{
     driver::{Class, Driver, Outcome, Transaction},
-    ownership::TermId,
+    ownership::{TermId, prepare_transaction},
     schema::{self, SchemaError},
 };
 
@@ -19,13 +19,19 @@ fn builds(state: &DeploymentApproval) -> Result<serde_json::Value> {
     serde_json::to_value(&state.allowed_builds).map_err(|_| DeploymentError::Invalid)
 }
 
-async fn admitted(driver: &Driver) -> Result<Transaction> {
+async fn admitted<T>(
+    driver: &Driver,
+    work: impl AsyncFnOnce(&Transaction) -> Result<T>,
+) -> Result<(Transaction, T)> {
     let tx = driver.begin(Class::Offline).await?;
-    schema::admit(&tx).await.map_err(|error| match error {
-        SchemaError::Driver(e) => DeploymentError::Driver(e),
-        _ => DeploymentError::Invalid,
-    })?;
-    Ok(tx)
+    prepare_transaction(tx, async |tx| {
+        schema::admit(tx).await.map_err(|error| match error {
+            SchemaError::Driver(e) => DeploymentError::Driver(e),
+            _ => DeploymentError::Invalid,
+        })?;
+        work(tx).await
+    })
+    .await
 }
 
 /// Only the offline bootstrap/import path creates this row.
@@ -60,8 +66,7 @@ impl DeploymentApproval {
     /// Ordered inspection for operator tooling, including an ineligible
     /// staged candidate. Reading a release does not approve that release.
     pub async fn inspect(driver: &Driver, expected_deployment_id: Uuid) -> Result<Self> {
-        let tx = admitted(driver).await?;
-        let current = Self::read(&tx).await?;
+        let (tx, current) = admitted(driver, Self::read).await?;
         tx.commit().await?;
         if current.deployment_id != expected_deployment_id {
             return Err(DeploymentError::Mismatch);
@@ -72,8 +77,7 @@ impl DeploymentApproval {
     /// Use an operator-supplied predecessor, with all starts inhibited.
     /// Never derive the expected predecessor from a new poll on a retry.
     pub async fn approve_offline(&self, driver: &Driver, target: &LocalDeployment) -> Result<Self> {
-        let tx = admitted(driver).await?;
-        let next = self.offline(&tx, target).await?;
+        let (tx, next) = admitted(driver, async |tx| self.offline(tx, target).await).await?;
         match tx.commit().await {
             Ok(()) => Ok(next),
             Err(error) if error.outcome() == Outcome::Unknown => {

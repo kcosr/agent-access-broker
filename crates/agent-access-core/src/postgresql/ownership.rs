@@ -74,8 +74,7 @@ impl Term {
         let permit = self.admit()?;
         let tx = driver.begin(super::driver::Class::Read).await?;
         let local = self.local();
-        let approved = permit.checked_approval(&tx, false).await?;
-        tx.commit().await?;
+        let approved = transact(tx, async |tx| permit.checked_approval(tx, false).await).await?;
         if !permit.can_dispatch() {
             return Err(OwnershipError::Closed);
         }
@@ -143,6 +142,31 @@ impl From<OwnershipError> for DriverError {
 }
 
 type Result<T> = std::result::Result<T, OwnershipError>;
+
+/// Explicitly finish rejected work so even an ineligible standby can reuse
+/// its control connection. Keep the original failure if rollback fails too.
+/// On success the caller still owns the commit decision and any readback.
+pub(super) async fn prepare_transaction<T, E>(
+    tx: Transaction,
+    work: impl AsyncFnOnce(&Transaction) -> std::result::Result<T, E>,
+) -> std::result::Result<(Transaction, T), E> {
+    match work(&tx).await {
+        Ok(value) => Ok((tx, value)),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+async fn transact<T>(
+    tx: Transaction,
+    work: impl AsyncFnOnce(&Transaction) -> Result<T>,
+) -> Result<T> {
+    let (tx, value) = prepare_transaction(tx, work).await?;
+    tx.commit().await?;
+    Ok(value)
+}
 
 /// A conservative local cutoff is measured from *before* the transaction,
 /// including checkout, waits and commit. A late reply is never a new lease.

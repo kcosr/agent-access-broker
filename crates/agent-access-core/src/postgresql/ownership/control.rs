@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     Confirmation, DeploymentApproval, LocalDeployment, OwnershipError, Result, RouteObserver, Term,
-    TermId, approval, offer::Offer, schema, sql,
+    TermId, approval, offer::Offer, prepare_transaction, schema, sql, transact,
 };
 use crate::postgresql::driver::{Class, Driver, Outcome};
 
@@ -22,6 +22,17 @@ pub(super) struct Control {
 }
 
 impl Control {
+    async fn observe(&self, local: &LocalDeployment) -> Result<(DeploymentApproval, sql::Slot)> {
+        let tx = self.driver.begin(Class::ControlRead).await?;
+        transact(tx, async |tx| {
+            schema::check_ledger(tx).await?;
+            let approved = approval(tx, local, true).await?;
+            let observed = sql::observe(tx, self.process_id).await?;
+            Ok((approved, observed))
+        })
+        .await
+    }
+
     /// Never repeat a possibly committed claim. Resolve it by reacquiring
     /// the exclusive guard and renewing exactly the proposed identity.
     pub async fn elect(
@@ -32,11 +43,7 @@ impl Control {
         if let Some(id) = *pending {
             return self.resolve(local, id, pending).await.map(Some);
         }
-        let poll = self.driver.begin(Class::ControlRead).await?;
-        schema::check_ledger(&poll).await?;
-        let approved = approval(&poll, local, true).await?;
-        let observed = sql::observe(&poll, self.process_id).await?;
-        poll.commit().await?;
+        let (approved, observed) = self.observe(local).await?;
         if !observed.available {
             tracing::info!(
                 event = "broker_ownership_waiting", node = %self.node_id,
@@ -57,13 +64,16 @@ impl Control {
         let id = observed.proposed(self.process_id)?;
         let started = Instant::now();
         let tx = self.driver.begin(Class::Control).await?;
-        schema::admit(&tx).await?;
-        approval(&tx, local, true).await?;
-        if self.stop.is_cancelled() {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        let Some(remaining) = sql::acquire(&tx, id, &self.node_id, &observed).await? else {
+        let (tx, acquired) = prepare_transaction(tx, async |tx| {
+            schema::admit(tx).await?;
+            approval(tx, local, true).await?;
+            if self.stop.is_cancelled() {
+                return Ok(None);
+            }
+            sql::acquire(tx, id, &self.node_id, &observed).await
+        })
+        .await?;
+        let Some(remaining) = acquired else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -104,11 +114,7 @@ impl Control {
     }
 
     async fn readback(&self, local: &LocalDeployment, id: TermId) -> Result<Confirmation> {
-        let poll = self.driver.begin(Class::ControlRead).await?;
-        schema::check_ledger(&poll).await?;
-        approval(&poll, local, true).await?;
-        let observed = sql::observe(&poll, self.process_id).await?;
-        poll.commit().await?;
+        let (_, observed) = self.observe(local).await?;
         // A predecessor can still be visible while a COMMIT is in flight.
         // An equal or later generation held by somebody else conclusively
         // excludes us, including a free row left by a later surrender.
@@ -117,11 +123,13 @@ impl Control {
         }
         let started = Instant::now();
         let tx = self.driver.begin(Class::Control).await?;
-        sql::lock_slot(&tx).await?;
-        schema::admit(&tx).await?;
-        approval(&tx, local, true).await?;
-        let remaining = sql::extend_locked(&tx, id).await?;
-        tx.commit().await?;
+        let remaining = transact(tx, async |tx| {
+            sql::lock_slot(tx).await?;
+            schema::admit(tx).await?;
+            approval(tx, local, true).await?;
+            sql::extend_locked(tx, id).await
+        })
+        .await?;
         let confirmation = Confirmation {
             id,
             started,
@@ -202,25 +210,28 @@ impl Control {
         } else {
             self.driver.begin(Class::Renewal).await?
         };
-        sql::lock_slot(&tx).await?;
-        if verify_catalog {
-            schema::admit(&tx).await?;
-        } else {
-            schema::check_ledger(&tx).await?;
-        }
-        let approved = DeploymentApproval::read(&tx).await?;
-        if !term.eligible(&approved, allow_pending) {
-            return Err(OwnershipError::Ineligible);
-        }
-        let id = term.id();
-        let remaining = sql::extend_locked(&tx, id).await?;
-        if matches!(
-            term.phase(),
-            Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
-        ) {
-            return Err(OwnershipError::Closed);
-        }
-        tx.commit().await?;
+        let (id, remaining) = transact(tx, async |tx| {
+            sql::lock_slot(tx).await?;
+            if verify_catalog {
+                schema::admit(tx).await?;
+            } else {
+                schema::check_ledger(tx).await?;
+            }
+            let approved = DeploymentApproval::read(tx).await?;
+            if !term.eligible(&approved, allow_pending) {
+                return Err(OwnershipError::Ineligible);
+            }
+            let id = term.id();
+            let remaining = sql::extend_locked(tx, id).await?;
+            if matches!(
+                term.phase(),
+                Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
+            ) {
+                return Err(OwnershipError::Closed);
+            }
+            Ok((id, remaining))
+        })
+        .await?;
         term.confirmed_renewal(
             admission,
             Confirmation {
@@ -235,16 +246,17 @@ impl Control {
     /// expiry. A later election cannot claim a live lease, even our own.
     pub async fn release(&self, term: &Term, offer: Option<Offer>) -> Result<()> {
         let tx = self.driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        let approved = approval(&tx, &term.local(), true).await?;
-        let offer = offer.filter(|offer| {
-            !self.stop.is_cancelled()
-                && !approved.pending
-                && offer.admission_revision == approved.admission_revision
-        });
-        sql::release(&tx, term.id(), offer.as_ref()).await?;
-        tx.commit().await?;
-        Ok(())
+        transact(tx, async |tx| {
+            schema::check_ledger(tx).await?;
+            let approved = approval(tx, &term.local(), true).await?;
+            let offer = offer.filter(|offer| {
+                !self.stop.is_cancelled()
+                    && !approved.pending
+                    && offer.admission_revision == approved.admission_revision
+            });
+            sql::release(tx, term.id(), offer.as_ref()).await
+        })
+        .await
     }
 }
 

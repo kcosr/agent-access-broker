@@ -6,7 +6,7 @@ use std::{future::Future, sync::Arc};
 
 use super::{
     DeploymentApproval, LocalDeployment, OwnershipError, Permit, Result, Term, Transaction, check,
-    schema,
+    prepare_transaction, schema, transact,
 };
 use crate::postgresql::{
     deployment::ReleaseApproval,
@@ -50,13 +50,16 @@ impl Term {
     ) -> Result<()> {
         let permit = self.admit()?;
         let tx = driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        let local = self.local();
-        let approved = permit.checked_approval(&tx, false).await?;
-        if local.as_ref() != target {
-            approved.reload_target(&local, target, true)?;
-        }
-        tx.commit().await?;
+        transact(tx, async |tx| {
+            schema::check_ledger(tx).await?;
+            let local = self.local();
+            let approved = permit.checked_approval(tx, false).await?;
+            if local.as_ref() != target {
+                approved.reload_target(&local, target, true)?;
+            }
+            Ok(())
+        })
+        .await?;
         if !permit.can_dispatch() {
             return Err(OwnershipError::Closed);
         }
@@ -68,9 +71,11 @@ impl Term {
     /// are still mandatory before a candidate can serve.
     pub async fn reload_was_approved(driver: &Driver, target: &LocalDeployment) -> Result<bool> {
         let tx = driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        let current = DeploymentApproval::read(&tx).await?;
-        tx.commit().await?;
+        let current = transact(tx, async |tx| {
+            schema::check_ledger(tx).await?;
+            Ok(DeploymentApproval::read(tx).await?)
+        })
+        .await?;
         Ok(current.admits(target))
     }
 
@@ -92,7 +97,7 @@ impl Term {
                 .map_err(ReloadError::Refused)?,
             resume: true,
         };
-        let (tx, current, pending) = self
+        let (tx, (current, pending)) = self
             .prepare(driver, &target, &change.permit)
             .await
             .map_err(ReloadError::Refused)?;
@@ -130,32 +135,42 @@ impl Term {
         driver: &Driver,
         target: &LocalDeployment,
         permit: &Permit,
-    ) -> Result<(Transaction, DeploymentApproval, DeploymentApproval)> {
+    ) -> Result<(Transaction, (DeploymentApproval, DeploymentApproval))> {
         let tx = driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        let local = self.local();
-        let current = permit.checked_approval(&tx, false).await?;
-        let pending = if local.as_ref() == target {
-            // Local-only changes (for example a listener identity refresh)
-            // keep the previously approved deployment revision.
-            current.clone()
-        } else {
-            current.reload(&tx, self.id(), &local, target, true).await?
-        };
-        Ok((tx, current, pending))
+        prepare_transaction(tx, async |tx| {
+            schema::check_ledger(tx).await?;
+            let local = self.local();
+            let current = permit.checked_approval(tx, false).await?;
+            let pending = if local.as_ref() == target {
+                // Local-only changes (for example a listener identity refresh)
+                // keep the previously approved deployment revision.
+                current.clone()
+            } else {
+                current.reload(tx, self.id(), &local, target, true).await?
+            };
+            Ok((current, pending))
+        })
+        .await
     }
 
     /// Applies to fresh startup too, after the host's required reconciliation.
     pub(super) async fn complete_pending(&self, driver: &Driver, permit: &Permit) -> Result<()> {
         let tx = driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        let local = self.local();
-        let current = permit.checked_approval(&tx, true).await?;
-        if !current.pending {
+        let (tx, change) = prepare_transaction(tx, async |tx| -> Result<_> {
+            schema::check_ledger(tx).await?;
+            let local = self.local();
+            let current = permit.checked_approval(tx, true).await?;
+            if !current.pending {
+                return Ok(None);
+            }
+            let ready = current.reconciled(tx, self.id(), &local).await?;
+            Ok(Some((current, ready)))
+        })
+        .await?;
+        let Some((current, ready)) = change else {
             tx.commit().await?;
             return Ok(());
-        }
-        let ready = current.reconciled(&tx, self.id(), &local).await?;
+        };
         if !commit_approval(driver, tx, permit, &current, &ready).await? {
             return Err(OwnershipError::Closed);
         }
@@ -171,9 +186,12 @@ impl Term {
     ) -> Result<DeploymentApproval> {
         let permit = self.admit()?;
         let tx = driver.begin(Class::Control).await?;
-        schema::check_ledger(&tx).await?;
-        permit.check(&tx).await?;
-        let target = request.apply(&tx, self.id(), &self.local()).await?;
+        let (tx, target) = prepare_transaction(tx, async |tx| -> Result<_> {
+            schema::check_ledger(tx).await?;
+            permit.check(tx).await?;
+            Ok(request.apply(tx, self.id(), &self.local()).await?)
+        })
+        .await?;
         match commit_approval(driver, tx, &permit, &request.expected, &target).await {
             Ok(true) => Ok(target),
             Ok(false) => Err(OwnershipError::Closed),
@@ -198,17 +216,19 @@ async fn commit_approval(
         Ok(()) => Ok(true),
         Err(error) if error.outcome() == Outcome::Unknown => {
             let tx = driver.begin(Class::Control).await?;
-            schema::check_ledger(&tx).await?;
-            if let Err(error) = check(&tx, permit.term().id()).await {
-                if matches!(error, OwnershipError::Replaced) {
-                    // The exclusive guard orders this readback against all
-                    // renewals. A later clock regression must not revive it.
-                    permit.term().retire();
+            let actual = transact(tx, async |tx| {
+                schema::check_ledger(tx).await?;
+                if let Err(error) = check(tx, permit.term().id()).await {
+                    if matches!(error, OwnershipError::Replaced) {
+                        // The exclusive guard orders this readback against all
+                        // renewals. A later clock regression must not revive it.
+                        permit.term().retire();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-            let actual = DeploymentApproval::read(&tx).await?;
-            tx.commit().await?;
+                Ok(DeploymentApproval::read(tx).await?)
+            })
+            .await?;
             if &actual == target {
                 Ok(true)
             } else if &actual == current {

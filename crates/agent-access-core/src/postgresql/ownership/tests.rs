@@ -10,6 +10,8 @@ use crate::postgresql::{
     test_support::Database,
 };
 
+mod rollback;
+
 fn term() -> Arc<Term> {
     let active = Confirmation {
         id: TermId {
