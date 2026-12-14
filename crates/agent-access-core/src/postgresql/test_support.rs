@@ -37,6 +37,51 @@ pub struct Database {
     child: Option<Child>,
 }
 
+fn available_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupFailure {
+    PortInUse,
+    Permissions,
+    Resources,
+    Configuration,
+    Other,
+}
+
+// The fixture always starts with the C locale. Classify the private log
+// locally. It can contain server paths and values from prior test activity.
+fn startup_failure(log: &str) -> StartupFailure {
+    if log.lines().any(|line| {
+        line.contains("could not bind IPv4 address") && line.contains("Address already in use")
+    }) {
+        StartupFailure::PortInUse
+    } else if log.contains("Permission denied") {
+        StartupFailure::Permissions
+    } else if [
+        "No space left on device",
+        "Cannot allocate memory",
+        "Too many open files",
+        "Resource temporarily unavailable",
+    ]
+    .iter()
+    .any(|message| log.contains(message))
+    {
+        StartupFailure::Resources
+    } else if log.contains("configuration file")
+        || log.contains("could not load server certificate")
+    {
+        StartupFailure::Configuration
+    } else {
+        StartupFailure::Other
+    }
+}
+
 fn bin(name: &str) -> Command {
     let mut cmd = if let Some(dir) = env::var_os("AGENT_ACCESS_TEST_PG_BIN") {
         let dir = PathBuf::from(dir);
@@ -209,14 +254,9 @@ impl Database {
             "offline database setup failed"
         );
         fs::write(dir.join("data/pg_hba.conf"), "hostssl broker_test broker,broker_service 127.0.0.1/32 scram-sha-256\nhost all all all reject\nlocal all all reject\n").unwrap();
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let config = PostgresqlConfig {
             host: "127.0.0.1".into(),
-            port,
+            port: available_port(),
             database: "broker_test".into(),
             user: "broker".into(),
             tls: PostgresqlTls::Verify,
@@ -231,8 +271,22 @@ impl Database {
             config,
             child: None,
         };
-        db.start();
+        db.start_unpublished();
         db
+    }
+
+    // PostgreSQL binds its own socket. Another worker can claim the
+    // chosen address between closing our listener and starting the child.
+    // Only a new fixture can pick another port, never a published restart.
+    fn start_unpublished(&mut self) {
+        for _ in 0..3 {
+            match self.try_start() {
+                Ok(()) => return,
+                Err(StartupFailure::PortInUse) => self.config.port = available_port(),
+                Err(error) => panic!("private PostgreSQL server exited during startup ({error:?})"),
+            }
+        }
+        self.start();
     }
 
     pub fn config(&self) -> &PostgresqlConfig {
@@ -241,6 +295,11 @@ impl Database {
 
     /// Restart the same private server, preserving committed data and address.
     pub fn start(&mut self) {
+        self.try_start()
+            .expect("private PostgreSQL server exited during startup");
+    }
+
+    fn try_start(&mut self) -> Result<(), StartupFailure> {
         assert!(self.child.is_none());
         let dir = self.root.path();
         let log = fs::File::create(dir.join("postgres.log")).unwrap();
@@ -276,15 +335,16 @@ impl Database {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let process = self.child.as_mut().unwrap();
-            assert!(
-                process.try_wait().unwrap().is_none(),
-                "private PostgreSQL server exited during startup"
-            );
+            if process.try_wait().unwrap().is_some() {
+                self.child = None;
+                let log = fs::read_to_string(dir.join("postgres.log")).unwrap_or_default();
+                return Err(startup_failure(&log));
+            }
             if let Ok(pid) = fs::read_to_string(dir.join("data/postmaster.pid"))
                 && pid.lines().next().and_then(|s| s.parse::<u32>().ok()) == Some(process.id())
                 && pid.lines().nth(7).is_some_and(|s| s.trim() == "ready")
             {
-                break;
+                return Ok(());
             }
             assert!(
                 Instant::now() < deadline,
@@ -316,6 +376,37 @@ impl Drop for Database {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_an_unpublished_fixture_reselects_a_contested_port() {
+    let mut db = Database::new().await;
+    db.stop();
+    let contender = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = contender.local_addr().unwrap().port();
+    db.config.port = port;
+    // The same-address restart path reports the collision without moving.
+    assert_eq!(db.try_start(), Err(StartupFailure::PortInUse));
+    assert_eq!(db.config.port, port);
+    // A newly allocated fixture can resolve it before exporting config.
+    db.start_unpublished();
+    assert_ne!(db.config.port, port);
+    let client = test_client(db.config()).await;
+    let bound: i32 = client
+        .query_one("SELECT inet_server_port()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(bound, i32::from(db.config.port));
+    assert_eq!(
+        startup_failure("server failed after listen"),
+        StartupFailure::Other
+    );
+    assert_eq!(
+        startup_failure("could not bind IPv4 address: Permission denied"),
+        StartupFailure::Permissions
+    );
 }
 
 #[cfg(test)]

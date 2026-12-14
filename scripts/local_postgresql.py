@@ -84,6 +84,35 @@ class LocalPostgres:
         if (self.data / "postmaster.pid").exists():
             self.run(self.bin / "pg_ctl", "-D", self.data, "-m", "fast", "-w", "-t", "30", "stop")
 
+    @staticmethod
+    def free_port():
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            return listener.getsockname()[1]
+
+    def start_new(self):
+        # pg_ctl appends to the server log. Only consider diagnostics from
+        # this attempt and never expose them in the fixture response.
+        log = self.root / "server.log"
+        for attempt in range(4):
+            port = self.free_port()
+            with (self.data / "postgresql.conf").open("a") as settings:
+                settings.write(f"\nport={port}\n")
+            self.info.write_text(json.dumps({"kind": "broker-test-postgresql-v1",
+                                             "directory": str(self.root), "port": port}))
+            offset = log.stat().st_size if log.exists() else 0
+            try:
+                self.start()
+                return port
+            except RuntimeError:
+                if attempt == 3 or (self.data / "postmaster.pid").exists() or not log.exists():
+                    raise
+                with log.open("rb") as diagnostics:
+                    diagnostics.seek(offset)
+                    if not any(b"could not bind IPv4 address" in line and b"Address already in use" in line
+                               for line in diagnostics):
+                        raise
+
     def create(self):
         self.root.mkdir(mode=0o700)
         self.run(self.bin / "initdb", "-D", self.data, "-U", "fixture_admin", "--encoding=UTF8",
@@ -118,18 +147,14 @@ class LocalPostgres:
                  "-extfile", "extensions", "-out", "data/server.crt")
         for name in ("server.csr", "ca.key", "extensions"):
             (self.root / name).unlink()
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
         with (self.data / "postgresql.conf").open("a") as settings:
-            settings.write(f"\nport={port}\nlisten_addresses='127.0.0.1'\nunix_socket_directories=''\n"
+            settings.write("\nlisten_addresses='127.0.0.1'\nunix_socket_directories=''\n"
                            "ssl=on\nssl_min_protocol_version='TLSv1.2'\nlog_min_error_statement='panic'\n")
-        self.info.write_text(json.dumps({"kind": "broker-test-postgresql-v1",
-                                         "directory": str(self.root), "port": port}))
         try:
-            self.start()
+            port = self.start_new()
         except BaseException:
-            self.stop()
+            if self.info.exists():
+                self.stop()
             raise
         return f"""
 [postgresql]

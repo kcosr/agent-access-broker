@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -48,6 +49,26 @@ class PrerequisiteTests(unittest.TestCase):
                                         "PostgreSQL 16.*AGENT_ACCESS_TEST_PG_BIN") as error:
                 prerequisites.check_postgresql()
         self.assertNotIn("private-fixture", str(error.exception))
+
+    def test_only_an_unpublished_cluster_can_reselect_a_contested_port(self):
+        db = prerequisites.LocalPostgres(self.root / "private-db")
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            occupied = other.getsockname()[1]
+            get_port = db.free_port
+            first = [occupied]
+            with patch.object(db, "free_port", side_effect=lambda: first.pop() if first else get_port()) as choose:
+                config = db.create()
+            self.addCleanup(db.stop)
+            self.assertGreaterEqual(choose.call_count, 2)
+            port = db.port()
+            self.assertNotEqual(port, occupied)
+            self.assertIn(f"port = {port}", config)
+            self.assertEqual(db.query("SELECT inet_server_port()"), [(str(port),)])
+            db.stop()
+            db.start()
+            self.assertEqual(db.query("SELECT inet_server_port()"), [(str(port),)])
 
     def test_postgresql_failure_stops_fixture_and_hides_driver_errors(self):
         with patch.object(prerequisites, "LocalPostgres") as server:
