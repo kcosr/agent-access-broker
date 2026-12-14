@@ -8,8 +8,12 @@ async fn project(
 ) -> Result<Identities, ManagedStoreError> {
     let tx = store.driver().begin(Class::Preload).await.unwrap();
     let identities = load(&tx, budget).await;
-    tx.rollback().await.unwrap();
-    identities
+    // A refused stream seals its private reader. Preserve the visitor's
+    // error exactly as the full snapshot loader does.
+    let closed = tx.rollback().await;
+    let complete = identities?;
+    closed?;
+    Ok(complete)
 }
 
 async fn fixture() -> ManagedStore {
