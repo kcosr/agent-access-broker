@@ -4,13 +4,12 @@
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ApplicationAccess } from "../src/types";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
-import { managedSettings, startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 test.describe.configure({ mode: "serial" });
@@ -108,13 +107,7 @@ test.afterEach(async ({}, testInfo) => {
 test.afterAll(async ({}, testInfo) => {
   await person?.close();
   await administrator?.close();
-  if (broker && broker.exitCode === null) {
-    const exited = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await exited;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
 

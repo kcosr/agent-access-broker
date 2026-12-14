@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import type { CredentialList } from "../src/types";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
-import { managedSettings, startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const ADMIN_PASSWORD = "fixture-admin-initial-password";
@@ -111,13 +111,7 @@ path = ${JSON.stringify(fixtureFile("audit.jsonl"))}
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker && broker.exitCode === null && broker.signalCode === null) {
-    const stopped = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (sonar.listening) {
     const stopped = once(sonar, "close");
     sonar.close();

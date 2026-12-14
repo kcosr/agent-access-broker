@@ -8,11 +8,10 @@
 import { test, expect, type Browser, type Locator, type Page } from "@playwright/test";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { promises as fs } from "node:fs";
-import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { brokerBinary, portalDist, repoRoot } from "./support/binaries";
-import { managedSettings, startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 test.use({ actionTimeout: 15_000 });
@@ -127,13 +126,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker && broker.exitCode === null) {
-    const stopped = once(broker, "exit");
-    broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(root, testInfo, logs.join(""));
 });
 

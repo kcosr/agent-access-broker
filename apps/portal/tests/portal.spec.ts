@@ -1,5 +1,4 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { RESOURCE_TYPES } from "../unit/resource-types.fixture";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { managedSettings, setLookupFailure, startBroker } from "./support/broker-process";
+import { managedSettings, setLookupFailure, startBroker, stopBroker } from "./support/broker-process";
 import { releaseTestRoot } from "./support/test-root";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -57,7 +56,7 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async ({}, testInfo) => {
-  await stopBroker();
+  if (broker) await stopBroker(broker);
   await releaseTestRoot(tempDir, testInfo);
 });
 
@@ -3288,25 +3287,12 @@ window = "1m"
 `;
 }
 
-async function stopBroker() {
-  if (!broker || broker.exitCode !== null) return;
-  broker.kill("SIGTERM");
-  const timeout = delay(5_000).then(() => {
-    if (broker && broker.exitCode === null) broker.kill("SIGKILL");
-  });
-  await Promise.race([once(broker, "exit"), timeout]);
-}
-
 function base64UrlByte(value: number) {
   return Buffer.from(Array(32).fill(value)).toString("base64url");
 }
 
 function tomlString(value: string) {
   return JSON.stringify(value);
-}
-
-function delay(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 test("managed issuance policy controls new tokens while inherited reads and existing lifecycle remain live", async ({ page, browser }, testInfo) => {
@@ -3461,8 +3447,12 @@ test("mixed group contexts and registry reload preserve a personal draft for exp
   } finally { await userContext.close(); }
 });
 
-for (const outage of ["empty", "proxy HTML", "Broker JSON"]) {
-  test(`handoff with ${outage} 503 keeps the cookie and recovers without replaying a change`, async ({ page }) => {
+for (const [status, outage] of [
+  [502, "empty"], [502, "proxy HTML"],
+  [503, "empty"], [503, "proxy HTML"], [503, "Broker JSON"],
+  [504, "empty"], [504, "proxy HTML"],
+] as const) {
+  test(`handoff with ${outage} ${status} keeps the cookie and recovers without replaying a change`, async ({ page }) => {
     await signInAsAdmin(page);
     await page.goto(`${baseUrl}/ui/account`);
     const current = page.getByLabel("Current password", { exact: true });
@@ -3477,8 +3467,8 @@ for (const outage of ["empty", "proxy HTML", "Broker JSON"]) {
 
     // Real login, cookie and recovery. Intercept only the unavailable interval.
     const failed = (reasonCode: string) => outage === "Broker JSON"
-      ? { status: 503, json: { ok: false, reasonCode, error: { message: "Store unavailable" } } }
-      : { status: 503, contentType: "text/html", body: outage === "empty" ? "" : "<html>Private proxy details</html>" };
+      ? { status, json: { ok: false, reasonCode, error: { message: "Store unavailable" } } }
+      : { status, contentType: "text/html", body: outage === "empty" ? "" : "<html>Private proxy details</html>" };
     let writes = 0;
     await page.route(baseUrl + "/v1/auth/local/password/change", route => {
       writes++;
@@ -3486,7 +3476,7 @@ for (const outage of ["empty", "proxy HTML", "Broker JSON"]) {
     });
     await page.getByRole("button", { name: "Update password", exact: true }).click();
     await expect(page.locator("form").getByRole("alert")).toContainText(
-      outage === "Broker JSON" ? "Check the current state" : "temporarily unavailable"
+      outage === "Broker JSON" ? "Check the current state" : `temporarily unavailable (HTTP ${status})`
     );
     await expect(current).toBeVisible();
     expect(writes).toBe(1);

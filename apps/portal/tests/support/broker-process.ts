@@ -159,7 +159,7 @@ async function startOnce(options: BrokerStart, port: number, deadline: number): 
 }
 
 /** Stops the Broker with SIGTERM, then SIGKILL after five seconds. */
-async function stopBroker(child: ChildProcessWithoutNullStreams): Promise<void> {
+export async function stopBroker(child: ChildProcessWithoutNullStreams): Promise<void> {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, "exit");
   child.kill("SIGTERM");

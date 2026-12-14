@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { brokerBinary, portalDist } from "./support/binaries";
-import { managedSettings, startBroker } from "./support/broker-process";
+import { managedSettings, startBroker, stopBroker } from "./support/broker-process";
 import { openOAuthWindow } from "./support/oauth-window";
 import { releaseTestRoot } from "./support/test-root";
 import type { OAuthConnectionTarget } from "../src/types";
@@ -191,10 +191,7 @@ default = { requests = 1000, window = "1m" }
 });
 
 test.afterAll(async ({}, testInfo) => {
-  if (broker?.pid && broker.exitCode === null) {
-    const stopped = once(broker, "exit"); broker.kill("SIGTERM");
-    const timer = setTimeout(() => broker?.kill("SIGKILL"), 5000); await stopped; clearTimeout(timer);
-  }
+  if (broker) await stopBroker(broker);
   if (issuerServer) await new Promise<void>((resolve) => issuerServer.close(() => resolve()));
   await testInfo.attach("broker-log", { body: logs.join(""), contentType: "text/plain" });
   await releaseTestRoot(root, testInfo, logs.join(""));
