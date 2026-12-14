@@ -1,4 +1,26 @@
 {
+  "worklog.list": {
+    "scope": "Give an issue key or tenant issue URL. Each page requires its own Jira project authorization and reflects the selected account's current issue and worklog visibility.",
+    "workflow": "Read visible worklogs in creation order, oldest first. Start with metadata to find a worklog ID and updated time. Include notes only with worklog.view in the same credential mode. Jira time tracking must be enabled.",
+    "dates": "startedAfter and startedBefore are Jira filters on logged start in Unix milliseconds. Supply increasing bounds. For an exact interval, widen the window and check each returned UTC started time.",
+    "pagination": "Pass nextStartAt as startAt and issue.id as expectedIssueId. Keep filters and options unchanged. Request 1–50 entries, default 50 for metadata and 20 with notes. A short page can have a successor. Without a total, isLast is null and completeness is unknown even on a terminal empty page. Entries can change between calls.",
+    "limits": "limitedBy=body_bytes indicates a page shortened to whole entries. Resume at nextStartAt. Invalid or oversized notes fail the body request. Use outputContentFormat for Markdown, text or ADF.",
+    "inputExamples": [
+      {"label": "List metadata", "inputs": {"issue": "PROJ-123"}},
+      {"label": "Read a filtered page with notes", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "includeBodies": true, "maxResults": 10, "startedAfter": 1796601599999, "startedBefore": 1797206400001}},
+      {"label": "Resume with a returned offset and issue ID", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "includeBodies": true, "maxResults": 10, "startAt": 10, "startedAfter": 1796601599999, "startedBefore": 1797206400001}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog list [OPTIONS] [ISSUE]; run agent-access jira issue worklog list --help for flags and input alternatives."
+  },
+  "worklog.view": {
+    "scope": "Give an issue key or tenant issue URL and a worklog ID. The confirmed issue's current project and selected account's Jira visibility control access.",
+    "workflow": "Use a worklog ID and expectedIssueId from worklog.list. This read returns the worklog with its note, nullable authors, UTC instants, seconds and any visibility restriction. Use outputContentFormat for Markdown, text or ADF. Jira time tracking must be enabled.",
+    "inputExamples": [
+      {"label": "Read a worklog by ID", "inputs": {"issue": "PROJ-123", "worklogId": "351"}},
+      {"label": "Confirm the discovered issue ID", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedIssueId": "10001"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog view [OPTIONS] --worklog-id <WORKLOG_ID> [ISSUE]; run agent-access jira issue worklog view --help for flags and input alternatives."
+  },
   "attachment.add": {
     "scope": "Authorization is by Jira project. Use the issue key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
     "workflow": "Upload attachments to the named issue through the action's multipart plan. Then use separately authorized attachment.list or verify to inspect returned attachment IDs. Attachments have separate add, list and download actions; attachment delete is not exposed. Local file descriptors generate metadata according to the transport's upload contract.",

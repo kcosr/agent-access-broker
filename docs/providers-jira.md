@@ -206,7 +206,7 @@ The following table lists the classic Atlassian OAuth scopes.
 | Actions | Scopes |
 | --- | --- |
 | `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
-| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
+| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
 | `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 For delegated candidate search, enable the user-search scope in both the
@@ -527,6 +527,8 @@ The provider exposes these actions.
 | `issue.parent.set` | `project` | yes |
 | `issue.dependency.add` | `project` | yes |
 | `search` | `project` | no |
+| `worklog.list` | `project` | yes |
+| `worklog.view` | `project` | yes |
 | `comment.list` | `project` | yes |
 | `comment.view` | `project` | yes |
 | `comment.add` | `project` | yes |
@@ -635,6 +637,8 @@ the body in the same result structure. These actions declare rich bodies.
 - `issue.view`: root `description`, each supported ADF custom-field `value`,
   and each included `commentPage.comments[].body`;
 - `issue.create` and `issue.update`: `issue.description`;
+- `worklog.list` with `includeBodies` and `worklog.view` select
+  `worklogs[].comment` and `worklog.comment` respectively.
 - `comment.list`: each `comments[].body` when `includeBodies` is true;
 - `comment.view`, `comment.add`, `comment.reply`, and `comment.update`:
   `comment.body`.
@@ -1414,6 +1418,55 @@ attempted field IDs, counts, and notification mode while excluding field
 values and raw Jira errors. If Jira accepts the write and readback fails,
 the result carries an `applied_unverified` receipt with confirmed issue locators.
 Use a fresh authorized read to reconcile an uncertain write.
+
+## Issue worklogs
+
+Use [Jira Cloud's worklog API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-worklogs/)
+to read time entries. Enable time tracking. Jira checks project access, issue
+security and group or project role restrictions. A shared credential exposes
+the records that account can see. For granular OAuth, combine the scopes for
+[Get issue](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get)
+on each account that confirms the issue with those for the actual worklog
+operation on the execution account. Reconnect users after changing consent.
+
+| Grant | Information returned |
+| --- | --- |
+| `worklog.list` | A page of visible entries with IDs, author and updater summaries, UTC timestamps, seconds spent and visibility. |
+| `worklog.view` | A single entry by `worklogId`, including its note (`comment`, null if absent). Also required in the list's credential mode for `includeBodies=true`. |
+
+Supply either an `issue` key or a tenant browser `url`. Each result includes a
+confirmed issue reference. Pass its `id` as `expectedIssueId` on subsequent
+requests to protect against key reuse. IDs are positive decimal strings of
+at most 32 digits without leading zeroes. Each page or item costs five Jira
+requests before OAuth recovery. Broker resolves and rechecks the locator,
+confirms the issue ID, current key and project with the execution credential,
+reads the collection or item by ID and confirms the issue again. A mismatch
+withholds the whole result. These internal checks need no `issue.view` grant.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","startAt":0,"maxResults":20,"includeBodies":true}
+```
+
+Entries follow Jira creation order, oldest first. Optional `startedAfter` and
+`startedBefore` filter the logged start in Unix milliseconds. Use nonnegative
+values in the four-digit UTC year range and increasing bounds. For an exact
+interval, widen each bound by a millisecond where possible and recheck
+`started` locally. Read timestamps use UTC with millisecond precision.
+
+Start at offset zero. Request 1–50 entries, default 50 for metadata or 20
+with notes. Use `nextStartAt` with the same filters and options, even after a
+short page. `maxResults` reflects Jira's width when supplied. `count` counts
+delivered entries. A page that reaches a known `total` has `isLast=true`.
+Without a total, both fields are null and an empty page ends paging without
+proving completeness. Offsets are live and each request checks access anew.
+
+Broker validates every fetched note on a body read. If their combined native
+size exceeds `content.max_body_bytes`, `limitedBy="body_bytes"` signals a cut
+after the last whole entry that fits. Continuation advances only by delivered
+rows. An oversized individual note, malformed page or failed conversion fails
+the request. Jira can send notes even for a metadata read, so reduce page size
+if an upstream or output limit is reached. Treat time records as sensitive,
+including metadata. Authorized clients receive the selected data in full.
 
 ## Issue watchers
 

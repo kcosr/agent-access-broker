@@ -51,6 +51,8 @@ fn descriptors_cover_exact_body_actions_and_concrete_formats() {
             "comment.reply",
             "comment.update",
             "comment.list",
+            "worklog.list",
+            "worklog.view",
         ])
     );
     for action in descriptor

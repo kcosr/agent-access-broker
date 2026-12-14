@@ -18,7 +18,7 @@ pub(super) async fn search(
         .append_pair("query", query)
         .append_pair("startAt", &start_at.to_string())
         .append_pair("maxResults", &max_results.to_string());
-    read(backend, url, credential, "issue.watcher.candidate.search").await
+    read_issue_json(backend, url, credential, "issue.watcher.candidate.search").await
 }
 
 pub(super) async fn list(
@@ -27,7 +27,7 @@ pub(super) async fn list(
     credential: &AtlassianCredential,
 ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
     let url = watcher_url(backend, issue_id, credential)?;
-    read(backend, url, credential, "issue.watcher.list").await
+    read_issue_json(backend, url, credential, "issue.watcher.list").await
 }
 
 fn watcher_url(
@@ -39,52 +39,6 @@ fn watcher_url(
         .api_base(credential)?
         .join(&format!("issue/{issue_id}/watchers"))
         .map_err(|error| JiraBackendError::Protocol(error.to_string()))
-}
-
-async fn read(
-    backend: &HttpJiraBackend,
-    url: Url,
-    credential: &AtlassianCredential,
-    operation: &'static str,
-) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
-    let started = Instant::now();
-    let client = backend.request_client(credential)?;
-    let mut response = send_jira_request(
-        client,
-        credential,
-        client
-            .request(Method::GET, url)
-            .header("Accept", "application/json"),
-        UpstreamCall::new(operation),
-    )
-    .await?;
-    let status = response.status().as_u16();
-    let trace = take_upstream_trace(&mut response);
-    let value = if response.status().is_success() && status != 200 {
-        Err(JiraBackendError::Protocol(
-            "Unexpected Jira watcher read status".into(),
-        ))
-    } else {
-        read_jira_response_value(
-            response,
-            backend.limits.max_upstream_response_bytes,
-            trace.as_ref(),
-        )
-        .await
-    };
-    if let Some(trace) = trace {
-        trace.complete(
-            value
-                .as_ref()
-                .err()
-                .map(|e| jira_backend_reason_code(e).into()),
-        );
-    }
-    Ok(JiraBackendResponse {
-        value: value?,
-        status,
-        duration_ms: elapsed_ms(started),
-    })
 }
 
 pub(super) async fn change(

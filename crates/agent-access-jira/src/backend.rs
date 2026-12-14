@@ -13,8 +13,40 @@ mod issue_types_tests;
 #[path = "watchers/backend.rs"]
 mod watcher_wire;
 
+/// A bounded, issue-specific worklog page with optional Unix millisecond filters.
+#[derive(Clone, Copy)]
+pub struct JiraWorklogPageRequest {
+    pub start_at: u32,
+    pub max_results: u32,
+    pub include_bodies: bool,
+    pub started_after: Option<u64>,
+    pub started_before: Option<u64>,
+}
+
 #[async_trait]
 pub trait JiraBackend: Send + Sync {
+    async fn worklogs(
+        &self,
+        _issue_id: &str,
+        _options: &JiraWorklogPageRequest,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog list".into(),
+        ))
+    }
+
+    async fn worklog(
+        &self,
+        _issue_id: &str,
+        _worklog_id: &str,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog view".into(),
+        ))
+    }
+
     /// One issue-scoped search window of users with browse permission.
     async fn watcher_candidates(
         &self,
@@ -1107,8 +1139,104 @@ impl HttpJiraBackend {
     }
 }
 
+async fn read_issue_json(
+    backend: &HttpJiraBackend,
+    url: Url,
+    credential: &AtlassianCredential,
+    operation: &'static str,
+) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+    let started = Instant::now();
+    let client = backend.request_client(credential)?;
+    let mut response = send_jira_request(
+        client,
+        credential,
+        client
+            .request(Method::GET, url)
+            .header("Accept", "application/json"),
+        UpstreamCall::new(operation),
+    )
+    .await?;
+    let status = response.status().as_u16();
+    let trace = take_upstream_trace(&mut response);
+    let value = if response.status().is_success() && status != 200 {
+        Err(JiraBackendError::Protocol(
+            "Unexpected Jira read status".into(),
+        ))
+    } else {
+        read_jira_response_value(
+            response,
+            backend.limits.max_upstream_response_bytes,
+            trace.as_ref(),
+        )
+        .await
+    };
+    if let Some(trace) = trace {
+        trace.complete(
+            value
+                .as_ref()
+                .err()
+                .map(|e| jira_backend_reason_code(e).into()),
+        );
+    }
+    Ok(JiraBackendResponse {
+        value: value?,
+        status,
+        duration_ms: elapsed_ms(started),
+    })
+}
+
+pub(crate) fn worklog_url(
+    base: Url,
+    issue_id: &str,
+    worklog_id: Option<&str>,
+) -> Result<Url, JiraBackendError> {
+    if !worklogs::valid_id(issue_id) || worklog_id.is_some_and(|id| !worklogs::valid_id(id)) {
+        return Err(JiraBackendError::Protocol(
+            "Invalid Jira worklog locator".into(),
+        ));
+    }
+    let mut url = base
+        .join(&format!("issue/{issue_id}/worklog"))
+        .map_err(|_| JiraBackendError::Protocol("Invalid Jira worklog endpoint".into()))?;
+    if let Some(id) = worklog_id {
+        url.path_segments_mut().expect("Jira REST URL").push(id);
+    }
+    Ok(url)
+}
+
 #[async_trait]
 impl JiraBackend for HttpJiraBackend {
+    async fn worklogs(
+        &self,
+        issue_id: &str,
+        options: &JiraWorklogPageRequest,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let mut url = worklog_url(self.api_base(credential)?, issue_id, None)?;
+        url.query_pairs_mut()
+            .append_pair("startAt", &options.start_at.to_string())
+            .append_pair("maxResults", &options.max_results.to_string());
+        if let Some(after) = options.started_after {
+            url.query_pairs_mut()
+                .append_pair("startedAfter", &after.to_string());
+        }
+        if let Some(before) = options.started_before {
+            url.query_pairs_mut()
+                .append_pair("startedBefore", &before.to_string());
+        }
+        read_issue_json(self, url, credential, worklogs::LIST).await
+    }
+
+    async fn worklog(
+        &self,
+        issue_id: &str,
+        worklog_id: &str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let url = worklog_url(self.api_base(credential)?, issue_id, Some(worklog_id))?;
+        read_issue_json(self, url, credential, worklogs::VIEW).await
+    }
+
     async fn watcher_candidates(
         &self,
         issue_key: &str,

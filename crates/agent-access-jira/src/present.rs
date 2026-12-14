@@ -58,12 +58,24 @@ const COMMENT_LIST_BODIES: &[EmbeddedBody] = &[EmbeddedBody::new(
 .optional()
 .nullable()];
 
+const WORKLOG_BODY: &[EmbeddedBody] =
+    &[EmbeddedBody::new(&[BodyPathSegment::Field("worklog")], "comment", &AdfBody).nullable()];
+const WORKLOG_LIST_BODIES: &[EmbeddedBody] = &[EmbeddedBody::new(
+    &[BodyPathSegment::Field("worklogs"), BodyPathSegment::Each],
+    "comment",
+    &AdfBody,
+)
+.optional()
+.nullable()];
+
 pub(super) fn presentation(action: &str) -> Option<ActionPresentation> {
     let bodies = match action {
         "issue.view" => ISSUE_BODIES,
         "issue.create" | "issue.update" => NESTED_ISSUE_DESCRIPTION,
         "comment.view" | "comment.add" | "comment.reply" | "comment.update" => COMMENT_BODY,
         "comment.list" => COMMENT_LIST_BODIES,
+        "worklog.list" => WORKLOG_LIST_BODIES,
+        "worklog.view" => WORKLOG_BODY,
         _ => return None,
     };
     Some(ActionPresentation::new(

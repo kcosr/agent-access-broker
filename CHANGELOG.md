@@ -345,6 +345,9 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
+  for individual entries and notes. Both support personal and service reads.
+  See [worklog permissions and paging](docs/providers-jira.md#issue-worklogs).
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,
   and preview group members. The portal flags disabled users before linking and

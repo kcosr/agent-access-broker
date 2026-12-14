@@ -838,6 +838,7 @@ existence, ownership of a particular object, or an authorization outcome.
   `issue.transition.list`, `issue.transition.apply`, `issue.parent.set`,
   `issue.dependency.add`, `issue.watcher.candidate.search`, `issue.watcher.list`,
   `issue.watcher.add`, `issue.watcher.remove`, `search`,
+  `worklog.list`, `worklog.view`,
   `comment.list`, `comment.view`, `comment.add`, `comment.reply`, `comment.update`,
   `comment.delete`, `comment.property.list`, `comment.property.get`,
   `comment.property.set`, `comment.property.delete`, `attachment.add`,
@@ -887,10 +888,14 @@ existence, ownership of a particular object, or an authorization outcome.
   a full-body list requires `comment.view` in the list's mode. These optional
   reads preserve existing action and token restrictions. Each page reflects its
   own authorized visibility; there is no multi-page snapshot.
+  Both [worklog reads](providers-jira.md#issue-worklogs) mark entries sensitive,
+  use the execution credential with a confirmed numeric issue ID and recheck
+  the issue before returning. Listing with `includeBodies` requires
+  `worklog.view` in the list's credential mode.
   Jira body actions advertise `outputContentFormats = [markdown, text, adf]`.
   They include `issue.view`, `issue.create`, `issue.update`, `comment.list`, `comment.view`,
-  `comment.add`, `comment.reply`, and `comment.update`. ADF is the declared native
-  format; Markdown is preferred unless a service/client preference overrides it.
+  `comment.add`, `comment.reply`, `comment.update`, `worklog.list` and `worklog.view`.
+  ADF is the declared native format; Markdown is preferred unless a service/client preference overrides it.
 - **Confluence** (`confluence`) — space listing, page, blog, attachment,
   verification, and comment actions. The separately granted, read-only
   `space.list` enumerates current spaces with the selected execution credential,

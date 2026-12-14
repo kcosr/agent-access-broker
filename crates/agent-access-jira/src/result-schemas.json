@@ -65,6 +65,41 @@
       },
       "required": ["id", "key", "project", "webUrl"]
     },
+    "worklogVisibility": {
+      "type": ["object", "null"],
+      "properties": {"type": {"enum": ["group", "role"]}, "identifier": {"type": "string"}},
+      "required": ["type", "identifier"]
+    },
+    "worklog": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "author": {"$ref": "#/definitions/user"},
+        "updateAuthor": {"$ref": "#/definitions/user"},
+        "started": {"type": "string"},
+        "created": {"$ref": "#/definitions/nstr"},
+        "updated": {"$ref": "#/definitions/nstr"},
+        "timeSpentSeconds": {"type": "integer"},
+        "visibility": {"$ref": "#/definitions/worklogVisibility"},
+        "comment": {"$ref": "#/definitions/nadf"}
+      },
+      "required": ["id", "author", "updateAuthor", "started", "created", "updated", "timeSpentSeconds", "visibility"]
+    },
+    "worklogWithBody": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "author": {"$ref": "#/definitions/user"},
+        "updateAuthor": {"$ref": "#/definitions/user"},
+        "started": {"type": "string"},
+        "created": {"$ref": "#/definitions/nstr"},
+        "updated": {"$ref": "#/definitions/nstr"},
+        "timeSpentSeconds": {"type": "integer"},
+        "visibility": {"$ref": "#/definitions/worklogVisibility"},
+        "comment": {"$ref": "#/definitions/nadf"}
+      },
+      "required": ["id", "author", "updateAuthor", "started", "created", "updated", "timeSpentSeconds", "visibility", "comment"]
+    },
     "watcherUsers": {
       "type": "array",
       "maxItems": 50,
@@ -397,6 +432,36 @@
     }
   },
   "actions": {
+    "worklog.list": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.list"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogs": {"type": "array", "items": {"$ref": "#/definitions/worklog"}},
+          "startAt": {"type": "integer"},
+          "maxResults": {"type": "integer"},
+          "count": {"type": "integer"},
+          "total": {"type": ["integer", "null"]},
+          "isLast": {"type": ["boolean", "null"]},
+          "nextStartAt": {"type": ["integer", "null"]},
+          "includeBodies": {"type": "boolean"},
+          "limitedBy": {"const": "body_bytes"}
+        },
+        "required": ["operation", "issue", "worklogs", "startAt", "maxResults", "count", "total", "isLast", "nextStartAt", "includeBodies"]
+      }
+    },
+    "worklog.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.view"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklog": {"$ref": "#/definitions/worklogWithBody"}
+        },
+        "required": ["operation", "issue", "worklog"]
+      }
+    },
     "project.list": {
       "success": {
         "type": "object",

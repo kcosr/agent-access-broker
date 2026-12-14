@@ -2570,7 +2570,7 @@ those states; an empty valid body remains a present tagged value. Configured-out
 Confluence page/comment bodies are absent. Metadata-only lists and undeclared
 JSON fields are unchanged.
 
-Jira's eight declared body actions support Markdown, text and ADF. GitLab's 28
+Jira's ten declared body actions support Markdown, text and ADF. GitLab's 28
 support Markdown and text; Markdown preserves exact source bytes. Confluence's
 26 body action families support Markdown, text and the native source formats
 available for that action and configuration. See the provider guides for exact

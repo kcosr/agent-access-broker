@@ -300,7 +300,7 @@ its builder methods:
 | `.listing_of(resource_type)` | Explicit live enumeration of the action's scoped resource type; advertises `listingOf` for discovery. |
 | `.raw_download()`, `.multipart_upload(plan)` | Streamed response bodies, or admitted file uploads. |
 | `.resource_attributes()` | That dispatch needs the private attributes of the one admitted exact resource. |
-| `.sensitive_output(pointer)` | A JSON pointer into `/result` whose value is a deliberate secret. The host sends such responses with `Cache-Control: no-store`. |
+| `.sensitive_output(pointer)` | A JSON pointer into `/result` whose value requires confidential handling, including credentials and private time records. The host sends such responses with `Cache-Control: no-store`. |
 | `.audit_input(input, label)` | A top-level input whose supplied value the host records, under `label`, in the action's audit records. See [audit inputs](#audit-inputs). |
 | `.requires_stable_signing_key()` | That the action issues durable handles, so the Broker must hold a stable key. |
 | `.result_schemas(schemas)` | The JSON Schemas of its success and failure `result` payloads; see [result schemas](#result-schemas). |

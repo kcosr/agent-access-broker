@@ -203,6 +203,10 @@ actions and exposes typed wrappers for supported services.
   `comment.view`. Metadata listing stays independently usable. Keep comment
   pages bounded, preserve full bodies and reply parent IDs, and report exact
   continuation after any whole-comment byte-budget cut.
+- Use Jira's dedicated worklog endpoints with confirmed numeric issue IDs.
+  Keep list metadata and notes independently grantable. Validate every entry
+  against the issue, including any rows withheld by the body budget. Do not
+  record note text, users, times, durations or restrictions in diagnostics.
 - Backend invocation context comes from the host-authorized execution context,
   never a tool input. Seal resumable provider cursors with the SDK continuation
   envelope, bound to that context and current principal/resource/query settings
@@ -1529,7 +1533,9 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `create_fields.rs` project-and-type metadata discovery and typed create with
   standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
-  `watchers.rs` issue identity pinning and execution-credential checks,
+  `issue_identity.rs` issue identity pinning and execution-credential checks,
+  `worklogs.rs` dedicated worklog operations and `worklogs/projection.rs`
+  bounded worklog pages, timestamps and note projection,
   `watchers/{descriptor,read,write,backend}.rs` watcher grants, discovery,
   per-write project rechecks, ordered batch receipts and Jira HTTP transport,
   `issue_view_context.rs` standard context and guarded hierarchy projection,

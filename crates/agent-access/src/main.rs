@@ -8,6 +8,7 @@ mod gitlab_search;
 mod identity_token;
 mod import_commands;
 mod jira_watchers;
+mod jira_worklogs;
 mod mcp;
 mod output;
 #[cfg(test)]
@@ -2359,6 +2360,11 @@ enum JiraIssueCommand {
     Transition {
         #[command(subcommand)]
         command: JiraIssueTransitionCommand,
+    },
+    /// Read logged work for an existing issue.
+    Worklog {
+        #[command(subcommand)]
+        command: jira_worklogs::WorklogCommand,
     },
     /// Find and manage watchers of an existing issue.
     Watcher {
@@ -15498,6 +15504,7 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                     .await
                 }
             },
+            JiraIssueCommand::Worklog { command } => command.run(ctx).await,
             JiraIssueCommand::Watcher { command } => command.run(ctx).await,
             JiraIssueCommand::Transition { command } => {
                 let (action, inputs) = match command {

@@ -74,6 +74,17 @@ invoke, send, direct HTTP and both MCP transports, checking independent action
 grants, project denial and service/personal credentials. These tests do not
 contact a live Jira tenant or validate a particular production workflow.
 
+Jira worklog tests exercise the production HTTP backend with synthetic
+responses. Run `cargo test --locked -p agent-access-jira worklog` and
+`cargo test --locked -p agent-access --test jira_smoke worklogs::`. Check
+moved issues, page boundaries, note limits, companion permissions, sensitive
+delivery and audit omissions. For separately authorized Cloud qualification,
+use a disposable project, visible and restricted entries, and two accounts.
+Verify offset, width and total on empty, short, filtered and past-end pages.
+Check that counts do not reveal hidden entries and verify time boundaries,
+role and group identifiers, optional timestamps and granular OAuth scopes
+before relying on a tenant's results.
+
 Jira watcher provider tests cover issue identity, project checks before
 each write, deadline handling and per-account receipts. The `jira_smoke`
 watcher and comment-body tests share the local Atlassian gateway fixture in
@@ -2169,8 +2180,8 @@ snapshot use, independent direct companion proofs and their preservation
 across SDK request cloning and reconstruction.
 
 Capability projection tests require `outputContentFormats` and matching
-`bodyFields` for exactly the eight Jira body actions. No-body actions expose no
-output-body capabilities. All 62 body-capable action families across Jira,
+`bodyFields` for exactly the ten Jira body actions. No-body actions expose no
+output-body capabilities. All 64 body-capable action families across Jira,
 Confluence and GitLab must be covered, including conditional and compound paths,
 custom-field predicates, source configuration combinations and optional/null rules.
 

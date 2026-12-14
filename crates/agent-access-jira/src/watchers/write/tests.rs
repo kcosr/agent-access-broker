@@ -486,7 +486,7 @@ async fn cutoff_during_read_or_before_writing_is_known_unsent_but_inflight_write
         let time = BatchTime::new(Some(deadline), Duration::from_secs(request));
         tokio::time::advance(Duration::from_secs(operation - 1)).await;
         let stop = time
-            .check(std::future::pending::<Result<(), WatcherCheckError>>())
+            .check(std::future::pending::<Result<(), IssueCheckError>>())
             .await
             .err()
             .unwrap();
@@ -540,10 +540,10 @@ fn response_budget_covers_stop_positions_and_shared_receipt_shapes() {
             Stop::Write(JiraBackendError::Credential(upstream_rate_limited(
                 "jira", rate,
             ))),
-            Stop::Check(WatcherCheckError::Backend(JiraBackendError::RateLimited(
+            Stop::Check(IssueCheckError::Backend(JiraBackendError::RateLimited(
                 rate,
             ))),
-            Stop::Check(WatcherCheckError::Backend(JiraBackendError::Credential(
+            Stop::Check(IssueCheckError::Backend(JiraBackendError::Credential(
                 upstream_rate_limited("jira", rate),
             ))),
         ] {

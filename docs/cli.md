@@ -1244,7 +1244,7 @@ routes; typed commands only build the invoke input for you.
 
 The typed Jira family covers project listing and field discovery, issue view/create/update/search, parented child
 creation, parent assignment, custom-field writes, dependency links, issue comments and comment
-properties, issue attachments, and verification helpers. Issue locators accept
+properties, worklogs, issue attachments, and verification helpers. Issue locators accept
 issue keys and, where documented, tenant browser URLs. Provider-specific
 actions, required inputs, typed examples, generic `invoke` payloads, JSON
 `send` payloads, and lookup behavior are documented in
@@ -1855,6 +1855,17 @@ add `--include-bodies` to retrieve bodies in batches and continue with
 and ordering defaults. Optional list overrides use `--max-results` and
 `--order-by`. Included bodies require the existing comment-read permissions in
 the selected credential mode. See [comment reads](providers-jira.md#reading-comment-bodies).
+
+Use `jira issue worklog list` for entry metadata. Add `--include-bodies` for
+notes, or use `view` for one entry. Supply `--issue-url` in place of the key
+for a tenant browser URL. `--started-after` and `--started-before` take Unix
+milliseconds. Pass the returned `nextStartAt` to `--start-at` with unchanged
+options and keep the issue ID fixed. See [worklogs](providers-jira.md#issue-worklogs).
+
+```bash
+agent-access jira issue worklog list OPS-42 --max-results 20 --include-bodies
+agent-access jira issue worklog view OPS-42 --expected-issue-id 10042 --worklog-id 351
+```
 
 Watcher commands accept an issue key. Pass the discovered `issue.id` as
 `--expected-issue-id` to bind a later command to the same issue. Once the

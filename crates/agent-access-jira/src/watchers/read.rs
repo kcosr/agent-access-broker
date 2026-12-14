@@ -42,7 +42,7 @@ pub(super) async fn invoke(
     // that exact key. Roster reads instead recheck their immutable target.
     let rechecked = super::confirm_execution_issue(provider, confirm_at, &issue, &credential)
         .await
-        .map_err(super::WatcherCheckError::into_provider_error)?;
+        .map_err(super::IssueCheckError::into_provider_error)?;
     let duration = confirmed
         .duration_ms
         .saturating_add(duration)

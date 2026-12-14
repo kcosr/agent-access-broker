@@ -11,6 +11,7 @@ mod create_fields;
 mod create_fields_backend_tests;
 mod custom_fields;
 mod documentation;
+mod issue_identity;
 mod issue_view_context;
 mod jql;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod transitions;
 mod update_fields;
 mod validation;
 mod watchers;
+mod worklogs;
 
 pub use backend::*;
 pub use config::*;
@@ -736,6 +738,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.push(create_fields::list_descriptor());
     actions.extend(transitions::descriptors());
     actions.extend(watchers::descriptor::descriptors());
+    actions.extend(worklogs::descriptors());
     if !config
         .content
         .comment_formats
@@ -935,6 +938,11 @@ impl Provider for JiraProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         let lookup_credential = self.optional_lookup_credential(request.lookup_access())?;
+        if matches!(request.action(), worklogs::LIST | worklogs::VIEW) {
+            let inputs = worklogs::parse(request.action(), request.inputs(), &self.config)?;
+            return issue_identity::resolve(self, &inputs.locator, lookup_credential.as_ref())
+                .await;
+        }
         if watchers::is_watcher_action(request.action()) {
             return watchers::resolve(self, &request, lookup_credential.as_ref()).await;
         }
@@ -1005,6 +1013,7 @@ impl Provider for JiraProvider {
             "issue.update" => self.invoke_issue_update(request).await,
             "issue.transition.list" => self.invoke_transition_list(request).await,
             "issue.transition.apply" => self.invoke_transition_apply(request).await,
+            worklogs::LIST | worklogs::VIEW => worklogs::invoke(self, request).await,
             action if watchers::is_watcher_action(action) => watchers::invoke(self, request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
             "issue.dependency.add" => self.invoke_issue_dependency_add(request).await,
