@@ -25,11 +25,11 @@ async fn stage(store: &ManagedStore) -> Arc<Records> {
         .unwrap()
 }
 
-async fn change_limit(store: &ManagedStore) {
+async fn change_limit(store: &ManagedStore, service: &str) {
     store
         .upsert_principal_service_limit(PrincipalServiceLimitWriteRequest {
             principal_id: "alice".into(),
-            service: "gitlab".into(),
+            service: service.into(),
             actor: "admin".into(),
             limit: crate::InvocationLimit::new(4, 12).unwrap(),
         })
@@ -105,7 +105,7 @@ async fn edits_during_loading_invalidate_only_the_known_key_and_forbid_old_publi
     let permit = store.term().admit().unwrap();
     let epoch = store.publication_epoch().unwrap();
     let pre_write = published(&store).unwrap();
-    change_limit(&store).await;
+    change_limit(&store, "gitlab").await;
     let key = ("alice".into(), "gitlab".into());
     assert_eq!(
         store.with_request_view(|v| v.dirty_limits.contains(&key)),
@@ -155,7 +155,7 @@ async fn cancelled_commit_holds_publication_until_an_ordered_receipt_read() {
          SELECT pg_advisory_lock(1094795856, 916)"
     ).await.unwrap();
     {
-        let change = change_limit(&store);
+        let change = change_limit(&store, "gitlab");
         tokio::pin!(change);
         tokio::select! {
             _=&mut change=>panic!("commit was not held"),
@@ -209,7 +209,7 @@ async fn an_earlier_poll_cannot_mask_drift_or_discard_a_newer_publication() {
     cache.settle(id, false);
     assert!(cache.observe_poll(expected, different));
     assert!(published(&store).is_none());
-    change_limit(&store).await;
+    change_limit(&store, "gitlab").await;
     store.refresh_request_snapshot().await.unwrap();
     assert!(!cache.observe_poll(expected, different));
     assert!(published(&store).is_some());
@@ -221,15 +221,24 @@ async fn poll_between_narrow_writes_keeps_clean_keys_and_rebuilds_the_dirty_view
     store.refresh_request_snapshot().await.unwrap();
     let cache = &store.binding.requests;
     let before = published(&store).unwrap();
-    change_limit(&store).await;
+    change_limit(&store, "gitlab").await;
     let sampled = loader::poll(store.driver()).await.unwrap();
-    change_limit(&store).await;
+    change_limit(&store, "gitlab").await;
+    assert_eq!(loader::poll(store.driver()).await.unwrap(), sampled);
+    change_limit(&store, "jira").await;
     let latest = loader::poll(store.driver()).await.unwrap();
     assert!(before.revision.number < sampled.number && sampled.number < latest.number);
     assert!(!cache.observe_poll(before.revision, sampled));
     assert!(Arc::ptr_eq(&before, &published(&store).unwrap()));
     store.check_snapshot().await.unwrap();
-    assert_eq!(published(&store).unwrap().revision, latest);
+    let rebuilt = published(&store).unwrap();
+    assert_eq!(rebuilt.revision, latest);
+    for service in ["gitlab", "jira"] {
+        assert_eq!(
+            rebuilt.limits[&("alice".into(), service.into())].requests,
+            4
+        );
+    }
 }
 
 #[tokio::test]
