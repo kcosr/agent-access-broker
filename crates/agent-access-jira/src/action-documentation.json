@@ -21,6 +21,39 @@
     ],
     "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog view [OPTIONS] --worklog-id <WORKLOG_ID> [ISSUE]; run agent-access jira issue worklog view --help for flags and input alternatives."
   },
+  "worklog.add": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Log time as the selected account. Jira uses the issue-visible audience. Create restricted entries in Jira. Supply an RFC 3339 start with at most millisecond precision and positive seconds. A note requires both contentFormat and nonempty content. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Work on issues.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Log time for the issue audience and leave the estimate unchanged", "inputs": {"issue": "PROJ-123", "started": "2026-12-14T14:30:00Z", "timeSpentSeconds": 1800}},
+      {"label": "Add a note for the issue audience and let Jira adjust the estimate", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "expectedIssueId": "10001", "started": "2026-12-14T09:30:00-05:00", "timeSpentSeconds": 1800, "contentFormat": "plain_text", "content": "Reviewed test results", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog add [OPTIONS] --started <STARTED> --time-spent-seconds <TIME_SPENT_SECONDS> [ISSUE]; run agent-access jira issue worklog add --help for flags and input alternatives."
+  },
+  "worklog.update": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Change started, timeSpentSeconds or the note. Omit both content fields to keep the current note or provide both to replace it. The observed visibility restriction is retained. Copy updated from a fresh read into expectedUpdated. The check cannot prevent concurrent changes. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Edit own worklogs or Edit all worklogs.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Change duration after a fresh read", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "worklogId": "351", "expectedUpdated": "2026-12-14T15:10:00.000Z", "timeSpentSeconds": 2400}},
+      {"label": "Replace a note and correct the start time", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z", "started": "2026-12-14T14:20:00Z", "contentFormat": "markdown", "content": "Reviewed **all** test results", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog update [OPTIONS] --worklog-id <WORKLOG_ID> --expected-updated <EXPECTED_UPDATED> <--time-spent-seconds <TIME_SPENT_SECONDS>|--started <STARTED>|--content <CONTENT>|--content-file <CONTENT_FILE>> [ISSUE]; run agent-access jira issue worklog update --help for flags and input alternatives."
+  },
+  "worklog.delete": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Delete one worklog using its immutable ID. Copy updated from a fresh read into expectedUpdated. The check cannot prevent concurrent changes. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Delete own worklogs or Delete all worklogs.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Delete after a fresh read and keep the estimate", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z"}},
+      {"label": "Let Jira adjust the estimate after deletion", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog delete [OPTIONS] --worklog-id <WORKLOG_ID> --expected-updated <EXPECTED_UPDATED> [ISSUE]; run agent-access jira issue worklog delete --help for flags and input alternatives."
+  },
   "attachment.add": {
     "scope": "Authorization is by Jira project. Use the issue key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
     "workflow": "Upload attachments to the named issue through the action's multipart plan. Then use separately authorized attachment.list or verify to inspect returned attachment IDs. Attachments have separate add, list and download actions; attachment delete is not exposed. Local file descriptors generate metadata according to the transport's upload contract.",

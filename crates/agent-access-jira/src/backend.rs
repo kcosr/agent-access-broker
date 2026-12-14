@@ -13,6 +13,16 @@ mod issue_types_tests;
 #[path = "watchers/backend.rs"]
 mod watcher_wire;
 
+#[path = "worklog_writes/backend.rs"]
+mod worklog_write_wire;
+
+/// A validated, personal worklog mutation addressed by immutable IDs.
+pub enum JiraWorklogChange<'a> {
+    Add(&'a Value),
+    Update(&'a str, &'a Value),
+    Delete(&'a str),
+}
+
 /// A bounded, issue-specific worklog page with optional Unix millisecond filters.
 #[derive(Clone, Copy)]
 pub struct JiraWorklogPageRequest {
@@ -82,6 +92,20 @@ pub trait JiraBackend: Send + Sync {
     ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
         Err(JiraBackendError::Protocol(
             "Unsupported Jira watcher mutation".into(),
+        ))
+    }
+
+    /// One logical mutation, including at most one delegated 401 replay.
+    async fn change_worklog(
+        &self,
+        _issue_id: &str,
+        _change: JiraWorklogChange<'_>,
+        _estimate: &str,
+        _credential: &AtlassianCredential,
+        _deadline: tokio::time::Instant,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog mutation".into(),
         ))
     }
 
@@ -1254,6 +1278,17 @@ impl JiraBackend for HttpJiraBackend {
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
         watcher_wire::list(self, issue_id, credential).await
+    }
+
+    async fn change_worklog(
+        &self,
+        issue_id: &str,
+        change: JiraWorklogChange<'_>,
+        estimate: &str,
+        credential: &AtlassianCredential,
+        deadline: tokio::time::Instant,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        worklog_write_wire::change(self, issue_id, change, estimate, credential, deadline).await
     }
 
     async fn change_watcher(
@@ -2816,31 +2851,93 @@ pub(crate) async fn send_jira_request(
     request: reqwest::RequestBuilder,
     call: UpstreamCall<'_>,
 ) -> Result<reqwest::Response, JiraBackendError> {
-    let mut request = request;
+    send_jira_request_until(client, credential, request, call, None).await
+}
+
+/// Time each phase separately against a single absolute deadline. Timing
+/// the whole sender as one future would lose an observed 401 or 2xx and
+/// could report a pre-dispatch credential wait as an ambiguous mutation.
+async fn send_jira_request_until(
+    client: &UpstreamClient,
+    credential: &AtlassianCredential,
+    mut request: reqwest::RequestBuilder,
+    call: UpstreamCall<'_>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<reqwest::Response, JiraBackendError> {
+    let rejected = || {
+        JiraBackendError::Credential(ProviderError::deny(
+            ReasonCode::CredentialInvalid,
+            "Jira rejected the connected account and recovery timed out",
+        ))
+    };
     let mut attempt = call.attempt;
     loop {
-        let presented = credential.present().await?;
-        // A copy for the one repeat a delegated 401 permits.
+        let before_send = || {
+            if attempt != call.attempt {
+                rejected()
+            } else {
+                JiraBackendError::Credential(ProviderError::error(
+                    ReasonCode::OperationFailed,
+                    "Jira write deadline reached before dispatch",
+                ))
+            }
+        };
+        let presented = before_deadline(deadline, credential.present())
+            .await
+            .ok_or_else(before_send)??;
         let replay = if attempt == call.attempt && presented.is_delegated() {
             request.try_clone()
         } else {
             None
         };
-        let mut response = client
-            .send(
-                request,
-                call.with_attempt(attempt)
-                    .with_authorization(presented.authorization()),
-            )
-            .await
-            .map_err(jira_upstream_error)?;
+        let send = client.send(
+            request,
+            call.with_attempt(attempt)
+                .with_authorization(presented.authorization()),
+        );
+        // Record dispatch at the first poll, including a replay. Expiry
+        // before that poll is a local refusal or a definitive rejection.
+        let mut dispatched = false;
+        let mut response = before_deadline(deadline, async {
+            dispatched = true;
+            send.await
+        })
+        .await
+        .ok_or_else(|| {
+            if dispatched {
+                JiraBackendError::NoResponse { timed_out: true }
+            } else {
+                before_send()
+            }
+        })?
+        .map_err(jira_upstream_error)?;
         if response.status().as_u16() == 401 && presented.is_delegated() {
             complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-            request = credential.rejected(&presented, replay, "Jira").await?;
+            credential.mark_rejected(&presented, "Jira")?;
+            request = before_deadline(deadline, credential.recover_rejected(replay, "Jira"))
+                .await
+                .ok_or_else(rejected)??;
             attempt += 1;
             continue;
         }
         return Ok(response);
+    }
+}
+
+pub(crate) async fn before_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return Some(work.await);
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = work => Some(result),
     }
 }
 

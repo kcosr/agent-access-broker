@@ -661,6 +661,42 @@
         "required": ["operation", "issue", "items", "nextStartAt"]
       }
     },
+    "worklog.add": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.add"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
+    "worklog.update": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.update"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
+    "worklog.delete": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.delete"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
     "issue.watcher.add": {
       "success": {
         "type": "object",

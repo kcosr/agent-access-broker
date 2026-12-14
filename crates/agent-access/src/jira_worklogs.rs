@@ -1,8 +1,12 @@
-use super::{CliContext, OutputContentFormatArg, run_typed_invoke_value};
+use super::{
+    CliContext, JiraContentFormatArg, NORMALIZED_CONTENT_FILE_HELP, OutputContentFormatArg,
+    insert_jira_content_inputs, run_typed_invoke_value,
+};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
+use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum WorklogCommand {
@@ -10,6 +14,12 @@ pub(super) enum WorklogCommand {
     List(WorklogPage),
     /// Read a worklog and its note.
     View(WorklogView),
+    /// Log time as yourself. Jira makes the new entry visible to the issue audience.
+    Add(WorklogAdd),
+    /// Change time or replace a note, preserving any observed visibility restriction.
+    Update(WorklogUpdate),
+    /// Delete an entry after checking its last modification time.
+    Delete(WorklogExisting),
 }
 
 #[derive(Debug, Args, Serialize)]
@@ -73,9 +83,107 @@ pub(super) struct WorklogView {
     output_content_format: Option<OutputContentFormatArg>,
 }
 
+#[derive(Debug, Args, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorklogWrite {
+    #[command(flatten)]
+    #[serde(flatten)]
+    target: WorklogIssue,
+    /// Leave the remaining estimate unchanged (default) or let Jira adjust it.
+    #[arg(long, value_parser = ["leave", "auto"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjust_estimate: Option<String>,
+}
+
+#[derive(Debug, Args, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorklogExisting {
+    #[command(flatten)]
+    #[serde(flatten)]
+    write: WorklogWrite,
+    #[arg(long)]
+    worklog_id: String,
+    /// Pass updated from a fresh read. Jira can still change after this check.
+    #[arg(long)]
+    expected_updated: String,
+}
+
+#[derive(Debug, Args)]
+struct WorklogNote {
+    /// Supply the complete note. Omit it on update to keep the current note.
+    #[arg(long, group = "content_source", requires = "content_format")]
+    content: Option<String>,
+    #[arg(long, group = "content_source", requires = "content_format", help = NORMALIZED_CONTENT_FILE_HELP)]
+    content_file: Option<PathBuf>,
+    #[arg(long, value_enum, requires = "content_source")]
+    content_format: Option<JiraContentFormatArg>,
+}
+
+impl WorklogNote {
+    fn inputs(&self, args: &impl Serialize, command: &str) -> Result<Value> {
+        let mut inputs = serde_json::to_value(args)?;
+        insert_jira_content_inputs(
+            inputs.as_object_mut().expect("worklog write arguments"),
+            self.content.as_deref(),
+            self.content_file.as_deref(),
+            self.content_format,
+            false,
+            command,
+        )?;
+        Ok(inputs)
+    }
+}
+
+#[derive(Debug, Args, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorklogAdd {
+    #[command(flatten)]
+    #[serde(flatten)]
+    write: WorklogWrite,
+    /// RFC 3339 start time with offset or Z and at most millisecond precision.
+    #[arg(long)]
+    started: String,
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    time_spent_seconds: i32,
+    #[command(flatten)]
+    #[serde(skip)]
+    note: WorklogNote,
+}
+
+#[derive(Debug, Args, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["time_spent_seconds","started","content","content_file"])))]
+pub(super) struct WorklogUpdate {
+    #[command(flatten)]
+    #[serde(flatten)]
+    existing: WorklogExisting,
+    /// RFC 3339 start time with offset or Z and at most millisecond precision.
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started: Option<String>,
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_spent_seconds: Option<i32>,
+    #[command(flatten)]
+    #[serde(skip)]
+    note: WorklogNote,
+}
+
 impl WorklogCommand {
     fn invocation(&self) -> Result<(&'static str, Value, Option<OutputContentFormatArg>)> {
         Ok(match self {
+            Self::Add(add) => (
+                "jira.worklog.add",
+                add.note.inputs(add, "jira issue worklog add")?,
+                None,
+            ),
+            Self::Update(edit) => (
+                "jira.worklog.update",
+                edit.note.inputs(edit, "jira issue worklog update")?,
+                None,
+            ),
+            Self::Delete(delete) => ("jira.worklog.delete", serde_json::to_value(delete)?, None),
             Self::List(page) => (
                 "jira.worklog.list",
                 serde_json::to_value(page)?,
@@ -116,6 +224,89 @@ mod tests {
             panic!("expected a Jira issue worklog command");
         };
         Ok(command)
+    }
+
+    #[test]
+    fn worklog_writes_use_the_personal_mutation_contract() {
+        let time = "2026-12-14T14:30:00Z";
+        let add = parse(&[
+            "add",
+            "PROJ-1",
+            "--started",
+            time,
+            "--time-spent-seconds",
+            "1800",
+            "--content-format",
+            "plain_text",
+            "--content",
+            "Reviewed changes",
+        ])
+        .unwrap();
+        assert_eq!(
+            add.invocation().unwrap(),
+            (
+                "jira.worklog.add",
+                json!({"issue":"PROJ-1","started":time,"timeSpentSeconds":1800,"contentFormat":"plain_text","content":"Reviewed changes"}),
+                None
+            )
+        );
+        let existing = [
+            "PROJ-1",
+            "--worklog-id",
+            "701",
+            "--expected-updated",
+            time,
+            "--expected-issue-id",
+            "101",
+            "--adjust-estimate",
+            "auto",
+        ];
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let adf = json!({"type":"doc","version":1,"content":[{"type":"rule"}]});
+        std::fs::write(file.path(), adf.to_string()).unwrap();
+        let update = parse(
+            &[
+                &["update"][..],
+                &existing,
+                &[
+                    "--content-format",
+                    "adf",
+                    "--content-file",
+                    file.path().to_str().unwrap(),
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            update.invocation().unwrap(),
+            (
+                "jira.worklog.update",
+                json!({"issue":"PROJ-1","expectedIssueId":"101","worklogId":"701","expectedUpdated":time,"adjustEstimate":"auto","contentFormat":"adf","content":adf}),
+                None
+            )
+        );
+        let delete = parse(&[&["delete"][..], &existing].concat()).unwrap();
+        assert_eq!(
+            delete.invocation().unwrap(),
+            (
+                "jira.worklog.delete",
+                json!({"issue":"PROJ-1","expectedIssueId":"101","worklogId":"701","expectedUpdated":time,"adjustEstimate":"auto"}),
+                None
+            )
+        );
+        for (verb, extra) in [
+            ("update", &[][..]),
+            ("update", &["--content", "missing-format"]),
+            ("update", &["--content-format", "markdown"]),
+            ("update", &["--time-spent-seconds", "0"]),
+            ("delete", &["--content", "forbidden"]),
+            ("delete", &["--output-content-format", "adf"]),
+        ] {
+            assert!(parse(&[&[verb][..], &existing, extra].concat()).is_err());
+        }
+        assert!(parse(&["delete", "PROJ-1", "--worklog-id", "701"]).is_err());
+        assert!(parse(&["add", "PROJ-1", "--started", time]).is_err());
     }
 
     #[test]

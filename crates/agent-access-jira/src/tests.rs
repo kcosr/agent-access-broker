@@ -9588,6 +9588,22 @@ fn jira_descriptor_declares_adf_attribution_for_content_writes() {
                     AttributionRepresentation::Adf,
                 ),
             ),
+            (
+                "worklog.add",
+                AttributionCapability::optional(
+                    AttributionVerb::Add,
+                    "comment",
+                    AttributionRepresentation::Adf,
+                ),
+            ),
+            (
+                "worklog.update",
+                AttributionCapability::optional(
+                    AttributionVerb::Update,
+                    "comment",
+                    AttributionRepresentation::Adf,
+                ),
+            ),
         ])
     );
 }

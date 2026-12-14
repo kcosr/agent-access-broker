@@ -29,6 +29,7 @@ mod transitions;
 mod update_fields;
 mod validation;
 mod watchers;
+mod worklog_writes;
 mod worklogs;
 
 pub use backend::*;
@@ -745,6 +746,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.extend(transitions::descriptors());
     actions.extend(watchers::descriptor::descriptors());
     actions.extend(worklogs::descriptors());
+    actions.extend(worklog_writes::descriptors());
     if !config
         .content
         .comment_formats
@@ -954,6 +956,9 @@ impl Provider for JiraProvider {
             return issue_identity::resolve(self, &inputs.locator, lookup_credential.as_ref())
                 .await;
         }
+        if worklog_writes::is_write(request.action()) {
+            return worklog_writes::resolve(self, &request, lookup_credential.as_ref()).await;
+        }
         if watchers::is_watcher_action(request.action()) {
             return watchers::resolve(self, &request, lookup_credential.as_ref()).await;
         }
@@ -1025,6 +1030,9 @@ impl Provider for JiraProvider {
             "issue.transition.list" => self.invoke_transition_list(request).await,
             "issue.transition.apply" => self.invoke_transition_apply(request).await,
             worklogs::LIST | worklogs::VIEW => worklogs::invoke(self, request).await,
+            action if worklog_writes::is_write(action) => {
+                worklog_writes::invoke(self, request).await
+            }
             action if watchers::is_watcher_action(action) => watchers::invoke(self, request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
             "issue.dependency.add" => self.invoke_issue_dependency_add(request).await,

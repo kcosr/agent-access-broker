@@ -622,6 +622,17 @@ credential_mode = "service"
 # execution_contexts = ["external"]
 # credential_mode = "per_user"
 #
+# Grant writes only to personal connections. Jira's edit/delete all permissions
+# can affect other authors. Withhold worklog.delete unless deletion is intended.
+#
+# [[policy.grants]]
+# subjects = ["user:alice@example.com"]
+# service = "jira"
+# actions = ["worklog.add", "worklog.update"]
+# resources = { resource_ids = ["jira-ops"] }
+# execution_contexts = ["external"]
+# credential_mode = "per_user"
+#
 # Example: find and add watchers for OPS. For removal, grant issue.watcher.remove
 # and optionally issue.watcher.list to discover visible accounts. Each action
 # can be granted independently; callers with account IDs only need the write.

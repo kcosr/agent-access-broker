@@ -838,7 +838,7 @@ existence, ownership of a particular object, or an authorization outcome.
   `issue.transition.list`, `issue.transition.apply`, `issue.parent.set`,
   `issue.dependency.add`, `issue.watcher.candidate.search`, `issue.watcher.list`,
   `issue.watcher.add`, `issue.watcher.remove`, `search`,
-  `worklog.list`, `worklog.view`,
+  `worklog.list`, `worklog.view`, `worklog.add`, `worklog.update`, `worklog.delete`,
   `comment.list`, `comment.view`, `comment.add`, `comment.reply`, `comment.update`,
   `comment.delete`, `comment.property.list`, `comment.property.get`,
   `comment.property.set`, `comment.property.delete`, `attachment.add`,

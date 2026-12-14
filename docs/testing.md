@@ -85,6 +85,13 @@ Check that counts do not reveal hidden entries and verify time boundaries,
 role and group identifiers, optional timestamps and granular OAuth scopes
 before relying on a tenant's results.
 
+Use synthetic mutation tests for identity drift, stale edits, permission
+failures, exact payloads, delegated recovery, timeout stages and receipts.
+For authorized live qualification, verify own versus all permissions,
+default audience, role and group round trips, note preservation on a
+duration-only edit, time precision and both estimate modes on all three
+writes. Reconcile any uncertain result before continuing.
+
 Jira watcher provider tests cover issue identity, project checks before
 each write, deadline handling and per-account receipts. The `jira_smoke`
 watcher and comment-body tests share the local Atlassian gateway fixture in

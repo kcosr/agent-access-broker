@@ -353,6 +353,8 @@ All notable changes to this project are documented in this file.
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
   for individual entries and notes. With both grants, request the first page
   alongside an issue using `includeWorklogs` or `--include-worklogs`.
+  Grant `worklog.add`, `worklog.update` and `worklog.delete` separately on
+  personal connections. Jira controls access to other authors' entries.
   See [worklog permissions and paging](docs/providers-jira.md#issue-worklogs).
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,

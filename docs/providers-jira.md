@@ -6,8 +6,8 @@ metadata, and attribution notes. Shared provider concepts and runtime discovery
 guidance are in [providers.md](providers.md); CLI-wide behavior is in
 [cli.md](cli.md).
 
-Service name `jira`. Policy scope type `project`, bound to `jira_project` resources. Every action advertises
-credential modes `[service, per_user]`.
+Service name `jira`. Policy scope type `project`, bound to `jira_project` resources. Worklog writes
+require `per_user`. Other actions support `service` and `per_user`.
 
 ## Input arguments
 
@@ -207,7 +207,7 @@ The following table lists the classic Atlassian OAuth scopes.
 | --- | --- |
 | `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
 | `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
-| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
+| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `worklog.add`, `worklog.update`, `worklog.delete`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 For delegated candidate search, enable the user-search scope in both the
 Atlassian app and the selected Broker OAuth profile. Reconnect affected users
@@ -529,6 +529,9 @@ The provider exposes these actions.
 | `search` | `project` | no |
 | `worklog.list` | `project` | yes |
 | `worklog.view` | `project` | yes |
+| `worklog.add` | `project` | yes |
+| `worklog.update` | `project` | yes |
+| `worklog.delete` | `project` | yes |
 | `comment.list` | `project` | yes |
 | `comment.view` | `project` | yes |
 | `comment.add` | `project` | yes |
@@ -1490,6 +1493,61 @@ rows. An oversized individual note, malformed page or failed conversion fails
 the request. Jira can send notes even for a metadata read, so reduce page size
 if an upstream or output limit is reached. Treat time records as sensitive,
 including metadata. Authorized clients receive the selected data in full.
+
+### Logging, changing and deleting time
+
+Use a personal connection. Service grants for these three actions are
+invalid. Jira records the connected account as the creator or updater.
+To restrict edits or deletions to the user's own entries, remove the
+corresponding **all worklogs** permission in Jira. A Broker project grant
+can affect another author's entries if Jira permits it. See
+[Jira time tracking permissions](https://support.atlassian.com/jira-cloud-administration/docs/time-tracking-permissions/).
+
+| Action | Required inputs beyond the issue locator | Jira permission |
+| --- | --- | --- |
+| `worklog.add` | `started` and `timeSpentSeconds` | Work on issues |
+| `worklog.update` | `worklogId`, `expectedUpdated` and a new start, duration or note | Edit own or all worklogs |
+| `worklog.delete` | `worklogId` and `expectedUpdated` | Delete own or all worklogs |
+
+**An added entry uses Jira's default issue-visible audience.** Create it
+in Jira if it needs a narrower audience. An update reuses the observed
+restriction (group ID or role name), refuses an invalid restriction and
+checks it in Jira's response. A missing or null restriction means Jira
+returned none. Callers cannot select an author, audience or notification
+setting. Use `adjustEstimate` on any of the three writes to choose `leave`
+(the Broker default) or `auto` for Jira's own calculation.
+
+Supply `started` and `expectedUpdated` as RFC 3339 timestamps with an explicit
+offset or Z and up to three fractional digits. Use 1–2,147,483,647 integer
+seconds for `timeSpentSeconds`, subject to Jira's own limits. A new or
+replacement note takes both `contentFormat` and `content`. Use the same plain
+text, Markdown or ADF formats as issue descriptions. Issue-comment format
+settings do not apply. Configured attribution applies only to a supplied
+note. Omit fields to preserve them on update. Empty and null replacements
+are invalid.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","worklogId":"351","expectedUpdated":"2026-12-14T15:10:00.000Z","timeSpentSeconds":2400}
+```
+
+Before editing or deleting, copy `updated` from a fresh entry read. Broker
+reads the target with the execution credential. A missing or different
+timestamp stops the write with `version_conflict`. Broker checks issue
+identity again before sending. Concurrent changes can still race both
+checks. Allow four Jira requests for add and six for update or delete
+before recovery. For granular OAuth, include Get issue, the mutation's
+scopes and, for update or delete, Get worklog. A definitive delegated 401
+can use the existing single recovery. With a host deadline, Broker reserves
+250 ms to finalize the response.
+
+Success acknowledges the operation with `issue`, `worklogId` and
+`adjustEstimate`. Read again for current values. A rejected preflight sends
+no write. A lost response can mean `unknown`, and an invalid or unreadable
+success gives `applied_unverified`. Only `not_applied` indicates a safe retry.
+If the response is lost, including after a disconnect, size limit or terminal
+audit failure, reconcile before repeating. Check for duplicate adds by
+author, start, duration and note. For updates and deletes check the ID and
+visibility. An invisible entry alone does not establish deletion.
 
 ## Issue watchers
 

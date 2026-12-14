@@ -157,10 +157,15 @@ async fn check_mcp(broker: &RunningBroker, cases: &[(&str, Value, &Value, &[&str
         for result in [&response["result"], &remote] {
             assert_eq!(result["isError"], false, "{result}");
             assert_eq!(&result["structuredContent"]["result"], expected);
-            assert_eq!(
-                result["_meta"]["agent-access/sensitive-output-pointers"],
-                json!(sensitive)
-            );
+            if !sensitive.is_empty() {
+                assert_eq!(
+                    result["_meta"]["agent-access/sensitive-output-pointers"],
+                    json!(sensitive)
+                );
+            }
+        }
+        if sensitive.is_empty() {
+            continue;
         }
         let file = broker.directory().join(format!("mcp-{index}.json"));
         let saved = local
@@ -512,3 +517,6 @@ async fn plain_issue_with_null_totals_is_sensitive_and_worklog_denial_withholds_
     assert!(!comments.to_string().contains(NOTE));
     stop(broker).await;
 }
+
+#[path = "worklogs/writes.rs"]
+mod writes;

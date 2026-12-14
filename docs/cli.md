@@ -1385,7 +1385,7 @@ validation.
 
 ## Rich-content write formats
 
-- The six Jira rich-content mutations use exactly one of `--content STRING` or
+- When supplying Jira content, use exactly one of `--content STRING` or
   `--content-file PATH` plus the required `--content-format` value `adf`,
   `markdown`, or `plain_text`. The CLI parses `adf` as JSON and reads Markdown
   and plain text as literal UTF-8. It does not infer format from a filename,
@@ -1397,8 +1397,8 @@ validation.
   `3`), and `-` is treated as a literal path rather than stdin.
 - `issue.create`, `issue.child.create`, and `issue.update` map content to the
   Jira description; `comment.add`, `comment.reply`, and `comment.update` map it
-  to the Jira comment body. Description content is optional, while comment
-  content is required. `--content` and `--content-file` are mutually exclusive,
+  to the Jira comment body. `worklog.add` and `worklog.update` take optional
+  notes. Description content is optional, while issue comment content is required. `--content` and `--content-file` are mutually exclusive,
   and `--content-format` cannot be supplied without a source.
 - The twenty Confluence rich-content mutations use the same exactly-one source
   and explicit-format rules. Current page create/update accept
@@ -1871,6 +1871,18 @@ options and keep the issue ID fixed. See [worklogs](providers-jira.md#issue-work
 ```bash
 agent-access jira issue worklog list OPS-42 --max-results 20 --include-bodies
 agent-access jira issue worklog view OPS-42 --expected-issue-id 10042 --worklog-id 351
+```
+
+Writes use a personal connection. A new worklog uses the default issue-visible
+audience. Use `--adjust-estimate auto` to let Jira recalculate the remaining
+estimate. The default is `leave`. For each edit or deletion, read the current
+entry first and copy its `updated` into `--expected-updated`. The examples
+below are independent. See [write guards and recovery](providers-jira.md#logging-changing-and-deleting-time).
+
+```bash
+agent-access jira issue worklog add OPS-42 --started 2026-12-14T14:30:00Z --time-spent-seconds 1800 --content-format plain_text --content-file note.txt
+agent-access jira issue worklog update OPS-42 --worklog-id 351 --expected-updated 2026-12-14T15:10:00Z --time-spent-seconds 2400
+agent-access jira issue worklog delete OPS-42 --worklog-id 351 --expected-updated 2026-12-14T15:20:00Z
 ```
 
 Watcher commands accept an issue key. Pass the discovered `issue.id` as

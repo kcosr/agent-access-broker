@@ -212,6 +212,8 @@ actions and exposes typed wrappers for supported services.
   Worklog expansion pins identity, fetches requested collections by ID and
   rechecks the issue after the final page. Keep detail in action documentation
   because the inlined issue schema has only 47 bytes left under 8,192.
+  Keep writes personal. Preserve observed visibility on update, check the
+  issue again before sending and retain the mutation stage through timeouts.
 - Backend invocation context comes from the host-authorized execution context,
   never a tool input. Seal resumable provider cursors with the SDK continuation
   envelope, bound to that context and current principal/resource/query settings
