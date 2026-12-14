@@ -1188,14 +1188,14 @@ pub struct ImportedSecretDeleteRequest {
     pub expected_catalog_revision: u64,
     pub actor: String,
 }
-struct SecretRow {
-    service: String,
-    purpose: String,
-    credential_kind: String,
-    material_version: String,
-    key_id: String,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
+pub(super) struct SecretRow {
+    pub(super) service: String,
+    pub(super) purpose: String,
+    pub(super) credential_kind: String,
+    pub(super) material_version: String,
+    pub(super) key_id: String,
+    pub(super) nonce: Vec<u8>,
+    pub(super) ciphertext: Vec<u8>,
 }
 impl ManagedStore {
     pub fn write_imported_secret<T>(
@@ -1418,7 +1418,7 @@ fn encrypt(
         ciphertext,
     })
 }
-fn decrypt(ring: &CredentialKeyRing, row: &SecretRow) -> Result<String, ManagedStoreError> {
+pub(super) fn decrypt(ring: &CredentialKeyRing, row: &SecretRow) -> Result<String, ManagedStoreError> {
     let key = ring
         .keys
         .get(&row.key_id)

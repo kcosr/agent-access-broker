@@ -58,19 +58,19 @@ pub(crate) struct RevocationCapture {
     pub(crate) registrations: BTreeMap<String, String>,
 }
 
-struct StoredRow {
-    id: String,
-    owner: String,
-    registration: String,
-    fingerprint: String,
-    family_id: String,
-    cause: String,
-    state: String,
-    refresh_attempt: Option<String>,
-    due_at: i64,
-    key: Option<String>,
-    nonce: Option<Vec<u8>>,
-    ciphertext: Option<Vec<u8>>,
+pub(super) struct StoredRow {
+    pub(super) id: String,
+    pub(super) owner: String,
+    pub(super) registration: String,
+    pub(super) fingerprint: String,
+    pub(super) family_id: String,
+    pub(super) cause: String,
+    pub(super) state: String,
+    pub(super) refresh_attempt: Option<String>,
+    pub(super) due_at: i64,
+    pub(super) key: Option<String>,
+    pub(super) nonce: Option<Vec<u8>>,
+    pub(super) ciphertext: Option<Vec<u8>>,
 }
 
 impl StoredRow {
@@ -138,7 +138,7 @@ pub(super) fn aad(
     .expect("string tuple")
 }
 
-fn cipher(ring: &CredentialKeyRing, key: &str) -> Result<Aes256Gcm, ManagedStoreError> {
+pub(crate) fn cipher(ring: &CredentialKeyRing, key: &str) -> Result<Aes256Gcm, ManagedStoreError> {
     let bytes = ring
         .keys
         .get(key)
@@ -207,7 +207,7 @@ fn invalid_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("OAuth revocation row is invalid".into())
 }
 
-fn decode(ring: &CredentialKeyRing, row: StoredRow) -> Result<RevocationRow, ManagedStoreError> {
+pub(super) fn decode(ring: &CredentialKeyRing, row: StoredRow) -> Result<RevocationRow, ManagedStoreError> {
     let material = decrypt(ring, &row)?;
     Ok(RevocationRow {
         cause: RevocationCause::parse(&row.cause).ok_or_else(invalid_row)?,
@@ -599,7 +599,7 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
         (owner, registration, family): (&str, &str, &str),
         attempt: &str,
-        change: impl FnOnce(&mut RevocationRow),
+        change: impl FnOnce(&mut RevocationRow) -> Result<(), ManagedStoreError>,
     ) -> Result<Option<RevocationRow>, ManagedStoreError> {
         let mut conn = self.connection.lock().unwrap();
         let tx = conn
@@ -621,7 +621,7 @@ impl ManagedStore {
             return Ok(None);
         };
         let mut row = decode(ring, stored)?;
-        change(&mut row);
+        change(&mut row)?;
         write(&tx, ring, &row)?;
         tx.commit().map_err(sql_unavailable)?;
         Ok(Some(row))

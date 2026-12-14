@@ -67,14 +67,14 @@ fn encrypt_plaintext(
     })
 }
 
-struct Row {
-    owner: String,
-    registration: String,
-    generation: String,
-    fingerprint: String,
-    key: String,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
+pub(super) struct Row {
+    pub(super) owner: String,
+    pub(super) registration: String,
+    pub(super) generation: String,
+    pub(super) fingerprint: String,
+    pub(super) key: String,
+    pub(super) nonce: Vec<u8>,
+    pub(super) ciphertext: Vec<u8>,
 }
 fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -87,7 +87,7 @@ fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         ciphertext: r.get(6)?,
     })
 }
-fn decrypt(ring: &CredentialKeyRing, row: &Row) -> Result<SlotState, ManagedStoreError> {
+pub(super) fn decrypt(ring: &CredentialKeyRing, row: &Row) -> Result<SlotState, ManagedStoreError> {
     let key = ring
         .keys
         .get(&row.key)

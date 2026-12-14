@@ -1,4 +1,6 @@
 mod agent_token_issuance;
+#[path = "postgresql/import/material.rs"]
+pub(crate) mod sqlite_material;
 pub use agent_token_issuance::*;
 mod application_access;
 pub use application_access::*;
@@ -420,6 +422,38 @@ const MANAGED_STORE_MIGRATIONS: &[ManagedStoreMigration] = &[
         structural_validation: access_keys::validate_membership_lifetime_structure,
     },
 ];
+
+pub(crate) fn verify_sqlite_source(
+    conn: &Connection,
+    key_ring: Option<&CredentialKeyRing>,
+) -> Result<(), ManagedStoreError> {
+    identity_access::check_integrity(conn)?;
+    identity_access::check_identity_token_rows(conn)?;
+    check_secret_material_ready(conn, key_ring)?;
+    identity_tokens::check_ready(conn, key_ring)?;
+    oauth::check_ready(conn, key_ring)?;
+    oauth_revocation::check_ready(conn, key_ring)?;
+    oidc_membership_renewal::check_ready(conn, key_ring)?;
+    resource_attributes::check_ready(conn, key_ring)?;
+    imported_store::check_ready(conn, key_ring)?;
+    let key_ids = active_credential_key_ids(conn)?;
+    match key_ring {
+        Some(key_ring) => {
+            for key_id in key_ids {
+                if !key_ring.has_key(&key_id) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
+                }
+            }
+        }
+        None if !key_ids.is_empty() => {
+            return Err(ManagedStoreError::EncryptionKeyMissing(
+                "credential key ring".to_string(),
+            ));
+        }
+        None => {}
+    }
+    Ok(())
+}
 
 fn production_migration_catalog() -> ManagedStoreMigrationCatalog<'static> {
     ManagedStoreMigrationCatalog {
@@ -1077,32 +1111,7 @@ impl ManagedStore {
     ) -> Result<(), ManagedStoreError> {
         self.check_schema_ready()?;
         let conn = self.connection.lock().unwrap();
-        identity_access::check_integrity(&conn)?;
-        identity_access::check_identity_token_rows(&conn)?;
-        check_secret_material_ready(&conn, key_ring)?;
-        identity_tokens::check_ready(&conn, key_ring)?;
-        oauth::check_ready(&conn, key_ring)?;
-        oauth_revocation::check_ready(&conn, key_ring)?;
-        oidc_membership_renewal::check_ready(&conn, key_ring)?;
-        resource_attributes::check_ready(&conn, key_ring)?;
-        imported_store::check_ready(&conn, key_ring)?;
-        let key_ids = active_credential_key_ids(&conn)?;
-        match key_ring {
-            Some(key_ring) => {
-                for key_id in key_ids {
-                    if !key_ring.has_key(&key_id) {
-                        return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
-                    }
-                }
-            }
-            None if !key_ids.is_empty() => {
-                return Err(ManagedStoreError::EncryptionKeyMissing(
-                    "credential key ring".to_string(),
-                ));
-            }
-            None => {}
-        }
-        Ok(())
+        verify_sqlite_source(&conn, key_ring)
     }
 
     pub fn check_schema_ready(&self) -> Result<(), ManagedStoreError> {

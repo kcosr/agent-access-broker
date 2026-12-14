@@ -2,14 +2,14 @@
 use super::*;
 use agent_access_provider::ResourceAttributes;
 
-struct AttributeRow {
-    resource_id: String,
-    resource_type: String,
-    name: String,
-    material_version: String,
-    key_id: String,
-    nonce: Vec<u8>,
-    ciphertext: Vec<u8>,
+pub(super) struct AttributeRow {
+    pub(super) resource_id: String,
+    pub(super) resource_type: String,
+    pub(super) name: String,
+    pub(super) material_version: String,
+    pub(super) key_id: String,
+    pub(super) nonce: Vec<u8>,
+    pub(super) ciphertext: Vec<u8>,
 }
 
 impl ManagedStore {
@@ -333,7 +333,7 @@ fn encrypt(
         ciphertext,
     })
 }
-fn decrypt(ring: &CredentialKeyRing, row: &AttributeRow) -> Result<String, ManagedStoreError> {
+pub(super) fn decrypt(ring: &CredentialKeyRing, row: &AttributeRow) -> Result<String, ManagedStoreError> {
     let key = ring
         .keys
         .get(&row.key_id)

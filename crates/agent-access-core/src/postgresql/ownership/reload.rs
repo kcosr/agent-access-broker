@@ -1,0 +1,174 @@
+//! Configuration changes may need more than one short transaction. Commit
+//! the exact target as pending first, then reconcile under a private permit.
+//! Only a matching activation can finish an interrupted change.
+
+use std::{future::Future, sync::Arc};
+
+use super::{
+    DeploymentApproval, LocalDeployment, OwnershipError, Permit, Result, Term, Transaction,
+    approval, check, schema,
+};
+use crate::postgresql::{
+    deployment::ReleaseApproval,
+    driver::{Class, Driver, Outcome},
+};
+
+#[derive(Debug)]
+pub enum ReloadError<E> {
+    /// No new shared revision was committed. The original runtime may serve.
+    Refused(OwnershipError),
+    /// The change could not be proven complete. Retire and re-elect.
+    Pending(OwnershipError),
+    /// The new pending approval is durable. No prior snapshot can now serve.
+    Reconciliation(E),
+    Publication(E),
+}
+
+/// Arms a fail-closed path before sending the first COMMIT. Cancellation or
+/// panic at any later await cannot republish the old snapshot.
+struct Change {
+    permit: Permit,
+    resume: bool,
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.permit
+            .term()
+            .end_reload(self.permit.generation(), self.resume);
+    }
+}
+
+impl Term {
+    /// Run only after authorized reload and restart-only checks. The host
+    /// must retain this future through a definitive result independently of
+    /// the client. No database guard spans reconciliation or publication.
+    pub async fn apply_reload<T, E>(
+        self: &Arc<Self>,
+        driver: &Driver,
+        target: Arc<LocalDeployment>,
+        reconcile: impl Future<Output = std::result::Result<T, E>>,
+        publish: impl FnOnce(T) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), ReloadError<E>> {
+        let mut change = Change {
+            permit: self
+                .begin_reload(target.clone())
+                .map_err(ReloadError::Refused)?,
+            resume: true,
+        };
+        let (tx, current, pending) = self
+            .prepare(driver, &target)
+            .await
+            .map_err(ReloadError::Refused)?;
+        change.resume = false;
+        match commit_approval(driver, tx, &change.permit, &current, &pending).await {
+            Ok(true) => {}
+            Ok(false) => {
+                change.resume = true;
+                return Err(ReloadError::Refused(OwnershipError::Closed));
+            }
+            Err(error) => return Err(ReloadError::Pending(error)),
+        }
+        let permit = &change.permit;
+        self.target_committed(permit)
+            .map_err(ReloadError::Pending)?;
+        let result = permit
+            .scope(reconcile)
+            .await
+            .map_err(ReloadError::Reconciliation)?;
+        self.complete_pending(driver, permit)
+            .await
+            .map_err(ReloadError::Pending)?;
+        if !permit.can_commit() {
+            return Err(ReloadError::Pending(OwnershipError::Closed));
+        }
+        publish(result).map_err(ReloadError::Publication)?;
+        if !self.end_reload(permit.generation(), true) {
+            return Err(ReloadError::Pending(OwnershipError::Closed));
+        }
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        driver: &Driver,
+        target: &LocalDeployment,
+    ) -> Result<(Transaction, DeploymentApproval, DeploymentApproval)> {
+        let tx = driver.begin(Class::Control).await?;
+        schema::check_ledger(&tx).await?;
+        check(&tx, self.id()).await?;
+        let local = self.local();
+        let current = approval(&tx, &local, false).await?;
+        let pending = current.reload(&tx, self.id(), &local, target, true).await?;
+        Ok((tx, current, pending))
+    }
+
+    /// Applies to fresh startup too, after the host's required reconciliation.
+    pub(super) async fn complete_pending(&self, driver: &Driver, permit: &Permit) -> Result<()> {
+        let tx = driver.begin(Class::Control).await?;
+        schema::check_ledger(&tx).await?;
+        check(&tx, self.id()).await?;
+        let local = self.local();
+        let current = approval(&tx, &local, true).await?;
+        if !current.pending {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let ready = current.reconciled(&tx, self.id(), &local).await?;
+        if !commit_approval(driver, tx, permit, &current, &ready).await? {
+            return Err(OwnershipError::Closed);
+        }
+        Ok(())
+    }
+
+    /// A qualified patch changes only build admission. The request must
+    /// carry both expected tuples. Never infer the approval from a poll.
+    pub async fn apply_release(
+        self: &Arc<Self>,
+        driver: &Driver,
+        request: &ReleaseApproval,
+    ) -> Result<DeploymentApproval> {
+        let permit = self.admit()?;
+        let tx = driver.begin(Class::Control).await?;
+        schema::check_ledger(&tx).await?;
+        permit.check(&tx).await?;
+        let target = request.apply(&tx, self.id(), &self.local()).await?;
+        match commit_approval(driver, tx, &permit, &request.expected, &target).await {
+            Ok(true) => Ok(target),
+            Ok(false) => Err(OwnershipError::Closed),
+            Err(error) => {
+                self.reconfirm();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// A confirmed rollback leaves the original snapshot usable. Compare the
+/// *entire* ordered state on ambiguity. Never resubmit the mutation.
+async fn commit_approval(
+    driver: &Driver,
+    tx: Transaction,
+    permit: &Permit,
+    current: &DeploymentApproval,
+    target: &DeploymentApproval,
+) -> Result<bool> {
+    match tx.commit_if(|| permit.can_commit()).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.outcome() == Outcome::Unknown => {
+            let tx = driver.begin(Class::Control).await?;
+            schema::check_ledger(&tx).await?;
+            check(&tx, permit.term().id()).await?;
+            let actual = DeploymentApproval::read(&tx).await?;
+            tx.commit().await?;
+            if &actual == target {
+                Ok(true)
+            } else if &actual == current {
+                Ok(false)
+            } else {
+                Err(OwnershipError::Ineligible)
+            }
+        }
+        Err(_) => Ok(false),
+    }
+}

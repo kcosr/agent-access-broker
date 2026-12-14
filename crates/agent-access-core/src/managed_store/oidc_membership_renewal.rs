@@ -751,27 +751,27 @@ fn invalid_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("OIDC membership renewal row is invalid".into())
 }
 
-struct StoredRow {
-    login_method_id: String,
-    token_version: String,
-    state: String,
-    ended_reason: Option<String>,
-    payload_version: Option<i64>,
-    key_id: Option<String>,
-    nonce: Option<Vec<u8>>,
-    ciphertext: Option<Vec<u8>>,
-    recorded_at: String,
-    observation_iat: i64,
-    last_renewed_at: Option<String>,
-    last_attempt_at: Option<String>,
-    failure_count: i64,
-    last_failure_code: Option<String>,
-    last_failure_at: Option<String>,
-    next_attempt_after: Option<String>,
-    updated_at: String,
-    method: Option<String>,
-    external_provider: Option<String>,
-    external_subject: Option<String>,
+pub(super) struct StoredRow {
+    pub(super) login_method_id: String,
+    pub(super) token_version: String,
+    pub(super) state: String,
+    pub(super) ended_reason: Option<String>,
+    pub(super) payload_version: Option<i64>,
+    pub(super) key_id: Option<String>,
+    pub(super) nonce: Option<Vec<u8>>,
+    pub(super) ciphertext: Option<Vec<u8>>,
+    pub(super) recorded_at: String,
+    pub(super) observation_iat: i64,
+    pub(super) last_renewed_at: Option<String>,
+    pub(super) last_attempt_at: Option<String>,
+    pub(super) failure_count: i64,
+    pub(super) last_failure_code: Option<String>,
+    pub(super) last_failure_at: Option<String>,
+    pub(super) next_attempt_after: Option<String>,
+    pub(super) updated_at: String,
+    pub(super) method: Option<String>,
+    pub(super) external_provider: Option<String>,
+    pub(super) external_subject: Option<String>,
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
@@ -807,7 +807,7 @@ impl StoredRow {
     /// The row's typed record, after checking the invariants the table's
     /// constraints cannot express: a canonical token version, parseable
     /// timestamps and a Microsoft login method with an external subject.
-    fn record(&self) -> Result<OidcMembershipRenewalRecord, ManagedStoreError> {
+    pub(super) fn record(&self) -> Result<OidcMembershipRenewalRecord, ManagedStoreError> {
         let state = OidcMembershipRenewalState::parse(&self.state).ok_or_else(invalid_row)?;
         let ended_reason = self
             .ended_reason
@@ -882,7 +882,7 @@ impl StoredRow {
     }
 
     /// The decrypted payload of a row holding one, checked well formed.
-    fn material(
+    pub(super) fn material(
         &self,
         ring: &CredentialKeyRing,
         provider: &OidcProviderStateRecord,
