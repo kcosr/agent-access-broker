@@ -96,7 +96,7 @@ impl core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::HostP
 pub struct agent_access_provider::host::AdmittedRequestParts
 pub agent_access_provider::host::AdmittedRequestParts::action: alloc::string::String
 pub agent_access_provider::host::AdmittedRequestParts::authority: agent_access_provider::InvocationAuthority
-pub agent_access_provider::host::AdmittedRequestParts::companion_reads_authorized: bool
+pub agent_access_provider::host::AdmittedRequestParts::authorized_companion_reads: agent_access_provider::host::CompanionReads
 pub agent_access_provider::host::AdmittedRequestParts::correlation: agent_access_provider::CorrelationContext
 pub agent_access_provider::host::AdmittedRequestParts::credential_mode: agent_access_provider::CredentialMode
 pub agent_access_provider::host::AdmittedRequestParts::execution: agent_access_provider::ExecutionAccess
@@ -134,6 +134,22 @@ impl<'a> core::marker::Unpin for agent_access_provider::host::ClientTransportSpe
 impl<'a> core::marker::UnsafeUnpin for agent_access_provider::host::ClientTransportSpec<'a>
 impl<'a> core::panic::unwind_safe::RefUnwindSafe for agent_access_provider::host::ClientTransportSpec<'a>
 impl<'a> core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::ClientTransportSpec<'a>
+pub struct agent_access_provider::host::CompanionReads(_)
+impl core::clone::Clone for agent_access_provider::host::CompanionReads
+pub fn agent_access_provider::host::CompanionReads::clone(&self) -> agent_access_provider::host::CompanionReads
+impl core::convert::From<alloc::collections::btree::set::BTreeSet<alloc::string::String>> for agent_access_provider::host::CompanionReads
+pub fn agent_access_provider::host::CompanionReads::from(alloc::collections::btree::set::BTreeSet<alloc::string::String>) -> Self
+impl core::default::Default for agent_access_provider::host::CompanionReads
+pub fn agent_access_provider::host::CompanionReads::default() -> agent_access_provider::host::CompanionReads
+impl core::fmt::Debug for agent_access_provider::host::CompanionReads
+pub fn agent_access_provider::host::CompanionReads::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for agent_access_provider::host::CompanionReads
+impl core::marker::Send for agent_access_provider::host::CompanionReads
+impl core::marker::Sync for agent_access_provider::host::CompanionReads
+impl core::marker::Unpin for agent_access_provider::host::CompanionReads
+impl core::marker::UnsafeUnpin for agent_access_provider::host::CompanionReads
+impl core::panic::unwind_safe::RefUnwindSafe for agent_access_provider::host::CompanionReads
+impl core::panic::unwind_safe::UnwindSafe for agent_access_provider::host::CompanionReads
 pub struct agent_access_provider::host::HookContext
 impl agent_access_provider::host::HookContext
 pub fn agent_access_provider::host::HookContext::action(&self) -> &str
@@ -2363,7 +2379,7 @@ pub struct agent_access_provider::AdmittedContext(_)
 impl agent_access_provider::AdmittedContext
 pub fn agent_access_provider::AdmittedContext::action(&self) -> &str
 pub fn agent_access_provider::AdmittedContext::authority(&self) -> &agent_access_provider::InvocationAuthority
-pub fn agent_access_provider::AdmittedContext::companion_reads_authorized(&self) -> bool
+pub fn agent_access_provider::AdmittedContext::companion_read_authorized(&self, &str) -> bool
 pub fn agent_access_provider::AdmittedContext::containment_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::AdmittedContext::containment_collection_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentCollectionAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::AdmittedContext::correlation(&self) -> &agent_access_provider::CorrelationContext
@@ -2389,7 +2405,7 @@ pub struct agent_access_provider::AdmittedRequest
 impl agent_access_provider::AdmittedRequest
 pub fn agent_access_provider::AdmittedRequest::action(&self) -> &str
 pub fn agent_access_provider::AdmittedRequest::authority(&self) -> &agent_access_provider::InvocationAuthority
-pub fn agent_access_provider::AdmittedRequest::companion_reads_authorized(&self) -> bool
+pub fn agent_access_provider::AdmittedRequest::companion_read_authorized(&self, &str) -> bool
 pub fn agent_access_provider::AdmittedRequest::containment_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::AdmittedRequest::containment_collection_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentCollectionAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::AdmittedRequest::context(&self) -> &agent_access_provider::AdmittedContext
@@ -4291,7 +4307,7 @@ pub fn agent_access_provider::ProviderInvocation::action(&self) -> &str
 pub fn agent_access_provider::ProviderInvocation::admitted(&self) -> &agent_access_provider::AdmittedRequest
 pub fn agent_access_provider::ProviderInvocation::authority(&self) -> &agent_access_provider::InvocationAuthority
 pub fn agent_access_provider::ProviderInvocation::body_parts(&self) -> &[agent_access_provider::BrokerBodyPart]
-pub fn agent_access_provider::ProviderInvocation::companion_reads_authorized(&self) -> bool
+pub fn agent_access_provider::ProviderInvocation::companion_read_authorized(&self, &str) -> bool
 pub fn agent_access_provider::ProviderInvocation::containment_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::ProviderInvocation::containment_collection_authorization(&self) -> core::result::Result<&agent_access_provider::ContainmentCollectionAuthorization, agent_access_provider::AuthorityMismatch>
 pub fn agent_access_provider::ProviderInvocation::context(&self) -> &agent_access_provider::AdmittedContext
@@ -5891,6 +5907,7 @@ struct agent_access_provider::UrlPatternPolicy: named fields, private fields, no
 struct agent_access_provider::ValidationContext: named fields, non-exhaustive
 struct agent_access_provider::host::AdmittedRequestParts: named fields
 struct agent_access_provider::host::ClientTransportSpec: named fields, private fields
+struct agent_access_provider::host::CompanionReads: tuple fields, private fields
 struct agent_access_provider::host::HookContext: named fields, private fields
 struct agent_access_provider::host::LocalScopeRequestParts: named fields
 struct agent_access_provider::host::ScopeRequestParts: named fields

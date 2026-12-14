@@ -15523,6 +15523,7 @@ impl Provider for TestJiraReadPresentationProvider {
             "fixVersions": null,
             "affectedVersions": null,
             "statusCategory": null,
+            "timeTracking": null,
             "customFields": [],
             "description": {
                 "type": "doc",
@@ -18798,7 +18799,8 @@ fn assert_jira_read_response_capability_matrix(
         &json!([
             {"ownerPath":"/result","field":"description","optional":true,"nullable":true,"optionalOwnerPrefixes":[],"nullableOwnerPrefixes":[]},
             {"ownerPath":"/result/customFields/*","field":"value","optional":false,"nullable":true,"optionalOwnerPrefixes":[],"nullableOwnerPrefixes":[],"ownerEquals":{"status":"supported","type":"adf"}},
-            {"ownerPath":"/result/commentPage/comments/*","field":"body","optional":true,"nullable":true,"optionalOwnerPrefixes":["/result/commentPage"],"nullableOwnerPrefixes":[]}
+            {"ownerPath":"/result/commentPage/comments/*","field":"body","optional":true,"nullable":true,"optionalOwnerPrefixes":["/result/commentPage"],"nullableOwnerPrefixes":[]},
+            {"ownerPath":"/result/worklogPage/worklogs/*","field":"comment","optional":false,"nullable":true,"optionalOwnerPrefixes":["/result/worklogPage"],"nullableOwnerPrefixes":[]}
         ])
     );
 }

@@ -319,9 +319,14 @@ async fn issue_moved_out_of_the_admitted_project_is_denied_before_any_upstream_c
         let mut invocation = InvocationBuilder::new("jira", action)
             .inputs(inputs)
             .resources(scopes)
-            .companion_reads_authorized(true)
             .credential(test_credential())
             .lookup_credential(test_lookup_credential());
+        if action == "issue.view" {
+            invocation = invocation.authorize_companion_read("comment.list");
+        }
+        if matches!(action, "issue.view" | "comment.list") {
+            invocation = invocation.authorize_companion_read("comment.view");
+        }
         if action == "attachment.add" {
             invocation = invocation.body_parts(vec![BrokerBodyPart::in_memory(
                 "file0".to_string(),

@@ -1,6 +1,7 @@
 //! Watcher operations pin the immutable issue ID and its authorized project
 //! during scope resolution. The lookup and execution credentials may differ.
 use super::*;
+use crate::issue_identity::{IssueCheckError, require_expected_id};
 
 pub(super) mod descriptor;
 #[cfg(test)]
@@ -131,83 +132,29 @@ pub(super) async fn resolve(
     credential: Option<&AtlassianCredential>,
 ) -> Result<ScopeResolution, ProviderError> {
     let inputs = parse(request.action(), request.inputs())?;
-    let credential = credential.ok_or_else(|| {
-        ProviderError::deny(
-            ReasonCode::CredentialNotProvisioned,
-            "lookup credential is not provisioned",
-        )
-    })?;
-    let metadata = provider
-        .backend
-        .issue_metadata(&inputs.locator.issue_key, credential)
-        .await
-        .map_err(jira_backend_error)?
-        .value;
-    let scopes = issue_scopes_from_metadata(&metadata)?;
-    if !valid_bounded_numeric_id(&metadata.id) {
-        return Err(ProviderError::error(
-            ReasonCode::UpstreamProtocolFailed,
-            "Jira issue response did not include a valid issue ID",
-        ));
-    }
-    Ok(ScopeResolution::resources(scopes).with_state(ProviderState::new(metadata)))
+    issue_identity::resolve_with_id_check(
+        provider,
+        &inputs.locator,
+        credential,
+        valid_bounded_numeric_id,
+    )
+    .await
 }
 
-pub(super) enum WatcherCheckError {
-    Changed,
-    Backend(JiraBackendError),
-}
-
-impl WatcherCheckError {
-    pub(super) fn into_provider_error(self) -> ProviderError {
-        match self {
-            Self::Changed => ProviderError::deny(
-                ReasonCode::ScopeUnresolved,
-                "Jira issue identity or project changed",
-            ),
-            Self::Backend(error) => jira_backend_error(error),
-        }
-    }
-}
-
-/// Reads only metadata with the selected credential. Nothing from a newly
-/// discovered issue or project is returned on a mismatch.
-pub(super) async fn confirm_execution_issue(
+async fn confirm_execution_issue(
     provider: &JiraProvider,
     lookup: &str,
     pinned: &JiraIssueMetadata,
     credential: &AtlassianCredential,
-) -> Result<JiraBackendResponse<JiraIssueMetadata>, WatcherCheckError> {
-    let response = provider
-        .backend
-        .issue_metadata(lookup, credential)
-        .await
-        .map_err(WatcherCheckError::Backend)?;
-    if &response.value != pinned {
-        let current = &response.value;
-        if !valid_bounded_numeric_id(&current.id)
-            || !is_issue_key(&current.key)
-            || issue_key_project(&current.key) != current.project
-        {
-            return Err(WatcherCheckError::Backend(JiraBackendError::Protocol(
-                "Invalid Jira issue identity".into(),
-            )));
-        }
-        return Err(WatcherCheckError::Changed);
-    }
-    Ok(response)
-}
-
-/// Compare the caller's expectation only after the execution credential
-/// confirms the issue, so an invisible issue cannot confirm an ID guess.
-fn require_expected_id(issue: &JiraIssueMetadata, inputs: &Value) -> Result<(), ProviderError> {
-    if inputs["expectedIssueId"]
-        .as_str()
-        .is_some_and(|expected| expected != issue.id)
-    {
-        return Err(WatcherCheckError::Changed.into_provider_error());
-    }
-    Ok(())
+) -> Result<JiraBackendResponse<JiraIssueMetadata>, IssueCheckError> {
+    issue_identity::confirm_with_id_check(
+        provider,
+        lookup,
+        pinned,
+        credential,
+        valid_bounded_numeric_id,
+    )
+    .await
 }
 
 pub(super) async fn invoke(
@@ -220,7 +167,7 @@ pub(super) async fn invoke(
     let lookup = provider.lookup_credential(request.admitted())?;
     let key_check = confirm_execution_issue(provider, &inputs.locator.issue_key, pinned, &lookup)
         .await
-        .map_err(WatcherCheckError::into_provider_error)?;
+        .map_err(IssueCheckError::into_provider_error)?;
     let credential = provider.execution_credential(request.admitted())?;
     match inputs.operation {
         Operation::Read {
@@ -230,7 +177,7 @@ pub(super) async fn invoke(
         } => {
             let mut issue = confirm_execution_issue(provider, &pinned.id, pinned, &credential)
                 .await
-                .map_err(WatcherCheckError::into_provider_error)?;
+                .map_err(IssueCheckError::into_provider_error)?;
             require_expected_id(&issue.value, request.inputs())?;
             issue.duration_ms = issue.duration_ms.saturating_add(key_check.duration_ms);
             read::invoke(

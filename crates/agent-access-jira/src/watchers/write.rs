@@ -7,7 +7,7 @@ const RESERVE: Duration = Duration::from_millis(250);
 const STAGE: &str = "watcher_update";
 
 enum Stop {
-    Check(WatcherCheckError),
+    Check(IssueCheckError),
     Write(JiraBackendError),
     Reserve,
 }
@@ -17,8 +17,8 @@ impl Stop {
         use JiraBackendError as E;
         match self {
             Self::Reserve => ("not_attempted", "deadline_reserve"),
-            Self::Check(WatcherCheckError::Changed) => ("not_attempted", "issue_changed"),
-            Self::Check(WatcherCheckError::Backend(error)) => (
+            Self::Check(IssueCheckError::Changed) => ("not_attempted", "issue_changed"),
+            Self::Check(IssueCheckError::Backend(error)) => (
                 "not_attempted",
                 match error {
                     E::Credential(error) if agent_access_atlassian::is_transfer_refusal(error) => {
@@ -243,14 +243,14 @@ impl BatchTime {
 
     async fn check<C>(
         &self,
-        check: impl Future<Output = Result<C, WatcherCheckError>>,
+        check: impl Future<Output = Result<C, IssueCheckError>>,
     ) -> Result<C, Stop> {
         self.run(check)
             .await
             .map_err(|expiry| match expiry {
                 Expiry::BeforeRequest | Expiry::Reserve => Stop::Reserve,
                 Expiry::RequestTimeout => {
-                    Stop::Check(WatcherCheckError::Backend(JiraBackendError::Timeout))
+                    Stop::Check(IssueCheckError::Backend(JiraBackendError::Timeout))
                 }
             })?
             .map_err(Stop::Check)

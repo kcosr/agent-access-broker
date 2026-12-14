@@ -77,7 +77,7 @@ fn one_body_config() -> JiraProviderConfig {
 }
 
 fn comment_invocation(action: &str, inputs: Value, universal_reach: bool) -> ProviderInvocation {
-    InvocationBuilder::new("jira", action)
+    let mut builder = InvocationBuilder::new("jira", action)
         .inputs(inputs)
         .resources(BTreeMap::from([(
             "project".to_string(),
@@ -85,9 +85,12 @@ fn comment_invocation(action: &str, inputs: Value, universal_reach: bool) -> Pro
         )]))
         .credential(test_credential())
         .lookup_credential(test_lookup_credential())
-        .companion_reads_authorized(true)
-        .universal_reach(universal_reach)
-        .build()
+        .authorize_companion_read("comment.view")
+        .universal_reach(universal_reach);
+    if action == "issue.view" {
+        builder = builder.authorize_companion_read("comment.list");
+    }
+    builder.build()
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! keys, moved issues and `issue.view`'s embedded links resolve through the
 //! gateway like any other read, with browser links on the site.
 use super::*;
+mod worklog_reads;
 use agent_access_atlassian::ATLASSIAN_OAUTH_AUDIENCE;
 use agent_access_provider::host::{HostPort, delegated_credential, port_failure};
 use agent_access_provider::test_support::{

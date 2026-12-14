@@ -523,7 +523,8 @@ impl ActionDescriptor {
     /// follows a companion's own declarations or selects another credential.
     ///
     /// A false proof does not deny the source operation: the provider must
-    /// require [`crate::AdmittedContext::companion_reads_authorized`] before
+    /// check [`crate::AdmittedContext::companion_read_authorized`] for each
+    /// direct read that the requested expansion needs before
     /// retrieving any optional companion content. The proof never widens
     /// resource scopes and does not authorize arbitrary nested invocations.
     pub fn companion_read(mut self, action: impl Into<String>) -> Self {

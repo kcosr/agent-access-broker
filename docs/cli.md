@@ -1244,7 +1244,7 @@ routes; typed commands only build the invoke input for you.
 
 The typed Jira family covers project listing and field discovery, issue view/create/update/search, parented child
 creation, parent assignment, custom-field writes, dependency links, issue comments and comment
-properties, issue attachments, and verification helpers. Issue locators accept
+properties, worklogs, issue attachments, and verification helpers. Issue locators accept
 issue keys and, where documented, tenant browser URLs. Provider-specific
 actions, required inputs, typed examples, generic `invoke` payloads, JSON
 `send` payloads, and lookup behavior are documented in
@@ -1303,8 +1303,8 @@ never trigger another format. Markdown can exceed an output cap even when the
 native source fits. For a read, make a separate explicit native-format request
 if appropriate; never replay a write to recover a response.
 
-Jira issue views and body-enabled comment lists format only comments already
-included under their ordinary companion permissions and pagination. Confluence
+Jira issue views and body-enabled lists format only comments and worklog
+notes included under their ordinary companion permissions and pagination. Confluence
 searches and attachment lists remain body-free. An empty configured page/comment
 source list removes the body field; blog and draft reads retain their documented
 storage support. For Markdown/text conversion, Confluence chooses available ADF
@@ -1385,7 +1385,7 @@ validation.
 
 ## Rich-content write formats
 
-- The six Jira rich-content mutations use exactly one of `--content STRING` or
+- When supplying Jira content, use exactly one of `--content STRING` or
   `--content-file PATH` plus the required `--content-format` value `adf`,
   `markdown`, or `plain_text`. The CLI parses `adf` as JSON and reads Markdown
   and plain text as literal UTF-8. It does not infer format from a filename,
@@ -1397,8 +1397,8 @@ validation.
   `3`), and `-` is treated as a literal path rather than stdin.
 - `issue.create`, `issue.child.create`, and `issue.update` map content to the
   Jira description; `comment.add`, `comment.reply`, and `comment.update` map it
-  to the Jira comment body. Description content is optional, while comment
-  content is required. `--content` and `--content-file` are mutually exclusive,
+  to the Jira comment body. `worklog.add` and `worklog.update` take optional
+  notes. Description content is optional, while issue comment content is required. `--content` and `--content-file` are mutually exclusive,
   and `--content-format` cannot be supplied without a source.
 - The twenty Confluence rich-content mutations use the same exactly-one source
   and explicit-format rules. Current page create/update accept
@@ -1855,6 +1855,42 @@ add `--include-bodies` to retrieve bodies in batches and continue with
 and ordering defaults. Optional list overrides use `--max-results` and
 `--order-by`. Included bodies require the existing comment-read permissions in
 the selected credential mode. See [comment reads](providers-jira.md#reading-comment-bodies).
+
+Every issue view returns nullable `timeTracking` totals and uses sensitive
+delivery even without entries. Run
+`agent-access jira issue view OPS-42 --include-worklogs --include-comments`
+for both first pages with notes. Each flag requires its own list and view
+grants in the issue view's credential mode. Omit either independently.
+
+Use `jira issue worklog list` for entry metadata. Add `--include-bodies` for
+notes, or use `view` for one entry. Supply `--issue-url` in place of the key
+for a tenant browser URL. `--started-after` and `--started-before` take Unix
+milliseconds. Pass the returned `nextStartAt` to `--start-at` with unchanged
+options and keep the issue ID fixed. See [worklogs](providers-jira.md#issue-worklogs).
+
+```bash
+agent-access jira issue worklog list OPS-42 --max-results 20 --include-bodies
+agent-access jira issue worklog view OPS-42 --expected-issue-id 10042 --worklog-id 351
+```
+
+Find candidate issues with
+`agent-access jira issue worklog search --project OPS --jql 'worklogDate >= startOfWeek()'`.
+Repeat `--project` to narrow scope and pass `--next-page-token` to continue.
+Use this command for worklog queries because ordinary issue search audits
+submitted queries. Check author and start on every entry before adding time.
+See [reporting across issues](providers-jira.md#reporting-time-across-issues).
+
+Writes use a personal connection. A new worklog uses the default issue-visible
+audience. Use `--adjust-estimate auto` to let Jira recalculate the remaining
+estimate. The default is `leave`. For each edit or deletion, read the current
+entry first and copy its `updated` into `--expected-updated`. The examples
+below are independent. See [write guards and recovery](providers-jira.md#logging-changing-and-deleting-time).
+
+```bash
+agent-access jira issue worklog add OPS-42 --started 2026-12-14T14:30:00Z --time-spent-seconds 1800 --content-format plain_text --content-file note.txt
+agent-access jira issue worklog update OPS-42 --worklog-id 351 --expected-updated 2026-12-14T15:10:00Z --time-spent-seconds 2400
+agent-access jira issue worklog delete OPS-42 --worklog-id 351 --expected-updated 2026-12-14T15:20:00Z
+```
 
 Watcher commands accept an issue key. Pass the discovered `issue.id` as
 `--expected-issue-id` to bind a later command to the same issue. Once the

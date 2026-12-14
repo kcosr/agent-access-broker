@@ -14,6 +14,7 @@ const CONTEXT_KEYS: &[&str] = &[
     "fixVersions",
     "affectedVersions",
     "statusCategory",
+    "timeTracking",
 ];
 
 fn view_baseline(issue: &JiraIssue) -> Value {
@@ -835,6 +836,9 @@ fn issue_context_source() -> Value {
         {"id":"30", "name":"Release one", "description":"private-release-description", "released":true}
     ]);
     source["fields"]["versions"] = json!([]);
+    source["fields"]["timetracking"] = json!({
+        "timeSpentSeconds": 1234567, "remainingEstimateSeconds": 0, "timeSpent": "private"
+    });
     source["fields"]["status"] = json!({
         "name":"Closed", "statusCategory":{"id":3,"key":"custom-done","name":"Complete","colorName":"private-color"}
     });
@@ -859,6 +863,10 @@ fn issue_context_source() -> Value {
 }
 
 fn assert_standard_context(result: &Value) {
+    assert_eq!(
+        result["timeTracking"],
+        json!({"originalEstimateSeconds":null,"remainingEstimateSeconds":0,"timeSpentSeconds":1234567})
+    );
     assert_eq!(result["resolution"], json!({"id":"1","name":"Resolved"}));
     assert_eq!(result["resolutionDate"], "2026-10-23T12:30:00.000+0530");
     assert_eq!(result["dueDate"], "2026-10-30");
@@ -943,6 +951,7 @@ async fn context_is_view_only_and_hierarchy_uses_the_same_fetch_and_gate_as_link
             "context summary",
             "Epic Link",
             "custom-done",
+            "1234567",
             "private",
         ] {
             assert!(!audit.to_string().contains(secret));
@@ -1005,6 +1014,34 @@ async fn eligible_parent_and_subtask_absence_have_explicit_output_and_audit_sema
         assert_eq!(rendered.get("subtasks"), expected_subtasks.as_ref());
         assert_eq!(api.received_requests().await.unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn malformed_totals_leave_issue_usable_and_log_only_a_fixed_status() {
+    let api = MockServer::start().await;
+    let mut source = source_issue(None);
+    source["fields"]["timetracking"] = json!({
+        "timeSpentSeconds":"private-sentinel","originalEstimateSeconds":987654321
+    });
+    mount_source_reads(&api, source, false).await;
+    let provider = JiraProvider::with_backend(
+        jira_config(),
+        ProviderLimits::default(),
+        Arc::new(http_backend(&api, ProviderLimits::default())),
+    );
+    let response = provider
+        .invoke_checked(view_invocation(false))
+        .await
+        .unwrap();
+    assert_eq!(response.result["summary"], "Source title");
+    assert_eq!(response.result.get("timeTracking"), Some(&Value::Null));
+    let audit = response.audit.unwrap();
+    assert_eq!(audit["timeTracking"], json!({"status":"malformed"}));
+    for value in [&response.result, &audit] {
+        assert!(!value.to_string().contains("private-sentinel"));
+        assert!(!value.to_string().contains("987654321"));
+    }
+    assert_eq!(api.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]

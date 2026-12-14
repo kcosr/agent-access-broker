@@ -617,9 +617,9 @@ schema variants expose it as `x-agent-access-documentation`. MCP action details
 return it while initial MCP tool definitions include only concise guidance.
 Native actions with optional companion reads advertise `companionReadActions`
 in capabilities, service detail and the catalog. OpenAPI and send-schema variants
-use `x-agent-access-companion-read-actions`. This static list names required
-same-scope reads; it does not assert that the caller has the same-mode authority
-needed for an optional inclusion. See [companion reads](provider-sdk.md#companion-reads).
+use `x-agent-access-companion-read-actions`. This static list names possible
+same-scope reads. Action documentation identifies which reads each inclusion
+requires. The host proves same-mode access to each read at invocation time. See [companion reads](provider-sdk.md#companion-reads).
 
 Jira JQL and Confluence CQL syntax, unsupported fields/operators/functions, and
 query complexity limits return `input_invalid`. Scope resolution and returned
@@ -668,6 +668,13 @@ Sensitive input metadata applies to provider actions and management routes:
   `x-agent-access-sensitive-output-pointers`, with pointers into the response
   envelope. These markers also cover private imported data; they are not
   limited to credentials or token issuance.
+
+Jira `issue.view` marks `/result/timeTracking` and `/result/worklogPage`
+sensitive even when a value is null or absent. Worklog list and view mark
+`/result/worklogs` and `/result/worklog` respectively. Candidate search
+(`worklog.search`) marks `/result/issues` sensitive. HTTP responses use
+`Cache-Control: no-store`. These markers also affect MCP metadata and saved
+file receipts. They do not redact data returned to authorized callers.
 
 Clients should use the current caller-filtered metadata to locate sensitive
 fields. Direct HTTP clients supply required secret values in the protected
@@ -2570,13 +2577,13 @@ those states; an empty valid body remains a present tagged value. Configured-out
 Confluence page/comment bodies are absent. Metadata-only lists and undeclared
 JSON fields are unchanged.
 
-Jira's eight declared body actions support Markdown, text and ADF. GitLab's 28
+Jira's ten declared body actions support Markdown, text and ADF. GitLab's 28
 support Markdown and text; Markdown preserves exact source bytes. Confluence's
 26 body action families support Markdown, text and the native source formats
 available for that action and configuration. See the provider guides for exact
-actions and field locations. Jira comment inclusion still requires the existing
-companion permissions and `includeComments`/`includeBodies` inputs; selecting a
-format does not fetch a body or follow pagination. Search snippets, property JSON,
+actions and field locations. Jira checks each requested page's companion
+permissions (`includeComments`, `includeWorklogs` or `includeBodies`). Format
+selection alone never fetches a body or follows pagination. Search snippets, property JSON,
 file contents and binary downloads do not become rich bodies by inference.
 
 For Confluence Markdown/text, valid available ADF takes precedence over storage.

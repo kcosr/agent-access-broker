@@ -192,22 +192,28 @@ allowed_visibility = [{ type = "role", value = "Developers" }]
     let jira_config: agent_access_jira::JiraProviderConfig =
         document["providers"]["jira"].clone().try_into().unwrap();
     let descriptor = agent_access_jira::jira_descriptor(&jira_config);
+    let credential = format!("file:{}", upstream.display());
+    let store = directory.secret_file("jira-user.json", json!({"credentials":[{
+        "principal":"agent-one", "type":"basic_api_token", "username_ref":credential, "token_ref":credential
+    }]}).to_string()).unwrap();
     document["credentials"] = toml::from_str(&format!(
         r#"
-[service.jira]
-type = "basic_api_token"
-username_ref = {credential}
-token_ref = {credential}
+[per_user.jira]
+type = "secret_store"
+provider = "local_file"
+path = {store}
 [lookup.jira]
 type = "basic_api_token"
 username_ref = {credential}
 token_ref = {credential}
 read_only = true
 "#,
-        credential = toml_string(format_args!("file:{}", upstream.display()))
+        store = toml_string(store.display()),
+        credential = toml_string(credential)
     ))
     .unwrap();
     document["policy"]["grants"][0]["service"] = toml::Value::from("jira");
+    document["policy"]["grants"][0]["credential_mode"] = toml::Value::from("per_user");
     document["policy"]["grants"][0]["actions"] = toml::Value::try_from(
         descriptor
             .actions
@@ -263,7 +269,13 @@ read_only = true
         download["documentation"]["downloadMediaTypes"]["deny"],
         json!(["application/x-msdownload"])
     );
-    let details = [longest, download];
+    let worklog = jira["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["action"] == "worklog.update")
+        .unwrap();
+    let details = [longest, download, worklog];
     for detail in details {
         assert_eq!(
             descriptor

@@ -91,16 +91,18 @@ impl Provider for FixtureConfig {
         )])))
     }
     async fn invoke(&self, request: ProviderInvocation) -> Result<ProviderResult, ProviderError> {
-        if request.inputs()["includeContent"].as_bool() == Some(true)
-            && !request.companion_reads_authorized()
-        {
+        let authorized = request.companion_read_authorized(BODY)
+            && (request.action() == LIST || request.companion_read_authorized(LIST));
+        if request.inputs()["includeContent"].as_bool() == Some(true) && !authorized {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "companion read authority required",
             ));
         }
         Ok(ProviderResult::new(json!({
-            "companionsAuthorized":request.companion_reads_authorized(),
+            "companionsAuthorized":authorized,
+            "list": request.companion_read_authorized(LIST),
+            "body": request.companion_read_authorized(BODY),
             "scopes":request.resource_scopes()?, "mode":request.credential_mode(),
         })))
     }
@@ -202,7 +204,7 @@ fn proof(
     projects: &[&str],
     mode: &str,
     token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
-) -> bool {
+) -> BTreeSet<String> {
     runtime.admitted_companion_reads(
         snapshot,
         &IdentityContext::anonymous(),
@@ -213,6 +215,9 @@ fn proof(
         token,
         mode,
     )
+}
+fn names<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
+    BTreeSet::from(names.map(str::to_owned))
 }
 fn token() -> ParsedAgentInvokeTokenCaveats<'static> {
     ParsedAgentInvokeTokenCaveats {
@@ -234,75 +239,71 @@ fn token() -> ParsedAgentInvokeTokenCaveats<'static> {
     }
 }
 #[tokio::test]
-async fn exact_resources_require_every_companion_without_expanding_source_authority() {
+async fn exact_resources_prove_each_companion_without_expanding_source_authority() {
     let runtime = runtime().await;
     let mut config = config();
     let snapshot = PolicySnapshot::from_config(&config, 1);
-    assert!(proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA", "BETA"],
-        "service",
-        None
-    ));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        "plain",
-        &["ALPHA"],
-        "service",
-        None
-    ));
-    assert!(!proof(&runtime, &snapshot, VIEW, &[], "service", None));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["invalid"],
-        "service",
-        None
-    ));
-    for actions in [&[VIEW, LIST][..], &[VIEW, BODY][..]] {
-        config.policy.grants[0].actions = actions.iter().map(|s| (*s).into()).collect();
-        assert!(!proof(
+    assert_eq!(
+        proof(
             &runtime,
-            &PolicySnapshot::from_config(&config, 2),
+            &snapshot,
             VIEW,
-            &["ALPHA"],
+            &["ALPHA", "BETA"],
             "service",
             None
-        ));
+        ),
+        names([LIST, BODY])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, "plain", &["ALPHA"], "service", None),
+        names([])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &[], "service", None),
+        names([])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["invalid"], "service", None),
+        names([])
+    );
+    for actions in [&[VIEW, LIST][..], &[VIEW, BODY][..]] {
+        config.policy.grants[0].actions = actions.iter().map(|s| (*s).into()).collect();
+        assert_eq!(
+            proof(
+                &runtime,
+                &PolicySnapshot::from_config(&config, 2),
+                VIEW,
+                &["ALPHA"],
+                "service",
+                None
+            ),
+            names([actions[1]])
+        );
     }
     config.policy.grants = vec![
         grant(&[VIEW, LIST], "service", 0, selection(&["all"], &[])),
         grant(&[BODY], "service", 0, selection(&[], &["except-beta"])),
     ];
     let snapshot = PolicySnapshot::from_config(&config, 3);
-    assert!(proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        None
-    ));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA", "BETA"],
-        "service",
-        None
-    ));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["BETA"],
-        "service",
-        None
-    ));
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["ALPHA"], "service", None),
+        names([LIST, BODY])
+    );
+    assert_eq!(
+        proof(
+            &runtime,
+            &snapshot,
+            VIEW,
+            &["ALPHA", "BETA"],
+            "service",
+            None
+        ),
+        names([LIST])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["BETA"], "service", None),
+        names([LIST])
+    );
 }
 #[tokio::test]
 async fn winning_mode_and_scope_precedence_never_fall_back() {
@@ -313,37 +314,41 @@ async fn winning_mode_and_scope_precedence_never_fall_back() {
         .grants
         .push(grant(&[BODY], "per_user", 10, selection(&["alpha"], &[])));
     let snapshot = PolicySnapshot::from_config(&config, 1);
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        None
-    ));
-    assert!(proof(&runtime, &snapshot, VIEW, &["BETA"], "service", None));
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["ALPHA"], "service", None),
+        names([LIST])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["BETA"], "service", None),
+        names([LIST, BODY])
+    );
     // A tied winning band with conflicting modes is not resolved by picking
     // the source mode from that band.
     config.policy.grants[1].priority = Some(0);
-    assert!(!proof(
-        &runtime,
-        &PolicySnapshot::from_config(&config, 2),
-        VIEW,
-        &["ALPHA"],
-        "service",
-        None
-    ));
-    // Every companion must agree, even if the supplied source mode matches
-    // the last companion's winner.
+    assert_eq!(
+        proof(
+            &runtime,
+            &PolicySnapshot::from_config(&config, 2),
+            VIEW,
+            &["ALPHA"],
+            "service",
+            None
+        ),
+        names([LIST])
+    );
+    // Only the last companion agrees with this source mode.
     config.policy.grants[1].priority = Some(10);
-    assert!(!proof(
-        &runtime,
-        &PolicySnapshot::from_config(&config, 3),
-        VIEW,
-        &["ALPHA"],
-        "per_user",
-        None
-    ));
+    assert_eq!(
+        proof(
+            &runtime,
+            &PolicySnapshot::from_config(&config, 3),
+            VIEW,
+            &["ALPHA"],
+            "per_user",
+            None
+        ),
+        names([BODY])
+    );
 }
 #[tokio::test]
 async fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
@@ -352,18 +357,21 @@ async fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
     let snapshot = PolicySnapshot::from_config(&config, 1);
     let mut ceiling = token();
     ceiling.read_only_access = true;
-    assert!(proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        Some(&ceiling)
-    ));
-    for actions in [
-        vec![VIEW.into()],
-        vec![VIEW.into(), LIST.into()],
-        vec![VIEW.into(), BODY.into()],
+    assert_eq!(
+        proof(
+            &runtime,
+            &snapshot,
+            VIEW,
+            &["ALPHA"],
+            "service",
+            Some(&ceiling)
+        ),
+        names([LIST, BODY])
+    );
+    for (actions, expected) in [
+        (vec![VIEW.into()], names([])),
+        (vec![VIEW.into(), LIST.into()], names([LIST])),
+        (vec![VIEW.into(), BODY.into()], names([BODY])),
     ] {
         let mut ceiling = token();
         ceiling
@@ -374,14 +382,17 @@ async fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
             .get_mut(SERVICE)
             .unwrap()
             .actions = actions;
-        assert!(!proof(
-            &runtime,
-            &snapshot,
-            VIEW,
-            &["ALPHA"],
-            "service",
-            Some(&ceiling)
-        ));
+        assert_eq!(
+            proof(
+                &runtime,
+                &snapshot,
+                VIEW,
+                &["ALPHA"],
+                "service",
+                Some(&ceiling)
+            ),
+            expected
+        );
     }
     let mut ceiling = token();
     ceiling
@@ -392,51 +403,103 @@ async fn caller_ceilings_and_snapshot_apply_to_every_direct_companion() {
         .get_mut(SERVICE)
         .unwrap()
         .resources = Some(selection(&["alpha"], &[]));
-    assert!(proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        Some(&ceiling)
-    ));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["BETA"],
-        "service",
-        Some(&ceiling)
-    ));
+    assert_eq!(
+        proof(
+            &runtime,
+            &snapshot,
+            VIEW,
+            &["ALPHA"],
+            "service",
+            Some(&ceiling)
+        ),
+        names([LIST, BODY])
+    );
+    assert_eq!(
+        proof(
+            &runtime,
+            &snapshot,
+            VIEW,
+            &["BETA"],
+            "service",
+            Some(&ceiling)
+        ),
+        names([])
+    );
     ceiling.caveats.allowed_execution_contexts =
         Some(vec![ExecutionContext::new("external").unwrap()]);
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        Some(&ceiling)
-    ));
+    assert_eq!(
+        proof(
+            &runtime,
+            &snapshot,
+            VIEW,
+            &["ALPHA"],
+            "service",
+            Some(&ceiling)
+        ),
+        names([])
+    );
     let mut narrowed = config;
     narrowed.policy.grants[0].actions = vec![VIEW.into(), LIST.into()];
-    assert!(!proof(
-        &runtime,
-        &PolicySnapshot::from_config(&narrowed, 2),
-        VIEW,
-        &["ALPHA"],
-        "service",
-        None
-    ));
-    assert!(proof(
-        &runtime,
-        &snapshot,
-        VIEW,
-        &["ALPHA"],
-        "service",
-        None
-    ));
+    assert_eq!(
+        proof(
+            &runtime,
+            &PolicySnapshot::from_config(&narrowed, 2),
+            VIEW,
+            &["ALPHA"],
+            "service",
+            None
+        ),
+        names([LIST])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, VIEW, &["ALPHA"], "service", None),
+        names([LIST, BODY])
+    );
 }
+#[tokio::test]
+async fn direct_proofs_survive_an_unavailable_or_denied_sibling_in_either_order() {
+    let runtime = runtime().await;
+    let mut config = config();
+    config
+        .policy
+        .grants
+        .push(grant(&[BODY], "per_user", 10, selection(&["alpha"], &[])));
+    let snapshot = PolicySnapshot::from_config(&config, 1);
+    let mut source = runtime.action_descriptor(SERVICE, VIEW).unwrap().clone();
+    source.companion_read_actions.insert(0, "missing".into());
+    let mut ceiling = token();
+    ceiling
+        .caveats
+        .service_restrictions
+        .as_mut()
+        .unwrap()
+        .get_mut(SERVICE)
+        .unwrap()
+        .actions = vec![VIEW.into(), BODY.into()];
+    for _ in 0..2 {
+        let admitted = |project: &str, token| {
+            runtime.admitted_companion_reads(
+                &snapshot,
+                &IdentityContext::anonymous(),
+                &context(),
+                SERVICE,
+                &source,
+                &scopes(&[project]),
+                token,
+                "service",
+            )
+        };
+        assert_eq!(admitted("BETA", None), names([LIST, BODY]));
+        assert_eq!(admitted("ALPHA", None), BTreeSet::from([LIST.to_owned()]));
+        assert_eq!(
+            admitted("BETA", Some(&ceiling)),
+            BTreeSet::from([BODY.to_owned()])
+        );
+        assert!(admitted("ALPHA", Some(&ceiling)).is_empty());
+        source.companion_read_actions.reverse();
+    }
+}
+
 #[tokio::test]
 async fn proofs_follow_only_the_declared_direct_set() {
     let runtime = runtime().await;
@@ -445,24 +508,23 @@ async fn proofs_follow_only_the_declared_direct_set() {
     let snapshot = PolicySnapshot::from_config(&config, 1);
     let mut source = runtime.action_descriptor(SERVICE, VIEW).unwrap().clone();
     source.companion_read_actions = vec![LIST.into()];
-    assert!(runtime.admitted_companion_reads(
-        &snapshot,
-        &IdentityContext::anonymous(),
-        &context(),
-        SERVICE,
-        &source,
-        &scopes(&["ALPHA"]),
-        None,
-        "service"
-    ));
-    assert!(!proof(
-        &runtime,
-        &snapshot,
-        LIST,
-        &["ALPHA"],
-        "service",
-        None
-    ));
+    assert_eq!(
+        runtime.admitted_companion_reads(
+            &snapshot,
+            &IdentityContext::anonymous(),
+            &context(),
+            SERVICE,
+            &source,
+            &scopes(&["ALPHA"]),
+            None,
+            "service"
+        ),
+        BTreeSet::from([LIST.to_owned()])
+    );
+    assert_eq!(
+        proof(&runtime, &snapshot, LIST, &["ALPHA"], "service", None),
+        names([])
+    );
 }
 #[tokio::test]
 async fn real_admission_proves_optional_reads_and_preserves_plain_access() {
@@ -500,6 +562,8 @@ async fn real_admission_proves_optional_reads_and_preserves_plain_access() {
                 assert_eq!(response.status, 200);
                 let envelope = serde_json::to_value(response.envelope).unwrap();
                 assert_eq!(envelope["result"]["companionsAuthorized"], allow_bodies);
+                assert_eq!(envelope["result"]["list"], action == VIEW);
+                assert_eq!(envelope["result"]["body"], allow_bodies);
                 assert_eq!(envelope["result"]["scopes"], json!({"project":["ALPHA"]}));
                 assert_eq!(envelope["resourceScopes"], json!({"project":["ALPHA"]}));
             }

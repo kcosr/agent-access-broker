@@ -14,11 +14,27 @@ pub struct JiraIssueViewContext {
     pub fix_versions: Option<Vec<JiraIssueViewNamedValue>>,
     pub affected_versions: Option<Vec<JiraIssueViewNamedValue>>,
     pub status_category: Option<JiraIssueViewStatusCategory>,
+    pub time_tracking: JiraIssueTimeTracking,
     /// A missing parent becomes JSON null only for universally authorized views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<JiraIssueViewReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtasks: Option<Vec<JiraIssueViewReference>>,
+}
+
+/// Jira's issue totals can include worklogs hidden from the reader. Missing and
+/// malformed aggregates both serialize as null, but only the latter is audited.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum JiraIssueTimeTracking {
+    #[default]
+    Absent,
+    Malformed,
+    Totals {
+        original_estimate_seconds: Option<u64>,
+        remaining_estimate_seconds: Option<u64>,
+        time_spent_seconds: Option<u64>,
+    },
 }
 
 /// A resolution, component, or version with all other upstream metadata removed.
@@ -64,6 +80,9 @@ pub(super) fn issue_view_context_from_value(
             status.and_then(|status| status.get("statusCategory")),
             status_category,
         )?,
+        time_tracking: nullable(fields.get("timetracking"), time_tracking)
+            .map(Option::unwrap_or_default)
+            .unwrap_or(JiraIssueTimeTracking::Malformed),
         parent: None,
         subtasks: None,
     };
@@ -94,6 +113,23 @@ fn string_value(value: &Value) -> Result<String, JiraBackendError> {
         .as_str()
         .map(str::to_owned)
         .ok_or_else(invalid_context)
+}
+
+fn time_tracking(value: &Value) -> Result<JiraIssueTimeTracking, JiraBackendError> {
+    let totals = object(value)?;
+    let seconds = |key: &str| {
+        nullable(totals.get(key), |value| {
+            value
+                .as_i64()
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .ok_or_else(invalid_context)
+        })
+    };
+    Ok(JiraIssueTimeTracking::Totals {
+        original_estimate_seconds: seconds("originalEstimateSeconds")?,
+        remaining_estimate_seconds: seconds("remainingEstimateSeconds")?,
+        time_spent_seconds: seconds("timeSpentSeconds")?,
+    })
 }
 
 fn required_string(object: &Map<String, Value>, key: &str) -> Result<String, JiraBackendError> {
@@ -206,6 +242,7 @@ mod tests {
                 "fixVersions": [{"id": "12", "name": "Release"}, {"id": "12", "name": "Release"}],
                 "affectedVersions": [{"id": "12", "name": "Release"}],
                 "statusCategory": {"id": 0, "key": "custom-key", "name": "Category"},
+                "timeTracking": null,
             })
         );
     }
@@ -217,7 +254,7 @@ mod tests {
             json!({
                 "resolution": null, "resolutiondate": null, "duedate": null,
                 "components": null, "fixVersions": null, "versions": null,
-                "status": null, "parent": null,
+                "status": null, "parent": null, "timetracking": null,
             }),
             true,
         );
@@ -228,7 +265,7 @@ mod tests {
             json!({
                 "resolution": null, "resolutionDate": null, "dueDate": null,
                 "components": null, "fixVersions": null, "affectedVersions": null,
-                "statusCategory": null,
+                "statusCategory": null, "timeTracking": null,
             })
         );
         assert_eq!(project(json!({"status": {}}), true), absent);
@@ -245,6 +282,46 @@ mod tests {
         assert_eq!(empty.affected_versions, Some(vec![]));
         assert_eq!(empty.subtasks, Some(vec![]));
         assert!(empty.parent.is_none());
+    }
+
+    #[test]
+    fn time_tracking_projects_only_issue_seconds_and_preserves_unknowns() {
+        let fields = json!({
+            "timetracking": {
+                "originalEstimateSeconds": i64::MAX,
+                "remainingEstimateSeconds": null,
+                "timeSpentSeconds": 0,
+                "originalEstimate": "private",
+            },
+            "timespent": 10, "aggregatetimespent": 20, "worklog": {"private": true}
+        });
+        assert_eq!(
+            json!(project(fields, false).time_tracking),
+            json!({"originalEstimateSeconds": i64::MAX, "remainingEstimateSeconds": null, "timeSpentSeconds": 0})
+        );
+        assert_eq!(
+            json!(project(json!({"timetracking": {}}), true).time_tracking),
+            json!({"originalEstimateSeconds": null, "remainingEstimateSeconds": null, "timeSpentSeconds": null})
+        );
+    }
+
+    #[test]
+    fn malformed_time_tracking_withholds_only_the_whole_aggregate() {
+        for value in [
+            json!(false),
+            json!([]),
+            json!("private"),
+            json!({"originalEstimateSeconds": -1}),
+            json!({"remainingEstimateSeconds": u64::MAX}),
+            json!({"timeSpentSeconds": 1.5}),
+            json!({"timeSpentSeconds": 1.0}),
+            json!({"timeSpentSeconds": "0", "originalEstimateSeconds": 10}),
+        ] {
+            let context = project(json!({"timetracking": value, "components":[]}), true);
+            assert_eq!(context.components, Some(vec![]));
+            assert_eq!(context.time_tracking, JiraIssueTimeTracking::Malformed);
+            assert_eq!(json!(context.time_tracking), Value::Null);
+        }
     }
 
     #[test]

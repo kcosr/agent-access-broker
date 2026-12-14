@@ -51,6 +51,8 @@ fn descriptors_cover_exact_body_actions_and_concrete_formats() {
             "comment.reply",
             "comment.update",
             "comment.list",
+            "worklog.list",
+            "worklog.view",
         ])
     );
     for action in descriptor
@@ -81,6 +83,7 @@ fn descriptors_cover_exact_body_actions_and_concrete_formats() {
     assert_eq!(fields[1].field, "value");
     assert_eq!(fields[1].owner_equals.as_ref().unwrap()["type"], "adf");
     assert_eq!(fields[2].optional_owner_prefixes, ["/result/commentPage"]);
+    assert_eq!(fields[3].optional_owner_prefixes, ["/result/worklogPage"]);
 }
 
 #[test]
@@ -97,7 +100,12 @@ fn selection_replaces_only_declared_bodies_in_compound_issue_results() {
         "commentPage":{"comments":[
             {"commentId":"1","body":adf("comment body")},
             {"commentId":"2","parentCommentId":"1","body":adf("")}
-        ],"nextStartAt":2,"total":null,"isLast":null,"limitedBy":"body_bytes"}
+        ],"nextStartAt":2,"total":null,"isLast":null,"limitedBy":"body_bytes"},
+        "worklogPage":{"worklogs":[
+            {"id":"4","comment":adf("worklog note")},
+            {"id":"5","comment":null}
+        ]},
+        "timeTracking":{"originalEstimateSeconds":null,"remainingEstimateSeconds":42,"timeSpentSeconds":0}
     });
     for format in FORMATS {
         let mut result = source.clone();
@@ -107,6 +115,7 @@ fn selection_replaces_only_declared_bodies_in_compound_issue_results() {
             "/customFields/0/value",
             "/commentPage/comments/0/body",
             "/commentPage/comments/1/body",
+            "/worklogPage/worklogs/0/comment",
         ] {
             let native = source.pointer(pointer).unwrap();
             let selected = result.pointer(pointer).unwrap();
@@ -181,11 +190,12 @@ fn comments_and_mutation_readbacks_keep_null_missing_and_empty_distinct() {
 }
 
 #[test]
-fn absent_issue_comment_page_is_allowed_but_present_structure_is_validated() {
+fn absent_issue_pages_are_allowed_but_present_structure_is_validated() {
     for format in FORMATS {
         let mut result = json!({"description":null,"customFields":[]});
         select("issue.view", &mut result, *format, 4096, 65536).unwrap();
         assert!(result.get("commentPage").is_none());
+        assert!(result.get("worklogPage").is_none());
         for page in [
             Value::Null,
             json!({}),
@@ -193,6 +203,21 @@ fn absent_issue_comment_page_is_allowed_but_present_structure_is_validated() {
             json!({"comments":[null]}),
         ] {
             let mut invalid = json!({"description":null,"customFields":[],"commentPage":page});
+            assert_eq!(
+                select("issue.view", &mut invalid, *format, 4096, 65536)
+                    .unwrap_err()
+                    .reason_code(),
+                ReasonCode::UpstreamProtocolFailed
+            );
+        }
+        for page in [
+            Value::Null,
+            json!({}),
+            json!({"worklogs":null}),
+            json!({"worklogs":[null]}),
+            json!({"worklogs":[{"id":"4"}]}),
+        ] {
+            let mut invalid = json!({"description":null,"customFields":[],"worklogPage":page});
             assert_eq!(
                 select("issue.view", &mut invalid, *format, 4096, 65536)
                     .unwrap_err()
@@ -271,19 +296,25 @@ fn compound_bodies_share_the_request_complexity_budget() {
             32 * 1024 * 1024,
         )
         .unwrap();
-        let mut compound = json!({"description":large,"customFields":[{"status":"supported","type":"adf","value":large}],"commentPage":{"comments":[{"body":large}]}});
-        assert_eq!(
-            select(
-                "issue.view",
-                &mut compound,
-                *format,
-                4 * 1024 * 1024,
-                32 * 1024 * 1024
-            )
-            .unwrap_err()
-            .reason_code(),
-            ReasonCode::UpstreamProtocolFailed
-        );
+        for (name, page) in [
+            ("commentPage", json!({"comments":[{"body":large}]})),
+            ("worklogPage", json!({"worklogs":[{"comment":large}]})),
+        ] {
+            let mut compound = json!({"description":large,"customFields":[{"status":"supported","type":"adf","value":large}]});
+            compound[name] = page;
+            assert_eq!(
+                select(
+                    "issue.view",
+                    &mut compound,
+                    *format,
+                    4 * 1024 * 1024,
+                    32 * 1024 * 1024
+                )
+                .unwrap_err()
+                .reason_code(),
+                ReasonCode::UpstreamProtocolFailed
+            );
+        }
     }
 }
 

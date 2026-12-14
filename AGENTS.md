@@ -193,7 +193,9 @@ actions and exposes typed wrappers for supported services.
   properties are absent; an eligible missing/null parent becomes null, meaning
   no parent was returned. Subtasks do not enumerate all epic children.
 - Optional companion reads use a flat native action declaration and a host-issued
-  same-mode proof under the admitted snapshot and every ordinary caller ceiling.
+  same-mode proof per direct action under the admitted snapshot and every
+  ordinary caller ceiling. Check all proofs for the requested inclusions
+  independently. Never require grants for unrelated optional reads.
   Never evaluate policy inside a provider, recurse through companion declarations,
   fall back to lower grants, or widen the source scopes. A false proof leaves the
   primary action usable; gate only the optional body read. Jira issue comments
@@ -201,6 +203,19 @@ actions and exposes typed wrappers for supported services.
   `comment.view`. Metadata listing stays independently usable. Keep comment
   pages bounded, preserve full bodies and reply parent IDs, and report exact
   continuation after any whole-comment byte-budget cut.
+- Use Jira's dedicated worklog endpoints with confirmed numeric issue IDs.
+  Keep list metadata and notes independently grantable. Validate every entry
+  against the issue, including any rows withheld by the body budget. Do not
+  record note text, users, times, durations or restrictions in diagnostics.
+  Every Jira issue view marks time tracking sensitive, even when null. Use
+  Jira totals only. Withhold malformed aggregates and audit a fixed status.
+  Worklog expansion pins identity, fetches requested collections by ID and
+  rechecks the issue after the final page. Keep detail in action documentation
+  because the inlined issue schema has only 47 bytes left under 8,192.
+  Keep writes personal. Preserve observed visibility on update, check the
+  issue again before sending and retain the mutation stage through timeouts.
+  Restrict worklog JQL to `worklog.search` with its own permission, project
+  projection and value-free audit. Never log operands or their hashes.
 - Backend invocation context comes from the host-authorized execution context,
   never a tool input. Seal resumable provider cursors with the SDK continuation
   envelope, bound to that context and current principal/resource/query settings
@@ -1543,10 +1558,12 @@ stdio MCP subprocess; keep those file, receipt and transport boundaries covered.
   `create_fields.rs` project-and-type metadata discovery and typed create with
   standard and approved custom fields,
   `transitions.rs` issue-specific discovery and single workflow transitions,
-  `watchers.rs` issue identity pinning and execution-credential checks,
+  `issue_identity.rs` issue identity pinning and execution-credential checks,
+  `worklogs.rs` dedicated worklog operations and `worklogs/projection.rs`
+  bounded worklog pages, timestamps and note projection,
   `watchers/{descriptor,read,write,backend}.rs` watcher grants, discovery,
   per-write project rechecks, ordered batch receipts and Jira HTTP transport,
-  `issue_view_context.rs` standard context and guarded hierarchy projection,
+  `issue_view_context.rs` standard context, time totals and guarded hierarchy projection,
   `jql.rs` search and JQL parser, `config.rs`, `present.rs`). Detailed context,
   embedded hierarchy and general custom-field projection belong only to `JiraIssueView`; search
   and mutation readbacks keep their own shapes. Hierarchy shares the existing

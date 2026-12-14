@@ -315,7 +315,7 @@ its builder methods:
 | `.listing_of(resource_type)` | Explicit live enumeration of the action's scoped resource type; advertises `listingOf` for discovery. |
 | `.raw_download()`, `.multipart_upload(plan)` | Streamed response bodies, or admitted file uploads. |
 | `.resource_attributes()` | That dispatch needs the private attributes of the one admitted exact resource. |
-| `.sensitive_output(pointer)` | A JSON pointer into `/result` whose value is a deliberate secret. The host sends such responses with `Cache-Control: no-store`. |
+| `.sensitive_output(pointer)` | A JSON pointer into `/result` whose value requires confidential handling, including credentials and private time records. The host sends such responses with `Cache-Control: no-store`. |
 | `.audit_input(input, label)` | A top-level input whose supplied value the host records, under `label`, in the action's audit records. See [audit inputs](#audit-inputs). |
 | `.requires_stable_signing_key()` | That the action issues durable handles, so the Broker must hold a stable key. |
 | `.result_schemas(schemas)` | The JSON Schemas of its success and failure `result` payloads; see [result schemas](#result-schemas). |
@@ -879,7 +879,7 @@ only view of the operation:
 | `credential_mode()` | `CredentialMode::Service` or `CredentialMode::PerUser`. |
 | `authority()`, `resource_scopes()`, `search_authorization()` | The exact admitted authority. |
 | `universal_reach()` | Whether an opted-in read has universal same-mode resource coverage for disclosing metadata already carried in the same upstream response. |
-| `companion_reads_authorized()` | Whether every declared direct companion read is authorized for the admitted resources in the selected credential mode. |
+| `companion_read_authorized(action)` | Whether the named direct companion read is authorized for the admitted resources in the selected credential mode. |
 | `inputs()` | The caller's inputs as supplied; the host does not validate them against the action's schema. |
 | `execution()`, `lookup_access()` | The selected execution material and any [lookup access](#lookup-access). |
 | `body_parts()`, `resource_attributes()`, `state()` | Staged body parts, the admitted resource's private attributes and provider state. |
@@ -1043,17 +1043,20 @@ resource restrictions. Each companion's ordinary winning grant must select the
 primary action's credential mode; a lower-priority grant in that mode does not
 satisfy the proof. This check does not acquire credentials or call an upstream.
 
-The immutable `companion_reads_authorized()` accessor is available on
+The immutable `companion_read_authorized(action)` accessor is available on
 `AdmittedContext`, `AdmittedRequest` and `ProviderInvocation`. It defaults to
-`false` without an explicit declaration and host proof. A false proof does not
-deny the ordinary source operation. The provider must check it before fetching
-or releasing the optional companion content and reject a requested expansion
-when the proof is false. Preliminary host scope-resolution reads may already
+`false` without an explicit declaration and host proof for that exact action
+name. Before fetching any optional content, check every direct read needed for
+the requested inclusions. Reject the request if any required proof is missing.
+Other unproved companions leave the base operation and unrelated inclusions
+usable. Preliminary host scope-resolution reads may already
 have occurred. Reuse the primary execution credential and exact admitted source
 resources; the proof does not authorize another resource or credential mode.
 
 Jira `issue.view` declares `comment.list` and `comment.view` to guard
-`includeComments`; `comment.list` declares `comment.view` to guard `includeBodies`.
+`includeComments` and independently declares `worklog.list` and `worklog.view`
+to guard `includeWorklogs`. Each list declares its respective view action
+to guard `includeBodies`.
 Omitted or false flags preserve ordinary issue and metadata-only reads without
 requiring the companions. All pages are independently authorized; matching modes
 within one admission do not make later pages a visibility or policy snapshot.
@@ -1066,9 +1069,11 @@ proof or change the dependencies. Providers should document which optional
 input requires the companions. Do not shape input properties per caller.
 
 Host constructors supply
-`host::AdmittedRequestParts.companion_reads_authorized`; set it only after the
-proof above. Provider fixtures use the test-support-only
-`InvocationBuilder::companion_reads_authorized(bool)`, whose default is `false`.
+`host::AdmittedRequestParts.authorized_companion_reads`. Convert the
+`BTreeSet<String>` of proved direct reads to `host::CompanionReads` with
+`.into()` or use the empty default when none have been proved. Provider
+fixtures use `InvocationBuilder::authorize_companion_read(name)` once per
+simulated proof. The builder initially authorizes no companion reads.
 Actual authorization needs host-level coverage as well.
 
 ### Static credentials
@@ -2386,7 +2391,7 @@ production runtime behavior:
 point: a namespace-capable resource type with an action-input projection and
 configured roots, typed configuration, a managed credential profile, JSON,
 raw-download and multipart-upload actions (the upload token-only), a declared
-companion read guarded by `companion_reads_authorized()`, required and optional
+companion read guarded by `companion_read_authorized(action)`, required and optional
 (`OptionalField`) embedded bodies with concrete output selection, and an endpoint
 type whose private key a single-attempt action consumes. It depends only on
 the SDK. Its unit tests show how to drive each

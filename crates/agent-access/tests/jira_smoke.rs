@@ -29,6 +29,8 @@ mod transitions;
 mod update_fields;
 #[path = "jira_smoke/watchers.rs"]
 mod watchers;
+#[path = "jira_smoke/worklogs.rs"]
+mod worklogs;
 use agent_access_broker_host::test_support::{
     FixtureDir, IsolatedBroker, ProviderFixture, RunningBroker,
 };

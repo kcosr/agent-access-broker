@@ -615,6 +615,31 @@ credential_mode = "service"
 # execution_contexts = ["external"]
 # credential_mode = "per_user"
 #
+# Time records are sensitive. Grant worklog.list alone for metadata, or add
+# worklog.view in the same mode to include notes and read individual entries.
+#
+# [[policy.grants]]
+# subjects = ["user:alice@example.com"]
+# service = "jira"
+# actions = ["worklog.list", "worklog.view"]
+# resources = { resource_ids = ["jira-ops"] }
+# execution_contexts = ["external"]
+# credential_mode = "per_user"
+#
+# To find candidate issues, grant worklog.search separately. Even without
+# list or view, matching issues can reveal details of the account's worklogs.
+#
+# Grant writes only to personal connections. Jira's edit/delete all permissions
+# can affect other authors. Withhold worklog.delete unless deletion is intended.
+#
+# [[policy.grants]]
+# subjects = ["user:alice@example.com"]
+# service = "jira"
+# actions = ["worklog.add", "worklog.update"]
+# resources = { resource_ids = ["jira-ops"] }
+# execution_contexts = ["external"]
+# credential_mode = "per_user"
+#
 # Example: find and add watchers for OPS. For removal, grant issue.watcher.remove
 # and optionally issue.watcher.list to discover visible accounts. Each action
 # can be granted independently; callers with account IDs only need the write.

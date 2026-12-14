@@ -11,6 +11,7 @@ mod create_fields;
 mod create_fields_backend_tests;
 mod custom_fields;
 mod documentation;
+mod issue_identity;
 mod issue_view_context;
 mod jql;
 #[cfg(test)]
@@ -28,12 +29,15 @@ mod transitions;
 mod update_fields;
 mod validation;
 mod watchers;
+mod worklog_search;
+mod worklog_writes;
+mod worklogs;
 
 pub use backend::*;
 pub use config::*;
 pub use create_fields::JiraIssueCreateWithFieldsRequest;
 pub use issue_view_context::{
-    JiraIssueViewContext, JiraIssueViewNamedValue, JiraIssueViewReference,
+    JiraIssueTimeTracking, JiraIssueViewContext, JiraIssueViewNamedValue, JiraIssueViewReference,
     JiraIssueViewStatusCategory,
 };
 use jql::*;
@@ -259,13 +263,14 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .audit_input("project", "Project"),
         jira_read_action(
             "issue.view",
-            "View Jira issue context, ADF description, custom fields and eligible embedded references",
+            "View Jira issue context, time totals, custom fields and optional comments and worklogs",
             json!({
                 "type": "object",
                 "properties": {
                     "issue": { "type": "string", "description": "Issue key. Give exactly one of issue or url." },
                     "url": { "type": "string", "description": "Issue web URL. Give exactly one of issue or url." },
-                    "includeComments": { "type": "boolean", "default": false, "description": "Include a chronological page of comment bodies when comment reads are authorized." }
+                    "includeComments": { "type": "boolean", "default": false, "description": "Include a chronological page of comment bodies when comment reads are authorized." },
+                    "includeWorklogs": { "type": "boolean", "default": false, "description": "Include the first page of worklogs with notes. Requires worklog.list and worklog.view in the same credential mode." }
                 },
                 "additionalProperties": false
             }),
@@ -274,6 +279,10 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .reports_universal_reach()
         .companion_read("comment.list")
         .companion_read("comment.view")
+        .companion_read(worklogs::LIST)
+        .companion_read(worklogs::VIEW)
+        .sensitive_output("/result/worklogPage")
+        .sensitive_output("/result/timeTracking")
         .documentation(json!({
             "comments": "includeComments defaults to false. True adds commentPage: one default-size oldest-first page of full comments and replies, fetched through the dedicated comments endpoint. Requires comment.list and comment.view authority on the issue project in the same winning credential mode. Follow commentPage.nextStartAt with comment.list includeBodies=true. Comments share issue rich-content limits; no individual-comment fetches or automatic page draining occur.",
             "context": "Always includes nullable resolution, resolutionDate, dueDate, components, fixVersions, affectedVersions and statusCategory. Resolution, components and versions contain string id and nullable name; statusCategory contains a nonnegative integer id, string key and nullable name. Date strings retain Jira's representation. Missing and null values both become null, including fields hidden or not returned by Jira; null is not proof that a value is unset. Explicit empty collections remain [], and array order and duplicates are preserved. Only these allowlisted properties are disclosed; malformed supplied shapes fail the request. This context is exclusive to issue.view, not search or mutation readbacks.",
@@ -285,7 +294,8 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         }))
         .audit_input("issue", "Issue")
         .audit_input("url", "URL")
-        .audit_input("includeComments", "Include comments"),
+        .audit_input("includeComments", "Include comments")
+        .audit_input("includeWorklogs", "Include worklogs"),
         create_fields::create_descriptor(config),
         jira_action(
             "issue.child.create",
@@ -395,6 +405,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .documentation(jql_documentation())
         .audit_input("query", "Query")
         .audit_input("projects", "Projects"),
+        worklog_search::descriptor(),
         jira_read_action(
             "comment.list",
             "List Jira comment metadata or an authorized page of full comment bodies",
@@ -736,6 +747,8 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
     actions.push(create_fields::list_descriptor());
     actions.extend(transitions::descriptors());
     actions.extend(watchers::descriptor::descriptors());
+    actions.extend(worklogs::descriptors());
+    actions.extend(worklog_writes::descriptors());
     if !config
         .content
         .comment_formats
@@ -833,8 +846,12 @@ impl JiraProvider {
                 scopes.insert("project".to_string(), vec![inputs.project]);
                 Ok(scopes)
             }
-            "search" => {
-                let inputs = parse_search_inputs(inputs)?;
+            "search" | worklog_search::ACTION => {
+                let inputs = if action == worklog_search::ACTION {
+                    worklog_search::parse_inputs(inputs)?
+                } else {
+                    parse_search_inputs(inputs)?
+                };
                 let requested = requested_projects(&inputs)?;
                 let mut scopes = ResourceScopes::new();
                 scopes.insert("project".to_string(), requested.into_iter().collect());
@@ -919,6 +936,7 @@ impl JiraProvider {
             | "issue_type.list"
             | "issue.create"
             | "search"
+            | worklog_search::ACTION
             | create_fields::LIST => self.local_scopes(action, inputs),
             _ => Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
@@ -935,6 +953,19 @@ impl Provider for JiraProvider {
         request: ScopeRequest<'_>,
     ) -> Result<ScopeResolution, ProviderError> {
         let lookup_credential = self.optional_lookup_credential(request.lookup_access())?;
+        if matches!(request.action(), worklogs::LIST | worklogs::VIEW) {
+            let inputs = worklogs::parse(request.action(), request.inputs(), &self.config)?;
+            return issue_identity::resolve(self, &inputs.locator, lookup_credential.as_ref())
+                .await;
+        }
+        if request.action() == "issue.view" && request.inputs()["includeWorklogs"] == true {
+            let inputs = parse_issue_view_inputs(request.inputs(), &self.config)?;
+            return issue_identity::resolve(self, &inputs.locator, lookup_credential.as_ref())
+                .await;
+        }
+        if worklog_writes::is_write(request.action()) {
+            return worklog_writes::resolve(self, &request, lookup_credential.as_ref()).await;
+        }
         if watchers::is_watcher_action(request.action()) {
             return watchers::resolve(self, &request, lookup_credential.as_ref()).await;
         }
@@ -1005,10 +1036,18 @@ impl Provider for JiraProvider {
             "issue.update" => self.invoke_issue_update(request).await,
             "issue.transition.list" => self.invoke_transition_list(request).await,
             "issue.transition.apply" => self.invoke_transition_apply(request).await,
+            worklogs::LIST | worklogs::VIEW => worklogs::invoke(self, request).await,
+            action if worklog_writes::is_write(action) => {
+                worklog_writes::invoke(self, request).await
+            }
             action if watchers::is_watcher_action(action) => watchers::invoke(self, request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
             "issue.dependency.add" => self.invoke_issue_dependency_add(request).await,
-            "search" => self.invoke_search(request).await,
+            "search" => self.invoke_search(request, JiraSearchKind::Issues).await,
+            worklog_search::ACTION => {
+                self.invoke_search(request, JiraSearchKind::WorklogCandidates)
+                    .await
+            }
             "comment.list" => self.invoke_comment_list(request).await,
             "comment.view" => self.invoke_comment_view(request).await,
             "comment.add" => self.invoke_comment_add(request).await,
@@ -1101,18 +1140,46 @@ impl JiraProvider {
         &self,
         request: ProviderInvocation,
     ) -> Result<ProviderResult, ProviderError> {
-        let (locator, include_comments) = parse_issue_view_inputs(request.inputs(), &self.config)?;
-        if include_comments && !request.companion_reads_authorized() {
+        let IssueViewInputs {
+            locator,
+            include_comments,
+            include_worklogs,
+        } = parse_issue_view_inputs(request.inputs(), &self.config)?;
+        if include_comments
+            && !(request.companion_read_authorized("comment.list")
+                && request.companion_read_authorized("comment.view"))
+        {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Including Jira comments requires comment.list and comment.view in the same credential mode",
             ));
         }
+        if include_worklogs
+            && !(request.companion_read_authorized(worklogs::LIST)
+                && request.companion_read_authorized(worklogs::VIEW))
+        {
+            return Err(ProviderError::deny(
+                ReasonCode::ServiceActionDenied,
+                "Including Jira worklogs requires worklog.list and worklog.view in the same credential mode",
+            ));
+        }
         let credential = &self.execution_credential(request.admitted())?;
         let lookup_credential = &self.lookup_credential(request.admitted())?;
-        let metadata_response = self
-            .confirm_authorized_issue(&locator, lookup_credential, request.resource_scopes()?)
-            .await?;
+        let metadata_response = if include_worklogs {
+            let pinned = ProviderState::require::<JiraIssueMetadata>(request.state())?;
+            ensure_authorized_issue_metadata(pinned, request.resource_scopes()?)?;
+            issue_identity::confirm_execution_issue(
+                self,
+                &locator.issue_key,
+                pinned,
+                lookup_credential,
+            )
+            .await
+            .map_err(issue_identity::IssueCheckError::into_provider_error)?
+        } else {
+            self.confirm_authorized_issue(&locator, lookup_credential, request.resource_scopes()?)
+                .await?
+        };
         let metadata = metadata_response.value;
         let response = self
             .backend
@@ -1125,6 +1192,16 @@ impl JiraProvider {
             mut custom_fields,
             context,
         } = response.value;
+        let invalid_key =
+            !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project;
+        // With worklogs this read confirms the pin. Treat malformed identity
+        // data as a protocol failure before checking for a well-formed move.
+        if include_worklogs && (!worklogs::valid_id(&issue.id) || invalid_key) {
+            return Err(ProviderError::error(
+                ReasonCode::UpstreamProtocolFailed,
+                "Jira issue response did not include a valid current identity",
+            ));
+        }
         if issue.id != metadata.id || issue.key != metadata.key || issue.project != metadata.project
         {
             return Err(ProviderError::deny(
@@ -1132,7 +1209,7 @@ impl JiraProvider {
                 "Jira issue response did not match confirmed metadata",
             ));
         }
-        if !is_issue_key(&issue.key) || issue_key_project(&issue.key) != issue.project {
+        if invalid_key {
             return Err(ProviderError::error(
                 ReasonCode::UpstreamProtocolFailed,
                 "Jira issue response did not include a valid current key and project",
@@ -1157,6 +1234,7 @@ impl JiraProvider {
         result["fixVersions"] = json!(context.fix_versions);
         result["affectedVersions"] = json!(context.affected_versions);
         result["statusCategory"] = json!(context.status_category);
+        result["timeTracking"] = json!(context.time_tracking);
         // Reapply the disclosure gate to injected backends without inspecting
         // or counting any restricted hierarchy payload.
         let (parent_audit, subtasks_audit) = if !request.universal_reach() {
@@ -1185,7 +1263,9 @@ impl JiraProvider {
             json!({"status": "not-returned"})
         };
         let mut comment_ids = Vec::new();
-        let mut comment_duration_ms = 0;
+        let mut duration_ms = metadata_response
+            .duration_ms
+            .saturating_add(response.duration_ms);
         let mut comment_audit = None;
         if include_comments {
             let inputs = CommentListInputs {
@@ -1202,7 +1282,11 @@ impl JiraProvider {
             let comments = self
                 .backend
                 .comments(
-                    &metadata.key,
+                    if include_worklogs {
+                        &metadata.id
+                    } else {
+                        &metadata.key
+                    },
                     JiraCommentListRequest {
                         max_results: inputs.max_results,
                         start_at: inputs.start_at,
@@ -1212,7 +1296,7 @@ impl JiraProvider {
                 )
                 .await
                 .map_err(jira_backend_error)?;
-            comment_duration_ms = comments.duration_ms;
+            duration_ms = duration_ms.saturating_add(comments.duration_ms);
             let page = comment_pages::project(
                 &comments.value,
                 &inputs,
@@ -1222,6 +1306,20 @@ impl JiraProvider {
             comment_ids = page.comment_ids;
             comment_audit = Some(page.audit);
             result["commentPage"] = page.result;
+        }
+        if include_worklogs {
+            // The full issue above confirms execution visibility. The dedicated
+            // page read rechecks the same issue by ID after both collections.
+            let page = worklogs::page(
+                self,
+                &metadata,
+                credential,
+                &JiraWorklogPageRequest::first_with_bodies(),
+                &mut content_budget,
+            )
+            .await?;
+            duration_ms = duration_ms.saturating_add(page.duration_ms);
+            result["worklogPage"] = page.value;
         }
         enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
         let mut audit = json!({
@@ -1237,16 +1335,19 @@ impl JiraProvider {
             "customFields": custom_fields_audit,
         });
         let mut object_ids = json!({"issueId": issue.id, "issueKey": issue.key});
+        if context.time_tracking == JiraIssueTimeTracking::Malformed {
+            audit["timeTracking"] = json!({"status": "malformed"});
+        }
+        if include_worklogs {
+            audit["worklogs"] = json!({"count": result["worklogPage"]["count"]});
+        }
         if let Some(comments) = comment_audit {
             audit["comments"] = comments;
             object_ids["commentIds"] = json!(comment_ids);
         }
         Ok(ProviderResult::new(result)
             .with_audit(audit)
-            .with_upstream(
-                Some(response.status),
-                Some(metadata_response.duration_ms + response.duration_ms + comment_duration_ms),
-            )
+            .with_upstream(Some(response.status), Some(duration_ms))
             .with_object_ids(object_ids))
     }
 
@@ -2271,19 +2372,30 @@ impl JiraProvider {
     async fn invoke_search(
         &self,
         request: ProviderInvocation,
+        kind: JiraSearchKind,
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
-        let inputs = parse_search_inputs(request.inputs())?;
+        let inputs = match kind {
+            JiraSearchKind::Issues => parse_search_inputs(request.inputs())?,
+            JiraSearchKind::WorklogCandidates => worklog_search::parse_inputs(request.inputs())?,
+        };
         let requested = requested_projects(&inputs)?;
         let authorization = search_authorization(&request)?;
         let authorized_scope = authorized_search_scope(&authorization)?;
         let effective_scope = effective_search_scope(&authorization, &requested)?;
-        let query = build_jira_search_query(
-            &inputs.query,
-            &effective_scope,
-            &self.config.search,
-            request.credential_mode(),
-        )?;
+        let query = match kind {
+            JiraSearchKind::Issues => build_jira_search_query(
+                &inputs.query,
+                &effective_scope,
+                &self.config.search,
+                request.credential_mode(),
+            )?,
+            JiraSearchKind::WorklogCandidates => build_worklog_search_query(
+                &inputs.query,
+                &effective_scope,
+                request.credential_mode(),
+            )?,
+        };
         let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
         let pages = SearchPageRequest {
             request: &request,
@@ -2302,6 +2414,7 @@ impl JiraProvider {
             .backend
             .search(
                 JiraSearchRequest {
+                    kind,
                     jql: query.jql.clone(),
                     projects: effective_scope.values_for_backend(),
                     max_results,
@@ -2318,36 +2431,51 @@ impl JiraProvider {
                 "Jira search returned more issues than requested",
             ));
         }
+        let worklog_audit = || {
+            worklog_search::audit(
+                &query,
+                &effective_scope,
+                request.credential_mode(),
+                max_results,
+                response.value.issues.len(),
+            )
+        };
         for (issue_index, issue) in response.value.issues.iter().enumerate() {
+            if kind == JiraSearchKind::WorklogCandidates && !worklogs::valid_id(&issue.id) {
+                return Err(ProviderError::error(
+                    ReasonCode::UpstreamProtocolFailed,
+                    "Jira worklog search returned an invalid issue ID",
+                )
+                .with_upstream(Some(response.status), Some(response.duration_ms))
+                .with_audit(worklog_audit()));
+            }
             if let Some((diagnostic_code, validation)) =
-                search_diagnostics::rejected_issue(issue, &authorized_scope, issue_index)
+                search_diagnostics::rejected_issue(issue, &authorized_scope, issue_index, kind)
             {
+                let mut audit = match kind {
+                    JiraSearchKind::WorklogCandidates => worklog_audit(),
+                    JiraSearchKind::Issues => json!({
+                        "provider": "jira",
+                        "operation": "search",
+                        "effectiveSearchScope": effective_scope.audit_value("project"),
+                        "injectedScopePredicate": query.injected_scope_predicate,
+                        "canonicalCallerJqlHash": query.canonical_caller_jql_hash,
+                        "queryType": query.kind,
+                        "pageTokenPresent": inputs.next_page_token.is_some(),
+                        "maxResults": max_results,
+                        "resultCount": response.value.issues.len(),
+                    }),
+                };
+                audit["searchResultValidation"] = validation;
                 return Err(ProviderError::deny(
                     ReasonCode::ScopeUnresolved,
                     "Jira search returned an issue outside the authorized project scope",
                 )
                 .with_internal_diagnostic_code(diagnostic_code)
                 .with_upstream(Some(response.status), Some(response.duration_ms))
-                .with_audit(json!({
-                    "provider": "jira",
-                    "operation": "search",
-                    "effectiveSearchScope": effective_scope.audit_value("project"),
-                    "injectedScopePredicate": query.injected_scope_predicate,
-                    "canonicalCallerJqlHash": query.canonical_caller_jql_hash,
-                    "queryType": query.kind,
-                    "pageTokenPresent": inputs.next_page_token.is_some(),
-                    "maxResults": max_results,
-                    "resultCount": response.value.issues.len(),
-                    "searchResultValidation": validation,
-                })));
+                .with_audit(audit));
             }
         }
-        let observed_projects = response
-            .value
-            .issues
-            .iter()
-            .map(|issue| issue.project.clone())
-            .collect::<BTreeSet<_>>();
         let next_page_token = response
             .value
             .next_page_token
@@ -2361,8 +2489,24 @@ impl JiraProvider {
             })
             .transpose()?;
 
-        let result = search_result(&response.value, next_page_token.as_deref(), &self.config);
+        let result = search_result(
+            &response.value,
+            next_page_token.as_deref(),
+            &self.config,
+            kind,
+        );
         enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
+        if kind == JiraSearchKind::WorklogCandidates {
+            return Ok(ProviderResult::new(result)
+                .with_audit(worklog_audit())
+                .with_upstream(Some(response.status), Some(response.duration_ms)));
+        }
+        let observed_projects = response
+            .value
+            .issues
+            .iter()
+            .map(|issue| issue.project.clone())
+            .collect::<BTreeSet<_>>();
         Ok(ProviderResult::new(result)
             .with_audit(json!({
                 "provider": "jira",
@@ -2398,7 +2542,7 @@ impl JiraProvider {
         request: ProviderInvocation,
     ) -> Result<ProviderResult, ProviderError> {
         let inputs = parse_comment_list_inputs(request.inputs(), &self.config)?;
-        if inputs.include_bodies && !request.companion_reads_authorized() {
+        if inputs.include_bodies && !request.companion_read_authorized("comment.view") {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Including Jira comment bodies requires comment.view in the same credential mode",
@@ -3730,10 +3874,17 @@ struct IssueLocator {
     issue_key: String,
 }
 
+#[derive(Debug)]
+struct IssueViewInputs {
+    locator: IssueLocator,
+    include_comments: bool,
+    include_worklogs: bool,
+}
+
 fn parse_issue_view_inputs(
     inputs: &Value,
     config: &JiraProviderConfig,
-) -> Result<(IssueLocator, bool), ProviderError> {
+) -> Result<IssueViewInputs, ProviderError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Inputs {
@@ -3741,6 +3892,8 @@ fn parse_issue_view_inputs(
         url: Option<String>,
         #[serde(default)]
         include_comments: bool,
+        #[serde(default)]
+        include_worklogs: bool,
     }
     let parsed: Inputs = serde_json::from_value(inputs.clone()).map_err(|_| {
         ProviderError::deny(
@@ -3755,7 +3908,11 @@ fn parse_issue_view_inputs(
         "jira.issue.view",
         ("issue", "url"),
     )?;
-    Ok((locator, parsed.include_comments))
+    Ok(IssueViewInputs {
+        locator,
+        include_comments: parsed.include_comments,
+        include_worklogs: parsed.include_worklogs,
+    })
 }
 
 fn issue_locator_for_action(
@@ -3764,7 +3921,7 @@ fn issue_locator_for_action(
     config: &JiraProviderConfig,
 ) -> Result<IssueLocator, ProviderError> {
     match action {
-        "issue.view" => parse_issue_view_inputs(inputs, config).map(|(locator, _)| locator),
+        "issue.view" => parse_issue_view_inputs(inputs, config).map(|inputs| inputs.locator),
         "issue.update" => parse_issue_update_inputs(inputs, config).map(|inputs| inputs.locator),
         "issue.transition.list" => {
             transitions::parse_list(inputs, config).map(|inputs| inputs.locator)
@@ -5930,11 +6087,20 @@ fn validate_download_content(
 }
 
 fn issue_metadata_result(issue: &JiraIssueMetadata, config: &JiraProviderConfig) -> Value {
+    issue_reference_result(&issue.id, &issue.key, &issue.project, config)
+}
+
+fn issue_reference_result(
+    id: &str,
+    key: &str,
+    project: &str,
+    config: &JiraProviderConfig,
+) -> Value {
     json!({
-        "id": issue.id,
-        "key": issue.key,
-        "project": issue.project,
-        "webUrl": jira_issue_browser_url(&issue.key, config),
+        "id": id,
+        "key": key,
+        "project": project,
+        "webUrl": jira_issue_browser_url(key, config),
     })
 }
 
@@ -6586,9 +6752,13 @@ fn search_result(
     page: &JiraSearchPage,
     next_page_token: Option<&str>,
     config: &JiraProviderConfig,
+    kind: JiraSearchKind,
 ) -> Value {
     json!({
-        "issues": page.issues.iter().map(|issue| issue_search_result(issue, config)).collect::<Vec<_>>(),
+        "issues": page.issues.iter().map(|issue| match kind {
+            JiraSearchKind::Issues => issue_search_result(issue, config),
+            JiraSearchKind::WorklogCandidates => issue_reference_result(&issue.id, &issue.key, &issue.project, config),
+        }).collect::<Vec<_>>(),
         "maxResults": page.max_results,
         "startAt": page.start_at,
         "total": page.total,

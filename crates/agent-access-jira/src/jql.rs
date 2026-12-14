@@ -40,25 +40,49 @@ pub(crate) enum JiraSearchQueryInput {
     Text { value: String },
 }
 
+impl JiraSearchKind {
+    pub(super) fn fields(self) -> impl Iterator<Item = JqlField> {
+        JqlField::ALL.iter().copied().filter(move |field| {
+            let worklog = matches!(
+                field,
+                JqlField::WorklogDate | JqlField::WorklogAuthor | JqlField::WorklogComment
+            );
+            worklog == (self == Self::WorklogCandidates)
+        })
+    }
+
+    pub(super) fn field_documentation(self) -> Vec<Value> {
+        self.fields()
+            .map(|field| {
+                json!({
+                    "name": field.canonical(), "operators": field.operator_names(),
+                })
+            })
+            .collect::<Vec<_>>()
+    }
+
+    pub(super) fn function_documentation(self) -> Vec<Value> {
+        JqlFunctionName::ALL.iter().map(|function| json!({
+                "name": function.canonical(),
+                "fields": self.fields().filter(|field| if function.is_date() { field.is_date() } else { field.is_user() }).map(|field| field.canonical()).collect::<Vec<_>>(),
+                "arguments": if matches!(function, JqlFunctionName::CurrentUser | JqlFunctionName::Now) { "none" } else { "zero or one unquoted relative offset, e.g. -7d" },
+                "credentialModes": if matches!(function, JqlFunctionName::CurrentUser) { vec!["per_user"] } else { vec!["service", "per_user"] },
+            })).collect::<Vec<_>>()
+    }
+}
+
 /// Extended grammar guidance stays out of the initial MCP input schema.
 pub(crate) fn jql_documentation() -> Value {
     json!({
         "jql": {
-            "fields": JqlField::ALL.iter().map(|field| json!({
-                "name": field.canonical(), "operators": field.operator_names(),
-            })).collect::<Vec<_>>(),
+            "fields": JiraSearchKind::Issues.field_documentation(),
             "aliases": JqlField::alias_documentation(),
             "customFields": {
                 "reference": "cf[ID], where ID is a positive u64 decimal integer without leading zeros; field names and customfield_ID aliases are unsupported",
                 "operators": JqlField::Custom(1).operator_names(),
                 "values": "Use scalar values, quoted strings, or bounded IN lists. The ~ and !~ operators require a quoted string. Functions and custom-field ORDER BY are unsupported. Jira validates field type and operator compatibility; project.view returns the intersection of Jira and Broker capabilities."
             },
-            "functions": JqlFunctionName::ALL.iter().map(|function| json!({
-                "name": function.canonical(),
-                "fields": JqlField::ALL.iter().filter(|field| if function.is_date() { field.is_date() } else { field.is_user() }).map(|field| field.canonical()).collect::<Vec<_>>(),
-                "arguments": if matches!(function, JqlFunctionName::CurrentUser | JqlFunctionName::Now) { "none" } else { "zero or one unquoted relative offset, e.g. -7d" },
-                "credentialModes": if matches!(function, JqlFunctionName::CurrentUser) { vec!["per_user"] } else { vec!["service", "per_user"] },
-            })).collect::<Vec<_>>(),
+            "functions": JiraSearchKind::Issues.function_documentation(),
             "orderBy": {"fields": JqlSortField::ALL.iter().map(|field| field.canonical()).collect::<Vec<_>>(), "aliases": JqlSortField::alias_documentation(), "directions": ["ASC", "DESC"], "defaultDirection": "ASC", "maxTerms": MAX_JIRA_ORDER_TERMS},
             "grouping": "AND, OR, and parentheses; mixed AND/OR requires explicit grouping. Prefix NOT, history predicates, and nested functions are unsupported. Text negation (!~) is supported on summary, description, and cf[ID], but not on aggregate text.",
             "values": "Text operands must be quoted. Bare identifiers use ASCII letters, digits, underscore, hyphen, or dot; quote other values. Single or double quotes delimit ASCII strings, with only the matching quote and backslash escapable; non-ASCII and control characters are rejected. Dates accept YYYY-MM-DD or quoted YYYY/MM/DD, optionally with HH:mm in a quoted string; relative dates use a sign, positive integer, and m/h/d/w, e.g. -7d. Function offsets must be unquoted. Project and issue keys must be canonical uppercase keys; project keys may contain underscores, e.g. OPS_TOOLS and OPS_TOOLS-12345. Parent operands accept canonical uppercase issue keys or positive decimal issue IDs without leading zeros; bare and quoted references are equivalent, including in mixed IN lists.",
@@ -93,7 +117,7 @@ pub(crate) fn parse_search_inputs(inputs: &Value) -> Result<SearchInputs, Provid
         .as_ref()
         .is_some_and(String::is_empty)
     {
-        return Err(search_page_token_invalid());
+        return Err(search_page_token_invalid("search"));
     }
     Ok(inputs)
 }
@@ -157,7 +181,7 @@ pub(crate) struct BuiltJiraSearchQuery {
     pub(crate) kind: &'static str,
     pub(crate) injected_scope_predicate: &'static str,
     /// The caller's query re-emitted canonically, before scope composition.
-    /// Continuations bind it; diagnostics carry only its hash.
+    /// Continuations bind this. Only ordinary search audits its hash.
     pub(crate) canonical_caller_jql: String,
     pub(crate) canonical_caller_jql_hash: String,
     pub(crate) query_shape: Value,
@@ -240,7 +264,6 @@ pub(crate) fn build_jira_search_query(
         JiraSearchQueryInput::Jql { value } => (parse_jql_query(value, credential_mode)?, "jql"),
         JiraSearchQueryInput::Text { value } => (jira_text_query(value, limits)?, "text"),
     };
-    let caller_jql = ast.emit();
     // Jira enhanced search rejects unbounded queries. A negative exclusion alone
     // is not a positive bound, so scope-only browsing needs a finite selection.
     if ast.filter.is_none() && matches!(effective_scope, EffectiveSearchScope::AllExcept(_)) {
@@ -255,6 +278,34 @@ pub(crate) fn build_jira_search_query(
             "Jira search requires explicit projects or an additional filter when the query contains only project/issue-key/parent exclusions or text negation and access covers all projects; use projects or a filter such as updated >= -7d",
         ));
     }
+    Ok(compose_jira_search_query(&ast, kind, effective_scope))
+}
+
+pub(super) fn build_worklog_search_query(
+    query: &JiraSearchQueryInput,
+    effective_scope: &EffectiveSearchScope,
+    credential_mode: CredentialMode,
+) -> Result<BuiltJiraSearchQuery, ProviderError> {
+    let JiraSearchQueryInput::Jql { value } = query else {
+        return Err(jql_input_invalid("Worklog search requires JQL"));
+    };
+    let ast = parse_jql_for(JiraSearchKind::WorklogCandidates, value, credential_mode)?;
+    if matches!(effective_scope, EffectiveSearchScope::AllExcept(_))
+        && !ast.filter.as_ref().is_some_and(JqlExpr::worklog_bounded)
+    {
+        return Err(jql_input_invalid(
+            "Worklog search requires explicit authorized projects or a positive bound in every OR branch when access covers all projects",
+        ));
+    }
+    Ok(compose_jira_search_query(&ast, "jql", effective_scope))
+}
+
+fn compose_jira_search_query(
+    ast: &JqlQueryAst,
+    kind: &'static str,
+    effective_scope: &EffectiveSearchScope,
+) -> BuiltJiraSearchQuery {
+    let caller_jql = ast.emit();
     let filter_jql = ast.filter.as_ref().map(JqlExpr::emit);
     let order_by_jql = ast.emit_order_by();
     let (jql, injected_scope_predicate) =
@@ -291,7 +342,7 @@ pub(crate) fn build_jira_search_query(
     let query_shape = ast.query_shape();
     let text_operand_hashes = ast.text_operand_hashes();
     let sort_fields = ast.sort_fields();
-    Ok(BuiltJiraSearchQuery {
+    BuiltJiraSearchQuery {
         jql,
         kind,
         injected_scope_predicate,
@@ -300,7 +351,7 @@ pub(crate) fn build_jira_search_query(
         query_shape,
         text_operand_hashes,
         sort_fields,
-    })
+    }
 }
 
 pub(crate) fn jira_text_query(
@@ -431,6 +482,14 @@ pub(crate) fn parse_jql_query(
     jql: &str,
     credential_mode: CredentialMode,
 ) -> Result<JqlQueryAst, ProviderError> {
+    parse_jql_for(JiraSearchKind::Issues, jql, credential_mode)
+}
+
+fn parse_jql_for(
+    kind: JiraSearchKind,
+    jql: &str,
+    credential_mode: CredentialMode,
+) -> Result<JqlQueryAst, ProviderError> {
     if jql.len() > MAX_JIRA_RAW_QUERY_BYTES {
         return Err(jql_input_invalid("JQL exceeded the byte cap"));
     }
@@ -440,6 +499,7 @@ pub(crate) fn parse_jql_query(
         return Err(jql_input_invalid("JQL exceeded the token cap"));
     }
     let mut parser = JqlParser {
+        kind,
         tokens,
         index: 0,
         credential_mode,
@@ -534,6 +594,16 @@ pub(crate) enum JqlExpr {
 }
 
 impl JqlExpr {
+    // Only worklogDate != is negative. Every disjunct must have a
+    // positive bound before we inject any all-except project exclusions.
+    fn worklog_bounded(&self) -> bool {
+        match self {
+            Self::Clause(clause) => clause.operator != JqlOperator::NotEq,
+            Self::And(children) => children.iter().any(Self::worklog_bounded),
+            Self::Or(children) => children.iter().all(Self::worklog_bounded),
+        }
+    }
+
     /// A narrow local bound check, not Jira's complete query-bound analysis.
     /// Resource exclusions and text negation are not considered positive bounds
     /// by this local guard.
@@ -724,6 +794,9 @@ jql_inventory! {
         Summary,
         Description,
         Text,
+        WorklogDate,
+        WorklogAuthor,
+        WorklogComment,
     } with Custom(u64)
 }
 
@@ -736,7 +809,7 @@ impl JqlField {
         {
             return custom_field_id(value).map(Self::Custom);
         }
-        Self::ALL.iter().copied().find(|field| {
+        JiraSearchKind::Issues.fields().find(|field| {
             field.canonical().eq_ignore_ascii_case(value)
                 || field
                     .aliases()
@@ -768,20 +841,20 @@ impl JqlField {
             Self::DueDate => &[],
             Self::Summary => &[],
             Self::Description => &[],
-            Self::Text => &[],
+            Self::Text | Self::WorklogDate | Self::WorklogAuthor | Self::WorklogComment => &[],
             Self::Custom(_) => &[],
         }
     }
 
     fn alias_documentation() -> Value {
         Value::Object(
-            Self::ALL
-                .iter()
+            JiraSearchKind::Issues
+                .fields()
                 .flat_map(|field| {
                     field
                         .aliases()
                         .iter()
-                        .map(|alias| ((*alias).to_string(), json!(field.canonical())))
+                        .map(move |alias| ((*alias).to_string(), json!(field.canonical())))
                 })
                 .collect(),
         )
@@ -811,6 +884,9 @@ impl JqlField {
             Self::Summary => "summary",
             Self::Description => "description",
             Self::Text => "text",
+            Self::WorklogDate => "worklogDate",
+            Self::WorklogAuthor => "worklogAuthor",
+            Self::WorklogComment => "worklogComment",
             Self::Custom(id) => return format!("cf[{id}]").into(),
         };
         name.into()
@@ -857,7 +933,11 @@ impl JqlField {
                     | JqlOperator::IsEmpty
                     | JqlOperator::IsNotEmpty
             ),
-            Self::Created | Self::Updated | Self::ResolutionDate | Self::DueDate => matches!(
+            Self::Created
+            | Self::Updated
+            | Self::ResolutionDate
+            | Self::DueDate
+            | Self::WorklogDate => matches!(
                 operator,
                 JqlOperator::Eq
                     | JqlOperator::NotEq
@@ -869,7 +949,8 @@ impl JqlField {
             Self::Summary | Self::Description => {
                 matches!(operator, JqlOperator::Contains | JqlOperator::NotContains)
             }
-            Self::Text => operator == JqlOperator::Contains,
+            Self::Text | Self::WorklogComment => operator == JqlOperator::Contains,
+            Self::WorklogAuthor => matches!(operator, JqlOperator::Eq | JqlOperator::In),
             Self::Custom(_) => matches!(
                 operator,
                 JqlOperator::Eq
@@ -898,18 +979,28 @@ impl JqlField {
     }
 
     pub(crate) fn is_user(self) -> bool {
-        matches!(self, Self::Assignee | Self::Reporter | Self::Creator)
+        matches!(
+            self,
+            Self::Assignee | Self::Reporter | Self::Creator | Self::WorklogAuthor
+        )
     }
 
     pub(crate) fn is_date(self) -> bool {
         matches!(
             self,
-            Self::Created | Self::Updated | Self::ResolutionDate | Self::DueDate
+            Self::Created
+                | Self::Updated
+                | Self::ResolutionDate
+                | Self::DueDate
+                | Self::WorklogDate
         )
     }
 
     pub(crate) fn is_text(self) -> bool {
-        matches!(self, Self::Summary | Self::Description | Self::Text)
+        matches!(
+            self,
+            Self::Summary | Self::Description | Self::Text | Self::WorklogComment
+        )
     }
 }
 
@@ -1024,7 +1115,7 @@ impl JqlValue {
             Self::Date(value) => jql_string_literal(value),
             Self::String(value)
                 if field.is_text()
-                    || matches!(field, JqlField::Custom(_))
+                    || matches!(field, JqlField::Custom(_) | JqlField::WorklogAuthor)
                     || matches!(operator, JqlOperator::Contains | JqlOperator::NotContains) =>
             {
                 jql_string_literal(value)
@@ -1229,6 +1320,7 @@ pub(crate) enum JqlBooleanOperator {
 }
 
 pub(crate) struct JqlParser {
+    kind: JiraSearchKind,
     pub(crate) tokens: Vec<JqlToken>,
     pub(crate) index: usize,
     pub(crate) credential_mode: CredentialMode,
@@ -1241,6 +1333,14 @@ impl JqlParser {
         } else {
             Some(self.parse_expr(0)?)
         };
+        if self.kind == JiraSearchKind::WorklogCandidates {
+            if self.peek_keyword("ORDER") {
+                return Err("Worklog search does not support ORDER BY".to_string());
+            }
+            if filter.is_none() {
+                return Err("Worklog search requires a nonempty filter".to_string());
+            }
+        }
         let order_by = if self.peek_keyword("ORDER") {
             self.parse_order_by()?
         } else {
@@ -1304,22 +1404,33 @@ impl JqlParser {
         let field = match self.tokens.get(self.index).cloned() {
             Some(JqlToken::CustomField(id)) => {
                 self.index += 1;
-                Some(JqlField::Custom(id))
+                (self.kind == JiraSearchKind::Issues).then_some(JqlField::Custom(id))
             }
             Some(JqlToken::Word(value)) => {
                 self.index += 1;
-                JqlField::from_input(&value)
+                match self.kind {
+                    JiraSearchKind::Issues => JqlField::from_input(&value),
+                    JiraSearchKind::WorklogCandidates => self
+                        .kind
+                        .fields()
+                        .find(|field| field.canonical().eq_ignore_ascii_case(&value)),
+                }
             }
             _ => return Err("JQL clause is missing a field".to_string()),
         };
         let field = field.ok_or_else(|| {
             format!(
-                "JQL field is unsupported; supported fields: {}, cf[ID]",
-                JqlField::ALL
-                    .iter()
+                "JQL field is unsupported; supported fields: {}{}",
+                self.kind
+                    .fields()
                     .map(|field| field.canonical())
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(", "),
+                if self.kind == JiraSearchKind::Issues {
+                    ", cf[ID]"
+                } else {
+                    ""
+                }
             )
         })?;
         let (operator, operand) = if self.consume(&JqlToken::Eq) {
@@ -1614,6 +1725,23 @@ impl JqlParser {
                 field.canonical(),
                 field.operator_names().join(", ")
             ));
+        }
+        if field == JqlField::WorklogAuthor {
+            let account =
+                |value: &JqlValue| matches!(value, JqlValue::String(id) if valid_account_id(id));
+            let valid = match operand {
+                JqlOperand::Single(value) => {
+                    account(value) || matches!(value, JqlValue::Function(_))
+                }
+                JqlOperand::List(values) => values.iter().all(account),
+                JqlOperand::Empty => false,
+            };
+            if !valid {
+                return Err(
+                    "worklogAuthor requires quoted account IDs or a single currentUser() with ="
+                        .to_string(),
+                );
+            }
         }
         match (operator, operand) {
             (
