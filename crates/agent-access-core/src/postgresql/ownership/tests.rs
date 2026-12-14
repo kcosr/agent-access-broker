@@ -608,6 +608,35 @@ async fn one_process_automatically_reacquires_only_after_retiring_its_old_work()
 }
 
 #[tokio::test]
+async fn single_owner_rechecks_a_local_failure_after_one_standby_poll() {
+    let (_db, driver, local) = database().await;
+    let (active, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = Recorder {
+        local: Arc::new(local),
+        active,
+        stalled_retirement: false,
+    };
+    let stop = CancellationToken::new();
+    let supervisor = Supervisor::new(
+        driver,
+        "single".into(),
+        stop.clone(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let task = tokio::spawn(async move { supervisor.run(&host).await });
+    let first = next_active(&mut rx).await;
+    let since = Instant::now();
+    first.withdraw();
+    let second = next_active(&mut rx).await;
+    assert!(since.elapsed() >= Duration::from_millis(5500));
+    assert_eq!(second.id().generation, first.id().generation + 1);
+    assert!(!first.serving() && second.serving());
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn incomplete_drain_never_releases_early_or_blocks_expiry_takeover() {
     let (_db, driver, local) = database().await;
     let (active, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -718,6 +747,53 @@ async fn standby_polls_without_guard_but_must_pass_approval_under_the_guard() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_lost_renewal_reply_rechecks_the_same_term_before_resetting_admission() {
+    use crate::managed_store::commit_fault::CommitFault;
+    use crate::postgresql::{driver::FaultRelay, test_support::test_client};
+
+    let (db, _, local) = database().await;
+    let route = FaultRelay::control(&db).await;
+    let site = control::Control {
+        driver: route.driver.clone(),
+        process_id: Uuid::new_v4(),
+        node_id: "single".into(),
+        route: None,
+        stop: CancellationToken::new(),
+    };
+    let claimed = site.elect(&local, &mut None).await.unwrap().unwrap();
+    let term = Term::new(claimed, Arc::new(local), site.stop.clone());
+    publish(&term);
+    let permission = term.admit().unwrap();
+    let transfer = permission.start_transfer().unwrap();
+    let first = term.confirmed();
+    let epoch = site.driver.pool_epoch();
+    let fault = CommitFault::install(
+        test_client(db.config()).await,
+        "UPDATE",
+        "main.broker_ownership",
+    )
+    .await;
+    let (result, ()) = tokio::join!(site.renew(&term, false, false), async {
+        fault.intercept(&route).await;
+        // The server has committed, but this side has no reply yet.
+        assert_eq!(term.confirmed(), first);
+        assert!(permission.can_dispatch());
+    });
+    result.unwrap();
+    assert_ne!(site.driver.pool_epoch(), epoch);
+    assert!(term.confirmed() > first);
+    assert!(permission.can_commit());
+    assert!(transfer.can_continue());
+
+    let tx = site.driver.begin(Class::ControlRead).await.unwrap();
+    assert_eq!(
+        sql::observe(&tx, site.process_id).await.unwrap().owner(),
+        Some(term.id())
+    );
+    tx.commit().await.unwrap();
 }
 
 #[tokio::test]

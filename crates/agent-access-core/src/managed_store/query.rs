@@ -533,6 +533,7 @@ impl Session {
             return tx.commit().await;
         };
         if !permit.can_commit() {
+            let _ = tx.rollback().await;
             return Err(DriverError::replaced());
         }
         if tx.class() != Class::Exclusive {
@@ -542,7 +543,13 @@ impl Session {
                 .then_some(())
                 .ok_or_else(DriverError::replaced);
         }
-        let receipt = store.binding.pending.record(&tx, &permit).await?;
+        let receipt = match store.binding.pending.record(&tx, &permit).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+        };
         let result = tx.commit_if(|| permit.can_commit()).await;
         match &result {
             Ok(()) => store.binding.pending.settle(&receipt, true),
@@ -551,13 +558,19 @@ impl Session {
                 // operation, even if the readback itself is interrupted.
                 if receipt.result.load(Ordering::Acquire) == PENDING
                     && let Ok(next) = Box::pin(store.driver().begin(Class::Exclusive)).await
-                    && permit.check(&next).await.is_ok()
                 {
-                    let _ = Box::pin(store.binding.pending.resolve(&next, &permit)).await;
+                    if permit.check(&next).await.is_ok() {
+                        let _ = Box::pin(store.binding.pending.resolve(&next, &permit)).await;
+                    }
                     let _ = next.rollback().await;
                 }
-                if receipt.result.load(Ordering::Acquire) == APPLIED && permit.can_commit() {
-                    return Ok(());
+                // Only an ordered read of the same live term, before the
+                // next writer can replace the receipt, can prove absence.
+                // Failed or interrupted reads leave the outcome unknown.
+                match receipt.result.load(Ordering::Acquire) {
+                    APPLIED if permit.can_commit() => return Ok(()),
+                    NOT_APPLIED => return Err(DriverError::not_applied()),
+                    _ => {}
                 }
             }
             Err(_) => store.binding.pending.settle(&receipt, false),

@@ -140,16 +140,36 @@ impl Control {
             .cutoff()
             .checked_sub(Duration::from_secs(3))
             .unwrap_or_else(Instant::now);
+        let mut interrupted = false;
         loop {
             let result = self
-                .renew_once(term, reconnect, allow_pending, retry_until)
+                .renew_once(
+                    term,
+                    reconnect || interrupted,
+                    allow_pending,
+                    (!reconnect).then_some(retry_until),
+                )
                 .await;
-            if reconnect || !busy(&result) || Instant::now() >= retry_until {
+            if reconnect || Instant::now() >= retry_until {
                 return result;
             }
-            // A PostgreSQL lock timeout is a confirmed refusal before
-            // renewal. A single bounded exclusive writer may outlast the
-            // one-second lock wait. Keep the old local cutoff unchanged.
+            if !busy(&result) {
+                // Allow one fresh check after a broken connection, even
+                // if the first renewal's COMMIT reply was lost. The next
+                // attempt waits for that transaction on the same row,
+                // rechecks schema and approval, and can only extend our
+                // exact, still-live term. No local deadline changes until
+                // a positive acknowledgement. Never retry a claim here.
+                if interrupted
+                    || !matches!(&result, Err(OwnershipError::Driver(error))
+                        if error.transient_connection_failure())
+                {
+                    return result;
+                }
+                interrupted = true;
+            }
+            // A confirmed lock timeout may repeat while a bounded
+            // exclusive writer finishes. Leave room to close admission.
             let delay = Duration::from_millis(60 + rand::random::<u64>() % 90);
             if Instant::now() + delay >= retry_until {
                 return result;
@@ -161,9 +181,9 @@ impl Control {
     async fn renew_once(
         &self,
         term: &Term,
-        reconnect: bool,
+        verify_catalog: bool,
         allow_pending: bool,
-        retry_until: Instant,
+        retry_until: Option<Instant>,
     ) -> Result<()> {
         use super::gate::Phase;
 
@@ -171,18 +191,19 @@ impl Control {
         if matches!(
             term.phase(),
             Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
-        ) || (!reconnect && matches!(term.phase(), Phase::Suspended | Phase::Reconfirming))
+        ) || (retry_until.is_some()
+            && matches!(term.phase(), Phase::Suspended | Phase::Reconfirming))
         {
             return Err(OwnershipError::Closed);
         }
         let started = Instant::now();
-        let tx = if reconnect {
-            self.driver.begin(Class::Renewal).await?
+        let tx = if let Some(until) = retry_until {
+            self.driver.begin_until(Class::Renewal, until).await?
         } else {
-            self.driver.begin_until(Class::Renewal, retry_until).await?
+            self.driver.begin(Class::Renewal).await?
         };
         sql::lock_slot(&tx).await?;
-        if reconnect {
+        if verify_catalog {
             schema::admit(&tx).await?;
         } else {
             schema::check_ledger(&tx).await?;

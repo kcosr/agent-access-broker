@@ -23,7 +23,7 @@ pub(crate) async fn lose_commit_reply<T>(
     result
 }
 
-pub(super) struct CommitFault {
+pub(crate) struct CommitFault {
     observer: tokio_postgres::Client,
     table: &'static str,
 }
@@ -33,7 +33,14 @@ impl CommitFault {
         event: &'static str,
         table: &'static str,
     ) -> Self {
-        let observer = store.pg_client().await;
+        Self::install(store.pg_client().await, event, table).await
+    }
+
+    pub(crate) async fn install(
+        observer: tokio_postgres::Client,
+        event: &'static str,
+        table: &'static str,
+    ) -> Self {
         observer
             .batch_execute(&format!(
                 "CREATE FUNCTION main.pause_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -48,7 +55,24 @@ impl CommitFault {
         Self { observer, table }
     }
 
-    pub(super) async fn intercept(self, relay: &FaultRelay) {
+    // Use a deferred constraint error to roll back the actual transaction
+    // after the driver has sent COMMIT but before the reply can arrive.
+    pub(super) async fn reject(self) -> Self {
+        self.observer
+            .batch_execute(
+                "CREATE OR REPLACE FUNCTION main.pause_commit() RETURNS trigger
+                 LANGUAGE plpgsql AS $$
+                 BEGIN
+                   PERFORM pg_advisory_xact_lock(1094795856,910);
+                   RAISE EXCEPTION 'fixture rollback' USING ERRCODE='23503';
+                 END $$",
+            )
+            .await
+            .unwrap();
+        self
+    }
+
+    pub(crate) async fn intercept(self, relay: &FaultRelay) {
         let Self { observer, table } = self;
         timeout(Duration::from_secs(5), async {
             while !observer

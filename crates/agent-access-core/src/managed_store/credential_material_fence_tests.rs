@@ -374,6 +374,98 @@ async fn unknown_policy_commit_or_cancellation_requires_fresh_activation() {
 }
 
 #[tokio::test]
+async fn ordered_readback_of_an_absent_policy_receipt_keeps_the_current_term() {
+    use crate::postgresql::driver::FaultRelay;
+
+    let (_temp, store) = identity_test_store().await;
+    let relay = FaultRelay::for_config(&store.fixture().config()).await;
+    let mut writer = store.clone();
+    writer.scope = Arc::new(StorageScope::new(relay.driver.clone()));
+    let fault = commit_fault::CommitFault::new(&store, "INSERT", "main.policy_grants")
+        .await
+        .reject()
+        .await;
+    let permit = store.term().admit().unwrap();
+    let (result, ()) = tokio::join!(
+        writer.create_policy_grant(
+            policy_grant_create_request("rolled-back".into()),
+            |_, _, _, _| Ok(()),
+        ),
+        fault.intercept(&relay),
+    );
+    assert!(
+        matches!(result, Err(ManagedStoreError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert!(permit.can_dispatch());
+    assert!(
+        !store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT EXISTS (SELECT FROM main.policy_grants WHERE grant_id='rolled-back')",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    );
+    // A new, deliberate command may reuse the ID. The prior call did not replay it.
+    writer
+        .create_policy_grant(
+            policy_grant_create_request("rolled-back".into()),
+            |_, _, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ordered_readback_of_a_rolled_back_rotation_restores_only_the_current_proof() {
+    use crate::postgresql::driver::FaultRelay;
+
+    let (_temp, store, ring, metadata, fence) = material_fence_fixture().await;
+    let relay = FaultRelay::for_config(&store.fixture().config()).await;
+    let mut writer = store.clone();
+    writer.scope = Arc::new(StorageScope::new(relay.driver.clone()));
+    let fault =
+        commit_fault::CommitFault::new(&store, "UPDATE OF material_version", "main.credentials")
+            .await
+            .reject()
+            .await;
+    let (result, ()) = tokio::join!(
+        writer.upsert_user_credential(
+            &ring,
+            material_fence_request("rolled-back"),
+            CredentialManagementPurpose::Administrative,
+        ),
+        fault.intercept(&relay),
+    );
+    assert!(
+        matches!(result, Err(ManagedStoreError::Unavailable(_))),
+        "{result:?}"
+    );
+    fence.validate_current().unwrap();
+    assert_eq!(
+        store
+            .credential_by_id(&metadata.credential_id)
+            .await
+            .unwrap()
+            .material_version,
+        metadata.material_version
+    );
+    writer
+        .upsert_user_credential(
+            &ring,
+            material_fence_request("new-version"),
+            CredentialManagementPurpose::Administrative,
+        )
+        .await
+        .unwrap();
+    assert!(fence.validate_current().is_err());
+}
+
+#[tokio::test]
 async fn refused_policy_commit_leaves_original_generation_available() {
     let (_temp, store) = identity_test_store().await;
     store

@@ -20,6 +20,7 @@ use crate::postgresql::driver::Driver;
 const ACTIVATION: Duration = Duration::from_secs(600);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(5);
+const POLL_MAX_MILLIS: u64 = 5500;
 
 /// A lifecycle callback must never await external work inside a database
 /// transaction. Activation is scoped to a startup Permit. Only the published
@@ -138,9 +139,9 @@ impl Supervisor {
                         route.reset(end == End::Handoff);
                     }
                     if end == End::LocalFailure {
-                        // Let a healthy candidate win first after local startup
-                        // failure. Recheck prerequisites before another bid.
-                        Duration::from_secs(30)
+                        // Let another candidate poll once after a local
+                        // failure, then try again even on a single host.
+                        Duration::from_millis(POLL_MAX_MILLIS + 500)
                     } else {
                         poll_delay()
                     }
@@ -419,7 +420,7 @@ fn lost(error: &OwnershipError) -> bool {
 }
 
 fn poll_delay() -> Duration {
-    Duration::from_millis(rand::thread_rng().gen_range(4500..=5500))
+    Duration::from_millis(rand::thread_rng().gen_range(4500..=POLL_MAX_MILLIS))
 }
 
 fn retry_delay(retry: &mut Duration) -> Duration {

@@ -230,13 +230,19 @@ async fn stalled_new_handshake_does_not_retire_a_live_connection() {
     let driver = Driver::new(&config);
     // Forward just the first socket. Later handshakes have a TCP listener
     // but no PostgreSQL replies, even to the initial SSLRequest.
-    let warm = async {
+    let task = tokio::spawn(async move {
         let (mut client, _) = listener.accept().await.unwrap();
         let mut server = TcpStream::connect(target).await.unwrap();
-        tokio::spawn(async move { io::copy_bidirectional(&mut client, &mut server).await })
-    };
-    let (task, tx) = tokio::join!(warm, driver.begin(Class::Read));
-    tx.unwrap().rollback().await.unwrap();
+        let _ = io::copy_bidirectional(&mut client, &mut server).await;
+        drop(listener);
+    });
+    driver
+        .begin(Class::Read)
+        .await
+        .unwrap()
+        .rollback()
+        .await
+        .unwrap();
     let epoch = driver.pool_epoch();
     let error = driver.probe().await.unwrap_err();
     assert_eq!(error.outcome(), Outcome::Unavailable);
