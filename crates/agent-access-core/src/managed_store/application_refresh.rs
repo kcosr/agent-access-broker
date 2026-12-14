@@ -396,27 +396,31 @@ impl ManagedStore {
             return Ok(ApplicationRevocation::Unknown);
         }
         let tx = self.begin(Class::Exclusive).await?;
-        let now = Utc::now();
-        let actor = format!("application:{}", registration.application_id);
-        let outcome = if let Some(token) = InstalledRefreshToken::parse(token) {
-            if let Some(grant) = owned_grant(&tx, registration, &token.handle_hash(hasher)?).await?
-            {
-                let revoked_tokens = end_grant(&tx, &grant.grant_id, &actor, now).await?;
-                ApplicationRevocation::InstalledGrant {
-                    principal_id: grant.principal_id,
-                    access_id: grant.access_id,
-                    grant_id: grant.grant_id,
-                    revoked_tokens,
+        let result = async {
+            let now = Utc::now();
+            let actor = format!("application:{}", registration.application_id);
+            let outcome = if let Some(token) = InstalledRefreshToken::parse(token) {
+                if let Some(grant) =
+                    owned_grant(&tx, registration, &token.handle_hash(hasher)?).await?
+                {
+                    let revoked_tokens = end_grant(&tx, &grant.grant_id, &actor, now).await?;
+                    ApplicationRevocation::InstalledGrant {
+                        principal_id: grant.principal_id,
+                        access_id: grant.access_id,
+                        grant_id: grant.grant_id,
+                        revoked_tokens,
+                    }
+                } else {
+                    ApplicationRevocation::Unknown
                 }
             } else {
-                ApplicationRevocation::Unknown
-            }
-        } else {
-            revoke_installed_broker_token(&tx, registration, &hasher.hash(token)?, &actor, now)
-                .await?
-        };
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(outcome)
+                revoke_installed_broker_token(&tx, registration, &hasher.hash(token)?, &actor, now)
+                    .await?
+            };
+            Ok(outcome)
+        }
+        .await;
+        tx.finish(result).await
     }
 }
 

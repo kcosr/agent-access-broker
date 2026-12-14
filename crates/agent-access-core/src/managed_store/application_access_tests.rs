@@ -936,6 +936,95 @@ async fn expired_requests_and_codes_are_refused() {
 }
 
 #[tokio::test]
+async fn authorization_refusals_rollback_consumption_and_reuse_the_backend() {
+    let store = fixture().await;
+    let request_id = request(&store).await;
+    let state = async || {
+        let tx = store.begin(Class::Read).await.unwrap();
+        let row = tx
+            .fetch_one(
+                "SELECT pg_backend_pid(), consumed_at IS NULL,
+                    (SELECT COUNT(*) FROM application_authorization_codes),
+                    (SELECT COUNT(*) FROM application_access)
+             FROM application_authorization_requests WHERE request_hash=$1",
+                bind![request_hash(&request_id)],
+                |row| {
+                    Ok((
+                        row.get::<i32>(0)?,
+                        row.get::<bool>(1)?,
+                        row.get::<u64>(2)?,
+                        row.get::<u64>(3)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        row
+    };
+    let before = state().await;
+    assert_eq!(before, (before.0, true, 0, 0));
+    let decide = async |id: &str, current: Option<ApplicationRegistration>, approve: bool| {
+        store
+            .decide_application_authorization(&hasher(), id, "alice", &registered(current), approve)
+            .await
+    };
+    let active = Some(registration(false));
+    assert!(matches!(
+        decide("invalid", active.clone(), true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, before);
+    assert!(matches!(
+        decide(&request_id, None, true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, before);
+
+    // Exercise a lost conditional update after reading a valid request.
+    sql(
+        &store,
+        "CREATE FUNCTION main.skip_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RETURN NULL; END; $$;
+         CREATE TRIGGER skip_claim BEFORE UPDATE OF consumed_at
+           ON main.application_authorization_requests
+           FOR EACH ROW EXECUTE FUNCTION main.skip_claim()",
+    )
+    .await;
+    assert!(matches!(
+        decide(&request_id, active.clone(), true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    sql(
+        &store,
+        "DROP TRIGGER skip_claim ON main.application_authorization_requests;
+         DROP FUNCTION main.skip_claim()",
+    )
+    .await;
+    assert_eq!(state().await, before);
+
+    let disabled = Some(ApplicationRegistration {
+        terms: None,
+        ..registration(false)
+    });
+    assert!(matches!(
+        decide(&request_id, disabled, true).await,
+        Err(ManagedStoreError::ApplicationAccessDenied(
+            ApplicationConnectDenial::ConnectingDisabled
+        ))
+    ));
+    assert_eq!(state().await, before);
+    let cancelled = decide(&request_id, active.clone(), false).await.unwrap();
+    assert!(cancelled.code.is_none());
+    assert_eq!(state().await, (before.0, false, 0, 0));
+    assert!(matches!(
+        decide(&request_id, active, true).await,
+        Err(ManagedStoreError::ApplicationAuthorizationInvalid)
+    ));
+    assert_eq!(state().await, (before.0, false, 0, 0));
+}
+
+#[tokio::test]
 async fn a_person_who_may_not_connect_is_refused_and_can_still_return() {
     let store = fixture().await;
     principal(&store, "robot", "service_account").await;
@@ -1987,7 +2076,9 @@ async fn pending_requests_are_bounded() {
     request(&store).await;
     {
         let conn = store.pg_client().await;
-        let additional = APPLICATION_AUTHORIZATION_MAX_PENDING - 1;
+        // One extra expired request exercises committed housekeeping on a
+        // capacity refusal. The remaining unexpired requests fill the cap.
+        let additional = APPLICATION_AUTHORIZATION_MAX_PENDING;
         let inserted = conn
             .execute(
                 "INSERT INTO application_authorization_requests
@@ -1995,7 +2086,8 @@ async fn pending_requests_are_bounded() {
                   encryption_nonce, created_at, expires_at)
              SELECT sha256(convert_to(i::text,'UTF8')), $1, $1, 'confidential',
                     decode(repeat('00', 16), 'hex'), decode(repeat('00', 12), 'hex'),
-                    '2000-01-01T00:00:00Z', '2999-01-01T00:00:00Z'
+                    '2000-01-01T00:00:00Z',
+                    CASE WHEN i = 1 THEN '2000-01-01T00:00:01Z' ELSE '2999-01-01T00:00:00Z' END
              FROM generate_series(1, $2::bigint) AS n(i)",
                 &[&APP, &i64::try_from(additional).unwrap()],
             )
@@ -2013,6 +2105,14 @@ async fn pending_requests_are_bounded() {
             .await,
         Err(ManagedStoreError::ApplicationAuthorizationCapacity)
     ));
+    let tx = store.begin(Class::Snapshot).await.unwrap();
+    assert_eq!(
+        count_table(&tx, "application_authorization_requests")
+            .await
+            .unwrap(),
+        APPLICATION_AUTHORIZATION_MAX_PENDING
+    );
+    tx.commit().await.unwrap();
     // Expired requests make room.
     sql(
         &store,

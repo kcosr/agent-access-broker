@@ -73,7 +73,7 @@ impl ManagedStore {
                 else {
                     return Ok(ApplicationTokenStatus::Inactive);
                 };
-                if key_access(&tx, &record.key_id, &normalized_timestamp(now))
+                if key_access(&tx, &record.key_id)
                     .await?
                     .is_none_or(|access| access.application_id != application_id)
                 {

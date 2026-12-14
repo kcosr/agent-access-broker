@@ -1704,10 +1704,9 @@ async fn evaluate_record(
         }
     }
     let application_terms = if record.origin == AccessKeyOrigin::Application {
-        let Some(access) =
-            application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))
-                .await?
-                .filter(|access| access.enabled)
+        let Some(access) = application_access::key_access(conn, &record.key_id)
+            .await?
+            .filter(|access| access.enabled)
         else {
             return inactive(AccessKeyInactiveReason::Revoked);
         };

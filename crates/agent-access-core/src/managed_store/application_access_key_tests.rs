@@ -900,6 +900,18 @@ async fn imported_credential_instants_agree_for_counts_revocation_and_retention(
     let mut access = access_for_principal(&tx, "alice", access_id, now)
         .await
         .unwrap();
+    query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let key = key_access(&tx, "ak_live").await.unwrap().unwrap();
+            assert_eq!(key.access_id, access.access_id);
+            assert_eq!(key.version, access.version);
+            query::BUSINESS_READS.with(|trace| {
+                let reads = trace.borrow();
+                assert_eq!(reads.len(), 1);
+                assert!(!reads[0].contains("broker_tokens") && !reads[0].contains("COUNT("));
+            });
+        })
+        .await;
     project_access_grants(&tx, &mut access, now, &BTreeMap::new())
         .await
         .unwrap();

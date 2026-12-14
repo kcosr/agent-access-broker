@@ -579,24 +579,39 @@ async fn access_for_principal(
         .ok_or(ManagedStoreError::ApplicationAccessNotFound)
 }
 
-/// The access and its settings, provided the key's grant still belongs to it.
-/// The key keeps both links after the access or grant is removed.
+/// The fields needed for one application key's resolution. Counting a
+/// user's other keys and Broker tokens belongs to management reads.
+pub(super) struct KeyAccess {
+    pub(super) access_id: String,
+    pub(super) application_id: String,
+    pub(super) enabled: bool,
+    pub(super) read_only: bool,
+    pub(super) version: i64,
+}
+
+/// Require the original grant and access. The key keeps both links
+/// after the access or grant is removed.
 pub(super) async fn key_access(
     conn: &Session,
     key_id: &str,
-    now: &str,
-) -> Result<Option<ApplicationAccessRecord>, ManagedStoreError> {
+) -> Result<Option<KeyAccess>, ManagedStoreError> {
     conn.fetch_optional(
-        &format!(
-            "SELECT {} FROM application_access a
-             JOIN access_keys k ON k.application_access_id = a.access_id
-             JOIN application_grants g ON g.grant_id = k.application_grant_id
-               AND g.access_id = a.access_id
-             WHERE k.key_id = $2 AND g.rotates = 0 AND g.client_id IS NULL",
-            access_columns()
-        ),
-        bind![now, key_id],
-        access_from_row,
+        "SELECT a.access_id, a.application_id, a.enabled, a.read_only, a.version
+         FROM application_access a
+         JOIN access_keys k ON k.application_access_id = a.access_id
+         JOIN application_grants g ON g.grant_id = k.application_grant_id
+           AND g.access_id = a.access_id
+         WHERE k.key_id = $1 AND g.rotates = 0 AND g.client_id IS NULL",
+        bind![key_id],
+        |row| {
+            Ok(KeyAccess {
+                access_id: row.get(0)?,
+                application_id: row.get(1)?,
+                enabled: row.get(2)?,
+                read_only: row.get(3)?,
+                version: row.get(4)?,
+            })
+        },
     )
     .await
     .map_err(sql_unavailable)
@@ -1041,46 +1056,51 @@ impl ManagedStore {
             )
             .map_err(|_| ManagedStoreError::CredentialEncryptFailed)?;
         let tx = self.begin(Class::Exclusive).await?;
-        let now = Utc::now();
-        let created_at = normalized_timestamp(now);
-        let expires_at = normalized_timestamp(
-            now + Duration::seconds(APPLICATION_AUTHORIZATION_REQUEST_TTL_SECONDS),
-        );
-        // A browser authorization can finish under an old configuration
-        // snapshot. Only a fenced token exchange purges by configured TTLs.
-        purge(&tx, now, &BTreeMap::new()).await?;
-        let pending: i64 = tx
-            .fetch_one(
-                "SELECT COUNT(1) FROM application_authorization_requests",
-                bind![],
-                |row| row.get(0),
-            )
-            .await
-            .map_err(sql_unavailable)?;
-        if pending as u64 >= APPLICATION_AUTHORIZATION_MAX_PENDING {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Err(ManagedStoreError::ApplicationAuthorizationCapacity);
-        }
-        tx.execute(
-            "INSERT INTO application_authorization_requests
+        let result = async {
+            let now = Utc::now();
+            let created_at = normalized_timestamp(now);
+            let expires_at = normalized_timestamp(
+                now + Duration::seconds(APPLICATION_AUTHORIZATION_REQUEST_TTL_SECONDS),
+            );
+            // A browser authorization can finish under an old configuration
+            // snapshot. Only a fenced token exchange purges by configured TTLs.
+            purge(&tx, now, &BTreeMap::new()).await?;
+            let pending: i64 = tx
+                .fetch_one(
+                    "SELECT COUNT(1) FROM application_authorization_requests",
+                    bind![],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if pending as u64 >= APPLICATION_AUTHORIZATION_MAX_PENDING {
+                // Commit the retention pass even when the remaining requests fill the queue.
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO application_authorization_requests
              (request_hash, application_id, client_id, client_type, encrypted_payload,
               encryption_nonce, created_at, expires_at, consumed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
-            bind![
-                hash,
-                registration.application_id,
-                registration.client_id(),
-                registration.client_type.as_str(),
-                ciphertext,
-                nonce.as_slice(),
-                created_at,
-                expires_at
-            ],
-        )
-        .await
-        .map_err(sql_unavailable)?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(request_id)
+                bind![
+                    hash,
+                    registration.application_id,
+                    registration.client_id(),
+                    registration.client_type.as_str(),
+                    ciphertext,
+                    nonce.as_slice(),
+                    created_at,
+                    expires_at
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            Ok(Some(request_id))
+        }
+        .await;
+        tx.finish(result)
+            .await?
+            .ok_or(ManagedStoreError::ApplicationAuthorizationCapacity)
     }
 
     /// The pending request `request_id` names. An unknown, used or expired
@@ -1130,93 +1150,98 @@ impl ManagedStore {
     ) -> Result<ApplicationAuthorizationDecision, ManagedStoreError> {
         validate_principal_id(principal)?;
         let tx = self.begin(Class::Exclusive).await?;
-        let now = Utc::now();
-        let current = normalized_timestamp(now);
-        let pending = pending_request(&tx, hasher, request_id, now).await?;
-        let registration = registration(&pending.client_id)
-            .filter(|registration| pending.matches_registration(registration))
-            .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
-        // The exclusive guard still protects the expiry checked above.
-        let consumed = tx
-            .execute(
-                "UPDATE application_authorization_requests SET consumed_at = $2
+        let result = async {
+            let now = Utc::now();
+            let current = normalized_timestamp(now);
+            let pending = pending_request(&tx, hasher, request_id, now).await?;
+            let registration = registration(&pending.client_id)
+                .filter(|registration| pending.matches_registration(registration))
+                .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
+            // The exclusive guard still protects the expiry checked above.
+            let consumed = tx
+                .execute(
+                    "UPDATE application_authorization_requests SET consumed_at = $2
                  WHERE request_hash = $1 AND consumed_at IS NULL AND expires_at = $3",
-                bind![request_hash(request_id), current, pending.expires_at],
-            )
-            .await
-            .map_err(sql_unavailable)?;
-        if consumed != 1 {
-            return Err(ManagedStoreError::ApplicationAuthorizationInvalid);
-        }
-        let mut decision = ApplicationAuthorizationDecision {
-            application_id: pending.application_id.clone(),
-            client_id: registration.client_id.clone(),
-            parameters: pending.parameters,
-            code: None,
-            access: None,
-        };
-        if !approve {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Ok(decision);
-        }
-        if let Some(denial) = connect_denial(
-            &tx,
-            principal,
-            &pending.application_id,
-            registration.terms.is_some(),
-            now,
-        )
-        .await?
-        {
-            return Err(ManagedStoreError::ApplicationAccessDenied(denial));
-        }
-        let access_id = match existing_access(&tx, principal, &pending.application_id, now).await? {
-            // The existing consent, its tokens and its settings stay as
-            // they are until the code is exchanged.
-            Some(existing) => existing.access_id,
-            None => {
-                let access_id = Uuid::new_v4().to_string();
-                tx.execute(
-                    "INSERT INTO application_access
-                     (access_id, principal_id, application_id, enabled, read_only, version,
-                      created_at, connected_at, updated_at, updated_by, last_used_at)
-                     VALUES ($1, $2, $3, 1, 0, 1, $4, $4, $4, $2, NULL)",
-                    bind![access_id, principal, pending.application_id, current],
+                    bind![request_hash(request_id), current, pending.expires_at],
                 )
                 .await
                 .map_err(sql_unavailable)?;
-                access_id
+            if consumed != 1 {
+                return Err(ManagedStoreError::ApplicationAuthorizationInvalid);
             }
-        };
-        let code = generate_application_secret(AUTHORIZATION_CODE_PREFIX);
-        let code_ttl = match pending.client_type {
-            ApplicationClientType::Confidential => APPLICATION_AUTHORIZATION_CODE_TTL_SECONDS,
-            ApplicationClientType::Public => APPLICATION_PUBLIC_CODE_TTL_SECONDS,
-        };
-        tx.execute(
-            "INSERT INTO application_authorization_codes
+            let mut decision = ApplicationAuthorizationDecision {
+                application_id: pending.application_id.clone(),
+                client_id: registration.client_id.clone(),
+                parameters: pending.parameters,
+                code: None,
+                access: None,
+            };
+            if !approve {
+                return Ok(decision);
+            }
+            if let Some(denial) = connect_denial(
+                &tx,
+                principal,
+                &pending.application_id,
+                registration.terms.is_some(),
+                now,
+            )
+            .await?
+            {
+                return Err(ManagedStoreError::ApplicationAccessDenied(denial));
+            }
+            let access_id =
+                match existing_access(&tx, principal, &pending.application_id, now).await? {
+                    // The existing consent, its tokens and its settings stay as
+                    // they are until the code is exchanged.
+                    Some(existing) => existing.access_id,
+                    None => {
+                        let access_id = Uuid::new_v4().to_string();
+                        tx.execute(
+                            "INSERT INTO application_access
+                     (access_id, principal_id, application_id, enabled, read_only, version,
+                      created_at, connected_at, updated_at, updated_by, last_used_at)
+                     VALUES ($1, $2, $3, 1, 0, 1, $4, $4, $4, $2, NULL)",
+                            bind![access_id, principal, pending.application_id, current],
+                        )
+                        .await
+                        .map_err(sql_unavailable)?;
+                        access_id
+                    }
+                };
+            let code = generate_application_secret(AUTHORIZATION_CODE_PREFIX);
+            let code_ttl = match pending.client_type {
+                ApplicationClientType::Confidential => APPLICATION_AUTHORIZATION_CODE_TTL_SECONDS,
+                ApplicationClientType::Public => APPLICATION_PUBLIC_CODE_TTL_SECONDS,
+            };
+            tx.execute(
+                "INSERT INTO application_authorization_codes
              (code_hash, access_id, application_id, client_id, client_type, redirect_uri,
               code_challenge, resource, created_at, expires_at, consumed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)",
-            bind![
-                hasher.hash(&code)?,
-                access_id,
-                pending.application_id,
-                pending.client_id,
-                pending.client_type.as_str(),
-                decision.parameters.redirect_uri,
-                decision.parameters.code_challenge,
-                decision.parameters.resource,
-                current,
-                normalized_timestamp(now + Duration::seconds(code_ttl)),
-            ],
-        )
-        .await
-        .map_err(sql_unavailable)?;
-        decision.access = Some(access_for_principal(&tx, principal, &access_id, now).await?);
-        decision.code = Some(code);
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(decision)
+                bind![
+                    hasher.hash(&code)?,
+                    access_id,
+                    pending.application_id,
+                    pending.client_id,
+                    pending.client_type.as_str(),
+                    decision.parameters.redirect_uri,
+                    decision.parameters.code_challenge,
+                    decision.parameters.resource,
+                    current,
+                    normalized_timestamp(now + Duration::seconds(code_ttl)),
+                ],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            decision.access = Some(access_for_principal(&tx, principal, &access_id, now).await?);
+            decision.code = Some(code);
+            Ok(decision)
+        }
+        .await;
+        // A refused approval rolls back the tentative consumed_at. An
+        // explicit cancellation is a successful decision and consumes it.
+        tx.finish(result).await
     }
 
     /// Exchanges a code or refresh token of `application_id` for a new agent
@@ -1597,57 +1622,62 @@ impl ManagedStore {
         unlisted_client_id_remains_unlisted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<ApplicationTokenReconciliation>, ManagedStoreError> {
         let tx = self.begin(Class::Exclusive).await?;
-        let now = Utc::now();
-        let live = live_application_credentials(&tx, now).await?;
-        let mut registrations = BTreeMap::<String, Option<ApplicationRegistration>>::new();
-        let mut ended = BTreeMap::new();
-        for credential in live {
-            let application_id = &credential.application_id;
-            let current = registrations
-                .entry(application_id.clone())
-                .or_insert_with(|| {
-                    registration(application_id)
-                        .filter(|current| current.application_id == *application_id)
-                });
-            let reason = match current.as_ref() {
-                None => ApplicationTokenReconciliationReason::RegistrationRemoved,
-                Some(current)
-                    if !credential.matches_client(current, unlisted_client_id_remains_unlisted) =>
-                {
-                    ApplicationTokenReconciliationReason::ClientChanged
-                }
-                Some(current) => match current.terms.as_ref() {
-                    None => ApplicationTokenReconciliationReason::ConnectingDisabled,
-                    Some(terms)
-                        if credential
-                            .broker_scopes
-                            .as_deref()
-                            .is_some_and(|scopes| !token_within_terms(scopes, terms)) =>
+        let result = async {
+            let now = Utc::now();
+            let live = live_application_credentials(&tx, now).await?;
+            let mut registrations = BTreeMap::<String, Option<ApplicationRegistration>>::new();
+            let mut ended = BTreeMap::new();
+            for credential in live {
+                let application_id = &credential.application_id;
+                let current = registrations
+                    .entry(application_id.clone())
+                    .or_insert_with(|| {
+                        registration(application_id)
+                            .filter(|current| current.application_id == *application_id)
+                    });
+                let reason = match current.as_ref() {
+                    None => ApplicationTokenReconciliationReason::RegistrationRemoved,
+                    Some(current)
+                        if !credential
+                            .matches_client(current, unlisted_client_id_remains_unlisted) =>
                     {
-                        ApplicationTokenReconciliationReason::RegistrationNarrowed
+                        ApplicationTokenReconciliationReason::ClientChanged
                     }
-                    Some(_) => continue,
-                },
-            };
-            let (table, id_column) = if credential.broker_scopes.is_some() {
-                ("broker_tokens", "token_id")
-            } else {
-                ("access_keys", "key_id")
-            };
-            let count = revoke_linked(
-                &tx,
-                table,
-                id_column,
-                &credential.id,
-                "system:application_registration",
-                now,
-            )
-            .await?;
-            *ended
-                .entry((credential.application_id, reason))
-                .or_insert(0) += count;
+                    Some(current) => match current.terms.as_ref() {
+                        None => ApplicationTokenReconciliationReason::ConnectingDisabled,
+                        Some(terms)
+                            if credential
+                                .broker_scopes
+                                .as_deref()
+                                .is_some_and(|scopes| !token_within_terms(scopes, terms)) =>
+                        {
+                            ApplicationTokenReconciliationReason::RegistrationNarrowed
+                        }
+                        Some(_) => continue,
+                    },
+                };
+                let (table, id_column) = if credential.broker_scopes.is_some() {
+                    ("broker_tokens", "token_id")
+                } else {
+                    ("access_keys", "key_id")
+                };
+                let count = revoke_linked(
+                    &tx,
+                    table,
+                    id_column,
+                    &credential.id,
+                    "system:application_registration",
+                    now,
+                )
+                .await?;
+                *ended
+                    .entry((credential.application_id, reason))
+                    .or_insert(0) += count;
+            }
+            Ok(ended)
         }
-        tx.commit().await.map_err(sql_unavailable)?;
+        .await;
+        let ended = tx.finish(result).await?;
         Ok(ended
             .into_iter()
             .map(

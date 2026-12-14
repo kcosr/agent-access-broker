@@ -31,7 +31,7 @@ pub(super) async fn resolve(
     ) {
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
-    let access = application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))
+    let access = application_access::key_access(conn, &record.key_id)
         .await?
         .filter(|access| access.enabled)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
