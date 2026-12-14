@@ -418,36 +418,82 @@ pub(super) async fn rewrap(
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let result = async {
-    let rows = {
-        let statement = &format!("SELECT {COLUMNS} FROM oauth_revocations WHERE key_id=$1");
-        collect_rows(
-            tx.fetch(statement, bind![from], from_row)
-                .await
-                .map_err(sql_unavailable)?,
-        )?
-    };
-    let count = rows.len() as u64;
-    for row in rows {
-        let material = decrypt(ring, &row)?.ok_or_else(invalid_row)?;
-        let encrypted = encrypt(ring, row.identity(), &row.cause, &material, to)?;
-        tx.execute(
-            "UPDATE oauth_revocations SET key_id=$2, nonce=$3, ciphertext=$4 WHERE revocation_id=$1",
-            bind![row.id, encrypted.key_id, encrypted.nonce, encrypted.ciphertext],
-        ).await
-        .map_err(sql_unavailable)?;
+    let statement = format!(
+        "SELECT {COLUMNS} FROM oauth_revocations
+         WHERE key_id=$1 AND ($2 IS NULL OR revocation_id>$2)
+         ORDER BY revocation_id LIMIT $3 FOR UPDATE"
+    );
+    let mut pages = rewrap::Pages::<String>::new(
+        store,
+        from,
+        "SELECT count(*) FROM oauth_revocations WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = tx
+                .fetch(&statement, bind![from, after, limit], from_row)
+                .await?;
+            let mut ids = Vec::new();
+            let mut changes = rewrap::Changes::default();
+            for row in rows {
+                let row = row?;
+                let material = decrypt(ring, &row)?.ok_or_else(invalid_row)?;
+                let encrypted = encrypt(ring, row.identity(), &row.cause, &material, to)?;
+                changes.push(row.nonce.ok_or_else(invalid_row)?, encrypted);
+                ids.push(row.id);
+            }
+            let written = tx
+                .execute(
+                    "UPDATE oauth_revocations AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6) AS p(id,previous,nonce,ciphertext)
+                 WHERE m.revocation_id=p.id AND m.key_id=$1 AND m.nonce=p.previous",
+                    bind![
+                        from,
+                        to,
+                        ids,
+                        changes.previous,
+                        changes.nonces,
+                        changes.ciphertexts
+                    ],
+                )
+                .await?;
+            changes.checked(ids.pop(), written)
+        }
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    let returns = late_return::rewrap(tx.raw(), ring, from, to)
-        .await
-        .map_err(|error| match error {
-            late_return::Error::Driver(error) => ManagedStoreError::from(error),
-            late_return::Error::Crypto(error) => error,
-            _ => ManagedStoreError::CredentialDecryptFailed,
-        })?;
-    Ok(count + returns)
-    }.await;
-    tx.finish(result).await
+    let (written, _) = pages.counts();
+    let mut pages = rewrap::Pages::<Uuid>::new(
+        store,
+        from,
+        "SELECT count(*) FROM main.oauth_refresh_results WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let (last, visited, written) =
+                late_return::rewrap(tx.raw(), ring, from, to, after.copied(), limit)
+                    .await
+                    .map_err(|error| match error {
+                        late_return::Error::Driver(error) => ManagedStoreError::from(error),
+                        late_return::Error::Crypto(error) => error,
+                        _ => ManagedStoreError::CredentialDecryptFailed,
+                    })?;
+            Ok(rewrap::Page {
+                last,
+                visited,
+                written,
+            })
+        }
+        .await;
+        pages.finish(transaction, result).await?;
+    }
+    let (returns, _) = pages.counts();
+    Ok(written + returns)
 }
 
 /// A removed or replaced registration can no longer safely revoke. Clear
@@ -714,9 +760,10 @@ impl ManagedStore {
             let conn = self.begin(Class::Snapshot).await?;
             let statement =
                 "SELECT revocation_id FROM oauth_revocations WHERE ciphertext IS NOT NULL";
-            let ids = collect_rows(conn.fetch(statement, bind![], |row| row.get(0)).await?)?;
-            conn.commit().await?;
-            ids
+            let result =
+                async { collect_rows(conn.fetch(statement, bind![], |row| row.get(0)).await?) }
+                    .await;
+            conn.finish(result).await?
         };
         for id in &ids {
             self.oauth_revocation_update(&ring, id, |row| {

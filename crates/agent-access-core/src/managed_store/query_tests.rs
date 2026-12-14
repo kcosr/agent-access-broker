@@ -1,6 +1,94 @@
 // Query-shape tests run against a real isolated PostgreSQL deployment.
 // The control-plane ownership check is outside BUSINESS_READS.
 
+#[tokio::test]
+async fn credential_rewrap_commits_whole_pages_and_resumes_by_key() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let ring = key_ring_with_keys("k1", &[("k1", 7), ("k2", 8)]);
+    create_alice(&store).await;
+    for n in 0..67 {
+        store
+            .upsert_user_credential(
+                &ring,
+                CredentialWriteRequest {
+                    owner_principal_id: "alice".into(),
+                    service: "jira".into(),
+                    name: format!("key-{n}"),
+                    profile: "jira-cloud-api-token".into(),
+                    credential_kind: "basic_api_token".into(),
+                    secret: json!({"username":"alice@example.com","token":format!("pat-{n}")}),
+                    metadata: json!({"displayName":"Jira"}),
+                    actor: "alice".into(),
+                },
+                crate::CredentialManagementPurpose::Administrative,
+            )
+            .await
+            .unwrap();
+    }
+    let (_, proof) = store
+        .resolve_user_credential_with_material_fence(
+            &ring,
+            "alice",
+            "jira",
+            "key-0",
+            &["jira-cloud-api-token".into()],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // A damaged envelope in the second page must undo that entire page.
+    let client = store.pg_client().await;
+    const FLIP: &str = "UPDATE credential_secret_material
+        SET secret_ciphertext = set_byte(secret_ciphertext, 0, get_byte(secret_ciphertext, 0) # 1)
+        WHERE credential_id = (SELECT credential_id FROM credential_secret_material
+            ORDER BY credential_id OFFSET 52 LIMIT 1)";
+    assert_eq!(client.execute(FLIP, &[]).await.unwrap(), 1);
+    assert!(matches!(
+        store.rewrap_credentials(&ring, "k1", "k2", "admin").await,
+        Err(ManagedStoreError::CredentialDecryptFailed)
+    ));
+    let count = client
+        .query_one(
+            "SELECT count(*) FROM credential_secret_material WHERE key_id='k2'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(count.get::<_, i64>(0), 32);
+    assert_eq!(
+        store.active_credential_key_ids().await.unwrap(),
+        ["k1", "k2"]
+    );
+
+    assert_eq!(client.execute(FLIP, &[]).await.unwrap(), 1);
+    store.check_ready(Some(&ring)).await.unwrap();
+    for (source, expected) in [("k1", 35), ("k1", 0), ("k2", 67)] {
+        let summary = store
+            .rewrap_credentials(&ring, source, "k2", "admin")
+            .await
+            .unwrap();
+        assert_eq!((summary.rewrapped, summary.conflicts), (expected, 0));
+        proof.validate_current().unwrap();
+    }
+    assert_eq!(store.active_credential_key_ids().await.unwrap(), ["k2"]);
+    let new_keys = key_ring_with_keys("k2", &[("k2", 8)]);
+    store.check_ready(Some(&new_keys)).await.unwrap();
+    let credential = store
+        .resolve_user_credential(
+            &new_keys,
+            "alice",
+            "jira",
+            "key-0",
+            &["jira-cloud-api-token".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(credential, jira_cloud_credential("pat-0"));
+}
+
 async fn managed_backend_id(store: &ManagedStore, class: Class) -> i32 {
     let tx = store.begin(class).await.unwrap();
     let pid = tx
@@ -88,6 +176,104 @@ async fn managed_rejections_reuse_the_guarded_backend() {
         .await
         .unwrap();
     assert_eq!(managed_backend_id(&store, Class::Snapshot).await, reader);
+}
+
+#[tokio::test]
+async fn browser_session_checks_and_last_used_share_one_transaction() {
+    let (_temp, store) = identity_test_store().await;
+    create_alice(&store).await;
+    let tokens = broker_token_hasher_for_test(71);
+    let method = store
+        .enable_local_password(
+            &local_password_hasher_for_test(27),
+            local_write("first-password"),
+        )
+        .await
+        .unwrap()
+        .method;
+    let issued = store
+        .issue_browser_session(
+            &tokens,
+            BrowserSessionIssueRequest {
+                principal_id: "alice".into(),
+                login_method: "local_password".into(),
+                login_method_id: Some(method.login_method_id),
+                ttl_seconds: 3600,
+                password_change_required: false,
+                created_by: "alice".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let backend = managed_backend_id(&store, Class::Usage).await;
+    let db = store.pg_client().await;
+    let used = async || {
+        db.query_one(
+            "SELECT last_used_at IS NOT NULL FROM broker_tokens WHERE token_id=$1",
+            &[&issued.record.token_id],
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    };
+    // A password update one nanosecond later wins, even when its RFC3339
+    // spelling sorts before the original authentication timestamp.
+    db.batch_execute(
+        "UPDATE browser_sessions SET auth_time='2026-01-01T00:00:00Z';
+         UPDATE principal_login_methods SET password_set_at='2026-01-01T00:00:00.000000001Z'",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.resolve_browser_session(&tokens, &issued.token).await,
+        Err(ManagedStoreError::BrokerTokenRevoked)
+    ));
+    assert!(!used().await);
+    assert_eq!(managed_backend_id(&store, Class::Usage).await, backend);
+    db.batch_execute(
+        "UPDATE principal_login_methods SET password_set_at='2026-01-01T02:00:00+02:00'",
+    )
+    .await
+    .unwrap();
+    query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let identity = store
+                .resolve_browser_session(&tokens, &issued.token)
+                .await
+                .unwrap();
+            assert_eq!(
+                identity.sign_in_methods.local_password,
+                SignInMethodStatus::Active
+            );
+            assert_eq!(
+                identity.sign_in_methods.microsoft,
+                SignInMethodStatus::Absent
+            );
+            assert_eq!(query::BUSINESS_READS.with(|reads| reads.borrow().len()), 3);
+        })
+        .await;
+    assert!(used().await);
+    assert_eq!(managed_backend_id(&store, Class::Usage).await, backend);
+    let agent = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    let all = query::BUSINESS_READS
+        .scope(std::cell::RefCell::default(), async {
+            let result = store.admin_broker_tokens(None).await.unwrap();
+            assert_eq!(query::BUSINESS_READS.with(|reads| reads.borrow().len()), 1);
+            result
+        })
+        .await;
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .any(|(r, browser)| r.token_id == issued.record.token_id && *browser)
+    );
+    assert!(
+        all.iter()
+            .any(|(r, browser)| r.token_id == agent.record.token_id && !browser)
+    );
+    assert_eq!(store.admin_broker_tokens(Some("alice")).await.unwrap(), all);
 }
 
 #[tokio::test]

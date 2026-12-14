@@ -349,6 +349,13 @@ pub(super) fn resolve_policy(
     }
 }
 
+// A left join retains owners with no contexts, including invalid enabled
+// settings. Decode those as an empty list for the usual policy validation.
+const CONTEXTS: &str = "COALESCE(
+    array_agg(c.execution_context ORDER BY c.execution_context)
+        FILTER (WHERE c.execution_context IS NOT NULL),
+    ARRAY[]::text[])";
+
 pub(super) async fn policy_at_conn(
     directory_on: bool,
     conn: &Session,
@@ -363,27 +370,34 @@ pub(super) async fn policy_at_conn(
     if principal.agent_token_issuance.mode == PrincipalAgentTokenIssuance::Inherit
         && environment.authority() == AgentTokenIssuanceAuthority::Managed
     {
-        let membership =
-            effective_membership_at_conn(directory_on, conn, &principal.principal_id, resolved_at)
-                .await?;
-        for group_id in membership.policy_groups {
-            let mode: Option<String> = conn
-                .fetch_optional(
-                    "SELECT agent_token_issuance FROM groups WHERE group_id=$1 AND status='active'",
-                    bind![&group_id],
-                    |row| row.get(0),
-                )
-                .await
-                .map_err(sql_unavailable)?;
-            if let Some(mode) = mode {
-                let setting = GroupAgentTokenIssuanceSetting::new(
-                    mode.parse().map_err(|_| invalid_stored_policy())?,
-                    load_contexts(conn, false, &group_id).await?,
-                )
-                .map_err(|_| invalid_stored_policy())?;
-                setting.validate_stored(environment.contexts())?;
-                contributions.push((group_id, setting));
-            }
+        let external = microsoft_contributions(directory_on);
+        let sql = format!(
+            "WITH membership AS (
+                SELECT group_id FROM principal_groups WHERE principal_id=$3
+                UNION
+                SELECT group_id FROM ({external}) AS microsoft WHERE principal_id=$3
+             )
+             SELECT g.group_id, g.agent_token_issuance, {CONTEXTS}
+             FROM membership m JOIN groups g USING (group_id)
+             LEFT JOIN group_agent_token_issuance_contexts c USING (group_id)
+             WHERE g.status='active'
+             GROUP BY g.group_id, g.agent_token_issuance ORDER BY g.group_id"
+        );
+        let rows = conn
+            .records(
+                &sql,
+                bind![resolved_at, directory_on, &principal.principal_id],
+            )
+            .await?;
+        for row in rows {
+            let mode = row.get::<String>(1)?;
+            let setting = GroupAgentTokenIssuanceSetting::new(
+                mode.parse().map_err(|_| invalid_stored_policy())?,
+                row.get(2)?,
+            )
+            .map_err(|_| invalid_stored_policy())?;
+            setting.validate_stored(environment.contexts())?;
+            contributions.push((row.get(0)?, setting));
         }
     }
     Ok(resolve_policy(
@@ -539,24 +553,29 @@ pub(super) async fn replace_contexts(
 }
 
 pub(super) async fn validate_context_rows(conn: &Session) -> Result<(), ManagedStoreError> {
-    identity_access::check_identity_token_rows(conn).await?;
-    oidc_membership_renewal::check_rows(conn).await?;
-    imported_documents::check_rows(conn).await?;
-
-    for (owners, column, principal) in [
-        ("principals", "principal_id", true),
-        ("groups", "group_id", false),
+    for (owners, column, children, principal) in [
+        (
+            "principals",
+            "principal_id",
+            "principal_agent_token_issuance_contexts",
+            true,
+        ),
+        (
+            "groups",
+            "group_id",
+            "group_agent_token_issuance_contexts",
+            false,
+        ),
     ] {
-        let statement = &format!("SELECT {column}, agent_token_issuance FROM {owners}");
-        let rows = collect_rows(
-            conn.fetch(statement, bind![], |row| {
-                Ok((row.get::<String>(0)?, row.get::<String>(1)?))
-            })
-            .await
-            .map_err(sql_unavailable)?,
-        )?;
-        for (owner, mode) in rows {
-            let contexts = load_contexts(conn, principal, &owner).await?;
+        let sql = format!(
+            "SELECT o.{column}, o.agent_token_issuance, {CONTEXTS}
+             FROM {owners} o LEFT JOIN {children} c USING ({column})
+             GROUP BY o.{column}, o.agent_token_issuance ORDER BY o.{column}"
+        );
+        for row in conn.records(&sql, bind![]).await? {
+            let owner: String = row.get(0)?;
+            let mode: String = row.get(1)?;
+            let contexts = row.get(2)?;
             let valid = if principal {
                 mode.parse().and_then(|mode| {
                     PrincipalAgentTokenIssuanceSetting::new(mode, contexts).map(|_| ())

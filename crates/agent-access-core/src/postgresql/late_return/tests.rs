@@ -208,6 +208,51 @@ async fn reject_wrong_capability_stale_identity_and_tampered_result() {
 }
 
 #[tokio::test]
+async fn rewrap_pages_advance_past_a_locked_receipt_without_retiring_its_issuing_key() {
+    let (db, driver) = fixture().await;
+    let keys = ring(&["old", "new"]);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let permit = issue(&driver, &keys).await;
+        ids.push(permit.identity.attempt_id);
+        let deposit = permit.seal(&keys, &successor()).unwrap();
+        assert_eq!(
+            deposit.submit(&driver, deadline()).await.unwrap(),
+            DepositStatus::Accepted
+        );
+    }
+    ids.sort();
+    let mut db_client = crate::postgresql::test_support::test_client(db.config()).await;
+    let sender = db_client.transaction().await.unwrap();
+    sender
+        .query_one(
+            "SELECT 1 FROM main.oauth_refresh_permits WHERE attempt_id=$1 FOR UPDATE",
+            &[&ids[1]],
+        )
+        .await
+        .unwrap();
+    let tx = writer(&driver).await;
+    let page = rewrap(&tx, &keys, "old", "new", None, 2).await.unwrap();
+    assert_eq!(page, (Some(ids[1]), 2, 1));
+    tx.commit_if(|| true).await.unwrap();
+    let tx = writer(&driver).await;
+    let next = rewrap(&tx, &keys, "old", "new", page.0, 2).await.unwrap();
+    assert_eq!(next, (Some(ids[2]), 1, 1));
+    tx.commit_if(|| true).await.unwrap();
+    sender.rollback().await.unwrap();
+    let tx = writer(&driver).await;
+    let retry = rewrap(&tx, &keys, "old", "new", None, 2).await.unwrap();
+    assert_eq!(retry, (Some(ids[1]), 1, 1));
+    for id in ids {
+        let received = lock(&tx, id).await.unwrap().unwrap();
+        assert_eq!(received.identity.issued_key_id, "old");
+        assert_eq!(received.required_key(), "new");
+        assert!(received.successor(&ring(&["new"])).unwrap().is_some());
+    }
+    tx.commit_if(|| true).await.unwrap();
+}
+
+#[tokio::test]
 async fn rewrap_a_received_result_without_reviving_a_used_permit() {
     let (_db, driver) = fixture().await;
     let keys = ring(&["old", "new"]);
@@ -224,8 +269,14 @@ async fn rewrap_a_received_result_without_reviving_a_used_permit() {
         DepositStatus::Accepted
     );
     let tx = writer(&driver).await;
-    assert_eq!(rewrap(&tx, &keys, "old", "new").await.unwrap(), 1);
-    assert_eq!(rewrap(&tx, &keys, "old", "new").await.unwrap(), 0);
+    assert_eq!(
+        rewrap(&tx, &keys, "old", "new", None, 1).await.unwrap(),
+        (Some(id), 1, 1)
+    );
+    assert_eq!(
+        rewrap(&tx, &keys, "old", "new", None, 1).await.unwrap(),
+        (None, 0, 0)
+    );
     tx.commit_if(|| true).await.unwrap();
     assert_eq!(
         deposit.submit(&driver, deadline()).await.unwrap(),

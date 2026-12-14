@@ -1558,36 +1558,56 @@ pub(super) async fn rewrap(
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let result = async {
-        let mut count = 0;
-        for mut row in secret_rows(&tx)
-            .await?
-            .into_iter()
-            .filter(|r| r.key_id == from)
-        {
-            let plaintext = decrypt(ring, &row)?;
-            row.key_id = to.into();
-            let encrypted = encrypt(ring, &row, &plaintext)?;
-            tx.execute(
-                "UPDATE imported_secret_material
-                 SET key_id=$3, nonce=$4, ciphertext=$5
-                 WHERE service=$1 AND purpose=$2",
-                bind![
+    let mut pages = rewrap::Pages::<(String, String)>::new(
+        store,
+        from,
+        "SELECT count(*) FROM imported_secret_material WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = tx.fetch(
+                "SELECT service,purpose,credential_kind,material_version,key_id,nonce,ciphertext
+                 FROM imported_secret_material
+                 WHERE key_id=$1 AND ($2 IS NULL OR (service,purpose)>($2,$3))
+                 ORDER BY service,purpose LIMIT $4 FOR UPDATE",
+                bind![from, after.map(|k| &k.0), after.map(|k| &k.1), limit],
+                secret_from_row,
+            ).await?;
+            let mut changes = rewrap::Pairs::default();
+            for row in rows {
+                let mut row = row?;
+                let plaintext = zeroize::Zeroizing::new(decrypt(ring, &row)?);
+                row.key_id = to.into();
+                let encrypted = encrypt(ring, &row, &plaintext)?;
+                changes.push(
                     row.service,
                     row.purpose,
+                    row.material_version,
+                    row.nonce,
+                    encrypted,
+                );
+            }
+            changes
+                .apply(
+                    tx,
+                    from,
                     to,
-                    encrypted.nonce,
-                    encrypted.ciphertext,
-                ],
-            )
-            .await?;
-            count += 1;
+                    "UPDATE imported_secret_material AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6,$7,$8)
+                   AS p(service,purpose,version,previous,nonce,ciphertext)
+                 WHERE m.service=p.service AND m.purpose=p.purpose
+                   AND m.material_version=p.version AND m.key_id=$1 AND m.nonce=p.previous",
+                )
+                .await
         }
-        Ok(count)
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    .await;
-    tx.finish(result).await
+    let (written, _) = pages.counts();
+    Ok(written)
 }
 
 #[cfg(test)]

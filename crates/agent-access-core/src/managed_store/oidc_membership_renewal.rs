@@ -939,15 +939,6 @@ async fn provider_for(
         .ok_or_else(invalid_row)
 }
 
-/// Every row is well formed and belongs to a Microsoft login method. The
-/// 031 structural validator and readiness run it.
-pub(super) async fn check_rows(conn: &Session) -> Result<(), ManagedStoreError> {
-    for row in rows(conn, "", None).await? {
-        row.record()?;
-    }
-    Ok(())
-}
-
 /// Every row is well formed, and every row holding a token decrypts under
 /// `ring` to a well-formed payload.
 pub(super) async fn check_ready(
@@ -978,40 +969,66 @@ pub(super) async fn rewrap(
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let result = async {
-        let rows = rows(&tx, "WHERE r.key_id = $1", Some(from)).await?;
-        let count = rows.len() as u64;
-        if let Some(provider) = provider_for(&tx, &rows).await? {
-            for row in &rows {
+    let statement = format!(
+        "SELECT {COLUMNS} {FROM}
+         WHERE r.key_id=$1 AND ($2 IS NULL OR r.login_method_id>$2)
+         ORDER BY r.login_method_id LIMIT $3 FOR UPDATE OF r"
+    );
+    let mut pages = rewrap::Pages::<String>::new(
+        store,
+        from,
+        "SELECT count(*) FROM oidc_membership_renewals WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = collect_rows(
+                tx.fetch(&statement, bind![from, after, limit], from_row)
+                    .await?,
+            )?;
+            let provider = provider_for(tx, &rows).await?;
+            let mut ids = Vec::new();
+            let mut versions = Vec::new();
+            let mut changes = rewrap::Changes::default();
+            for row in rows {
                 row.record()?;
-                let (Some(key_id), Some(nonce), Some(ciphertext)) =
+                let binding = row.binding(provider.as_ref().ok_or_else(invalid_row)?);
+                let (Some(key), Some(nonce), Some(ciphertext)) =
                     (&row.key_id, &row.nonce, &row.ciphertext)
                 else {
                     return Err(invalid_row());
                 };
-                let binding = row.binding(&provider);
-                let payload = decrypt(ring, &binding, key_id, nonce, ciphertext)?;
-                let encrypted = encrypt(ring, &binding, to, &payload)?;
-                tx.execute(
-                    "UPDATE oidc_membership_renewals SET key_id = $3, nonce = $4, ciphertext = $5
-                 WHERE login_method_id = $1 AND token_version = $2",
+                let payload = decrypt(ring, &binding, key, nonce, ciphertext)?;
+                changes.push(nonce.clone(), encrypt(ring, &binding, to, &payload)?);
+                ids.push(row.login_method_id);
+                versions.push(row.token_version);
+            }
+            let written = tx
+                .execute(
+                    "UPDATE oidc_membership_renewals AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6,$7) AS p(id,version,previous,nonce,ciphertext)
+                 WHERE m.login_method_id=p.id AND m.token_version=p.version
+                   AND m.key_id=$1 AND m.nonce=p.previous",
                     bind![
-                        row.login_method_id,
-                        row.token_version,
-                        encrypted.key_id,
-                        encrypted.nonce,
-                        encrypted.ciphertext
+                        from,
+                        to,
+                        ids,
+                        versions,
+                        changes.previous,
+                        changes.nonces,
+                        changes.ciphertexts
                     ],
                 )
-                .await
-                .map_err(sql_unavailable)?;
-            }
+                .await?;
+            changes.checked(ids.pop(), written)
         }
-        Ok(count)
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    .await;
-    tx.finish(result).await
+    let (written, _) = pages.counts();
+    Ok(written)
 }
 
 /// The login's highest trusted raw iat and whether renewal can also write evidence.
@@ -1444,52 +1461,63 @@ impl ManagedStore {
         now: impl FnOnce() -> DateTime<Utc>,
     ) -> Result<OidcMembershipRenewalAttempt, ManagedStoreError> {
         let tx = self.begin(Class::Exclusive).await?;
-        let now_time = DateTime::<Utc>::from_timestamp(now().timestamp(), 0)
+        let result = Self::stage_membership_renewal_start(&tx, key_ring, request, now()).await;
+        if matches!(result, Ok(OidcMembershipRenewalAttempt::Skipped(_))) {
+            tx.rollback().await?;
+            return result;
+        }
+        tx.finish(result).await
+    }
+
+    async fn stage_membership_renewal_start(
+        tx: &Session,
+        key_ring: &CredentialKeyRing,
+        request: &OidcMembershipRenewalAttemptRequest,
+        now: DateTime<Utc>,
+    ) -> Result<OidcMembershipRenewalAttempt, ManagedStoreError> {
+        let now_time = DateTime::<Utc>::from_timestamp(now.timestamp(), 0)
             .ok_or_else(|| input_invalid("membership renewal time is invalid"))?;
         let now = normalized_timestamp(now_time);
-        let skip = async |tx: Session, reason| {
-            tx.rollback().await?;
-            Ok(OidcMembershipRenewalAttempt::Skipped(reason))
-        };
-        let provider = match oidc_provider_state(&tx).await? {
+        let skip = OidcMembershipRenewalAttempt::Skipped;
+        let provider = match oidc_provider_state(tx).await? {
             Some(provider)
                 if provider.enabled
                     && provider.config_generation == request.config_generation
-                    && super::microsoft_directory::directory_applied(&tx).await? != Some(true) =>
+                    && super::microsoft_directory::directory_applied(tx).await? != Some(true) =>
             {
                 provider
             }
-            _ => return skip(tx, OidcMembershipRenewalSkip::ProviderChanged).await,
+            _ => return Ok(skip(OidcMembershipRenewalSkip::ProviderChanged)),
         };
-        let Some(method) = renewable_method(&tx, &request.login_method_id).await? else {
-            return skip(tx, OidcMembershipRenewalSkip::NotRenewable).await;
+        let Some(method) = renewable_method(tx, &request.login_method_id).await? else {
+            return Ok(skip(OidcMembershipRenewalSkip::NotRenewable));
         };
-        let Some(row) = row(&tx, &request.login_method_id).await? else {
-            return skip(tx, OidcMembershipRenewalSkip::NotRenewable).await;
+        let Some(row) = row(tx, &request.login_method_id).await? else {
+            return Ok(skip(OidcMembershipRenewalSkip::NotRenewable));
         };
         let record = row.record()?;
         if record.state == OidcMembershipRenewalState::Ended {
-            return skip(tx, OidcMembershipRenewalSkip::NotRenewable).await;
+            return Ok(skip(OidcMembershipRenewalSkip::NotRenewable));
         }
         if let Some(next) = record.next_attempt_after.as_deref()
             && stored_time(next)? > now_time
         {
-            return skip(tx, OidcMembershipRenewalSkip::NotDue).await;
+            return Ok(skip(OidcMembershipRenewalSkip::NotDue));
         }
         if let Some(last) = record.last_attempt_at.as_deref()
             && now_time.signed_duration_since(stored_time(last)?)
                 < Duration::seconds(MEMBERSHIP_RENEWAL_MIN_ATTEMPT_INTERVAL_SECONDS)
         {
-            return skip(tx, OidcMembershipRenewalSkip::AttemptInterval).await;
+            return Ok(skip(OidcMembershipRenewalSkip::AttemptInterval));
         }
         let Some(ttl) = provider.external_membership_ttl_seconds else {
-            return skip(tx, OidcMembershipRenewalSkip::ProviderChanged).await;
+            return Ok(skip(OidcMembershipRenewalSkip::ProviderChanged));
         };
         let ahead = i64::try_from(ttl / 4).unwrap_or(i64::MAX);
-        if let Some(valid_until) = evidence_valid_until(&tx, &method.login_method_id).await?
+        if let Some(valid_until) = evidence_valid_until(tx, &method.login_method_id).await?
             && stored_time(&valid_until)?.signed_duration_since(now_time) > Duration::seconds(ahead)
         {
-            return skip(tx, OidcMembershipRenewalSkip::EvidenceCurrent).await;
+            return Ok(skip(OidcMembershipRenewalSkip::EvidenceCurrent));
         }
         let material = row.material(key_ring, &provider)?.ok_or_else(invalid_row)?;
         tx.execute(
@@ -1504,7 +1532,7 @@ impl ManagedStore {
             fence: OidcMembershipRenewalFence {
                 login_method_id: method.login_method_id.clone(),
                 principal_id: method.principal_id.clone(),
-                last_flow_sequence: last_flow_sequence(&tx, &subject).await?,
+                last_flow_sequence: last_flow_sequence(tx, &subject).await?,
                 external_subject: subject,
                 config_generation: provider.config_generation,
                 tenant_id: provider.tenant_id.clone(),
@@ -1517,7 +1545,6 @@ impl ManagedStore {
             material,
             failure_count: record.failure_count,
         };
-        tx.commit().await.map_err(sql_unavailable)?;
         Ok(OidcMembershipRenewalAttempt::Started(Box::new(start)))
     }
 
@@ -1536,7 +1563,6 @@ impl ManagedStore {
         request: OidcMembershipRenewalCommitRequest,
     ) -> Result<OidcMembershipRenewalCommit, ManagedStoreError> {
         let now_time = parse_time(&request.now)?;
-        let now = normalized_timestamp(now_time);
         let rotation_allowed = matches!(
             request.result,
             OidcMembershipRenewalResult::Renewed { .. }
@@ -1565,8 +1591,25 @@ impl ManagedStore {
             _ => None,
         };
         let tx = self.begin(Class::Exclusive).await?;
-        let Some((provider, row)) = fence_holds(&tx, &request.fence).await? else {
+        let result = self
+            .stage_membership_renewal_commit(&tx, request, now_time, next_attempt_after)
+            .await;
+        if matches!(result, Ok(OidcMembershipRenewalCommit::Superseded)) {
             tx.rollback().await?;
+            return result;
+        }
+        tx.finish(result).await
+    }
+
+    async fn stage_membership_renewal_commit(
+        &self,
+        tx: &Session,
+        request: OidcMembershipRenewalCommitRequest,
+        now_time: DateTime<Utc>,
+        next_attempt_after: Option<String>,
+    ) -> Result<OidcMembershipRenewalCommit, ManagedStoreError> {
+        let now = normalized_timestamp(now_time);
+        let Some((provider, row)) = fence_holds(tx, &request.fence).await? else {
             return Ok(OidcMembershipRenewalCommit::Superseded);
         };
         let login_method_id = request.fence.login_method_id.as_str();
@@ -1597,20 +1640,19 @@ impl ManagedStore {
                     .ok_or_else(|| input_invalid("membership renewal iat is invalid"))?;
             let valid_until = evidence_at + Duration::seconds(ttl);
             if valid_until <= now_time {
-                tx.rollback().await?;
                 return Ok(OidcMembershipRenewalCommit::Superseded);
             }
             if issued_at > row.observation_iat {
-                let before = evidence_bindings(&tx, login_method_id).await?;
+                let before = evidence_bindings(tx, login_method_id).await?;
                 let (matched, source) = match groups {
                     Some(ids) => (
-                        matched_external_group_bindings(&tx, ids).await?,
+                        matched_external_group_bindings(tx, ids).await?,
                         OidcMembershipEvidence::Replaced,
                     ),
                     None => (Vec::new(), OidcMembershipEvidence::GroupsNotReceived),
                 };
                 replace_oidc_membership_evidence_tx(
-                    &tx,
+                    tx,
                     login_method_id,
                     &matched,
                     source,
@@ -1621,7 +1663,7 @@ impl ManagedStore {
                     },
                 )
                 .await?;
-                membership_changed = evidence_bindings(&tx, login_method_id).await? != before;
+                membership_changed = evidence_bindings(tx, login_method_id).await? != before;
                 evidence = Some(source);
             } else {
                 evidence = Some(OidcMembershipEvidence::KeptNewer);
@@ -1629,7 +1671,7 @@ impl ManagedStore {
         }
         if let Some(rotation) = &request.rotation {
             rotate(
-                &tx,
+                tx,
                 &row,
                 &provider,
                 &rotation.key_ring,
@@ -1641,7 +1683,7 @@ impl ManagedStore {
         }
         match &request.result {
             OidcMembershipRenewalResult::Renewed { issued_at, .. } => {
-                raise_observation(&tx, login_method_id, *issued_at, &now).await?;
+                raise_observation(tx, login_method_id, *issued_at, &now).await?;
                 tx.execute(
                     "UPDATE oidc_membership_renewals
                      SET state = 'active', ended_reason = NULL, failure_count = 0,
@@ -1659,7 +1701,7 @@ impl ManagedStore {
                 ..
             } => {
                 if let Some(issued_at) = observed_issued_at {
-                    raise_observation(&tx, login_method_id, *issued_at, &now).await?;
+                    raise_observation(tx, login_method_id, *issued_at, &now).await?;
                 }
                 let state = match code {
                     OidcMembershipRenewalFailureCode::Throttled
@@ -1700,19 +1742,18 @@ impl ManagedStore {
                 .map_err(sql_unavailable)?;
             }
         }
-        let record = self::row(&tx, login_method_id)
+        let record = self::row(tx, login_method_id)
             .await?
             .ok_or_else(invalid_row)?
             .record()?;
         let membership = effective_membership_at_conn(
             self.microsoft_directory,
-            &tx,
+            tx,
             &request.fence.principal_id,
             &now,
         )
         .await?;
-        let valid_until = evidence_valid_until(&tx, login_method_id).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
+        let valid_until = evidence_valid_until(tx, login_method_id).await?;
         Ok(OidcMembershipRenewalCommit::Committed(Box::new(
             OidcMembershipRenewalCommitted {
                 principal_id: request.fence.principal_id,

@@ -256,28 +256,31 @@ async fn require_current(
         .ok_or(ManagedStoreError::OidcLoginMethodConflict)
 }
 
+pub(super) const PROJECTION: &str = "SELECT enrollment_id, principal_id, tenant_id, match_email,
+    revision, created_at, updated_at, created_by, updated_by FROM pending_microsoft_enrollments";
+
+pub(super) fn from_row(row: &Record, start: usize) -> Decoded<MicrosoftEnrollmentRecord> {
+    Ok(MicrosoftEnrollmentRecord {
+        enrollment_id: row.get(start)?,
+        principal_id: row.get(start + 1)?,
+        tenant_id: row.get(start + 2)?,
+        match_email: row.get(start + 3)?,
+        revision: u64::try_from(row.get::<i64>(start + 4)?).map_err(|_| DriverError::failed())?,
+        created_at: row.get(start + 5)?,
+        updated_at: row.get(start + 6)?,
+        created_by: row.get(start + 7)?,
+        updated_by: row.get(start + 8)?,
+    })
+}
+
 pub(super) async fn read(
     conn: &Session,
     principal_id: &str,
 ) -> Result<Option<MicrosoftEnrollmentRecord>, ManagedStoreError> {
     conn.fetch_optional(
-        "SELECT enrollment_id, principal_id, tenant_id, match_email, revision,
-         created_at, updated_at, created_by, updated_by FROM pending_microsoft_enrollments
-         WHERE principal_id = $1",
+        &format!("{PROJECTION} WHERE principal_id = $1"),
         bind![principal_id],
-        |row| {
-            Ok(MicrosoftEnrollmentRecord {
-                enrollment_id: row.get(0)?,
-                principal_id: row.get(1)?,
-                tenant_id: row.get(2)?,
-                match_email: row.get(3)?,
-                revision: u64::try_from(row.get::<i64>(4)?).map_err(|_| DriverError::failed())?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-                created_by: row.get(7)?,
-                updated_by: row.get(8)?,
-            })
-        },
+        |row| from_row(row, 0),
     )
     .await
     .map_err(sql_unavailable)
@@ -418,23 +421,21 @@ pub(super) async fn refresh_display_name(
 pub(super) async fn check_rows(conn: &Session) -> Result<(), ManagedStoreError> {
     let invalid =
         || ManagedStoreError::SchemaInvalid("pending Microsoft enrollment is invalid".into());
-    let statement = "SELECT principal_id FROM pending_microsoft_enrollments";
-    let owners: Vec<String> = collect_rows(
-        conn.fetch(statement, bind![], |row| row.get(0))
-            .await
-            .map_err(sql_unavailable)?,
-    )?;
+    // Every pending enrollment must have a human owner and no Microsoft
+    // login, including a disabled login. Keep unmatched owners visible.
+    let sql = format!(
+        "SELECT p.kind, m.login_method_id IS NOT NULL, e.*
+         FROM ({PROJECTION}) e
+         LEFT JOIN principals p ON p.principal_id=e.principal_id
+         LEFT JOIN principal_login_methods m ON m.principal_id=e.principal_id
+              AND m.method='oidc' AND m.external_provider='microsoft'"
+    );
+    let rows = conn.records(&sql, bind![]).await?;
     let provider = oidc_provider_state(conn).await?;
-    for owner in owners {
-        let record = read(conn, &owner).await?.ok_or_else(invalid)?;
-        let kind: String = conn
-            .fetch_one(
-                "SELECT kind FROM principals WHERE principal_id = $1",
-                bind![&owner],
-                |row| row.get(0),
-            )
-            .await
-            .map_err(sql_unavailable)?;
+    for row in rows {
+        let record = from_row(&row, 2)?;
+        let kind: String = row.get(0)?;
+        let has_login: bool = row.get(1)?;
         if kind != "user"
             || record.revision == 0
             || record.revision > i64::MAX as u64
@@ -445,9 +446,7 @@ pub(super) async fn check_rows(conn: &Session) -> Result<(), ManagedStoreError> 
             || provider
                 .as_ref()
                 .is_none_or(|provider| provider.tenant_id != record.tenant_id)
-            || oidc_login_method_for_principal(conn, &owner)
-                .await?
-                .is_some()
+            || has_login
             || validate_actor(&record.created_by).is_err()
             || validate_actor(&record.updated_by).is_err()
             || DateTime::parse_from_rfc3339(&record.created_at).is_err()

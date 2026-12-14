@@ -144,8 +144,11 @@ impl ManagedStore {
 
     pub async fn check_schema_ready(&self) -> Result<(), ManagedStoreError> {
         let tx = self.begin(Class::Read).await?;
-        schema::check_ledger(tx.raw()).await.map_err(map_schema)?;
-        tx.commit().await.map_err(sql_unavailable)
+        let result = schema::check_ledger(tx.raw())
+            .await
+            .map(drop)
+            .map_err(map_schema);
+        tx.finish(result).await
     }
 
     pub async fn check_ready(
@@ -161,9 +164,7 @@ impl ManagedStore {
         }
         let result = async {
             let tx = self.begin(Class::Integrity).await?;
-            schema::admit(tx.raw()).await.map_err(map_schema)?;
-            let result = verify_material_at(&tx, keys).await;
-            tx.finish(result).await
+            inspect(tx, keys).await
         }
         .await;
         // A timeout or loss of contact is not evidence of corrupt material.
@@ -188,10 +189,17 @@ impl ManagedStore {
         keys: Option<&CredentialKeyRing>,
     ) -> Result<(), ManagedStoreError> {
         let tx = Session::verify(driver).await?;
-        schema::admit(tx.raw()).await.map_err(map_schema)?;
-        let result = verify_material_at(&tx, keys).await;
-        tx.finish(result).await
+        inspect(tx, keys).await
     }
+}
+
+async fn inspect(tx: Session, keys: Option<&CredentialKeyRing>) -> Result<(), ManagedStoreError> {
+    let result = async {
+        schema::admit(tx.raw()).await.map_err(map_schema)?;
+        verify_material_at(&tx, keys).await
+    }
+    .await;
+    tx.finish(result).await
 }
 
 fn map_schema(error: schema::SchemaError) -> ManagedStoreError {

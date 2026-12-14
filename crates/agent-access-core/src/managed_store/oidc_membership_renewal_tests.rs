@@ -2457,6 +2457,65 @@ async fn renewal_hint_is_read_with_identity_only_when_renewal_applies() {
     );
 }
 
+#[tokio::test]
+async fn renewal_errors_and_skips_finish_the_guarded_connection() {
+    let f = fixture(true).await;
+    let method = renewable_alice(&f, -2800).await;
+    let backend = async || {
+        let tx = f.store.begin(Class::Exclusive).await.unwrap();
+        let id = tx
+            .fetch_one("SELECT pg_backend_pid()", bind![], |r| r.get::<i32>(0))
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        id
+    };
+    let original = backend().await;
+    let start = f
+        .store
+        .start_oidc_membership_renewal(
+            &next_only_ring(),
+            &OidcMembershipRenewalAttemptRequest {
+                login_method_id: method.clone(),
+                config_generation: f.generation,
+            },
+            || DateTime::<Utc>::from_timestamp(f.now, 0).unwrap(),
+        )
+        .await;
+    assert!(matches!(
+        start,
+        Err(ManagedStoreError::EncryptionKeyMissing(_))
+    ));
+    assert_eq!(backend().await, original);
+    let start = f.start(&method, 0).await;
+    assert!(matches!(
+        f.attempt(&method, 1).await,
+        OidcMembershipRenewalAttempt::Skipped(_)
+    ));
+    assert_eq!(backend().await, original);
+    let invalid = f
+        .store
+        .commit_oidc_membership_renewal(OidcMembershipRenewalCommitRequest {
+            fence: start.fence.clone(),
+            now: at(&f, 1),
+            result: renewed(i64::MIN, &[GROUP_A]),
+            rotation: None,
+        })
+        .await;
+    assert!(matches!(invalid, Err(ManagedStoreError::InputInvalid(_))));
+    assert_eq!(backend().await, original);
+    committed(
+        f.commit(&start.fence, 1, renewed(f.now, &[GROUP_B]), None)
+            .await,
+    );
+    assert!(matches!(
+        f.commit(&start.fence, 2, renewed(f.now, &[GROUP_B]), None)
+            .await,
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert_eq!(backend().await, original);
+}
+
 /// An attempt starts only inside the renewal window, at the provider's
 /// generation, for an eligible non-ended row whose backoff passed and whose
 /// previous attempt started at least 60 s ago. The start is durable and

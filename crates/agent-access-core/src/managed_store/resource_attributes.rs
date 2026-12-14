@@ -390,24 +390,59 @@ pub(super) async fn rewrap(
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let mut count = 0;
-    for mut row in rows(&tx, None)
-        .await?
-        .into_iter()
-        .filter(|row| row.key_id == from)
-    {
-        let plaintext = decrypt(ring, &row)?;
-        row.key_id = to.into();
-        let encrypted = encrypt(ring, &row, &plaintext)?;
-        tx.execute(
-            "UPDATE resource_secret_material SET key_id=$3,nonce=$4,ciphertext=$5 WHERE resource_id=$1 AND attribute_name=$2",
-            bind![row.resource_id,row.name,to,encrypted.nonce,encrypted.ciphertext],
-        ).await.map_err(sql_unavailable)?;
-        count += 1;
+    let mut pages = rewrap::Pages::<(String, String)>::new(
+        store,
+        from,
+        "SELECT count(*) FROM resource_secret_material WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = tx
+                .fetch(
+                    "SELECT m.resource_id,r.resource_type,m.attribute_name,m.material_version,
+                        m.key_id,m.nonce,m.ciphertext
+                 FROM resource_secret_material m JOIN resources r ON r.resource_id=m.resource_id
+                 WHERE m.key_id=$1 AND ($2 IS NULL OR (m.resource_id,m.attribute_name)>($2,$3))
+                 ORDER BY m.resource_id,m.attribute_name LIMIT $4 FOR UPDATE OF m",
+                    bind![from, after.map(|k| &k.0), after.map(|k| &k.1), limit],
+                    attribute_row_from_row,
+                )
+                .await?;
+            let mut changes = rewrap::Pairs::default();
+            for row in rows {
+                let mut row = row?;
+                let plaintext = zeroize::Zeroizing::new(decrypt(ring, &row)?);
+                row.key_id = to.into();
+                let encrypted = encrypt(ring, &row, &plaintext)?;
+                changes.push(
+                    row.resource_id,
+                    row.name,
+                    row.material_version,
+                    row.nonce,
+                    encrypted,
+                );
+            }
+            changes
+                .apply(
+                    tx,
+                    from,
+                    to,
+                    "UPDATE resource_secret_material AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6,$7,$8)
+                   AS p(id,name,version,previous,nonce,ciphertext)
+                 WHERE m.resource_id=p.id AND m.attribute_name=p.name
+                   AND m.material_version=p.version AND m.key_id=$1 AND m.nonce=p.previous",
+                )
+                .await
+        }
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    tx.commit().await.map_err(sql_unavailable)?;
-    Ok(count)
+    let (written, _) = pages.counts();
+    Ok(written)
 }
 
 #[cfg(test)]

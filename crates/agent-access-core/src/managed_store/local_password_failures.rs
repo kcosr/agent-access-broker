@@ -94,45 +94,49 @@ pub(super) async fn record_failure(
     let ttl = Duration::seconds(lockout_ttl_seconds.min(MAX_LOCKOUT_TTL_SECONDS) as i64);
     let now_text = normalized_timestamp(now);
     let tx = store.begin(Class::Exclusive).await?;
-    prune(&tx, now, ttl).await?;
-    let mut row_source = source;
-    let mut existing = failure_row(&tx, principal_id, source).await?;
-    if existing.is_none() && source_row_count(&tx, principal_id).await? >= MAX_SOURCES_PER_PRINCIPAL
-    {
-        row_source = OVERFLOW_SOURCE;
-        existing = failure_row(&tx, principal_id, OVERFLOW_SOURCE).await?;
-    }
-    let failed_attempts = match existing {
-        // An expired lockout restarts the count.
-        Some((_, Some(locked_until))) if locked_until <= now_text => 1,
-        Some((failed_attempts, _)) => failed_attempts.saturating_add(1),
-        None => {
-            make_global_room(&tx, MAX_ROWS).await?;
-            1
+    let result = async {
+        prune(&tx, now, ttl).await?;
+        let mut row_source = source;
+        let mut existing = failure_row(&tx, principal_id, source).await?;
+        if existing.is_none()
+            && source_row_count(&tx, principal_id).await? >= MAX_SOURCES_PER_PRINCIPAL
+        {
+            row_source = OVERFLOW_SOURCE;
+            existing = failure_row(&tx, principal_id, OVERFLOW_SOURCE).await?;
         }
-    };
-    let locked_until = (failed_attempts >= i64::from(max_failed_attempts))
-        .then(|| normalized_timestamp(now + ttl));
-    tx.execute(
-        "INSERT INTO local_password_failures
-         (principal_id, source, failed_attempts, last_failed_at, locked_until)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT(principal_id, source) DO UPDATE SET
-           failed_attempts = excluded.failed_attempts,
-           last_failed_at = excluded.last_failed_at,
-           locked_until = excluded.locked_until",
-        bind![
-            principal_id,
-            row_source,
-            failed_attempts,
-            now_text,
-            locked_until
-        ],
-    )
-    .await
-    .map_err(sql_unavailable)?;
-    tx.commit().await.map_err(sql_unavailable)?;
-    Ok(locked_until.is_some())
+        let failed_attempts = match existing {
+            // An expired lockout restarts the count.
+            Some((_, Some(locked_until))) if locked_until <= now_text => 1,
+            Some((failed_attempts, _)) => failed_attempts.saturating_add(1),
+            None => {
+                make_global_room(&tx, MAX_ROWS).await?;
+                1
+            }
+        };
+        let locked_until = (failed_attempts >= i64::from(max_failed_attempts))
+            .then(|| normalized_timestamp(now + ttl));
+        tx.execute(
+            "INSERT INTO local_password_failures
+             (principal_id, source, failed_attempts, last_failed_at, locked_until)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT(principal_id, source) DO UPDATE SET
+               failed_attempts = excluded.failed_attempts,
+               last_failed_at = excluded.last_failed_at,
+               locked_until = excluded.locked_until",
+            bind![
+                principal_id,
+                row_source,
+                failed_attempts,
+                now_text,
+                locked_until
+            ],
+        )
+        .await
+        .map_err(sql_unavailable)?;
+        Ok(locked_until.is_some())
+    }
+    .await;
+    tx.finish(result).await
 }
 
 /// `(failed_attempts, locked_until)` of one row.

@@ -21,6 +21,9 @@ pub(super) enum Argument<'a> {
     Integer(Option<i64>),
     Text(Option<&'a str>),
     Bytes(Option<&'a [u8]>),
+    Integers(Option<&'a [i64]>),
+    Texts(Option<&'a [String]>),
+    ByteArrays(Option<&'a [Vec<u8>]>),
     Id(Option<Uuid>),
     Overflow,
 }
@@ -56,6 +59,21 @@ impl Bind for str {
 impl Bind for Vec<u8> {
     fn argument(v: Option<&Self>) -> Argument<'_> {
         Argument::Bytes(v.map(Vec::as_slice))
+    }
+}
+impl Bind for Vec<i64> {
+    fn argument(v: Option<&Self>) -> Argument<'_> {
+        Argument::Integers(v.map(Vec::as_slice))
+    }
+}
+impl Bind for Vec<String> {
+    fn argument(v: Option<&Self>) -> Argument<'_> {
+        Argument::Texts(v.map(Vec::as_slice))
+    }
+}
+impl Bind for Vec<Vec<u8>> {
+    fn argument(v: Option<&Self>) -> Argument<'_> {
+        Argument::ByteArrays(v.map(Vec::as_slice))
     }
 }
 impl Bind for [u8] {
@@ -113,6 +131,9 @@ fn typed<'a>(values: &'a [Argument<'_>]) -> Result<Vec<Typed<'a>>, DriverError> 
             Ok(match v {
                 Argument::Text(value) => (value, Type::TEXT),
                 Argument::Bytes(value) => (value, Type::BYTEA),
+                Argument::Integers(value) => (value, Type::INT8_ARRAY),
+                Argument::Texts(value) => (value, Type::TEXT_ARRAY),
+                Argument::ByteArrays(value) => (value, Type::BYTEA_ARRAY),
                 Argument::Integer(value) => (value, Type::INT8),
                 Argument::Id(value) => (value, Type::UUID),
                 Argument::Overflow => return Err(DriverError::failed()),

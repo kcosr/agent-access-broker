@@ -622,37 +622,59 @@ pub(super) async fn rewrap(
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let result = async {
-        let rows = {
-            let stmt = &format!("SELECT {COLUMNS} FROM oauth_slots WHERE key_id=$1");
-            collect_rows(
-                tx.fetch(stmt, bind![from], from_row)
-                    .await
-                    .map_err(sql_unavailable)?,
-            )?
-        };
-        let count = rows.len() as u64;
-        for row in rows {
-            let state = decrypt(ring, &row)?;
-            let encrypted = encrypt(ring, &row.owner, &row.registration, &state, to)?;
-            tx.execute(
-                "UPDATE oauth_slots SET key_id=$3, nonce=$4, ciphertext=$5
-             WHERE owner_principal_id=$1 AND registration_id=$2",
-                bind![
+    let statement = format!(
+        "SELECT {COLUMNS} FROM oauth_slots
+         WHERE key_id=$1 AND ($2 IS NULL OR (owner_principal_id,registration_id)>($2,$3))
+         ORDER BY owner_principal_id,registration_id LIMIT $4 FOR UPDATE"
+    );
+    let mut pages = rewrap::Pages::<(String, String)>::new(
+        store,
+        from,
+        "SELECT count(*) FROM oauth_slots WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = tx
+                .fetch(
+                    &statement,
+                    bind![from, after.map(|k| &k.0), after.map(|k| &k.1), limit],
+                    from_row,
+                )
+                .await?;
+            let mut changes = rewrap::Pairs::default();
+            for row in rows {
+                let row = row?;
+                let state = decrypt(ring, &row)?;
+                let encrypted = encrypt(ring, &row.owner, &row.registration, &state, to)?;
+                changes.push(
                     row.owner,
                     row.registration,
+                    row.generation,
+                    row.nonce,
+                    encrypted,
+                );
+            }
+            changes
+                .apply(
+                    tx,
+                    from,
                     to,
-                    encrypted.nonce,
-                    encrypted.ciphertext
-                ],
-            )
-            .await?;
+                    "UPDATE oauth_slots AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6,$7,$8)
+                   AS p(owner,registration,version,previous,nonce,ciphertext)
+                 WHERE m.owner_principal_id=p.owner AND m.registration_id=p.registration
+                   AND m.generation=p.version AND m.key_id=$1 AND m.nonce=p.previous",
+                )
+                .await
         }
-        Ok(count)
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    .await;
-    tx.finish(result).await
+    let (written, _) = pages.counts();
+    Ok(written)
 }
 
 pub(super) async fn check_configuration(
@@ -715,6 +737,50 @@ impl ManagedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rewrap_pages_across_both_halves_of_the_slot_key() {
+        let (_dir, store, ring) = test_fixture().await;
+        let tx = store.test_writer().await;
+        for owner in ["admin", "user"] {
+            for n in 0..34 {
+                let name = format!("slot-{n:02}");
+                let state = SlotState {
+                    generation: format!("{owner}-{name}"),
+                    config_fingerprint: "fingerprint".into(),
+                    credential_revision: "credential".into(),
+                    flows: BTreeMap::new(),
+                    connection: None,
+                };
+                write(&tx, &ring, owner, &name, &state).await.unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+        for from in ["one", "two"] {
+            assert_eq!(rewrap(&store, &ring, from, "two").await.unwrap(), 68);
+            let tx = store.begin(Class::Snapshot).await.unwrap();
+            for owner in ["admin", "user"] {
+                let slots = owner_slots(&tx, &ring, owner).await.unwrap();
+                assert_eq!(slots.len(), 34);
+                for (name, state) in slots {
+                    assert_eq!(state.generation, format!("{owner}-{name}"));
+                }
+            }
+            // The 68 new tuples came from three separate transactions.
+            let pages = tx
+                .fetch_one(
+                    "SELECT count(DISTINCT xmin::text) FROM oauth_slots WHERE key_id='two'",
+                    bind![],
+                    |r| r.get::<i64>(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pages, 3);
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(rewrap(&store, &ring, "one", "two").await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn snapshot_aad_key_readiness_rewrap_and_principal_disable() {
         let (_dir, store, ring) = test_fixture().await;

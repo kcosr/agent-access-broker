@@ -296,33 +296,34 @@ impl ManagedStore {
         validate_actor(created_by)?;
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
-require_human(&tx, principal).await?;
-        identity_access_conn(&tx, principal).await?;
-        let exists: bool = tx
-            .fetch_one(
-                "SELECT EXISTS(SELECT 1 FROM principal_username_bindings WHERE namespace=$1 AND username=$2)",
-                bind![namespace, username],
-                |row| row.get(0),
-            ).await
-            .map_err(sql_unavailable)?;
-        if exists {
-            return Err(ManagedStoreError::IdentityBindingConflict);
-        }
-        let binding_id = Uuid::new_v4().to_string();
-        let now = normalized_now_string();
-        tx.execute(
-            "INSERT INTO principal_username_bindings
+            require_human(&tx, principal).await?;
+            identity_access_conn(&tx, principal).await?;
+            let exists: bool = tx
+                .fetch_one(
+                    "SELECT EXISTS(SELECT 1 FROM principal_username_bindings WHERE namespace=$1 AND username=$2)",
+                    bind![namespace, username],
+                    |row| row.get(0),
+                ).await
+                .map_err(sql_unavailable)?;
+            if exists {
+                return Err(ManagedStoreError::IdentityBindingConflict);
+            }
+            let binding_id = Uuid::new_v4().to_string();
+            let now = normalized_now_string();
+            tx.execute(
+                "INSERT INTO principal_username_bindings
              (binding_id, principal_id, namespace, username, enabled, read_only, version,
               created_at, created_by, updated_at, updated_by)
              VALUES ($1, $2, $3, $4, 1, $5, 1, $6, $7, $6, $7)",
-            bind![
-                binding_id, principal, namespace, username, read_only, now, created_by
-            ],
-        ).await
-        .map_err(sql_unavailable)?;
-        let record = username_binding_conn(&tx, principal, &binding_id).await?;
-Ok(record)
-}.await;
+                bind![
+                    binding_id, principal, namespace, username, read_only, now, created_by
+                ],
+            ).await
+            .map_err(sql_unavailable)?;
+            let record = username_binding_conn(&tx, principal, &binding_id).await?;
+            Ok(record)
+        }
+        .await;
         tx.finish(result).await
     }
 

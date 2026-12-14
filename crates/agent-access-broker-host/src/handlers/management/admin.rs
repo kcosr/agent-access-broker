@@ -4282,18 +4282,11 @@ pub(crate) async fn admin_tokens_list(
         }
     };
     match management_store_call(&context, move |store| async move {
-        let tokens = match principal {
-            Some(principal) => store.list_broker_tokens_for_principal(&principal).await?,
-            None => store.list_broker_tokens().await?,
-        };
-        let mut records = Vec::with_capacity(tokens.len());
-        for token in tokens {
-            let browser_session = store
-                .broker_token_is_browser_session(&token.token_id)
-                .await?;
-            records.push(admin_token_record(token, browser_session));
-        }
-        Ok(records)
+        let records = store.admin_broker_tokens(principal.as_deref()).await?;
+        Ok(records
+            .into_iter()
+            .map(|(record, browser)| admin_token_record(record, browser))
+            .collect::<Vec<_>>())
     })
     .await
     {

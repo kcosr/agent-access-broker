@@ -33,6 +33,7 @@ mod imported_resource_types;
 pub use imported_resource_types::{
     DeletedResourceAttributes, ImportedTypeEffects, ImportedTypeTransaction,
 };
+mod listing;
 mod local_identity;
 pub use local_identity::LocalIdentityToken;
 mod local_password_failures;
@@ -92,7 +93,9 @@ use rand::rngs::OsRng;
 pub use resources::*;
 #[cfg(test)]
 pub(crate) mod commit_fault;
+mod credential_rewrap;
 mod query;
+pub(super) mod rewrap;
 mod storage;
 use crate::postgresql::{
     driver::{Class, Driver, DriverError, Outcome},
@@ -136,6 +139,8 @@ async fn verify_material_at(
     key_ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
     check_policy_revision_ready(conn).await?;
+    identity_access::check_identity_token_rows(conn).await?;
+    imported_documents::check_rows(conn).await?;
     agent_token_issuance::validate_context_rows(conn).await?;
     imported_gateway_routes::check_rows(conn).await?;
     microsoft_enrollments::check_rows(conn).await?;
@@ -143,7 +148,6 @@ async fn verify_material_at(
     account_usernames::check_rows(conn).await?;
     access_keys::check_rows(conn).await?;
     identity_access::check_integrity(conn).await?;
-    identity_access::check_identity_token_rows(conn).await?;
     check_secret_material_ready(conn, key_ring).await?;
     identity_tokens::check_ready(conn, key_ring).await?;
     oauth::check_ready(conn, key_ring).await?;
@@ -1253,65 +1257,66 @@ impl ManagedStore {
         validate_policy_grant_subject_remove_request(&request)?;
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
-let current = policy_grant_by_id(&tx, &request.grant_id).await?;
-        ensure_policy_management_scope(scope, &current.service)?;
-        ensure_policy_grant_version(&current, request.expected_version)?;
-        if current.status == "deleted" {
-            return Err(input_invalid(
-                "deleted policy grants cannot have subjects changed",
-            ));
-        }
-        if !current
-            .subjects
-            .iter()
-            .any(|subject| subject == &request.subject)
-        {
-            return Err(input_invalid("subject is not attached to policy grant"));
-        }
-
-        let now = normalized_now_string();
-        let mut updated = current.clone();
-        updated
-            .subjects
-            .retain(|subject| subject != &request.subject);
-        if updated.subjects.is_empty() && updated.status == "active" {
-            if request.last_subject_behavior == "disable_grant" {
-                updated.status = "disabled".to_string();
-                updated.disabled_at = Some(now.clone());
-                updated.deleted_at = None;
-            } else {
-                return Err(ManagedStoreError::PolicyValidationIssues(vec![
-                    PolicyValidationIssue {
-                        field: "subjects".to_string(),
-                        code: "empty".to_string(),
-                        message: "active policy grants must have at least one subject; use lastSubjectBehavior=disable_grant to remove the final subject".to_string(),
-                    },
-                ]));
+            let current = policy_grant_by_id(&tx, &request.grant_id).await?;
+            ensure_policy_management_scope(scope, &current.service)?;
+            ensure_policy_grant_version(&current, request.expected_version)?;
+            if current.status == "deleted" {
+                return Err(input_invalid(
+                    "deleted policy grants cannot have subjects changed",
+                ));
             }
-        }
-        updated.version += 1;
-        updated.updated_at = now.clone();
-        updated.updated_by = request.updated_by;
+            if !current
+                .subjects
+                .iter()
+                .any(|subject| subject == &request.subject)
+            {
+                return Err(input_invalid("subject is not attached to policy grant"));
+            }
 
-        let active_grants =
-            active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
-        let previous_revision = policy_revision(&tx).await?;
-        let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
-        let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
-        finalize_policy_mutation(
-            &tx,
-            previous_revision,
-            revision,
-            active_grants,
-            inactive_validation_grant,
-            validate_candidate,
-            async |tx, revision| {
-                update_policy_grant_record(tx, &updated).await?;
-                update_policy_revision(tx, revision).await?;
-                Ok(updated.clone())
-            },
-        ).await
-}.await;
+            let now = normalized_now_string();
+            let mut updated = current.clone();
+            updated
+                .subjects
+                .retain(|subject| subject != &request.subject);
+            if updated.subjects.is_empty() && updated.status == "active" {
+                if request.last_subject_behavior == "disable_grant" {
+                    updated.status = "disabled".to_string();
+                    updated.disabled_at = Some(now.clone());
+                    updated.deleted_at = None;
+                } else {
+                    return Err(ManagedStoreError::PolicyValidationIssues(vec![
+                        PolicyValidationIssue {
+                            field: "subjects".to_string(),
+                            code: "empty".to_string(),
+                            message: "active policy grants must have at least one subject; use lastSubjectBehavior=disable_grant to remove the final subject".to_string(),
+                        },
+                    ]));
+                }
+            }
+            updated.version += 1;
+            updated.updated_at = now.clone();
+            updated.updated_by = request.updated_by;
+
+            let active_grants =
+                active_policy_grants_with_replacement(&tx, Some(updated.clone()), None).await?;
+            let previous_revision = policy_revision(&tx).await?;
+            let revision = next_policy_revision(&previous_revision, &now, &updated.updated_by)?;
+            let inactive_validation_grant = (updated.status != "active").then_some(updated.clone());
+            finalize_policy_mutation(
+                &tx,
+                previous_revision,
+                revision,
+                active_grants,
+                inactive_validation_grant,
+                validate_candidate,
+                async |tx, revision| {
+                    update_policy_grant_record(tx, &updated).await?;
+                    update_policy_revision(tx, revision).await?;
+                    Ok(updated.clone())
+                },
+            ).await
+        }
+        .await;
         tx.finish_publication(result).await
     }
 
@@ -1537,48 +1542,49 @@ let current = policy_grant_by_id(&tx, &request.grant_id).await?;
         let now = normalized_now_string();
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
-let principal_count: i64 = tx
-            .fetch_one("SELECT COUNT(1) FROM principals", bind![], |row| row.get(0)).await
-            .map_err(sql_unavailable)?;
-        if principal_count != 0 {
-            return Err(input_invalid(
-                "initial admin bootstrap requires an empty principal table",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO principals
+            let principal_count: i64 = tx
+                .fetch_one("SELECT COUNT(1) FROM principals", bind![], |row| row.get(0)).await
+                .map_err(sql_unavailable)?;
+            if principal_count != 0 {
+                return Err(input_invalid(
+                    "initial admin bootstrap requires an empty principal table",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO principals
              (principal_id, kind, display_name, email, external_subject, status,
               created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
              VALUES ($1, 'user', $1, NULL, NULL, 'active', $2, $2, NULL, 'system:initial_admin', 'admin', 1, 'inherit')",
-            bind![request.principal_id, now],
-        ).await
-        .map_err(sql_unavailable)?;
-        tx.execute(
-            "INSERT INTO principal_login_methods
+                bind![request.principal_id, now],
+            ).await
+            .map_err(sql_unavailable)?;
+            tx.execute(
+                "INSERT INTO principal_login_methods
              (login_method_id, principal_id, method, external_provider, external_subject,
               status, password_hash_phc, password_set_at, must_change_password, created_at,
               updated_at, created_by, updated_by)
              VALUES ($1, $2, 'local_password', NULL, NULL, 'active', $3, $4, 1, $4, $4,
                      'system:initial_admin', 'system:initial_admin')",
-            bind![
-                login_method_id,
-                request.principal_id,
-                password_hash_phc,
-                now
-            ],
-        ).await
-        .map_err(sql_unavailable)?;
-        self.initialize_identity_token(&tx, &request.principal_id, "user").await?;
-        account_usernames::derive_on_creation(
-            &tx,
-            &self.account_username_policy(),
-            &request.principal_id,
-            "user",
-            "system:initial_admin",
-        ).await?;
-        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
-Ok(principal)
-}.await;
+                bind![
+                    login_method_id,
+                    request.principal_id,
+                    password_hash_phc,
+                    now
+                ],
+            ).await
+            .map_err(sql_unavailable)?;
+            self.initialize_identity_token(&tx, &request.principal_id, "user").await?;
+            account_usernames::derive_on_creation(
+                &tx,
+                &self.account_username_policy(),
+                &request.principal_id,
+                "user",
+                "system:initial_admin",
+            ).await?;
+            let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
+            Ok(principal)
+        }
+        .await;
         tx.finish(result).await
     }
 
@@ -1598,104 +1604,105 @@ Ok(principal)
         let now = now_string();
         let conn = self.begin(Class::Exclusive).await?;
         let result = async {
-let existing: Option<String> = conn
-            .fetch_optional(
-                "SELECT principal_id FROM principals WHERE principal_id = $1",
-                bind![request.principal_id],
-                |row| row.get(0),
-            ).await
-            .map_err(sql_unavailable)?;
-        if existing.is_some() {
-            let current = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
-            if current.kind != request.kind && (current.kind == "user" || request.kind == "user") {
-                return Err(input_invalid("human principal kind cannot be changed"));
-            }
-            validate_principal_access(&request.kind, current.role, current.self_service_enabled)?;
-            if current.kind != request.kind
-                && principal_is_active_admin(&conn, &request.principal_id).await?
-                && active_admin_principal_count(&conn).await? <= 1
-            {
-                return Err(input_invalid(
-                    "last active admin cannot change principal kind",
-                ));
-            }
-            if current.kind != request.kind && request.kind == "service_account" {
-                account_usernames::require_service_account_id_free(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                ).await?;
-            }
-            conn.execute(
-                "UPDATE principals
+            let existing: Option<String> = conn
+                .fetch_optional(
+                    "SELECT principal_id FROM principals WHERE principal_id = $1",
+                    bind![request.principal_id],
+                    |row| row.get(0),
+                ).await
+                .map_err(sql_unavailable)?;
+            if existing.is_some() {
+                let current = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+                if current.kind != request.kind && (current.kind == "user" || request.kind == "user") {
+                    return Err(input_invalid("human principal kind cannot be changed"));
+                }
+                validate_principal_access(&request.kind, current.role, current.self_service_enabled)?;
+                if current.kind != request.kind
+                    && principal_is_active_admin(&conn, &request.principal_id).await?
+                    && active_admin_principal_count(&conn).await? <= 1
+                {
+                    return Err(input_invalid(
+                        "last active admin cannot change principal kind",
+                    ));
+                }
+                if current.kind != request.kind && request.kind == "service_account" {
+                    account_usernames::require_service_account_id_free(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                    ).await?;
+                }
+                conn.execute(
+                    "UPDATE principals
                  SET kind = $2, display_name = $3, email = $4, external_subject = $5,
                      status = 'active', updated_at = $6, disabled_at = NULL
                  WHERE principal_id = $1",
-                bind![
-                    request.principal_id,
-                    request.kind,
-                    display_name,
-                    email,
-                    request.external_subject,
-                    now
-                ],
-            ).await
-            .map_err(sql_unavailable)?;
-            if current.email != email {
-                // An eligible profile email can fill a missing username.
-                account_usernames::sync_after_email_change(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                    &request.created_by,
-                ).await?;
-            }
-        } else {
-            request.agent_token_issuance.validate(registry)?;
-            if request.kind == "service_account" {
-                account_usernames::require_service_account_id_free(
-                    &conn,
-                    &self.account_username_policy(),
-                    &request.principal_id,
-                ).await?;
-            }
-            conn.execute(
-                "INSERT INTO principals
+                    bind![
+                        request.principal_id,
+                        request.kind,
+                        display_name,
+                        email,
+                        request.external_subject,
+                        now
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+                if current.email != email {
+                    // An eligible profile email can fill a missing username.
+                    account_usernames::sync_after_email_change(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                        &request.created_by,
+                    ).await?;
+                }
+            } else {
+                request.agent_token_issuance.validate(registry)?;
+                if request.kind == "service_account" {
+                    account_usernames::require_service_account_id_free(
+                        &conn,
+                        &self.account_username_policy(),
+                        &request.principal_id,
+                    ).await?;
+                }
+                conn.execute(
+                    "INSERT INTO principals
                  (principal_id, kind, display_name, email, external_subject, status,
                   created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
                  VALUES ($1, $2, $3, $4, $5, 'active', $6, $6, NULL, $7, $8, $9, $10)",
-                bind![
-                    request.principal_id,
-                    request.kind,
-                    display_name,
-                    email,
-                    request.external_subject,
-                    now,
-                    request.created_by,
-                    request.role.as_str(),
-                    self_service_enabled,
-                    request.agent_token_issuance.mode.as_str()
-                ],
-            ).await
-            .map_err(sql_unavailable)?;
-            agent_token_issuance::replace_contexts(
-                &conn,
-                true,
-                &request.principal_id,
-                &request.agent_token_issuance.allowed_execution_contexts,
-            ).await?;
-            self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
-            account_usernames::derive_on_creation(
-                &conn,
-                &self.account_username_policy(),
-                &request.principal_id,
-                &request.kind,
-                &request.created_by,
-            ).await?;
+                    bind![
+                        request.principal_id,
+                        request.kind,
+                        display_name,
+                        email,
+                        request.external_subject,
+                        now,
+                        request.created_by,
+                        request.role.as_str(),
+                        self_service_enabled,
+                        request.agent_token_issuance.mode.as_str()
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+                agent_token_issuance::replace_contexts(
+                    &conn,
+                    true,
+                    &request.principal_id,
+                    &request.agent_token_issuance.allowed_execution_contexts,
+                ).await?;
+                self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
+                account_usernames::derive_on_creation(
+                    &conn,
+                    &self.account_username_policy(),
+                    &request.principal_id,
+                    &request.kind,
+                    &request.created_by,
+                ).await?;
+            }
+            let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+            Ok(principal)
         }
-        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
-Ok(principal)
-}.await;
+        .await;
         conn.finish(result).await
     }
 
@@ -1761,88 +1768,89 @@ Ok(principal)
         let now = now_string();
         let conn = self.begin(Class::Exclusive).await?;
         let result = async {
-let exists: Option<String> = conn
-            .fetch_optional(
-                "SELECT principal_id FROM principals WHERE principal_id = $1",
-                bind![request.principal_id],
-                |row| row.get(0),
-            ).await
-            .map_err(sql_unavailable)?;
-        if exists.is_some() {
-            return Err(ManagedStoreError::PrincipalAlreadyExists);
-        }
-        if request.kind == "service_account" {
-            account_usernames::require_service_account_id_free(
-                &conn,
-                &self.account_username_policy(),
-                &request.principal_id,
-            ).await?;
-        }
-        conn.execute(
-            "INSERT INTO principals
+            let exists: Option<String> = conn
+                .fetch_optional(
+                    "SELECT principal_id FROM principals WHERE principal_id = $1",
+                    bind![request.principal_id],
+                    |row| row.get(0),
+                ).await
+                .map_err(sql_unavailable)?;
+            if exists.is_some() {
+                return Err(ManagedStoreError::PrincipalAlreadyExists);
+            }
+            if request.kind == "service_account" {
+                account_usernames::require_service_account_id_free(
+                    &conn,
+                    &self.account_username_policy(),
+                    &request.principal_id,
+                ).await?;
+            }
+            conn.execute(
+                "INSERT INTO principals
              (principal_id, kind, display_name, email, external_subject, status,
               created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance)
              VALUES ($1, $2, $3, $4, $5, 'active', $6, $6, NULL, $7, $8, $9, $10)",
-            bind![
-                request.principal_id,
-                request.kind,
-                display_name,
-                email,
-                request.external_subject,
-                now,
-                request.created_by,
-                request.role.as_str(),
-                self_service_enabled,
-                request.agent_token_issuance.mode.as_str()
-            ],
-        ).await
-        .map_err(sql_unavailable)?;
-        agent_token_issuance::replace_contexts(
-            &conn,
-            true,
-            &request.principal_id,
-            &request.agent_token_issuance.allowed_execution_contexts,
-        ).await?;
-        self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
-        if let Some(PrincipalMicrosoftCreation::Enrollment(enrollment, provider_generation)) =
-            &microsoft
-        {
-            if self.microsoft_directory {
-                return Err(ManagedStoreError::MicrosoftObjectIdRequired);
-            }
-            microsoft_enrollments::create_tx(
+                bind![
+                    request.principal_id,
+                    request.kind,
+                    display_name,
+                    email,
+                    request.external_subject,
+                    now,
+                    request.created_by,
+                    request.role.as_str(),
+                    self_service_enabled,
+                    request.agent_token_issuance.mode.as_str()
+                ],
+            ).await
+            .map_err(sql_unavailable)?;
+            agent_token_issuance::replace_contexts(
                 &conn,
-                &MicrosoftEnrollmentCreateRequest {
-                    principal_id: request.principal_id.clone(),
-                    email: enrollment.email.clone(),
-                    provider_generation: *provider_generation,
-                    actor: request.created_by.clone(),
-                },
-            ).await?;
-        }
-        if let Some(PrincipalMicrosoftCreation::Directory(person, generation, clock)) = microsoft {
-            self.attach_directory_person_tx(
-                &conn,
+                true,
                 &request.principal_id,
-                person,
-                generation,
-                &request.created_by,
-                clock.now(),
+                &request.agent_token_issuance.allowed_execution_contexts,
             ).await?;
+            self.initialize_identity_token(&conn, &request.principal_id, &request.kind).await?;
+            if let Some(PrincipalMicrosoftCreation::Enrollment(enrollment, provider_generation)) =
+                &microsoft
+            {
+                if self.microsoft_directory {
+                    return Err(ManagedStoreError::MicrosoftObjectIdRequired);
+                }
+                microsoft_enrollments::create_tx(
+                    &conn,
+                    &MicrosoftEnrollmentCreateRequest {
+                        principal_id: request.principal_id.clone(),
+                        email: enrollment.email.clone(),
+                        provider_generation: *provider_generation,
+                        actor: request.created_by.clone(),
+                    },
+                ).await?;
+            }
+            if let Some(PrincipalMicrosoftCreation::Directory(person, generation, clock)) = microsoft {
+                self.attach_directory_person_tx(
+                    &conn,
+                    &request.principal_id,
+                    person,
+                    generation,
+                    &request.created_by,
+                    clock.now(),
+                ).await?;
+            }
+            let derived_account_username = account_usernames::derive_on_creation(
+                &conn,
+                &self.account_username_policy(),
+                &request.principal_id,
+                &request.kind,
+                &request.created_by,
+            ).await?;
+            let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
+            Ok(PrincipalCreation {
+                principal,
+                derived_account_username,
+            })
         }
-        let derived_account_username = account_usernames::derive_on_creation(
-            &conn,
-            &self.account_username_policy(),
-            &request.principal_id,
-            &request.kind,
-            &request.created_by,
-        ).await?;
-        let principal = principal_by_id(self.microsoft_directory, &conn, &request.principal_id).await?;
-Ok(PrincipalCreation {
-            principal,
-            derived_account_username,
-        })
-}.await;
+        .await;
         conn.finish(result).await
     }
 
@@ -2016,27 +2024,7 @@ Ok(PrincipalCreation {
 
     pub async fn list_principals(&self) -> Result<Vec<PrincipalRecord>, ManagedStoreError> {
         let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-let statement = "SELECT principal_id, kind, display_name, email, external_subject, status,
-                        created_at, updated_at, disabled_at, created_by, role, self_service_enabled, agent_token_issuance
-                 FROM principals
-                 ORDER BY principal_id";
-        let rows = conn.fetch(statement, bind![], principal_from_row).await
-            .map_err(sql_unavailable)?;
-        let mut principals = collect_rows(rows)?;
-        let mut sign_in_methods = sign_in_methods_by_principal(&conn, None).await?;
-        for principal in &mut principals {
-            hydrate_principal_issuance(&conn, principal).await?;
-            principal.sign_in_methods = sign_in_methods
-                .remove(&principal.principal_id)
-                .unwrap_or_default();
-            principal.groups =
-                principal_groups(self.microsoft_directory, &conn, &principal.principal_id).await?;
-            principal.microsoft_enrollment =
-                microsoft_enrollments::read(&conn, &principal.principal_id).await?;
-        }
-Ok(principals)
-}.await;
+        let result = listing::principals(&conn, self.microsoft_directory).await;
         conn.finish(result).await
     }
 
@@ -2228,107 +2216,108 @@ Ok(principals)
         let updated_by = request.updated_by.clone();
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
-let previous = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
-        if self.microsoft_directory && request.auto_enroll_new_microsoft_users == Some(true) {
-            require_manual_membership(&tx, &group_id).await?;
-        }
-        let auto_enrollment_change = request
-            .auto_enroll_new_microsoft_users
-            .filter(|value| *value != previous.auto_enroll_new_microsoft_users)
-            .map(|current| GroupAutoEnrollmentChange {
-                previous: previous.auto_enroll_new_microsoft_users,
-                current,
-            });
-        let agent_token_issuance_change = request
-            .agent_token_issuance
-            .filter(|value| *value != previous.agent_token_issuance)
-            .map(|current| GroupAgentTokenIssuanceChange {
-                previous: previous.agent_token_issuance.clone(),
-                current,
-            });
-        let now = normalized_now_string();
-        if let Some(change) = &agent_token_issuance_change {
-            agent_token_issuance::replace_contexts(
+            let previous = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
+            if self.microsoft_directory && request.auto_enroll_new_microsoft_users == Some(true) {
+                require_manual_membership(&tx, &group_id).await?;
+            }
+            let auto_enrollment_change = request
+                .auto_enroll_new_microsoft_users
+                .filter(|value| *value != previous.auto_enroll_new_microsoft_users)
+                .map(|current| GroupAutoEnrollmentChange {
+                    previous: previous.auto_enroll_new_microsoft_users,
+                    current,
+                });
+            let agent_token_issuance_change = request
+                .agent_token_issuance
+                .filter(|value| *value != previous.agent_token_issuance)
+                .map(|current| GroupAgentTokenIssuanceChange {
+                    previous: previous.agent_token_issuance.clone(),
+                    current,
+                });
+            let now = normalized_now_string();
+            if let Some(change) = &agent_token_issuance_change {
+                agent_token_issuance::replace_contexts(
+                    &tx,
+                    false,
+                    &group_id,
+                    &change.current.allowed_execution_contexts,
+                ).await?;
+                tx.execute("UPDATE groups SET agent_token_issuance=$2, updated_at=$3, updated_by=$4 WHERE group_id=$1",
+                    bind![group_id, change.current.mode.as_str(), now, updated_by]).await.map_err(sql_unavailable)?;
+            }
+            let access_key_types = access_key_types::write_group_setting(
                 &tx,
-                false,
                 &group_id,
-                &change.current.allowed_execution_contexts,
+                access_key_types,
+                report_access_key_types,
             ).await?;
-            tx.execute("UPDATE groups SET agent_token_issuance=$2, updated_at=$3, updated_by=$4 WHERE group_id=$1",
-                bind![group_id, change.current.mode.as_str(), now, updated_by]).await.map_err(sql_unavailable)?;
-        }
-        let access_key_types = access_key_types::write_group_setting(
-            &tx,
-            &group_id,
-            access_key_types,
-            report_access_key_types,
-        ).await?;
-        if access_key_types
-            .as_ref()
-            .is_some_and(|change| change.previous != change.current)
-        {
-            tx.execute(
-                "UPDATE groups SET updated_at = $2, updated_by = $3 WHERE group_id = $1",
-                bind![group_id, now, updated_by],
-            ).await
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(change) = &auto_enrollment_change {
-            tx.execute(
-                "UPDATE groups
+            if access_key_types
+                .as_ref()
+                .is_some_and(|change| change.previous != change.current)
+            {
+                tx.execute(
+                    "UPDATE groups SET updated_at = $2, updated_by = $3 WHERE group_id = $1",
+                    bind![group_id, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(change) = &auto_enrollment_change {
+                tx.execute(
+                    "UPDATE groups
                  SET auto_enroll_new_microsoft_users = $2, updated_at = $3, updated_by = $4
                  WHERE group_id = $1",
-                bind![group_id, change.current, now, updated_by],
-            ).await
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(display_name) = request.display_name {
-            tx.execute(
-                "UPDATE groups
+                    bind![group_id, change.current, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(display_name) = request.display_name {
+                tx.execute(
+                    "UPDATE groups
                  SET display_name = $2, updated_at = $3, updated_by = $4
                  WHERE group_id = $1",
-                bind![
-                    group_id,
-                    normalize_optional_text(display_name),
-                    now,
-                    updated_by
-                ],
-            ).await
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(description) = request.description {
-            tx.execute(
-                "UPDATE groups
+                    bind![
+                        group_id,
+                        normalize_optional_text(display_name),
+                        now,
+                        updated_by
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(description) = request.description {
+                tx.execute(
+                    "UPDATE groups
                  SET description = $2, updated_at = $3, updated_by = $4
                  WHERE group_id = $1",
-                bind![
-                    group_id,
-                    normalize_optional_text(description),
-                    now,
-                    updated_by
-                ],
-            ).await
-            .map_err(sql_unavailable)?;
-        }
-        if let Some(status) = request.status {
-            let disabled_at = (status == "disabled").then_some(now.clone());
-            tx.execute(
-                "UPDATE groups
+                    bind![
+                        group_id,
+                        normalize_optional_text(description),
+                        now,
+                        updated_by
+                    ],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            if let Some(status) = request.status {
+                let disabled_at = (status == "disabled").then_some(now.clone());
+                tx.execute(
+                    "UPDATE groups
                  SET status = $2, disabled_at = $3, updated_at = $4, updated_by = $5
                  WHERE group_id = $1",
-                bind![group_id, status, disabled_at, now, updated_by],
-            ).await
-            .map_err(sql_unavailable)?;
+                    bind![group_id, status, disabled_at, now, updated_by],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
+            let group = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
+            Ok(GroupMutationResult {
+                directory_binding: None,
+                group,
+                auto_enrollment_change,
+                agent_token_issuance_change,
+                access_key_types,
+            })
         }
-        let group = group_by_id(self.microsoft_directory, &tx, &group_id).await?;
-Ok(GroupMutationResult {
-            directory_binding: None,
-            group,
-            auto_enrollment_change,
-            agent_token_issuance_change,
-            access_key_types,
-        })
-}.await;
+        .await;
         tx.finish(result).await
     }
 
@@ -2341,31 +2330,7 @@ Ok(GroupMutationResult {
 
     pub async fn list_groups(&self) -> Result<Vec<GroupRecord>, ManagedStoreError> {
         let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-let resolved_at = normalized_now_string();
-        let contributions = microsoft_contributions(self.microsoft_directory);
-        let statement = &format!("WITH effective(principal_id, group_id) AS (
-                   SELECT principal_id, group_id FROM principal_groups
-                   UNION
-                   SELECT principal_id, group_id FROM ({contributions})
-                 )
-                 SELECT g.group_id, g.display_name, g.description, g.status, g.created_at,
-                        g.created_by, g.updated_at, g.updated_by, g.disabled_at,
-                        COUNT(e.principal_id) AS member_count, g.auto_enroll_new_microsoft_users, g.agent_token_issuance
-                 FROM groups g
-                 LEFT JOIN effective e ON e.group_id = g.group_id
-                 GROUP BY g.group_id, g.display_name, g.description, g.status, g.created_at,
-                          g.created_by, g.updated_at, g.updated_by, g.disabled_at,
-                          g.auto_enroll_new_microsoft_users, g.agent_token_issuance
-                 ORDER BY g.group_id");
-        let rows = conn.fetch(statement, bind![resolved_at, self.microsoft_directory], group_from_row).await
-            .map_err(sql_unavailable)?;
-        let mut groups = collect_rows(rows)?;
-        for group in &mut groups {
-            hydrate_group_issuance(&conn, group).await?;
-        }
-Ok(groups)
-}.await;
+        let result = listing::groups(&conn, self.microsoft_directory).await;
         conn.finish(result).await
     }
 
@@ -2377,7 +2342,7 @@ Ok(groups)
         let conn = self.begin(Class::Snapshot).await?;
         let result = async {
             group_by_id(self.microsoft_directory, &conn, group_id).await?;
-            group_members(self.microsoft_directory, &conn, group_id).await
+            listing::group_members(&conn, self.microsoft_directory, group_id).await
         }
         .await;
         conn.finish(result).await
@@ -2638,11 +2603,7 @@ Ok(groups)
         hasher: &BrokerTokenHasher,
         raw_token: &str,
     ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
-        // An access key is never a Broker token, whatever the table holds.
-        if has_access_key_prefix(raw_token) {
-            return Err(ManagedStoreError::BrokerTokenNotFound);
-        }
-        let token_hash = hasher.hash(raw_token)?;
+        let token_hash = hasher.lookup_hash(raw_token)?;
         // A successful check records use. Wait for the writer before reading
         // revocation and expiring membership, including across store reloads.
         let tx = self.begin(Class::Usage).await?;
@@ -2764,18 +2725,31 @@ Ok(groups)
         })
     }
 
-    pub async fn list_broker_tokens(&self) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
+    /// Read the token and its browser-session classification from the same snapshot.
+    pub async fn admin_broker_tokens(
+        &self,
+        principal_id: Option<&str>,
+    ) -> Result<Vec<(BrokerTokenRecord, bool)>, ManagedStoreError> {
+        if let Some(id) = principal_id {
+            validate_principal_id(id)?;
+        }
         let conn = self.begin(Class::Snapshot).await?;
         let result = async {
-            let statement =
-                "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
-                        created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
-                        last_used_at, created_by
-                 FROM broker_tokens
-                 WHERE application_access_id IS NULL
-                 ORDER BY created_at DESC, token_id";
+            if let Some(id) = principal_id {
+                principal_by_id(self.microsoft_directory, &conn, id).await?;
+            }
             let rows = conn
-                .fetch(statement, bind![], broker_token_from_row)
+                .fetch(
+                    "SELECT b.token_id, b.token_hash, b.principal_id, b.name, b.token_class, b.scopes_json,
+                            b.created_at, b.expires_at, b.revoked_at, b.revoked_by, b.paused_at, b.paused_by,
+                            b.last_used_at, b.created_by, s.token_id IS NOT NULL
+                       FROM broker_tokens b LEFT JOIN browser_sessions s USING (token_id)
+                      WHERE b.application_access_id IS NULL
+                        AND ($1 IS NULL OR b.principal_id = $1)
+                      ORDER BY b.created_at DESC, b.token_id",
+                    bind![principal_id],
+                    |row| Ok((broker_token_from_row(row)?, row.get(14)?)),
+                )
                 .await
                 .map_err(sql_unavailable)?;
             collect_rows(rows)
@@ -2784,29 +2758,27 @@ Ok(groups)
         conn.finish(result).await
     }
 
+    #[cfg(test)]
+    async fn list_broker_tokens(&self) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
+        Ok(self
+            .admin_broker_tokens(None)
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn list_broker_tokens_for_principal(
         &self,
         principal_id: &str,
     ) -> Result<Vec<BrokerTokenRecord>, ManagedStoreError> {
-        validate_principal_id(principal_id)?;
-        let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-            principal_by_id(self.microsoft_directory, &conn, principal_id).await?;
-            let statement =
-                "SELECT token_id, token_hash, principal_id, name, token_class, scopes_json,
-                        created_at, expires_at, revoked_at, revoked_by, paused_at, paused_by,
-                        last_used_at, created_by
-                 FROM broker_tokens
-                 WHERE principal_id = $1 AND application_access_id IS NULL
-                 ORDER BY created_at DESC, token_id";
-            let rows = conn
-                .fetch(statement, bind![principal_id], broker_token_from_row)
-                .await
-                .map_err(sql_unavailable)?;
-            collect_rows(rows)
-        }
-        .await;
-        conn.finish(result).await
+        Ok(self
+            .admin_broker_tokens(Some(principal_id))
+            .await?
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect())
     }
 
     pub async fn broker_token(
@@ -3033,51 +3005,55 @@ Ok(groups)
         let expires_at = normalize_optional_timestamp(Some(&request.expires_at), "expiresAt")?
             .expect("present timestamp normalizes to a value");
         let tx = self.begin(Class::Exclusive).await?;
-        let now = normalized_now_string();
-        require_oidc_provider_generation(&tx, request.provider_generation).await?;
-        tx.execute(
-            "DELETE FROM oidc_authorization_flows
-             WHERE expires_at <= $1",
-            bind![now],
-        )
-        .await
-        .map_err(sql_unavailable)?;
-        let pending: i64 = tx
-            .fetch_one(
-                "SELECT COUNT(1) FROM oidc_authorization_flows WHERE consumed_at IS NULL",
-                bind![],
-                |row| row.get(0),
+        let result = async {
+            let now = normalized_now_string();
+            require_oidc_provider_generation(&tx, request.provider_generation).await?;
+            tx.execute(
+                "DELETE FROM oidc_authorization_flows
+                 WHERE expires_at <= $1",
+                bind![now],
             )
             .await
             .map_err(sql_unavailable)?;
-        if pending as u64 >= request.max_pending_flows {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Err(ManagedStoreError::OidcFlowCapacity);
-        }
-        let sequence: i64 = tx
-            .fetch_one(
-                "INSERT INTO oidc_authorization_flows
-             (state_hash, browser_binding_hash, provider_generation, encrypted_payload,
-              encryption_nonce, return_path, created_at, expires_at, consumed_at, outcome_code)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL) RETURNING flow_sequence",
-                bind![
-                    request.state_hash,
-                    request.browser_binding_hash,
-                    request.provider_generation as i64,
-                    request.encrypted_payload,
-                    request.encryption_nonce,
-                    request.return_path,
-                    now,
-                    expires_at
-                ],
-                |row| row.get(0),
-            )
-            .await
-            .map_err(map_oidc_flow_insert_error)?;
+            let pending: i64 = tx
+                .fetch_one(
+                    "SELECT COUNT(1) FROM oidc_authorization_flows WHERE consumed_at IS NULL",
+                    bind![],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            if pending as u64 >= request.max_pending_flows {
+                // Commit expired-flow cleanup even if the remaining slots are full.
+                return Ok(None);
+            }
+            let sequence: i64 = tx
+                .fetch_one(
+                    "INSERT INTO oidc_authorization_flows
+                 (state_hash, browser_binding_hash, provider_generation, encrypted_payload,
+                  encryption_nonce, return_path, created_at, expires_at, consumed_at, outcome_code)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL) RETURNING flow_sequence",
+                    bind![
+                        request.state_hash,
+                        request.browser_binding_hash,
+                        request.provider_generation as i64,
+                        request.encrypted_payload,
+                        request.encryption_nonce,
+                        request.return_path,
+                        now,
+                        expires_at
+                    ],
+                    |row| row.get(0),
+                )
+                .await
+                .map_err(map_oidc_flow_insert_error)?;
 
-        let record = oidc_flow_by_sequence(&tx, sequence).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(record)
+            oidc_flow_by_sequence(&tx, sequence).await.map(Some)
+        }
+        .await;
+        tx.finish(result)
+            .await?
+            .ok_or(ManagedStoreError::OidcFlowCapacity)
     }
 
     pub async fn claim_oidc_flow(
@@ -3233,36 +3209,37 @@ Ok(groups)
         let now = normalized_now_string();
         let tx = self.begin(Class::Exclusive).await?;
         let result = async {
-let previous = external_group_binding_by_id(&tx, binding_id).await?;
-        let reenable = enabled && previous.status == "disabled";
-        if reenable {
-            if self.microsoft_directory && sequence.is_none() {
-                return Err(input_invalid("directory read sequence required"));
-            }
-            tx.execute("UPDATE external_group_bindings SET directory_read_seq=GREATEST(directory_read_seq,COALESCE($2,directory_read_seq)),
+            let previous = external_group_binding_by_id(&tx, binding_id).await?;
+            let reenable = enabled && previous.status == "disabled";
+            if reenable {
+                if self.microsoft_directory && sequence.is_none() {
+                    return Err(input_invalid("directory read sequence required"));
+                }
+                tx.execute("UPDATE external_group_bindings SET directory_read_seq=GREATEST(directory_read_seq,COALESCE($2,directory_read_seq)),
                 directory_refreshed_at=NULL,directory_error=NULL WHERE binding_id=$1",bind![binding_id,sequence]).await.map_err(sql_unavailable)?;
-        }
-        if !enabled || reenable {
+            }
+            if !enabled || reenable {
+                tx.execute(
+                    "DELETE FROM external_principal_groups WHERE binding_id = $1",
+                    bind![binding_id],
+                ).await
+                .map_err(sql_unavailable)?;
+            }
             tx.execute(
-                "DELETE FROM external_principal_groups WHERE binding_id = $1",
-                bind![binding_id],
+                "UPDATE external_group_bindings SET status = $2, updated_at = $3, updated_by = $4
+             WHERE binding_id = $1",
+                bind![
+                    binding_id,
+                    if enabled { "active" } else { "disabled" },
+                    now,
+                    actor
+                ],
             ).await
             .map_err(sql_unavailable)?;
+            let record = external_group_binding_by_id(&tx, binding_id).await?;
+            Ok(record)
         }
-        tx.execute(
-            "UPDATE external_group_bindings SET status = $2, updated_at = $3, updated_by = $4
-             WHERE binding_id = $1",
-            bind![
-                binding_id,
-                if enabled { "active" } else { "disabled" },
-                now,
-                actor
-            ],
-        ).await
-        .map_err(sql_unavailable)?;
-        let record = external_group_binding_by_id(&tx, binding_id).await?;
-Ok(record)
-}.await;
+        .await;
         tx.finish(result).await
     }
 
@@ -3477,18 +3454,38 @@ Ok(record)
             validate_external_group_id(group_id)?;
         }
         let tx = self.begin(Class::Exclusive).await?;
-        let provider = require_oidc_provider_generation(&tx, request.provider_generation).await?;
+        let outcome = self
+            .stage_oidc_login(&tx, hasher, request, evidence_at, callback_now)
+            .await;
+        match outcome {
+            Ok(OidcLoginWrite::Commit(result)) => tx.finish(Ok(result)).await,
+            Ok(OidcLoginWrite::Rollback(result)) => {
+                tx.rollback().await?;
+                Ok(result)
+            }
+            Err(error) => tx.finish(Err(error)).await,
+        }
+    }
+
+    async fn stage_oidc_login(
+        &self,
+        tx: &Session,
+        hasher: &BrokerTokenHasher,
+        request: OidcCompleteLoginRequest,
+        evidence_at: String,
+        callback_now: String,
+    ) -> Result<OidcLoginWrite, ManagedStoreError> {
+        let provider = require_oidc_provider_generation(tx, request.provider_generation).await?;
         if !request
             .external_subject
             .starts_with(&format!("entra:v1:{}:", provider.tenant_id))
         {
-            let _ = tx.rollback().await;
             return Err(input_invalid(
                 "OIDC subject tenant does not match the configured provider",
             ));
         }
         if !advance_oidc_subject_watermark_tx(
-            &tx,
+            tx,
             &request.external_subject,
             request.flow_sequence,
             &callback_now,
@@ -3500,14 +3497,13 @@ Ok(record)
             // observation: flow order need not match Microsoft's issuance
             // order.
             oidc_membership_renewal::raise_observation_for_subject(
-                &tx,
+                tx,
                 &request.external_subject,
                 request.issued_at,
                 &callback_now,
             )
             .await?;
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Superseded);
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Superseded));
         }
         let evidence_at = if self.microsoft_directory {
             callback_now.clone()
@@ -3525,51 +3521,45 @@ Ok(record)
             .as_ref()
             .is_some_and(|until| until <= &callback_now)
         {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Denied {
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                 reason: "evidence_expired".to_string(),
-            });
+            }));
         }
-        let mut method = oidc_login_method_for_subject(&tx, &request.external_subject).await?;
+        let mut method = oidc_login_method_for_subject(tx, &request.external_subject).await?;
         let existing_directory_account = self.microsoft_directory && method.is_some();
         if let Some(existing) = method.as_ref() {
-            let principal = principal_by_id_without_groups(&tx, &existing.principal_id).await?;
+            let principal = principal_by_id_without_groups(tx, &existing.principal_id).await?;
             if principal.kind != "user" {
-                tx.commit().await.map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "principal_not_interactive".to_string(),
-                });
+                }));
             }
             if existing.status != "active" || principal.status != "active" {
-                tx.commit().await.map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "login_method_disabled".to_string(),
-                });
+                }));
             }
         }
         let pending = if method.is_none() {
-            microsoft_enrollments::find_match(&tx, &provider.tenant_id, request.email.as_deref())
+            microsoft_enrollments::find_match(tx, &provider.tenant_id, request.email.as_deref())
                 .await?
         } else {
             None
         };
         if let Some(pending) = pending.as_ref() {
-            let principal = principal_by_id_without_groups(&tx, &pending.principal_id).await?;
+            let principal = principal_by_id_without_groups(tx, &pending.principal_id).await?;
             if principal.kind != "user" {
-                let _ = tx.rollback().await;
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
             if principal.status != "active" {
-                tx.commit().await.map_err(sql_unavailable)?;
-                return Ok(OidcCompletionOutcome::Denied {
+                return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                     reason: "pending_enrollment_owner_disabled".into(),
-                });
+                }));
             }
-            if oidc_login_method_for_principal(&tx, &pending.principal_id)
+            if oidc_login_method_for_principal(tx, &pending.principal_id)
                 .await?
                 .is_some()
             {
-                let _ = tx.rollback().await;
                 return Err(ManagedStoreError::OidcLoginMethodConflict);
             }
         }
@@ -3584,57 +3574,51 @@ Ok(record)
                 // decision was made on this flow, so discard the staged
                 // subject watermark as well as the provisional data.
                 let Some(person) = request.directory.as_ref() else {
-                    tx.rollback().await?;
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                         reason: "directory_read_required".into(),
-                    });
+                    }));
                 };
                 if request.external_subject
                     != format!("entra:v1:{}:{}", provider.tenant_id, person.user.id)
                 {
-                    let _ = tx.rollback().await;
                     return Err(ManagedStoreError::VersionConflict);
                 }
                 if !person.user.account_enabled {
-                    tx.rollback().await?;
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                         reason: "microsoft_account_disabled".into(),
-                    });
+                    }));
                 }
                 display_name = Some(person.user.name());
                 email = person.user.email();
-                match microsoft_directory::matched_directory_groups(&tx, person).await {
+                match microsoft_directory::matched_directory_groups(tx, person).await {
                     Err(ManagedStoreError::DirectoryMembershipChanged) => {
-                        tx.rollback().await?;
-                        return Ok(OidcCompletionOutcome::Denied {
+                        return Ok(OidcLoginWrite::Rollback(OidcCompletionOutcome::Denied {
                             reason: "directory_read_required".into(),
-                        });
+                        }));
                     }
                     result => result?,
                 }
             }
         } else {
             match &request.external_group_ids {
-                Some(ids) => matched_external_group_bindings(&tx, ids).await?,
+                Some(ids) => matched_external_group_bindings(tx, ids).await?,
                 None if jit_created => {
-                    tx.commit().await.map_err(sql_unavailable)?;
-                    return Ok(OidcCompletionOutcome::Denied {
+                    return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                         reason: "group_claims_incomplete".into(),
-                    });
+                    }));
                 }
                 None => Vec::new(),
             }
         };
         if jit_created && (!request.jit_provisioning || matched.is_empty()) {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Ok(OidcCompletionOutcome::Denied {
+            return Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Denied {
                 reason: if request.jit_provisioning {
                     "no_mapped_group"
                 } else {
                     "jit_disabled"
                 }
                 .to_string(),
-            });
+            }));
         }
         let enrollment_id = pending
             .as_ref()
@@ -3667,10 +3651,10 @@ Ok(record)
                     ],
                 ).await
                 .map_err(sql_unavailable)?;
-                self.initialize_identity_token(&tx, &request.jit_principal_id, "user")
+                self.initialize_identity_token(tx, &request.jit_principal_id, "user")
                     .await?;
                 created_account_username = account_usernames::derive_on_creation(
-                    &tx,
+                    tx,
                     &account_username_policy,
                     &request.jit_principal_id,
                     "user",
@@ -3681,7 +3665,7 @@ Ok(record)
             };
             method = Some(
                 insert_microsoft_login_method_tx(
-                    &tx,
+                    tx,
                     &principal_id,
                     &request.external_subject,
                     &normalized_timestamp(request.method_created_at),
@@ -3699,7 +3683,7 @@ Ok(record)
         let directory_update = if self.microsoft_directory && !existing_directory_account {
             Some(
                 self.apply_directory_person_tx(
-                    &tx,
+                    tx,
                     &method,
                     request
                         .directory
@@ -3720,7 +3704,7 @@ Ok(record)
             !self.microsoft_directory
                 && !jit_created
                 && microsoft_enrollments::refresh_email(
-                    &tx,
+                    tx,
                     &method.principal_id,
                     email.as_deref(),
                     &callback_now,
@@ -3733,7 +3717,7 @@ Ok(record)
             !self.microsoft_directory
                 && !jit_created
                 && microsoft_enrollments::refresh_display_name(
-                    &tx,
+                    tx,
                     &method.principal_id,
                     display_name.as_deref(),
                     &callback_now,
@@ -3744,7 +3728,7 @@ Ok(record)
             update.account_username
         } else if email_updated {
             account_usernames::sync_after_email_change(
-                &tx,
+                tx,
                 &account_username_policy,
                 &method.principal_id,
                 "oidc-microsoft",
@@ -3755,14 +3739,14 @@ Ok(record)
         };
         let derived_account_username =
             created_account_username.or(account_usernames::derive_on_sign_in(
-                &tx,
+                tx,
                 &account_username_policy,
                 &method.principal_id,
             )
             .await?);
         let auto_enrolled_group_ids = microsoft_enrollments::enroll_initial_groups(
             self.microsoft_directory,
-            &tx,
+            tx,
             &method.principal_id,
             &callback_now,
             &request.created_by,
@@ -3771,7 +3755,7 @@ Ok(record)
         // Flow order breaks ties in Microsoft's raw iat only when sign-in
         // is the sole writer. An older token never replaces newer evidence.
         let (observation, has_renewal) =
-            oidc_membership_renewal::observation_iat(&tx, &method.login_method_id).await?;
+            oidc_membership_renewal::observation_iat(tx, &method.login_method_id).await?;
         let membership_evidence = match observation {
             _ if self.microsoft_directory => OidcMembershipEvidence::Directory,
             Some(observed)
@@ -3785,7 +3769,7 @@ Ok(record)
         };
         if !self.microsoft_directory && membership_evidence != OidcMembershipEvidence::KeptNewer {
             replace_oidc_membership_evidence_tx(
-                &tx,
+                tx,
                 &method.login_method_id,
                 &matched,
                 membership_evidence,
@@ -3799,7 +3783,7 @@ Ok(record)
             !self.microsoft_directory && provider.external_membership_ttl_seconds.is_some()
         }) {
             oidc_membership_renewal::record_sign_in(
-                &tx,
+                tx,
                 &method,
                 &provider,
                 sign_in,
@@ -3812,7 +3796,7 @@ Ok(record)
             .await?;
         }
         oidc_membership_renewal::raise_observation(
-            &tx,
+            tx,
             &method.login_method_id,
             request.issued_at,
             &callback_now,
@@ -3827,16 +3811,15 @@ Ok(record)
             created_by: request.created_by,
         };
         validate_browser_session_issue_request(&session_request).await?;
-        let session =
-            issue_browser_session_tx(&tx, hasher, &session_request, &callback_now).await?;
+        let session = issue_browser_session_tx(tx, hasher, &session_request, &callback_now).await?;
         let membership = effective_membership_at_conn(
             self.microsoft_directory,
-            &tx,
+            tx,
             &method.principal_id,
             &callback_now,
         )
         .await?;
-        let mut principal = principal_by_id_without_groups(&tx, &method.principal_id).await?;
+        let mut principal = principal_by_id_without_groups(tx, &method.principal_id).await?;
         principal.groups = membership.groups.clone();
         let result = OidcCompleteLoginResult {
             principal,
@@ -3851,11 +3834,10 @@ Ok(record)
             membership_evidence,
             derived_account_username,
         };
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(OidcCompletionOutcome::Succeeded {
+        Ok(OidcLoginWrite::Commit(OidcCompletionOutcome::Succeeded {
             result: Box::new(result),
             jit_created,
-        })
+        }))
     }
 
     /// Enroll or replace a disabled local method. Never resets an active method.
@@ -3952,93 +3934,61 @@ Ok(record)
         let candidate = self
             .verify_local_password_outside_store(password_hasher, verify, &work)
             .await?;
-        let tx = self.begin(Class::Exclusive).await?;
-        if local_password_failures::source_locked(
-            &tx,
-            &verify.principal_id,
-            &verify.source,
-            verify.lockout_ttl_seconds,
-            Utc::now(),
-        )
-        .await?
-        {
-            tx.rollback().await?;
-            return Err(ManagedStoreError::LocalLoginLocked);
-        }
-        let Some(mut verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &tx,
-            candidate.as_ref(),
-            verify,
-        )
-        .await?
-        else {
-            // Failed password changes must retain failure accounting. Drop this
-            // transaction before the failure counter's own write transaction.
-            tx.rollback().await?;
-            let locked = local_password_failures::record_failure(
-                self,
-                &verify.principal_id,
-                &verify.source,
-                verify.max_failed_attempts,
-                verify.lockout_ttl_seconds,
-                Utc::now(),
-            )
+        let (tx, mut verified) = self
+            .lock_verified_local_password(verify, candidate.as_ref())
             .await?;
-            return Err(if locked {
-                ManagedStoreError::LocalLoginLocked
+        let result = async {
+            // Capture all fallible access-policy response data before changing the
+            // password or revoking sessions. A projection failure must not hide a
+            // committed password change or strand its replacement session.
+            let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
+                Some(
+                    agent_token_issuance::policy_at_conn(
+                        self.microsoft_directory,
+                        &tx,
+                        &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
+                        authority,
+                        &normalized_now_string(),
+                    )
+                    .await?,
+                )
             } else {
-                ManagedStoreError::LocalLoginFailed
-            });
-        };
-        // Capture all fallible access-policy response data before changing the
-        // password or revoking sessions. A projection failure must not hide a
-        // committed password change or strand its replacement session.
-        let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
-            Some(
-                agent_token_issuance::policy_at_conn(
-                    self.microsoft_directory,
-                    &tx,
-                    &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
-                    authority,
-                    &normalized_now_string(),
+                None
+            };
+            let existing = local_password_login_method(&tx, &verified.principal_id)
+                .await?
+                .ok_or(ManagedStoreError::LocalLoginFailed)?;
+            let method =
+                write_local_password_tx(&tx, &write, &password_hash, Some(&existing)).await?;
+            let replacement_session = if request.replace_local_session {
+                Some(
+                    issue_browser_session_tx(
+                        &tx,
+                        token_hasher,
+                        &BrowserSessionIssueRequest {
+                            principal_id: verified.principal_id.clone(),
+                            login_method: "local_password".to_string(),
+                            login_method_id: Some(method.login_method_id),
+                            ttl_seconds: request.session_ttl_seconds,
+                            password_change_required: false,
+                            created_by: verified.principal_id.clone(),
+                        },
+                        &normalized_now_string(),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
-        let existing = local_password_login_method(&tx, &verified.principal_id)
-            .await?
-            .ok_or(ManagedStoreError::LocalLoginFailed)?;
-        let method = write_local_password_tx(&tx, &write, &password_hash, Some(&existing)).await?;
-        let replacement_session = if request.replace_local_session {
-            Some(
-                issue_browser_session_tx(
-                    &tx,
-                    token_hasher,
-                    &BrowserSessionIssueRequest {
-                        principal_id: verified.principal_id.clone(),
-                        login_method: "local_password".to_string(),
-                        login_method_id: Some(method.login_method_id),
-                        ttl_seconds: request.session_ttl_seconds,
-                        password_change_required: false,
-                        created_by: verified.principal_id.clone(),
-                    },
-                    &normalized_now_string(),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        verified.password_change_required = false;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(ChangedLocalPassword {
-            verified,
-            replacement_session,
-            agent_token_issuance_policy,
-        })
+            } else {
+                None
+            };
+            verified.password_change_required = false;
+            Ok(ChangedLocalPassword {
+                verified,
+                replacement_session,
+                agent_token_issuance_policy,
+            })
+        }
+        .await;
+        tx.finish(result).await
     }
 
     pub async fn disable_local_password(
@@ -4148,21 +4098,12 @@ Ok(record)
     ) -> Result<Option<LocalPasswordCandidate>, ManagedStoreError> {
         let candidate = {
             let conn = self.begin(Class::Snapshot).await?;
-            if local_password_failures::source_locked(
-                &conn,
-                &request.principal_id,
-                &request.source,
-                request.lockout_ttl_seconds,
-                Utc::now(),
-            )
-            .await?
-            {
-                conn.rollback().await?;
-                return Err(ManagedStoreError::LocalLoginLocked);
+            let result = async {
+                require_unlocked_source(&conn, request).await?;
+                local_password_candidate(&conn, request).await
             }
-            let candidate = local_password_candidate(&conn, request).await?;
-            conn.commit().await?;
-            candidate
+            .await;
+            conn.finish(result).await?
         };
         let work = Arc::clone(work);
         let hasher = hasher.clone();
@@ -4202,33 +4143,39 @@ Ok(record)
         let candidate = self
             .verify_local_password_outside_store(hasher, &request, &work)
             .await?;
-        let conn = self.begin(Class::Exclusive).await?;
-        if local_password_failures::source_locked(
-            &conn,
-            &request.principal_id,
-            &request.source,
-            request.lockout_ttl_seconds,
-            Utc::now(),
-        )
-        .await?
-        {
-            conn.rollback().await?;
-            return Err(ManagedStoreError::LocalLoginLocked);
+        let (tx, verified) = self
+            .lock_verified_local_password(&request, candidate.as_ref())
+            .await?;
+        let result =
+            local_password_failures::clear_source(&tx, &request.principal_id, &request.source)
+                .await
+                .map(|()| verified);
+        tx.finish(result).await
+    }
+
+    // Recheck after hashing. On success, keep the guard through the
+    // password change or session issue. On failure, finish this transaction
+    // before recording the failed attempt in its own transaction.
+    async fn lock_verified_local_password(
+        &self,
+        request: &LocalPasswordVerifyRequest,
+        candidate: Option<&LocalPasswordCandidate>,
+    ) -> Result<(Session, VerifiedLocalPassword), ManagedStoreError> {
+        let tx = self.begin(Class::Exclusive).await?;
+        let checked = async {
+            require_unlocked_source(&tx, request).await?;
+            recheck_local_password_candidate(self.microsoft_directory, &tx, candidate, request)
+                .await
         }
-        if let Some(verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &conn,
-            candidate.as_ref(),
-            &request,
-        )
-        .await?
-        {
-            local_password_failures::clear_source(&conn, &request.principal_id, &request.source)
-                .await?;
-            conn.commit().await?;
-            return Ok(verified);
+        .await;
+        match checked {
+            Ok(Some(verified)) => return Ok((tx, verified)),
+            Ok(None) => tx.rollback().await?,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
         }
-        conn.rollback().await?;
         let locked = local_password_failures::record_failure(
             self,
             &request.principal_id,
@@ -4306,90 +4253,59 @@ Ok(record)
             candidate,
             _work,
         } = attempt;
-        let tx = self.begin(Class::Exclusive).await?;
-        if local_password_failures::source_locked(
-            &tx,
-            &request.principal_id,
-            &request.source,
-            request.lockout_ttl_seconds,
-            Utc::now(),
-        )
-        .await?
-        {
-            tx.rollback().await?;
-            return Err(ManagedStoreError::LocalLoginLocked);
-        }
-        let Some(verified) = recheck_local_password_candidate(
-            self.microsoft_directory,
-            &tx,
-            candidate.as_ref(),
-            &request,
-        )
-        .await?
-        else {
-            // Failure accounting owns its own immediate transaction.
-            tx.rollback().await?;
-            let locked = local_password_failures::record_failure(
-                self,
-                &request.principal_id,
-                &request.source,
-                request.max_failed_attempts,
-                request.lockout_ttl_seconds,
-                Utc::now(),
+        let (tx, verified) = self
+            .lock_verified_local_password(&request, candidate.as_ref())
+            .await?;
+        let result = async {
+            // Authentication failure accounting stays independent of policy
+            // projection. On success, resolve policy before clearing counters or
+            // inserting the session so projection errors cannot orphan a session.
+            let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
+                Some(
+                    agent_token_issuance::policy_at_conn(
+                        self.microsoft_directory,
+                        &tx,
+                        &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
+                        authority,
+                        &normalized_now_string(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            local_password_failures::clear_source(&tx, &request.principal_id, &request.source)
+                .await?;
+            let session = issue_browser_session_tx(
+                &tx,
+                token_hasher,
+                &BrowserSessionIssueRequest {
+                    principal_id: verified.principal_id.clone(),
+                    login_method: "local_password".into(),
+                    login_method_id: Some(verified.login_method_id.clone()),
+                    ttl_seconds: session_ttl_seconds,
+                    password_change_required: verified.password_change_required,
+                    created_by: verified.principal_id.clone(),
+                },
+                &normalized_now_string(),
             )
             .await?;
-            return Err(if locked {
-                ManagedStoreError::LocalLoginLocked
-            } else {
-                ManagedStoreError::LocalLoginFailed
-            });
-        };
-        // Authentication failure accounting stays independent of policy
-        // projection. On success, resolve policy before clearing counters or
-        // inserting the session so projection errors cannot orphan a session.
-        let agent_token_issuance_policy = if let Some(authority) = issuance_authority {
-            Some(
-                agent_token_issuance::policy_at_conn(
-                    self.microsoft_directory,
-                    &tx,
-                    &principal_by_id_without_groups(&tx, &verified.principal_id).await?,
-                    authority,
-                    &normalized_now_string(),
-                )
-                .await?,
+            // A sign-in names a person who follows their email and holds none.
+            let derived_account_username = account_usernames::derive_on_sign_in(
+                &tx,
+                &self.account_username_policy(),
+                &verified.principal_id,
             )
-        } else {
-            None
-        };
-        local_password_failures::clear_source(&tx, &request.principal_id, &request.source).await?;
-        let session = issue_browser_session_tx(
-            &tx,
-            token_hasher,
-            &BrowserSessionIssueRequest {
-                principal_id: verified.principal_id.clone(),
-                login_method: "local_password".into(),
-                login_method_id: Some(verified.login_method_id.clone()),
-                ttl_seconds: session_ttl_seconds,
-                password_change_required: verified.password_change_required,
-                created_by: verified.principal_id.clone(),
-            },
-            &normalized_now_string(),
-        )
-        .await?;
-        // A sign-in names a person who follows their email and holds none.
-        let derived_account_username = account_usernames::derive_on_sign_in(
-            &tx,
-            &self.account_username_policy(),
-            &verified.principal_id,
-        )
-        .await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(AuthenticatedLocalPassword {
-            verified,
-            session,
-            agent_token_issuance_policy,
-            derived_account_username,
-        })
+            .await?;
+            Ok(AuthenticatedLocalPassword {
+                verified,
+                session,
+                agent_token_issuance_policy,
+                derived_account_username,
+            })
+        }
+        .await;
+        tx.finish(result).await
     }
 
     pub async fn issue_browser_session(
@@ -4409,59 +4325,20 @@ Ok(record)
         hasher: &BrokerTokenHasher,
         raw_token: &str,
     ) -> Result<BrowserSessionIdentity, ManagedStoreError> {
-        let token_identity = self.resolve_broker_token(hasher, raw_token).await?;
-        if token_identity.token_class != BrokerTokenClass::UserManage {
-            return Err(ManagedStoreError::BrokerTokenClassDenied);
-        }
-        let conn = self.begin(Class::Snapshot).await?;
+        let token_hash = hasher.lookup_hash(raw_token)?;
+        // Keep the usage update provisional until the browser session and
+        // its login method pass the same guarded check. An ordinary bearer
+        // presented as a cookie must not acquire a last-used timestamp.
+        let tx = self.begin(Class::Usage).await?;
         let result = async {
-            let session = browser_session_by_token_id(&conn, &token_identity.token_id).await?;
-            if session.principal_id != token_identity.principal_id {
-                return Err(ManagedStoreError::BrokerTokenRevoked);
+            let identity = self.resolve_locked_token(&tx, &token_hash).await?;
+            if identity.token_class != BrokerTokenClass::UserManage {
+                return Err(ManagedStoreError::BrokerTokenClassDenied);
             }
-            let login_method_id = session
-                .login_method_id
-                .as_deref()
-                .ok_or(ManagedStoreError::BrokerTokenRevoked)?;
-            let method = login_method_by_id(&conn, login_method_id).await?;
-            if method.principal_id != session.principal_id || method.method != session.login_method
-            {
-                return Err(ManagedStoreError::BrokerTokenRevoked);
-            }
-            if method.status != "active" {
-                return Err(ManagedStoreError::BrokerTokenRevoked);
-            }
-            if let Some(password_set_at) = method.password_set_at.as_deref()
-                && password_set_at > session.auth_time.as_str()
-            {
-                return Err(ManagedStoreError::BrokerTokenRevoked);
-            }
-            let principal = principal_by_id_without_groups(&conn, &session.principal_id).await?;
-            if principal.kind != "user" {
-                return Err(ManagedStoreError::BrokerTokenRevoked);
-            }
-            Ok(BrowserSessionIdentity {
-                sign_in_methods: principal.sign_in_methods,
-                principal_id: token_identity.principal_id,
-                display_name: principal.display_name,
-                email: principal.email,
-                groups: token_identity.groups,
-                policy_groups: token_identity.policy_groups,
-                membership_renewal: token_identity.membership_renewal,
-                role: token_identity.role,
-                self_service_enabled: token_identity.self_service_enabled,
-                token_id: token_identity.token_id,
-                scopes: token_identity.scopes,
-                expires_at: token_identity.expires_at,
-                login_method: session.login_method,
-                login_method_id: session.login_method_id,
-                auth_time: session.auth_time,
-                password_change_required: session.password_change_required
-                    || method.must_change_password,
-            })
+            browser_identity(&tx, identity).await
         }
         .await;
-        conn.finish(result).await
+        tx.finish(result).await
     }
 
     pub async fn revoke_browser_session(
@@ -5729,106 +5606,45 @@ Ok(record)
         to_key: &str,
         actor: &str,
     ) -> Result<RewrapSummary, ManagedStoreError> {
-        // Keep the multi-stage future off the calling task’s stack.
-        Box::pin(async move {
-            validate_safe_key_id(from_key)?;
-            validate_safe_key_id(to_key)?;
-            validate_actor(actor)?;
-            if !key_ring.has_key(from_key) {
-                return Err(ManagedStoreError::EncryptionKeyMissing(
-                    from_key.to_string(),
-                ));
-            }
-            if !key_ring.has_key(to_key) {
-                return Err(ManagedStoreError::EncryptionKeyMissing(to_key.to_string()));
-            }
-            // A rewrap can commit in several steps. Do not let a concurrent
-            // integrity sweep publish evidence from an intermediate key set.
-            let mut rewrap = self.binding.rewrap.lock().await;
-            self.invalidate_integrity();
-            *rewrap = true;
-            let conn = self.begin(Class::Snapshot).await?;
-            let secret_refs = credential_secret_refs_by_key(&conn, from_key).await?;
-            conn.commit().await?;
-            let mut rewrapped = 0_u64;
-            let mut conflicts = 0_u64;
-            for secret_ref in secret_refs {
-                let tx = self.begin(Class::Exclusive).await?;
-                let Some(row) =
-                    encrypted_credential_by_secret_ref_and_key(&tx, &secret_ref, from_key).await?
-                else {
-                    conflicts += 1;
-                    tx.commit().await.map_err(sql_unavailable)?;
-                    continue;
-                };
-                let old_aad = CredentialAad {
-                    credential_id: row.credential_id.clone(),
-                    owner_kind: row.owner_kind.clone(),
-                    owner_principal_id: row.owner_principal_id.clone(),
-                    service: row.service.clone(),
-                    name: row.name.clone(),
-                    profile: row.profile.clone(),
-                    credential_kind: row.credential_kind.clone(),
-                    secret_backend: row.secret_backend.clone(),
-                    secret_ref: row.secret_ref.clone(),
-                    material_version: row.material_version.clone(),
-                    key_id: row.key_id.clone(),
-                };
-                let secret = key_ring.decrypt(
-                    &row.key_id,
-                    &row.secret_nonce,
-                    &row.secret_ciphertext,
-                    &old_aad,
-                )?;
-                let new_aad = CredentialAad {
-                    key_id: to_key.to_string(),
-                    ..old_aad
-                };
-                let encrypted = key_ring.encrypt_with_key(to_key, &secret, &new_aad)?;
-                let updated = tx
-                    .execute(
-                        "UPDATE credential_secret_material
-                     SET secret_ciphertext = $5, secret_nonce = $6, key_id = $7, updated_at = $8
-                     WHERE secret_ref = $1
-                       AND credential_id = $2
-                       AND key_id = $3
-                       AND secret_nonce = $4",
-                        bind![
-                            row.secret_ref,
-                            row.credential_id,
-                            row.key_id,
-                            row.secret_nonce,
-                            encrypted.ciphertext,
-                            encrypted.nonce,
-                            encrypted.key_id,
-                            now_string()
-                        ],
-                    )
-                    .await
-                    .map_err(sql_unavailable)?;
-                if updated == 0 {
-                    conflicts += 1;
-                    tx.commit().await.map_err(sql_unavailable)?;
-                    continue;
+        // All pages belong to the same local admission. A reload or
+        // ownership change stops the job before a new page can begin.
+        let permit = self.term().admit()?;
+        permit
+            .scope(Box::pin(async move {
+                validate_safe_key_id(from_key)?;
+                validate_safe_key_id(to_key)?;
+                validate_actor(actor)?;
+                if !key_ring.has_key(from_key) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(
+                        from_key.to_string(),
+                    ));
                 }
-                rewrapped += 1;
-                tx.commit().await.map_err(sql_unavailable)?;
-            }
-            rewrapped += identity_tokens::rewrap(self, key_ring, from_key, to_key).await?;
-            rewrapped += oauth::rewrap(self, key_ring, from_key, to_key).await?;
-            rewrapped += oauth_revocation::rewrap(self, key_ring, from_key, to_key).await?;
-            rewrapped += oidc_membership_renewal::rewrap(self, key_ring, from_key, to_key).await?;
-            rewrapped += resource_attributes::rewrap(self, key_ring, from_key, to_key).await?;
-            rewrapped += imported_store::rewrap(self, key_ring, from_key, to_key).await?;
-            *rewrap = false;
-            Ok(RewrapSummary {
-                from_key: from_key.to_string(),
-                to_key: to_key.to_string(),
-                rewrapped,
-                conflicts,
-            })
-        })
-        .await
+                if !key_ring.has_key(to_key) {
+                    return Err(ManagedStoreError::EncryptionKeyMissing(to_key.to_string()));
+                }
+                // A rewrap can commit in several steps. Do not let a concurrent
+                // integrity sweep publish evidence from an intermediate key set.
+                let mut rewrap = self.binding.rewrap.lock().await;
+                self.invalidate_integrity();
+                *rewrap = true;
+                let (mut rewrapped, conflicts) =
+                    credential_rewrap::rotate(self, key_ring, from_key, to_key).await?;
+                rewrapped += identity_tokens::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += oauth::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += oauth_revocation::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped +=
+                    oidc_membership_renewal::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += resource_attributes::rewrap(self, key_ring, from_key, to_key).await?;
+                rewrapped += imported_store::rewrap(self, key_ring, from_key, to_key).await?;
+                *rewrap = false;
+                Ok(RewrapSummary {
+                    from_key: from_key.to_string(),
+                    to_key: to_key.to_string(),
+                    rewrapped,
+                    conflicts,
+                })
+            }))
+            .await
     }
 }
 
@@ -6208,6 +6024,14 @@ impl std::fmt::Debug for BrokerTokenHasher {
 }
 
 impl BrokerTokenHasher {
+    fn lookup_hash(&self, raw_token: &str) -> Result<String, ManagedStoreError> {
+        // An access key is never a Broker token, whatever the table holds.
+        if has_access_key_prefix(raw_token) {
+            return Err(ManagedStoreError::BrokerTokenNotFound);
+        }
+        self.hash(raw_token)
+    }
+
     pub fn load(config: &BrokerTokensConfig) -> Result<Self, ManagedStoreError> {
         Ok(Self {
             key: Arc::new(load_base64url_32_byte_secret(
@@ -7142,6 +6966,13 @@ pub enum OidcCompletionOutcome {
         reason: String,
     },
     Superseded,
+}
+
+// Most completed denials must persist their subject watermark. A caller
+// awaiting directory data must be able to repeat the same validated flow.
+enum OidcLoginWrite {
+    Commit(OidcCompletionOutcome),
+    Rollback(OidcCompletionOutcome),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -8259,55 +8090,40 @@ fn command_credential_from_secret(
     }
 }
 
-/// One query for list summaries, or a bounded query for a single principal.
-/// Only enrollment state is projected; no credential material is selected.
+fn sign_in_status(status: Option<&str>) -> Result<SignInMethodStatus, ManagedStoreError> {
+    match status {
+        None => Ok(SignInMethodStatus::Absent),
+        Some("active") => Ok(SignInMethodStatus::Active),
+        Some("disabled") => Ok(SignInMethodStatus::Disabled),
+        Some(_) => Err(ManagedStoreError::SchemaInvalid(
+            "invalid login method status".into(),
+        )),
+    }
+}
+
+/// Select enrollment status only. No credential material is needed.
 async fn sign_in_methods_by_principal(
     conn: &Session,
-    principal_id: Option<&str>,
-) -> Result<BTreeMap<String, SignInMethods>, ManagedStoreError> {
-    let sql = if principal_id.is_some() {
-        "SELECT principal_id, method, status FROM principal_login_methods
-         WHERE principal_id = $1
-           AND (method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft'))"
-    } else {
-        "SELECT principal_id, method, status FROM principal_login_methods
-         WHERE method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft')"
-    };
-    let statement = sql;
+    principal_id: &str,
+) -> Result<SignInMethods, ManagedStoreError> {
     let rows = conn
-        .fetch(
-            statement,
-            &principal_id.iter().map(query::arg).collect::<Vec<_>>(),
-            |row| {
-                Ok((
-                    row.get::<String>(0)?,
-                    row.get::<String>(1)?,
-                    row.get::<String>(2)?,
-                ))
-            },
+        .records(
+            "SELECT method, status FROM principal_login_methods
+             WHERE principal_id = $1
+               AND (method = 'local_password' OR (method = 'oidc' AND external_provider = 'microsoft'))",
+            bind![principal_id],
         )
-        .await
-        .map_err(sql_unavailable)?;
-    let mut result = BTreeMap::<String, SignInMethods>::new();
+        .await?;
+    let mut summary = SignInMethods::default();
     for row in rows {
-        let (principal, method, status) = row.map_err(sql_unavailable)?;
-        let status = match status.as_str() {
-            "active" => SignInMethodStatus::Active,
-            "disabled" => SignInMethodStatus::Disabled,
-            _ => {
-                return Err(ManagedStoreError::SchemaInvalid(
-                    "invalid login method status".into(),
-                ));
-            }
-        };
-        let summary = result.entry(principal).or_default();
-        if method == "local_password" {
+        let status = sign_in_status(Some(&row.get::<String>(1)?))?;
+        if row.get::<String>(0)? == "local_password" {
             summary.local_password = status;
         } else {
             summary.microsoft = status;
         }
     }
-    Ok(result)
+    Ok(summary)
 }
 
 fn validate_local_password_write(
@@ -8443,10 +8259,7 @@ async fn principal_by_id_without_groups(
         .map_err(sql_unavailable)?
         .ok_or(ManagedStoreError::PrincipalNotFound)?;
     hydrate_principal_issuance(conn, &mut principal).await?;
-    principal.sign_in_methods = sign_in_methods_by_principal(conn, Some(principal_id))
-        .await?
-        .remove(principal_id)
-        .unwrap_or_default();
+    principal.sign_in_methods = sign_in_methods_by_principal(conn, principal_id).await?;
     principal.microsoft_enrollment = microsoft_enrollments::read(conn, principal_id).await?;
     Ok(principal)
 }
@@ -9139,13 +8952,51 @@ pub(crate) async fn principal_kind_at_conn(
     Ok(kind.as_deref().and_then(crate::PrincipalKind::from_stored))
 }
 
+#[derive(Default)]
+struct MembershipContributions {
+    local: Option<LocalMembershipContributionRecord>,
+    microsoft: Vec<MicrosoftMembershipContributionRecord>,
+}
+
+impl MembershipContributions {
+    fn membership(self, group_id: String) -> EffectiveGroupMembershipRecord {
+        let source = match (self.local.is_some(), self.microsoft.is_empty()) {
+            (true, false) => "local_and_microsoft",
+            (true, true) => "local",
+            (false, false) => "microsoft",
+            (false, true) => unreachable!("effective membership has at least one contribution"),
+        };
+        EffectiveGroupMembershipRecord {
+            group_id,
+            effective: true,
+            source: source.to_string(),
+            local: self.local,
+            microsoft: self.microsoft,
+        }
+    }
+}
+
+fn microsoft_contribution(
+    row: &Record,
+    binding_id: String,
+    start: usize,
+) -> Decoded<MicrosoftMembershipContributionRecord> {
+    Ok(MicrosoftMembershipContributionRecord {
+        binding_id,
+        external_group_id: row.get(start)?,
+        observed_at: row.get(start + 1)?,
+        valid_until: row.get(start + 2)?,
+        current: true,
+    })
+}
+
 async fn effective_membership_at_conn(
     directory_on: bool,
     conn: &Session,
     principal_id: &str,
     resolved_at: &str,
 ) -> Result<EffectiveMembershipRecord, ManagedStoreError> {
-    let mut details = BTreeMap::<String, EffectiveGroupMembershipRecord>::new();
+    let mut details = BTreeMap::<String, MembershipContributions>::new();
     let mut policy_groups = BTreeSet::<String>::new();
     let local = "SELECT g.group_id, g.status, pg.created_at, pg.created_by
              FROM principal_groups pg JOIN groups g ON g.group_id = pg.group_id
@@ -9166,16 +9017,8 @@ async fn effective_membership_at_conn(
         if group_status == "active" {
             policy_groups.insert(group_id.clone());
         }
-        details.insert(
-            group_id.clone(),
-            EffectiveGroupMembershipRecord {
-                group_id,
-                effective: true,
-                source: "local".to_string(),
-                local: Some(LocalMembershipContributionRecord { added_at, added_by }),
-                microsoft: Vec::new(),
-            },
-        );
+        details.entry(group_id).or_default().local =
+            Some(LocalMembershipContributionRecord { added_at, added_by });
     }
     let contributions = microsoft_contributions(directory_on);
     let external = &format!(
@@ -9191,13 +9034,7 @@ async fn effective_membership_at_conn(
                 Ok((
                     row.get::<String>(0)?,
                     row.get::<String>(1)?,
-                    MicrosoftMembershipContributionRecord {
-                        binding_id: row.get(2)?,
-                        external_group_id: row.get(3)?,
-                        observed_at: row.get(4)?,
-                        valid_until: row.get(5)?,
-                        current: true,
-                    },
+                    microsoft_contribution(row, row.get(2)?, 3)?,
                 ))
             },
         )
@@ -9209,27 +9046,15 @@ async fn effective_membership_at_conn(
             policy_groups.insert(group_id.clone());
         }
         details
-            .entry(group_id.clone())
-            .or_insert_with(|| EffectiveGroupMembershipRecord {
-                group_id,
-                effective: true,
-                source: "microsoft".to_string(),
-                local: None,
-                microsoft: Vec::new(),
-            })
+            .entry(group_id)
+            .or_default()
             .microsoft
             .push(contribution);
     }
-    for detail in details.values_mut() {
-        detail.source = match (detail.local.is_some(), detail.microsoft.is_empty()) {
-            (true, false) => "local_and_microsoft",
-            (true, true) => "local",
-            (false, false) => "microsoft",
-            (false, true) => unreachable!("effective membership has at least one contribution"),
-        }
-        .to_string();
-    }
-    let details = details.into_values().collect::<Vec<_>>();
+    let details = details
+        .into_iter()
+        .map(|(group_id, evidence)| evidence.membership(group_id))
+        .collect::<Vec<_>>();
     let groups = details
         .iter()
         .map(|detail| detail.group_id.clone())
@@ -9240,58 +9065,6 @@ async fn effective_membership_at_conn(
         policy_groups,
         details,
     })
-}
-
-async fn group_members(
-    directory_on: bool,
-    conn: &Session,
-    group_id: &str,
-) -> Result<Vec<GroupMemberRecord>, ManagedStoreError> {
-    let resolved_at = normalized_now_string();
-    let contributions = microsoft_contributions(directory_on);
-    let statement = &format!(
-        "WITH contributions(principal_id, created_at, created_by) AS (
-               SELECT pg.principal_id, pg.created_at, pg.created_by
-               FROM principal_groups pg WHERE pg.group_id = $3
-               UNION ALL
-               SELECT principal_id, observed_at, 'oidc-microsoft' FROM ({contributions})
-               WHERE group_id = $3
-             )
-             SELECT p.principal_id, p.kind, p.display_name, p.email, p.status,
-                    MIN(c.created_at), MIN(c.created_by)
-             FROM contributions c JOIN principals p ON p.principal_id = c.principal_id
-             GROUP BY p.principal_id, p.kind, p.display_name, p.email, p.status
-             ORDER BY p.principal_id"
-    );
-    let rows = conn
-        .fetch(
-            statement,
-            bind![resolved_at, directory_on, group_id],
-            |row| {
-                Ok(GroupMemberRecord {
-                    principal_id: row.get(0)?,
-                    kind: Some(row.get(1)?),
-                    display_name: row.get(2)?,
-                    email: row.get(3)?,
-                    status: Some(row.get(4)?),
-                    created_at: row.get(5)?,
-                    created_by: row.get(6)?,
-                    membership: None,
-                })
-            },
-        )
-        .await
-        .map_err(sql_unavailable)?;
-    let mut members = collect_rows(rows)?;
-    for member in &mut members {
-        member.membership =
-            effective_membership_at_conn(directory_on, conn, &member.principal_id, &resolved_at)
-                .await?
-                .details
-                .into_iter()
-                .find(|membership| membership.group_id == group_id);
-    }
-    Ok(members)
 }
 
 async fn broker_token_by_id(
@@ -9847,6 +9620,24 @@ async fn local_password_candidate(
     }))
 }
 
+async fn require_unlocked_source(
+    conn: &Session,
+    request: &LocalPasswordVerifyRequest,
+) -> Result<(), ManagedStoreError> {
+    if local_password_failures::source_locked(
+        conn,
+        &request.principal_id,
+        &request.source,
+        request.lockout_ttl_seconds,
+        Utc::now(),
+    )
+    .await?
+    {
+        return Err(ManagedStoreError::LocalLoginLocked);
+    }
+    Ok(())
+}
+
 async fn recheck_local_password_candidate(
     directory_on: bool,
     conn: &Session,
@@ -9911,6 +9702,74 @@ fn login_method_from_row(row: &Record) -> Decoded<LoginMethodRecord> {
         updated_at: row.get(9)?,
         created_by: row.get(10)?,
         updated_by: row.get(11)?,
+    })
+}
+
+/// Resolve just the session, profile and sign-in summaries. The two partial
+/// unique indexes on login methods bound this projection to one row.
+async fn browser_identity(
+    tx: &Session,
+    token: BrokerTokenIdentity,
+) -> Result<BrowserSessionIdentity, ManagedStoreError> {
+    let (session, display_name, email, usable, password_set_at, must_change, local, microsoft) = tx
+        .fetch_optional(
+            "SELECT b.token_id, b.principal_id, b.login_method, b.login_method_id,
+                    b.auth_time, b.created_at, b.password_change_required, p.display_name, p.email,
+                    (p.kind='user' AND m.principal_id=b.principal_id AND m.method=b.login_method
+                     AND m.status='active'), m.password_set_at, m.must_change_password,
+                    l.status, o.status
+               FROM browser_sessions b
+               JOIN principals p ON p.principal_id=b.principal_id
+               JOIN principal_login_methods m ON m.login_method_id=b.login_method_id
+               LEFT JOIN principal_login_methods l ON l.principal_id=p.principal_id AND l.method='local_password'
+               LEFT JOIN principal_login_methods o ON o.principal_id=p.principal_id
+                    AND o.method='oidc' AND o.external_provider='microsoft'
+              WHERE b.token_id=$1",
+            bind![token.token_id],
+            |row| Ok((
+                browser_session_from_row(row)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get::<bool>(9)?,
+                row.get::<Option<String>>(10)?,
+                row.get::<bool>(11)?,
+                row.get::<Option<String>>(12)?,
+                row.get::<Option<String>>(13)?,
+            )),
+        )
+        .await?
+        .ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+    if session.principal_id != token.principal_id || !usable {
+        return Err(ManagedStoreError::BrokerTokenRevoked);
+    }
+    if let Some(password_set_at) = password_set_at {
+        let instant = |time: &str| {
+            DateTime::parse_from_rfc3339(time).map_err(|_| ManagedStoreError::BrokerTokenRevoked)
+        };
+        if instant(&password_set_at)? > instant(&session.auth_time)? {
+            return Err(ManagedStoreError::BrokerTokenRevoked);
+        }
+    }
+    Ok(BrowserSessionIdentity {
+        sign_in_methods: SignInMethods {
+            local_password: sign_in_status(local.as_deref())?,
+            microsoft: sign_in_status(microsoft.as_deref())?,
+        },
+        principal_id: token.principal_id,
+        display_name,
+        email,
+        groups: token.groups,
+        policy_groups: token.policy_groups,
+        membership_renewal: token.membership_renewal,
+        role: token.role,
+        self_service_enabled: token.self_service_enabled,
+        token_id: token.token_id,
+        scopes: token.scopes,
+        expires_at: token.expires_at,
+        login_method: session.login_method,
+        login_method_id: session.login_method_id,
+        auth_time: session.auth_time,
+        password_change_required: session.password_change_required || must_change,
     })
 }
 
@@ -10272,42 +10131,6 @@ async fn encrypted_credential_by_tuple(
     .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::CredentialNotFound)
-}
-
-async fn credential_secret_refs_by_key(
-    conn: &Session,
-    key_id: &str,
-) -> Result<Vec<String>, ManagedStoreError> {
-    let statement = "SELECT m.secret_ref
-             FROM credential_secret_material m
-             INNER JOIN credentials c ON c.credential_id = m.credential_id
-             WHERE m.key_id = $1 AND c.status = 'active'
-             ORDER BY c.credential_id, m.secret_ref";
-    let rows = conn
-        .fetch(statement, bind![key_id], |row| row.get::<String>(0))
-        .await
-        .map_err(sql_unavailable)?;
-    collect_rows(rows)
-}
-
-async fn encrypted_credential_by_secret_ref_and_key(
-    conn: &Session,
-    secret_ref: &str,
-    key_id: &str,
-) -> Result<Option<EncryptedCredentialRow>, ManagedStoreError> {
-    conn.fetch_optional(
-        "SELECT c.credential_id, c.owner_principal_id, c.owner_kind, c.service, c.name,
-                c.profile, c.credential_kind, c.metadata_json, c.secret_backend, c.secret_ref,
-                c.material_version, c.status, m.secret_ciphertext, m.secret_nonce, m.key_id
-         FROM credential_secret_material m
-         INNER JOIN credentials c ON c.credential_id = m.credential_id
-                                AND c.secret_ref = m.secret_ref
-         WHERE m.secret_ref = $1 AND m.key_id = $2 AND c.status = 'active'",
-        bind![secret_ref, key_id],
-        encrypted_credential_from_row,
-    )
-    .await
-    .map_err(sql_unavailable)
 }
 
 fn encrypted_credential_from_row(row: &Record) -> Decoded<EncryptedCredentialRow> {

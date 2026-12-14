@@ -348,49 +348,94 @@ pub(super) async fn check_ready(
         let (p, k, n, c, h) = row.map_err(sql_unavailable)?;
         let ring = ring.ok_or_else(|| ManagedStoreError::EncryptionKeyMissing(k.clone()))?;
         let token = decrypt(ring, &p, &k, &n, &c)?;
-        if format!("sha256:{}", sha256_hex(token.as_bytes())) != h {
-            return Err(ManagedStoreError::CredentialDecryptFailed);
-        }
-        // A value stored before the prefix was reserved is refused here, so
-        // the Broker does not serve while it could be accepted by fingerprint.
-        if has_access_key_prefix(&token) {
-            return Err(ManagedStoreError::CredentialInvalid(format!(
-                "the identity token of principal {p} starts with the reserved access-key prefix; remove or replace it"
-            )));
-        }
+        check_token(&p, &token, &h)?;
     }
     Ok(())
 }
+
+fn check_token(p: &str, token: &str, fingerprint: &str) -> Result<(), ManagedStoreError> {
+    if format!("sha256:{}", sha256_hex(token.as_bytes())) != fingerprint {
+        return Err(ManagedStoreError::CredentialDecryptFailed);
+    }
+    // A value stored before the prefix was reserved is refused here, so
+    // the Broker does not serve while it could be accepted by fingerprint.
+    if has_access_key_prefix(token) {
+        return Err(ManagedStoreError::CredentialInvalid(format!(
+            "the identity token of principal {p} starts with the reserved access-key prefix; remove or replace it"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn rewrap(
     store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = store.begin(Class::Exclusive).await?;
-    let rows = {
-        let stmt =
-            "SELECT principal_id,nonce,ciphertext FROM principal_identity_tokens WHERE key_id=$1";
-        collect_rows(
-            tx.fetch(stmt, bind![from], |r| {
-                Ok((
-                    r.get::<String>(0)?,
-                    r.get::<Vec<u8>>(1)?,
-                    r.get::<Vec<u8>>(2)?,
-                ))
-            })
-            .await
-            .map_err(sql_unavailable)?,
-        )?
-    };
-    let count = rows.len() as u64;
-    for (p, n, c) in rows {
-        let raw = decrypt(ring, &p, from, &n, &c)?;
-        let encrypted = encrypt(ring, &p, to, &raw)?;
-        tx.execute("UPDATE principal_identity_tokens SET key_id=$2,nonce=$3,ciphertext=$4 WHERE principal_id=$1",bind![p,to,encrypted.nonce,encrypted.ciphertext]).await.map_err(sql_unavailable)?;
+    let mut pages = rewrap::Pages::<String>::new(
+        store,
+        from,
+        "SELECT count(*) FROM principal_identity_tokens WHERE key_id=$1",
+    )
+    .await?;
+    while let Some((transaction, after, limit)) = pages.next().await? {
+        let tx = &transaction;
+        let result = async {
+            let rows = tx
+                .fetch(
+                    "SELECT principal_id,revision,nonce,ciphertext,fingerprint
+                 FROM principal_identity_tokens WHERE key_id=$1 AND ($2 IS NULL OR principal_id>$2)
+                 ORDER BY principal_id LIMIT $3 FOR UPDATE",
+                    bind![from, after, limit],
+                    |r| {
+                        Ok((
+                            r.get::<String>(0)?,
+                            r.get::<i64>(1)?,
+                            r.get::<Vec<u8>>(2)?,
+                            r.get::<Vec<u8>>(3)?,
+                            r.get::<String>(4)?,
+                        ))
+                    },
+                )
+                .await?;
+            let mut ids = Vec::new();
+            let mut revisions = Vec::new();
+            let mut changes = rewrap::Changes::default();
+            for row in rows {
+                let (principal, revision, nonce, ciphertext, fingerprint) = row?;
+                let raw =
+                    zeroize::Zeroizing::new(decrypt(ring, &principal, from, &nonce, &ciphertext)?);
+                check_token(&principal, &raw, &fingerprint)?;
+                changes.push(nonce, encrypt(ring, &principal, to, &raw)?);
+                ids.push(principal);
+                revisions.push(revision);
+            }
+            let written = tx
+                .execute(
+                    "UPDATE principal_identity_tokens AS m
+                 SET key_id=$2, nonce=p.nonce, ciphertext=p.ciphertext
+                 FROM unnest($3,$4,$5,$6,$7) AS p(id,revision,previous,nonce,ciphertext)
+                 WHERE m.principal_id=p.id AND m.revision=p.revision
+                   AND m.key_id=$1 AND m.nonce=p.previous",
+                    bind![
+                        from,
+                        to,
+                        ids,
+                        revisions,
+                        changes.previous,
+                        changes.nonces,
+                        changes.ciphertexts
+                    ],
+                )
+                .await?;
+            changes.checked(ids.pop(), written)
+        }
+        .await;
+        pages.finish(transaction, result).await?;
     }
-    tx.commit().await.map_err(sql_unavailable)?;
-    Ok(count)
+    let (written, _) = pages.counts();
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -438,6 +483,77 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn rewrap_rolls_back_a_short_update_and_retries_only_unchanged_key_pages() {
+        fn require_send<F: Future + Send>(future: F) -> F {
+            future
+        }
+        let (_dir, store, ring) = store().await;
+        for id in 0..65 {
+            user(&store, &format!("person-{id:03}")).await;
+        }
+        let first = store.identity_token_metadata("person-000").await.unwrap();
+        let last = store
+            .reveal_identity_token("person-064", &ring)
+            .await
+            .unwrap();
+        let db = store.pg_client().await;
+        // A dropped row in the second batch must fail the entire page even
+        // when PostgreSQL reports a successful command for the other rows.
+        db.batch_execute(
+            "CREATE FUNCTION main.skip_one_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF OLD.principal_id = 'person-048' THEN RETURN NULL; END IF;
+               RETURN NEW;
+             END; $$;
+             CREATE TRIGGER skip_one_rotation BEFORE UPDATE OF key_id ON main.principal_identity_tokens
+             FOR EACH ROW EXECUTE FUNCTION main.skip_one_rotation()",
+        ).await.unwrap();
+        let result = require_send(store.rewrap_credentials(&ring, "one", "two", "admin")).await;
+        assert!(matches!(result, Err(ManagedStoreError::VersionConflict)));
+        db.batch_execute(
+            "DROP TRIGGER skip_one_rotation ON main.principal_identity_tokens;
+             DROP FUNCTION main.skip_one_rotation()",
+        )
+        .await
+        .unwrap();
+        let split = db.query_one(
+            "SELECT count(*) FILTER (WHERE key_id='two'), max(principal_id) FILTER (WHERE key_id='two')
+               FROM main.principal_identity_tokens",
+            &[],
+        ).await.unwrap();
+        assert_eq!(split.get::<_, i64>(0), 32);
+        assert_eq!(split.get::<_, String>(1), "person-031");
+        store.check_ready(Some(&ring)).await.unwrap();
+        assert_eq!(
+            store.active_credential_key_ids().await.unwrap(),
+            ["one", "two"]
+        );
+        for (from, count) in [("one", 33), ("one", 0), ("two", 65)] {
+            let summary = store
+                .rewrap_credentials(&ring, from, "two", "admin")
+                .await
+                .unwrap();
+            assert_eq!((summary.rewrapped, summary.conflicts), (count, 0));
+        }
+        assert_eq!(store.active_credential_key_ids().await.unwrap(), ["two"]);
+        let two = CredentialKeyRing {
+            active_key: "two".into(),
+            keys: Arc::new(BTreeMap::from([("two".into(), [2; 32])])),
+        };
+        store.check_ready(Some(&two)).await.unwrap();
+        assert_eq!(
+            first,
+            store.identity_token_metadata("person-000").await.unwrap()
+        );
+        assert!(
+            last == store
+                .reveal_identity_token("person-064", &two)
+                .await
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn inventory_refuses_the_access_key_prefix_on_write_and_at_readiness() {
         let (_dir, store, ring) = store().await;

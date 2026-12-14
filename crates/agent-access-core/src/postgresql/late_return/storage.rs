@@ -353,36 +353,41 @@ pub(crate) async fn candidates(tx: &Transaction, after: Option<Uuid>) -> Result<
 
 /// Rotation never changes the issuing key on a permit. An unused permit must
 /// still count against that key, and a blocked deposit still owns its slot.
-/// Inventory is checked again before a key can be retired.
+/// Advance this page's cursor past locked rows while counting only receipts
+/// actually rewritten. Inventory is rechecked before retiring a key.
 pub(crate) async fn rewrap(
     tx: &Transaction,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
-) -> Result<u64, Error> {
-    let mut cursor: Option<Uuid> = None;
+    after: Option<Uuid>,
+    limit: usize,
+) -> Result<(Option<Uuid>, usize, u64), Error> {
+    let limit = i64::try_from(limit).map_err(|_| Error::Invalid)?;
+    let rows = tx
+        .query_typed(
+            "SELECT attempt_id FROM main.oauth_refresh_results
+             WHERE key_id=$1 AND ($2 IS NULL OR attempt_id>$2)
+             ORDER BY attempt_id LIMIT $3",
+            &[
+                (&from, Type::TEXT),
+                (&after, Type::UUID),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    let visited = rows.len();
+    let mut last = None;
     let mut written = 0;
-    loop {
-        let rows = tx
-            .query_typed(
-                "SELECT attempt_id FROM main.oauth_refresh_results
-                 WHERE key_id=$1 AND ($2 IS NULL OR attempt_id>$2)
-                 ORDER BY attempt_id LIMIT 32",
-                &[(&from, Type::TEXT), (&cursor, Type::UUID)],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(written);
-        }
-        for row in rows {
-            let id = field(&row, "attempt_id")?;
-            cursor = Some(id);
-            if let Some(received) = lock(tx, id).await?
-                && received.required_key() == from
-                && received.rewrap(ring, to).await?
-            {
-                written += 1;
-            }
+    for row in rows {
+        let id = field(&row, "attempt_id")?;
+        last = Some(id);
+        if let Some(received) = lock(tx, id).await?
+            && received.required_key() == from
+            && received.rewrap(ring, to).await?
+        {
+            written += 1;
         }
     }
+    Ok((last, visited, written))
 }
