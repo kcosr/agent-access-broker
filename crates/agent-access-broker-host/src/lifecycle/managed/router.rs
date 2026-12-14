@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, HttpBody},
     extract::{ConnectInfo, Request},
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, Version, header},
     response::{IntoResponse, Response},
 };
 use futures_util::future::BoxFuture;
@@ -102,13 +102,13 @@ impl Service {
         request.headers_mut().remove("x-broker-route-check");
 
         let Some(active) = self.active.load_full() else {
-            return format.unavailable(Dispatch::BeforeRouting);
+            return format.refused(&request);
         };
         let Some(request_lease) = active.requests.try_register() else {
-            return format.unavailable(Dispatch::BeforeRouting);
+            return format.refused(&request);
         };
         let Ok(permit) = active.term.admit() else {
-            return format.unavailable(Dispatch::BeforeRouting);
+            return format.refused(&request);
         };
         if readiness {
             // A probe neither initiates nor waits for a full integrity scan.
@@ -121,12 +121,12 @@ impl Service {
             {
                 Json(json!({"status": "ready"})).into_response()
             } else {
-                format.unavailable(Dispatch::BeforeRouting)
+                format.refused(&request)
             };
         }
         let app = if gateway {
             let Some(router) = active.gateway.as_ref() else {
-                return format.unavailable(Dispatch::BeforeRouting);
+                return format.refused(&request);
             };
             router
         } else {
@@ -136,7 +136,7 @@ impl Service {
         // Retain the exact term and cancellation handle even if the handler
         // itself is still awaiting the result when a suspension occurs.
         let Ok(transfer) = permit.start_transfer() else {
-            return format.unavailable(Dispatch::BeforeRouting);
+            return format.refused(&request);
         };
         let mut response = permit
             .scope(app.clone().oneshot(request))
@@ -287,6 +287,21 @@ enum Dispatch {
 }
 
 impl FailureFormat {
+    fn refused(self, request: &Request) -> Response {
+        let mut response = self.unavailable(Dispatch::BeforeRouting);
+        // The gate never waits for an upload. Hyper can close HTTP/1 if the
+        // rest of its body hasn't arrived yet. Give clients the same explicit
+        // reconnect signal regardless of how the upload was packetized.
+        if matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
+            && !request.body().is_end_stream()
+        {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+
     fn unavailable(self, dispatch: Dispatch) -> Response {
         let status = StatusCode::SERVICE_UNAVAILABLE;
         let (execution, retry_safe, message) = match dispatch {
@@ -329,10 +344,9 @@ impl FailureFormat {
         };
         let mut response = ([("cache-control", "no-store")], response).into_response();
         if retry_safe && !matches!(self, Self::Readiness) {
-            response.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("1"),
-            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
     }

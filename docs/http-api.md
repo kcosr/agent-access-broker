@@ -4151,6 +4151,13 @@ caller after takeover. This exception excludes streams and actions that
 export secrets. When a stream has started the connection can close
 without a replacement HTTP response.
 
+Broker can send this response before reading an upload. For an HTTP/1
+request with an unread body, it sends `Connection: close` and closes
+that connection. Open a new connection for subsequent requests. A proxy
+can keep its own client connection open across this change. The header
+governs connection reuse only. Check the outcome separately before
+repeating an operation.
+
 The application token, revocation and introspection endpoints keep their
 protocol error `{"error":"temporarily_unavailable"}`. The HTTP MCP
 transport returns 503 with a string `error` and top-level `executionState`

@@ -25,7 +25,7 @@ use agent_access_provider::{Decision, ReasonCode, ResourceScopes, is_service_nam
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -97,15 +97,16 @@ pub(crate) async fn protocol_error_contract(request: Request, next: Next) -> Res
     if !protocol || response.extensions().get::<ProtocolResponse>().is_some() {
         return response;
     }
-    let retry_after = response.headers().get(RETRY_AFTER).cloned();
     let (status, error) = match response.status().as_u16() {
         429 | 503 => (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
         500..=599 => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
         _ => (StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let mut replaced = protocol_error(status, error);
-    if let Some(retry_after) = retry_after {
-        replaced.headers_mut().insert(RETRY_AFTER, retry_after);
+    for name in [RETRY_AFTER, CONNECTION] {
+        if let Some(value) = response.headers().get(&name) {
+            replaced.headers_mut().insert(name, value.clone());
+        }
     }
     replaced
 }

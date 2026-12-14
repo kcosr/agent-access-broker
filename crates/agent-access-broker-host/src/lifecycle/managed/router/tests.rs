@@ -182,3 +182,42 @@ async fn only_before_routing_is_this_attempt_known_safe_to_repeat() {
         }
     }
 }
+
+#[tokio::test]
+async fn early_refusals_signal_close_only_for_unread_http1_uploads() {
+    for (path, format) in [
+        ("/v1/invoke/fake/echo", FailureFormat::Json),
+        ("/mcp", FailureFormat::Mcp),
+        ("/git-receive-pack", FailureFormat::Gateway),
+        ("/v1/applications/token", FailureFormat::Json),
+        ("/v1/applications/revoke", FailureFormat::Json),
+        ("/v1/applications/introspect", FailureFormat::Json),
+    ] {
+        let app = Router::new()
+            .fallback(move |request: Request| async move { format.refused(&request) })
+            .layer(axum::middleware::from_fn(
+                crate::handlers::applications::protocol_error_contract,
+            ));
+        let upload =
+            futures_util::stream::poll_fn(|_| -> Poll<Option<Result<Bytes, Infallible>>> {
+                panic!("refusal must not poll the request body")
+            });
+        for (version, body, close) in [
+            (Version::HTTP_10, Body::from("payload"), true),
+            (Version::HTTP_11, Body::from("payload"), true),
+            (Version::HTTP_11, Body::from_stream(upload), true),
+            (Version::HTTP_11, Body::empty(), false),
+            (Version::HTTP_2, Body::from("payload"), false),
+        ] {
+            let request = Request::post(path).version(version).body(body).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert_eq!(
+                response.headers().get(header::CONNECTION),
+                close.then_some(&HeaderValue::from_static("close")),
+                "{version:?} {path}",
+            );
+        }
+    }
+}

@@ -196,8 +196,10 @@ Stop the Broker before suspending a host. Start a fresh process after
 resumption and keep saved process images out of the deployment.
 
 * A client can receive 502, 503, 504, a disconnect or a partial stream.
-  HTTP connections to a proxy can survive while the selected backend
-  changes. Keep valid browser cookies during transient failures. A session
+  Broker sends `Connection: close` when refusing an HTTP/1 upload before
+  routing it. Reconnect before the next request on that hop. A proxy can
+  keep the client connection open while the selected backend changes.
+  Keep valid browser cookies during transient failures. A session
   retained in the shared store can be checked by the successor. Ordinary
   expiration, revocation and reauthentication rules still apply.
 * Reinitialize HTTP MCP sessions and start fresh transfers when appropriate.
