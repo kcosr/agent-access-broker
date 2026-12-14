@@ -20,7 +20,9 @@ flowchart LR
 
     AdminAPI --> Store[(PostgreSQL managed store)]
     UserAPI --> Store
-    InvokeAPI --> Store
+    InvokeAPI --> Request[Owner request snapshot]
+    Store -->|Background load| Request
+    InvokeAPI -->|Live checks| Store
 
     Store --> TokenHashKey[Broker-token hash key]
     Store --> CredentialKeys[Credential encryption key ring]
@@ -41,18 +43,23 @@ provider credentials stored here.
 
 ## Schema Model
 
-The PostgreSQL baseline is `001_managed_postgresql`. The schema lives in
-`main`. Its [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
-[triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql)
-and control tables share a checksummed ledger. Each completed change has a
-unique operation ID, a catalog fingerprint and a database timestamp. A
-missing or incomplete ledger prevents serving.
+The current PostgreSQL schema is `002_request_snapshot_revision`. Broker
+requires both that change and its predecessor `001_managed_postgresql`,
+in order. The [business tables](../crates/agent-access-core/src/postgresql/schema/business.sql),
+[business triggers](../crates/agent-access-core/src/postgresql/schema/triggers.sql)
+and control objects in `main` share a checksummed ledger. Each completed
+change has a unique operation ID, a catalog fingerprint and a database
+timestamp. The second fingerprint also binds the first operation ID and
+fingerprint. Missing or unexpected entries, a changed SQL checksum or an
+altered catalog prevent admission.
 
 [Import](postgresql-commands.md#import-a-stopped-sqlite-copy) reads only a
 complete managed SQLite backup through `046_microsoft_membership_lifetime`.
-The source's migration history remains with the backup. A successful copy
-establishes the PostgreSQL baseline with its own history. Upgrade an older
-SQLite installation with its matching release before taking the final copy.
+The source's migration history remains with the backup. Initialization and
+import install the same two PostgreSQL ledger entries in the final commit.
+The new request revision starts at zero after the business data is in place.
+Upgrade an older SQLite installation with its matching release before
+taking the final copy.
 
 The 54 business tables preserve existing IDs, counters, timestamps, key
 identifiers and encrypted material. Binary data uses `bytea`, including the
@@ -124,6 +131,7 @@ erDiagram
 | `broker_ownership` | Single serving owner and database lease. | `holder_id`, `generation`, `lease_until`, `holder_node_id`, `preferred_holder_id`, `prefer_until` |
 | `broker_route_offer` | Optional, short-lived indication of another eligible route. | Deployment and approval revisions, holder and candidate IDs, observed time |
 | `broker_mutation` | Latest exclusive business mutation receipt. | `holder_id`, `generation`, `operation_id` |
+| `request_snapshot_revision` | Change indicator for the in-memory request data. | `singleton = true`, `revision`, `tag` |
 | `oauth_refresh_permits` | Scoped permission for a refresh result, including late results. | `attempt_id`, `family_id`, `capability_hash`, `attempt_until`, `accept_until` |
 | `oauth_refresh_results` | One encrypted result for an authorized attempt. | `attempt_id`, `key_id`, `nonce`, `ciphertext`, `received_at` |
 | `principals` | Managed identities that can own tokens, rights, and credentials. `kind = service_account` is noninteractive and agent-token-only. | `principal_id`, `kind`, `role`, `self_service_enabled`, `agent_token_issuance`, `status`, `display_name`, `email`, `external_subject`, `microsoft_group_enrollment_processed`, `account_username_mode`, timestamps |
@@ -203,7 +211,7 @@ JSON parsing.
 The service policy management assignment table has a unique `(service, principal_id)`
 pair and a principal foreign key using `ON DELETE RESTRICT`. An assignment can be
 created only for an active account with `role = service_policy_manager`, checked
-in the same IMMEDIATE transaction as insertion. PUT is idempotent and revocation
+under the same exclusive transaction guard as insertion. PUT is idempotent and revocation
 deletes the row. Groups never supply policy-management scope. Assignment changes
 do not increment `policy_revisions.generation`, since invocation policy is unchanged.
 Changing role removes the account's direct assignments atomically; disabling the
@@ -225,11 +233,56 @@ The writer checks references and applies the mutation in the same exclusive
 transaction. The “Used by” view combines JSON references with group membership.
 Deleting a resource never silently removes policy or live token references.
 
-Resource, group, and grant writes increment the shared policy generation and
+Resource, resource-group and grant writes increment the shared policy generation and
 validate the entire candidate graph before publication. Startup/reload reads the
 graph from one transaction and publishes one immutable runtime snapshot. Request
-authorization and effective access do not consult mutable group membership
+authorization and effective access do not consult mutable resource-group membership
 outside that snapshot.
+
+### Request snapshot revision
+
+The serving Broker can resolve directly issued agent tokens for local
+principals, their groups, service limits and eligible encrypted personal
+credentials from memory. It loads a complete view and the single row in
+`main.request_snapshot_revision` in one repeatable-read transaction.
+The row holds a nonnegative `bigint` counter and a nonzero random UUID.
+Each advance increments the counter and replaces the UUID. Broker compares
+both values because independent changes can produce equal counters.
+
+The [statement triggers](../crates/agent-access-core/src/postgresql/schema/request_snapshot.sql)
+advance this row in the same transaction as a covered change. PostgreSQL
+orders advances with the row lock and rolls them back with the business
+data. Inserts, deletes, updates, cascading changes and table clears all
+participate. One transaction can advance the counter several times.
+
+| Tables | Changes that affect the revision |
+| --- | --- |
+| `broker_tokens` | Direct `agent_invoke` token identity, hash, principal, scopes, expiry, pause, revocation and transitions into or out of this class or application ownership. |
+| `principals`, `principal_login_methods` | Account identity, kind, status, role, self-service, external subject and OIDC method bindings. Any OIDC binding excludes the account, even a disabled binding. |
+| `groups`, `principal_groups` | Group IDs, status and assignments. |
+| `principal_service_limits` | Complete override rows, including their actor and timestamp fields. |
+| `credentials`, `credential_secret_material` | Credential identity, owner, selection fields, status, metadata, secret references, material version and encrypted material, including rewrap. |
+| `imported_services` | The presence of a service ID excludes that service from native personal credential lookup. |
+
+The triggers compare the relevant old and new rows. Empty writes,
+unchanged values and updates confined to `last_used_at` leave the pair
+unchanged. Changes confined to browser sessions, management or application
+tokens, OAuth, external membership evidence, lease renewals, exports or
+audit history also leave it unchanged. A related change to a covered
+record still counts. The policy generation, access-key export generation
+and last mutation receipt have independent purposes.
+
+The owner invalidates affected lookups before sending the business
+commit. An uncertain commit blocks replacing those answers until the
+writer's outcome is resolved. Other instances can stage request data
+but cannot use it for requests without first winning ownership and
+validating the deployment and revision. Background checks use
+`postgresql.request_snapshot_poll_interval`. A matching poll or a
+promotion cannot extend a view beyond five minutes from the full read.
+An earlier token expiry or loss of serving authority takes precedence.
+Missing, invalidated or expired entries require a fresh guarded lookup.
+Keep direct SQL edits out of live deployments. A trigger alone cannot
+invalidate the current owner's memory immediately.
 
 ## Store Admission
 
@@ -240,6 +293,26 @@ creates or upgrades the managed schema. The public store location consists
 of the backend type and deployment UUID. Keep endpoint details, key files
 and private verification reports with the operators.
 
+For an existing `001_managed_postgresql` deployment, back up the database,
+configuration and keys, stop every candidate and inhibit restarts.
+Run [the stopped migration and approval procedure](postgresql-commands.md#migrate-or-approve-a-stopped-installation)
+with the same deployment UUID. The schema owner runs `store migrate`.
+It checks the existing catalog, ledger, deployment and data, refuses a
+live lease or pending approval, then installs the new table, triggers
+and ledger entry atomically. The old approval remains in place. Repeating
+the command verifies the current schema without resetting the revision.
+Approve the new build with the next `configuration_revision` and verify
+the target before enabling starts. An older build cannot serve the
+upgraded database.
+
+For the new control row the runtime role needs `SELECT` on
+`main.request_snapshot_revision` and
+`UPDATE` on its `revision` and `tag` columns. The triggers run with the
+writer's privileges. Check that named grants cover the new table and
+functions, especially when grants were issued once on existing objects.
+The runtime needs no schema creation, trigger management or table
+truncation rights. Keep public access revoked.
+
 A candidate verifies the current deployment, settings and build before
 claiming ownership. Each process generates a new holder UUID. An eligible
 candidate can claim a free or expired lease under the exclusive transaction
@@ -248,16 +321,20 @@ must match before a writer can change managed authority.
 
 Most mutations take the exclusive transaction guard. Independent usage
 updates and lease renewals take it in shared mode. A renewal also locks
-the ownership row before checking time and eligibility. The ordered snapshot
-export pins a separate repeatable-read transaction under its writer guard
+the ownership row before checking time and eligibility. The ordered
+access-key snapshot export pins a separate repeatable-read transaction
+under its writer guard
 and releases the writer before enumeration. Rate histories remain local
 to the process.
 
 The application VIP should direct business traffic only to a host returning
 200 from `/v1/readyz`. A live standby can answer `/v1/healthz` while returning
-503 from readiness. A lost database connection can fail an operation. Broker
-discards unusable connections and connects again through the configured
-endpoint. If a commit reply is lost, a fresh, ordered check must resolve
+503 from readiness. During a short database interruption, eligible requests
+may still use a valid local view within the last confirmed serving window.
+Other operations can fail on the same host. See [availability](availability.md)
+for withdrawal and recovery. Broker discards unusable connections and
+connects again through the configured endpoint. If a commit reply is
+lost, a fresh, ordered check must resolve
 the original outcome before a conflicting change. Never assume the
 interrupted operation rolled back or automatically repeat an issuance.
 
@@ -306,11 +383,20 @@ historical and paused state. Rotating the broker-token hash key without a token
 migration makes existing token hashes unresolvable, so the hash key should be
 backed up and rotated only with an explicit operational plan.
 
-Each Broker token check evaluates local and Microsoft membership once. The
-reported groups include disabled groups, but only active groups can authorize
-access. Resolution writes `last_used_at` after the account, membership and
-renewal reads succeed. It records use of the token even if a later rate or
-policy check denies the request. Admission rechecks resolve the token again.
+Each Broker token check evaluates the applicable memberships. Microsoft
+membership and renewal checks use the live store. Reported groups include
+disabled groups, but only active groups can authorize access. Successful
+resolution can record use even if a later rate or policy check denies the
+request. Admission rechecks resolve the token again.
+
+For requests using a local snapshot, `last_used_at` on tokens and personal
+credentials is approximate. The owner batches reports and normally records
+at most one update per five minutes per token or credential version. A
+rotated credential can record its first use sooner. A busy row, full
+queue, database interruption or shutdown may leave an older display time.
+The owner checks the exact credential version before updating the row.
+Use the audit history for individual events. Application grant use times
+still follow the transactional mint and retention rules below.
 
 `agent_invoke` token `scopes_json` requires a Boolean `readOnly` and the finite
 `allowedExecutionContexts` caveat; it may contain `allowedServices` and a canonical
@@ -539,8 +625,8 @@ Broker-tools application keys also store the SHA-256 of the whole raw key as
 `sha256:` plus 64 lowercase hexadecimal digits. Proxy-only application keys,
 portal keys and administrator keys store no fingerprint. Raw keys and
 fingerprints are excluded from ordinary reads, logs, audit and `Debug`.
-The expiry constraint is `CHECK (expires_at IS NULL OR expires_at > created_at)`;
-the immutability trigger compares expiry with `IS NOT` so neither a finite
+The expiry constraint is `CHECK (expires_at IS NULL OR expires_at > created_at)`.
+The immutability trigger compares expiry with `IS DISTINCT FROM` so neither a finite
 expiry nor NULL can be replaced.
 
 | Field | Meaning |
@@ -960,7 +1046,9 @@ The admin rewrap operation decrypts active credentials and retained secret slots
 under a source key id and rewrites their encrypted material under a target key id.
 It does not change credential metadata, material versions, resource versions,
 Microsoft membership-renewal token versions, or imported service/action
-revisions. Rewrap includes disabled resources and imports.
+revisions. Rewrap includes disabled resources and imports. Replacing
+personal credential ciphertext advances the request snapshot revision so
+subsequent loads use the new wrapping key.
 
 Rotation commits up to 32 records per transaction. A later error leaves
 previously committed batches intact. A stale credential reference or a
@@ -975,13 +1063,16 @@ keys needed to decrypt retained backups.
 ## Access Flow
 
 For a per-user invocation whose credential connection selects a stored token,
-the broker resolves state in this order:
+Broker checks identity and policy before making the upstream call. The
+request data in this diagram comes from a
+[valid local snapshot](#request-snapshot-revision) when eligible and
+guarded PostgreSQL reads otherwise.
 
 ```mermaid
 sequenceDiagram
     participant Agent
     participant Broker
-    participant Store as Managed Store
+    participant Store as Request data
     participant Provider
     participant Upstream
 
@@ -992,6 +1083,7 @@ sequenceDiagram
     Store-->>Broker: Encrypted material and metadata
     Broker->>Broker: Decrypt selected credential
     Broker->>Broker: Apply resolved resource-scope policy
+    Broker->>Broker: Recheck permission to dispatch
     Broker->>Provider: Execute with in-process credential
     Provider->>Upstream: Provider API request
     Upstream-->>Provider: Provider response
@@ -1078,8 +1170,10 @@ state; the audit store contains event history and applies its own
 ## Backup and Recovery
 
 Protect each deployment with a consistent PostgreSQL backup that includes
-the full managed schema, identity sequences, ledger, operational state and
-deployment approval. Also retain these inputs in protected storage.
+the full managed schema, identity sequences, ledger, request snapshot
+revision, operational state and deployment approval. Broker rebuilds its
+in-memory request data from the restored database. Also retain these
+inputs in protected storage.
 
 - The approved build, configuration, configured artifacts and trust settings.
 - The Broker-token hash key, password pepper and other shared login secrets.
@@ -1306,15 +1400,15 @@ only the rate pair; `max_wait` resolves independently from service/default TOML.
 Rate history and pending requests remain in process memory, with no persistent
 queue or per-principal waiting column.
 
-The store does not know configured services: writers (the
-[admin service-limit routes](http-api.md#per-principal-overrides)) accept an
-override only for a configured service, while rows for a service later removed from config
-stay stored but dormant and apply again if the service returns. With
-`identity.authority = "managed"`, effective settings are resolved from the caller's
-row by primary key under a settings revision fence. An upsert or delete applies
-to new requests and reforecasts affected pending requests without a reload or
-deadline extension. With TOML identity authority the table is not consulted; overrides
-come from `[[limits.invocations.principal_overrides]]`.
+The [admin service-limit routes](http-api.md#per-principal-overrides)
+accept an override only for a configured service. Removing a service leaves
+its override dormant until the service returns. With
+`identity.authority = "managed"`, Broker uses the caller's override or
+its verified absence from a valid request snapshot when eligible. Other
+lookups use the live store. An upsert or delete applies to new requests
+and reforecasts affected pending requests without a reload or deadline
+extension. With TOML identity authority, overrides come from
+`[[limits.invocations.principal_overrides]]`.
 
 ## Delegated OAuth state
 

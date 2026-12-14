@@ -1,6 +1,9 @@
 use super::*;
 use crate::postgresql::{deployment::LocalDeployment, test_support::Database};
 
+mod migration;
+mod revision;
+
 async fn empty() -> (Database, Driver, DeploymentApproval) {
     let db = Database::new().await;
     let driver = Driver::new(db.config());
@@ -50,6 +53,8 @@ async fn fresh_store_is_explicit_once_and_refuses_a_live_migration() {
             "SELECT length(stream_id)=32 AND generation=decode(repeat('00',8),'hex')
              AND (SELECT generation=0 FROM main.policy_revisions)
              AND (SELECT revision=0 FROM main.imported_catalog_revision)
+             AND (SELECT revision=0 AND tag IS NOT NULL FROM main.request_snapshot_revision)
+             AND (SELECT count(*)=2 FROM main.schema_migrations)
              AND NOT EXISTS(SELECT FROM main.principals)
              AND NOT EXISTS(SELECT FROM main.broker_mutation)
              AND NOT EXISTS(SELECT FROM main.oauth_refresh_permits)
@@ -124,6 +129,12 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "CREATE TABLE main.unexpected(id bigint)",
         "ALTER TABLE main.groups ALTER COLUMN agent_token_issuance SET DEFAULT 'read_only'",
         "ALTER TABLE main.principals DISABLE TRIGGER principal_identity_access_on_user_create",
+        "ALTER TABLE main.credentials DISABLE TRIGGER request_snapshot_update",
+        "DROP TRIGGER request_snapshot_insert ON main.principal_login_methods",
+        "ALTER FUNCTION main.request_snapshot_broker_tokens() SECURITY DEFINER",
+        "GRANT SELECT ON main.request_snapshot_revision TO PUBLIC",
+        "UPDATE main.schema_migrations SET operation_id=gen_random_uuid() WHERE version LIKE '001%'",
+        "UPDATE main.schema_migrations SET catalog_digest=sha256(''::bytea) WHERE version LIKE '001%'",
         "DROP INDEX main.imported_actions_live_source",
         "ALTER SEQUENCE main.oidc_authorization_flows_flow_sequence_seq CACHE 2",
         "ALTER FUNCTION main.value_digest(text) VOLATILE",
@@ -149,10 +160,13 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         tx.rollback().await.unwrap();
     }
     for sql in [
-        "UPDATE main.schema_migrations SET checksum=repeat('0',64)",
-        "UPDATE main.schema_migrations SET version='unknown'",
+        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '001%'",
+        "UPDATE main.schema_migrations SET checksum=repeat('0',64) WHERE version LIKE '002%'",
+        "UPDATE main.schema_migrations SET version='unknown' WHERE version LIKE '001%'",
+        "DELETE FROM main.schema_migrations WHERE version LIKE '001%'",
+        "DELETE FROM main.schema_migrations WHERE version LIKE '002%'",
         "INSERT INTO main.schema_migrations(version,checksum,catalog_digest,operation_id)
-         SELECT '002_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations",
+         SELECT '003_future',checksum,catalog_digest,gen_random_uuid() FROM main.schema_migrations LIMIT 1",
     ] {
         let tx = driver.begin(Class::Offline).await.unwrap();
         tx.batch_execute(sql).await.unwrap();
@@ -166,6 +180,7 @@ async fn changed_objects_ledger_and_missing_singletons_fail_admission() {
         "access_key_snapshot_sequence",
         "policy_revisions",
         "imported_catalog_revision",
+        "request_snapshot_revision",
         "broker_ownership",
         "deployment_approval",
     ] {
@@ -326,6 +341,7 @@ async fn prepared_default_privileges_admit_a_service_role_without_ddl_rights() {
     .await
     .unwrap();
     integrity(&tx).await.unwrap();
+    assert_eq!(revision(&tx).await.unwrap(), 1);
     rejected(&tx, "CREATE TABLE main.accidental(id bigint)", "42501").await;
     rejected(&tx, "DROP TABLE main.broker_mutation", "42501").await;
     tx.commit().await.unwrap();
@@ -409,15 +425,20 @@ async fn lost_final_commit_reply_requires_an_exact_ordered_readback() {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    async fn replace_current(tx: &Transaction) -> SchemaInfo {
+        let ledger = Ledger::read(tx).await.unwrap();
+        tx.batch_execute("DELETE FROM main.schema_migrations WHERE version LIKE '002%'")
+            .await
+            .unwrap();
+        ledger.baseline.install_current(tx).await.unwrap()
+    }
+
     let (db, owner, approval) = empty().await;
     let initial = initialize(&owner, &approval).await.unwrap();
     // A permit lost at the commit boundary must roll back the seal and
     // leave the last known complete operation untouched.
     let tx = owner.begin(Class::Offline).await.unwrap();
-    tx.batch_execute("DELETE FROM main.schema_migrations")
-        .await
-        .unwrap();
-    let candidate = seal(&tx, catalog(&tx).await.unwrap()).await.unwrap();
+    let candidate = replace_current(&tx).await;
     assert!(
         commit(tx, &owner, &approval, 0, candidate, || false)
             .await
@@ -436,10 +457,7 @@ async fn lost_final_commit_reply_requires_an_exact_ordered_readback() {
             .await
             .unwrap()
             .unwrap();
-        tx.batch_execute("DELETE FROM main.schema_migrations")
-            .await
-            .unwrap();
-        let actual = seal(&tx, catalog(&tx).await.unwrap()).await.unwrap();
+        let actual = replace_current(&tx).await;
         ownership::surrender(&tx, term).await.unwrap();
         let mut expected = actual.clone();
         let mut deployment = approval.clone();

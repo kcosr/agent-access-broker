@@ -177,6 +177,8 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
     let tx = driver.begin(Class::Snapshot).await.unwrap();
     let valid = tx.query_typed_one(
         "SELECT (SELECT holder_id IS NULL AND generation=1 FROM main.broker_ownership)
+              AND (SELECT count(*)=2 FROM main.schema_migrations)
+              AND (SELECT revision=0 AND tag IS NOT NULL FROM main.request_snapshot_revision)
               AND (SELECT last_value=9007199254740994 AND NOT is_called FROM main.oidc_authorization_flows_flow_sequence_seq)
               AND (SELECT last_value=9007199254740995 AND NOT is_called FROM main.application_authorization_requests_request_sequence_seq)
               AND (SELECT generation=decode('ffffffffffffffff','hex') FROM main.access_key_snapshot_sequence)
