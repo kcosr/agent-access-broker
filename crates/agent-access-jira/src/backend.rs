@@ -13,8 +13,50 @@ mod issue_types_tests;
 #[path = "watchers/backend.rs"]
 mod watcher_wire;
 
+#[path = "worklog_writes/backend.rs"]
+mod worklog_write_wire;
+
+/// A validated, personal worklog mutation addressed by immutable IDs.
+pub enum JiraWorklogChange<'a> {
+    Add(&'a Value),
+    Update(&'a str, &'a Value),
+    Delete(&'a str),
+}
+
+/// A bounded, issue-specific worklog page with optional Unix millisecond filters.
+#[derive(Clone, Copy)]
+pub struct JiraWorklogPageRequest {
+    pub start_at: u32,
+    pub max_results: u32,
+    pub include_bodies: bool,
+    pub started_after: Option<u64>,
+    pub started_before: Option<u64>,
+}
+
 #[async_trait]
 pub trait JiraBackend: Send + Sync {
+    async fn worklogs(
+        &self,
+        _issue_id: &str,
+        _options: &JiraWorklogPageRequest,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog list".into(),
+        ))
+    }
+
+    async fn worklog(
+        &self,
+        _issue_id: &str,
+        _worklog_id: &str,
+        _credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog view".into(),
+        ))
+    }
+
     /// One issue-scoped search window of users with browse permission.
     async fn watcher_candidates(
         &self,
@@ -50,6 +92,20 @@ pub trait JiraBackend: Send + Sync {
     ) -> Result<JiraBackendResponse<()>, JiraBackendError> {
         Err(JiraBackendError::Protocol(
             "Unsupported Jira watcher mutation".into(),
+        ))
+    }
+
+    /// One logical mutation, including at most one delegated 401 replay.
+    async fn change_worklog(
+        &self,
+        _issue_id: &str,
+        _change: JiraWorklogChange<'_>,
+        _estimate: &str,
+        _credential: &AtlassianCredential,
+        _deadline: tokio::time::Instant,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        Err(JiraBackendError::Protocol(
+            "Unsupported Jira worklog mutation".into(),
         ))
     }
 
@@ -470,8 +526,16 @@ pub struct JiraSearchPage {
     pub is_last: Option<bool>,
 }
 
+/// Selects the grammar and the fixed field projection for an admitted search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JiraSearchKind {
+    Issues,
+    WorklogCandidates,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JiraSearchRequest {
+    pub kind: JiraSearchKind,
     pub jql: String,
     pub projects: Vec<String>,
     pub max_results: u32,
@@ -1107,8 +1171,104 @@ impl HttpJiraBackend {
     }
 }
 
+async fn read_issue_json(
+    backend: &HttpJiraBackend,
+    url: Url,
+    credential: &AtlassianCredential,
+    operation: &'static str,
+) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+    let started = Instant::now();
+    let client = backend.request_client(credential)?;
+    let mut response = send_jira_request(
+        client,
+        credential,
+        client
+            .request(Method::GET, url)
+            .header("Accept", "application/json"),
+        UpstreamCall::new(operation),
+    )
+    .await?;
+    let status = response.status().as_u16();
+    let trace = take_upstream_trace(&mut response);
+    let value = if response.status().is_success() && status != 200 {
+        Err(JiraBackendError::Protocol(
+            "Unexpected Jira read status".into(),
+        ))
+    } else {
+        read_jira_response_value(
+            response,
+            backend.limits.max_upstream_response_bytes,
+            trace.as_ref(),
+        )
+        .await
+    };
+    if let Some(trace) = trace {
+        trace.complete(
+            value
+                .as_ref()
+                .err()
+                .map(|e| jira_backend_reason_code(e).into()),
+        );
+    }
+    Ok(JiraBackendResponse {
+        value: value?,
+        status,
+        duration_ms: elapsed_ms(started),
+    })
+}
+
+pub(crate) fn worklog_url(
+    base: Url,
+    issue_id: &str,
+    worklog_id: Option<&str>,
+) -> Result<Url, JiraBackendError> {
+    if !worklogs::valid_id(issue_id) || worklog_id.is_some_and(|id| !worklogs::valid_id(id)) {
+        return Err(JiraBackendError::Protocol(
+            "Invalid Jira worklog locator".into(),
+        ));
+    }
+    let mut url = base
+        .join(&format!("issue/{issue_id}/worklog"))
+        .map_err(|_| JiraBackendError::Protocol("Invalid Jira worklog endpoint".into()))?;
+    if let Some(id) = worklog_id {
+        url.path_segments_mut().expect("Jira REST URL").push(id);
+    }
+    Ok(url)
+}
+
 #[async_trait]
 impl JiraBackend for HttpJiraBackend {
+    async fn worklogs(
+        &self,
+        issue_id: &str,
+        options: &JiraWorklogPageRequest,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let mut url = worklog_url(self.api_base(credential)?, issue_id, None)?;
+        url.query_pairs_mut()
+            .append_pair("startAt", &options.start_at.to_string())
+            .append_pair("maxResults", &options.max_results.to_string());
+        if let Some(after) = options.started_after {
+            url.query_pairs_mut()
+                .append_pair("startedAfter", &after.to_string());
+        }
+        if let Some(before) = options.started_before {
+            url.query_pairs_mut()
+                .append_pair("startedBefore", &before.to_string());
+        }
+        read_issue_json(self, url, credential, worklogs::LIST).await
+    }
+
+    async fn worklog(
+        &self,
+        issue_id: &str,
+        worklog_id: &str,
+        credential: &AtlassianCredential,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        let url = worklog_url(self.api_base(credential)?, issue_id, Some(worklog_id))?;
+        read_issue_json(self, url, credential, worklogs::VIEW).await
+    }
+
     async fn watcher_candidates(
         &self,
         issue_key: &str,
@@ -1126,6 +1286,17 @@ impl JiraBackend for HttpJiraBackend {
         credential: &AtlassianCredential,
     ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
         watcher_wire::list(self, issue_id, credential).await
+    }
+
+    async fn change_worklog(
+        &self,
+        issue_id: &str,
+        change: JiraWorklogChange<'_>,
+        estimate: &str,
+        credential: &AtlassianCredential,
+        deadline: tokio::time::Instant,
+    ) -> Result<JiraBackendResponse<Value>, JiraBackendError> {
+        worklog_write_wire::change(self, issue_id, change, estimate, credential, deadline).await
     }
 
     async fn change_watcher(
@@ -1854,7 +2025,10 @@ impl JiraBackend for HttpJiraBackend {
                 .append_pair("maxResults", &request.max_results.to_string())
                 .append_pair(
                     "fields",
-                    "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels",
+                    match request.kind {
+                        JiraSearchKind::Issues => "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels",
+                        JiraSearchKind::WorklogCandidates => "project",
+                    },
                 );
             if let Some(token) = &request.next_page_token {
                 query.append_pair("nextPageToken", token);
@@ -1868,7 +2042,10 @@ impl JiraBackend for HttpJiraBackend {
             client
                 .request(Method::GET, url.clone())
                 .header("Accept", "application/json"),
-            UpstreamCall::new("search"),
+            UpstreamCall::new(match request.kind {
+                JiraSearchKind::Issues => "search",
+                JiraSearchKind::WorklogCandidates => worklog_search::ACTION,
+            }),
         )
         .await?;
         let status = response.status().as_u16();
@@ -2688,31 +2865,93 @@ pub(crate) async fn send_jira_request(
     request: reqwest::RequestBuilder,
     call: UpstreamCall<'_>,
 ) -> Result<reqwest::Response, JiraBackendError> {
-    let mut request = request;
+    send_jira_request_until(client, credential, request, call, None).await
+}
+
+/// Time each phase separately against a single absolute deadline. Timing
+/// the whole sender as one future would lose an observed 401 or 2xx and
+/// could report a pre-dispatch credential wait as an ambiguous mutation.
+async fn send_jira_request_until(
+    client: &UpstreamClient,
+    credential: &AtlassianCredential,
+    mut request: reqwest::RequestBuilder,
+    call: UpstreamCall<'_>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<reqwest::Response, JiraBackendError> {
+    let rejected = || {
+        JiraBackendError::Credential(ProviderError::deny(
+            ReasonCode::CredentialInvalid,
+            "Jira rejected the connected account and recovery timed out",
+        ))
+    };
     let mut attempt = call.attempt;
     loop {
-        let presented = credential.present().await?;
-        // A copy for the one repeat a delegated 401 permits.
+        let before_send = || {
+            if attempt != call.attempt {
+                rejected()
+            } else {
+                JiraBackendError::Credential(ProviderError::error(
+                    ReasonCode::OperationFailed,
+                    "Jira write deadline reached before dispatch",
+                ))
+            }
+        };
+        let presented = before_deadline(deadline, credential.present())
+            .await
+            .ok_or_else(before_send)??;
         let replay = if attempt == call.attempt && presented.is_delegated() {
             request.try_clone()
         } else {
             None
         };
-        let mut response = client
-            .send(
-                request,
-                call.with_attempt(attempt)
-                    .with_authorization(presented.authorization()),
-            )
-            .await
-            .map_err(jira_upstream_error)?;
+        let send = client.send(
+            request,
+            call.with_attempt(attempt)
+                .with_authorization(presented.authorization()),
+        );
+        // Record dispatch at the first poll, including a replay. Expiry
+        // before that poll is a local refusal or a definitive rejection.
+        let mut dispatched = false;
+        let mut response = before_deadline(deadline, async {
+            dispatched = true;
+            send.await
+        })
+        .await
+        .ok_or_else(|| {
+            if dispatched {
+                JiraBackendError::NoResponse { timed_out: true }
+            } else {
+                before_send()
+            }
+        })?
+        .map_err(jira_upstream_error)?;
         if response.status().as_u16() == 401 && presented.is_delegated() {
             complete_upstream_trace(&mut response, Some(ReasonCode::CredentialInvalid.into()));
-            request = credential.rejected(&presented, replay, "Jira").await?;
+            credential.mark_rejected(&presented, "Jira")?;
+            request = before_deadline(deadline, credential.recover_rejected(replay, "Jira"))
+                .await
+                .ok_or_else(rejected)??;
             attempt += 1;
             continue;
         }
         return Ok(response);
+    }
+}
+
+pub(crate) async fn before_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(deadline) = deadline else {
+        return Some(work.await);
+    };
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        result = work => Some(result),
     }
 }
 

@@ -120,7 +120,7 @@ impl SearchPageRequest<'_> {
                 upstream,
                 now,
             )
-            .map_err(search_page_token_failure)
+            .map_err(|err| search_page_token_failure(err, self.request.action()))
     }
 
     /// Opens a continuation issued for this search and unexpired at `now`,
@@ -140,20 +140,22 @@ impl SearchPageRequest<'_> {
                 token,
                 now,
             )
-            .map_err(search_page_token_failure)
+            .map_err(|err| search_page_token_failure(err, self.request.action()))
     }
 }
 
-pub(crate) fn search_page_token_invalid() -> ProviderError {
+pub(crate) fn search_page_token_invalid(action: &str) -> ProviderError {
     ProviderError::deny(
         ReasonCode::InputInvalid,
-        "jira.search nextPageToken is invalid or expired; reuse it only with the same query, projects, and maxResults",
+        format!(
+            "jira.{action} nextPageToken is invalid or expired; reuse it only with the same query, projects, and maxResults"
+        ),
     )
 }
 
-fn search_page_token_failure(error: ContinuationError) -> ProviderError {
+fn search_page_token_failure(error: ContinuationError, action: &str) -> ProviderError {
     ContinuationFailures::new(
-        search_page_token_invalid(),
+        search_page_token_invalid(action),
         |limit| {
             ProviderError::error(
                 ReasonCode::UpstreamProtocolFailed,
@@ -247,6 +249,19 @@ mod tests {
                 max_results: 50,
             }
         }
+    }
+
+    #[test]
+    fn ordinary_and_worklog_tokens_are_distinct_even_for_identical_bound_queries() {
+        let pages = limited(4096);
+        let normal = Fixture::new(&["PROJ"]);
+        let mut worklogs = Fixture::new(&["PROJ"]);
+        worklogs.request = InvocationBuilder::from(worklogs.request)
+            .action(worklog_search::ACTION)
+            .build();
+        let token = normal.search().seal(&pages, "opaque", now()).unwrap();
+        let error = worklogs.search().open(&pages, &token, now()).unwrap_err();
+        assert_eq!(error.reason_code(), ReasonCode::InputInvalid);
     }
 
     #[test]
@@ -366,7 +381,7 @@ mod tests {
                 .open(&pages, &token, now())
                 .unwrap_err()
                 .message,
-            search_page_token_invalid().message
+            search_page_token_invalid("search").message
         );
     }
 
@@ -388,7 +403,7 @@ mod tests {
         for offset in [900, 3_600, -1] {
             assert_eq!(
                 open(offset).unwrap_err().message,
-                search_page_token_invalid().message,
+                search_page_token_invalid("search").message,
                 "{offset}"
             );
         }
@@ -431,7 +446,7 @@ mod tests {
             let error = search.open(&pages, &foreign, now()).unwrap_err();
             assert_eq!(error.reason_code(), ReasonCode::InputInvalid, "{family:?}");
             assert_eq!(error.decision(), Decision::Deny);
-            assert_eq!(error.message, search_page_token_invalid().message);
+            assert_eq!(error.message, search_page_token_invalid("search").message);
         }
         // Another provider instance (a reload) has another generation key.
         let token = search.seal(&pages, "upstream", now()).unwrap();
@@ -449,7 +464,7 @@ mod tests {
         let tampered = String::from_utf8(tampered).unwrap();
         assert_eq!(
             search.open(&pages, &tampered, now()).unwrap_err().message,
-            search_page_token_invalid().message
+            search_page_token_invalid("search").message
         );
     }
 
@@ -559,7 +574,7 @@ mod tests {
                     .open(&pages, token, now())
                     .unwrap_err()
                     .message,
-                search_page_token_invalid().message
+                search_page_token_invalid("search").message
             );
         };
 
@@ -646,14 +661,17 @@ mod tests {
                 ContinuationError::SigningUnavailable,
                 ContinuationError::DurableKeyUnavailable,
             ] {
-                let failure = search_page_token_failure(error);
+                let failure = search_page_token_failure(error, "search");
                 assert_eq!(
                     hook.check_failure(&failure),
                     Ok(()),
                     "{phase:?} {error:?}: {failure:?}"
                 );
             }
-            assert_eq!(hook.check_failure(&search_page_token_invalid()), Ok(()));
+            assert_eq!(
+                hook.check_failure(&search_page_token_invalid("search")),
+                Ok(())
+            );
         }
     }
 }

@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Review Jira `issue.view` access before upgrading.** Every view now returns
+  nullable time totals that can include restricted worklogs. All views use
+  sensitive delivery, including no-store responses and sensitive file receipts.
+  See the [upgrade guide](docs/operator-guide.md#upgrade-and-rollback).
+  ([#168](https://github.com/kcosr/agent-access-broker/pull/168))
+
 - **Browser sign-in sessions now require a lifetime from `5m` to `90d` inclusive.**
   With browser sign-in enabled, adjust any out-of-range
   `[browser_auth].session_ttl` before upgrading. The default remains `8h`.
@@ -267,16 +273,17 @@ All notable changes to this project are documented in this file.
   [attachment media policy](docs/configuration.md#jira-and-confluence-attachment-media-policy).
   ([#95](https://github.com/kcosr/agent-access-broker/pull/95))
 
-- **Comment inclusion extends host and presentation contracts.** Downstream hosts
-  constructing `AdmittedRequestParts` must supply `companion_reads_authorized`.
-  Set it to `false` unless the host proves every declared direct companion read
-  for the admitted resources in the selected credential mode. `ApiActionSpec`
+- **Host and provider changes for optional reads.** Downstream hosts must set
+  `AdmittedRequestParts.authorized_companion_reads` to the direct reads proved
+  for the admitted resources in the selected mode, defaulting to an empty set.
+  Providers check `companion_read_authorized(action)` for each read needed by
+  an inclusion. Test builders use `authorize_companion_read(name)`. `ApiActionSpec`
   literals also require `companion_read_actions`; use an empty vector when the
   declaration is absent. Upgrade the CLI with the Broker for optional included
   comment bodies; their declared presence is now expressed by `bodyFields`.
   See [the provider SDK](docs/provider-sdk.md#companion-reads) and
   [presentation metadata](docs/http-api.md).
-  ([#84](https://github.com/kcosr/agent-access-broker/pull/84))
+  ([#84](https://github.com/kcosr/agent-access-broker/pull/84), [#168](https://github.com/kcosr/agent-access-broker/pull/168))
 
 - **Uploaded import documents add a managed-store migration.** Back up before
   applying `032_imported_source_documents` and upgrade the Broker, CLI and
@@ -344,6 +351,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
+  for individual entries and notes. With both grants, request the first page
+  alongside an issue using `includeWorklogs` or `--include-worklogs`.
+  Grant `worklog.search` to find candidate issues by worklog date, author or
+  note. Use this action to keep query operands out of audit.
+  Grant `worklog.add`, `worklog.update` and `worklog.delete` separately on
+  personal connections. Jira controls access to other authors' entries.
+  See [worklog permissions and paging](docs/providers-jira.md#issue-worklogs).
+  ([#168](https://github.com/kcosr/agent-access-broker/pull/168))
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,
   and preview group members. The portal flags disabled users before linking and

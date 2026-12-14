@@ -6,8 +6,8 @@ metadata, and attribution notes. Shared provider concepts and runtime discovery
 guidance are in [providers.md](providers.md); CLI-wide behavior is in
 [cli.md](cli.md).
 
-Service name `jira`. Policy scope type `project`, bound to `jira_project` resources. Every action advertises
-credential modes `[service, per_user]`.
+Service name `jira`. Policy scope type `project`, bound to `jira_project` resources. Worklog writes
+require `per_user`. Other actions support `service` and `per_user`.
 
 ## Input arguments
 
@@ -206,8 +206,8 @@ The following table lists the classic Atlassian OAuth scopes.
 | Actions | Scopes |
 | --- | --- |
 | `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
-| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
-| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
+| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.search`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
+| `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `worklog.add`, `worklog.update`, `worklog.delete`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 For delegated candidate search, enable the user-search scope in both the
 Atlassian app and the selected Broker OAuth profile. Reconnect affected users
@@ -527,6 +527,12 @@ The provider exposes these actions.
 | `issue.parent.set` | `project` | yes |
 | `issue.dependency.add` | `project` | yes |
 | `search` | `project` | no |
+| `worklog.search` | `project` | no |
+| `worklog.list` | `project` | yes |
+| `worklog.view` | `project` | yes |
+| `worklog.add` | `project` | yes |
+| `worklog.update` | `project` | yes |
+| `worklog.delete` | `project` | yes |
 | `comment.list` | `project` | yes |
 | `comment.view` | `project` | yes |
 | `comment.add` | `project` | yes |
@@ -633,8 +639,10 @@ string/ADF object paired with its corresponding tag). Metadata remains beside
 the body in the same result structure. These actions declare rich bodies.
 
 - `issue.view`: root `description`, each supported ADF custom-field `value`,
-  and each included `commentPage.comments[].body`;
+  included `commentPage.comments[].body` and `worklogPage.worklogs[].comment`;
 - `issue.create` and `issue.update`: `issue.description`;
+- `worklog.list` with `includeBodies` and `worklog.view` select
+  `worklogs[].comment` and `worklog.comment` respectively.
 - `comment.list`: each `comments[].body` when `includeBodies` is true;
 - `comment.view`, `comment.add`, `comment.reply`, and `comment.update`:
   `comment.body`.
@@ -838,11 +846,34 @@ requests: scope-resolution metadata lookup, invocation-time metadata
 confirmation, and the authorized issue fetch. Existing credential selection
 and OAuth recovery rules still apply.
 
+Every view includes `timeTracking`. When available it reports Jira's
+`originalEstimateSeconds`, `remainingEstimateSeconds` and `timeSpentSeconds`.
+Zero is meaningful. Missing members remain null. If Jira omits the field,
+returns null or supplies malformed values, the entire aggregate is null.
+These totals may include time from entries the caller cannot see. Broker
+never computes them from visible entries. All issue views receive sensitive
+output handling, even when the aggregate is null.
+
+Set `includeWorklogs` to true for the first page of [worklogs](#issue-worklogs)
+with notes. This requires both `worklog.list` and `worklog.view` in the same
+credential mode as `issue.view`. Omit the flag or set it to false to skip
+the collection and omit `worklogPage`. Continue via `worklog.list` with
+`includeBodies=true`, the issue ID guard, the returned `nextStartAt` and the
+default width of 20. There are no worklog date or paging inputs on the view.
+
+The comment and worklog flags are independent. Broker checks all requested
+grants before fetching either page. When worklogs are requested, the Broker
+pins the issue ID, key and project, uses that ID for both collections
+(comments first if requested) and confirms the issue again after the last
+read. Allow five Jira requests with worklogs or six with both pages, before
+recovery. A failed requested page, including unavailable tracking, fails the
+whole call. For size problems request smaller standalone pages.
+
 Set `includeComments: true` to add one page of complete comment and reply bodies
 in `commentPage`. The flag defaults to `false`; there are no page-size or order
 inputs on `issue.view`. The page uses the Broker's body-page defaults and
 chronological order, oldest first. After the issue read, the Broker makes one
-additional request to the dedicated `issue/{key}/comment` collection with the
+additional request to the dedicated comment collection with the
 same execution credential. It does not fetch comments individually or rely on
 the issue response's embedded comments. Continue through `comment.list` with
 `includeBodies: true` and the returned `nextStartAt`. See
@@ -1414,6 +1445,172 @@ attempted field IDs, counts, and notification mode while excluding field
 values and raw Jira errors. If Jira accepts the write and readback fails,
 the result carries an `applied_unverified` receipt with confirmed issue locators.
 Use a fresh authorized read to reconcile an uncertain write.
+
+## Issue worklogs
+
+Use [Jira Cloud's worklog API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-worklogs/)
+to read time entries. Enable time tracking. Jira checks project access, issue
+security and group or project role restrictions. A shared credential exposes
+the records that account can see. For granular OAuth, combine the scopes for
+[Get issue](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get)
+on each account that confirms the issue with those for the actual worklog
+operation on the execution account. Reconnect users after changing consent.
+
+| Grant | Information returned |
+| --- | --- |
+| `worklog.list` | A page of visible entries with IDs, author and updater summaries, UTC timestamps, seconds spent and visibility. |
+| `worklog.view` | A single entry by `worklogId`, including its note (`comment`, null if absent). Also required in the list's credential mode for `includeBodies=true`. |
+
+Supply either an `issue` key or a tenant browser `url`. Each result includes a
+confirmed issue reference. Pass its `id` as `expectedIssueId` on subsequent
+requests to protect against key reuse. IDs are positive decimal strings of
+at most 32 digits without leading zeroes. Each page or item costs five Jira
+requests before OAuth recovery. Broker resolves and rechecks the locator,
+confirms the issue ID, current key and project with the execution credential,
+reads the collection or item by ID and confirms the issue again. A mismatch
+withholds the whole result. These internal checks need no `issue.view` grant.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","startAt":0,"maxResults":20,"includeBodies":true}
+```
+
+Entries follow Jira creation order, oldest first. Optional `startedAfter` and
+`startedBefore` filter the logged start in Unix milliseconds. Use nonnegative
+values in the four-digit UTC year range and increasing bounds. For an exact
+interval, widen each bound by a millisecond where possible and recheck
+`started` locally. Read timestamps use UTC with millisecond precision.
+
+Start at offset zero. Request 1–50 entries, default 50 for metadata or 20
+with notes. Use `nextStartAt` with the same filters and options, even after a
+short page. `maxResults` reflects Jira's width when supplied. `count` counts
+delivered entries. A page that reaches a known `total` has `isLast=true`.
+Without a total, both fields are null and an empty page ends paging without
+proving completeness. Offsets are live and each request checks access anew.
+
+Broker validates every fetched note on a body read. If their combined native
+size exceeds `content.max_body_bytes`, `limitedBy="body_bytes"` signals a cut
+after the last whole entry that fits. Continuation advances only by delivered
+rows. An oversized individual note, malformed page or failed conversion fails
+the request. Jira can send notes even for a metadata read, so reduce page size
+if an upstream or output limit is reached. Treat time records as sensitive,
+including metadata. Authorized clients receive the selected data in full.
+
+### Logging, changing and deleting time
+
+Use a personal connection. Service grants for these three actions are
+invalid. Jira records the connected account as the creator or updater.
+To restrict edits or deletions to the user's own entries, remove the
+corresponding **all worklogs** permission in Jira. A Broker project grant
+can affect another author's entries if Jira permits it. See
+[Jira time tracking permissions](https://support.atlassian.com/jira-cloud-administration/docs/time-tracking-permissions/).
+
+| Action | Required inputs beyond the issue locator | Jira permission |
+| --- | --- | --- |
+| `worklog.add` | `started` and `timeSpentSeconds` | Work on issues |
+| `worklog.update` | `worklogId`, `expectedUpdated` and a new start, duration or note | Edit own or all worklogs |
+| `worklog.delete` | `worklogId` and `expectedUpdated` | Delete own or all worklogs |
+
+**An added entry uses Jira's default issue-visible audience.** Create it
+in Jira if it needs a narrower audience. An update reuses the observed
+restriction (group ID or role name), refuses an invalid restriction and
+checks it in Jira's response. A missing or null restriction means Jira
+returned none. Callers cannot select an author, audience or notification
+setting. Use `adjustEstimate` on any of the three writes to choose `leave`
+(the Broker default) or `auto` for Jira's own calculation.
+
+Supply `started` and `expectedUpdated` as RFC 3339 timestamps with an explicit
+offset or Z and up to three fractional digits. Use 1–2,147,483,647 integer
+seconds for `timeSpentSeconds`, subject to Jira's own limits. A new or
+replacement note takes both `contentFormat` and `content`. Use the same plain
+text, Markdown or ADF formats as issue descriptions. Issue-comment format
+settings do not apply. Configured attribution applies only to a supplied
+note. Omit fields to preserve them on update. Empty and null replacements
+are invalid.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","worklogId":"351","expectedUpdated":"2026-12-14T15:10:00.000Z","timeSpentSeconds":2400}
+```
+
+Before editing or deleting, copy `updated` from a fresh entry read. Broker
+reads the target with the execution credential. A missing or different
+timestamp stops the write with `version_conflict`. Broker checks issue
+identity again before sending. Concurrent changes can still race both
+checks. Allow four Jira requests for add and six for update or delete
+before recovery. For granular OAuth, include Get issue, the mutation's
+scopes and, for update or delete, Get worklog. A definitive delegated 401
+can use the existing single recovery. With a host deadline, Broker reserves
+250 ms to finalize the response.
+
+Success acknowledges the operation with `issue`, `worklogId` and
+`adjustEstimate`. Read again for current values. A rejected preflight sends
+no write. A lost response can mean `unknown`, and an invalid or unreadable
+success gives `applied_unverified`. Only `not_applied` indicates a safe retry.
+If the response is lost, including after a disconnect, size limit or terminal
+audit failure, reconcile before repeating. Check for duplicate adds by
+author, start, duration and note. For updates and deletes check the ID and
+visibility. An invisible entry alone does not establish deletion.
+
+### Finding issues by worklog
+
+Grant `worklog.search` separately. Matching an issue can reveal information
+about notes or people visible to the execution account. Prefer per-user
+access. **Use this action for worklog predicates.** Ordinary `search` rejects
+them and records the submitted query in audit even on rejection. Worklog
+search records query structure, scope and counts without operands, operand
+hashes or continuation tokens. It marks `/result/issues` sensitive.
+
+Supply `query.type` equal to `jql`. Combine only the following predicates
+with AND, OR and parentheses. Use `projects` to narrow the authorized projects.
+No sort or plain-text query mode is available.
+
+| Field | Supported predicates |
+| --- | --- |
+| `worklogDate` | `=`, `!=`, `<`, `<=`, `>`, `>=` with the supported date literals or date functions |
+| `worklogAuthor` | `=` with a quoted Jira account ID, or with `currentUser()` in per-user mode. `IN` takes 1–100 quoted IDs. |
+| `worklogComment` | `~` with quoted text using Jira text search semantics |
+
+For all-project or all-except access, include a positive condition in each
+alternative. A date inequality using `!=` alone needs a finite project set.
+Broker validates every returned project, including current keys after a rename.
+Each page costs one Jira request before recovery and returns issue references
+only. Follow `nextPageToken` with the same action, query, projects and page
+size. Never reuse tokens from ordinary search. See
+[search pagination](#search-pagination) for the continuation contract. Granular
+OAuth credentials need the scopes for
+[enhanced GET search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/#api-rest-api-3-search-jql-get).
+
+### Reporting time across issues
+
+To total one person's time from 7 December through 13 December 2026 UTC,
+start with a wider calendar window in a personal connection.
+
+```json
+{"query":{"type":"jql","value":"worklogAuthor = currentUser() AND worklogDate >= 2026-12-06 AND worklogDate < 2026-12-15"},"projects":["OPS"],"maxResults":25}
+```
+
+For each candidate, call `worklog.list` with its own grant and the returned
+issue ID. Use a millisecond of padding on each side where representable.
+For local dates compute both endpoints in the user's time zone separately.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","startedAfter":1796601599999,"startedBefore":1797206400001,"maxResults":50}
+```
+
+1. Page through both actions. Confirm the person's Jira account ID independently.
+   Never infer it from a display name, Broker username or shared account.
+2. Check every row for that exact `author.accountId` and a start instant at or
+   after 7 December 00:00 UTC and before 14 December 00:00 UTC. Different
+   entries can satisfy different issue predicates.
+3. Deduplicate by issue ID and worklog ID and sum seconds with checked
+   arithmetic. Report scope, subtotal and gaps. Missing authors, conflicting
+   duplicates, access changes, unclear completion, throttling or an exhausted
+   request budget leave the report incomplete.
+
+Even a fully paged candidate report may miss entries. Jira indexes only the
+[most recent 1,000 worklogs per issue](https://jira.atlassian.com/browse/JRACLOUD-99587).
+For historical reporting, independently enumerate a finite authorized issue set
+and walk the unfiltered worklog pages. This still covers only visible entries
+and can change during the scan.
 
 ## Issue watchers
 

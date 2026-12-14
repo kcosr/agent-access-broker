@@ -1,5 +1,6 @@
 //! What the host admitted for one operation: the read-only context shared by
 //! multipart admission and invocation, and the invocation built from it.
+use crate::host::CompanionReads;
 use crate::{
     BrokerBodyPart, ContainmentAuthorization, ContainmentCollectionAuthorization,
     CorrelationContext, CredentialMode, ExecutionAccess, InvocationIdentity, LookupAccess,
@@ -118,7 +119,7 @@ struct ContextInner {
     credential_mode: CredentialMode,
     authority: InvocationAuthority,
     universal_reach: bool,
-    companion_reads_authorized: bool,
+    authorized_companion_reads: CompanionReads,
 }
 
 impl AdmittedContext {
@@ -165,13 +166,16 @@ impl AdmittedContext {
         self.0.universal_reach
     }
 
-    /// Whether all directly declared companion reads were admitted on these
-    /// exact resources, in this credential mode, under the same policy
-    /// snapshot and caller ceilings. False unless the action opts in and the
-    /// host proves every companion. This never expands resource authority or
-    /// permits acquisition of another credential.
-    pub fn companion_reads_authorized(&self) -> bool {
-        self.0.companion_reads_authorized
+    /// Whether the host proved this direct read on the admitted resources
+    /// under the same policy, caller ceilings and credential mode. Check
+    /// every action needed for the requested expansion before fetching it.
+    pub fn companion_read_authorized(&self, action: &str) -> bool {
+        self.0.authorized_companion_reads.0.contains(action)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn authorized_companion_reads(&self) -> CompanionReads {
+        self.0.authorized_companion_reads.clone()
     }
 
     pub fn containment_authorization(
@@ -278,9 +282,9 @@ macro_rules! admitted_accessors {
         }
 
         /// Host-proved authority for the action's direct companion reads.
-        /// See [`AdmittedContext::companion_reads_authorized`].
-        pub fn companion_reads_authorized(&self) -> bool {
-            self.context().companion_reads_authorized()
+        /// See [`AdmittedContext::companion_read_authorized`].
+        pub fn companion_read_authorized(&self, action: &str) -> bool {
+            self.context().companion_read_authorized(action)
         }
 
         pub fn containment_authorization(
@@ -404,7 +408,7 @@ impl AdmittedContext {
         credential_mode: CredentialMode,
         authority: InvocationAuthority,
         universal_reach: bool,
-        companion_reads_authorized: bool,
+        authorized_companion_reads: CompanionReads,
     ) -> Self {
         Self(Arc::new(ContextInner {
             service,
@@ -415,7 +419,7 @@ impl AdmittedContext {
             credential_mode,
             authority,
             universal_reach,
-            companion_reads_authorized,
+            authorized_companion_reads,
         }))
     }
 }
@@ -478,15 +482,25 @@ mod tests {
         let ordinary = InvocationBuilder::new("svc", "view")
             .resources(scopes())
             .build();
-        assert!(!ordinary.companion_reads_authorized());
-        assert!(!ordinary.admitted().companion_reads_authorized());
+        assert!(!ordinary.companion_read_authorized("item.note"));
+        assert!(!ordinary.admitted().companion_read_authorized("item.note"));
         let admitted = InvocationBuilder::from(ordinary)
-            .companion_reads_authorized(true)
+            .authorize_companion_read("item.note")
+            .authorize_companion_read("item.list")
             .build();
         let copy = InvocationBuilder::from(admitted.clone()).build();
         for invocation in [admitted, copy] {
-            assert!(invocation.companion_reads_authorized());
-            assert!(invocation.context().clone().companion_reads_authorized());
+            assert!(invocation.companion_read_authorized("item.note"));
+            assert!(
+                invocation
+                    .context()
+                    .clone()
+                    .companion_read_authorized("item.note")
+            );
+            assert!(invocation.admitted().companion_read_authorized("item.list"));
+            assert!(!invocation.companion_read_authorized("item"));
+            assert!(!invocation.companion_read_authorized("ITEM.NOTE"));
+            assert!(!format!("{:?}", invocation.context()).contains("item.note"));
             assert_eq!(invocation.resource_scopes(), Ok(&scopes()));
             assert!(!invocation.universal_reach());
         }

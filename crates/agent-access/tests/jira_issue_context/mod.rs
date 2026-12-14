@@ -1,5 +1,6 @@
 //! View-only Jira context across real Broker admission and public clients.
 use super::*;
+use agent_access_jira::JiraIssueTimeTracking;
 use serde_json::{Value, json};
 
 pub(super) fn complete_context() -> JiraIssueViewContext {
@@ -29,6 +30,11 @@ pub(super) fn complete_context() -> JiraIssueViewContext {
             name: Some("Release context".into()),
         }]),
         affected_versions: Some(vec![]),
+        time_tracking: JiraIssueTimeTracking::Totals {
+            original_estimate_seconds: Some(7200),
+            remaining_estimate_seconds: None,
+            time_spent_seconds: Some(0),
+        },
         status_category: Some(JiraIssueViewStatusCategory {
             id: 3,
             key: "custom-done".into(),
@@ -72,6 +78,10 @@ pub(super) fn assert_context(result: &Value, disclose: bool) {
         json!([{"id":"release-1","name":"Release context"}])
     );
     assert_eq!(result["affectedVersions"], json!([]));
+    assert_eq!(
+        result["timeTracking"],
+        json!({"originalEstimateSeconds":7200,"remainingEstimateSeconds":null,"timeSpentSeconds":0})
+    );
     assert_eq!(
         result["statusCategory"],
         json!({"id":3,"key":"custom-done","name":"Completed context"})

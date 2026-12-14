@@ -2,7 +2,7 @@
 //! way the host admits them: an anonymous caller in the `internal` execution
 //! context, service credential mode, action-only authority, and no
 //! credentials unless supplied.
-use crate::host::{AdmittedRequestParts, admitted_request, invocation};
+use crate::host::{AdmittedRequestParts, CompanionReads, admitted_request, invocation};
 use crate::{
     AdmittedRequest, BrokerBodyPart, CorrelationContext, CredentialMode, DelegatedCredential,
     ExecutionAccess, ExecutionCredential, InvocationAuthority, InvocationIdentity, LookupAccess,
@@ -21,7 +21,7 @@ pub struct InvocationBuilder {
     credential_mode: CredentialMode,
     authority: InvocationAuthority,
     universal_reach: bool,
-    companion_reads_authorized: bool,
+    authorized_companion_reads: CompanionReads,
     execution: ExecutionAccess,
     lookup_access: Option<LookupAccess>,
     body_parts: Vec<BrokerBodyPart>,
@@ -41,7 +41,7 @@ impl InvocationBuilder {
             credential_mode: CredentialMode::Service,
             authority: InvocationAuthority::ActionOnly,
             universal_reach: false,
-            companion_reads_authorized: false,
+            authorized_companion_reads: CompanionReads::default(),
             execution: ExecutionAccess::None,
             lookup_access: None,
             body_parts: Vec::new(),
@@ -129,9 +129,9 @@ impl InvocationBuilder {
         self
     }
 
-    /// Set the host proof for optional companion read content.
-    pub fn companion_reads_authorized(mut self, authorized: bool) -> Self {
-        self.companion_reads_authorized = authorized;
+    /// Simulate a host proof for one direct companion. Repeat for additional reads.
+    pub fn authorize_companion_read(mut self, action: impl Into<String>) -> Self {
+        self.authorized_companion_reads.0.insert(action.into());
         self
     }
 
@@ -214,7 +214,7 @@ impl InvocationBuilder {
             credential_mode: self.credential_mode,
             authority: self.authority.clone(),
             universal_reach: self.universal_reach,
-            companion_reads_authorized: self.companion_reads_authorized,
+            authorized_companion_reads: self.authorized_companion_reads.clone(),
             inputs: self.inputs.clone(),
             execution: self.execution.clone(),
             lookup_access: self.lookup_access.clone(),
@@ -246,7 +246,7 @@ impl From<ProviderInvocation> for InvocationBuilder {
             credential_mode: context.credential_mode(),
             authority: context.authority().clone(),
             universal_reach: context.universal_reach(),
-            companion_reads_authorized: context.companion_reads_authorized(),
+            authorized_companion_reads: context.authorized_companion_reads(),
             execution: invocation.execution().clone(),
             lookup_access: invocation.lookup_access().cloned(),
             body_parts: invocation.body_parts().to_vec(),

@@ -90,6 +90,17 @@ fn parse_example(
     match action {
         "project.list" => project_list::parse_inputs(inputs, &config.listing).map(|_| ()),
         "project.view" => project_view::parse_inputs(inputs).map(|_| ()),
+        worklog_search::ACTION => {
+            let parsed = worklog_search::parse_inputs(inputs)?;
+            let projects = requested_projects(&parsed)?;
+            let scope = if projects.is_empty() {
+                EffectiveSearchScope::AllExcept(BTreeSet::new())
+            } else {
+                EffectiveSearchScope::Finite(projects)
+            };
+            // The personal-access example uses currentUser().
+            build_worklog_search_query(&parsed.query, &scope, CredentialMode::PerUser).map(|_| ())
+        }
         "search" => {
             let parsed = parse_search_inputs(inputs)?;
             let projects = requested_projects(&parsed)?;
@@ -108,6 +119,10 @@ fn parse_example(
         }
         "issue.view" => parse_issue_view_inputs(inputs, config).map(|_| ()),
         "issue.update" => parse_issue_update_inputs(inputs, config).map(|_| ()),
+        worklogs::LIST | worklogs::VIEW => worklogs::parse(action, inputs, config).map(|_| ()),
+        action if worklog_writes::is_write(action) => {
+            worklog_writes::parse(action, inputs, config).map(|_| ())
+        }
         watchers::SEARCH | watchers::LIST | watchers::ADD | watchers::REMOVE => {
             watchers::parse(action, inputs).map(|_| ())
         }
@@ -221,7 +236,8 @@ fn every_published_action_declares_bundled_result_schemas() {
     }
     // Comment writes appear only with ADF comment bodies; the bundle covers
     // every configuration's actions and declares no other.
-    assert_eq!(published.len(), 31);
+    assert_eq!(published.len(), 37);
+    assert!(published.contains(worklog_search::ACTION));
     assert!(published.contains("issue.create"));
     assert!(!published.contains("issue.create.with_fields"));
     assert!(published.contains("issue.transition.list"));
@@ -262,6 +278,25 @@ fn create_and_update_documentation_publish_the_default_and_active_exceptions() {
             assert!(guidance.get(inactive_key).is_none(), "{action}: {guidance}");
         }
     }
+}
+
+#[test]
+fn worklog_continuation_template_preserves_the_first_query_and_page_options() {
+    let config = jira_config();
+    let descriptor = jira_descriptor(&config);
+    let action = descriptor.action(worklog_search::ACTION).unwrap();
+    let guidance = action.documentation.as_ref().unwrap();
+    let mut inputs = guidance["inputTemplates"][0]["inputs"].clone();
+    assert_eq!(inputs["nextPageToken"], "<nextPageToken>");
+    inputs["nextPageToken"] = json!("returned-page-token");
+    parse_example(worklog_search::ACTION, &inputs, &config).unwrap();
+    assert!(
+        jsonschema::validator_for(&action.input_schema)
+            .unwrap()
+            .is_valid(&inputs)
+    );
+    inputs.as_object_mut().unwrap().remove("nextPageToken");
+    assert_eq!(inputs, guidance["inputExamples"][0]["inputs"]);
 }
 
 #[test]

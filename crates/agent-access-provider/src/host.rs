@@ -69,6 +69,7 @@ use crate::{
     ResourceTypeRegistry, ScopeRequest, StableSigningKey, TypedResourceSelector,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
@@ -393,14 +394,31 @@ pub fn credential_with_profile(
     credential.with_profile(profile.into())
 }
 
+/// The direct companion actions that passed the host's checks for this request.
+/// Use the empty default when no proofs were computed.
+#[derive(Clone, Default)]
+pub struct CompanionReads(pub(crate) BTreeSet<String>);
+
+impl From<BTreeSet<String>> for CompanionReads {
+    fn from(actions: BTreeSet<String>) -> Self {
+        Self(actions)
+    }
+}
+
+impl fmt::Debug for CompanionReads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CompanionReads(..)")
+    }
+}
+
 /// The host's admission decision for one operation: the admitted context, the
 /// caller's inputs and the execution and lookup material it selected.
 ///
 /// Intentionally exhaustive: the host supplies every input, so a new one
 /// fails to compile until the host provides it. The `universal_reach` field
 /// intentionally requires every constructor to supply the host's proof;
-/// constructors that do not compute it must pass false. The same rule applies
-/// to `companion_reads_authorized`.
+/// constructors that do not compute it must pass false. Pass an empty set
+/// for `authorized_companion_reads` when no direct read was proved.
 #[derive(Debug)]
 pub struct AdmittedRequestParts {
     pub service: String,
@@ -415,9 +433,8 @@ pub struct AdmittedRequestParts {
     /// Host-computed disclosure proof, false unless the action opts in.
     /// Does not expand `authority`; see [`AdmittedContext::universal_reach`].
     pub universal_reach: bool,
-    /// All declared companion reads are admitted on the exact resources in
-    /// the selected mode. False when not computed or not requested.
-    pub companion_reads_authorized: bool,
+    /// Only declared direct reads proved on the exact resources in the selected mode.
+    pub authorized_companion_reads: CompanionReads,
     pub inputs: Value,
     pub execution: ExecutionAccess,
     /// Delegated lookup access holds the same lease as delegated
@@ -437,7 +454,7 @@ pub fn admitted_request(parts: AdmittedRequestParts) -> AdmittedRequest {
         credential_mode,
         authority,
         universal_reach,
-        companion_reads_authorized,
+        authorized_companion_reads,
         inputs,
         execution,
         lookup_access,
@@ -452,7 +469,7 @@ pub fn admitted_request(parts: AdmittedRequestParts) -> AdmittedRequest {
             credential_mode,
             authority,
             universal_reach,
-            companion_reads_authorized,
+            authorized_companion_reads,
         ),
         inputs,
         execution,

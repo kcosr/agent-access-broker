@@ -65,6 +65,41 @@
       },
       "required": ["id", "key", "project", "webUrl"]
     },
+    "worklogVisibility": {
+      "type": ["object", "null"],
+      "properties": {"type": {"enum": ["group", "role"]}, "identifier": {"type": "string"}},
+      "required": ["type", "identifier"]
+    },
+    "worklog": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "author": {"$ref": "#/definitions/user"},
+        "updateAuthor": {"$ref": "#/definitions/user"},
+        "started": {"type": "string"},
+        "created": {"$ref": "#/definitions/nstr"},
+        "updated": {"$ref": "#/definitions/nstr"},
+        "timeSpentSeconds": {"type": "integer"},
+        "visibility": {"$ref": "#/definitions/worklogVisibility"},
+        "comment": {"$ref": "#/definitions/nadf"}
+      },
+      "required": ["id", "author", "updateAuthor", "started", "created", "updated", "timeSpentSeconds", "visibility"]
+    },
+    "worklogWithBody": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string"},
+        "author": {"$ref": "#/definitions/user"},
+        "updateAuthor": {"$ref": "#/definitions/user"},
+        "started": {"type": "string"},
+        "created": {"$ref": "#/definitions/nstr"},
+        "updated": {"$ref": "#/definitions/nstr"},
+        "timeSpentSeconds": {"type": "integer"},
+        "visibility": {"$ref": "#/definitions/worklogVisibility"},
+        "comment": {"$ref": "#/definitions/nadf"}
+      },
+      "required": ["id", "author", "updateAuthor", "started", "created", "updated", "timeSpentSeconds", "visibility", "comment"]
+    },
     "watcherUsers": {
       "type": "array",
       "maxItems": 50,
@@ -189,7 +224,7 @@
         "isLast": {"type": ["boolean", "null"], "description": "null when Jira reported no total"},
         "nextStartAt": {
           "type": ["integer", "null"],
-          "description": "Next startAt with the same includeBodies, maxResults and orderBy; null when the last page or the page is empty. Non-empty pages with no total still provide the next offset"
+          "description": "Resume comment.list with the same options."
         },
         "orderBy": {"enum": ["+created", "-created"]},
         "includeBodies": {"type": "boolean"},
@@ -397,6 +432,36 @@
     }
   },
   "actions": {
+    "worklog.list": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.list"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogs": {"type": "array", "items": {"$ref": "#/definitions/worklog"}},
+          "startAt": {"type": "integer"},
+          "maxResults": {"type": "integer"},
+          "count": {"type": "integer"},
+          "total": {"type": ["integer", "null"]},
+          "isLast": {"type": ["boolean", "null"]},
+          "nextStartAt": {"type": ["integer", "null"]},
+          "includeBodies": {"type": "boolean"},
+          "limitedBy": {"const": "body_bytes"}
+        },
+        "required": ["operation", "issue", "worklogs", "startAt", "maxResults", "count", "total", "isLast", "nextStartAt", "includeBodies"]
+      }
+    },
+    "worklog.view": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.view"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklog": {"$ref": "#/definitions/worklogWithBody"}
+        },
+        "required": ["operation", "issue", "worklog"]
+      }
+    },
     "project.list": {
       "success": {
         "type": "object",
@@ -596,6 +661,42 @@
         "required": ["operation", "issue", "items", "nextStartAt"]
       }
     },
+    "worklog.add": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.add"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
+    "worklog.update": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.update"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
+    "worklog.delete": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "operation": {"const": "worklog.delete"},
+          "issue": {"$ref": "#/definitions/issueRef"},
+          "worklogId": {"type": "string"},
+          "adjustEstimate": {"enum": ["leave", "auto"]}
+        },
+        "required": ["operation", "issue", "worklogId", "adjustEstimate"]
+      }
+    },
     "issue.watcher.add": {
       "success": {
         "type": "object",
@@ -703,9 +804,34 @@
             "description": "Present only with universal same-mode authority and when Jira returned them",
             "items": {"$ref": "#/definitions/issueLink"}
           },
-          "commentPage": {"$ref": "#/definitions/commentPage"}
+          "commentPage": {"$ref": "#/definitions/commentPage"},
+          "timeTracking": {
+            "type": ["object", "null"],
+            "description": "Totals may include worklogs you cannot list.",
+            "properties": {
+              "originalEstimateSeconds": {"type": ["integer", "null"], "minimum": 0},
+              "remainingEstimateSeconds": {"type": ["integer", "null"], "minimum": 0},
+              "timeSpentSeconds": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "required": ["originalEstimateSeconds", "remainingEstimateSeconds", "timeSpentSeconds"]
+          },
+          "worklogPage": {
+            "type": "object",
+            "properties": {
+              "worklogs": {"type": "array", "items": {"$ref": "#/definitions/worklogWithBody"}},
+              "startAt": {"type": "integer"},
+              "maxResults": {"type": "integer"},
+              "count": {"type": "integer"},
+              "total": {"type": ["integer", "null"]},
+              "isLast": {"type": ["boolean", "null"]},
+              "nextStartAt": {"type": ["integer", "null"]},
+              "includeBodies": {"const": true},
+              "limitedBy": {"const": "body_bytes"}
+            },
+            "required": ["worklogs", "startAt", "maxResults", "count", "total", "isLast", "nextStartAt", "includeBodies"]
+          }
         },
-        "required": ["id", "key", "project", "webUrl", "summary", "status", "issueType", "description", "created", "updated", "creator", "reporter", "assignee", "priority", "labels", "customFields", "resolution", "resolutionDate", "dueDate", "components", "fixVersions", "affectedVersions", "statusCategory"]
+        "required": ["id", "key", "project", "webUrl", "summary", "status", "issueType", "description", "created", "updated", "creator", "reporter", "assignee", "priority", "labels", "customFields", "resolution", "resolutionDate", "dueDate", "components", "fixVersions", "affectedVersions", "statusCategory", "timeTracking"]
       }
     },
     "issue.create": {
@@ -837,6 +963,23 @@
         "type": "object",
         "properties": {
           "issues": {"type": "array", "items": {"$ref": "#/definitions/searchIssue"}},
+          "maxResults": {"type": "integer"},
+          "startAt": {"type": "integer"},
+          "total": {"type": ["integer", "null"], "description": "null when Jira reports no total"},
+          "nextPageToken": {
+            "type": ["string", "null"],
+            "description": "Opaque Broker continuation: pass back unchanged with the same query, projects and maxResults; null when no more pages"
+          },
+          "isLast": {"type": ["boolean", "null"], "description": "null when unknown"}
+        },
+        "required": ["issues", "maxResults", "startAt", "total", "nextPageToken", "isLast"]
+      }
+    },
+    "worklog.search": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "issues": {"type": "array", "items": {"$ref": "#/definitions/issueRef"}},
           "maxResults": {"type": "integer"},
           "startAt": {"type": "integer"},
           "total": {"type": ["integer", "null"], "description": "null when Jira reports no total"},

@@ -840,3 +840,6 @@ async fn parent_search_continuations_bind_references_operators_and_lists() {
         assert_eq!(harness.upstream_searches(), before);
     }
 }
+
+#[path = "worklog_search_tests.rs"]
+mod worklog_search_tests;

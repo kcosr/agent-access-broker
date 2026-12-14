@@ -1,4 +1,59 @@
 {
+  "worklog.list": {
+    "scope": "Give an issue key or tenant issue URL. Each page requires its own Jira project authorization and reflects the selected account's current issue and worklog visibility.",
+    "workflow": "Read visible worklogs in creation order, oldest first. Start with metadata to find a worklog ID and updated time. Include notes only with worklog.view in the same credential mode. Jira time tracking must be enabled.",
+    "dates": "startedAfter and startedBefore are Jira filters on logged start in Unix milliseconds. Supply increasing bounds. For an exact interval, widen the window and check each returned UTC started time.",
+    "pagination": "Pass nextStartAt as startAt and issue.id as expectedIssueId. Keep filters and options unchanged. Request 1–50 entries, default 50 for metadata and 20 with notes. A short page can have a successor. Without a total, isLast is null and completeness is unknown even on a terminal empty page. Entries can change between calls.",
+    "limits": "limitedBy=body_bytes indicates a page shortened to whole entries. Resume at nextStartAt. Invalid or oversized notes fail the body request. Use outputContentFormat for Markdown, text or ADF.",
+    "inputExamples": [
+      {"label": "List metadata", "inputs": {"issue": "PROJ-123"}},
+      {"label": "Read a filtered page with notes", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "includeBodies": true, "maxResults": 10, "startedAfter": 1796601599999, "startedBefore": 1797206400001}},
+      {"label": "Resume with a returned offset and issue ID", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "includeBodies": true, "maxResults": 10, "startAt": 10, "startedAfter": 1796601599999, "startedBefore": 1797206400001}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog list [OPTIONS] [ISSUE]; run agent-access jira issue worklog list --help for flags and input alternatives."
+  },
+  "worklog.view": {
+    "scope": "Give an issue key or tenant issue URL and a worklog ID. The confirmed issue's current project and selected account's Jira visibility control access.",
+    "workflow": "Use a worklog ID and expectedIssueId from worklog.list. This read returns the worklog with its note, nullable authors, UTC instants, seconds and any visibility restriction. Use outputContentFormat for Markdown, text or ADF. Jira time tracking must be enabled.",
+    "inputExamples": [
+      {"label": "Read a worklog by ID", "inputs": {"issue": "PROJ-123", "worklogId": "351"}},
+      {"label": "Confirm the discovered issue ID", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedIssueId": "10001"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog view [OPTIONS] --worklog-id <WORKLOG_ID> [ISSUE]; run agent-access jira issue worklog view --help for flags and input alternatives."
+  },
+  "worklog.add": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Log time as the selected account. Jira uses the issue-visible audience. Create restricted entries in Jira. Supply an RFC 3339 start with at most millisecond precision and positive seconds. A note requires both contentFormat and nonempty content. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Work on issues.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Log time for the issue audience and leave the estimate unchanged", "inputs": {"issue": "PROJ-123", "started": "2026-12-14T14:30:00Z", "timeSpentSeconds": 1800}},
+      {"label": "Add a note for the issue audience and let Jira adjust the estimate", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "expectedIssueId": "10001", "started": "2026-12-14T09:30:00-05:00", "timeSpentSeconds": 1800, "contentFormat": "plain_text", "content": "Reviewed test results", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog add [OPTIONS] --started <STARTED> --time-spent-seconds <TIME_SPENT_SECONDS> [ISSUE]; run agent-access jira issue worklog add --help for flags and input alternatives."
+  },
+  "worklog.update": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Change started, timeSpentSeconds or the note. Omit both content fields to keep the current note or provide both to replace it. The observed visibility restriction is retained. Copy updated from a fresh read into expectedUpdated. The check cannot prevent concurrent changes. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Edit own worklogs or Edit all worklogs.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Change duration after a fresh read", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "worklogId": "351", "expectedUpdated": "2026-12-14T15:10:00.000Z", "timeSpentSeconds": 2400}},
+      {"label": "Replace a note and correct the start time", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z", "started": "2026-12-14T14:20:00Z", "contentFormat": "markdown", "content": "Reviewed **all** test results", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog update [OPTIONS] --worklog-id <WORKLOG_ID> --expected-updated <EXPECTED_UPDATED> <--time-spent-seconds <TIME_SPENT_SECONDS>|--started <STARTED>|--content <CONTENT>|--content-file <CONTENT_FILE>> [ISSUE]; run agent-access jira issue worklog update --help for flags and input alternatives."
+  },
+  "worklog.delete": {
+    "scope": "Give one issue key or tenant issue URL. The current project needs a per_user grant. Pass issue.id from a prior read as expectedIssueId to guard issue identity.",
+    "workflow": "Delete one worklog using its immutable ID. Copy updated from a fresh read into expectedUpdated. The check cannot prevent concurrent changes. adjustEstimate defaults to leave. Use auto for Jira's calculation.",
+    "requirements": "Jira time tracking, issue visibility and Delete own worklogs or Delete all worklogs.",
+    "result": "Acknowledges the issue, worklog ID and requested estimate mode. Check current values through an authorized read. Reconcile uncertain outcomes before retrying.",
+    "inputExamples": [
+      {"label": "Delete after a fresh read and keep the estimate", "inputs": {"issue": "PROJ-123", "expectedIssueId": "10001", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z"}},
+      {"label": "Let Jira adjust the estimate after deletion", "inputs": {"url": "https://example.atlassian.net/browse/PROJ-123", "worklogId": "351", "expectedUpdated": "2026-12-14T15:20:00.000Z", "adjustEstimate": "auto"}}
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog delete [OPTIONS] --worklog-id <WORKLOG_ID> --expected-updated <EXPECTED_UPDATED> [ISSUE]; run agent-access jira issue worklog delete --help for flags and input alternatives."
+  },
   "attachment.add": {
     "scope": "Authorization is by Jira project. Use the issue key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
     "workflow": "Upload attachments to the named issue through the action's multipart plan. Then use separately authorized attachment.list or verify to inspect returned attachment IDs. Attachments have separate add, list and download actions; attachment delete is not exposed. Local file descriptors generate metadata according to the transport's upload contract.",
@@ -312,8 +367,10 @@
   },
   "issue.view": {
     "scope": "Authorization is by Jira project. Use the issue key or accepted browser URL, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
-    "presentation": "The description and included comment bodies use selected {format,value} representations. Supported non-null ADF custom fields wrap only value; their type remains adf. Nulls, missing fields, and unsupported or withheld custom values preserve their meaning. An empty customFields array means no custom fields were returned, not that the project defines none.",
-    "discussionPaging": "With includeComments=true, continue commentPage.nextStartAt through jira.comment.list with includeBodies=true. Keep chosen list size/order settings. isLast=true establishes completion of the visible page stream; null means unknown. Pages are independently authorized and are not a snapshot; a reply's parentCommentId may refer to another page. A byte-limited page contains fewer whole comments, never shortened bodies. Omitting includeComments or setting it false needs no comment companions, and selecting a presentation format alone never fetches comments.",
+    "presentation": "The description, included comment bodies and worklog notes use the selected {format,value} representation and share rendering limits. Supported non-null ADF custom fields wrap only value and retain type adf. Nulls, missing fields, and unsupported or withheld custom values preserve their meaning. An empty customFields array means Jira returned no custom fields for this issue.",
+    "timeTracking": "Every view includes timeTracking. Jira's originalEstimateSeconds, remainingEstimateSeconds and timeSpentSeconds can include worklogs you cannot list. Missing totals or members are null. Malformed totals yield a null aggregate. All views are marked sensitive, even with null totals or no worklog page.",
+    "worklogPaging": "includeWorklogs defaults to false. True requires worklog.list and worklog.view on this project in the same credential mode and adds worklogPage with up to 20 visible entries in creation order, including notes. Continue with jira.worklog.list using the same issue, expectedIssueId set to the returned id, includeBodies=true and startAt set to worklogPage.nextStartAt. Each page is authorized independently. Combining both expansions requires both pairs of permissions. If either requested page fails, the whole view fails. Omit includeWorklogs when tracking is disabled.",
+    "discussionPaging": "With includeComments=true, continue commentPage.nextStartAt through jira.comment.list with includeBodies=true and the same maxResults and orderBy. isLast=true establishes completion of the visible page stream. When the total is unknown, isLast is null and nonempty pages still supply nextStartAt. The last page or an empty page has a null nextStartAt. Pages are independently authorized and can change between calls. A reply's parentCommentId may refer to another page. A byte-limited page contains fewer whole comments, never shortened bodies. Omitting includeComments or setting it false needs no comment companions, and selecting a presentation format alone never fetches comments.",
     "resultMetadata": "Issue metadata includes timestamps, small user summaries, priority and labels when Jira returns them. Detailed context, custom fields and eligible embedded references are exclusive to issue.view and are absent from search and mutation readbacks.",
     "inputExamples": [
       {
@@ -333,6 +390,21 @@
         "inputs": {
           "issue": "PROJ-123",
           "includeComments": true
+        }
+      },
+      {
+        "label": "Include a page of worklogs with notes",
+        "inputs": {
+          "issue": "PROJ-123",
+          "includeWorklogs": true
+        }
+      },
+      {
+        "label": "Include both comments and worklogs",
+        "inputs": {
+          "issue": "PROJ-123",
+          "includeComments": true,
+          "includeWorklogs": true
         }
       }
     ],
@@ -465,6 +537,7 @@
     "typedCommand": "Typed CLI wrapper: agent-access jira project view [OPTIONS] <PROJECT>; run agent-access jira project view --help for flags and input alternatives."
   },
   "search": {
+    "worklogs": "Use the separate jira.worklog.search action for worklog predicates. Ordinary jira.search records submitted queries in audit logs, including rejected queries.",
     "parentFilters": "Use parent = PROJ-100 for direct children, or parent IN (PROJ-100, 10001) for keys and positive decimal IDs. Also supports != and NOT IN. Projects narrow children; parent references may name inaccessible projects and reveal relationships without parent lookups or parent metadata. Search permission suffices. Embedded issue.view hierarchy remains gated by effective all-project access. No parentEpic, recursion, EMPTY, functions or parent sorting. Negative parent filters alone require finite projects or an additional filter.",
     "resultMetadata": "Search results contain issue timestamps, small user summaries, priority and labels when supplied. They omit description bodies, detailed issue context, customFields, parent, subtasks and issueLinks. The Broker does not fetch those fields; use a separately authorized issue.view when needed.",
     "fieldDiscovery": "Use jira.project.view to discover a project's searchable fields and supported operators. Exclusions and text negation are advertised only when Jira reports the operator and Broker supports it. Insert the returned jqlReference such as cf[12345]; do not use the display name or customfield_12345. Text ~ and !~ use Jira text-search semantics rather than whole-value comparisons. Jira validates each custom field's configured type and searcher when searching; discovery is not a prerequisite. Field/operator combinations rejected by Jira return the existing generic upstream_failed response.",
@@ -568,6 +641,62 @@
       }
     ],
     "typedCommand": "Typed CLI wrapper: agent-access jira issue search [OPTIONS]; run agent-access jira issue search --help for flags and input alternatives."
+  },
+  "worklog.search": {
+    "scope": "This read requires a separate jira.worklog.search grant. Use projects to narrow effective access. Omit projects to apply all authorized projects and exclusions. Jira resolves former project keys, and the Broker checks current keys against your authorization. Results reflect the execution credential, which may be a shared service identity.",
+    "privacy": "Submit worklog predicates here. Ordinary jira.search records submitted queries even if rejected. Comment operands use Jira text-search semantics.",
+    "coverage": "Only the most recent 1,000 worklogs per issue are indexed. Different entries may satisfy different predicates. To report time, page through separately authorized jira.worklog.list using expectedIssueId, verify each author.accountId and exact start instant, and deduplicate by issue ID and worklog ID. Allow for time zones and flag incomplete coverage. No worklog entries are fetched here.",
+    "pagination": "Pass nextPageToken back unchanged with the same query, projects and maxResults. The Broker binds tokens to this action, caller, credentials and configuration. Repeat the search without a token after expiry, reload or a scope change.",
+    "inputExamples": [
+      {
+        "label": "Find candidates for a known account and date range",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = \"abc:123\" AND worklogDate >= startOfWeek()"
+          },
+          "projects": [
+            "PROJ"
+          ],
+          "maxResults": 10
+        }
+      },
+      {
+        "label": "Find issues where you logged time using personal access (per_user)",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = currentUser()"
+          }
+        }
+      },
+      {
+        "label": "Find candidate issues by account list and comment text",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor IN (\"abc:123\", \"def-456\") AND worklogComment ~ \"rollout\""
+          }
+        }
+      }
+    ],
+    "inputTemplates": [
+      {
+        "label": "Continue a page using its returned nextPageToken",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = \"abc:123\" AND worklogDate >= startOfWeek()"
+          },
+          "projects": [
+            "PROJ"
+          ],
+          "maxResults": 10,
+          "nextPageToken": "<nextPageToken>"
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog search [OPTIONS] --jql <JQL>; run agent-access jira issue worklog search --help for flags and input alternatives."
   },
   "verify": {
     "scope": "Authorization is by Jira project. Use the issue key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",

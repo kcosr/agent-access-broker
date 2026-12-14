@@ -5,6 +5,7 @@ use super::mcp::{Fixture, TOKEN_A, structured};
 use super::*;
 use agent_access_core::ApiCatalog;
 use agent_access_core::mcp::{OutputSchemas, ProjectionMode, project_catalog, tool_name};
+use agent_access_core::output_schema::MAX_OUTPUT_SCHEMA_BYTES;
 use agent_access_provider::ActionIo;
 
 async fn fixture() -> Fixture {
@@ -12,10 +13,28 @@ async fn fixture() -> Fixture {
         let mut credential = config.credentials.service["fake"].clone();
         credential.kind = "basic_api_token".into();
         credential.username_ref = credential.token_ref.clone();
-        let mut lookup = credential.clone();
-        lookup.read_only = Some(true);
-        config.credentials.service.insert("jira".into(), credential);
-        config.credentials.lookup.insert("jira".into(), lookup);
+        // Worklog mutations require a personal grant. Use the same test
+        // principal for every action so this fixture covers the full catalog.
+        let store = std::path::Path::new(&config.audit.as_ref().unwrap().path)
+            .with_file_name("jira-user.json");
+        std::fs::write(
+            &store,
+            json!({"credentials":[{
+                "principal":"mcp-user", "type":"basic_api_token",
+                "username_ref":credential.username_ref, "token_ref":credential.token_ref
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        config.credentials.per_user.insert(
+            "jira".into(),
+            serde_json::from_value(
+                json!({"type":"secret_store","provider":"local_file","path":store}),
+            )
+            .unwrap(),
+        );
+        credential.read_only = Some(true);
+        config.credentials.lookup.insert("jira".into(), credential);
         let jira_config = serde_json::from_value::<agent_access_jira::JiraProviderConfig>(json!({
             "tenant_host": "example.atlassian.net",
             "allowed_upstream_hosts": ["https://example.atlassian.net/rest/api/3/**"],
@@ -35,7 +54,7 @@ async fn fixture() -> Fixture {
             service: "jira".into(),
             actions,
             resources: selected_resources(&[("jira-project", &["PROJ"])]),
-            credential_mode: "service".into(),
+            credential_mode: "per_user".into(),
             priority: None,
         }];
     })
@@ -82,7 +101,7 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
         .iter()
         .find(|service| service.service == "jira")
         .unwrap();
-    assert_eq!(jira.actions.len(), 31);
+    assert_eq!(jira.actions.len(), 37);
     assert!(jira.actions.iter().all(|action| !matches!(
         action.action.as_str(),
         "issue.create.with_fields" | "issue.custom_field.set"
@@ -258,9 +277,67 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
     ] {
         assert!(list_validator.is_valid(&locator));
     }
-    let view = &catalog_action(&catalog_value, "jira", "issue.view")["inputSchema"];
-    assert_eq!(view["properties"]["includeComments"]["type"], "boolean");
-    assert_eq!(view["properties"]["includeComments"]["default"], false);
+    let view = catalog_action(&catalog_value, "jira", "issue.view");
+    for option in ["includeComments", "includeWorklogs"] {
+        let schema = &view["inputSchema"];
+        assert_eq!(schema["properties"][option]["type"], "boolean");
+        assert_eq!(schema["properties"][option]["default"], false);
+        assert!(!requires(schema, option));
+    }
+    let companions = json!([
+        "comment.list",
+        "comment.view",
+        "worklog.list",
+        "worklog.view"
+    ]);
+    let sensitive = json!(["/result/worklogPage", "/result/timeTracking"]);
+    assert_eq!(view["companionReadActions"], companions);
+    assert_eq!(view["sensitiveOutputPointers"], sensitive);
+    for variant in [
+        &openapi["paths"]["/v1/invoke/jira/issue.view"]["post"],
+        send_action_variant(&send, "jira", "issue.view"),
+    ] {
+        assert_eq!(variant["x-agent-access-companion-read-actions"], companions);
+        assert_eq!(
+            variant["x-agent-access-sensitive-output-pointers"],
+            sensitive
+        );
+    }
+    let schemas = &view["resultSchemas"];
+    let bytes: usize = schemas
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|schema| serde_json::to_vec(schema).unwrap().len())
+        .sum();
+    eprintln!("issue.view inlined provider result schemas: {bytes} bytes");
+    assert!(bytes <= 8192);
+    assert!(requires(&schemas["success"], "timeTracking"));
+    assert!(!requires(&schemas["success"], "worklogPage"));
+    let properties = &schemas["success"]["properties"];
+    assert_eq!(
+        properties["timeTracking"]["description"],
+        "Totals may include worklogs you cannot list."
+    );
+    assert_eq!(
+        properties["commentPage"]["properties"]["nextStartAt"]["description"],
+        "Resume comment.list with the same options."
+    );
+    for (transport, tools) in [("stdio", stdio.as_slice()), ("HTTP", http.as_slice())] {
+        let view = tool(tools, "issue.view");
+        assert_eq!(
+            view["_meta"]["agent-access/sensitive-output-pointers"],
+            sensitive
+        );
+        let output = &view["outputSchema"];
+        let bytes = serde_json::to_vec(output).unwrap().len();
+        eprintln!("issue.view {transport} MCP output schema: {bytes} bytes");
+        assert!(bytes <= MAX_OUTPUT_SCHEMA_BYTES);
+        let result = &output["anyOf"][0]["properties"]["result"]["anyOf"][0];
+        assert!(requires(result, "timeTracking"));
+        let entry = &result["properties"]["worklogPage"]["properties"]["worklogs"]["items"];
+        assert!(requires(entry, "comment"));
+    }
     let comment = &catalog_action(&catalog_value, "jira", "comment.add")["inputSchema"];
     assert!(requires(comment, "content"));
     assert!(requires(comment, "contentFormat"));
@@ -353,6 +430,11 @@ async fn jira_schema_accepts_relations_that_the_provider_still_refuses() {
     let catalog = spec(&fixture, "catalog").await;
     let session = fixture.initialize().await;
     let cases = [
+        (
+            "worklog.update",
+            json!({"issue":"PROJ-1", "worklogId":"351", "expectedUpdated":"2026-12-14T10:00:00Z"}),
+            "Change started, timeSpentSeconds or the worklog note",
+        ),
         (
             "comment.list",
             json!({}),
