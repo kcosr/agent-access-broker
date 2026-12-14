@@ -634,24 +634,25 @@ impl RuntimeSnapshot {
     /// Publish a completed check only for its original material generation.
     /// A candidate's result becomes visible with its own snapshot, never
     /// through the active runtime while reconciliation is still pending.
-    pub(crate) async fn verify_managed_integrity(&self) -> bool {
-        let Some(store) = self.runtime.managed_store() else {
-            return false;
-        };
+    pub(crate) async fn verify_managed_integrity(&self) -> Result<(), ManagedStoreError> {
+        let store = self
+            .runtime
+            .managed_store()
+            .ok_or(ManagedStoreError::StaleOwner)?;
         let generation = store.integrity_generation();
-        if self.runtime.managed_integrity().await.is_err() {
-            return false;
-        }
+        store
+            .check_ready(self.runtime.credential_key_ring())
+            .await?;
         let mut record = self.readiness_cache.integrity.lock().unwrap();
         if !store.term().can_commit() || store.integrity_generation() != generation {
-            return false;
+            return Err(ManagedStoreError::StaleOwner);
         }
         *record = Some(VerifiedMaterial {
             completed: tokio::time::Instant::now(),
             term: Arc::downgrade(store.term()),
             generation,
         });
-        true
+        Ok(())
     }
 
     pub(crate) fn verified_material_at(&self) -> Option<tokio::time::Instant> {

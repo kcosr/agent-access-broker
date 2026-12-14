@@ -963,7 +963,8 @@ Microsoft membership-renewal token versions, or imported service/action
 revisions. Rewrap includes disabled resources and imports.
 
 Rotation commits up to 32 records per transaction. A later error leaves
-previously committed batches intact. A stale credential reference counts as a
+previously committed batches intact. A stale credential reference or a
+deposited OAuth result skipped because its permit is locked counts as a
 conflict. A single pass can miss new records written under the old key.
 Keep both keys available, check inventory and rerun from the old key after
 resolving any errors. An empty OAuth return permit can keep its original

@@ -327,6 +327,13 @@ impl FailureFormat {
             )
                 .into_response(),
         };
-        ([("cache-control", "no-store")], response).into_response()
+        let mut response = ([("cache-control", "no-store")], response).into_response();
+        if retry_safe && !matches!(self, Self::Readiness) {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+        }
+        response
     }
 }

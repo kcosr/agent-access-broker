@@ -136,6 +136,13 @@ async fn only_before_routing_is_this_attempt_known_safe_to_repeat() {
         (Dispatch::BeforeRouting, "not_dispatched", true),
         (Dispatch::Interrupted, "unknown", false),
     ] {
+        for format in [FailureFormat::Gateway, FailureFormat::Readiness] {
+            let response = format.unavailable(dispatch);
+            assert_eq!(
+                response.headers().contains_key("retry-after"),
+                safe && matches!(format, FailureFormat::Gateway),
+            );
+        }
         for (path, format) in [
             ("/v1/invoke/fake/echo", FailureFormat::Json),
             ("/mcp", FailureFormat::Mcp),
@@ -154,6 +161,13 @@ async fn only_before_routing_is_this_attempt_known_safe_to_repeat() {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .map(|value| value.as_bytes()),
+                safe.then_some(b"1".as_slice()),
+            );
             let bytes = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();

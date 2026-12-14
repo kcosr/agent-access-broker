@@ -198,6 +198,150 @@ async fn only_an_approved_reconciled_target_is_published_and_ready() {
 }
 
 #[tokio::test]
+async fn reload_refuses_missing_or_replaced_encryption_keys_before_approval() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let snapshot = broker.state().current();
+    let store = snapshot.runtime.managed_store().unwrap();
+    let permit = store.term().admit().unwrap();
+    // Creating a human also writes an encrypted identity token. No
+    // provider or imported service needs to be enabled to retain a key.
+    store
+        .create_principal(
+            agent_access_core::PrincipalWriteRequest {
+                principal_id: "alice".to_owned(),
+                kind: "user".to_owned(),
+                role: agent_access_core::PrincipalRole::User,
+                self_service_enabled: None,
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "admin".to_owned(),
+                agent_token_issuance: Default::default(),
+            },
+            &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.active_credential_key_ids().await.unwrap(),
+        ["fixture"]
+    );
+    let original = std::fs::read_to_string(&site.config_path).unwrap();
+    let next = original
+        .replace("configuration_revision = 1", "configuration_revision = 2")
+        .replace("key_set_revision = 1", "key_set_revision = 2");
+    let key_path = site.config_path.with_extension("identity-key");
+    let key = std::fs::read(&key_path).unwrap();
+    for (candidate, reason) in [
+        (
+            next.replace("\"fixture\"", "\"replacement\""),
+            "encryption key is missing: fixture",
+        ),
+        (next.clone(), "material changed for referenced key fixture"),
+    ] {
+        std::fs::write(&site.config_path, candidate).unwrap();
+        std::fs::write(
+            &key_path,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([25_u8; 32]),
+        )
+        .unwrap();
+        let result = broker.running().reload().await.unwrap();
+        assert!(!result.is_success(), "{result:?}");
+        assert!(result.message().unwrap().contains(reason), "{result:?}");
+        let approval = site.approval().await;
+        assert_eq!(approval.configuration_revision, 1);
+        assert!(!approval.pending);
+        assert!(permit.can_dispatch());
+        assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+        assert!(snapshot.verified_material_at().is_some());
+    }
+    // The same change with the correct bytes can be approved and served.
+    std::fs::write(&key_path, key).unwrap();
+    let result = broker.running().reload().await.unwrap();
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(site.approval().await.configuration_revision, 2);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop((app, permit, snapshot));
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_lost_integrity_reader_during_reload_can_recover_in_the_pending_revision() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let barrier = Barrier(Arc::default());
+    *broker
+        .state()
+        .application_reconciliation_barrier
+        .lock()
+        .unwrap() = Some(barrier.0.clone());
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("configuration_revision = 1", "configuration_revision = 2")
+            .replace("value = \"TEST\"", "value = \"NEXT\"")
+    });
+    let reload = tokio::spawn(admin_request(
+        app.clone(),
+        Method::POST,
+        "/v1/admin/config/reload",
+        Some("reader-disconnected"),
+        Some("admin-token"),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), barrier.0.reached.notified())
+        .await
+        .expect("approval precedes the final integrity scan");
+    assert!(site.approval().await.pending);
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    holder
+        .batch_execute(
+            "BEGIN; SET LOCAL idle_in_transaction_session_timeout='30s';
+             LOCK TABLE main.credential_secret_material IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+    drop(barrier);
+    // Interrupt only the connection actually waiting for this fixture's
+    // table. The one-slot integrity reader must be replaced for a retry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = holder
+                .query_opt(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks
+                     WHERE relation='main.credential_secret_material'::regclass AND NOT granted
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                    &[],
+                )
+                .await
+                .unwrap()
+            {
+                assert!(row.get::<_, bool>(0));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observed and interrupted the first scan");
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    let response = reload.await.unwrap();
+    let code = response.status();
+    let body = response_json(response).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let after = status(&app).await;
+    assert_eq!(after["generation"], 2);
+    assert_eq!(after["ownership"]["generation"], 1);
+    assert_eq!(after["ownership"]["appliedConfigurationRevision"], 2);
+    assert!(!site.approval().await.pending);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    drop(app);
+    assert!(broker.stop().await.is_clean());
+}
+
+#[tokio::test]
 async fn a_streamed_response_holds_its_term_and_prevents_an_early_release() {
     let site = Site::new().await;
     let broker = site.start().await;

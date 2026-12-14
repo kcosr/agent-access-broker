@@ -256,7 +256,7 @@ impl Published {
         if !permit.can_commit() || !item.same_publication(self, &self.state.current()) {
             return Ok(false);
         }
-        if !matches!(result, Ok(true)) {
+        if !matches!(result, Ok(Ok(()))) {
             return Err(OwnershipError::Closed);
         }
         Ok(item.current(self, SWEEP_BUDGET, false))

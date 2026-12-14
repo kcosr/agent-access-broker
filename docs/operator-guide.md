@@ -325,7 +325,10 @@ When rotating credential encryption keys:
 
 1. Add the new key to `[[credential_encryption.keys]]`.
 2. Set `[credential_encryption].active_key` to the new key id.
-3. Reload or restart the broker.
+3. Stage both keys on every candidate. Advance `key_set_revision` and
+   `configuration_revision` using the [managed change procedure](configuration.md#managed-configuration-changes).
+   Reload the owner and confirm reconciliation before rotating stored data.
+   Use the stopped approval procedure for a restart-only change.
 4. Run `agent-access admin credentials rewrap --from-key <old-id> --to-key <new-id>`
    for each retained old key. Inspect the result and current used-key inventory.
 5. Keep both keys configured during rotation. Broker commits

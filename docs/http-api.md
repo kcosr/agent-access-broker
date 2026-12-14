@@ -4126,7 +4126,9 @@ readiness.
 
 A managed Broker can refuse a request before routing, authentication or
 request-ID processing. The public HTTP service then returns HTTP 503
-with `Cache-Control: no-store` and the following transport error.
+with `Cache-Control: no-store`, `Retry-After: 1` and the following transport
+error. Wait at least one second before a retry and back off on repeated
+refusals. The hint does not predict when another owner will be ready.
 
 ```json
 {

@@ -2762,11 +2762,14 @@ impl BrokerRuntime {
                 &mut invocation_limit_errors,
             );
             crate::finish_validation(invocation_limit_errors)?;
-            if config.imports.enabled
-                && let (Some(store), Some(ring)) = (&managed_store, &credential_key_ring)
+            if let Some(store) = &managed_store
+                && (previous.is_some() || (config.imports.enabled && credential_key_ring.is_some()))
             {
                 store
-                    .check_active_credential_keys(ring)
+                    .check_credential_keys(
+                        previous.and_then(Self::credential_key_ring),
+                        credential_key_ring.as_ref(),
+                    )
                     .await
                     .map_err(runtime_managed_store_error)?;
             }

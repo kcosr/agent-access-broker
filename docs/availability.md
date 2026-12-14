@@ -96,9 +96,15 @@ all its peers failed their checks.
   scan of the same loaded settings and keys. A catalog-only import edit or
   confirmed compatible patch approval also preserves that scan. It still
   expires 675 seconds after its original completion.
-* A live configuration reload verifies the candidate's managed material
-  before publication. Only the published configuration can use that
-  result. The endpoint and login cannot change on reload, so unexpired
+* Before closing admission for a reload, the owner checks whether the
+  candidate is missing a referenced encryption key or has changed the
+  bytes under a referenced key ID. Fix a refused candidate while the
+  previous configuration keeps serving. After approval and reconciliation
+  the owner checks the resulting store again before publication. A
+  transient database failure during that final read permits one more
+  check within the remaining reload admission budget. This does not
+  repeat reconciliation writes. Only the published configuration can
+  use the result. The endpoint and login cannot change on reload, so unexpired
   contact evidence still applies. A long reload may require a new contact
   check. A key change, rewrap or known integrity failure requires a
   new scan. A failed release approval requires a fresh contact and
@@ -193,8 +199,9 @@ resumption and keep saved process images out of the deployment.
   a remote process or undo an external action.
 * A [Broker refusal before routing](http-api.md#unavailable-during-a-change-of-owner)
   with `executionState: "not_dispatched"` and `retrySafe: true` covers
-  only the attempt that received that reply. Another attempt through the
-  proxy or on a previous owner may still have executed.
+  only the attempt that received that reply. Respect `Retry-After: 1`
+  and apply increasing delays on repeated refusals. Another attempt
+  through the proxy or on a previous owner may still have executed.
 * For an uncertain write, keep request IDs, inspect durable state and check
   the original host's audit and the upstream result. Use a supported
   idempotency mechanism or establish the outcome before trying again.

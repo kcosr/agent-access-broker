@@ -1218,6 +1218,29 @@ impl ReloadDeadline {
         self.expires_at.checked_duration_since(Instant::now())
     }
 
+    /// Only the last, read-only integrity check may be repeated. A short
+    /// transport failure here need not discard a reconciled runtime. Never
+    /// replay the preceding writes or retry an invalid key or lost permit.
+    async fn verify_reconciled_material(
+        &self,
+        candidate: &RuntimeSnapshot,
+    ) -> Result<(), &'static str> {
+        const FAILURE: &str = "managed integrity verification failed";
+        match candidate.verify_managed_integrity().await {
+            Ok(()) => return Ok(()),
+            Err(agent_access_core::ManagedStoreError::Unavailable(_)) => {}
+            Err(_) => return Err(FAILURE),
+        }
+        let remaining = self.remaining().ok_or(FAILURE)?;
+        tokio::time::timeout(remaining, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            candidate.verify_managed_integrity().await
+        })
+        .await
+        .map_err(|_| FAILURE)?
+        .map_err(|_| FAILURE)
+    }
+
     fn set_candidate_config_hash(&self, hash: String) {
         *self.candidate_config_hash.lock().unwrap() = Some(hash);
     }
@@ -1703,10 +1726,8 @@ impl ReloadableState {
                     if matches!(application_tokens, ApplicationTokenOutcome::Failed) {
                         return Err("application token reconciliation failed");
                     }
-                    if new_snapshot.runtime.managed_store().is_some()
-                        && !new_snapshot.verify_managed_integrity().await
-                    {
-                        return Err("managed integrity verification failed");
+                    if new_snapshot.runtime.managed_store().is_some() {
+                        deadline.verify_reconciled_material(&new_snapshot).await?;
                     }
                     let publication = self.caller_security_publication.write().await;
                     Ok((publication, application_tokens))

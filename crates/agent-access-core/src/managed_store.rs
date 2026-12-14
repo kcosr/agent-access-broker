@@ -666,17 +666,30 @@ impl ManagedStore {
         &self,
         key_ring: &CredentialKeyRing,
     ) -> Result<(), ManagedStoreError> {
-        let conn = self.begin(Class::Snapshot).await?;
-        let result = async {
-            for key_id in active_credential_key_ids(&conn).await? {
-                if !key_ring.has_key(&key_id) {
-                    return Err(ManagedStoreError::EncryptionKeyMissing(key_id));
-                }
+        self.check_credential_keys(None, Some(key_ring)).await
+    }
+
+    /// Refuse a candidate which cannot open material already in use while
+    /// the current owner can still serve. The full post-reconciliation check
+    /// remains necessary for changes after this snapshot.
+    pub(crate) async fn check_credential_keys(
+        &self,
+        current: Option<&CredentialKeyRing>,
+        candidate: Option<&CredentialKeyRing>,
+    ) -> Result<(), ManagedStoreError> {
+        for id in self.active_credential_key_ids().await? {
+            let Some(key) = candidate.and_then(|ring| ring.keys.get(&id)) else {
+                return Err(ManagedStoreError::EncryptionKeyMissing(id));
+            };
+            if let Some(previous) = current.and_then(|ring| ring.keys.get(&id))
+                && !constant_time_eq(previous, key)
+            {
+                return Err(ManagedStoreError::EncryptionKeyInvalid(format!(
+                    "material changed for referenced key {id}"
+                )));
             }
-            Ok(())
         }
-        .await;
-        conn.finish(result).await
+        Ok(())
     }
 
     pub async fn status(&self) -> Result<ManagedStoreStatus, ManagedStoreError> {

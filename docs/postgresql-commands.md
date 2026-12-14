@@ -261,12 +261,19 @@ against it. Restore roles and privileges, including restrictions on public
 function execution. Options such as `pg_restore --no-privileges` can leave
 a database that loads successfully but fails Broker admission. Preserve
 the database contents, sequences and ownership records. Rehearse the
-specific server and client versions you will use. The server's rendering
-of schema objects participates in the catalog check.
+specific server and client versions you will use. For a logical transfer,
+test `pg_dump` matched to the source and `pg_restore` matched to the
+destination. Keep the exact tool versions in the rehearsal record.
+The server's rendering of schema objects participates in the catalog check.
 
 Using the restored deployment ID and the matching executable, settings
 and keys, run `store verify` with the service role before directing clients
-to the restored database. An earlier backup can undo revocations. Follow
+to the restored database. Also rehearse activation with a separate,
+isolated copy and the intended runtime configuration. For example, an
+imported access key can be intact while the configuration lacks its saved
+key type. The offline check can pass and runtime activation still refuse
+that configuration. Keep outbound traffic isolated during rehearsal.
+An earlier backup can undo revocations. Follow
 the [operator's recovery procedure](operator-guide.md#upgrade-and-rollback)
 before restoring access.
 
