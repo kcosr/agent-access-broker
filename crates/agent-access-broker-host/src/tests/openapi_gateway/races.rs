@@ -57,6 +57,136 @@ impl PausedRequest {
     }
 }
 
+async fn assert_identity_unavailable(
+    fixture: &Fixture,
+    id: &str,
+    response: reqwest::Response,
+) -> Value {
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{id}");
+    assert_eq!(
+        response.headers()[REASON_CODE_HEADER],
+        "identity_unavailable"
+    );
+    assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+    assert!(!response.headers().contains_key(WWW_AUTHENTICATE));
+    let body = response.text().await.unwrap();
+    let audit = fixture.terminal(id).await;
+    assert_eq!(audit["decision"], "error");
+    assert_eq!(audit["reasonCode"], "identity_unavailable");
+    for private in ["private-token-lookup-failure", fixture.agent.as_str()] {
+        assert!(!body.contains(private));
+        assert!(!audit.to_string().contains(private));
+    }
+    audit
+}
+
+#[tokio::test]
+async fn openapi_gateway_token_outage_blocks_admission_and_final_dispatch_without_challenge() {
+    let upstream = Upstream::start().await;
+    let fixture = Fixture::ready(&upstream, UpstreamAuth::Anonymous, &["update_item"]).await;
+    let write = |id: &str| {
+        fixture
+            .gateway_request(Method::POST, "/items/alpha", id)
+            .header(CONTENT_TYPE, "application/json")
+            .body("{}")
+    };
+    let waiting = PausedRequest::start_with_request(
+        &fixture,
+        GatewayDispatchPhase::AfterMaterialRecheck,
+        write("before-send").bearer_auth(&fixture.agent),
+    )
+    .await;
+    let conn = rusqlite::Connection::open(fixture.broker.runtime().managed_store().unwrap().path())
+        .unwrap();
+    fail_token_lookup(&conn);
+    let audit = assert_identity_unavailable(&fixture, "before-send", waiting.release().await).await;
+    assert_eq!(audit["principal"], "alice");
+    assert_eq!(audit["providerAudit"]["gateway"]["phase"], "failed");
+
+    for (id, request) in [
+        ("bearer", write("bearer").bearer_auth(&fixture.agent)),
+        (
+            "basic",
+            write("basic").basic_auth("agent-access", Some(&fixture.agent)),
+        ),
+    ] {
+        let audit = assert_identity_unavailable(&fixture, id, request.send().await.unwrap()).await;
+        assert_eq!(audit["principal"], "anonymous");
+    }
+    assert!(upstream.api_requests().is_empty());
+    assert_eq!(upstream.writes(), 0);
+
+    restore_token_lookup(&conn);
+    let response = write("recovered")
+        .bearer_auth(&fixture.agent)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    assert_eq!(upstream.writes(), 1);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn openapi_gateway_token_outage_after_rate_wait_keeps_admission_audit() {
+    let upstream = Upstream::start().await;
+    let fixture = Fixture::ready_with(
+        &upstream,
+        UpstreamAuth::Anonymous,
+        &["read_item"],
+        |config| {
+            config.limits.request_body_timeout_ms = 30_000;
+            config.limits.invocations.default = Some(agent_access_core::InvocationLimitConfig {
+                requests: 1,
+                window: "10s".into(),
+                max_wait: Some("20s".into()),
+            });
+        },
+    )
+    .await;
+    let read = |id: &str| fixture.gateway(Method::GET, "/items/alpha", id);
+    let seed = read("seed").send().await.unwrap();
+    assert_eq!(seed.status(), StatusCode::OK);
+    seed.bytes().await.unwrap();
+    let request = read("waiter");
+    let waiting = tokio::spawn(async move { request.send().await.unwrap() });
+    fixture.wait_for_queue("alice", 1).await;
+
+    let runtime = fixture.broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    fail_token_lookup(&conn);
+    // Wake the queued request through the same live update fence as management.
+    let update = fixture
+        .broker
+        .state()
+        .shared_invocations
+        .begin_update("alice", SERVICE);
+    store
+        .upsert_principal_service_limit(agent_access_core::PrincipalServiceLimitWriteRequest {
+            principal_id: "alice".into(),
+            service: SERVICE.into(),
+            limit: agent_access_core::InvocationLimit::new(3, 10).unwrap(),
+            actor: "admin".into(),
+        })
+        .unwrap();
+    update.finish(true);
+    let audit = assert_identity_unavailable(&fixture, "waiter", waiting.await.unwrap()).await;
+    assert_eq!(audit["principal"], "anonymous");
+    assert_eq!(audit["providerAudit"]["admission"]["waited"], true);
+    assert_eq!(audit["providerAudit"]["admission"]["outcome"], "admitted");
+    assert_eq!(upstream.api_requests().len(), 1);
+
+    restore_token_lookup(&conn);
+    let response = read("recovered").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.bytes().await.unwrap();
+    assert_eq!(upstream.api_requests().len(), 2);
+    drop(runtime);
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn openapi_gateway_revoked_broker_identity_is_rechecked_after_started_audit_before_send() {
     for phase in [

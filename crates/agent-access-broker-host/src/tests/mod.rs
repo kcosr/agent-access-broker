@@ -91,6 +91,8 @@ mod gitlab_webhooks;
 mod gmail;
 mod group_enrollment;
 mod identity_management;
+mod identity_outage;
+pub(crate) use identity_outage::{fail_token_lookup, restore_token_lookup};
 mod identity_path_controls;
 mod imports_foundation;
 mod imports_mcp;

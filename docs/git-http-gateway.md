@@ -238,6 +238,11 @@ checked before any upstream credential is selected. Explicit access inspection
 through the public listener is context-specific too, so use the public trusted
 entrypoint for the same execution context when checking repository access.
 
+If the [identity store cannot verify the Broker token](http-api.md#broker-token-and-browser-session-availability),
+the gateway returns HTTP 503 with `X-Agent-Access-Reason-Code: identity_unavailable`
+and no `WWW-Authenticate` challenge. Git can reuse the same token after recovery
+without asking the credential helper to erase it.
+
 Every gateway response, including denials and upstream failures, carries
 `Cache-Control: private, no-store` and `Pragma: no-cache`. The broker discards
 upstream cache directives and `Expires`: repository discovery and other Git

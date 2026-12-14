@@ -93,6 +93,33 @@ MCP additionally
 bounds streamed request intake and serialized protocol responses directly around
 the SDK transport.
 
+### Broker token and browser session availability
+
+When the managed store cannot verify a Broker token or browser session, the
+Broker stops the request before the protected action. This applies at initial
+lookup and when the original credential is checked again after membership
+renewal or a rate-limit wait. A failed recheck keeps any invocation charge
+already made. A new request with the same credential can succeed after
+recovery if it is still valid.
+
+On the public API this failure returns HTTP 503 `identity_unavailable`.
+Invocation and discovery errors use `broker` / `request.admit` and
+`decision = "error"`. Authentication and management routes retain their
+own operation and audit the failure as an anonymous denial. Admission limits
+and mandatory audit failures can still return 429 or 503 `audit_unavailable`.
+Logout retains its specific store error if lookup or revocation fails.
+
+| `GET /v1/auth/session` | HTTP | Cookie | Audit |
+| --- | --- | --- | --- |
+| No session cookie | 200, `authenticated=false` | Unchanged | None |
+| Verified session | 200, `authenticated=true` | Unchanged | None |
+| Malformed or rejected session | 200, `authenticated=false` | Cleared | Anonymous |
+| Verification unavailable | 503, `ok=false`, no result | Unchanged | Anonymous failure |
+
+The portal offers Retry when the initial session check fails. A 503 during
+use leaves the session in place. Keeping the cookie does not extend its
+lifetime or authorize a request from cached information.
+
 ### Downstream HTTP MCP
 
 Enable `[mcp]` with a canonical public URL such as `https://broker.example.com/mcp`.
@@ -252,6 +279,10 @@ Audited gateway operations include `source.agentRequestIdGenerated` to
 distinguish caller-provided request IDs from broker-generated request IDs.
 Git HTTP gateway authentication uses Basic auth with the configured sentinel
 username and a broker `agent_invoke` token as the password.
+When a gateway cannot verify a Basic or Bearer Broker token, it returns
+503 with `X-Agent-Access-Reason-Code: identity_unavailable` and no
+`WWW-Authenticate` challenge. This also applies to a generated gateway's
+final identity check before sending upstream.
 The gateway listener is a distinct trusted-ingress surface and resolves
 `X-Agent-Access-Context` before Basic-token lookup or Git policy planning. Its
 edge proxy must be a [named trusted caller](trusted-callers.md): an asserted
@@ -4102,9 +4133,11 @@ These outcomes apply to the self-service and admin-management endpoints:
   policy routes also accept an ordinary `user_manage` token or browser session
   with current assigned scope. Explicitly enabled classless administration
   remains the separate configured recovery path described below.
-- **Managed store not configured**: DB-backed browser sessions, managed broker
-  tokens, and store-backed management operations fail with HTTP 503 and
-  `reasonCode = managed_store_unavailable`. Config status and reload are the
+- **Managed store not configured**. Store-backed management operations fail
+  with HTTP 503 and `reasonCode = managed_store_unavailable`. If the failure
+  occurs while verifying a token or cookie, see
+  [identity availability](#broker-token-and-browser-session-availability).
+  Config status and reload are the
   only admin routes that can be used without a managed store, and only by
   explicitly configured classless static TOML admin identities.
 

@@ -551,6 +551,20 @@ impl Fixture {
             .await
     }
 
+    fn session_request(
+        &self,
+        person: &Person,
+        request_id: &str,
+    ) -> impl std::future::Future<Output = axum::response::Response> + Send + 'static {
+        let app = self.app.clone();
+        let request = self
+            .request(Method::GET, "/v1/auth/session", request_id)
+            .header(COOKIE, &person.cookie)
+            .body(Body::empty())
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    }
+
     /// The services the person's browser session discovers.
     async fn discover_with_cookie(&self, request_id: &str) -> axum::response::Response {
         self.send(
@@ -1766,6 +1780,84 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn session_recheck_after_renewal_preserves_the_cookie_only_while_identity_is_unavailable() {
+    let f = fixture_configured(Duration::from_secs(30), |config| {
+        // The OIDC start and callback use two units, leaving one failed probe.
+        config.limits.auth_requests_per_source_per_minute = 3;
+    })
+    .await;
+    let conn = rusqlite::Connection::open(&f.store_path).unwrap();
+    let gate = gate();
+    f.clock.advance_seconds(61);
+    let id = "renewal-session-outage";
+    let waiting = while_redeeming(&f, &gate, f.session_request(&f.person, id)).await;
+    // Renewal can commit, but the original cookie can no longer be checked.
+    fail_token_lookup(&conn);
+    gate.add_permits(1);
+    let response = waiting.await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(SET_COOKIE));
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    let body = response_json(response).await;
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["reasonCode"], "identity_unavailable");
+    assert!(body.get("result").is_none());
+    f.state().membership_renewals.wait_idle().await;
+    assert_eq!(f.renewal_audit(id)["action"], RENEWED);
+    let records = require_audit_request(&f.audit_path, id, "broker", "auth.session");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["brokerRequestId"], body["brokerRequestId"]);
+    assert_eq!(records[0]["principal"], "anonymous");
+    assert_eq!(records[0]["decision"], "deny");
+    assert_eq!(records[0]["reasonCode"], "identity_unavailable");
+
+    // The failed recheck used the remaining source budget. A valid session
+    // needs no such budget once its store is back.
+    let limited = f
+        .session_request(&f.person, "renewal-session-limited")
+        .await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!limited.headers().contains_key(SET_COOKIE));
+    assert_eq!(response_json(limited).await["reasonCode"], "rate_limited");
+    restore_token_lookup(&conn);
+    let recovered = f
+        .session_request(&f.person, "renewal-session-recovery")
+        .await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let session = response_json(recovered).await;
+    assert_eq!(session["result"]["authenticated"], true);
+    assert_eq!(session["result"]["principal"], f.person.principal);
+
+    // A confirmed revocation during a later wait still clears the cookie.
+    f.state().shared_ingress.expire_rate_windows();
+    f.clock.advance_seconds(61);
+    f.expire(&f.person.method);
+    let waiting = while_redeeming(
+        &f,
+        &gate,
+        f.session_request(&f.person, "renewal-session-revoked"),
+    )
+    .await;
+    f.sql(
+        "UPDATE broker_tokens SET revoked_at = '2000-01-01T00:00:00Z', revoked_by = 'admin'
+           WHERE token_id IN (SELECT token_id FROM browser_sessions)",
+    );
+    gate.add_permits(1);
+    let revoked = waiting.await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(
+        revoked.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert_eq!(
+        response_json(revoked).await["result"]["authenticated"],
+        false
+    );
+}
+
 /// A sign-in or unlink during an in-flight renewal wins. A reload discards
 /// the renewal's outcome and cancels the old snapshot's unadmitted request.
 #[tokio::test]
@@ -2541,16 +2633,7 @@ async fn renewal_waits_hold_per_principal_capacity() {
         )));
     }
     // A browser session read of the same person takes the fourth slot.
-    let session_request = |person: &Person, request_id: &str| {
-        let app = f.app.clone();
-        let request = f
-            .request(Method::GET, "/v1/auth/session", request_id)
-            .header(COOKIE, &person.cookie)
-            .body(Body::empty())
-            .unwrap();
-        async move { app.oneshot(request).await.unwrap() }
-    };
-    let session_waiting = tokio::spawn(session_request(&f.person, "renewal-capacity-session"));
+    let session_waiting = tokio::spawn(f.session_request(&f.person, "renewal-capacity-session"));
     // Two MCP requests of the same person wait too, on their own intake
     // capacity.
     let mcp_request = |request_id: &str| {
@@ -2595,7 +2678,9 @@ async fn renewal_waits_hold_per_principal_capacity() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     let response = mcp_request("renewal-capacity-mcp-excess").await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    let response = session_request(&f.person, "renewal-capacity-session-excess").await;
+    let response = f
+        .session_request(&f.person, "renewal-capacity-session-excess")
+        .await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         response_json(response).await["reasonCode"],
@@ -2614,7 +2699,9 @@ async fn renewal_waits_hold_per_principal_capacity() {
             .await,
         "other person",
     );
-    let response = session_request(&other, "renewal-capacity-other-session").await;
+    let response = f
+        .session_request(&other, "renewal-capacity-other-session")
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let session = response_json(response).await;
     assert_eq!(session["result"]["authenticated"], true);

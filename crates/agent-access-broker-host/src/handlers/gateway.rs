@@ -90,7 +90,7 @@ impl GatewayDispatchIdentity {
         if &self.identity == expected && Arc::ptr_eq(&self.snapshot, &self.reloadable.current()) {
             Ok(())
         } else {
-            Err(gateway_identity_invalid(IdentityFailure::Invalid))
+            Err(gateway_identity_error(IdentityFailure::Invalid))
         }
     }
 }
@@ -921,7 +921,7 @@ async fn gateway_context(
                         {
                             Ok(result) if tokio::time::Instant::now() < deadline.at => result
                                 .unwrap_or_else(|_| {
-                                    Err(gateway_identity_invalid(IdentityFailure::Invalid))
+                                    Err(gateway_identity_error(IdentityFailure::Unavailable))
                                 }),
                             _ => Err(ProviderError::deny(
                                 ReasonCode::GatewayRequestBodyDenied,
@@ -929,14 +929,14 @@ async fn gateway_context(
                             )),
                         },
                         None => recheck.await.unwrap_or_else(|_| {
-                            Err(gateway_identity_invalid(IdentityFailure::Invalid))
+                            Err(gateway_identity_error(IdentityFailure::Unavailable))
                         }),
                     }
                     .and_then(|identity| {
                         if identity.principal == context.operation.identity.principal {
                             Ok(identity)
                         } else {
-                            Err(gateway_identity_invalid(IdentityFailure::Invalid))
+                            Err(gateway_identity_error(IdentityFailure::Invalid))
                         }
                     });
                     match result {
@@ -1071,7 +1071,7 @@ async fn gateway_preclass_auth_rate_response(
     Some(gateway_runtime_response(response))
 }
 
-/// A Git request's identity failure: the source's authentication budget is
+/// A gateway request's identity failure: the source's authentication budget is
 /// charged and the failure is audited anonymously. Keep rate admission evidence
 /// when a previously admitted identity failed its post-wait revalidation.
 async fn gateway_identity_failure(
@@ -1108,17 +1108,22 @@ async fn gateway_identity_failure(
         .await
 }
 
-fn gateway_identity_invalid(_: IdentityFailure) -> ProviderError {
-    ProviderError::deny(
-        ReasonCode::GatewayAuthInvalid,
-        "gateway identity is invalid",
-    )
+fn gateway_identity_error(failure: IdentityFailure) -> ProviderError {
+    gateway_auth_error(failure, "gateway identity is invalid")
 }
 
-/// The Git request's identity for membership renewal admission: a
-/// forwarded identity, or a Basic broker token. After a wait the forwarded
-/// identity revalidates its original proof and caller-security epoch, and
-/// the Basic token is resolved again.
+// Only a confirmed denial should cause a gateway authentication challenge.
+fn gateway_auth_error(failure: IdentityFailure, invalid_message: &'static str) -> ProviderError {
+    if failure == IdentityFailure::Unavailable {
+        ProviderError::error(failure.reason_code(), failure.message())
+    } else {
+        ProviderError::deny(ReasonCode::GatewayAuthInvalid, invalid_message)
+    }
+}
+
+/// After a membership renewal wait, revalidate the original proof and
+/// caller security epoch for a forwarded identity, or resolve the same
+/// Basic or Bearer Broker token again.
 async fn gateway_identity(
     state: &AppState,
     snapshot: &Arc<RuntimeSnapshot>,
@@ -1143,8 +1148,8 @@ async fn gateway_identity(
             runtime.resolve_forwarded_identity_with_proof(&forwarded)
         })
         .await
-        .unwrap_or(Err(IdentityFailure::Invalid))
-        .map_err(gateway_identity_invalid)?;
+        .unwrap_or(Err(IdentityFailure::Unavailable))
+        .map_err(gateway_identity_error)?;
         let pin = crate::mcp::IdentityPin {
             caller_security_epoch: admission
                 .caller_id()
@@ -1169,7 +1174,7 @@ async fn gateway_identity(
             let identity = dispatch_pin
                 .revalidate(dispatch_state.clone(), current.clone(), dispatch_headers)
                 .await
-                .map_err(gateway_identity_invalid)?;
+                .map_err(gateway_identity_error)?;
             Ok(GatewayDispatchIdentity {
                 identity,
                 snapshot: current,
@@ -1182,8 +1187,8 @@ async fn gateway_identity(
                 resolved.membership_renewal,
                 renewal_recheck,
             )
-            .map_err(gateway_identity_invalid),
-            Box::pin(async move { rate_recheck.await.map_err(gateway_identity_invalid) }),
+            .map_err(gateway_identity_error),
+            Box::pin(async move { rate_recheck.await.map_err(gateway_identity_error) }),
             Box::pin(dispatch_recheck),
         ));
     }
@@ -1202,10 +1207,8 @@ async fn gateway_identity(
                 Ok(resolved)
             })
             .await
-            .unwrap_or(Err(IdentityFailure::Invalid))
-            .map_err(|_| {
-                ProviderError::deny(ReasonCode::GatewayAuthInvalid, "gateway auth is invalid")
-            })
+            .unwrap_or(Err(IdentityFailure::Unavailable))
+            .map_err(|failure| gateway_auth_error(failure, "gateway auth is invalid"))
         }
     };
     let resolved = resolve(token.clone()).await?;
@@ -1234,7 +1237,7 @@ async fn gateway_identity(
         })
         .await
         .unwrap_or(Err(IdentityFailure::Unavailable))
-        .map_err(gateway_identity_invalid)?;
+        .map_err(gateway_identity_error)?;
         Ok(GatewayDispatchIdentity {
             identity,
             snapshot: current,

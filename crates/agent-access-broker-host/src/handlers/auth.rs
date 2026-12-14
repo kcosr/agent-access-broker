@@ -172,30 +172,31 @@ pub(crate) async fn auth_session(
         )
         .await;
     }
-    let pending =
-        match resolve_browser_cookie_identity_pending(snapshot.clone(), headers.clone()).await {
-            Ok(Some(pending)) => pending,
-            Ok(None) => {
-                // A browser opening the login page normally has no session
-                // cookie. Keep admission limits, but do not turn that ordinary
-                // read into audit traffic or make it depend on audit-writer
-                // availability.
-                if let Err(response) = check_auth_source_guard(&state, response_context).await {
-                    return *response;
-                }
-                return auth_response(
-                    StatusCode::OK,
-                    auth_success_envelope(
-                        &request_id,
-                        &broker_request_id,
-                        operation,
-                        None,
-                        unauthenticated_result(&snapshot),
-                    ),
-                );
+    let pending = match resolve_browser_cookie_identity_pending(snapshot.clone(), headers.clone())
+        .await
+    {
+        Ok(Some(pending)) => pending,
+        Ok(None) => {
+            // A browser opening the login page normally has no session
+            // cookie. Keep admission limits, but do not turn that ordinary
+            // read into audit traffic or make it depend on audit-writer
+            // availability.
+            if let Err(response) = check_auth_source_guard(&state, response_context).await {
+                return *response;
             }
-            Err(_) => return invalid_session_response(&state, response_context).await,
-        };
+            return auth_response(
+                StatusCode::OK,
+                auth_success_envelope(
+                    &request_id,
+                    &broker_request_id,
+                    operation,
+                    None,
+                    unauthenticated_result(&snapshot),
+                ),
+            );
+        }
+        Err(failure) => return session_failure_response(&state, response_context, failure).await,
+    };
     // A membership renewal wait holds the principal's own capacity. A session
     // read spends no password-login budget.
     let _principal_permit = match acquire_auth_principal_concurrency(
@@ -223,16 +224,29 @@ pub(crate) async fn auth_session(
             )
             .await
         }
-        Err(_) => invalid_session_response(&state, response_context).await,
+        Err(failure) => session_failure_response(&state, response_context, failure).await,
     }
 }
 
-/// The session read's answer for a cookie that resolves to no session, before
-/// or after a membership renewal wait: unauthenticated, audited, and clearing
-/// the cookie.
-async fn invalid_session_response(state: &AppState, context: AuthResponseContext<'_>) -> Response {
+/// Apply the same source limit and audit requirements before and after a
+/// renewal wait. Only clear the cookie when verification established a denial.
+async fn session_failure_response(
+    state: &AppState,
+    context: AuthResponseContext<'_>,
+    failure: IdentityFailure,
+) -> Response {
     if let Err(response) = check_auth_source_guard(state, context).await {
         return *response;
+    }
+    if failure == IdentityFailure::Unavailable {
+        return auth_error_response(
+            context,
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            failure.reason_code(),
+            failure.message(),
+        )
+        .await;
     }
     let envelope = auth_success_envelope(
         context.request_id,
@@ -1158,7 +1172,7 @@ pub(crate) async fn resolve_browser_cookie_identity_without_renewal(
         .await
         .map_err(|error| match error {
             BrowserCookieResolutionError::Identity(error) => error,
-            BrowserCookieResolutionError::Store(_) => IdentityFailure::Invalid,
+            BrowserCookieResolutionError::Store(_) => IdentityFailure::Unavailable,
         })
 }
 

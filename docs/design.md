@@ -1280,9 +1280,14 @@ kinds.
 - `required` / `optional` — iterate the configured sources in config order; the
   first source that returns `Resolved` wins.
 
-When a source header was present but no source resolved, the result is `Invalid`
-(401, `identity_invalid`). When no header was present at all, `optional` falls
-back to anonymous and `required` returns `Required` (401, `identity_required`).
+Only `NoMatch` continues the search for a presented token. A source that
+rejects a credential stops the search with its denial reason. If the managed
+store [cannot verify a Broker token](http-api.md#broker-token-and-browser-session-availability),
+the search stops with `Unavailable` (503, `identity_unavailable`).
+
+If no source matches a presented token, the result is `Invalid` (401,
+`identity_invalid`). When no header was present at all, `optional` falls back
+to anonymous and `required` returns `Required` (401, `identity_required`).
 
 **The anonymous principal** is `{ principal: "anonymous", principal_subject:
 None, groups: ["anonymous"], authenticated: false, source: None }`. It never
