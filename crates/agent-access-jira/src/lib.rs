@@ -3143,7 +3143,7 @@ impl JiraProvider {
                 Err(JiraBackendError::Credential(error) | JiraBackendError::Unroutable(error))
                     if successes.is_empty() =>
                 {
-                    return Err(error);
+                    return Err(agent_access_atlassian::first_write_access_failure(error));
                 }
                 Err(error) => {
                     if let JiraBackendError::RateLimited(retry_after) = &error {
@@ -6150,6 +6150,9 @@ impl JiraWrite {
     /// - a rejection, or a failure before anything was sent: no receipt.
     fn failed(&self, error: JiraBackendError) -> ProviderError {
         match error {
+            JiraBackendError::Credential(error) => {
+                agent_access_atlassian::first_write_access_failure(error)
+            }
             JiraBackendError::NotSent { .. } => {
                 jira_backend_error(error).with_mutation_receipt(MutationReceipt::not_applied())
             }
@@ -6175,7 +6178,6 @@ impl JiraWrite {
             | JiraBackendError::Timeout
             | JiraBackendError::ResponseTooLarge
             | JiraBackendError::Protocol(_)
-            | JiraBackendError::Credential(_)
             | JiraBackendError::Unroutable(_) => jira_backend_error(error),
         }
     }

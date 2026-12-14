@@ -15,7 +15,9 @@ use super::{
 };
 use crate::postgresql::driver::Driver;
 
-const ACTIVATION: Duration = Duration::from_secs(60);
+// Allow provisioning-size startup reconciliation to span several leases.
+// This is the integrity transaction ceiling, separate from readiness age.
+const ACTIVATION: Duration = Duration::from_secs(600);
 const RETRY_INITIAL: Duration = Duration::from_millis(100);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
@@ -52,6 +54,7 @@ pub trait Lifecycle: Send + Sync {
 enum End {
     Stop,
     Handoff,
+    Rebuild,
     Displaced,
     LocalFailure,
 }
@@ -59,6 +62,17 @@ enum End {
 pub struct Supervisor {
     control: Control,
     drain_budget: Duration,
+}
+
+// Cancelling the supervisor (including the absolute service-stop deadline)
+// cannot leave a capability alive on a detached owner or response body.
+// Never issue a database surrender from this path.
+struct RetireOnDrop(Arc<Term>);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
 }
 
 impl Supervisor {
@@ -117,6 +131,7 @@ impl Supervisor {
                 }
                 Ok(Some(term)) => {
                     retry = RETRY_INITIAL;
+                    let _retirement = RetireOnDrop(term.clone());
                     let end = self.own(host, term.clone()).await;
                     self.retire(host, term, end).await?;
                     if let Some(route) = &self.control.route {
@@ -170,7 +185,8 @@ impl Supervisor {
                     false
                 }
                 Phase::Suspended | Phase::Reconfirming => true,
-                Phase::Draining => return End::LocalFailure,
+                Phase::Draining | Phase::UnconfirmedDrain => return End::LocalFailure,
+                Phase::Discarding => return End::Rebuild,
                 Phase::Retired => return End::Displaced,
                 Phase::Activating => return End::LocalFailure,
             };
@@ -178,6 +194,7 @@ impl Supervisor {
                 return End::Stop;
             }
 
+            let admission = term.admission_generation();
             match self.control.renew(&term, reconnect, false).await {
                 Ok(()) => {
                     retry = RETRY_INITIAL;
@@ -191,6 +208,15 @@ impl Supervisor {
                     tracing::info!(event = "broker_ownership_confirmed",
                         node = %self.control.node_id, generation = term.id().generation,
                         revision = term.local().configuration_revision, owners = term.outstanding());
+                }
+                // A concurrent reload invalidates a pre-reload callback.
+                // Keep the old cutoff and immediately retry under the new
+                // generation. Never infer this from a transport error.
+                Err(OwnershipError::Closed)
+                    if term.admission_generation() != admission
+                        && matches!(term.phase(), Phase::Reloading | Phase::Serving) =>
+                {
+                    continue;
                 }
                 Err(error) if lost(&error) => {
                     term.retire();
@@ -216,6 +242,8 @@ impl Supervisor {
             generation = term.id().generation);
         if self.control.stop.is_cancelled() {
             End::Stop
+        } else if term.phase() == Phase::Discarding {
+            End::Rebuild
         } else if lost(&error) {
             term.retire();
             End::Displaced
@@ -242,7 +270,17 @@ impl Supervisor {
         // Admission may have changed during an expensive startup. A final
         // ordered check must reject a still-pending approval.
         if !recover {
-            term.complete_pending(&self.control.driver, &permit).await?;
+            loop {
+                let result = term.complete_pending(&self.control.driver, &permit).await;
+                if !super::control::busy(&result)
+                    || !permit.can_commit()
+                    || Instant::now() + Duration::from_secs(3) >= term.cutoff()
+                {
+                    result?;
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
         }
         self.control.renew(term, false, false).await?;
         if !permit.can_commit() {
@@ -286,9 +324,26 @@ impl Supervisor {
             term.drained().await;
             Ok(())
         };
-        let result = timeout(self.drain_budget, self.maintain(&term, drain, false)).await;
+        // Leave time to close streams, finish their terminal audits and join
+        // the owners. A timed-out or incomplete join still forbids release.
+        let reserve = (self.drain_budget / 2).min(Duration::from_secs(2));
+        let grace = self.drain_budget - reserve;
+        let bounded = async {
+            tokio::pin!(drain);
+            tokio::select! {
+                result = &mut drain => result,
+                _ = sleep(grace) => {
+                    term.interrupt_draining_transfers();
+                    drain.await
+                }
+            }
+        };
+        let result = timeout(self.drain_budget, self.maintain(&term, bounded, false)).await;
         let clean = matches!(result, Ok(Ok(())));
-        let release = clean && term.phase() == Phase::Draining;
+        // After a poisoned runtime has been discarded, the exclusive
+        // release guard orders us after any orphaned managed transaction.
+        // Any replacement must win a new term and reconstruct from storage.
+        let release = clean && matches!(term.phase(), Phase::Draining | Phase::Discarding);
         term.retire();
         if !clean {
             tracing::error!(

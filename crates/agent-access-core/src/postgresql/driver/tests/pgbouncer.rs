@@ -1,7 +1,10 @@
 //! Optional real transaction-pool test. Point AGENT_ACCESS_TEST_PGBOUNCER_BIN
 //! at a PgBouncer executable. No preexisting server or INI file is used.
 
-use super::{Class, Database, Driver, Transaction, committed, fixture, insert};
+use super::{Class, Driver, Transaction, committed, fixture, insert};
+use crate::postgresql::{
+    config::PostgresqlConfig, ownership::OwnershipError, test_support::ManagedFixture,
+};
 use std::{
     env, fs,
     net::{Ipv4Addr, TcpListener},
@@ -19,8 +22,8 @@ impl Drop for Pooler {
     }
 }
 
-fn start(db: &Database) -> (Pooler, Driver) {
-    let mut config = db.config().clone();
+fn start(settings: &PostgresqlConfig) -> (Pooler, Driver) {
+    let mut config = settings.clone();
     let root = config.ca_file.as_ref().unwrap().parent().unwrap();
     let password = fs::read_to_string(config.password_file.as_ref().unwrap()).unwrap();
     let auth = root.join("pooler.users");
@@ -82,11 +85,8 @@ async fn pid(tx: &Transaction) -> i32 {
         .get(0)
 }
 
-#[tokio::test]
-#[ignore = "requires a local PgBouncer executable"]
-async fn switches_postgresql_backends_on_the_same_connection() {
-    let (db, observer) = fixture().await;
-    let (mut pooler, driver) = start(&db);
+async fn ready(config: &PostgresqlConfig) -> (Pooler, Driver) {
+    let (mut pooler, driver) = start(config);
     timeout(Duration::from_secs(10), async {
         loop {
             assert!(
@@ -101,6 +101,14 @@ async fn switches_postgresql_backends_on_the_same_connection() {
     })
     .await
     .expect("transaction pool did not become available");
+    (pooler, driver)
+}
+
+#[tokio::test]
+#[ignore = "requires a local PgBouncer executable"]
+async fn switches_postgresql_backends_on_the_same_connection() {
+    let (db, observer) = fixture().await;
+    let (_pooler, driver) = ready(db.config()).await;
     let writer = driver.begin(Class::Exclusive).await.unwrap();
     let backend = pid(&writer).await;
     insert(&writer, 1).await;
@@ -120,4 +128,38 @@ async fn switches_postgresql_backends_on_the_same_connection() {
     assert_eq!(super::count(&pinned).await, 1);
     pinned.commit().await.unwrap();
     assert_eq!(committed(&observer).await, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires a local PgBouncer executable"]
+async fn dispatch_observes_the_next_committed_term_across_a_backend_swap() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let observer = store.pg_client().await;
+    let permit = store.term().admit().unwrap();
+    let config = fixture.config();
+    let (_pooler, driver) = ready(&config).await;
+    permit.authorize_dispatch(&driver).await.unwrap();
+    let first = driver.begin(Class::Read).await.unwrap();
+    let backend = pid(&first).await;
+    first.rollback().await.unwrap();
+    let pinned = driver.begin(Class::Integrity).await.unwrap();
+    assert_eq!(pid(&pinned).await, backend);
+    // The authorized check must finish and release the second backend.
+    // Reconnecting would be impossible with this password source gone.
+    fs::remove_file(config.password_file.unwrap()).unwrap();
+    permit.authorize_dispatch(&driver).await.unwrap();
+    let next = driver.begin(Class::Read).await.unwrap();
+    assert_ne!(pid(&next).await, backend);
+    next.rollback().await.unwrap();
+    pinned.rollback().await.unwrap();
+    observer
+        .batch_execute("UPDATE main.broker_ownership SET generation=generation+1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        permit.authorize_dispatch(&driver).await,
+        Err(OwnershipError::Replaced)
+    ));
+    assert_eq!(driver.pools.size(Class::Read), 1);
 }

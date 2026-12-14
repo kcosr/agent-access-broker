@@ -6,7 +6,7 @@ use agent_access_core::{ManagedStore, OidcProviderStateReconcileRequest};
 const TENANT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
 const ENROLLMENT: &str = "/v1/admin/principals/alice/login-methods/oidc/microsoft/enrollment";
 
-fn paused_provider(store: &ManagedStore) {
+async fn paused_provider(store: &ManagedStore) {
     store
         .reconcile_oidc_provider_state(OidcProviderStateReconcileRequest {
             tenant_id: TENANT.into(),
@@ -18,6 +18,7 @@ fn paused_provider(store: &ManagedStore) {
             invalidate_existing_evidence: false,
             actor: "test".into(),
         })
+        .await
         .unwrap();
 }
 
@@ -31,9 +32,10 @@ fn store(fixture: &AuditFixture) -> ManagedStore {
         .clone()
 }
 
-fn principal_ids(store: &ManagedStore) -> Vec<String> {
+async fn principal_ids(store: &ManagedStore) -> Vec<String> {
     store
         .list_principals()
+        .await
         .unwrap()
         .into_iter()
         .map(|principal| principal.principal_id)
@@ -54,7 +56,7 @@ async fn microsoft_enrollment_crud_paused_provider_versions_and_safe_audit() {
     for backend in [Backend::Sqlite, Backend::Jsonl] {
         let fixture = audit_fixture(backend).await;
         let store = store(&fixture);
-        paused_provider(&store);
+        paused_provider(&store).await;
         let (status, config) = fixture
             .request(
                 Method::GET,
@@ -129,12 +131,13 @@ async fn microsoft_enrollment_crud_paused_provider_versions_and_safe_audit() {
         assert_eq!(
             store
                 .microsoft_enrollment("alice")
+                .await
                 .unwrap()
                 .unwrap()
                 .match_email,
             "ada@example.test"
         );
-        let before = principal_ids(&store);
+        let before = principal_ids(&store).await;
         let (status, conflict) = fixture
             .request(
                 Method::POST,
@@ -146,7 +149,7 @@ async fn microsoft_enrollment_crud_paused_provider_versions_and_safe_audit() {
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
         assert_eq!(
-            principal_ids(&store),
+            principal_ids(&store).await,
             before,
             "creation rolls back with reservation conflict"
         );
@@ -201,9 +204,9 @@ async fn microsoft_enrollment_crud_paused_provider_versions_and_safe_audit() {
             .await;
         assert_eq!(status, StatusCode::OK, "{cancelled}");
         assert_eq!(cancelled["result"], json!({"cancelled":true}));
-        assert!(store.microsoft_enrollment("alice").unwrap().is_none());
+        assert!(store.microsoft_enrollment("alice").await.unwrap().is_none());
         assert_eq!(
-            store.principal("alice").unwrap().email.as_deref(),
+            store.principal("alice").await.unwrap().email.as_deref(),
             Some("profile@example.test")
         );
         let events = fixture.records();
@@ -233,7 +236,7 @@ async fn microsoft_enrollment_crud_paused_provider_versions_and_safe_audit() {
 async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    let before = principal_ids(&store);
+    let before = principal_ids(&store).await;
     let body =
         r#"{"email":"profile@example.test","microsoftEnrollment":{"email":"ada@example.test"}}"#;
     let (status, unavailable) = fixture
@@ -246,8 +249,8 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
         )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{unavailable}");
-    assert_eq!(principal_ids(&store), before);
-    paused_provider(&store);
+    assert_eq!(principal_ids(&store).await, before);
+    paused_provider(&store).await;
     let (status, created) = fixture
         .request(
             Method::POST,
@@ -265,12 +268,18 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
         "ada@example.test"
     );
     assert_eq!(created["result"]["kind"], "user");
-    let mut expected = json!(store.principal(principal_id).unwrap());
+    let mut expected = json!(store.principal(principal_id).await.unwrap());
     expected["microsoftBlockedAt"] = Value::Null;
     assert_eq!(created["result"], expected);
-    assert!(store.list_login_methods(principal_id).unwrap().is_empty());
-    assert!(store.identity_access(principal_id).is_ok());
-    assert!(store.identity_token_metadata(principal_id).is_ok());
+    assert!(
+        store
+            .list_login_methods(principal_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.identity_access(principal_id).await.is_ok());
+    assert!(store.identity_token_metadata(principal_id).await.is_ok());
     let audit: Vec<_> = fixture
         .records()
         .into_iter()
@@ -308,7 +317,7 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
         .await;
     assert_eq!(status, StatusCode::OK, "{another}");
     assert_ne!(generated_principal_id(&another), principal_id);
-    let before_invalid = principal_ids(&store);
+    let before_invalid = principal_ids(&store).await;
     for (kind, email) in [
         ("user", "bad"),
         ("system", "system@example.test"),
@@ -326,7 +335,7 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
         assert_eq!(result["reasonCode"], "input_invalid");
-        assert_eq!(principal_ids(&store), before_invalid);
+        assert_eq!(principal_ids(&store).await, before_invalid);
     }
 }
 
@@ -334,8 +343,8 @@ async fn microsoft_enrollment_creation_is_atomic_and_requires_provider() {
 async fn principal_creation_requires_explicit_id_only_without_microsoft_enrollment() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    paused_provider(&store);
-    let before = principal_ids(&store);
+    paused_provider(&store).await;
+    let before = principal_ids(&store).await;
     for (index, body) in [
         json!({"principalId":"chosen-id","microsoftEnrollment":{"email":"ada@example.test"}}),
         json!({"principalId":"","microsoftEnrollment":{"email":"ada@example.test"}}),
@@ -361,7 +370,7 @@ async fn principal_creation_requires_explicit_id_only_without_microsoft_enrollme
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
         assert_eq!(result["reasonCode"], "input_invalid");
-        assert_eq!(principal_ids(&store), before);
+        assert_eq!(principal_ids(&store).await, before);
         let audit: Vec<_> = fixture
             .records()
             .into_iter()
@@ -408,7 +417,7 @@ async fn principal_creation_requires_explicit_id_only_without_microsoft_enrollme
             .await;
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result["result"]["principalId"], id);
-        assert!(store.microsoft_enrollment(id).unwrap().is_none());
+        assert!(store.microsoft_enrollment(id).await.unwrap().is_none());
     }
 }
 
@@ -416,7 +425,7 @@ async fn principal_creation_requires_explicit_id_only_without_microsoft_enrollme
 async fn microsoft_principal_creation_requires_administrator_authority() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    paused_provider(&store);
+    paused_provider(&store).await;
     store
         .patch_principal_access(
             agent_access_core::PrincipalAccessPatchRequest {
@@ -428,8 +437,9 @@ async fn microsoft_principal_creation_requires_administrator_authority() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
-    let before = principal_ids(&store);
+    let before = principal_ids(&store).await;
     for token in [
         &fixture.alice,
         &fixture.alice_agent,
@@ -446,7 +456,7 @@ async fn microsoft_principal_creation_requires_administrator_authority() {
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
-        assert_eq!(principal_ids(&store), before);
+        assert_eq!(principal_ids(&store).await, before);
     }
 }
 
@@ -455,8 +465,8 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
     let fixture = browser_rate_fixture(test_limits()).await;
     let snapshot = fixture.state.current();
     let store = snapshot.runtime.managed_store().unwrap();
-    paused_provider(store);
-    let before = principal_ids(store);
+    paused_provider(store).await;
+    let before = principal_ids(store).await;
     for role in [
         agent_access_core::PrincipalRole::User,
         agent_access_core::PrincipalRole::Auditor,
@@ -473,6 +483,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         let response = fixture
             .browser_request(
@@ -486,7 +497,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
             response_json(response).await["reasonCode"],
             "management_denied"
         );
-        assert_eq!(principal_ids(store), before);
+        assert_eq!(principal_ids(store).await, before);
     }
     store
         .patch_principal_access(
@@ -499,6 +510,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let inspected = authed_json_request(
         fixture.app.clone(),
@@ -512,7 +524,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
     .await;
     assert_eq!(inspected.status(), StatusCode::OK);
     assert_eq!(response_json(inspected).await["result"], Value::Null);
-    let before = principal_ids(store);
+    let before = principal_ids(store).await;
     let response = authed_json_request(
         fixture.app.clone(),
         Method::POST,
@@ -525,7 +537,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response_json(response).await["reasonCode"], "csrf_invalid");
-    assert_eq!(principal_ids(store), before);
+    assert_eq!(principal_ids(store).await, before);
     let response = fixture
         .browser_request(
             Method::POST,
@@ -538,6 +550,7 @@ async fn microsoft_enrollment_admin_cookie_mutations_require_csrf() {
     assert!(
         store
             .microsoft_enrollment(generated_principal_id(&created))
+            .await
             .unwrap()
             .is_some()
     );
@@ -594,8 +607,8 @@ async fn microsoft_principal_creation_keeps_audit_failure_contract() {
     for phase in ["preflight", "success"] {
         let fixture = audit_fixture(Backend::Sqlite).await;
         let store = store(&fixture);
-        paused_provider(&store);
-        let before = principal_ids(&store);
+        paused_provider(&store).await;
+        let before = principal_ids(&store).await;
         let db = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
         db.execute_batch(&format!("CREATE TRIGGER fail_ms_create_audit BEFORE INSERT ON audit_events WHEN NEW.phase = '{phase}' AND NEW.action = 'admin.principals.create' BEGIN SELECT RAISE(ABORT, 'injected-failure'); END;")).unwrap();
         let (status, result) = fixture
@@ -609,14 +622,20 @@ async fn microsoft_principal_creation_keeps_audit_failure_contract() {
             .await;
         if phase == "preflight" {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
-            assert_eq!(principal_ids(&store), before);
+            assert_eq!(principal_ids(&store).await, before);
         } else {
             assert_eq!(status, StatusCode::OK, "{result}");
             let principal_id = generated_principal_id(&result);
-            assert_eq!(principal_ids(&store).len(), before.len() + 1);
+            assert_eq!(principal_ids(&store).await.len(), before.len() + 1);
             assert_eq!(
-                serde_json::to_value(store.microsoft_enrollment(principal_id).unwrap().unwrap())
-                    .unwrap(),
+                serde_json::to_value(
+                    store
+                        .microsoft_enrollment(principal_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
                 result["result"]["microsoftEnrollment"]
             );
             let audit: Vec<_> = fixture
@@ -642,7 +661,7 @@ async fn microsoft_enrollment_preflight_failure_prevents_mutation_completion_fai
     for phase in ["preflight", "success"] {
         let fixture = audit_fixture(Backend::Sqlite).await;
         let store = store(&fixture);
-        paused_provider(&store);
+        paused_provider(&store).await;
         let db = rusqlite::Connection::open(fixture.audit_path.as_ref().unwrap()).unwrap();
         db.execute_batch(&format!("CREATE TRIGGER fail_ms_enrollment_audit BEFORE INSERT ON audit_events WHEN NEW.phase = '{phase}' AND NEW.action = 'admin.principals.login_methods.oidc.microsoft.enrollment.create' BEGIN SELECT RAISE(ABORT, 'injected-failure'); END;")).unwrap();
         let (status, result) = fixture
@@ -664,7 +683,7 @@ async fn microsoft_enrollment_preflight_failure_prevents_mutation_completion_fai
             "{result}"
         );
         assert_eq!(
-            store.microsoft_enrollment("alice").unwrap().is_some(),
+            store.microsoft_enrollment("alice").await.unwrap().is_some(),
             phase == "success"
         );
     }
@@ -712,10 +731,10 @@ async fn microsoft_enrollment_mutation_owner_audits_captured_commit_after_discon
     use crate::handlers::management::microsoft_enrollments::committed_mutation;
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    paused_provider(&store);
+    paused_provider(&store).await;
     let context = admitted_create_context(&fixture, "ms-disconnected").await;
     let (committed_tx, committed_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(committed_mutation(
         crate::state::AppState {
             reloadable: fixture.state.clone(),
@@ -724,18 +743,25 @@ async fn microsoft_enrollment_mutation_owner_audits_captured_commit_after_discon
         "admin.principals.login_methods.oidc.microsoft.enrollment.create",
         Some(json!({"principal":"alice","provider":"microsoft"})),
         false,
-        move |runtime| {
+        move |runtime| async move {
             let store = runtime.managed_store().unwrap();
-            let result = store.create_microsoft_enrollment(
-                agent_access_core::MicrosoftEnrollmentCreateRequest {
+            let result = store
+                .create_microsoft_enrollment(agent_access_core::MicrosoftEnrollmentCreateRequest {
                     principal_id: "alice".into(),
                     email: "ada@example.test".into(),
-                    provider_generation: store.oidc_provider_state()?.unwrap().config_generation,
+                    provider_generation: store
+                        .oidc_provider_state()
+                        .await?
+                        .unwrap()
+                        .config_generation,
                     actor: "admin".into(),
-                },
-            )?;
+                })
+                .await?;
             committed_tx.send(result.clone()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), release_rx)
+                .await
+                .unwrap()
+                .unwrap();
             Ok(result)
         },
     ));
@@ -751,11 +777,13 @@ async fn microsoft_enrollment_mutation_owner_audits_captured_commit_after_discon
             email: "replacement@example.test".into(),
             provider_generation: store
                 .oidc_provider_state()
+                .await
                 .unwrap()
                 .unwrap()
                 .config_generation,
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     release_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -790,6 +818,7 @@ async fn microsoft_enrollment_mutation_owner_audits_captured_commit_after_discon
     assert_eq!(
         store
             .microsoft_enrollment("alice")
+            .await
             .unwrap()
             .unwrap()
             .revision,
@@ -801,7 +830,7 @@ async fn microsoft_enrollment_mutation_owner_audits_captured_commit_after_discon
 async fn microsoft_enrollment_mutation_rejects_superseded_snapshot_before_write() {
     use crate::handlers::management::microsoft_enrollments::committed_mutation;
     let fixture = audit_fixture(Backend::Sqlite).await;
-    paused_provider(&store(&fixture));
+    paused_provider(&store(&fixture)).await;
     let context = admitted_create_context(&fixture, "ms-stale-snapshot").await;
     let old = fixture.state.current();
     fixture
@@ -819,13 +848,14 @@ async fn microsoft_enrollment_mutation_rejects_superseded_snapshot_before_write(
         "admin.principals.login_methods.oidc.microsoft.enrollment.create",
         Some(json!({"principal":"alice","provider":"microsoft"})),
         false,
-        |_| panic!("stale snapshot must be refused before mutation"),
+        |_| async move { panic!("stale snapshot must be refused before mutation") },
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert!(
         store(&fixture)
             .microsoft_enrollment("alice")
+            .await
             .unwrap()
             .is_none()
     );
@@ -835,7 +865,7 @@ async fn microsoft_enrollment_mutation_rejects_superseded_snapshot_before_write(
 async fn microsoft_enrollment_cancellation_requires_query_fences_without_body_fallback() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    paused_provider(&store);
+    paused_provider(&store).await;
     let (_, created) = fixture
         .request(
             Method::POST,
@@ -868,7 +898,7 @@ async fn microsoft_enrollment_cancellation_requires_query_fences_without_body_fa
         assert_eq!(result["requestId"], request_id);
         assert!(result["brokerRequestId"].as_str().is_some_and(|id| !id.is_empty()));
         assert_eq!(result["operation"], "admin.principals.login_methods.oidc.microsoft.enrollment.cancel");
-        assert!(store.microsoft_enrollment("alice").unwrap().is_some());
+        assert!(store.microsoft_enrollment("alice").await.unwrap().is_some());
         let audit: Vec<_> = fixture.records().into_iter().filter(|record| record["agentRequestId"] == request_id).collect();
         assert_eq!(audit.len(), 2, "{audit:?}");
         assert_eq!(audit[0]["providerAudit"]["management"]["phase"], "preflight");
@@ -899,7 +929,7 @@ async fn microsoft_enrollment_cancellation_requires_query_fences_without_body_fa
     let result = response_json(response).await;
     assert_eq!(result["requestId"], "ms-query-unauthenticated");
     assert_ne!(result["reasonCode"], "input_invalid");
-    assert!(store.microsoft_enrollment("alice").unwrap().is_some());
+    assert!(store.microsoft_enrollment("alice").await.unwrap().is_some());
     let (status, result) = fixture
         .request(
             Method::DELETE,
@@ -910,34 +940,21 @@ async fn microsoft_enrollment_cancellation_requires_query_fences_without_body_fa
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(store.microsoft_enrollment("alice").unwrap().is_none());
+    assert!(store.microsoft_enrollment("alice").await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn config_status_retains_snapshot_when_enrollment_provider_metadata_cannot_be_read() {
     let fixture = audit_fixture(Backend::Sqlite).await;
     let store = store(&fixture);
-    paused_provider(&store);
+    paused_provider(&store).await;
     let snapshot = fixture.state.current();
-    let connection = rusqlite::Connection::open(
-        &snapshot
-            .runtime
-            .config()
-            .managed_store
-            .as_ref()
-            .unwrap()
-            .path,
-    )
-    .unwrap();
+    let connection = store.pg_client().await;
     // Corrupt only a field used by the optional metadata read; identity/group
     // admission still uses the intact provider columns.
-    connection
-        .execute(
-            "UPDATE oidc_provider_state SET config_fingerprint = X'00'",
-            [],
-        )
+    connection.batch_execute("ALTER TABLE main.oidc_provider_state RENAME COLUMN config_fingerprint TO unavailable_fingerprint").await
         .unwrap();
-    assert!(store.oidc_provider_state().is_err());
+    assert!(store.oidc_provider_state().await.is_err());
     let (status, result) = fixture
         .request(
             Method::GET,
@@ -955,10 +972,6 @@ async fn config_status_retains_snapshot_when_enrollment_provider_metadata_cannot
         result["result"]["microsoftEnrollment"],
         json!({"available":false,"tenantId":null})
     );
-    connection
-        .execute(
-            "UPDATE oidc_provider_state SET config_fingerprint = 'enrollment-test'",
-            [],
-        )
+    connection.batch_execute("ALTER TABLE main.oidc_provider_state RENAME COLUMN unavailable_fingerprint TO config_fingerprint").await
         .unwrap();
 }

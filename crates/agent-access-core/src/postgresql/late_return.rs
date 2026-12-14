@@ -75,6 +75,18 @@ impl Identity {
 pub(crate) struct Permit {
     pub(crate) identity: Identity,
     capability: Zeroizing<[u8; 32]>,
+    /// Bound local retries even when PostgreSQL is unreachable. Only the
+    /// PostgreSQL clock, sampled under the permit lock, can accept a result.
+    retry_until: tokio::time::Instant,
+}
+
+/// A lock collision can be retried. A missing, spent, expired or mismatched
+/// permit is a definitive refusal, never evidence of installation or rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DepositStatus {
+    Accepted,
+    Busy,
+    Refused,
 }
 
 /// This can be handed to a bounded finalizer with no active term.
@@ -82,6 +94,13 @@ pub(crate) struct Deposit {
     identity: Identity,
     capability: Zeroizing<[u8; 32]>,
     envelope: Envelope,
+    pub(crate) retry_until: tokio::time::Instant,
+}
+
+impl Deposit {
+    pub(crate) fn attempt_id(&self) -> Uuid {
+        self.identity.attempt_id
+    }
 }
 
 struct Envelope {
@@ -98,7 +117,14 @@ pub(crate) struct Locked<'a> {
     pub(crate) identity: Identity,
     pub(crate) now: DateTime<Utc>,
     pub(crate) deposit_expired: bool,
+    receipt_valid: bool,
     envelope: Option<Envelope>,
+}
+
+impl Locked<'_> {
+    pub(crate) fn has_result(&self) -> bool {
+        self.envelope.is_some()
+    }
 }
 
 #[cfg(test)]

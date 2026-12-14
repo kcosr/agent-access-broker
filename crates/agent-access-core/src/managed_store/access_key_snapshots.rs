@@ -1,6 +1,8 @@
-//! A cut pins one WAL read view. Only the sequence write and initial SELECT share
-//! the store's ordering gate; enumeration never locks the point-lookup connection.
+//! Reserve the export reader before taking writer serialization. Pin its
+//! PostgreSQL snapshot only while the writer guard is held. Point lookups
+//! never wait for the export scan.
 use super::*;
+use std::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolutionStamp {
@@ -8,19 +10,21 @@ pub struct ResolutionStamp {
     pub generation: u64,
 }
 
-pub(super) fn read_stamp(conn: &Connection) -> Result<ResolutionStamp, ManagedStoreError> {
-    let stamp = conn
-        .query_row(
-            "SELECT stream_id, generation FROM access_key_snapshot_sequence WHERE singleton = 1",
-            [],
-            |row| {
-                Ok(ResolutionStamp {
-                    stream_id: row.get(0)?,
-                    generation: u64::from_be_bytes(row.get(1)?),
-                })
-            },
+pub(super) async fn read_stamp(conn: &Session) -> Result<ResolutionStamp, ManagedStoreError> {
+    let (stream_id, generation): (String, Vec<u8>) = conn
+        .fetch_one(
+            "SELECT stream_id,generation FROM main.access_key_snapshot_sequence WHERE singleton=1",
+            &[],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(sql_unavailable)?;
+        .await?;
+    let bytes = generation.try_into().map_err(|_| {
+        ManagedStoreError::SchemaInvalid("invalid access key resolution generation".into())
+    })?;
+    let stamp = ResolutionStamp {
+        stream_id,
+        generation: u64::from_be_bytes(bytes),
+    };
     if stamp.stream_id.len() != 32
         || !stamp
             .stream_id
@@ -35,9 +39,9 @@ pub(super) fn read_stamp(conn: &Connection) -> Result<ResolutionStamp, ManagedSt
 }
 
 /// A dedicated read-only connection with a transaction already pinned to this cut.
-/// Closing the connection (including on error) releases its WAL read mark.
+/// Cancellation discards the reader and its original term permit.
 pub struct AccessKeySnapshotCut {
-    reader: Connection,
+    reader: Session,
     microsoft_directory: bool,
     policy: Arc<AccountUsernamePolicy>,
     types: AccessKeyTypes,
@@ -66,72 +70,114 @@ pub enum AccessKeySnapshotError {
 }
 
 impl ManagedStore {
-    pub(crate) fn resolve_access_key_ordered(
+    pub(crate) async fn resolve_access_key_ordered(
         &self,
         hasher: &BrokerTokenHasher,
         types: &AccessKeyTypes,
-        registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
+        registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
         raw_token: &str,
     ) -> Result<(ResolutionStamp, AccessKeyResolution), ManagedStoreError> {
-        let gate = self.resolution_cuts.read().unwrap();
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let stamp = read_stamp(&tx)?;
-        let now = Utc::now();
-        drop(gate);
-        let (answer, last_used) = resolve_key_in_view(
-            self.microsoft_directory,
-            &tx,
-            &policy,
-            hasher,
-            types,
-            registration,
-            raw_token,
-            now,
-        )?;
-        tx.commit().map_err(sql_unavailable)?;
-        record_key_use(&conn, &answer, last_used, now);
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let stamp = read_stamp(&tx).await?;
+            let now = Utc::now();
+            let (answer, last_used) = resolve_key_in_view(
+                self.microsoft_directory,
+                &tx,
+                &policy,
+                hasher,
+                types,
+                registration,
+                raw_token,
+                now,
+            )
+            .await?;
+            Ok((stamp, answer, last_used, now))
+        }
+        .await;
+        let (stamp, answer, last_used, now) = tx.finish(result).await?;
+        record_key_use(self, &answer, last_used, now).await;
         Ok((stamp, answer))
     }
 
-    pub(crate) fn begin_access_key_resolution_snapshot(
+    pub(crate) async fn begin_access_key_resolution_snapshot(
         &self,
         types: &AccessKeyTypes,
     ) -> Result<AccessKeySnapshotCut, ManagedStoreError> {
-        let reader = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(sql_unavailable)?;
-        let _gate = self.resolution_cuts.write().unwrap();
-        let mut writer = self.connection.lock().unwrap();
-        let tx = writer
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let previous = read_stamp(&tx)?;
-        reader
-            .execute_batch("BEGIN DEFERRED")
-            .map_err(sql_unavailable)?;
-        // BEGIN alone does not establish a WAL read snapshot.
-        if read_stamp(&reader)? != previous {
-            return Err(ManagedStoreError::Unavailable(
-                "snapshot read view does not match writer".into(),
-            ));
+        // Admission performs SQL. Defer attachment until the exclusive
+        // advisory guard has been acknowledged. Otherwise the very first
+        // approval check could pin an older view than the writer.
+        let permit = self.term().admit()?;
+        let reader = self.driver().begin(Class::Export).await?;
+        let writer = match self.begin(Class::Exclusive).await {
+            Ok(tx) => tx,
+            Err(error) => {
+                let _ = reader.rollback().await;
+                return Err(error);
+            }
+        };
+        let reader = match self.attach(reader, permit).await {
+            Ok(tx) => tx,
+            Err(error) => {
+                let _ = writer.rollback().await;
+                return Err(error);
+            }
+        };
+        let reserved = async {
+            let previous = read_stamp(&writer).await?;
+            if read_stamp(&reader).await? != previous {
+                return Err(ManagedStoreError::Unavailable(
+                    "snapshot read view does not match writer".into(),
+                ));
+            }
+            let as_of = Utc::now();
+            let policy = self.account_username_policy();
+            let types = types.clone();
+            let microsoft_directory = self.microsoft_directory;
+            let generation = previous.generation.checked_add(1).ok_or_else(|| {
+                ManagedStoreError::Unavailable("snapshot sequence exhausted".into())
+            })?;
+            if writer
+                .execute(
+                    "UPDATE main.access_key_snapshot_sequence SET generation=$1
+               WHERE singleton=1 AND stream_id=$2 AND generation=$3",
+                    bind![
+                        generation.to_be_bytes(),
+                        previous.stream_id,
+                        previous.generation.to_be_bytes()
+                    ],
+                )
+                .await?
+                != 1
+            {
+                return Err(ManagedStoreError::Unavailable(
+                    "snapshot sequence changed".into(),
+                ));
+            }
+            Ok((
+                previous,
+                generation,
+                as_of,
+                policy,
+                types,
+                microsoft_directory,
+            ))
         }
-        let as_of = Utc::now();
-        let generation = previous
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| ManagedStoreError::Unavailable("snapshot sequence exhausted".into()))?;
-        tx.execute(
-            "UPDATE access_key_snapshot_sequence SET generation = ?1 WHERE singleton = 1",
-            [generation.to_be_bytes()],
-        )
-        .map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
+        .await;
+        let (previous, generation, as_of, policy, types, microsoft_directory) =
+            match writer.finish(reserved).await {
+                Ok(reserved) => reserved,
+                Err(error) => {
+                    let _ = reader.rollback().await;
+                    return Err(error);
+                }
+            };
         Ok(AccessKeySnapshotCut {
             reader,
-            microsoft_directory: self.microsoft_directory,
-            policy: self.account_username_policy(),
-            types: types.clone(),
+            microsoft_directory,
+            policy,
+            types,
             stamp: ResolutionStamp {
                 stream_id: previous.stream_id,
                 generation,
@@ -160,10 +206,37 @@ struct Header<'a> {
 }
 
 impl AccessKeySnapshotCut {
+    #[cfg(test)]
+    pub(super) fn at(mut self, as_of: DateTime<Utc>) -> Self {
+        self.as_of = as_of;
+        self
+    }
+
     /// Build a complete bounded response using the caller's canonical scope and
     /// the authorized subset captured at reservation. No rows escape on failure.
-    pub fn export(
-        mut self,
+    pub async fn export(
+        self,
+        requested_types: &[String],
+        covered_types: &[String],
+        limits: AccessKeySnapshotLimits,
+    ) -> Result<(Vec<u8>, usize), AccessKeySnapshotError> {
+        read_before(limits.deadline, async {
+            match self.encode(requested_types, covered_types, limits).await {
+                Ok(output) => {
+                    self.reader.commit().await.map_err(sql_unavailable)?;
+                    Ok(output)
+                }
+                Err(error) => {
+                    let _ = self.reader.rollback().await;
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn encode(
+        &self,
         requested_types: &[String],
         covered_types: &[String],
         limits: AccessKeySnapshotLimits,
@@ -177,68 +250,117 @@ impl AccessKeySnapshotCut {
         {
             return Err(input_invalid("snapshot scope is invalid").into());
         }
-        read_before(&mut self.reader, limits.deadline, |reader| {
-            let header = Header {
-                version: 1,
-                scope: Scope {
-                    types: requested_types,
-                    origins: ["portal", "administrator"],
-                },
-                covered_types,
-                stream_id: &self.stamp.stream_id,
-                generation: self.stamp.generation.to_string(),
-                as_of: self.as_of.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-                complete: true,
-            };
-            let mut output = serde_json::to_vec(&header).map_err(encoding_error)?;
-            output.pop(); // Extend the header object as rows are encoded.
-            append(&mut output, br#","entries":["#, limits.max_bytes)?;
-            // Stream indexed type links and fetch each key by primary key. Select only
-            // its earliest covered link, avoiding a DISTINCT or an unbounded list of
-            // candidate IDs before SQLite can yield the first result.
-            let placeholders = (1..=covered_types.len())
-                .map(|n| format!("?{n}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let query = format!(
-            "SELECT {TOKEN_COLUMNS}, lower(hex(cache_fingerprint))
-             FROM access_key_type_links AS matched INDEXED BY access_key_type_links_by_type
-             CROSS JOIN access_keys USING (key_id)
-             WHERE matched.access_key_type IN ({placeholders})
-               AND origin IN ('portal','administrator') AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?)
-               AND NOT EXISTS (
-                   SELECT 1 FROM access_key_type_links AS prior WHERE prior.key_id = matched.key_id
-                   AND prior.access_key_type < matched.access_key_type AND prior.access_key_type IN ({placeholders})
-               )"
+        let header = Header {
+            version: 1,
+            scope: Scope {
+                types: requested_types,
+                origins: ["portal", "administrator"],
+            },
+            covered_types,
+            stream_id: &self.stamp.stream_id,
+            generation: self.stamp.generation.to_string(),
+            as_of: self.as_of.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            complete: true,
+        };
+        let mut output = serde_json::to_vec(&header).map_err(encoding_error)?;
+        output.pop(); // Extend the header object as rows are encoded.
+        append(&mut output, br#","entries":["#, limits.max_bytes)?;
+        // Visit each candidate at its earliest covered type. Both cursor
+        // columns are nonempty with C collation. Bound every fetch, even
+        // when almost all candidates are ineligible.
+        const PAGE: usize = 64;
+        let scope = (4..4 + covered_types.len())
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT {TOKEN_COLUMNS}, encode(cache_fingerprint,'hex'), matched.access_key_type,
+                      ARRAY(SELECT l.access_key_type FROM main.access_key_type_links l
+                            WHERE l.key_id=matched.key_id ORDER BY l.access_key_type_order)
+               FROM main.access_key_type_links AS matched
+               JOIN main.access_keys USING (key_id)
+              WHERE (matched.access_key_type,matched.key_id)>($1,$2)
+                AND matched.access_key_type IN ({scope})
+                AND origin IN ('portal','administrator') AND revoked_at IS NULL
+                AND (expires_at IS NULL OR expires_at>$3)
+                AND NOT EXISTS (
+                    SELECT FROM main.access_key_type_links prior
+                     WHERE prior.key_id=matched.key_id
+                       AND prior.access_key_type<matched.access_key_type
+                       AND prior.access_key_type IN ({scope})
+                )
+              ORDER BY matched.access_key_type,matched.key_id LIMIT {PAGE}"
         );
-            let as_of = normalized_timestamp(self.as_of);
-            let args = covered_types.iter().chain(std::iter::once(&as_of));
-            let mut stmt = reader.prepare(&query).map_err(sql_unavailable)?;
-            let mut rows = stmt
-                .query(rusqlite::params_from_iter(args))
+        let lower_bound = expiration_floor(self.as_of);
+        let mut cursor = (String::new(), String::new());
+        let mut scanned = 0;
+        let mut count = 0;
+        loop {
+            let mut args = vec![
+                query::arg(&cursor.0),
+                query::arg(&cursor.1),
+                query::arg(&lower_bound),
+            ];
+            args.extend(covered_types.iter().map(query::arg));
+            let rows = self
+                .reader
+                .records(&sql, &args)
+                .await
                 .map_err(sql_unavailable)?;
-            let mut scanned = 0;
-            let mut count = 0;
-            while let Some(row) = rows.next().map_err(sql_unavailable)? {
+            let more = rows.len() == PAGE;
+            let mut candidates = Vec::with_capacity(rows.len());
+            for row in rows {
                 if Instant::now() >= limits.deadline {
                     return Err(AccessKeySnapshotError::DeadlineExceeded);
                 }
-                scanned += 1;
-                if scanned > limits.max_candidates {
+                let mut record = token_from_row(&row).map_err(sql_unavailable)??;
+                cursor = (
+                    row.get::<String>(12).map_err(sql_unavailable)?,
+                    record.key_id.clone(),
+                );
+                if record
+                    .expires_at
+                    .as_deref()
+                    .map(stored_time)
+                    .transpose()?
+                    .is_some_and(|expiry| expiry <= self.as_of)
+                {
+                    continue;
+                }
+                if scanned >= limits.max_candidates {
                     return Err(AccessKeySnapshotError::CapacityExceeded);
                 }
-                let mut record = token_from_row(row).map_err(sql_unavailable)??;
-                load_access_key_types(reader, &mut record)?;
-                let mut answer = evaluate(
-                    self.microsoft_directory,
-                    reader,
-                    &self.policy,
+                scanned += 1;
+                record.access_key_types = row.get(13).map_err(sql_unavailable)?;
+                candidates.push((
+                    record,
+                    row.get::<Option<String>>(11).map_err(sql_unavailable)?,
+                ));
+            }
+            let accounts = key_accounts(
+                self.microsoft_directory,
+                &self.reader,
+                &self.policy,
+                candidates
+                    .iter()
+                    .map(|(r, _)| r.principal_id.as_str())
+                    .collect(),
+                self.as_of,
+            )
+            .await?;
+            for (record, fingerprint) in candidates {
+                if Instant::now() >= limits.deadline {
+                    return Err(AccessKeySnapshotError::DeadlineExceeded);
+                }
+                let mut answer = evaluate_record(
+                    &self.reader,
                     &self.types,
                     &|_| None,
                     &record,
+                    accounts.get(&record.principal_id),
                     self.as_of,
-                )?;
+                )
+                .await?;
                 let AccessKeyResolution::Active(facts) = &mut answer else {
                     continue;
                 };
@@ -248,10 +370,9 @@ impl AccessKeySnapshotCut {
                 if facts.access_key_types.is_empty() {
                     continue;
                 }
-                let fingerprint: String = row.get(11).map_err(sql_unavailable)?;
-                if fingerprint.is_empty() {
-                    return Err(AccessKeySnapshotError::Incomplete);
-                }
+                let fingerprint = fingerprint
+                    .filter(|s| !s.is_empty())
+                    .ok_or(AccessKeySnapshotError::Incomplete)?;
                 if count >= limits.max_entries {
                     return Err(AccessKeySnapshotError::CapacityExceeded);
                 }
@@ -276,39 +397,33 @@ impl AccessKeySnapshotCut {
                 append(&mut output, &encoded, limits.max_bytes)?;
                 count += 1;
             }
-            append(
-                &mut output,
-                format!("],\"entryCount\":{count}}}").as_bytes(),
-                limits.max_bytes,
-            )?;
-            Ok((output, count))
-        })
+            if !more {
+                break;
+            }
+        }
+        append(
+            &mut output,
+            format!("],\"entryCount\":{count}}}").as_bytes(),
+            limits.max_bytes,
+        )?;
+        Ok((output, count))
     }
 }
 
-/// Apply the effective budget around the entire read, including nested evaluation
-/// queries which translate SQLite's interrupt into a managed-store error.
-fn read_before<T>(
-    reader: &mut Connection,
+async fn read_before<T>(
     deadline: Instant,
-    read: impl FnOnce(&Connection) -> Result<T, AccessKeySnapshotError>,
+    read: impl Future<Output = Result<T, AccessKeySnapshotError>>,
 ) -> Result<T, AccessKeySnapshotError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if Instant::now() >= deadline {
         return Err(AccessKeySnapshotError::DeadlineExceeded);
     }
-    reader
-        .busy_timeout(MANAGED_STORE_BUSY_TIMEOUT.min(remaining))
-        .map_err(sql_unavailable)?;
-    reader
-        .progress_handler(1_000, Some(move || Instant::now() >= deadline))
-        .map_err(sql_unavailable)?;
-    match read(reader) {
-        Ok(_) | Err(AccessKeySnapshotError::Store(_)) if Instant::now() >= deadline => {
-            Err(AccessKeySnapshotError::DeadlineExceeded)
-        }
-        result => result,
+    let result = tokio::time::timeout_at(deadline.into(), read)
+        .await
+        .map_err(|_| AccessKeySnapshotError::DeadlineExceeded)?;
+    if Instant::now() >= deadline {
+        return Err(AccessKeySnapshotError::DeadlineExceeded);
     }
+    result
 }
 
 fn encoding_error(_: serde_json::Error) -> ManagedStoreError {
@@ -327,36 +442,38 @@ fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Access
 mod tests {
     use super::*;
 
-    #[test]
-    fn sqlite_interrupt_during_snapshot_read_returns_deadline_exceeded() {
-        let mut reader = Connection::open_in_memory().unwrap();
-        let deadline = Instant::now() + StdDuration::from_millis(100);
-        let mut interrupted = false;
-        let result: Result<(), _> = read_before(&mut reader, deadline, |conn| {
-            let busy_ms: u32 = conn
-                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-                .unwrap();
-            assert!(busy_ms <= 100);
-            // No row can be returned before the progress handler interrupts the VM.
-            let err = conn
-                .query_row(
-                    "WITH RECURSIVE n(x) AS (VALUES (0) UNION ALL SELECT x + 1 FROM n)
-                 SELECT sum(x) FROM n",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_err();
-            assert_eq!(
-                err.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::OperationInterrupted)
-            );
-            interrupted = true;
-            Err(sql_unavailable(err).into())
-        });
-        assert!(interrupted);
+    use crate::postgresql::{driver::Driver, test_support::Database};
+
+    #[tokio::test]
+    async fn deadline_interrupts_a_blocked_read_and_frees_the_export_lane() {
+        let db = Database::new().await;
+        let driver = Driver::new(db.config());
+        let reader = driver.begin(Class::Export).await.unwrap();
+        let old: i32 = reader
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let deadline = Instant::now() + std::time::Duration::from_millis(100);
+        let result = read_before(deadline, async move {
+            reader
+                .query_typed_one("SELECT pg_sleep(5)", &[])
+                .await
+                .map_err(sql_unavailable)?;
+            Ok(())
+        })
+        .await;
         assert!(matches!(
             result,
             Err(AccessKeySnapshotError::DeadlineExceeded)
         ));
+        let next = driver.begin(Class::Export).await.unwrap();
+        let fresh: i32 = next
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_ne!(fresh, old);
+        next.commit().await.unwrap();
     }
 }

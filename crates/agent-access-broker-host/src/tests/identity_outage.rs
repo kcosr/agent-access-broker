@@ -1,19 +1,24 @@
 //! The same credential must work again when identity verification recovers.
 use super::*;
-use rusqlite::Connection;
+use tokio_postgres::Client;
 
 // Fail a required step of token verification after the token and principal
 // have been found. This leaves the audit store and unrelated writes usable.
-pub(crate) fn fail_token_lookup(conn: &Connection) {
-    conn.execute_batch(
-        "CREATE TRIGGER fail_token_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
-         BEGIN SELECT RAISE(ABORT, 'private-token-lookup-failure'); END;",
+pub(crate) async fn fail_token_lookup(conn: &Client) {
+    conn.batch_execute(
+        "CREATE FUNCTION main.fail_token_lookup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'private-token-lookup-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER fail_token_lookup BEFORE UPDATE OF last_used_at ON main.broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.fail_token_lookup();",
     )
+    .await
     .unwrap();
 }
 
-pub(crate) fn restore_token_lookup(conn: &Connection) {
-    conn.execute_batch("DROP TRIGGER fail_token_lookup")
+pub(crate) async fn restore_token_lookup(conn: &Client) {
+    conn.batch_execute("DROP TRIGGER fail_token_lookup ON main.broker_tokens; DROP FUNCTION main.fail_token_lookup();").await
         .unwrap();
 }
 
@@ -35,9 +40,9 @@ async fn bearer_outage_blocks_invocation_and_recovers_with_the_same_token() {
         ..test_limits()
     })
     .await;
-    let conn = Connection::open(&fixture.store_path).unwrap();
+    let conn = fixture.database.store().pg_client().await;
     let token = &fixture.agent_tokens[0];
-    fail_token_lookup(&conn);
+    fail_token_lookup(&conn).await;
     let body = unavailable(fixture.token_invoke("outage", token).await).await;
     assert_eq!(body["service"], "broker");
     assert_eq!(body["action"], "request.admit");
@@ -61,7 +66,7 @@ async fn bearer_outage_blocks_invocation_and_recovers_with_the_same_token() {
         "broker_token_not_found"
     );
 
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     // The lookup failure did not spend the service's sole invocation.
     let response = fixture.token_invoke("recovered", token).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -70,8 +75,8 @@ async fn bearer_outage_blocks_invocation_and_recovers_with_the_same_token() {
 #[tokio::test]
 async fn identity_outage_is_not_a_signed_out_session_or_a_credential_denial() {
     let fixture = browser_rate_fixture(test_limits()).await;
-    let conn = Connection::open(&fixture.store_path).unwrap();
-    fail_token_lookup(&conn);
+    let conn = fixture.database.store().pg_client().await;
+    fail_token_lookup(&conn).await;
     let probe = || fixture.browser_request(Method::GET, "/v1/auth/session", None);
     let response = probe().await;
     assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
@@ -126,7 +131,7 @@ async fn identity_outage_is_not_a_signed_out_session_or_a_credential_denial() {
         assert!(!record.to_string().contains("private-token-lookup-failure"));
     }
 
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     let recovered = probe().await;
     assert_eq!(recovered.status(), StatusCode::OK);
     assert!(!recovered.headers().contains_key("set-cookie"));
@@ -150,12 +155,13 @@ async fn session_lookup_outage_respects_source_limits_and_mandatory_audit() {
         ..test_limits()
     })
     .await;
-    let conn = Connection::open(&fixture.store_path).unwrap();
-    conn.execute_batch("ALTER TABLE browser_sessions RENAME TO unavailable_sessions")
+    let conn = fixture.database.store().pg_client().await;
+    conn.batch_execute("ALTER TABLE browser_sessions RENAME TO unavailable_sessions")
+        .await
         .unwrap();
     let probe = || fixture.browser_request(Method::GET, "/v1/auth/session", None);
     unavailable(probe().await).await;
-    let audit = Connection::open(&fixture.audit_path).unwrap();
+    let audit = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     audit
         .execute_batch(
             "CREATE TRIGGER fail_session_audit BEFORE INSERT ON audit_events
@@ -176,7 +182,8 @@ async fn session_lookup_outage_respects_source_limits_and_mandatory_audit() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(!response.headers().contains_key("set-cookie"));
     assert_eq!(response_json(response).await["reasonCode"], "rate_limited");
-    conn.execute_batch("ALTER TABLE unavailable_sessions RENAME TO browser_sessions")
+    conn.batch_execute("ALTER TABLE unavailable_sessions RENAME TO browser_sessions")
+        .await
         .unwrap();
     let recovered = probe().await;
     assert_eq!(recovered.status(), StatusCode::OK);

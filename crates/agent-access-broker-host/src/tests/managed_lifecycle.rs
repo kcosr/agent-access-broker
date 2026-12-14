@@ -1,0 +1,323 @@
+//! Commission the real supervisor. Domain fixtures elsewhere retain their
+//! own single term and therefore cannot exercise these role transitions.
+
+use super::*;
+use agent_access_core::postgresql::{
+    deployment::DeploymentApproval, driver::Driver, test_support::Database,
+};
+
+struct Barrier(Arc<crate::state::McpBlockingBarrier>);
+
+impl Drop for Barrier {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+async fn probe(app: &Router, route: &str) -> StatusCode {
+    admin_request(app.clone(), Method::GET, route, None, None)
+        .await
+        .status()
+}
+
+async fn wait_ready(app: &Router) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while probe(app, "/v1/readyz").await != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a matching active readiness sweep");
+}
+
+async fn status(app: &Router) -> Value {
+    let reply = admin_request(
+        app.clone(),
+        Method::GET,
+        "/v1/admin/config/status",
+        Some("ownership-status"),
+        Some("admin-token"),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    response_json(reply).await["result"].clone()
+}
+
+struct Site {
+    config_path: PathBuf,
+    id: uuid::Uuid,
+    db: Database,
+    audit: PathBuf,
+}
+
+impl Site {
+    async fn new() -> Self {
+        let config_path = temp_path("ownership.toml");
+        let audit = temp_path("ownership.audit.sqlite");
+        let token = temp_path("ownership.service-token");
+        let spool = temp_path("ownership.spool");
+        let db = Database::new().await;
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(&token, "service-token").unwrap();
+        write_reload_config_with_managed_store(&config_path, &audit, &token, &spool, &db, id);
+        Self {
+            config_path,
+            id,
+            db,
+            audit,
+        }
+    }
+
+    async fn start(&self) -> TestBroker {
+        tokio::time::timeout(
+            Duration::from_secs(40),
+            TestBroker::start_with(
+                TestBroker::builder_at(&self.config_path)
+                    .body_hard_cap(4096)
+                    .initialize_managed(),
+            ),
+        )
+        .await
+        .expect("the commissioned broker publishes")
+    }
+
+    async fn approval(&self) -> DeploymentApproval {
+        DeploymentApproval::inspect(&Driver::new(self.db.config()), self.id)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn only_an_approved_reconciled_target_is_published_and_ready() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let before = status(&app).await;
+    assert_eq!(before["ownership"]["role"], "serving");
+    assert_eq!(before["ownership"]["generation"], 1);
+    assert_eq!(before["ownership"]["approvedConfigurationRevision"], 1);
+    assert_eq!(before["ownership"]["appliedConfigurationRevision"], 1);
+    let state = broker.state();
+    let first = state.current();
+    let term = first.runtime.managed_store().unwrap().term().clone();
+    assert!(
+        !before
+            .to_string()
+            .contains(&term.id().holder_id.to_string())
+    );
+    let old = term.admit().unwrap();
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("value = \"TEST\"", "value = \"NEXT\"")
+    });
+    let denied = broker.running().reload().await.unwrap();
+    assert!(!denied.is_success(), "{denied:?}");
+    assert_eq!(denied.reason_code(), Some("config_admission_failed"));
+    assert!(
+        denied
+            .message()
+            .unwrap()
+            .contains("deployment approval refused")
+    );
+    assert!(old.can_dispatch());
+    assert_eq!(site.approval().await.configuration_revision, 1);
+    assert!(
+        !read_audit_records(&site.audit)
+            .iter()
+            .any(|record| { record["action"] == "config.reload" && record["decision"] == "allow" })
+    );
+
+    let barrier = Barrier(Arc::default());
+    *state.application_reconciliation_barrier.lock().unwrap() = Some(barrier.0.clone());
+    edit_reload_config(&site.config_path, |raw| {
+        raw.replace("configuration_revision = 1", "configuration_revision = 2")
+    });
+    let reload = tokio::spawn(admin_request(
+        app.clone(),
+        Method::POST,
+        "/v1/admin/config/reload",
+        Some("ownership-change"),
+        Some("admin-token"),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), barrier.0.reached.notified())
+        .await
+        .expect("pending target reaches reconciliation");
+    let pending = site.approval().await;
+    assert!(pending.pending);
+    assert_eq!(pending.configuration_revision, 2);
+    assert_eq!(state.current().generation, 1);
+    assert!(!old.can_commit());
+    assert!(!old.can_dispatch());
+    assert_eq!(probe(&app, "/v1/healthz").await, StatusCode::OK);
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        probe(&app, "/v1/admin/config/status").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let business =
+        invoke_fake_project(app.clone(), "127.0.0.1:41000", "pending-denied", "TEST").await;
+    assert_eq!(business.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(barrier);
+    let accepted = reload.await.unwrap();
+    let code = accepted.status();
+    let body = response_json(accepted).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(!old.can_dispatch());
+    drop(old);
+    wait_ready(&app).await;
+    let after = status(&app).await;
+    assert_eq!(after["generation"], 2);
+    assert_eq!(after["ownership"]["generation"], 1);
+    assert_eq!(after["ownership"]["appliedConfigurationRevision"], 2);
+    assert_eq!(after["ownership"]["approvedConfigurationRevision"], 2);
+    assert_eq!(after["ownership"]["reconciliation"], "complete");
+    assert!(!site.approval().await.pending);
+    let before = invoke_fake_project(app.clone(), "127.0.0.1:41000", "old-denied", "TEST").await;
+    assert_eq!(before.status(), StatusCode::FORBIDDEN);
+    let after = invoke_fake_project(app.clone(), "127.0.0.1:41001", "new-allowed", "NEXT").await;
+    assert_eq!(after.status(), StatusCode::OK);
+    drop((before, after, app, state, first));
+    let report = broker.stop().await;
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!term.serving());
+}
+
+#[tokio::test]
+async fn a_streamed_response_holds_its_term_and_prevents_an_early_release() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    let snap = broker.state().current();
+    let term = snap.runtime.managed_store().unwrap().term().clone();
+    let response =
+        invoke_fake_project(app.clone(), "127.0.0.1:41003", "held-response", "TEST").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(term.outstanding() > 0);
+    let shutdown = tokio::spawn(broker.stop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while term.serving() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop closes admission");
+    assert!(!shutdown.is_finished());
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(term.outstanding() > 0);
+    drop((response, app, snap));
+    let report = shutdown.await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(term.outstanding(), 0);
+}
+
+#[tokio::test]
+async fn a_blocked_surrender_shares_the_absolute_service_shutdown_deadline() {
+    use agent_access_core::postgresql::{ownership::OwnershipError, test_support::test_client};
+
+    let site = Site::new().await;
+    let broker = TestBroker::builder_at(&site.config_path)
+        .body_hard_cap(4096)
+        .shutdown_timeout(Duration::from_millis(300))
+        .initialize_managed()
+        .start()
+        .await
+        .unwrap();
+    let term = broker
+        .reloadable_state()
+        .current()
+        .runtime
+        .managed_store()
+        .unwrap()
+        .term()
+        .clone();
+    let holder = test_client(site.db.config()).await;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM main.broker_ownership FOR UPDATE")
+        .await
+        .unwrap();
+    broker.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(3), broker.join())
+        .await
+        .expect("a pending guard cannot stall service shutdown indefinitely");
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<OwnershipError>(),
+        Some(OwnershipError::IncompleteDrain)
+    ));
+    assert!(term.admit().is_err());
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    let generation: i64 = holder
+        .query_one(
+            "SELECT generation FROM main.broker_ownership WHERE holder_id IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(generation, term.id().generation);
+}
+
+#[tokio::test]
+async fn probes_do_not_scan_encrypted_tables_and_a_failed_sweep_closes_readiness() {
+    let site = Site::new().await;
+    let broker = site.start().await;
+    let app = broker.app();
+    wait_ready(&app).await;
+    let holder = agent_access_core::postgresql::test_support::test_client(site.db.config()).await;
+    holder
+        .batch_execute(
+            "BEGIN; SET LOCAL idle_in_transaction_session_timeout='30s';
+         LOCK TABLE main.credential_secret_material IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .unwrap();
+
+    // Expire the cheap dependency check. Fetching even an empty encrypted
+    // table here would wait for the lock and fail the one-second check.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let replies = futures_util::future::join_all((0..32).map(|_| probe(&app, "/v1/readyz"))).await;
+    assert!(
+        replies.iter().all(|reply| *reply == StatusCode::OK),
+        "{replies:?}"
+    );
+
+    // A full pass waits for the lock. A single failed lock wait is not
+    // evidence of bad ciphertext and cannot discard the previous result.
+    let runtime = broker.runtime();
+    let store = runtime.managed_store().unwrap();
+    let generation = store.integrity_generation();
+    let (full, cheap) = tokio::join!(runtime.managed_integrity(), probe(&app, "/v1/readyz"));
+    assert!(full.is_err());
+    assert_eq!(cheap, StatusCode::OK);
+    assert_eq!(store.integrity_generation(), generation);
+    assert_eq!(probe(&app, "/v1/readyz").await, StatusCode::OK);
+    holder.batch_execute("ROLLBACK").await.unwrap();
+
+    // A known schema error closes readiness immediately, including hits
+    // in the cheap cache. Recovery requires a successful background pass.
+    holder
+        .batch_execute("CREATE TABLE main.unexpected_material (id bigint PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert!(runtime.managed_integrity().await.is_err());
+    assert!(store.integrity_generation() > generation);
+    assert_eq!(
+        probe(&app, "/v1/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(probe(&app, "/v1/healthz").await, StatusCode::OK);
+    holder
+        .batch_execute("DROP TABLE main.unexpected_material")
+        .await
+        .unwrap();
+    wait_ready(&app).await;
+    assert_eq!(status(&app).await["ownership"]["generation"], 1);
+    drop((app, runtime));
+    assert!(broker.stop().await.is_clean());
+}

@@ -167,14 +167,14 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     let other = sign_in(&apps, CLIENT_ADDRESS, None).await;
     let shared = sign_in(&apps, SHARED_CLIENT, None).await;
     let confidential = apps.connect().await;
-    let listed_grant = issued_grant(&apps, &listed).id;
+    let listed_grant = issued_grant(&apps, &listed).await.id;
     let Apps { config, fixture } = apps;
     let BrowserRateFixture {
         _broker,
         app,
         state,
         audit_path,
-        store_path,
+        database,
         agent_tokens,
         ..
     } = fixture;
@@ -259,11 +259,8 @@ async fn application_mcp_defaults_use_query_application_and_normal_fallback_per_
     // Isolate presentation from the normal reload revocation. A live fixture
     // token with a recorded application that is absent from the runtime
     // gets the ordinary defaults and is still admitted as a Broker token.
-    let conn = rusqlite::Connection::open(store_path).unwrap();
-    assert_eq!(conn.execute(
-        "UPDATE broker_tokens SET revoked_at = NULL, revoked_by = NULL WHERE application_grant_id = ?1",
-        [&listed_grant],
-    ).unwrap(), 1);
+    let conn = database.store().pg_client().await;
+    assert_eq!(conn.execute("UPDATE broker_tokens SET revoked_at = NULL, revoked_by = NULL WHERE application_grant_id = $1", &[&&listed_grant]).await.unwrap(), 1);
     let session = session(&broker, listed).await;
     assert_presentation(&broker, listed, &session, "", (true, true, "text")).await;
     assert_presentation(

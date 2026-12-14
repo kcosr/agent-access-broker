@@ -2,8 +2,7 @@
 //! own ceiling while grants and account issuance settings change.
 use super::*;
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, PrincipalRole,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::sync::atomic::AtomicBool;
@@ -90,16 +89,8 @@ impl Fixture {
             groups: vec![],
             trusted_callers: Default::default(),
         };
-        config.managed_store = Some(ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory
-                .path()
-                .join("managed.sqlite")
-                .display()
-                .to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: true,
-        });
+        let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+        database.configure(&mut config, true);
         config.broker_tokens = Some(BrokerTokensConfig {
             hash_key_ref: format!("file:{}", key.display()),
             default_agent_invoke_ttl: Some("8h".into()),
@@ -157,12 +148,7 @@ impl Fixture {
             config.execution_context.as_ref(),
         )
         .unwrap();
-        let store = ManagedStore::open(
-            config.managed_store.as_ref().unwrap(),
-            &registry,
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = database.store();
         for resource in fixture_resources(contexts) {
             store
                 .create_resource(
@@ -179,6 +165,7 @@ impl Fixture {
                     },
                     |_, _, _, _| Ok(()),
                 )
+                .await
                 .unwrap();
         }
         store
@@ -196,6 +183,7 @@ impl Fixture {
                 },
                 &registry,
             )
+            .await
             .unwrap();
         let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
         let admin = store
@@ -210,6 +198,7 @@ impl Fixture {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token;
         drop(store);
@@ -727,6 +716,7 @@ async fn policy_edits_and_rejected_retirement_preserve_aggregate_history_and_exi
             fixture.broker.runtime().broker_token_hasher().unwrap(),
             token,
         )
+        .await
         .unwrap();
     assert_eq!(record.token_id, issued["record"]["tokenId"]);
 }
@@ -1015,16 +1005,20 @@ async fn inherited_read_only_token_gains_later_reads_and_preserves_open_mcp_afte
     let issued = fixture.issue(true).await;
     let token = issued["token"].as_str().unwrap();
     let token_id = issued["record"]["tokenId"].as_str().unwrap();
-    let token_bytes = || {
+    let token_bytes = async || {
         let runtime = fixture.broker.runtime();
-        let connection =
-            rusqlite::Connection::open(&runtime.config().managed_store.as_ref().unwrap().path)
-                .unwrap();
-        connection.query_row("SELECT token_hash, scopes_json, created_at, expires_at FROM broker_tokens WHERE token_id = ?1", [token_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))
-        }).unwrap()
+        let connection = runtime.managed_store().unwrap().pg_client().await;
+        {
+            let row = connection.query_one("SELECT token_hash, scopes_json, created_at, expires_at FROM broker_tokens WHERE token_id = $1", &[&token_id]).await.unwrap();
+            (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+                row.get::<_, Option<String>>(3),
+            )
+        }
     };
-    let original_bytes = token_bytes();
+    let original_bytes = token_bytes().await;
     assert!(issued["record"]["scopes"].get("allowedServices").is_none());
     assert!(
         issued["record"]["scopes"]
@@ -1112,7 +1106,7 @@ async fn inherited_read_only_token_gains_later_reads_and_preserves_open_mcp_afte
     );
     let me = fixture.ok(token, Method::GET, "/v1/me", None).await;
     assert_eq!(
-        token_bytes(),
+        token_bytes().await,
         original_bytes,
         "issuance edits must preserve the stored token boundary and secret hash"
     );

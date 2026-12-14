@@ -3,7 +3,7 @@ use crate::{AccountUsernamePolicy, AccountUsernameSetting};
 const TOKEN: &str = "synthetic-identity-token-0123456789abcdef";
 const PERSON: &str = "usr-alice";
 
-fn fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
+async fn fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
     let dir = tempfile::TempDir::new().unwrap();
     #[cfg(unix)]
     {
@@ -14,17 +14,9 @@ fn fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
         active_key: "one".into(),
         keys: Arc::new(BTreeMap::from([("one".into(), [1; 32])])),
     };
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: dir.path().join("store.sqlite").display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
     store.configure_identity_token_encryption(Some(ring.clone()));
     store.configure_account_usernames(AccountUsernamePolicy::for_test(&["example.com"], &[], &[]));
     store
@@ -44,12 +36,16 @@ fn fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
-    store.set_identity_token(PERSON, TOKEN, &ring).unwrap();
+    store
+        .set_identity_token(PERSON, TOKEN, &ring)
+        .await
+        .unwrap();
     (dir, store, ring)
 }
 
-fn group(store: &ManagedStore, name: &str) {
+async fn group(store: &ManagedStore, name: &str) {
     store
         .create_group(
             GroupWriteRequest {
@@ -62,23 +58,25 @@ fn group(store: &ManagedStore, name: &str) {
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
-    store.add_group(PERSON, name, "admin").unwrap();
+    store.add_group(PERSON, name, "admin").await.unwrap();
 }
 
-fn pause(store: &ManagedStore) {
-    let version = store.identity_access(PERSON).unwrap().version;
+async fn pause(store: &ManagedStore) {
+    let version = store.identity_access(PERSON).await.unwrap().version;
     store
         .set_identity_access_paused(PERSON, true, version, "admin")
+        .await
         .unwrap();
 }
 
-fn reason(
+async fn reason(
     store: &ManagedStore,
     ring: &CredentialKeyRing,
     name: &str,
 ) -> (&'static str, Option<String>) {
-    match store.local_identity_token(name, ring).unwrap() {
+    match store.local_identity_token(name, ring).await.unwrap() {
         LocalIdentityToken::Refused {
             principal_id,
             reason,
@@ -88,15 +86,22 @@ fn reason(
     }
 }
 
-#[test]
-fn local_human_lookup_matches_exact_bytes_and_ignores_tool_settings() {
-    let (_dir, store, ring) = fixture();
+#[tokio::test]
+async fn local_human_lookup_matches_exact_bytes_and_ignores_tool_settings() {
+    let (_dir, store, ring) = fixture().await;
     for name in ["Alice", " alice", "alice ", "unknown"] {
-        assert_eq!(reason(&store, &ring, name), ("no_matching_account", None));
+        assert_eq!(
+            reason(&store, &ring, name).await,
+            ("no_matching_account", None)
+        );
     }
     for enabled in [false, true] {
         for read_only in [false, true] {
-            let revision = store.identity_token_metadata(PERSON).unwrap().revision;
+            let revision = store
+                .identity_token_metadata(PERSON)
+                .await
+                .unwrap()
+                .revision;
             store
                 .update_identity_token_settings(
                     PERSON,
@@ -106,8 +111,9 @@ fn local_human_lookup_matches_exact_bytes_and_ignores_tool_settings() {
                     },
                     revision,
                 )
+                .await
                 .unwrap();
-            match store.local_identity_token("alice", &ring).unwrap() {
+            match store.local_identity_token("alice", &ring).await.unwrap() {
                 LocalIdentityToken::Found {
                     principal_id,
                     token,
@@ -121,17 +127,21 @@ fn local_human_lookup_matches_exact_bytes_and_ignores_tool_settings() {
     }
     store
         .set_account_username(PERSON, "Alice", "admin")
+        .await
         .unwrap()
         .unwrap();
-    assert_eq!(reason(&store, &ring, "alice").0, "no_matching_account");
+    assert_eq!(
+        reason(&store, &ring, "alice").await.0,
+        "no_matching_account"
+    );
     assert!(matches!(
-        store.local_identity_token("Alice", &ring).unwrap(),
+        store.local_identity_token("Alice", &ring).await.unwrap(),
         LocalIdentityToken::Found { .. }
     ));
 }
 
-#[test]
-fn every_reachable_local_standing_refusal_precedes_token_availability() {
+#[tokio::test]
+async fn every_reachable_local_standing_refusal_precedes_token_availability() {
     for expected in [
         "principal_disabled",
         "identity_access_paused",
@@ -140,22 +150,22 @@ fn every_reachable_local_standing_refusal_precedes_token_availability() {
         "account_username_reserved",
         "group_limit_exceeded",
     ] {
-        let (_dir, store, ring) = fixture();
-        store.remove_identity_token(PERSON).unwrap();
+        let (_dir, store, ring) = fixture().await;
+        store.remove_identity_token(PERSON).await.unwrap();
         match expected {
             "principal_disabled" => {
-                store.set_principal_enabled(PERSON, false).unwrap();
+                store.set_principal_enabled(PERSON, false).await.unwrap();
             }
-            "identity_access_paused" => pause(&store),
+            "identity_access_paused" => pause(&store).await,
             "identity_access_missing" => {
                 store
-                    .connection
-                    .lock()
-                    .unwrap()
+                    .pg_client()
+                    .await
                     .execute(
-                        "DELETE FROM principal_identity_access WHERE principal_id = ?1",
-                        [PERSON],
+                        "DELETE FROM principal_identity_access WHERE principal_id = $1",
+                        &[&PERSON],
                     )
+                    .await
                     .unwrap();
             }
             "account_username_awaiting_confirmation" => store.configure_account_usernames(
@@ -166,32 +176,33 @@ fn every_reachable_local_standing_refusal_precedes_token_availability() {
             ),
             "group_limit_exceeded" => {
                 for n in 0..257 {
-                    group(&store, &format!("group-{n}"));
+                    group(&store, &format!("group-{n}")).await;
                 }
             }
             _ => unreachable!(),
         }
         assert_eq!(
-            reason(&store, &ring, "alice"),
+            reason(&store, &ring, "alice").await,
             (expected, Some(PERSON.into()))
         );
     }
 }
 
-#[test]
-fn missing_token_and_missing_name_are_distinct_and_service_accounts_never_match() {
-    let (_dir, store, ring) = fixture();
-    store.remove_identity_token(PERSON).unwrap();
+#[tokio::test]
+async fn missing_token_and_missing_name_are_distinct_and_service_accounts_never_match() {
+    let (_dir, store, ring) = fixture().await;
+    store.remove_identity_token(PERSON).await.unwrap();
     assert_eq!(
-        reason(&store, &ring, "alice"),
+        reason(&store, &ring, "alice").await,
         ("identity_token_unavailable", Some(PERSON.into()))
     );
     store
         .set_account_username_setting(PERSON, &AccountUsernameSetting::ManualNone, "admin")
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        reason(&store, &ring, "alice"),
+        reason(&store, &ring, "alice").await,
         ("no_matching_account", None)
     );
     store
@@ -209,10 +220,12 @@ fn missing_token_and_missing_name_are_distinct_and_service_accounts_never_match(
             },
             &test_execution_contexts(),
         )
+        .await
         .unwrap();
     assert_eq!(
         store
             .principal_account_username("robot")
+            .await
             .unwrap()
             .name
             .unwrap()
@@ -220,30 +233,23 @@ fn missing_token_and_missing_name_are_distinct_and_service_accounts_never_match(
         "robot"
     );
     assert_eq!(
-        reason(&store, &ring, "robot"),
+        reason(&store, &ring, "robot").await,
         ("no_matching_account", None)
     );
 }
 
-#[test]
-fn unavailable_decryption_retains_the_matched_principal_for_audit() {
-    let (_dir, store, ring) = fixture();
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE principal_identity_tokens SET ciphertext = X'00' WHERE principal_id = ?1",
-            [PERSON],
-        )
+#[tokio::test]
+async fn unavailable_decryption_retains_the_matched_principal_for_audit() {
+    let (_dir, store, ring) = fixture().await;
+    store.pg_client().await.execute("UPDATE principal_identity_tokens SET ciphertext = decode('00','hex') WHERE principal_id = $1",&[&PERSON]).await
         .unwrap();
     assert_eq!(
-        reason(&store, &ring, "alice"),
+        reason(&store, &ring, "alice").await,
         ("unavailable", Some(PERSON.into()))
     );
     // The cause reaches the listener for its log.
     assert!(matches!(
-        store.local_identity_token("alice", &ring).unwrap(),
+        store.local_identity_token("alice", &ring).await.unwrap(),
         LocalIdentityToken::Unavailable {
             error: ManagedStoreError::CredentialDecryptFailed,
             ..

@@ -313,11 +313,6 @@ pub(crate) fn slot_family(slot: &SlotState, now: i64) -> Option<KeptFamily> {
         .and_then(|connection| kept_family(connection, now, false, |_| false))
 }
 
-/// The OAuth clock, as revocation schedules use it.
-pub(crate) fn clock() -> i64 {
-    now()
-}
-
 /// Sets `row`'s state from its payload and schedules it: a finished
 /// revocation drops its tokens and answers until the retention ends; any
 /// other is next due when one of its tokens or its awaited refresh is.
@@ -417,7 +412,7 @@ fn apply_pass(
 }
 
 /// What a refresh in flight when its family was fenced turned out to do.
-pub(super) enum FencedRefresh {
+pub(crate) enum FencedRefresh {
     /// It issued this successor, which was never installed.
     Succeeded {
         refresh: Option<String>,
@@ -432,7 +427,7 @@ pub(super) enum FencedRefresh {
 /// Applies only the outcome of a refresh already correlated to this ended
 /// family. Check that every member can be retained before clearing the
 /// attempt. On error the existing row, including all retries, is unchanged.
-pub(super) fn settle_outcome(
+pub(crate) fn settle_outcome(
     row: &mut RevocationRow,
     outcome: FencedRefresh,
     now: i64,
@@ -538,7 +533,7 @@ impl Drop for Claim {
 impl OAuthManager {
     /// What the Broker knows about revoking `owner`'s ended `registration`
     /// families at the provider.
-    pub fn remote_revocation(
+    pub async fn remote_revocation(
         &self,
         owner: &str,
         registration: &str,
@@ -547,7 +542,8 @@ impl OAuthManager {
         Ok(RemoteRevocation::summarize(
             self.inner
                 .store
-                .oauth_revocation_states(owner, registration)?,
+                .oauth_revocation_states(owner, registration)
+                .await?,
         ))
     }
 
@@ -555,7 +551,7 @@ impl OAuthManager {
     /// provider, by registration, for every registration with a stored
     /// revocation, configured or not. Every other registration is
     /// `not_requested`.
-    pub fn remote_revocations(
+    pub async fn remote_revocations(
         &self,
         owner: &str,
     ) -> Result<BTreeMap<String, RemoteRevocation>, OAuthError> {
@@ -563,7 +559,8 @@ impl OAuthManager {
         Ok(self
             .inner
             .store
-            .oauth_revocation_states_by_registration(owner)?
+            .oauth_revocation_states_by_registration(owner)
+            .await?
             .into_iter()
             .map(|(registration, states)| (registration, RemoteRevocation::summarize(states)))
             .collect())
@@ -575,18 +572,19 @@ impl OAuthManager {
     /// signal and when the returned wait ends.
     pub async fn revoke_due(&self) -> Result<Option<Duration>, OAuthError> {
         self.active()?;
-        let started = now();
-        self.inner.store.oauth_revocations_prune(started)?;
+        self.sweep_returns().await?;
+        let started = self.inner.store.oauth_clock().await?;
+        self.inner.store.oauth_revocations_prune(started).await?;
         let due = self
             .inner
             .store
-            .oauth_revocations_due(started, PASS_LIMIT)?;
+            .oauth_revocations_due(started, PASS_LIMIT)
+            .await?;
         self.revoke_records(&due).await;
-        Ok(self
-            .inner
-            .store
-            .oauth_revocation_next_due()?
-            .map(|at| Duration::from_secs(u64::try_from(at - now()).unwrap_or(0))))
+        let (due, observed_at) = self.inner.store.oauth_revocation_next_due().await?;
+        Ok(due.map(|at| {
+            Duration::from_secs(u64::try_from(at.saturating_sub(observed_at)).unwrap_or(0))
+        }))
     }
 
     /// One pass over each of `ids`, due or not.
@@ -606,7 +604,8 @@ impl OAuthManager {
         let Some(row) = self
             .inner
             .store
-            .oauth_revocation_read(&self.inner.ring, id)?
+            .oauth_revocation_read(&self.inner.ring, id)
+            .await?
         else {
             return Ok(());
         };
@@ -615,7 +614,7 @@ impl OAuthManager {
         };
         // Only tokens whose own retry wait has ended are tried; an awaited
         // refresh's expiry or a new successor tries no other token early.
-        let started = now();
+        let started = self.inner.store.oauth_clock().await?;
         let eligible = material
             .pending()
             .filter(|member| member.not_before <= started);
@@ -629,9 +628,10 @@ impl OAuthManager {
         let tries: Tries = match registration {
             Some(r) => {
                 let client = r.client();
-                futures_util::future::join_all(eligible.map(|member| {
+                futures_util::future::try_join_all(eligible.map(|member| {
                     let client = &client;
                     async move {
+                        self.dispatch()?;
                         let result = r
                             .dialect
                             .revoke(
@@ -640,13 +640,14 @@ impl OAuthManager {
                                 TokenRevocation::new(&member.token, member.token_type.sdk()),
                             )
                             .await;
-                        (member.token.clone(), result)
+                        Ok::<_, OAuthError>((member.token.clone(), result))
                     }
                 }))
-                .await
+                .await?
             }
             None => Vec::new(),
         };
+        let completed = self.inner.store.oauth_clock().await?;
         let live = self
             .inner
             .live_refresh_attempts
@@ -658,8 +659,9 @@ impl OAuthManager {
             .inner
             .store
             .oauth_revocation_update(&self.inner.ring, id, |row| {
-                apply_pass(row, &tries, revocable, &live, now());
-            })?;
+                apply_pass(row, &tries, revocable, &live, completed);
+            })
+            .await?;
         if let Some(row) = stored {
             let revoked = tries.iter().filter(|(_, result)| result.is_ok()).count();
             tracing::info!(target:"agent_access_core::oauth",event="remote_revocation",owner=%row.owner,registration=%row.registration,revocation_id=%row.id,cause=row.cause.as_str(),requests=tries.len(),revoked,revocable,outcome=row.state.as_str());
@@ -670,9 +672,9 @@ impl OAuthManager {
     /// Keeps `connection`'s family for revocation in the transaction `conn`
     /// that ends it, when the registration's dialect revokes. Returns the
     /// new revocation's ID.
-    pub(super) fn keep_family(
+    pub(super) async fn keep_family(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &Session,
         owner: &str,
         r: &ResolvedRegistration,
         connection: &ConnectionState,
@@ -681,33 +683,30 @@ impl OAuthManager {
         if !r.dialect.supports_revocation() {
             return Ok(None);
         }
-        let now = now();
+        let now = crate::managed_store::oauth::clock(conn).await?;
         let Some(family) = kept_family(
             connection,
             now,
             cause == RevocationCause::RefreshUncertain,
-            |attempt| {
-                self.inner
-                    .live_refresh_attempts
-                    .lock()
-                    .expect("OAuth live refresh attempts")
-                    .contains(attempt)
-            },
+            |attempt| self.live(attempt),
         ) else {
             return Ok(None);
         };
-        Ok(Some(store::insert(
-            conn,
-            &self.inner.ring,
-            NewRevocation {
-                owner,
-                registration: &r.id,
-                fingerprint: &r.fingerprint,
-                cause,
-                family,
-                now,
-            },
-        )?))
+        Ok(Some(
+            store::insert(
+                conn,
+                &self.inner.ring,
+                NewRevocation {
+                    owner,
+                    registration: &r.id,
+                    fingerprint: &r.fingerprint,
+                    cause,
+                    family,
+                    now,
+                },
+            )
+            .await?,
+        ))
     }
 
     /// Records what refresh attempt `attempt` of `owner`'s `registration`
@@ -717,18 +716,24 @@ impl OAuthManager {
     /// which it reopens; it then stays unconfirmed. A lost outcome leaves an
     /// unknown successor; a proof that nothing was consumed ends the wait.
     /// Nothing changes when no revocation names the attempt.
-    pub(super) fn settle_fenced_refresh(
+    pub(super) async fn settle_fenced_refresh(
         &self,
         (owner, registration, family): (&str, &str, &str),
         attempt: &str,
         outcome: FencedRefresh,
+        permit: Option<&late_return::Permit>,
     ) {
-        let result = self.inner.store.oauth_revocation_settle(
-            &self.inner.ring,
-            (owner, registration, family),
-            attempt,
-            |row| settle_outcome(row, outcome, now()),
-        );
+        let result = self
+            .inner
+            .store
+            .oauth_revocation_settle(
+                &self.inner.ring,
+                (owner, registration, family),
+                attempt,
+                permit,
+                |row, now| settle_outcome(row, outcome, now),
+            )
+            .await;
         match result {
             Ok(Some(row)) => {
                 tracing::info!(target:"agent_access_core::oauth",event="remote_revocation_refresh_settled",owner,registration,revocation_id=%row.id,attempt_id=attempt,outcome=row.state.as_str());

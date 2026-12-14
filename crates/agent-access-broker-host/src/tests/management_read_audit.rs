@@ -90,6 +90,7 @@ async fn browser_management_reads_forbid_caching() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
 
     for uri in [
@@ -257,13 +258,17 @@ async fn session_probes_distinguish_absent_invalid_and_expired_cookies() {
     }
 
     // Expire the issued session deterministically, without sleeping.
-    rusqlite::Connection::open(&fixture.store_path)
-        .unwrap()
+    fixture
+        .database
+        .store()
+        .pg_client()
+        .await
         .execute(
             "UPDATE broker_tokens SET expires_at = '2000-01-01T00:00:00Z'
              WHERE token_id IN (SELECT token_id FROM browser_sessions)",
-            [],
+            &[],
         )
+        .await
         .unwrap();
     let (status, body) = session_probe(
         fixture.app.clone(),

@@ -11,6 +11,7 @@
 //! client-side deadline cannot release the locks of a disconnected backend.
 
 mod connection;
+mod dispatch;
 mod error;
 mod pool;
 mod sql;
@@ -31,7 +32,7 @@ pub(super) use connection::test_client;
 use error::Fault;
 pub use error::{DriverError, Outcome};
 use pool::Pools;
-pub(crate) use transaction::Transaction;
+pub(crate) use transaction::{CommitWitness, Transaction};
 
 #[derive(Clone)]
 pub struct Driver {

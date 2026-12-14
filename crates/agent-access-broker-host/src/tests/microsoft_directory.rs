@@ -29,6 +29,16 @@ fn directory(f: &OidcBrowserFixture) -> Arc<crate::state::MicrosoftOidcProviderR
     f.broker.state().current().microsoft_oidc.clone().unwrap()
 }
 
+// Exercise the synthetic adapter's retry and app token clocks in isolation.
+// Service tests use the guarded runtime above under real PostgreSQL deadlines.
+fn timed_adapter(f: &OidcBrowserFixture) -> Arc<crate::state::MicrosoftOidcProviderRuntime> {
+    crate::state::MicrosoftOidcProviderRuntime::test_transport(
+        directory(f).config().clone(),
+        Arc::new(f.provider.clone()),
+        Arc::new(f.clock.clone()),
+    )
+}
+
 #[test]
 fn microsoft_directory_pins_next_links_and_quotes_filters() {
     let first = group_members(GROUP_ID).unwrap();
@@ -144,7 +154,7 @@ async fn microsoft_directory_person_uses_transitive_groups_and_complete_pages() 
 #[tokio::test]
 async fn microsoft_directory_deadline_retries_and_app_token_cache() {
     let f = oidc_browser_fixture(false).await;
-    let p = directory(&f);
+    let p = timed_adapter(&f);
     tokio::time::pause();
     for _ in 0..3 {
         queue(&f, 429, Some("10"), json!({}));
@@ -184,7 +194,7 @@ async fn microsoft_directory_deadline_retries_and_app_token_cache() {
 #[tokio::test]
 async fn microsoft_directory_fifth_sign_in_does_not_contact_graph() {
     let f = oidc_browser_fixture(false).await;
-    let provider = directory(&f);
+    let provider = timed_adapter(&f);
     tokio::time::pause();
     let mut waiting = Vec::new();
     for _ in 0..4 {
@@ -255,7 +265,7 @@ async fn microsoft_directory_member_limits_reject_partial_reads() {
     );
 }
 
-fn token(f: &OidcBrowserFixture, id: &str, role: PrincipalRole) -> String {
+async fn token(f: &OidcBrowserFixture, id: &str, role: PrincipalRole) -> String {
     let runtime = f.broker.runtime();
     f.store
         .create_principal(
@@ -272,6 +282,7 @@ fn token(f: &OidcBrowserFixture, id: &str, role: PrincipalRole) -> String {
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
     f.store
         .issue_broker_token(
@@ -289,6 +300,7 @@ fn token(f: &OidcBrowserFixture, id: &str, role: PrincipalRole) -> String {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -318,9 +330,9 @@ async fn get(f: &OidcBrowserFixture, token: &str, uri: &str) -> (StatusCode, Val
 #[tokio::test]
 async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scoped() {
     let f = oidc_browser_fixture(false).await;
-    let admin = token(&f, "admin", PrincipalRole::Admin);
-    let auditor = token(&f, "auditor", PrincipalRole::Auditor);
-    let ordinary = token(&f, "ordinary", PrincipalRole::User);
+    let admin = token(&f, "admin", PrincipalRole::Admin).await;
+    let auditor = token(&f, "auditor", PrincipalRole::Auditor).await;
+    let ordinary = token(&f, "ordinary", PrincipalRole::User).await;
     let users = "/v1/admin/directory/microsoft/users?q=needle";
     let groups = "/v1/admin/directory/microsoft/groups?q=Di";
     let members = format!("/v1/admin/directory/microsoft/groups/{GROUP_ID}/members");
@@ -391,6 +403,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
             provider_generation: directory(&f).provider_generation(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
     let mut disabled = user();
     disabled["id"] = json!(CLIENT_ID);
@@ -436,13 +449,14 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         queue(&f, status, None, body);
         assert_eq!(get(&f, &admin, &members).await.0, expected);
     }
-    let db = rusqlite::Connection::open(&f.config.managed_store.as_ref().unwrap().path).unwrap();
+    let db = f.store.pg_client().await;
     f.store
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
             principal_id: "admin".into(),
             user_object_id: CLIENT_ID.into(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
     // Authentication records token use; the live read must leave every directory
     // and managed membership record intact, including identities without an account.
@@ -457,18 +471,22 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
         "oidc_membership_renewals",
         "pending_microsoft_enrollments",
     ];
-    let snapshot = |table: &str| -> Vec<Vec<rusqlite::types::Value>> {
-        let mut statement = db
-            .prepare(&format!("SELECT * FROM {table} ORDER BY 1,2"))
-            .unwrap();
-        let columns = statement.column_count();
-        statement
-            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
+    let snapshot = async || {
+        let mut rows = Vec::new();
+        for table in directory_tables {
+            let sql = format!("SELECT row_to_json(t)::text FROM main.{table} t ORDER BY 1");
+            rows.push(
+                db.query(&sql, &[])
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        rows
     };
-    let before = directory_tables.map(snapshot);
+    let before = snapshot().await;
     queue(&f, 200, None, group());
     let mut linked = user();
     linked["id"] = json!(CLIENT_ID);
@@ -478,7 +496,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     queue(&f, 200, None, json!({"value":[user(),linked,unowned]}));
     let (status, answer) = get(&f, &admin, &members).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(directory_tables.map(snapshot), before);
+    assert_eq!(snapshot().await, before);
     assert_eq!(answer["result"]["count"], 3);
     assert_eq!(answer["result"]["members"][0]["accountEnabled"], true);
     assert_eq!(answer["result"]["members"][0]["principalId"], "auditor"); // pending email
@@ -488,11 +506,12 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
     assert!(
         f.store
             .directory_owners(OTHER_TENANT_ID, &ids)
+            .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        f.store.directory_owners(TENANT_ID, &ids).unwrap()[CLIENT_ID],
+        f.store.directory_owners(TENANT_ID, &ids).await.unwrap()[CLIENT_ID],
         "admin"
     );
     let audit = std::fs::read_to_string(&f.audit_path).unwrap();
@@ -526,7 +545,7 @@ async fn microsoft_directory_routes_are_admin_only_live_audited_and_feature_scop
 async fn microsoft_directory_failed_reads_keep_the_endpoint_status_and_one_retry_budget() {
     use crate::microsoft_directory::Endpoint;
     let f = oidc_browser_fixture(false).await;
-    let p = directory(&f);
+    let p = timed_adapter(&f);
     tokio::time::pause();
     let groups = BTreeSet::from([GROUP_ID.into()]);
     f.provider
@@ -752,7 +771,7 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
         microsoft_oidc: Some(directory(&fake)),
         ..(*original).clone()
     });
-    snapshot.reconcile_microsoft_oidc_provider().unwrap();
+    snapshot.reconcile_microsoft_oidc_provider().await.unwrap();
     let snapshot = state.publish_snapshot(snapshot).await;
     let store = snapshot.runtime.managed_store().unwrap();
     original
@@ -764,6 +783,7 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
             user_object_id: USER_OBJECT_ID.into(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
     for enabled in [false, true] {
         let mut person = user();
@@ -775,21 +795,22 @@ pub(in crate::tests) async fn block_and_lift_directory_owner(broker: &TestBroker
             RefreshOutcome::Normal
         );
         assert_eq!(
-            store.principal(principal).unwrap().status,
+            store.principal(principal).await.unwrap().status,
             if enabled { "active" } else { "disabled" }
         );
     }
 }
 
-fn enable_directory(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
-    for binding in f.store.list_external_group_bindings(None).unwrap() {
+async fn enable_directory(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
+    for binding in f.store.list_external_group_bindings(None).await.unwrap() {
         f.store
             .set_external_group_binding_enabled(&binding.binding_id, false, "test")
+            .await
             .unwrap();
     }
-    enable_directory_with_mappings(f)
+    enable_directory_with_mappings(f).await
 }
-fn enable_directory_with_mappings(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
+async fn enable_directory_with_mappings(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot> {
     let state = f.broker.state();
     state.directory_refresh.stop();
     let snapshot = state.current();
@@ -802,6 +823,7 @@ fn enable_directory_with_mappings(f: &OidcBrowserFixture) -> Arc<RuntimeSnapshot
         .managed_store()
         .unwrap()
         .apply_directory_switch()
+        .await
         .unwrap();
     state.publish_snapshot_locked(
         Arc::new(RuntimeSnapshot {
@@ -862,8 +884,14 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     assert_signed_in(&response);
     let cookie = session_cookie(&response).unwrap();
     let raw_session = cookie.strip_prefix("aab_session=").unwrap();
-    let id = f.store.list_principals().unwrap().remove(0).principal_id;
-    let method = microsoft_method_id(&f);
+    let id = f
+        .store
+        .list_principals()
+        .await
+        .unwrap()
+        .remove(0)
+        .principal_id;
+    let method = microsoft_method_id(&f).await;
     let runtime = f.broker.runtime();
     let store = runtime.managed_store().unwrap();
     let hasher = runtime.broker_token_hasher().unwrap();
@@ -879,6 +907,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap();
     store
         .patch_principal_access_with_access_key_types(
@@ -895,6 +924,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
             }),
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
     let key = store
         .mint_administrator_access_key(
@@ -908,38 +938,48 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .unwrap();
     use sha2::{Digest, Sha256};
     let identity_token = "test-directory-identity-token-with-sufficient-length";
     store
         .set_identity_token(&id, identity_token, runtime.credential_key_ring().unwrap())
+        .await
         .unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(identity_token.as_bytes()));
-    let identity = || {
+    let identity = async || {
         json!(
             store
                 .resolve_identity_token_fingerprint(&fingerprint)
+                .await
                 .unwrap()
         )
     };
-    assert_eq!(identity()["active"], true);
-    let gate_version = store.identity_access(&id).unwrap().version;
-    let key_active = || {
+    assert_eq!(identity().await["active"], true);
+    let gate_version = store.identity_access(&id).await.unwrap().version;
+    let key_active = async || {
         store
             .resolve_access_key(hasher, runtime.access_key_types(), &|_| None, &key.key)
+            .await
             .unwrap()
             .is_active()
     };
     // An unlinked local account must never cause another Graph read.
-    let _local = token(&f, "local", PrincipalRole::User);
-    let snapshot = enable_directory(&f);
+    let _local = token(&f, "local", PrincipalRole::User).await;
+    let snapshot = enable_directory(&f).await;
     let on = snapshot.runtime.managed_store().unwrap();
     let mut found = user();
     found["mail"] = json!("ada@example.test");
     found["accountEnabled"] = json!(false);
-    assert!(key_active());
-    assert!(store.oidc_membership_renewal(&method).unwrap().is_some());
+    assert!(key_active().await);
+    assert!(
+        store
+            .oidc_membership_renewal(&method)
+            .await
+            .unwrap()
+            .is_some()
+    );
     // The sign-in and pass start are in the same stored second. Leave the
     // method to the next pass, even if the next directory answer is disabled.
     pass(&f).await;
@@ -959,13 +999,14 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     assert_eq!(
         store
             .principal_account_username(&id)
+            .await
             .unwrap()
             .name
             .unwrap()
             .account_username,
         "ada"
     );
-    assert!(key_active());
+    assert!(key_active().await);
     assert_eq!(std::fs::read(&f.audit_path).unwrap(), before);
     on.configure_account_usernames(
         agent_access_core::AccountUsernamePolicy::from_config(&f.config).unwrap(),
@@ -973,25 +1014,31 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
 
     queue(&f, 200, None, found.clone());
     pass(&f).await;
-    assert_eq!(store.principal(&id).unwrap().status, "disabled");
+    assert_eq!(store.principal(&id).await.unwrap().status, "disabled");
     assert_eq!(
-        store.identity_access(&id).unwrap().version,
+        store.identity_access(&id).await.unwrap().version,
         gate_version + 1
     );
-    assert!(store.microsoft_blocked_at(&id).unwrap().is_some());
+    assert!(store.microsoft_blocked_at(&id).await.unwrap().is_some());
     assert!(matches!(
-        store.resolve_broker_token(hasher, &personal.token),
+        store.resolve_broker_token(hasher, &personal.token).await,
         Err(ManagedStoreError::PrincipalDisabled)
     ));
     assert!(matches!(
-        store.resolve_browser_session(hasher, raw_session),
+        store.resolve_browser_session(hasher, raw_session).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    assert!(!key_active());
-    assert_eq!(identity()["reason"], "principal_disabled");
-    assert!(store.oidc_membership_renewal(&method).unwrap().is_none());
+    assert!(!key_active().await);
+    assert_eq!(identity().await["reason"], "principal_disabled");
+    assert!(
+        store
+            .oidc_membership_renewal(&method)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
-        on.set_principal_enabled(&id, true),
+        on.set_principal_enabled(&id, true).await,
         Err(ManagedStoreError::PrincipalBlockedByMicrosoft)
     ));
     for bad in [
@@ -1011,24 +1058,35 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     )
     .await;
     assert!(session_cookie(&refused).is_none());
-    assert!(store.microsoft_blocked_at(&id).unwrap().is_some());
-    assert!(!key_active());
+    assert!(store.microsoft_blocked_at(&id).await.unwrap().is_some());
+    assert!(!key_active().await);
     found["accountEnabled"] = json!(true);
     queue(&f, 200, None, found.clone());
     pass(&f).await;
-    assert_eq!(store.microsoft_blocked_at(&id).unwrap(), None);
+    assert_eq!(store.microsoft_blocked_at(&id).await.unwrap(), None);
     assert_eq!(
-        store.identity_access(&id).unwrap().version,
+        store.identity_access(&id).await.unwrap().version,
         gate_version + 2
     );
-    assert_eq!(identity()["active"], true);
-    assert!(store.resolve_broker_token(hasher, &personal.token).is_ok());
+    assert_eq!(identity().await["active"], true);
+    assert!(
+        store
+            .resolve_broker_token(hasher, &personal.token)
+            .await
+            .is_ok()
+    );
     assert!(matches!(
-        store.resolve_browser_session(hasher, raw_session),
+        store.resolve_browser_session(hasher, raw_session).await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
-    assert!(key_active());
-    assert!(store.oidc_membership_renewal(&method).unwrap().is_none());
+    assert!(key_active().await);
+    assert!(
+        store
+            .oidc_membership_renewal(&method)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let audit = || {
         std::fs::read_to_string(&f.audit_path)
             .unwrap()
@@ -1047,13 +1105,13 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
     pass(&f).await;
     assert_eq!(audit().len(), 2);
     // A profile update keeps the original allocation and its access key.
-    let allocation = store.principal_account_username(&id).unwrap().name;
+    let allocation = store.principal_account_username(&id).await.unwrap().name;
     found["mail"] = json!("new@example.test");
     queue(&f, 200, None, found);
     pass(&f).await;
-    assert!(key_active());
+    assert!(key_active().await);
     assert_eq!(
-        store.principal_account_username(&id).unwrap().name,
+        store.principal_account_username(&id).await.unwrap().name,
         allocation
     );
     assert_eq!(audit().len(), 3);
@@ -1070,17 +1128,17 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
         f.provider.state.lock().unwrap().graph_requests.len(),
         requests
     );
-    let profile = store.principal(&id).unwrap();
+    let profile = store.principal(&id).await.unwrap();
     assert_eq!(profile.email.as_deref(), Some("new@example.test"));
     assert_eq!(profile.display_name.as_deref(), Some("Directory Person"));
     queue(&f, 404, None, json!({}));
     pass(&f).await;
-    assert!(store.microsoft_blocked_at(&id).unwrap().is_none());
+    assert!(store.microsoft_blocked_at(&id).await.unwrap().is_none());
     // Only Graph's own user-not-found error blocks the last administrator.
     queue(&f, 404, None, resource_not_found());
     pass(&f).await;
-    assert!(store.microsoft_blocked_at(&id).unwrap().is_some());
-    assert_eq!(store.active_admin_principal_count().unwrap(), 0);
+    assert!(store.microsoft_blocked_at(&id).await.unwrap().is_some());
+    assert_eq!(store.active_admin_principal_count().await.unwrap(), 0);
     f.broker.reload_config(&f.config).await;
     assert!(
         f.broker
@@ -1088,6 +1146,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
             .managed_store()
             .unwrap()
             .microsoft_blocked_at(&id)
+            .await
             .unwrap()
             .is_some()
     );
@@ -1107,6 +1166,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
         .managed_store()
         .unwrap()
         .set_principal_enabled(&id, true)
+        .await
         .unwrap();
     assert_eq!(
         restarted
@@ -1114,6 +1174,7 @@ async fn microsoft_directory_worker_blocks_and_lifts_only_from_a_complete_user_r
             .managed_store()
             .unwrap()
             .microsoft_blocked_at(&id)
+            .await
             .unwrap(),
         None
     );
@@ -1132,10 +1193,16 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
     )
     .await;
     assert_signed_in(&response);
-    let id = f.store.list_principals().unwrap().remove(0).principal_id;
+    let id = f
+        .store
+        .list_principals()
+        .await
+        .unwrap()
+        .remove(0)
+        .principal_id;
     let mut disabled = user();
     disabled["accountEnabled"] = json!(false);
-    let admin = token(&f, "pending", PrincipalRole::Admin);
+    let admin = token(&f, "pending", PrincipalRole::Admin).await;
     f.store
         .create_microsoft_enrollment(agent_access_core::MicrosoftEnrollmentCreateRequest {
             principal_id: "pending".into(),
@@ -1143,21 +1210,23 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
             provider_generation: directory(&f).provider_generation(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
-    let snap = enable_directory(&f);
+    let snap = enable_directory(&f).await;
     let on = snap.runtime.managed_store().unwrap();
-    let patch = |id: &str, name: bool| {
+    let patch = async |id: &str, name: bool| {
         on.patch_principal(PrincipalPatchRequest {
             principal_id: id.into(),
             display_name: name.then_some(Some("Manual".into())),
             email: (!name).then_some(Some("manual@example.test".into())),
             status: None,
         })
+        .await
     };
-    assert!(patch(&id, true).is_err());
-    assert!(patch(&id, false).is_err());
-    assert!(patch("pending", true).is_ok());
-    assert!(patch("pending", false).is_err());
+    assert!(patch(&id, true).await.is_err());
+    assert!(patch(&id, false).await.is_err());
+    assert!(patch("pending", true).await.is_ok());
+    assert!(patch("pending", false).await.is_err());
     f.clock.advance_seconds(1);
     let url = format!("/v1/admin/principals/{id}");
     let set_status = |status: &str| {
@@ -1176,17 +1245,21 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
     let cookie = session_cookie(&response).unwrap();
     let raw_session = cookie.strip_prefix("aab_session=").unwrap();
     let hasher = snap.runtime.broker_token_hasher().unwrap();
-    assert!(on.resolve_browser_session(hasher, raw_session).is_ok());
+    assert!(
+        on.resolve_browser_session(hasher, raw_session)
+            .await
+            .is_ok()
+    );
     // Admin disables both before the block and while already blocked.
     for before in [true, false] {
         if before {
-            on.set_principal_enabled(&id, false).unwrap();
+            on.set_principal_enabled(&id, false).await.unwrap();
         }
         queue(&f, 200, None, disabled.clone());
         pass(&f).await;
-        assert!(on.microsoft_blocked_at(&id).unwrap().is_some());
+        assert!(on.microsoft_blocked_at(&id).await.unwrap().is_some());
         assert!(matches!(
-            on.set_principal_enabled(&id, true),
+            on.set_principal_enabled(&id, true).await,
             Err(ManagedStoreError::PrincipalBlockedByMicrosoft)
         ));
         let (_, detail) = get(&f, &admin, &url).await;
@@ -1200,11 +1273,11 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
         }
         queue(&f, 200, None, user());
         pass(&f).await;
-        assert_eq!(on.microsoft_blocked_at(&id).unwrap(), None);
-        assert_eq!(on.principal(&id).unwrap().status, "disabled");
-        on.set_principal_enabled(&id, true).unwrap();
+        assert_eq!(on.microsoft_blocked_at(&id).await.unwrap(), None);
+        assert_eq!(on.principal(&id).await.unwrap().status, "disabled");
+        on.set_principal_enabled(&id, true).await.unwrap();
         assert!(matches!(
-            on.resolve_browser_session(hasher, raw_session),
+            on.resolve_browser_session(hasher, raw_session).await,
             Err(ManagedStoreError::BrokerTokenRevoked)
         ));
     }
@@ -1230,10 +1303,10 @@ async fn microsoft_directory_worker_preserves_local_disables_and_profile_control
             .iter()
             .any(|row| row["principalId"] == id && row["microsoftBlockedAt"].is_string())
     );
-    on.unlink_oidc_login_method(&id, "test").unwrap();
+    on.unlink_oidc_login_method(&id, "test").await.unwrap();
     pass(&f).await;
-    assert_eq!(on.microsoft_blocked_at(&id).unwrap(), None);
-    assert_eq!(on.principal(&id).unwrap().status, "disabled");
+    assert_eq!(on.microsoft_blocked_at(&id).await.unwrap(), None);
+    assert_eq!(on.principal(&id).await.unwrap().status, "disabled");
 }
 
 #[tokio::test]
@@ -1247,11 +1320,17 @@ async fn microsoft_directory_refresh_discards_a_result_after_relink_or_reload() 
     )
     .await;
     assert_signed_in(&login);
-    let id = f.store.list_principals().unwrap().remove(0).principal_id;
+    let id = f
+        .store
+        .list_principals()
+        .await
+        .unwrap()
+        .remove(0)
+        .principal_id;
     // This reload exercises generation fencing on a healthy managed store.
-    token(&f, "local-admin", PrincipalRole::Admin);
+    token(&f, "local-admin", PrincipalRole::Admin).await;
     let state = f.broker.state();
-    enable_directory(&f);
+    enable_directory(&f).await;
     f.clock.advance_seconds(1);
     for reload in [false, true] {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1272,13 +1351,14 @@ async fn microsoft_directory_refresh_discards_a_result_after_relink_or_reload() 
         if reload {
             f.broker.reload_config(&f.config).await;
         } else {
-            f.store.unlink_oidc_login_method(&id, "test").unwrap();
+            f.store.unlink_oidc_login_method(&id, "test").await.unwrap();
             f.store
                 .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
                     principal_id: id.clone(),
                     user_object_id: USER_OBJECT_ID.into(),
                     actor: "test".into(),
                 })
+                .await
                 .unwrap();
         }
         gate.add_permits(1);
@@ -1290,19 +1370,20 @@ async fn microsoft_directory_refresh_discards_a_result_after_relink_or_reload() 
                 RefreshOutcome::Normal
             }
         );
-        assert_eq!(f.store.microsoft_blocked_at(&id).unwrap(), None);
-        assert_eq!(f.store.principal(&id).unwrap().status, "active");
+        assert_eq!(f.store.microsoft_blocked_at(&id).await.unwrap(), None);
+        assert_eq!(f.store.principal(&id).await.unwrap().status, "active");
     }
 }
 
-fn link_test_account(f: &OidcBrowserFixture, principal: &str, object: &str) {
-    token(f, principal, PrincipalRole::User);
+async fn link_test_account(f: &OidcBrowserFixture, principal: &str, object: &str) {
+    token(f, principal, PrincipalRole::User).await;
     f.store
         .link_oidc_login_method(agent_access_core::OidcLoginMethodLinkRequest {
             principal_id: principal.into(),
             user_object_id: object.into(),
             actor: "test".into(),
         })
+        .await
         .unwrap();
 }
 
@@ -1310,10 +1391,11 @@ fn link_test_account(f: &OidcBrowserFixture, principal: &str, object: &str) {
 async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapshot() {
     let f = oidc_browser_fixture(false).await;
     let state = f.broker.state();
-    link_test_account(&f, "person", USER_OBJECT_ID);
-    for binding in f.store.list_external_group_bindings(None).unwrap() {
+    link_test_account(&f, "person", USER_OBJECT_ID).await;
+    for binding in f.store.list_external_group_bindings(None).await.unwrap() {
         f.store
             .set_external_group_binding_enabled(&binding.binding_id, false, "test")
+            .await
             .unwrap();
     }
 
@@ -1353,7 +1435,13 @@ async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapsh
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 1);
     gate.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while f.store.microsoft_blocked_at("person").unwrap().is_none() {
+        while f
+            .store
+            .microsoft_blocked_at("person")
+            .await
+            .unwrap()
+            .is_none()
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -1371,16 +1459,22 @@ async fn microsoft_directory_background_worker_wakes_and_repeats_on_a_new_snapsh
 #[tokio::test]
 async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
     let f = oidc_browser_fixture(false).await;
-    link_test_account(&f, "person", USER_OBJECT_ID);
+    link_test_account(&f, "person", USER_OBJECT_ID).await;
     // An off pass neither contacts Graph nor writes anything.
     pass(&f).await;
     assert_eq!(f.provider.state.lock().unwrap().app_tokens, 0);
-    link_test_account(&f, "second", CLIENT_ID);
-    enable_directory(&f);
+    link_test_account(&f, "second", CLIENT_ID).await;
+    enable_directory(&f).await;
     let before = std::fs::read(&f.audit_path).unwrap_or_default();
-    let unchanged = || {
-        assert_eq!(f.store.principal("person").unwrap().status, "active");
-        assert!(f.store.microsoft_blocked_at("person").unwrap().is_none());
+    let unchanged = async || {
+        assert_eq!(f.store.principal("person").await.unwrap().status, "active");
+        assert!(
+            f.store
+                .microsoft_blocked_at("person")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(std::fs::read(&f.audit_path).unwrap_or_default(), before);
     };
     for (attempt, status) in [500, 404].into_iter().enumerate() {
@@ -1399,18 +1493,29 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
             crate::directory_refresh::refresh_accounts(&state, state.current()).await,
             RefreshOutcome::MicrosoftUnavailable
         );
-        unchanged();
-        let fake = f.provider.state.lock().unwrap();
-        assert_eq!(fake.app_tokens, attempt + 1);
-        assert!(fake.graph_requests.is_empty());
-        assert!(f.store.microsoft_blocked_at("second").unwrap().is_none());
+        unchanged().await;
+        {
+            let fake = f.provider.state.lock().unwrap();
+            assert_eq!(fake.app_tokens, attempt + 1);
+            assert!(fake.graph_requests.is_empty());
+        }
+        assert!(
+            f.store
+                .microsoft_blocked_at("second")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
-    f.store.unlink_oidc_login_method("second", "test").unwrap();
+    f.store
+        .unlink_oidc_login_method("second", "test")
+        .await
+        .unwrap();
     for _ in 0..4 {
         queue(&f, 429, Some("0"), json!({}));
     }
     pass(&f).await;
-    unchanged();
+    unchanged().await;
     for (status, retry, body) in [
         (503, None, json!({})),
         (429, Some("11"), json!({})),
@@ -1427,7 +1532,7 @@ async fn microsoft_directory_active_account_survives_every_inconclusive_read() {
     ] {
         queue(&f, status, retry, body);
         pass(&f).await;
-        unchanged();
+        unchanged().await;
     }
 }
 
@@ -1436,30 +1541,39 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
     let f = oidc_browser_fixture(false).await;
     let state = f.broker.state();
     for (id, object) in [("a", USER_OBJECT_ID), ("b", CLIENT_ID), ("c", GROUP_ID)] {
-        link_test_account(&f, id, object);
+        link_test_account(&f, id, object).await;
     }
-    enable_directory(&f);
-    queue(&f, 503, None, json!({}));
-    queue(
-        &f,
-        200,
-        None,
-        json!({"id":CLIENT_ID,"accountEnabled":false}),
-    );
-    queue(&f, 404, None, resource_not_found());
+    enable_directory(&f).await;
+    // Each account checks database authority independently. Requests can
+    // reach Graph in any order, so script the answer for each user URL.
+    for (object, status, body) in [
+        (USER_OBJECT_ID, 503, json!({})),
+        (
+            CLIENT_ID,
+            200,
+            json!({"id":CLIENT_ID,"accountEnabled":false}),
+        ),
+        (GROUP_ID, 404, resource_not_found()),
+    ] {
+        f.provider.state.lock().unwrap().graph_by_path.insert(
+            format!("/v1.0/users/{object}"),
+            fake_response(status, None, FakeBody::Json(body)),
+        );
+    }
     pass(&f).await;
-    assert!(f.store.microsoft_blocked_at("a").unwrap().is_none());
+    assert!(f.store.microsoft_blocked_at("a").await.unwrap().is_none());
     for id in ["b", "c"] {
-        assert!(f.store.microsoft_blocked_at(id).unwrap().is_some());
+        assert!(f.store.microsoft_blocked_at(id).await.unwrap().is_some());
     }
     let audit = std::fs::read_to_string(&f.audit_path).unwrap();
     assert!(audit.contains("not_found") && audit.contains("disabled"));
 
-    let db = rusqlite::Connection::open(&f.config.managed_store.as_ref().unwrap().path).unwrap();
+    let db = f.store.pg_client().await;
     db.execute(
         "UPDATE principal_login_methods SET status='disabled' WHERE principal_id IN ('b','c')",
-        [],
+        &[],
     )
+    .await
     .unwrap();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     f.provider.state.lock().unwrap().next_graph_gate = Some(gate.clone());
@@ -1476,13 +1590,14 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
     .unwrap();
     db.execute(
         "UPDATE principal_login_methods SET status='disabled' WHERE principal_id='a'",
-        [],
+        &[],
     )
+    .await
     .unwrap();
     gate.add_permits(1);
     assert_eq!(running.await.unwrap(), RefreshOutcome::Normal);
     pass(&f).await;
-    assert!(f.store.microsoft_blocked_at("a").unwrap().is_none());
+    assert!(f.store.microsoft_blocked_at("a").await.unwrap().is_none());
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 4);
 }
 

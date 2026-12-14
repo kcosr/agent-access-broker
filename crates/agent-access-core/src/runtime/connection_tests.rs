@@ -15,16 +15,12 @@ fn stored_credential(username: &str, token: &str) -> ExecutionCredential {
 
 /// Jira on the lookup-trace provider with a per-user connection `connection`
 /// and a per-user grant for `agents`.
-fn connection_config(connection: &str) -> (BrokerConfig, PathBuf) {
+async fn connection_config(connection: &str) -> BrokerConfig {
     let mut config = base_fake_config();
     configure_lookup_trace_jira(&mut config);
-    let store_path = temp_path("connection-selection.sqlite");
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.credentials.connections.insert(
         connection.into(),
         crate::ConnectionConfig {
@@ -48,10 +44,10 @@ fn connection_config(connection: &str) -> (BrokerConfig, PathBuf) {
         },
     );
     config.policy.grants = vec![lookup_trace_grant("per_user", None, &["project-PROJ"])];
-    (config, store_path)
+    config
 }
 
-fn store_token(runtime: &BrokerRuntime, service: &str, token: &str) {
+async fn store_token(runtime: &BrokerRuntime, service: &str, token: &str) {
     let store = runtime.managed_store().unwrap();
     store
         .create_or_update_principal(
@@ -68,6 +64,7 @@ fn store_token(runtime: &BrokerRuntime, service: &str, token: &str) {
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -84,6 +81,7 @@ fn store_token(runtime: &BrokerRuntime, service: &str, token: &str) {
             },
             crate::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
 }
 
@@ -119,10 +117,12 @@ async fn a_connection_token_serves_lookups_and_execution_for_every_managed_kind(
     let provider = Arc::new(LookupTraceProvider::default());
     let observations = provider.observations();
     // The connection's ID, not the consuming service, keys its token rows.
-    let (config, _store) = connection_config("tracker");
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
-    store_token(&runtime, "tracker", "connection-token");
-    store_token(&runtime, "jira", "per-service-token");
+    let config = connection_config("tracker").await;
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
+    store_token(&runtime, "tracker", "connection-token").await;
+    store_token(&runtime, "jira", "per-service-token").await;
     let connection = stored_credential("synthetic-user", "connection-token");
 
     for kind in [
@@ -167,18 +167,19 @@ async fn a_connection_token_serves_lookups_and_execution_for_every_managed_kind(
     assert!(observations.lock().unwrap().is_empty());
 }
 
-#[test]
-fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
+#[tokio::test]
+async fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
     // A connection with the consumer's ID reads that service's rows unchanged.
-    let (config, _store) = connection_config("jira");
-    let runtime = BrokerRuntime::new(config).unwrap();
-    let discover = |kind| {
+    let config = connection_config("jira").await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
+    let discover = async |kind| {
         runtime
             .service_capabilities(&identity(kind), &default_execution_context(), "jira")
+            .await
             .unwrap()
     };
 
-    let missing = discover(Some(crate::PrincipalKind::User));
+    let missing = discover(Some(crate::PrincipalKind::User)).await;
     assert_eq!(missing.availability.state, AvailabilityState::Unavailable);
     assert_eq!(
         missing.availability.requirements,
@@ -188,7 +189,7 @@ fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
             resolution: "user".into(),
         }]
     );
-    let unselected = discover(None);
+    let unselected = discover(None).await;
     assert_eq!(
         unselected.availability.state,
         AvailabilityState::Unavailable
@@ -202,13 +203,13 @@ fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
         }]
     );
 
-    store_token(&runtime, "jira", "existing-token");
+    store_token(&runtime, "jira", "existing-token").await;
     for kind in [
         crate::PrincipalKind::User,
         crate::PrincipalKind::ServiceAccount,
         crate::PrincipalKind::System,
     ] {
-        let service = discover(Some(kind));
+        let service = discover(Some(kind)).await;
         assert_eq!(
             service.availability.state,
             AvailabilityState::Available,
@@ -216,7 +217,7 @@ fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
         );
         assert_eq!(service.actions.len(), 1);
     }
-    assert!(discover(None).actions.is_empty());
+    assert!(discover(None).await.actions.is_empty());
 }
 
 /// A connection with neither OAuth nor a list: each publication gives the
@@ -226,11 +227,11 @@ fn discovery_distinguishes_an_unselected_method_from_a_missing_token() {
 /// account and system keeps it usable. A reload recomputes the type: one
 /// under which Jira offers several types (with a cloud ID) fails until the
 /// connection lists them, and a reload back resolves the type again.
-#[test]
-fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
+#[tokio::test]
+async fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
     use crate::PrincipalKind::{ServiceAccount, System, User};
     const CLOUD_ID: &str = "00000000-0000-0000-0000-000000000000";
-    let (mut config, _store) = connection_config("tracker");
+    let mut config = connection_config("tracker").await;
     config.credentials.connections.insert(
         "tracker".into(),
         crate::ConnectionConfig {
@@ -240,7 +241,7 @@ fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
             oauth: None,
         },
     );
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let token_profiles = |runtime: &BrokerRuntime| {
         runtime.effective_credentials().connections["tracker"]
             .token_profiles
@@ -251,17 +252,18 @@ fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
         runtime.config.credentials.connections["tracker"].token_profiles,
         None
     );
-    let available = |runtime: &BrokerRuntime, kind| {
+    let available = async |runtime: &BrokerRuntime, kind| {
         runtime
             .service_capabilities(&identity(Some(kind)), &default_execution_context(), "jira")
+            .await
             .unwrap()
             .availability
             .state
     };
-    store_token(&runtime, "tracker", "implied-token");
+    store_token(&runtime, "tracker", "implied-token").await;
     for kind in [User, ServiceAccount, System] {
         assert_eq!(
-            available(&runtime, kind),
+            available(&runtime, kind).await,
             AvailabilityState::Available,
             "{kind:?}"
         );
@@ -276,7 +278,7 @@ fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
     jira.allowed_upstream_hosts.push(format!(
         "https://api.atlassian.com/ex/jira/{CLOUD_ID}/rest/api/3/**"
     ));
-    match BrokerRuntime::new_for_reload(gateway.clone(), &runtime) {
+    match BrokerRuntime::reload_for_test(gateway.clone(), &runtime).await {
         Err(RuntimeError::Config(ConfigError::Invalid { errors })) => assert_eq!(
             errors,
             [
@@ -291,22 +293,26 @@ fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
         .get_mut("tracker")
         .unwrap()
         .token_profiles = Some(vec!["atlassian-bearer-token".into()]);
-    let listed = BrokerRuntime::new_for_reload(gateway, &runtime).unwrap();
+    let listed = BrokerRuntime::reload_for_test(gateway, &runtime)
+        .await
+        .unwrap();
     assert_eq!(
         token_profiles(&listed),
         Some(vec!["atlassian-bearer-token".to_string()])
     );
     // The stored classic token is not accepted under that list.
     assert_eq!(
-        available(&listed, ServiceAccount),
+        available(&listed, ServiceAccount).await,
         AvailabilityState::Unavailable
     );
 
-    let back = BrokerRuntime::new_for_reload(config, &listed).unwrap();
+    let back = BrokerRuntime::reload_for_test(config, &listed)
+        .await
+        .unwrap();
     assert_eq!(token_profiles(&back), Some(vec![PROFILE.to_string()]));
     for kind in [User, ServiceAccount, System] {
         assert_eq!(
-            available(&back, kind),
+            available(&back, kind).await,
             AvailabilityState::Available,
             "{kind:?}"
         );
@@ -315,8 +321,8 @@ fn publication_resolves_the_implicit_type_and_reload_recomputes_it() {
 
 #[tokio::test]
 async fn readiness_checks_connection_configuration_without_principals() {
-    let (config, _store) = connection_config("tracker");
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let config = connection_config("tracker").await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     runtime.readiness().await.unwrap();
     // Management resolves a connection's token form by its ID, with the
     // label Jira declares for the profile.
@@ -344,7 +350,7 @@ async fn readiness_checks_connection_configuration_without_principals() {
 #[tokio::test]
 async fn audit_names_the_connection_only_when_a_personal_credential_is_used() {
     let audit_path = temp_path("connection-audit.jsonl");
-    let (mut config, _store) = connection_config("tracker");
+    let mut config = connection_config("tracker").await;
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     configure_lookup_trace_service(&mut config, "synthetic-service-token");
     configure_lookup_trace_lookup(&mut config, "synthetic-lookup-token");
@@ -352,8 +358,9 @@ async fn audit_names_the_connection_only_when_a_personal_credential_is_used() {
         config.clone(),
         vec![Arc::new(LookupTraceProvider::default())],
     )
+    .await
     .unwrap();
-    store_token(&runtime, "tracker", "connection-token");
+    store_token(&runtime, "tracker", "connection-token").await;
     let response = invoke_as(&runtime, identity(Some(crate::PrincipalKind::User))).await;
     assert_eq!(response.status, 200, "{:?}", response.envelope);
     // A principal without a kind fails resolving the personal lookup
@@ -366,6 +373,7 @@ async fn audit_names_the_connection_only_when_a_personal_credential_is_used() {
     config.policy.grants = vec![lookup_trace_grant("service", None, &["project-PROJ"])];
     let service =
         BrokerRuntime::with_providers(config, vec![Arc::new(LookupTraceProvider::default())])
+            .await
             .unwrap();
     let response = invoke_as(&service, identity(Some(crate::PrincipalKind::User))).await;
     assert_eq!(response.status, 200, "{:?}", response.envelope);
@@ -422,14 +430,16 @@ async fn invoke_project(runtime: &BrokerRuntime, project: &str) -> BrokerRespons
 #[tokio::test]
 async fn a_denial_after_a_personal_lookup_names_the_connection_it_used() {
     let audit_path = temp_path("connection-lookup-denial-audit.jsonl");
-    let (mut config, _store) = connection_config("tracker");
+    let mut config = connection_config("tracker").await;
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     configure_lookup_trace_service(&mut config, "synthetic-service-token");
     configure_lookup_trace_lookup(&mut config, "synthetic-lookup-token");
     let provider = Arc::new(LookupTraceProvider::default());
     let observations = provider.observations();
-    let runtime = BrokerRuntime::with_providers(config.clone(), vec![provider]).unwrap();
-    store_token(&runtime, "tracker", "connection-token");
+    let runtime = BrokerRuntime::with_providers(config.clone(), vec![provider])
+        .await
+        .unwrap();
+    store_token(&runtime, "tracker", "connection-token").await;
     let denied = invoke_project(&runtime, "OPS").await;
     assert_eq!(denied.status, 403, "{:?}", denied.envelope);
     assert_eq!(
@@ -457,7 +467,9 @@ async fn a_denial_after_a_personal_lookup_names_the_connection_it_used() {
     config.policy.grants = vec![lookup_trace_grant("service", None, &["project-PROJ"])];
     let provider = Arc::new(LookupTraceProvider::default());
     let shared_observations = provider.observations();
-    let service = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let service = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let denied = invoke_project(&service, "OPS").await;
     assert_eq!(denied.status, 403, "{:?}", denied.envelope);
     assert_eq!(shared_observations.lock().unwrap().len(), 1);
@@ -495,7 +507,7 @@ const RELAY_SECRET: &str = "fixture-connection-relay-credential";
 /// and `sys` (system) belong to `agents` and each holds a token for the
 /// `tracker` connection Jira consumes. Callers reach it with Broker bearer
 /// tokens, Git Basic broker tokens, or a relayed username assertion.
-fn managed_matrix() -> (
+async fn managed_matrix() -> (
     BrokerRuntime,
     Arc<Mutex<Vec<CredentialObservation>>>,
     TempDir,
@@ -503,20 +515,17 @@ fn managed_matrix() -> (
     let directory = TempDir::new().unwrap();
     #[cfg(unix)]
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let store_path = directory.path().join("matrix.sqlite");
-    let store_config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    // Managed policy subjects must exist before the runtime validates them.
-    let store = ManagedStore::open(
-        &store_config,
-        &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    // Use the same private deployment when seeding the managed policy
+    // subjects and when the runtime validates their grants.
+    let mut config = connection_config("tracker").await;
+    let store = config
+        .postgresql
+        .as_ref()
+        .unwrap()
+        .fixture
+        .as_ref()
+        .unwrap()
+        .store();
     store
         .create_group(
             crate::GroupWriteRequest {
@@ -529,6 +538,7 @@ fn managed_matrix() -> (
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for (principal, kind) in [
         ("alice", "user"),
@@ -550,11 +560,13 @@ fn managed_matrix() -> (
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        store.add_group(principal, "agents", "admin").unwrap();
+        store.add_group(principal, "agents", "admin").await.unwrap();
     }
     store
         .create_username_binding("alice", "linux", "Alice", false, "admin")
+        .await
         .unwrap();
     drop(store);
 
@@ -566,8 +578,6 @@ fn managed_matrix() -> (
     .unwrap();
     let relay = directory.path().join("relay.token");
     fs::write(&relay, RELAY_SECRET).unwrap();
-    let (mut config, _) = connection_config("tracker");
-    config.managed_store = Some(store_config);
     config.identity = IdentityConfig {
         trusted_callers: BTreeMap::from([(
             "relay".to_string(),
@@ -601,7 +611,9 @@ fn managed_matrix() -> (
     });
     let provider = Arc::new(LookupTraceProvider::default());
     let observations = provider.observations();
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let store = runtime.managed_store().unwrap();
     for principal in ["alice", "svc", "sys"] {
         store
@@ -619,12 +631,13 @@ fn managed_matrix() -> (
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
     }
     (runtime, observations, directory)
 }
 
-fn agent_token(runtime: &BrokerRuntime, principal: &str) -> String {
+async fn agent_token(runtime: &BrokerRuntime, principal: &str) -> String {
     runtime
         .managed_store()
         .unwrap()
@@ -639,6 +652,7 @@ fn agent_token(runtime: &BrokerRuntime, principal: &str) -> String {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -654,6 +668,7 @@ async fn assert_selected(
 ) {
     let service = runtime
         .service_capabilities(&identity, &default_execution_context(), "jira")
+        .await
         .unwrap();
     observations.lock().unwrap().clear();
     let response = invoke_as(runtime, identity).await;
@@ -688,23 +703,24 @@ async fn assert_selected(
 
 #[tokio::test]
 async fn every_ingress_carries_the_principal_kind_that_selects_the_connection() {
-    let (runtime, observations, _directory) = managed_matrix();
+    let (runtime, observations, _directory) = managed_matrix().await;
     runtime.readiness().await.unwrap();
     for (principal, kind) in [
         ("alice", crate::PrincipalKind::User),
         ("svc", crate::PrincipalKind::ServiceAccount),
         ("sys", crate::PrincipalKind::System),
     ] {
-        let token = agent_token(&runtime, principal);
+        let token = agent_token(&runtime, principal).await;
         // Broker bearer.
         let mut headers = HeaderMap::new();
         headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-        let identity = runtime.resolve_identity(&headers).unwrap();
+        let identity = runtime.resolve_identity(&headers).await.unwrap();
         assert_eq!(identity.principal_kind, Some(kind), "bearer {principal}");
         assert_selected(&runtime, &observations, identity, Some(principal), "bearer").await;
         // Git Basic with the Broker token as the password.
         let identity = runtime
             .resolve_gateway_basic_broker_token(&token)
+            .await
             .unwrap()
             .identity;
         assert_eq!(identity.principal_kind, Some(kind), "git basic {principal}");
@@ -728,6 +744,7 @@ async fn every_ingress_carries_the_principal_kind_that_selects_the_connection() 
     let admission = runtime.admit_mcp_ingress(&headers).unwrap();
     let identity = runtime
         .resolve_admitted_identity_with_proof(&headers, &admission)
+        .await
         .unwrap()
         .identity;
     assert_eq!(identity.principal, "alice");
@@ -763,7 +780,7 @@ async fn every_ingress_carries_the_principal_kind_that_selects_the_connection() 
 async fn static_principals_carry_their_managed_rows_kind() {
     let provider = Arc::new(LookupTraceProvider::default());
     let observations = provider.observations();
-    let (mut config, store_path) = connection_config("tracker");
+    let mut config = connection_config("tracker").await;
     let token_path = write_temp_secret("static-agent-token");
     config.identity = static_identity_config(
         "required",
@@ -771,7 +788,9 @@ async fn static_principals_carry_their_managed_rows_kind() {
         "agent-one",
         vec!["agents".to_string()],
     );
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "X-Agent-Access-Identity-Token",
@@ -779,7 +798,7 @@ async fn static_principals_carry_their_managed_rows_kind() {
     );
 
     // No managed row: no kind, so no personal method.
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(identity.principal_kind, None);
     assert_selected(
         &runtime,
@@ -791,11 +810,12 @@ async fn static_principals_carry_their_managed_rows_kind() {
     .await;
 
     // A managed user row with a token for the connection.
-    store_token(&runtime, "tracker", "static-token");
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    store_token(&runtime, "tracker", "static-token").await;
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(identity.principal_kind, Some(crate::PrincipalKind::User));
     let service = runtime
         .service_capabilities(&identity, &default_execution_context(), "jira")
+        .await
         .unwrap();
     assert_eq!(service.availability.state, AvailabilityState::Available);
     observations.lock().unwrap().clear();
@@ -821,8 +841,9 @@ async fn static_principals_carry_their_managed_rows_kind() {
             email: None,
             status: Some("disabled".into()),
         })
+        .await
         .unwrap();
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(identity.principal_kind, None);
     assert_selected(
         &runtime,
@@ -834,11 +855,14 @@ async fn static_principals_carry_their_managed_rows_kind() {
     .await;
 
     // A store that cannot answer fails the resolution closed.
-    let conn = rusqlite::Connection::open(&store_path).unwrap();
-    conn.execute("ALTER TABLE principals RENAME TO principals_moved", [])
+    let conn =
+        crate::postgresql::test_support::test_client(runtime.config.postgresql.as_ref().unwrap())
+            .await;
+    conn.batch_execute("ALTER TABLE main.principals RENAME TO principals_moved")
+        .await
         .unwrap();
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Unavailable
     );
 }
@@ -848,7 +872,7 @@ async fn static_principals_carry_their_managed_rows_kind() {
 /// managed row's kind changed.
 #[tokio::test]
 async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
-    let (mut config, _store_path) = connection_config("tracker");
+    let mut config = connection_config("tracker").await;
     let token_path = write_temp_secret("static-command-token");
     config.identity = static_identity_config(
         "required",
@@ -858,6 +882,7 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
     );
     let runtime =
         BrokerRuntime::with_providers(config, vec![Arc::new(LookupTraceProvider::default())])
+            .await
             .unwrap();
     let store = runtime.managed_store().unwrap();
     let principal = |kind: &str| crate::PrincipalWriteRequest {
@@ -876,13 +901,14 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
             principal("service_account"),
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "X-Agent-Access-Identity-Token",
         "static-command-token".parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(
         identity.principal_kind,
         Some(crate::PrincipalKind::ServiceAccount)
@@ -897,6 +923,7 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
             principal("system"),
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let stale = runtime.command_caller(&identity).await.unwrap_err();
     assert_eq!(stale.reason_code(), ReasonCode::ServiceActionDenied);
@@ -904,7 +931,7 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
         stale.message,
         "the caller's principal kind changed after admission"
     );
-    let current = runtime.resolve_identity(&headers).unwrap();
+    let current = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(current.principal_kind, Some(crate::PrincipalKind::System));
     assert_eq!(
         runtime.command_caller(&current).await.unwrap().kind,
@@ -914,7 +941,7 @@ async fn command_dispatch_refuses_a_static_principal_whose_kind_changed() {
 
 /// A personal Git token for `agent-one` through the connection `gitlab`,
 /// stored as `profile`: basic for `git-basic-api-token`, bearer otherwise.
-fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
+async fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
     let store = runtime.managed_store().unwrap();
     store
         .create_or_update_principal(
@@ -931,6 +958,7 @@ fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let basic = matches!(
         profile,
@@ -959,6 +987,7 @@ fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
             },
             crate::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
 }
 
@@ -967,17 +996,14 @@ fn store_git_token(runtime: &BrokerRuntime, profile: &str) {
 /// `machines` unless empty, with a fetch grant for `agent-one`. Nothing
 /// listens at the upstream it is then pointed at: a request that got
 /// through would fail to connect instead of being refused.
-fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRuntime {
+async fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRuntime {
     let identity_token_path = write_temp_secret("agent-one-token");
     let mut config = base_fake_config();
     config.identity =
         static_identity_config("required", &identity_token_path, "agent-one", Vec::new());
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: temp_path("gateway-connection.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     let list = |profiles: &[&str]| {
         (!profiles.is_empty()).then(|| profiles.iter().map(|profile| (*profile).into()).collect())
     };
@@ -1015,7 +1041,7 @@ fn git_connection_runtime(people: &[&str], machines: &[&str]) -> BrokerRuntime {
         credential_mode: "per_user".into(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut unreachable = (*runtime.config).clone();
     let gateway = unreachable.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = "http://127.0.0.1:9".into();
@@ -1074,7 +1100,8 @@ async fn each_kind_reads_the_stored_row_only_under_a_profile_its_list_accepts() 
     let runtime = git_connection_runtime(
         &["git-bearer-token"],
         &["git-bearer-token", "git-basic-api-token"],
-    );
+    )
+    .await;
     let basic = agent_access_provider::test_support::credential_with_profile(
         basic_credential("deploy-user", "personal-git-token"),
         "git-basic-api-token",
@@ -1089,7 +1116,7 @@ async fn each_kind_reads_the_stored_row_only_under_a_profile_its_list_accepts() 
         response.envelope.reason_code
     };
 
-    store_git_token(&runtime, "git-basic-api-token");
+    store_git_token(&runtime, "git-basic-api-token").await;
     for kind in [ServiceAccount, System] {
         assert_eq!(
             git_fetch_credential(&runtime, agent_one(&runtime, Some(kind)))
@@ -1111,7 +1138,7 @@ async fn each_kind_reads_the_stored_row_only_under_a_profile_its_list_accepts() 
     );
 
     // Replacing it with the bearer type serves every managed kind.
-    store_git_token(&runtime, "git-bearer-token");
+    store_git_token(&runtime, "git-bearer-token").await;
     for kind in [User, ServiceAccount, System] {
         assert_eq!(
             git_fetch_credential(&runtime, agent_one(&runtime, Some(kind)))
@@ -1155,8 +1182,8 @@ async fn each_kind_reads_the_stored_row_only_under_a_profile_its_list_accepts() 
 /// and Git verification both refuse any other before anything is sent.
 #[tokio::test]
 async fn the_git_gateway_refuses_route_bound_and_undeclared_token_profiles() {
-    let runtime = git_connection_runtime(&["git-bearer-token"], &["git-bearer-token"]);
-    store_git_token(&runtime, "git-bearer-token");
+    let runtime = git_connection_runtime(&["git-bearer-token"], &["git-bearer-token"]).await;
+    store_git_token(&runtime, "git-bearer-token").await;
     let identity = agent_one(&runtime, Some(crate::PrincipalKind::User));
     let prepare = |runtime: BrokerRuntime| {
         let identity = identity.clone();
@@ -1237,7 +1264,7 @@ async fn the_git_gateway_refuses_route_bound_and_undeclared_token_profiles() {
         .unwrap()
         .token_profiles = Some(vec!["git-retired-token".into()]);
     retired.effective_credentials = Arc::new(credentials);
-    store_git_token(&retired, "git-retired-token");
+    store_git_token(&retired, "git-retired-token").await;
     let refused = *prepare(retired.clone()).await.err().unwrap();
     assert_eq!(
         refused.envelope.reason_code,
@@ -1266,7 +1293,7 @@ async fn the_git_gateway_refuses_route_bound_and_undeclared_token_profiles() {
 #[tokio::test]
 async fn the_git_gateway_refuses_atlassian_token_profiles() {
     use crate::PrincipalKind::User;
-    let runtime = git_connection_runtime(&["git-bearer-token"], &[]);
+    let runtime = git_connection_runtime(&["git-bearer-token"], &[]).await;
     let jira: agent_access_jira::JiraProviderConfig = serde_json::from_value(json!({
         "tenant_host": "example.atlassian.net",
         "cloud_id": "00000000-0000-0000-0000-000000000000",
@@ -1302,7 +1329,7 @@ async fn the_git_gateway_refuses_atlassian_token_profiles() {
             .unwrap()
             .token_profiles = Some(vec![profile.into()]);
         routed.effective_credentials = Arc::new(credentials);
-        store_git_token(&routed, profile);
+        store_git_token(&routed, profile).await;
         let identity = agent_one(&routed, Some(User));
 
         let refused = *git_fetch_credential(&routed, identity.clone())
@@ -1340,9 +1367,9 @@ async fn the_git_gateway_refuses_atlassian_token_profiles() {
 /// Runtime admission validates every published descriptor, so one that
 /// repeats a token profile, such as an unrestricted declaration followed by
 /// a route-bound one, fails before any credential is presented.
-#[test]
-fn admission_rejects_a_descriptor_repeating_a_token_profile() {
-    let (config, _store) = connection_config("tracker");
+#[tokio::test]
+async fn admission_rejects_a_descriptor_repeating_a_token_profile() {
+    let config = connection_config("tracker").await;
     let provider = LookupTraceProvider::default();
     let descriptor = agent_access_provider::test_support::DescribedProvider::descriptor(&provider)
         .with_credentials(
@@ -1357,7 +1384,8 @@ fn admission_rejects_a_descriptor_repeating_a_token_profile() {
         BrokerRuntime::with_providers(
             config,
             vec![ServiceProvider::new(descriptor, Arc::new(provider))],
-        ),
+        )
+        .await,
         "service jira declares token profile atlassian-api-token more than once",
     );
 }

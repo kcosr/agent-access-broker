@@ -21,12 +21,18 @@ impl Stop {
             Self::Check(WatcherCheckError::Backend(error)) => (
                 "not_attempted",
                 match error {
+                    E::Credential(error) if agent_access_atlassian::is_transfer_refusal(error) => {
+                        "owner_unavailable"
+                    }
                     E::Unauthorized | E::Credential(_) | E::Unroutable(_) => "credential_failed",
                     E::RateLimited(_) => "rate_limited",
                     _ => "issue_check_failed",
                 },
             ),
             Self::Write(error) => match error {
+                E::Credential(error) if agent_access_atlassian::is_transfer_refusal(error) => {
+                    ("not_sent", "owner_unavailable")
+                }
                 E::Unauthorized | E::Credential(_) | E::Unroutable(_) => {
                     ("not_applied", "credential_failed")
                 }
@@ -88,6 +94,11 @@ impl Stop {
         }
         let error = self.first_error();
         if accepted > 0 {
+            if agent_access_atlassian::is_transfer_refusal(&error) {
+                return error
+                    .with_result(result)
+                    .with_mutation_receipt(MutationReceipt::unknown());
+            }
             let partial = ProviderError::error(
                 ReasonCode::UpstreamFailed,
                 "The watcher batch stopped before completion",

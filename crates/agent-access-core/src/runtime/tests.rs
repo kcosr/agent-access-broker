@@ -19,7 +19,7 @@ mod trusted_user;
 use crate::{
     BrokerTokensConfig, CredentialEncryptionConfig, CredentialEncryptionKeyConfig,
     CredentialsConfig, DeploymentConfig, IdentityConfig, IdentityGroupConfig, IdentitySourceConfig,
-    ManagedStoreConfig, PolicyGrantConfig, StaticPrincipalConfig,
+    PolicyGrantConfig, StaticPrincipalConfig,
 };
 use agent_access_provider::LookupRequirement;
 use async_trait::async_trait;
@@ -97,8 +97,9 @@ fn invoke_request_distinguishes_omission_and_rejects_null_or_retired_controls() 
 #[tokio::test]
 async fn response_options_follow_provider_action_resolution_without_provider_execution() {
     let provider = Arc::new(ResponseResolutionTraceProvider::default());
-    let runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
 
     let invoke = |action: &'static str| {
         runtime.invoke(
@@ -141,8 +142,9 @@ async fn response_options_follow_provider_action_resolution_without_provider_exe
 #[tokio::test]
 async fn invocation_identity_admission_precedes_action_and_response_option_resolution() {
     let provider = Arc::new(ResponseResolutionTraceProvider::default());
-    let runtime =
-        BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(base_fake_config(), vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
     let denied_identity = IdentityContext {
         caller_id: None,
         principal: "broker-admin".to_string(),
@@ -336,20 +338,8 @@ fn set_resource_contexts(config: &mut BrokerConfig) {
     }
 }
 
-fn seed_test_resource_catalog(store_path: &Path) {
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: store_path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    drop(store);
-    let conn = rusqlite::Connection::open(store_path).unwrap();
+async fn seed_test_resource_catalog(config: &BrokerConfig) {
+    let conn = configured_store(config).pg_client().await;
     let now = Utc::now().to_rfc3339();
     for resource in test_resources() {
         let (kind, value) = match resource.selector {
@@ -358,7 +348,7 @@ fn seed_test_resource_catalog(store_path: &Path) {
             ResourceSelector::All => ("all", String::new()),
             other => panic!("untested selector {other:?}"),
         };
-        conn.execute("INSERT OR IGNORE INTO resources (resource_id,resource_type,selector_kind,selector_value,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES (?1,?2,?3,?4,?5,1,1,?6,'admin',?6,'admin')",rusqlite::params![resource.id,resource.resource_type.as_str(),kind,value,serde_json::to_string(&resource.allowed_execution_contexts).unwrap(),now]).unwrap();
+        conn.execute("INSERT INTO resources (resource_id,resource_type,selector_kind,selector_value,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ($1,$2,$3,$4,$5,1,1,$6,'admin',$6,'admin') ON CONFLICT (resource_id) DO NOTHING",&[&resource.id, &resource.resource_type.as_str(), &kind, &value, &serde_json::to_string(&resource.allowed_execution_contexts).unwrap(), &now]).await.unwrap();
     }
 }
 
@@ -418,6 +408,7 @@ fn runtime_with_replaced_config(runtime: &BrokerRuntime, config: BrokerConfig) -
         runtime.config_generation.unwrap_or(0),
     )));
     BrokerRuntime {
+        inputs: Arc::clone(&runtime.inputs),
         gateways: Arc::clone(&runtime.gateways),
         gateway_configs: Arc::new(config.gateways.clone()),
         effective_credentials: Arc::new(config.credentials.clone()),
@@ -1380,31 +1371,33 @@ async fn writer_stamps_every_record_with_a_fresh_uuid_v7_and_the_node_id() {
     }
 }
 
-#[test]
-fn runtime_uses_the_configured_node_id_or_the_host_name() {
+#[tokio::test]
+async fn runtime_uses_the_configured_node_id_or_the_host_name() {
     let mut config = base_fake_config();
     config.deployment.node_id = Some("broker-test-1".to_string());
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(runtime.node_id(), "broker-test-1");
 
-    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+    let runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     assert_eq!(
         Ok(runtime.node_id().to_string()),
         crate::resolve_node_id(&DeploymentConfig::default())
     );
 }
 
-#[test]
-fn command_registry_is_shared_across_generations_but_not_brokers() {
-    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
-    let reloaded = BrokerRuntime::new_for_reload(base_fake_config(), &runtime).unwrap();
+#[tokio::test]
+async fn command_registry_is_shared_across_generations_but_not_brokers() {
+    let runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
+    let reloaded = BrokerRuntime::reload_for_test(base_fake_config(), &runtime)
+        .await
+        .unwrap();
     assert!(
         runtime
             .command_registry()
             .ptr_eq(reloaded.command_registry())
     );
 
-    let another_broker = BrokerRuntime::new(base_fake_config()).unwrap();
+    let another_broker = BrokerRuntime::new(base_fake_config()).await.unwrap();
     assert!(
         !runtime
             .command_registry()
@@ -1412,15 +1405,15 @@ fn command_registry_is_shared_across_generations_but_not_brokers() {
     );
 }
 
-#[test]
-fn runtime_exposes_its_audit_store_type_path_and_database_id() {
+#[tokio::test]
+async fn runtime_exposes_its_audit_store_type_path_and_database_id() {
     let path = temp_path("runtime-store.audit.sqlite");
     let mut config = base_fake_config();
     config.audit = Some(crate::AuditConfig::new(
         crate::AuditStoreType::Sqlite,
         path.display().to_string(),
     ));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let store = runtime.audit_store().unwrap();
     assert_eq!(store.store_type(), crate::AuditStoreType::Sqlite);
     assert_eq!(store.path(), path.as_path());
@@ -1431,13 +1424,14 @@ fn runtime_exposes_its_audit_store_type_path_and_database_id() {
     let mut config = base_fake_config();
     let jsonl = temp_path("runtime-store.audit.jsonl");
     config.audit = Some(jsonl_audit_config(jsonl.display().to_string()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let store = runtime.audit_store().unwrap();
     assert_eq!(store.store_type(), crate::AuditStoreType::Jsonl);
     assert_eq!(store.database_id(), None);
 
     assert!(
         BrokerRuntime::new(base_fake_config())
+            .await
             .unwrap()
             .audit_store()
             .is_none()
@@ -1893,7 +1887,7 @@ async fn invoke_malformed_gitlab_draft_readback(
         events: captured.clone(),
     });
     let _guard = tracing::subscriber::set_default(subscriber);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     #[cfg(unix)]
     if let Some(audit_path) = &audit_path {
         fs::set_permissions(
@@ -2562,7 +2556,9 @@ async fn per_user_only_lookup_backed_action_uses_user_credential_for_pre_scope_l
     config.credentials.service.clear();
     config.credentials.lookup.clear();
     config.policy.grants = vec![lookup_trace_grant("per_user", None, &["project-PROJ"])];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "PROJ").await;
 
@@ -2602,7 +2598,9 @@ async fn confluence_per_user_only_lookup_backed_action_uses_user_credential_for_
         None,
         &["space-ENG"],
     )];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response =
         invoke_lookup_trace_for_service(&runtime, "confluence", "page.view", "space", "ENG").await;
@@ -2635,7 +2633,9 @@ async fn mixed_lookup_backed_action_uses_shared_lookup_then_user_execution() {
         lookup_trace_grant("service", Some(10), &["project-ENG"]),
         lookup_trace_grant("per_user", Some(20), &["project-PROJ"]),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "PROJ").await;
 
@@ -2663,7 +2663,9 @@ async fn service_lookup_backed_action_uses_shared_lookup_and_service_execution()
     configure_lookup_trace_service(&mut config, "service-token");
     configure_lookup_trace_lookup(&mut config, "lookup-token");
     config.policy.grants = vec![lookup_trace_grant("service", None, &["project-TEST"])];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "TEST").await;
 
@@ -2699,7 +2701,9 @@ async fn jira_dependency_policy_denies_when_either_resolved_project_is_outside_g
         credential_mode: "service".to_string(),
         priority: None,
     }];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -2748,7 +2752,9 @@ async fn jira_parent_policy_denies_when_either_resolved_project_is_outside_grant
         credential_mode: "service".to_string(),
         priority: None,
     }];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -2800,7 +2806,9 @@ async fn jira_issue_update_grant_does_not_authorize_parent_set() {
         credential_mode: "service".to_string(),
         priority: None,
     }];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -2862,7 +2870,9 @@ async fn jira_issue_create_grant_does_not_authorize_child_create() {
         credential_mode: "service".to_string(),
         priority: None,
     }];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -2922,7 +2932,9 @@ async fn high_priority_per_user_wildcard_shadows_lower_service_lookup_candidate(
         lookup_trace_grant("per_user", Some(100), &["project-all"]),
         lookup_trace_grant("service", Some(10), &["project-PROJ"]),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "PROJ").await;
 
@@ -2954,7 +2966,9 @@ async fn same_precedence_per_user_wildcard_and_service_finite_denies_when_scope_
         lookup_trace_grant("per_user", None, &["project-all"]),
         lookup_trace_grant("service", None, &["project-ENG"]),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "ENG").await;
 
@@ -2981,7 +2995,9 @@ async fn same_precedence_per_user_wildcard_and_service_finite_permits_when_scope
         lookup_trace_grant("per_user", None, &["project-all"]),
         lookup_trace_grant("service", None, &["project-ENG"]),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "OPS").await;
 
@@ -3009,7 +3025,9 @@ async fn missing_per_user_lookup_credential_fails_without_shared_lookup_fallback
     configure_lookup_trace_lookup(&mut config, "lookup-token");
     configure_lookup_trace_missing_per_user(&mut config, "per-user-token");
     config.policy.grants = vec![lookup_trace_grant("per_user", None, &["project-PROJ"])];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "PROJ").await;
 
@@ -3031,7 +3049,9 @@ async fn no_candidate_lookup_backed_action_denies_before_upstream_lookup() {
     configure_lookup_trace_lookup(&mut config, "lookup-token");
     config.policy.grants = vec![lookup_trace_grant("service", None, &["project-TEST"])];
     config.policy.grants[0].subjects = vec!["group:other".to_string()];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace(&runtime, "TEST").await;
 
@@ -3064,7 +3084,9 @@ async fn execution_context_mismatch_denies_before_upstream_lookup() {
     let mut grant = lookup_trace_grant("service", None, &["project-TEST"]);
     grant.execution_contexts = Some(vec!["interactive".to_string()]);
     config.policy.grants = vec![grant];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = invoke_lookup_trace_in_context(&runtime, "TEST", "automation").await;
 
@@ -3093,7 +3115,9 @@ async fn token_execution_context_mismatch_denies_before_upstream_lookup() {
     let mut grant = lookup_trace_grant("service", None, &["project-TEST"]);
     grant.execution_contexts = Some(vec!["automation".to_string()]);
     config.policy.grants = vec![grant];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let identity = shell_token_identity(json!({
         "allowedServices": ["jira"],
         "readOnly": false, "allowedExecutionContexts": ["interactive"]
@@ -3132,9 +3156,9 @@ async fn token_execution_context_mismatch_denies_before_upstream_lookup() {
     assert!(observations.lock().unwrap().is_empty());
 }
 
-#[test]
-fn context_binding_and_service_context_intersection_are_enforced() {
-    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+#[tokio::test]
+async fn context_binding_and_service_context_intersection_are_enforced() {
+    let runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     let default = default_execution_context();
     let unbound = shell_token_identity(json!({"readOnly":false,"allowedServices":["fake"]}));
     assert!(
@@ -3179,7 +3203,9 @@ async fn token_action_denies_before_lookup_and_resource_denies_before_execution(
         None,
         &["project-TEST", "project-OPS"],
     )];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let invoke = |identity: IdentityContext, project: &'static str| {
         runtime.invoke(
             governed(OperationContext {
@@ -3253,12 +3279,12 @@ async fn token_action_denies_before_lookup_and_resource_denies_before_execution(
     );
 }
 
-#[test]
-fn token_search_boundary_intersects_policy_before_provider_dispatch() {
+#[tokio::test]
+async fn token_search_boundary_intersects_policy_before_provider_dispatch() {
     let mut config = base_fake_config();
     configure_lookup_trace_jira(&mut config);
     config.policy.grants.clear();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = shell_token_identity(
         json!({"readOnly": false, "allowedExecutionContexts": ["default"],
             "allowedServices": ["jira"],
@@ -3317,7 +3343,9 @@ async fn token_search_boundary_is_narrowed_in_provider_search_authorization() {
         None,
         &["project-all"],
     )];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -3373,7 +3401,9 @@ async fn empty_token_search_intersection_denies_without_provider_invocation() {
         None,
         &["project-OPS"],
     )];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let response = runtime
         .invoke(
@@ -3410,8 +3440,8 @@ async fn empty_token_search_intersection_denies_without_provider_invocation() {
     assert!(preflights.lock().unwrap().is_empty());
 }
 
-#[test]
-fn token_action_boundary_filters_caller_discovery() {
+#[tokio::test]
+async fn token_action_boundary_filters_caller_discovery() {
     let provider = Arc::new(DependencyPolicyTraceProvider::with_extra_actions(
         "issue.view",
         &["issue.update"],
@@ -3424,7 +3454,9 @@ fn token_action_boundary_filters_caller_discovery() {
         actions: vec!["issue.view".to_string(), "issue.update".to_string()],
         ..lookup_trace_grant("service", None, &["project-ENG"])
     }];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let identity = shell_token_identity(
         json!({"readOnly": false, "allowedExecutionContexts": ["default"],
             "allowedServices": ["jira"],
@@ -3434,7 +3466,9 @@ fn token_action_boundary_filters_caller_discovery() {
         }),
     );
 
-    let services = runtime.visible_services(&identity, &default_execution_context());
+    let services = runtime
+        .visible_services(&identity, &default_execution_context())
+        .await;
 
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].service, "jira");
@@ -3468,8 +3502,8 @@ fn stored_agent_token_caveats_reject_malformed_and_retired_contexts() {
     );
 }
 
-#[test]
-fn agent_token_options_preserve_configured_context_order_and_union_groups() {
+#[tokio::test]
+async fn agent_token_options_preserve_configured_context_order_and_union_groups() {
     let mut config = base_fake_config();
     config.execution_context = Some(crate::ExecutionContextConfig {
         allowed_values: vec!["automation".to_string(), "interactive".to_string()],
@@ -3484,7 +3518,7 @@ fn agent_token_options_preserve_configured_context_order_and_union_groups() {
     interactive.subjects = vec!["group:other".to_string()];
     interactive.execution_contexts = Some(vec!["interactive".to_string()]);
     config.policy.grants = vec![interactive, automation];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = IdentityContext {
         policy_groups: vec!["agents".to_string(), "other".to_string()],
         groups: vec!["agents".to_string(), "other".to_string()],
@@ -3517,8 +3551,8 @@ fn agent_token_options_preserve_configured_context_order_and_union_groups() {
     }
 }
 
-#[test]
-fn agent_token_options_carry_service_metadata_outside_the_default_context() {
+#[tokio::test]
+async fn agent_token_options_carry_service_metadata_outside_the_default_context() {
     let mut config = base_fake_config();
     config.execution_context = Some(crate::ExecutionContextConfig {
         allowed_values: vec!["default".to_string(), "external".to_string()],
@@ -3546,11 +3580,12 @@ fn agent_token_options_carry_service_metadata_outside_the_default_context() {
     git.actions.push("repo.push".to_string());
     git.execution_contexts = Some(vec!["external".to_string()]);
     config.policy.grants = vec![echo, git];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = agent_one_identity();
     assert!(
         runtime
             .visible_services(&identity, &default_execution_context())
+            .await
             .is_empty(),
         "the identity must have no access in the configured default context"
     );
@@ -3613,8 +3648,8 @@ fn agent_token_options_carry_service_metadata_outside_the_default_context() {
     }
 }
 
-#[test]
-fn agent_token_options_exclude_only_same_band_wildcard_credential_overlap() {
+#[tokio::test]
+async fn agent_token_options_exclude_only_same_band_wildcard_credential_overlap() {
     let provider = Arc::new(LookupTraceProvider::default());
     let mut config = base_fake_config();
     configure_lookup_trace_jira(&mut config);
@@ -3625,7 +3660,9 @@ fn agent_token_options_exclude_only_same_band_wildcard_credential_overlap() {
         lookup_trace_grant("per_user", None, &["project-all"]),
         lookup_trace_grant("service", None, &["project-ENG"]),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
 
     let options = runtime.agent_token_options_for_identity(&agent_one_identity());
 
@@ -3643,8 +3680,8 @@ fn agent_token_options_exclude_only_same_band_wildcard_credential_overlap() {
     );
 }
 
-#[test]
-fn search_token_options_preserve_authored_contexts_and_report_effective_precedence() {
+#[tokio::test]
+async fn search_token_options_preserve_authored_contexts_and_report_effective_precedence() {
     let provider = Arc::new(SearchPreflightTraceProvider::default());
     let mut config = base_fake_config();
     configure_lookup_trace_jira(&mut config);
@@ -3696,7 +3733,9 @@ fn search_token_options_preserve_authored_contexts_and_report_effective_preceden
             &["project-OPS"],
         ),
     ];
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let mut missing_scope = search_grant(
         "group:agents",
         "missing-scope",
@@ -3815,8 +3854,8 @@ fn omitted_toml_execution_context_normalizes_to_builtin_default() {
     assert_eq!(toml.execution_contexts, vec![default_execution_context()]);
 }
 
-#[test]
-fn runtime_startup_sweeps_stale_upload_spool_files() {
+#[tokio::test]
+async fn runtime_startup_sweeps_stale_upload_spool_files() {
     let dir = temp_path("upload-spool");
     fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
@@ -3828,27 +3867,27 @@ fn runtime_startup_sweeps_stale_upload_spool_files() {
     let mut config = base_fake_config();
     config.limits.upload_spool_dir = dir.display().to_string();
 
-    BrokerRuntime::new(config).unwrap();
+    BrokerRuntime::new(config).await.unwrap();
 
     assert!(!stale.exists());
     assert!(unrelated.exists());
 }
 
 #[cfg(unix)]
-#[test]
-fn runtime_startup_creates_upload_spool_owner_only() {
+#[tokio::test]
+async fn runtime_startup_creates_upload_spool_owner_only() {
     let temp = TempDir::new().unwrap();
     let dir = temp.path().join("upload-spool");
     let mut config = base_fake_config();
     config.limits.upload_spool_dir = dir.display().to_string();
 
-    BrokerRuntime::new(config).unwrap();
+    BrokerRuntime::new(config).await.unwrap();
 
     assert_eq!(mode(&dir), 0o700);
 }
 
-#[test]
-fn runtime_startup_preserves_live_pid_upload_spool_files() {
+#[tokio::test]
+async fn runtime_startup_preserves_live_pid_upload_spool_files() {
     let dir = temp_path("upload-spool-live");
     fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
@@ -3858,7 +3897,7 @@ fn runtime_startup_preserves_live_pid_upload_spool_files() {
     let mut config = base_fake_config();
     config.limits.upload_spool_dir = dir.display().to_string();
 
-    BrokerRuntime::new(config).unwrap();
+    BrokerRuntime::new(config).await.unwrap();
 
     assert!(live.exists());
 }
@@ -4032,6 +4071,7 @@ async fn provider_invocation_carries_correlation_context() {
         base_fake_config(),
         vec![Arc::new(CorrelationCaptureProvider)],
     )
+    .await
     .unwrap();
 
     let response = runtime
@@ -4074,8 +4114,9 @@ async fn provider_invocation_receives_the_authorized_execution_context() {
         resource.allowed_execution_contexts = vec!["internal".into(), "external".into()];
     }
     config.policy.grants[0].execution_contexts = Some(vec!["internal".into(), "external".into()]);
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(CorrelationCaptureProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(CorrelationCaptureProvider)])
+        .await
+        .unwrap();
     for context in ["internal", "external"] {
         let response = runtime
             .invoke(
@@ -4113,6 +4154,7 @@ async fn body_part_authorization_receives_provider_correlation_context() {
             captured_action: Arc::clone(&captured_action),
         })],
     )
+    .await
     .unwrap();
 
     let prepared = runtime
@@ -4155,8 +4197,8 @@ async fn body_part_authorization_receives_provider_correlation_context() {
     );
 }
 
-#[test]
-fn injected_fake_provider_requires_explicit_opt_in() {
+#[tokio::test]
+async fn injected_fake_provider_requires_explicit_opt_in() {
     let mut config = base_fake_config();
     config.deployment.enable_fake_service = false;
     config.providers.remove("fake");
@@ -4166,7 +4208,9 @@ fn injected_fake_provider_requires_explicit_opt_in() {
     config.limits.upload_spool_dir = spool_dir.display().to_string();
 
     let error =
-        match BrokerRuntime::with_providers(config, vec![Arc::new(MissingStreamHandleProvider)]) {
+        match BrokerRuntime::with_providers(config, vec![Arc::new(MissingStreamHandleProvider)])
+            .await
+        {
             Ok(_) => panic!("expected injected fake provider without opt-in to fail startup"),
             Err(error) => error,
         };
@@ -4186,7 +4230,9 @@ async fn required_stream_rejects_missing_provider_stream_before_allowed_audit() 
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(MissingStreamHandleProvider)]).unwrap();
+        BrokerRuntime::with_providers(config, vec![Arc::new(MissingStreamHandleProvider)])
+            .await
+            .unwrap();
 
     let response = runtime
         .invoke_required_stream(
@@ -4229,8 +4275,9 @@ async fn required_stream_appends_terminal_failure_audit() {
     let audit_path = temp_path("stream-terminal-failure.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(FailingStreamProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(FailingStreamProvider)])
+        .await
+        .unwrap();
 
     let mut response = runtime
         .invoke_required_stream(
@@ -4306,8 +4353,9 @@ async fn required_stream_appends_exactly_one_completed_terminal_audit() {
     let audit_path = temp_path("stream-terminal-completed.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(CompletedStreamProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(CompletedStreamProvider)])
+        .await
+        .unwrap();
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4356,8 +4404,9 @@ async fn required_stream_drop_appends_exactly_one_canceled_terminal_audit() {
     let audit_path = temp_path("stream-terminal-canceled.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(PendingStreamProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(PendingStreamProvider)])
+        .await
+        .unwrap();
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4391,8 +4440,9 @@ async fn cancel_terminal_audits_enqueues_one_canceled_record_before_drain() {
     let audit_path = temp_path("stream-terminal-shutdown-canceled.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime =
-        BrokerRuntime::with_providers(config, vec![Arc::new(PendingStreamProvider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::new(PendingStreamProvider)])
+        .await
+        .unwrap();
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4441,7 +4491,7 @@ const EXPECTED_LIMIT_MESSAGE: &str = "raw download exceeded the download limit";
 
 /// A runtime serving `provider` with `limits.max_download_bytes = limit` and
 /// JSONL audit at `audit_path`.
-fn download_limited_runtime(
+async fn download_limited_runtime(
     provider: impl agent_access_provider::test_support::DescribedProvider + 'static,
     limit: u64,
     audit_path: &Path,
@@ -4449,7 +4499,9 @@ fn download_limited_runtime(
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     config.limits.max_download_bytes = limit;
-    BrokerRuntime::with_providers(config, vec![Arc::new(provider)]).unwrap()
+    BrokerRuntime::with_providers(config, vec![Arc::new(provider)])
+        .await
+        .unwrap()
 }
 
 /// The response's stream, which must be live.
@@ -4478,7 +4530,7 @@ async fn required_stream_past_the_download_limit_fails_before_the_crossing_chunk
     let audit_path = temp_path("stream-download-limit.audit.jsonl");
     // "prefix" fits in 12 bytes; "-suffix" would bring the body to 13. The
     // provider enforces no limit of its own.
-    let runtime = download_limited_runtime(CompletedStreamProvider, 12, &audit_path);
+    let runtime = download_limited_runtime(CompletedStreamProvider, 12, &audit_path).await;
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4518,7 +4570,7 @@ async fn required_stream_past_the_download_limit_fails_before_the_crossing_chunk
 #[tokio::test]
 async fn required_stream_exactly_at_the_download_limit_completes() {
     let audit_path = temp_path("stream-download-at-limit.audit.jsonl");
-    let runtime = download_limited_runtime(CompletedStreamProvider, 13, &audit_path);
+    let runtime = download_limited_runtime(CompletedStreamProvider, 13, &audit_path).await;
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4584,7 +4636,7 @@ impl Provider for InMemoryDownloadProvider {
 #[tokio::test]
 async fn in_memory_body_past_the_download_limit_fails_before_any_bytes() {
     let audit_path = temp_path("memory-download-limit.audit.jsonl");
-    let runtime = download_limited_runtime(InMemoryDownloadProvider, 12, &audit_path);
+    let runtime = download_limited_runtime(InMemoryDownloadProvider, 12, &audit_path).await;
 
     let mut response = invoke_test_stream(&runtime).await;
 
@@ -4607,7 +4659,7 @@ async fn in_memory_body_past_the_download_limit_fails_before_any_bytes() {
 
     // A body exactly at the limit stays in memory, unchanged.
     let at_limit_path = temp_path("memory-download-at-limit.audit.jsonl");
-    let runtime = download_limited_runtime(InMemoryDownloadProvider, 13, &at_limit_path);
+    let runtime = download_limited_runtime(InMemoryDownloadProvider, 13, &at_limit_path).await;
     let response = invoke_test_stream(&runtime).await;
     assert_eq!(response.status, 200);
     assert_eq!(response.stream.unwrap().memory_len(), Some(13));
@@ -4627,13 +4679,13 @@ async fn required_static_identity_selects_policy_and_credentials() {
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     config.policy.grants[0].subjects = vec!["group:agents".to_string()];
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "X-Agent-Access-Identity-Token",
         "agent-access-token".parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -4673,7 +4725,6 @@ async fn required_static_identity_selects_policy_and_credentials() {
 #[tokio::test]
 async fn registered_principal_invocation_admission_maps_missing_principal_to_required() {
     let token_path = write_temp_secret("agent-access-token");
-    let store_path = temp_path("registered-principal-missing.sqlite");
     let mut config = base_fake_config();
     config.identity = static_identity_config(
         "required",
@@ -4682,20 +4733,17 @@ async fn registered_principal_invocation_admission_maps_missing_principal_to_req
         vec!["agents".to_string()],
     );
     config.policy.grants[0].subjects = vec!["group:agents".to_string()];
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, true);
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "X-Agent-Access-Identity-Token",
         "agent-access-token".parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -4723,8 +4771,8 @@ async fn registered_principal_invocation_admission_maps_missing_principal_to_req
     );
 }
 
-#[test]
-fn required_identity_rejects_missing_token() {
+#[tokio::test]
+async fn required_identity_rejects_missing_token() {
     let token_path = write_temp_secret("agent-access-token");
     let mut config = base_fake_config();
     config.identity = static_identity_config(
@@ -4733,9 +4781,12 @@ fn required_identity_rejects_missing_token() {
         "agent-one",
         vec!["agents".to_string()],
     );
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
-        runtime.resolve_identity(&HeaderMap::new()).unwrap_err(),
+        runtime
+            .resolve_identity(&HeaderMap::new())
+            .await
+            .unwrap_err(),
         IdentityFailure::Required
     );
 }
@@ -4779,9 +4830,9 @@ fn install_test_callers(runtime: &mut BrokerRuntime, fixed: bool, forwarding: bo
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn trusted_callers_validate_all_assertions_without_authenticating_principals() {
-    let mut runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+#[tokio::test]
+async fn trusted_callers_validate_all_assertions_without_authenticating_principals() {
+    let mut runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     install_test_callers(&mut runtime, false, false);
     let caller = CALLER_AUTHORIZATION_HEADER;
     let fingerprint = "x-aw-identity-token-sha256";
@@ -4872,18 +4923,18 @@ fn trusted_callers_validate_all_assertions_without_authenticating_principals() {
     );
 }
 
-#[test]
-fn caller_attestation_does_not_replace_ordinary_user_authentication() {
+#[tokio::test]
+async fn caller_attestation_does_not_replace_ordinary_user_authentication() {
     let token_path = write_temp_secret("normal-broker-token");
     let mut config = base_fake_config();
     config.identity = static_identity_config("required", &token_path, "direct-user", vec![]);
     config.identity.sources[0].header = "Authorization".into();
     config.identity.sources[0].scheme = "Bearer".into();
-    let mut runtime = BrokerRuntime::new(config).unwrap();
+    let mut runtime = BrokerRuntime::new(config).await.unwrap();
     install_test_callers(&mut runtime, false, true);
     let mut headers = HeaderMap::new();
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Required
     );
     headers.insert(
@@ -4891,7 +4942,7 @@ fn caller_attestation_does_not_replace_ordinary_user_authentication() {
         "Bearer caller-shared-credential".parse().unwrap(),
     );
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Required
     );
     headers.remove("x-agent-access-caller-authorization");
@@ -4900,12 +4951,12 @@ fn caller_attestation_does_not_replace_ordinary_user_authentication() {
         "Bearer normal-broker-token".parse().unwrap(),
     );
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap().principal,
+        runtime.resolve_identity(&headers).await.unwrap().principal,
         "direct-user"
     );
     headers.insert(crate::EXECUTION_CONTEXT_HEADER, "internal".parse().unwrap());
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::CallerAuthenticationRequired
     );
     headers.insert(
@@ -4920,12 +4971,12 @@ fn caller_attestation_does_not_replace_ordinary_user_authentication() {
             .unwrap(),
     );
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap().principal,
+        runtime.resolve_identity(&headers).await.unwrap().principal,
         "direct-user"
     );
     headers.insert("authorization", "Bearer wrong-token".parse().unwrap());
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Invalid
     );
 }
@@ -4938,8 +4989,8 @@ fn paused_broker_token_identity_failure_has_specific_public_contract() {
     assert_eq!(failure.message(), "broker token is paused");
 }
 
-#[test]
-fn bearer_static_identity_matches_authorization_scheme() {
+#[tokio::test]
+async fn bearer_static_identity_matches_authorization_scheme() {
     let token_path = write_temp_secret("bearer-token");
     let mut config = base_fake_config();
     config.identity = IdentityConfig {
@@ -4958,10 +5009,10 @@ fn bearer_static_identity_matches_authorization_scheme() {
         }],
         groups: vec![identity_group("agents", vec!["agent-one".to_string()])],
     };
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", "Bearer bearer-token".parse().unwrap());
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(identity.principal, "agent-one");
     // A configured static principal without a managed store has no kind.
     assert_eq!(identity.principal_kind, None);
@@ -4969,13 +5020,16 @@ fn bearer_static_identity_matches_authorization_scheme() {
     let mut invalid_headers = HeaderMap::new();
     invalid_headers.insert("Authorization", "bearer-token".parse().unwrap());
     assert_eq!(
-        runtime.resolve_identity(&invalid_headers).unwrap_err(),
+        runtime
+            .resolve_identity(&invalid_headers)
+            .await
+            .unwrap_err(),
         IdentityFailure::Invalid
     );
 }
 
-#[test]
-fn optional_static_identity_falls_back_to_anonymous_and_rejects_bad_token() {
+#[tokio::test]
+async fn optional_static_identity_falls_back_to_anonymous_and_rejects_bad_token() {
     let token_path = write_temp_secret("agent-access-token");
     let mut config = base_fake_config();
     config.identity = static_identity_config(
@@ -4984,16 +5038,16 @@ fn optional_static_identity_falls_back_to_anonymous_and_rejects_bad_token() {
         "agent-one",
         vec!["agents".to_string()],
     );
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
-    let anonymous = runtime.resolve_identity(&HeaderMap::new()).unwrap();
+    let anonymous = runtime.resolve_identity(&HeaderMap::new()).await.unwrap();
     assert_eq!(anonymous.principal, "anonymous");
     assert_eq!(anonymous.groups, vec!["anonymous"]);
     assert!(!anonymous.authenticated);
 
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", "Bearer unrelated".parse().unwrap());
-    let anonymous = runtime.resolve_identity(&headers).unwrap();
+    let anonymous = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(anonymous.principal, "anonymous");
     assert!(!anonymous.authenticated);
 
@@ -5002,24 +5056,30 @@ fn optional_static_identity_falls_back_to_anonymous_and_rejects_bad_token() {
         "wrong-token".parse().unwrap(),
     );
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Invalid
     );
 }
 
-#[test]
-fn anonymous_identity_without_sources_ignores_unrelated_authorization() {
+#[tokio::test]
+async fn anonymous_identity_without_sources_ignores_unrelated_authorization() {
     let mut config = base_fake_config();
     config.identity.mode = "anonymous".to_string();
     config.identity.sources.clear();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("Authorization", "Bearer unrelated".parse().unwrap());
-    assert!(!runtime.resolve_identity(&headers).unwrap().authenticated);
+    assert!(
+        !runtime
+            .resolve_identity(&headers)
+            .await
+            .unwrap()
+            .authenticated
+    );
 }
 
-#[test]
-fn malformed_earlier_identity_header_is_terminal_before_later_source() {
+#[tokio::test]
+async fn malformed_earlier_identity_header_is_terminal_before_later_source() {
     let first_token = write_temp_secret("first-token");
     let second_token = write_temp_secret("second-token");
     let mut config = base_fake_config();
@@ -5051,19 +5111,19 @@ fn malformed_earlier_identity_header_is_terminal_before_later_source() {
         ],
         groups: vec![],
     };
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("X-First-Identity", "not-a-bearer-token".parse().unwrap());
     headers.insert("Authorization", "Bearer second-token".parse().unwrap());
 
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Invalid
     );
 }
 
-#[test]
-fn static_principals_source_resolves_multiple_tokens_on_one_bearer_header() {
+#[tokio::test]
+async fn static_principals_source_resolves_multiple_tokens_on_one_bearer_header() {
     let alice_token = write_temp_secret("alice-token");
     let admin_token = write_temp_secret("admin-token");
     let mut config = base_fake_config();
@@ -5095,11 +5155,11 @@ fn static_principals_source_resolves_multiple_tokens_on_one_bearer_header() {
             identity_group("broker-admins", vec!["demo-admin".to_string()]),
         ],
     };
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let mut alice_headers = HeaderMap::new();
     alice_headers.insert("Authorization", "Bearer alice-token".parse().unwrap());
-    let alice = runtime.resolve_identity(&alice_headers).unwrap();
+    let alice = runtime.resolve_identity(&alice_headers).await.unwrap();
     assert_eq!(alice.principal, "alice");
     assert_eq!(alice.principal_subject.as_deref(), Some("alice"));
     assert_eq!(alice.groups, vec!["agent-users"]);
@@ -5107,13 +5167,13 @@ fn static_principals_source_resolves_multiple_tokens_on_one_bearer_header() {
 
     let mut admin_headers = HeaderMap::new();
     admin_headers.insert("Authorization", "Bearer admin-token".parse().unwrap());
-    let admin = runtime.resolve_identity(&admin_headers).unwrap();
+    let admin = runtime.resolve_identity(&admin_headers).await.unwrap();
     assert_eq!(admin.principal, "demo-admin");
     assert_eq!(admin.groups, vec!["agent-users", "broker-admins"]);
 }
 
-#[test]
-fn static_principals_source_accepts_multiple_token_refs_for_rotation() {
+#[tokio::test]
+async fn static_principals_source_accepts_multiple_token_refs_for_rotation() {
     let current_token = write_temp_secret("current-token");
     let previous_token = write_temp_secret("previous-token");
     let mut config = base_fake_config();
@@ -5136,19 +5196,19 @@ fn static_principals_source_accepts_multiple_token_refs_for_rotation() {
         }],
         groups: vec![],
     };
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     for token in ["current-token", "previous-token"] {
         let mut headers = HeaderMap::new();
         headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
-        let identity = runtime.resolve_identity(&headers).unwrap();
+        let identity = runtime.resolve_identity(&headers).await.unwrap();
         assert_eq!(identity.principal, "alice");
     }
 }
 
 #[tokio::test]
 async fn readiness_accepts_oauth_without_upstream_or_connected_users() {
-    let mut config = microsoft_oidc_runtime_broker_config();
+    let mut config = microsoft_oidc_runtime_broker_config().await;
     config.browser_auth.oidc.microsoft = Default::default();
     config.credentials = Default::default();
     config.policy.grants.clear();
@@ -5208,7 +5268,7 @@ async fn readiness_accepts_oauth_without_upstream_or_connected_users() {
         .insert(agent_access_fake::OAuthStubProviderConfig {
             base_url: "http://127.0.0.1:9".into(),
         });
-    let mut runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let mut runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     runtime.readiness().await.unwrap();
     runtime
         .check_connection_ready("test", "oauth_stub")
@@ -5233,9 +5293,9 @@ async fn readiness_accepts_oauth_without_upstream_or_connected_users() {
     assert!(runtime.check_connection_ready("test", "fake").is_err());
 }
 
-#[test]
-fn oauth_registrations_resolve_their_dialect_and_its_rules() {
-    let mut config = microsoft_oidc_runtime_broker_config();
+#[tokio::test]
+async fn oauth_registrations_resolve_their_dialect_and_its_rules() {
+    let mut config = microsoft_oidc_runtime_broker_config().await;
     config.browser_auth.oidc.microsoft = Default::default();
     config.credentials = Default::default();
     config.policy.grants.clear();
@@ -5345,7 +5405,7 @@ async fn readiness_accepts_configured_secret_store_references() {
         },
     );
     config.policy.grants[0].credential_mode = "per_user".to_string();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     runtime.readiness().await.unwrap();
 }
@@ -5365,7 +5425,7 @@ async fn readiness_does_not_require_all_per_user_secret_material() {
         fake_per_user_credential(store_path.to_str().unwrap()),
     );
     config.policy.grants[0].credential_mode = "per_user".to_string();
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     runtime.readiness().await.unwrap();
 }
@@ -5514,8 +5574,8 @@ fn local_file_secret_store_rejects_jira_anonymous_and_invalid_records() {
     assert_eq!(invalid_error.reason_code(), ReasonCode::CredentialInvalid);
 }
 
-#[test]
-fn empty_static_token_secret_fails_closed_at_startup() {
+#[tokio::test]
+async fn empty_static_token_secret_fails_closed_at_startup() {
     let token_path = write_temp_secret(" \n");
     let mut config = base_fake_config();
     config.identity = static_identity_config(
@@ -5525,7 +5585,7 @@ fn empty_static_token_secret_fails_closed_at_startup() {
         vec!["agents".to_string()],
     );
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected empty static token secret to fail startup"),
         Err(error) => error,
     };
@@ -5537,8 +5597,8 @@ fn empty_static_token_secret_fails_closed_at_startup() {
     }));
 }
 
-#[test]
-fn duplicate_resolved_static_tokens_fail_startup_without_leaking_secret_material() {
+#[tokio::test]
+async fn duplicate_resolved_static_tokens_fail_startup_without_leaking_secret_material() {
     let token_a = write_temp_secret("shared-token");
     let token_b = write_temp_secret("shared-token");
     let mut same_principal_config = base_fake_config();
@@ -5562,7 +5622,7 @@ fn duplicate_resolved_static_tokens_fail_startup_without_leaking_secret_material
         groups: vec![],
     };
 
-    let error = duplicate_static_token_error(same_principal_config);
+    let error = duplicate_static_token_error(same_principal_config).await;
     assert!(error.contains("duplicate resolved token value"));
     assert!(!error.contains("shared-token"));
     assert!(!error.contains(token_a.to_str().unwrap()));
@@ -5590,15 +5650,15 @@ fn duplicate_resolved_static_tokens_fail_startup_without_leaking_secret_material
         groups: vec![],
     };
 
-    let error = duplicate_static_token_error(cross_source_config);
+    let error = duplicate_static_token_error(cross_source_config).await;
     assert!(error.contains("duplicate resolved token value"));
     assert!(!error.contains("same-across-sources"));
     assert!(!error.contains(token_c.to_str().unwrap()));
     assert!(!error.contains(token_d.to_str().unwrap()));
 }
 
-#[test]
-fn principal_group_identity_uses_toml_groups_for_toml_authority() {
+#[tokio::test]
+async fn principal_group_identity_uses_toml_groups_for_toml_authority() {
     let token_path = write_temp_secret("alice-token");
     let mut disabled_group = identity_group("disabled", vec!["alice".to_string()]);
     disabled_group.status = "disabled".to_string();
@@ -5618,7 +5678,7 @@ fn principal_group_identity_uses_toml_groups_for_toml_authority() {
             disabled_group,
         ],
     };
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let identity = runtime.identity_from_principal_groups(
         "alice".to_string(),
@@ -5650,7 +5710,7 @@ async fn identity_failure_for_operation_is_audited() {
     let audit_path = temp_path("identity-deny.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let response = runtime
         .identity_error_response_for_operation(
@@ -5687,8 +5747,8 @@ async fn identity_failure_for_operation_is_audited() {
     );
 }
 
-#[test]
-fn git_http_gateways_retain_policy_and_access_metadata_without_agent_discovery() {
+#[tokio::test]
+async fn git_http_gateways_retain_policy_and_access_metadata_without_agent_discovery() {
     let mut config = base_fake_config();
     config.credentials.service.insert(
         "gitlab_git".to_string(),
@@ -5710,11 +5770,11 @@ fn git_http_gateways_retain_policy_and_access_metadata_without_agent_discovery()
         priority: None,
     });
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(runtime.registered_service_names().contains("gitlab_git"));
     let identity = IdentityContext::anonymous();
     let context = default_execution_context();
-    let services = runtime.visible_services(&identity, &context);
+    let services = runtime.visible_services(&identity, &context).await;
     assert!(
         services
             .iter()
@@ -5723,16 +5783,19 @@ fn git_http_gateways_retain_policy_and_access_metadata_without_agent_discovery()
     assert!(
         runtime
             .service_capabilities(&identity, &context, "gitlab_git")
+            .await
             .is_none()
     );
     assert!(
         runtime
             .agent_service_discovery(&identity, &context, "gitlab_git")
+            .await
             .is_none()
     );
     assert!(
         runtime
             .capabilities(&identity, &context)
+            .await
             .services
             .iter()
             .all(|service| service.service != "gitlab_git")
@@ -5790,6 +5853,7 @@ fn git_http_gateways_retain_policy_and_access_metadata_without_agent_discovery()
     assert_eq!(gateway_option.actions.len(), 2);
     let access = runtime
         .service_discovery(&identity, &context, "gitlab_git")
+        .await
         .expect("known gateway remains available for explicit access inspection")
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -5847,7 +5911,7 @@ async fn git_gateway_credential_verify_uses_upload_pack_discovery() {
         credential_mode: "per_user".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut runtime_config = (*runtime.config).clone();
     let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = server.uri();
@@ -5965,7 +6029,7 @@ async fn git_gateway_credential_verify_uses_the_gateway_token_presentation() {
             credential_mode: "per_user".to_string(),
             priority: None,
         });
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let mut runtime_config = (*runtime.config).clone();
         let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
         gateway.upstream_base_url = server.uri();
@@ -6038,7 +6102,7 @@ async fn git_gateway_credential_verify_rejects_non_git_discovery_success() {
         credential_mode: "per_user".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut runtime_config = (*runtime.config).clone();
     let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = server.uri();
@@ -6111,7 +6175,7 @@ async fn git_gateway_credential_verify_reports_upstream_throttling() {
         credential_mode: "per_user".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut runtime_config = (*runtime.config).clone();
     let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = server.uri();
@@ -6200,7 +6264,7 @@ async fn git_gateway_credential_verify_rejects_malformed_discovery_body() {
         credential_mode: "per_user".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut runtime_config = (*runtime.config).clone();
     let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = server.uri();
@@ -6247,7 +6311,7 @@ async fn git_gateway_credential_verify_times_out_waiting_for_headers() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
     let (runtime, identity, credential) =
-        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 40);
+        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 40).await;
 
     let error = runtime
         .verify_execution_credential(
@@ -6288,7 +6352,7 @@ async fn git_gateway_credential_verify_times_out_waiting_for_discovery_body() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     });
     let (runtime, identity, credential) =
-        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 40);
+        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 40).await;
 
     let error = runtime
         .verify_execution_credential(
@@ -6334,7 +6398,7 @@ async fn git_gateway_credential_verify_times_out_slow_discovery_body_drip() {
         }
     });
     let (runtime, identity, credential) =
-        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 50);
+        git_verify_runtime_for_upstream(format!("http://{upstream_addr}"), 50).await;
 
     let error = runtime
         .verify_execution_credential(
@@ -6378,7 +6442,7 @@ async fn git_gateway_credential_verify_requires_per_user_policy() {
         credential_mode: "service".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "agent-one".to_string(),
         None,
@@ -6441,6 +6505,7 @@ async fn gateway_operation_preparation_authorizes_policy_and_resolves_credential
         priority: None,
     });
     let runtime = BrokerRuntime::new(config)
+        .await
         .unwrap()
         .with_config_generation(7);
     let identity = runtime.identity_from_principal_groups(
@@ -6596,7 +6661,7 @@ async fn started_gateway_operation_drop_appends_canceled_terminal_audit() {
         credential_mode: "service".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "agent-one".to_string(),
         None,
@@ -6818,9 +6883,9 @@ async fn gateway_terminal_audit_joins_response_upload_and_disposal() {
     }
 }
 
-#[test]
-fn retained_invoke_descriptor_without_provider_is_unavailable_for_verification() {
-    let mut runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+#[tokio::test]
+async fn retained_invoke_descriptor_without_provider_is_unavailable_for_verification() {
+    let mut runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     // A disabled or unlinked invoke import retains its descriptor while its
     // executable provider is absent. Exercise that published runtime shape.
     let descriptor = ServiceDescriptor::new("retained_import", "Retained import")
@@ -6849,8 +6914,8 @@ fn retained_invoke_descriptor_without_provider_is_unavailable_for_verification()
     assert_eq!(project_error.reason_code(), ReasonCode::ServiceActionDenied);
 }
 
-#[test]
-fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
+#[tokio::test]
+async fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
     let mut config = base_fake_config();
     config.credentials.service.insert(
         "gitlab_git".into(),
@@ -6859,7 +6924,7 @@ fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
     config
         .gateways
         .insert("gitlab_git".into(), git_gateway_config());
-    let mut runtime = BrokerRuntime::new(config).unwrap();
+    let mut runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = IdentityContext::anonymous();
     for (service, reason) in [
         ("fake", ReasonCode::InputInvalid),
@@ -6882,7 +6947,7 @@ fn project_verification_distinguishes_wrong_input_from_unavailable_services() {
     assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);
 }
 
-fn cloudbees_job_verification_runtime() -> BrokerRuntime {
+async fn cloudbees_job_verification_runtime() -> BrokerRuntime {
     let mut config = base_fake_config();
     config.identity = static_identity_config(
         "required",
@@ -6953,12 +7018,12 @@ fn cloudbees_job_verification_runtime() -> BrokerRuntime {
         .push("visible-jobs".into());
     grant.execution_contexts = Some(vec!["builds".into()]);
     config.policy.grants = vec![grant];
-    BrokerRuntime::new(config).unwrap()
+    BrokerRuntime::new(config).await.unwrap()
 }
 
-#[test]
-fn job_verification_controllers_include_nondefault_grants_and_respect_namespace_exclusions() {
-    let runtime = cloudbees_job_verification_runtime();
+#[tokio::test]
+async fn job_verification_controllers_include_nondefault_grants_and_respect_namespace_exclusions() {
+    let runtime = cloudbees_job_verification_runtime().await;
     let identity = agent_one_identity();
     assert_eq!(
         runtime.job_verification_controllers("cloudbees_ci", &identity),
@@ -6983,9 +7048,9 @@ fn job_verification_controllers_include_nondefault_grants_and_respect_namespace_
     assert_eq!(excluded.reason_code(), ReasonCode::ServiceActionDenied);
 }
 
-#[test]
-fn job_verification_refuses_unconfigured_controllers_reached_by_all_jobs_grant() {
-    let runtime = cloudbees_job_verification_runtime();
+#[tokio::test]
+async fn job_verification_refuses_unconfigured_controllers_reached_by_all_jobs_grant() {
+    let runtime = cloudbees_job_verification_runtime().await;
     let error = runtime
         .preflight_job_credential_verification(
             "cloudbees_ci",
@@ -7033,7 +7098,7 @@ async fn gateway_operation_requires_classified_required_scopes_before_credential
         credential_mode: "service".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "agent-one".to_string(),
         None,
@@ -7074,7 +7139,6 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
 
     let key_path = write_temp_secret(&URL_SAFE_NO_PAD.encode([7_u8; 32]));
     let hash_key_path = write_temp_secret(&URL_SAFE_NO_PAD.encode([9_u8; 32]));
-    let store_path = temp_path("managed-broker-token-readiness.sqlite");
     let mut config = base_fake_config();
     config.credentials.service.clear();
     config.policy.grants.clear();
@@ -7091,12 +7155,9 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
         }],
         groups: vec![],
     };
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.credential_encryption = Some(CredentialEncryptionConfig {
         active_key: "k1".to_string(),
         keys: vec![CredentialEncryptionKeyConfig {
@@ -7115,7 +7176,7 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
         ..Default::default()
     });
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let store = runtime.managed_store().unwrap();
     store
         .create_or_update_principal(
@@ -7132,6 +7193,7 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .upsert_user_credential(
@@ -7148,6 +7210,7 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
             },
             crate::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
 
     runtime.readiness().await.unwrap();
@@ -7165,29 +7228,26 @@ async fn readiness_accepts_broker_token_source_with_active_managed_credentials()
                 created_by: "admin".to_string(),
             },
         )
+        .await
         .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         "Authorization",
         format!("Bearer {}", issued.token).parse().unwrap(),
     );
-    let identity = runtime.resolve_identity(&headers).unwrap();
+    let identity = runtime.resolve_identity(&headers).await.unwrap();
     assert_eq!(identity.principal, "alice");
     assert_eq!(identity.principal_kind, Some(crate::PrincipalKind::User));
 }
 
-#[test]
-fn managed_identity_toml_policy_rejects_missing_db_group_subject() {
-    let store_path = temp_path("managed-policy-missing-group.sqlite");
+#[tokio::test]
+async fn managed_identity_toml_policy_rejects_missing_db_group_subject() {
     let mut config = base_fake_config();
     config.identity.authority = "managed".to_string();
     config.identity.groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.policy.grants = vec![PolicyGrantConfig {
         subjects: vec!["group:agents".to_string()],
         service: "fake".to_string(),
@@ -7198,7 +7258,7 @@ fn managed_identity_toml_policy_rejects_missing_db_group_subject() {
         priority: None,
     }];
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected config admission error"),
         Err(error) => error,
     };
@@ -7208,18 +7268,14 @@ fn managed_identity_toml_policy_rejects_missing_db_group_subject() {
     assert!(errors[0].contains("group:agents"));
 }
 
-#[test]
-fn managed_identity_toml_policy_accepts_existing_db_subjects() {
-    let store_path = temp_path("managed-policy-existing-subjects.sqlite");
+#[tokio::test]
+async fn managed_identity_toml_policy_accepts_existing_db_subjects() {
     let mut config = base_fake_config();
     config.identity.authority = "managed".to_string();
     config.identity.groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.policy.grants = vec![
         PolicyGrantConfig {
             subjects: vec!["group:agents".to_string()],
@@ -7241,12 +7297,14 @@ fn managed_identity_toml_policy_accepts_existing_db_subjects() {
         },
     ];
     {
-        let store = ManagedStore::open(
-            config.managed_store.as_ref().unwrap(),
-            &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = config
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .fixture
+            .as_ref()
+            .unwrap()
+            .store();
         store
             .create_group(
                 crate::GroupWriteRequest {
@@ -7259,6 +7317,7 @@ fn managed_identity_toml_policy_accepts_existing_db_subjects() {
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         store
             .create_or_update_principal(
@@ -7275,26 +7334,25 @@ fn managed_identity_toml_policy_accepts_existing_db_subjects() {
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
 
-    BrokerRuntime::new(config).unwrap();
+    BrokerRuntime::new(config).await.unwrap();
 }
 
-#[test]
-fn managed_startup_names_resources_of_unregistered_types() {
-    let store_path = temp_path("managed-unregistered-type.sqlite");
-    let config = managed_policy_fake_config(&store_path);
-    seed_test_resource_catalog(&store_path);
-    let conn = rusqlite::Connection::open(&store_path).unwrap();
+#[tokio::test]
+async fn managed_startup_names_resources_of_unregistered_types() {
+    let config = managed_policy_fake_config().await;
+    let conn = configured_store(&config).pg_client().await;
     conn.execute(
         "INSERT INTO resources (resource_id,resource_type,selector_kind,selector_value,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by) VALUES ('retired-board','retired_board','all','','[\"default\"]',1,1,'t','admin','t','admin')",
-        [],
-    )
+        &[],
+    ).await
     .unwrap();
     drop(conn);
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected an unregistered stored resource type to fail startup"),
         Err(error) => error,
     };
@@ -7311,17 +7369,16 @@ fn managed_startup_names_resources_of_unregistered_types() {
 
 #[tokio::test]
 async fn managed_policy_authority_loads_db_grants_and_audits_ids() {
-    let store_path = temp_path("managed-policy-authority.sqlite");
     let audit_path = temp_path("managed-policy-authority.audit.jsonl");
     let token_path = write_temp_secret("fake-service-token");
-    let mut config = managed_policy_fake_config(&store_path);
+    let mut config = managed_policy_fake_config().await;
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
     config.credentials.service.insert(
         "fake".to_string(),
         fake_service_credential(format!("file:{}", token_path.display())),
     );
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-active",
             grant_order: 0,
@@ -7334,9 +7391,11 @@ async fn managed_policy_authority_loads_db_grants_and_audits_ids() {
             version: 2,
             generation: 7,
         },
-    );
+    )
+    .await;
 
     let runtime = BrokerRuntime::new(config)
+        .await
         .unwrap()
         .with_config_generation(99);
     assert_eq!(runtime.policy_generation(), 7);
@@ -7370,12 +7429,11 @@ async fn managed_policy_authority_loads_db_grants_and_audits_ids() {
     assert!(!audit.contains("\"configIndex\""));
 }
 
-#[test]
-fn managed_policy_authority_rejects_missing_db_subject() {
-    let store_path = temp_path("managed-policy-authority-missing-subject.sqlite");
-    let config = managed_policy_fake_config(&store_path);
+#[tokio::test]
+async fn managed_policy_authority_rejects_missing_db_subject() {
+    let config = managed_policy_fake_config().await;
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-missing-group",
             grant_order: 0,
@@ -7388,9 +7446,10 @@ fn managed_policy_authority_rejects_missing_db_subject() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected config admission error"),
         Err(error) => error,
     };
@@ -7400,10 +7459,10 @@ fn managed_policy_authority_rejects_missing_db_subject() {
     assert!(errors[0].contains("group:agents"));
 }
 
-#[test]
-fn microsoft_oidc_runtime_loads_redacted_local_configuration() {
-    let config = microsoft_oidc_runtime_broker_config();
-    let runtime = BrokerRuntime::new(config).unwrap();
+#[tokio::test]
+async fn microsoft_oidc_runtime_loads_redacted_local_configuration() {
+    let config = microsoft_oidc_runtime_broker_config().await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let microsoft = runtime.microsoft_oidc().expect("Microsoft OIDC runtime");
 
     assert_eq!(
@@ -7442,17 +7501,19 @@ fn microsoft_oidc_runtime_loads_redacted_local_configuration() {
     assert!(!debug.contains("CQkJCQkJ"));
 }
 
-#[test]
-fn microsoft_oidc_runtime_fingerprint_is_stable_and_tracks_secret_rotation() {
-    let config = microsoft_oidc_runtime_broker_config();
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+#[tokio::test]
+async fn microsoft_oidc_runtime_fingerprint_is_stable_and_tracks_secret_rotation() {
+    let config = microsoft_oidc_runtime_broker_config().await;
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let fingerprint = runtime
         .microsoft_oidc()
         .unwrap()
         .config_fingerprint()
         .to_string();
 
-    let unchanged = BrokerRuntime::new_for_reload(config.clone(), &runtime).unwrap();
+    let unchanged = BrokerRuntime::reload_for_test(config.clone(), &runtime)
+        .await
+        .unwrap();
     assert_eq!(
         unchanged.microsoft_oidc().unwrap().config_fingerprint(),
         fingerprint
@@ -7468,35 +7529,39 @@ fn microsoft_oidc_runtime_fingerprint_is_stable_and_tracks_secret_rotation() {
         .strip_prefix("file:")
         .unwrap();
     fs::write(client_secret_path, "rotated-runtime-client-secret").unwrap();
-    let rotated = BrokerRuntime::new_for_reload(config, &runtime).unwrap();
+    let rotated = BrokerRuntime::reload_for_test(config, &runtime)
+        .await
+        .unwrap();
     assert_ne!(
         rotated.microsoft_oidc().unwrap().config_fingerprint(),
         fingerprint
     );
 }
 
-#[test]
-fn microsoft_oidc_disabled_reload_does_not_resolve_provider_secrets() {
-    let config = microsoft_oidc_runtime_broker_config();
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+#[tokio::test]
+async fn microsoft_oidc_disabled_reload_does_not_resolve_provider_secrets() {
+    let config = microsoft_oidc_runtime_broker_config().await;
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     assert!(runtime.microsoft_oidc().is_some());
 
     let mut disabled = config;
     disabled.browser_auth.oidc.microsoft.enabled = false;
     disabled.browser_auth.oidc.microsoft.client_secret_ref = None;
     disabled.browser_auth.oidc.microsoft.flow_key_ref = None;
-    let disabled = BrokerRuntime::new_for_reload(disabled, &runtime).unwrap();
+    let disabled = BrokerRuntime::reload_for_test(disabled, &runtime)
+        .await
+        .unwrap();
     assert!(disabled.microsoft_oidc().is_none());
 }
 
-#[test]
-fn microsoft_oidc_runtime_secret_failures_are_redacted() {
-    let mut config = microsoft_oidc_runtime_broker_config();
+#[tokio::test]
+async fn microsoft_oidc_runtime_secret_failures_are_redacted() {
+    let mut config = microsoft_oidc_runtime_broker_config().await;
     let missing = temp_path("missing-microsoft-client-secret");
     config.browser_auth.oidc.microsoft.client_secret_ref =
         Some(format!("file:{}", missing.display()));
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("missing Microsoft OIDC client secret must fail"),
         Err(error) => error,
     };
@@ -7505,11 +7570,10 @@ fn microsoft_oidc_runtime_secret_failures_are_redacted() {
     assert!(!message.contains(&missing.display().to_string()));
 }
 
-#[test]
-fn managed_policy_authority_rejects_unknown_git_repository_references() {
-    let store_path = temp_path("managed-policy-authority-git-selector.sqlite");
+#[tokio::test]
+async fn managed_policy_authority_rejects_unknown_git_repository_references() {
     let token_path = write_temp_secret("git-token");
-    let mut config = managed_policy_fake_config(&store_path);
+    let mut config = managed_policy_fake_config().await;
     config.credentials.service.insert(
         "gitlab_git".to_string(),
         fake_service_credential(format!("file:{}", token_path.display())),
@@ -7518,7 +7582,7 @@ fn managed_policy_authority_rejects_unknown_git_repository_references() {
         .gateways
         .insert("gitlab_git".to_string(), git_gateway_config());
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-invalid-repository",
             grant_order: 0,
@@ -7531,20 +7595,20 @@ fn managed_policy_authority_rejects_unknown_git_repository_references() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected config admission error"),
         Err(error) => error,
     };
     assert!(error.to_string().contains("missing-repository"));
 }
 
-#[test]
-fn managed_policy_authority_accepts_registered_namespace_references() {
-    let store_path = temp_path("managed-policy-authority-git-structured-selector.sqlite");
+#[tokio::test]
+async fn managed_policy_authority_accepts_registered_namespace_references() {
     let token_path = write_temp_secret("git-token");
-    let mut config = managed_policy_fake_config(&store_path);
+    let mut config = managed_policy_fake_config().await;
     config.credentials.service.insert(
         "gitlab_git".to_string(),
         fake_service_credential(format!("file:{}", token_path.display())),
@@ -7553,7 +7617,7 @@ fn managed_policy_authority_accepts_registered_namespace_references() {
         .gateways
         .insert("gitlab_git".to_string(), git_gateway_config());
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-repository-namespace",
             grant_order: 0,
@@ -7566,17 +7630,17 @@ fn managed_policy_authority_accepts_registered_namespace_references() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
-    BrokerRuntime::new(config).unwrap();
+    BrokerRuntime::new(config).await.unwrap();
 }
 
-#[test]
-fn managed_policy_authority_rejects_unknown_actions() {
-    let store_path = temp_path("managed-policy-authority-unknown-action.sqlite");
-    let config = managed_policy_fake_config(&store_path);
+#[tokio::test]
+async fn managed_policy_authority_rejects_unknown_actions() {
+    let config = managed_policy_fake_config().await;
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-unknown-action",
             grant_order: 0,
@@ -7589,20 +7653,20 @@ fn managed_policy_authority_rejects_unknown_actions() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
     assert_runtime_config_error_contains(
-        BrokerRuntime::new(config),
+        BrokerRuntime::new(config).await,
         "action missing is unknown for service fake",
     );
 }
 
-#[test]
-fn managed_policy_authority_accepts_empty_resource_selection_as_no_access() {
-    let store_path = temp_path("managed-policy-authority-missing-scopes.sqlite");
-    let config = managed_policy_fake_config(&store_path);
+#[tokio::test]
+async fn managed_policy_authority_accepts_empty_resource_selection_as_no_access() {
+    let config = managed_policy_fake_config().await;
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-missing-scope",
             grant_order: 0,
@@ -7615,25 +7679,26 @@ fn managed_policy_authority_accepts_empty_resource_selection_as_no_access() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     assert!(
         runtime
             .visible_services(&IdentityContext::anonymous(), &default_execution_context())
+            .await
             .is_empty()
     );
 }
 
-#[test]
-fn managed_policy_authority_rejects_missing_lookup_credentials() {
+#[tokio::test]
+async fn managed_policy_authority_rejects_missing_lookup_credentials() {
     let provider = Arc::new(LookupTraceProvider::default());
-    let store_path = temp_path("managed-policy-authority-missing-lookup.sqlite");
-    let mut config = managed_policy_fake_config(&store_path);
+    let mut config = managed_policy_fake_config().await;
     configure_lookup_trace_jira(&mut config);
     configure_lookup_trace_service(&mut config, "service-token");
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-service-lookup",
             grant_order: 0,
@@ -7646,25 +7711,25 @@ fn managed_policy_authority_rejects_missing_lookup_credentials() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
     assert_runtime_config_error_contains(
-        BrokerRuntime::with_providers(config, vec![provider]),
+        BrokerRuntime::with_providers(config, vec![provider]).await,
         "service-mode lookup-backed policy requires credentials.lookup.jira",
     );
 }
 
-#[test]
-fn managed_policy_authority_rejects_static_credential_mode_ambiguity() {
-    let store_path = temp_path("managed-policy-authority-ambiguity.sqlite");
+#[tokio::test]
+async fn managed_policy_authority_rejects_static_credential_mode_ambiguity() {
     let per_user_store_path = write_temp_secret(r#"{"credentials":[]}"#);
-    let mut config = managed_policy_fake_config(&store_path);
+    let mut config = managed_policy_fake_config().await;
     config.credentials.per_user.insert(
         "fake".to_string(),
         fake_per_user_credential(per_user_store_path.to_str().unwrap()),
     );
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-service-mode",
             grant_order: 0,
@@ -7677,9 +7742,10 @@ fn managed_policy_authority_rejects_static_credential_mode_ambiguity() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-per-user-mode",
             grant_order: 1,
@@ -7692,19 +7758,19 @@ fn managed_policy_authority_rejects_static_credential_mode_ambiguity() {
             version: 1,
             generation: 1,
         },
-    );
+    )
+    .await;
 
     assert_runtime_config_error_contains(
-        BrokerRuntime::new(config),
+        BrokerRuntime::new(config).await,
         "ambiguous credential mode precedence",
     );
 }
 
 #[tokio::test]
 async fn managed_policy_mutations_publish_without_runtime_reload() {
-    let store_path = temp_path("managed-policy-mutation-publish.sqlite");
-    let config = managed_policy_fake_config(&store_path);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let config = managed_policy_fake_config().await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let created = runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
@@ -7720,6 +7786,7 @@ async fn managed_policy_mutations_publish_without_runtime_reload() {
             description: Some("Temporary TEST access".to_string()),
             created_by: "admin".to_string(),
         })
+        .await
         .unwrap();
 
     assert_eq!(created.previous_revision.generation, 0);
@@ -7765,6 +7832,7 @@ async fn managed_policy_mutations_publish_without_runtime_reload() {
             expected_version: created.grant.version,
             updated_by: "admin".to_string(),
         })
+        .await
         .unwrap();
 
     assert_eq!(disabled.previous_revision.generation, 1);
@@ -7775,6 +7843,7 @@ async fn managed_policy_mutations_publish_without_runtime_reload() {
             .managed_store()
             .unwrap()
             .active_policy_grants()
+            .await
             .unwrap()
             .is_empty()
     );
@@ -7813,18 +7882,8 @@ async fn managed_policy_mutations_publish_without_runtime_reload() {
 
 #[tokio::test]
 async fn managed_policy_mutation_validates_non_anonymous_subject_without_relocking_store() {
-    let store_path = temp_path("managed-policy-mutation-managed-group.sqlite");
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: store_path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let config = managed_policy_fake_config().await;
+    let store = configured_store(&config);
     store
         .create_group(
             crate::GroupWriteRequest {
@@ -7837,10 +7896,10 @@ async fn managed_policy_mutation_validates_non_anonymous_subject_without_relocki
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     drop(store);
-    let config = managed_policy_fake_config(&store_path);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let created = runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
@@ -7856,17 +7915,17 @@ async fn managed_policy_mutation_validates_non_anonymous_subject_without_relocki
             description: None,
             created_by: "admin".to_string(),
         })
+        .await
         .unwrap();
 
     assert_eq!(created.grant.subjects, vec!["group:agents".to_string()]);
     assert_eq!(runtime.policy_generation(), 1);
 }
 
-#[test]
-fn managed_policy_mutation_rejects_missing_subject_without_publishing() {
-    let store_path = temp_path("managed-policy-mutation-missing-subject.sqlite");
-    let config = managed_policy_fake_config(&store_path);
-    let runtime = BrokerRuntime::new(config).unwrap();
+#[tokio::test]
+async fn managed_policy_mutation_rejects_missing_subject_without_publishing() {
+    let config = managed_policy_fake_config().await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let error = runtime
         .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
@@ -7882,6 +7941,7 @@ fn managed_policy_mutation_rejects_missing_subject_without_publishing() {
             description: None,
             created_by: "admin".to_string(),
         })
+        .await
         .unwrap_err();
 
     assert!(
@@ -7893,15 +7953,14 @@ fn managed_policy_mutation_rejects_missing_subject_without_publishing() {
     );
     assert_eq!(runtime.policy_generation(), 0);
     let store = runtime.managed_store().unwrap();
-    assert_eq!(store.policy_revision().unwrap().generation, 0);
-    assert!(store.active_policy_grants().unwrap().is_empty());
+    assert_eq!(store.policy_revision().await.unwrap().generation, 0);
+    assert!(store.active_policy_grants().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn managed_policy_authority_with_no_active_grants_denies_by_default() {
-    let store_path = temp_path("managed-policy-authority-empty.sqlite");
-    let config = managed_policy_fake_config(&store_path);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let config = managed_policy_fake_config().await;
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -7928,12 +7987,11 @@ async fn managed_policy_authority_with_no_active_grants_denies_by_default() {
     );
 }
 
-#[test]
-fn managed_policy_authority_rejects_reload_incompatible_with_active_grants() {
-    let store_path = temp_path("managed-policy-authority-reload.sqlite");
-    let config = managed_policy_fake_config(&store_path);
+#[tokio::test]
+async fn managed_policy_authority_rejects_reload_incompatible_with_active_grants() {
+    let config = managed_policy_fake_config().await;
     seed_managed_policy_grant(
-        &store_path,
+        &config,
         ManagedPolicyGrantSeed {
             grant_id: "grant-active",
             grant_order: 0,
@@ -7946,15 +8004,16 @@ fn managed_policy_authority_rejects_reload_incompatible_with_active_grants() {
             version: 1,
             generation: 1,
         },
-    );
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    )
+    .await;
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
 
     let mut candidate = config;
     candidate.deployment.enable_fake_service = false;
     candidate.providers.remove("fake");
     candidate.credentials.service.remove("fake");
     assert_runtime_config_error_contains(
-        BrokerRuntime::new_for_reload(candidate, &runtime),
+        BrokerRuntime::reload_for_test(candidate, &runtime).await,
         "references unknown service fake",
     );
     assert_eq!(runtime.policy_generation(), 1);
@@ -7963,7 +8022,7 @@ fn managed_policy_authority_rejects_reload_incompatible_with_active_grants() {
 #[tokio::test]
 async fn attribution_validation_failure_during_reload_preserves_active_runtime() {
     let config = base_fake_config();
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let mut candidate = config;
     candidate
         .providers
@@ -7989,7 +8048,7 @@ async fn attribution_validation_failure_during_reload_preserves_active_runtime()
         .insert("jira".to_string(), vec!["issue.delete".to_string()]);
 
     assert_runtime_config_error_contains(
-        BrokerRuntime::new_for_reload(candidate, &runtime),
+        BrokerRuntime::reload_for_test(candidate, &runtime).await,
         "attribution.actions.jira[0] must match at least one attribution-capable jira action enabled by the current configuration",
     );
 
@@ -8019,7 +8078,7 @@ async fn policy_denies_scope_outside_grant_before_credential_selection() {
     let audit_path = temp_path("policy-deny.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -8132,8 +8191,8 @@ fn repository_selector_candidate_selection_does_not_union_separate_grants() {
     );
 }
 
-#[test]
-fn token_repository_selectors_require_every_resolved_repository() {
+#[tokio::test]
+async fn token_repository_selectors_require_every_resolved_repository() {
     let mut config = base_fake_config();
     config
         .gateways
@@ -8142,7 +8201,7 @@ fn token_repository_selectors_require_every_resolved_repository() {
         "gitlab_git".into(),
         fake_service_credential("env:FAKE_SERVICE_TOKEN"),
     );
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = |ids: Vec<&str>| {
         shell_token_identity(
             json!({"allowedServices":["gitlab_git"],"readOnly": false, "allowedExecutionContexts":["default"],"serviceRestrictions":{"gitlab_git":{"actions":["repo.fetch"],"resources":{"resourceIds":ids}}}}),
@@ -8274,7 +8333,7 @@ async fn policy_precedence_prefers_user_grant_over_higher_priority_group_grant()
             priority: None,
         },
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -8400,7 +8459,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         fake_per_user_credential(store_path.to_str().unwrap()),
     );
     config.policy.grants[0].credential_mode = "per_user".to_string();
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -8434,6 +8493,7 @@ async fn per_user_credential_mode_is_selected_and_unconfigured_mode_fails_closed
         0,
     )));
     let invalid_runtime = BrokerRuntime {
+        inputs: Arc::clone(&runtime.inputs),
         gateways: runtime.gateways.clone(),
         gateway_configs: runtime.gateway_configs.clone(),
         effective_credentials: Arc::new(invalid_config.credentials.clone()),
@@ -8502,7 +8562,7 @@ async fn fake_input_schema_is_enforced_before_credential_selection() {
     let audit_path = temp_path("input-invalid.audit.jsonl");
     let mut config = base_fake_config();
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     let response = runtime
         .invoke(
@@ -8554,32 +8614,33 @@ fn cli_exit_code_mapping_matches_contract() {
     assert_eq!(cli_exit_code_for_http_status(500), 5);
 }
 
-#[test]
-fn runtime_can_use_explicit_egress_environment_for_tests() {
-    let environment = EgressProxyEnvironment::from_lookup(|name| {
+#[tokio::test]
+async fn runtime_can_use_explicit_egress_environment_for_tests() {
+    let environment = crate::network::EgressProxyEnvironment::from_lookup(|name| {
         Ok((name == "HTTPS_PROXY").then(|| "http://proxy.example:8080".to_string()))
     })
     .unwrap();
-    let runtime =
-        BrokerRuntime::new_with_egress_environment(base_fake_config(), environment).unwrap();
+    let runtime = BrokerRuntime::new_with_egress_environment(base_fake_config(), environment)
+        .await
+        .unwrap();
 
     assert!(runtime.config().providers.get_kind("jira").is_none());
 }
 
-#[test]
-fn runtime_preflights_configured_proxy_secrets_even_when_no_proxy_matches() {
+#[tokio::test]
+async fn runtime_preflights_configured_proxy_secrets_even_when_no_proxy_matches() {
     let mut config = base_fake_config();
     config.network.egress_proxy = Some(agent_access_provider::EgressProxyConfig {
         url: "https://proxy.example:8443".to_string(),
         username_ref: Some("env:AGENT_ACCESS_MISSING_PROXY_USER".to_string()),
         password_ref: Some("env:AGENT_ACCESS_MISSING_PROXY_PASSWORD".to_string()),
     });
-    let environment = EgressProxyEnvironment::from_lookup(|name| {
+    let environment = crate::network::EgressProxyEnvironment::from_lookup(|name| {
         Ok((name == "NO_PROXY").then(|| "*".to_string()))
     })
     .unwrap();
 
-    let error = match BrokerRuntime::new_with_egress_environment(config, environment) {
+    let error = match BrokerRuntime::new_with_egress_environment(config, environment).await {
         Ok(_) => panic!("expected missing proxy secret to fail startup"),
         Err(error) => error,
     };
@@ -8594,8 +8655,8 @@ fn runtime_preflights_configured_proxy_secrets_even_when_no_proxy_matches() {
     ));
 }
 
-#[test]
-fn runtime_preflights_gateway_proxy_secrets() {
+#[tokio::test]
+async fn runtime_preflights_gateway_proxy_secrets() {
     let mut config = base_fake_config();
     config.credentials.service.insert(
         "gitlab_git".to_string(),
@@ -8637,7 +8698,7 @@ receive_pack_prefix_max_bytes = 65536
         },
     );
 
-    let error = match BrokerRuntime::new(config) {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected missing gateway proxy secret to fail startup"),
         Err(error) => error,
     };
@@ -8652,8 +8713,8 @@ receive_pack_prefix_max_bytes = 65536
     ));
 }
 
-#[test]
-fn runtime_preflights_every_provider_proxy_even_when_environment_proxy_wins() {
+#[tokio::test]
+async fn runtime_preflights_every_provider_proxy_even_when_environment_proxy_wins() {
     let proxy = || {
         Some(agent_access_provider::EgressProxyConfig {
             url: "https://proxy.example:8443".to_string(),
@@ -8702,13 +8763,13 @@ fn runtime_preflights_every_provider_proxy_even_when_environment_proxy_wins() {
         // The environment proxy takes precedence when a request is routed, so
         // only the startup preflight can reject the unused provider setting.
         let environment =
-            EgressProxyEnvironment::from_lookup(|name| {
+            crate::network::EgressProxyEnvironment::from_lookup(|name| {
                 Ok((name == "HTTPS_PROXY")
                     .then(|| "http://environment-proxy.example:3128".to_string()))
             })
             .unwrap();
 
-        let error = match BrokerRuntime::new_with_egress_environment(config, environment) {
+        let error = match BrokerRuntime::new_with_egress_environment(config, environment).await {
             Ok(_) => panic!("expected missing {provider} proxy secret to fail startup"),
             Err(error) => error,
         };
@@ -8752,15 +8813,17 @@ impl Provider for NamedServiceProvider {
     }
 }
 
-#[test]
-fn runtime_rejects_duplicate_provider_service_ids() {
+#[tokio::test]
+async fn runtime_rejects_duplicate_provider_service_ids() {
     let error = match BrokerRuntime::with_providers(
         base_fake_config(),
         vec![
             agent_access_fake::fake_service_provider(),
             ServiceProvider::from(Arc::new(NamedServiceProvider("fake"))),
         ],
-    ) {
+    )
+    .await
+    {
         Ok(_) => panic!("expected duplicate provider service to fail startup"),
         Err(error) => error,
     };
@@ -8775,8 +8838,8 @@ fn runtime_rejects_duplicate_provider_service_ids() {
     );
 }
 
-#[test]
-fn runtime_rejects_provider_service_that_shadows_a_gateway() {
+#[tokio::test]
+async fn runtime_rejects_provider_service_that_shadows_a_gateway() {
     let mut config = base_fake_config();
     config.credentials.service.insert(
         "gitlab_git".to_string(),
@@ -8817,7 +8880,9 @@ receive_pack_prefix_max_bytes = 65536
     let error = match BrokerRuntime::with_providers(
         config,
         vec![Arc::new(NamedServiceProvider("gitlab_git"))],
-    ) {
+    )
+    .await
+    {
         Ok(_) => panic!("expected provider shadowing a gateway to fail startup"),
         Err(error) => error,
     };
@@ -9003,6 +9068,7 @@ pub(super) fn base_fake_config() -> BrokerConfig {
     let key_path =
         write_temp_secret(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([19_u8; 32]));
     BrokerConfig {
+        postgresql: None,
         imports: Default::default(),
         command_imports: Default::default(),
         oauth: Default::default(),
@@ -9101,7 +9167,7 @@ async fn invoke_fake_echo_and_return_matched_subject(
 ) -> String {
     let audit_path = temp_path(audit_name);
     config.audit = Some(jsonl_audit_config(audit_path.display().to_string()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let response = runtime
         .invoke(
             governed(OperationContext {
@@ -9174,7 +9240,7 @@ receive_pack_prefix_max_bytes = 65536
     }
 }
 
-fn git_verify_runtime_for_upstream(
+async fn git_verify_runtime_for_upstream(
     upstream_base_url: String,
     streaming_idle_timeout_ms: u64,
 ) -> (BrokerRuntime, IdentityContext, ExecutionCredential) {
@@ -9199,7 +9265,7 @@ fn git_verify_runtime_for_upstream(
         credential_mode: "per_user".to_string(),
         priority: None,
     });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let mut runtime_config = (*runtime.config).clone();
     let gateway = runtime_config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = upstream_base_url.clone();
@@ -9248,7 +9314,18 @@ struct ManagedPolicyGrantSeed<'a> {
     generation: u64,
 }
 
-fn managed_policy_fake_config(store_path: &Path) -> BrokerConfig {
+fn configured_store(config: &BrokerConfig) -> ManagedStore {
+    config
+        .postgresql
+        .as_ref()
+        .unwrap()
+        .fixture
+        .as_ref()
+        .unwrap()
+        .store()
+}
+
+async fn managed_policy_fake_config() -> BrokerConfig {
     let mut config = base_fake_config();
     config.identity.authority = "managed".to_string();
     config.identity.groups.clear();
@@ -9256,17 +9333,14 @@ fn managed_policy_fake_config(store_path: &Path) -> BrokerConfig {
     config.policy.grants.clear();
     config.policy.resources.clear();
     config.policy.resource_groups.clear();
-    seed_test_resource_catalog(store_path);
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
+    seed_test_resource_catalog(&config).await;
     config
 }
 
-fn microsoft_oidc_runtime_broker_config() -> BrokerConfig {
+async fn microsoft_oidc_runtime_broker_config() -> BrokerConfig {
     let encode_key = |byte| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([byte; 32]);
     let broker_token_key = write_temp_secret(&encode_key(1));
     let csrf_key = write_temp_secret(&encode_key(2));
@@ -9276,14 +9350,9 @@ fn microsoft_oidc_runtime_broker_config() -> BrokerConfig {
     let mut config = base_fake_config();
     config.identity.authority = "managed".to_string();
     config.identity.groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: temp_path("microsoft-oidc-runtime.sqlite3")
-            .display()
-            .to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, true);
     config.management.enabled = true;
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: format!("file:{}", broker_token_key.display()),
@@ -9310,64 +9379,44 @@ fn microsoft_oidc_runtime_broker_config() -> BrokerConfig {
     config
 }
 
-fn seed_managed_policy_grant(store_path: &Path, seed: ManagedPolicyGrantSeed<'_>) {
-    let managed_store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: store_path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    drop(managed_store);
-    let conn = rusqlite::Connection::open(store_path).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+async fn seed_managed_policy_grant(config: &BrokerConfig, seed: ManagedPolicyGrantSeed<'_>) {
+    let conn = configured_store(config).pg_client().await;
     let now = Utc::now().to_rfc3339();
     let actions_json = serde_json::to_string(&seed.actions).unwrap();
     let resources_json = serde_json::to_string(&seed.resources).unwrap();
     conn.execute(
         "UPDATE policy_revisions
-         SET generation = ?1, updated_at = ?2, updated_by = 'admin'
+         SET generation = $1, updated_at = $2, updated_by = 'admin'
          WHERE id = 1",
-        rusqlite::params![i64::try_from(seed.generation).unwrap(), now],
+        &[&i64::try_from(seed.generation).unwrap(), &now],
     )
+    .await
     .unwrap();
     conn.execute(
         "INSERT INTO policy_grants
          (grant_id, grant_order, service, actions_json, resources_json,
           credential_mode, priority, status, description, version, created_at, created_by,
           updated_at, updated_by, disabled_at, deleted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', NULL, ?8, ?9, 'admin', ?9, 'admin', NULL, NULL)",
-        rusqlite::params![
-            seed.grant_id,
-            seed.grant_order,
-            seed.service,
-            actions_json,
-            resources_json,
-            seed.credential_mode,
-            seed.priority,
-            seed.version,
-            now
-        ],
-    )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NULL, $8, $9, 'admin', $9, 'admin', NULL, NULL)",
+        &[&seed.grant_id, &seed.grant_order, &seed.service, &actions_json, &resources_json, &seed.credential_mode, &seed.priority.map(i64::from), &seed.version, &now],
+    ).await
     .unwrap();
     for (index, subject) in seed.subjects.iter().enumerate() {
         conn.execute(
             "INSERT INTO policy_grant_subjects (grant_id, subject, subject_order)
-             VALUES (?1, ?2, ?3)",
-            rusqlite::params![seed.grant_id, subject, i64::try_from(index).unwrap()],
+             VALUES ($1, $2, $3)",
+            &[&seed.grant_id, &subject, &i64::try_from(index).unwrap()],
         )
+        .await
         .unwrap();
     }
     conn.execute(
         "INSERT INTO policy_grant_contexts
          (grant_id, execution_context, context_order)
-         VALUES (?1, ?2, 0)",
-        rusqlite::params![seed.grant_id, DEFAULT_EXECUTION_CONTEXT],
+         VALUES ($1, $2, 0)",
+        &[&seed.grant_id, &DEFAULT_EXECUTION_CONTEXT],
     )
+    .await
     .unwrap();
 }
 
@@ -9727,8 +9776,8 @@ fn static_bearer_source_config(
     }
 }
 
-fn duplicate_static_token_error(config: BrokerConfig) -> String {
-    let error = match BrokerRuntime::new(config) {
+async fn duplicate_static_token_error(config: BrokerConfig) -> String {
+    let error = match BrokerRuntime::new(config).await {
         Ok(_) => panic!("expected duplicate static token to fail startup"),
         Err(error) => error,
     };
@@ -9803,8 +9852,8 @@ pub(super) fn test_limits() -> crate::LimitsConfig {
     crate::LimitsConfig::new(temp_path("upload-spool").display().to_string())
 }
 
-#[test]
-fn per_user_credential_onboarding_follows_authored_grants_with_no_current_access() {
+#[tokio::test]
+async fn per_user_credential_onboarding_follows_authored_grants_with_no_current_access() {
     for unavailable in ["empty", "disabled", "context"] {
         let mut config = base_fake_config();
         configure_lookup_trace_jira(&mut config);
@@ -9838,6 +9887,7 @@ fn per_user_credential_onboarding_follows_authored_grants_with_no_current_access
         }
         let runtime =
             BrokerRuntime::with_providers(config, vec![Arc::new(LookupTraceProvider::default())])
+                .await
                 .unwrap();
         assert!(
             runtime.has_any_per_user_policy_for_service(&agent_one_identity(), "jira"),
@@ -9859,9 +9909,9 @@ fn per_user_credential_onboarding_follows_authored_grants_with_no_current_access
     }
 }
 
-#[test]
-fn personal_setup_grant_requires_subject_service_action_and_per_user_support() {
-    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+#[tokio::test]
+async fn personal_setup_grant_requires_subject_service_action_and_per_user_support() {
+    let runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     let service = runtime.services.get("fake").unwrap();
     for (subject, target, action, mode, expected) in [
         ("user:agent-one", "fake", "echo", "per_user", true),
@@ -9899,22 +9949,23 @@ fn personal_setup_grant_requires_subject_service_action_and_per_user_support() {
     }
 }
 
-#[test]
-fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authority() {
+#[tokio::test]
+async fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authority() {
     for authority in ["managed", "toml"] {
-        let store_path = temp_path("personal-setup-admission.sqlite");
-        let mut config = managed_policy_fake_config(&store_path);
+        let mut config = managed_policy_fake_config().await;
         let credentials_path = write_temp_secret(r#"{"credentials":[]}"#);
         config.credentials.per_user.insert(
             "fake".into(),
             fake_per_user_credential(credentials_path.to_str().unwrap()),
         );
-        let store = ManagedStore::open(
-            config.managed_store.as_ref().unwrap(),
-            &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = config
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .fixture
+            .as_ref()
+            .unwrap()
+            .store();
         store
             .create_group(
                 crate::GroupWriteRequest {
@@ -9927,6 +9978,7 @@ fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authori
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         store
             .create_or_update_principal(
@@ -9943,11 +9995,15 @@ fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authori
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        store.add_group("agent-one", "agents", "admin").unwrap();
+        store
+            .add_group("agent-one", "agents", "admin")
+            .await
+            .unwrap();
         drop(store);
         seed_managed_policy_grant(
-            &store_path,
+            &config,
             ManagedPolicyGrantSeed {
                 grant_id: "personal-setup",
                 grant_order: 0,
@@ -9960,7 +10016,8 @@ fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authori
                 version: 1,
                 generation: 1,
             },
-        );
+        )
+        .await;
         if authority == "toml" {
             config.policy.authority = "toml".into();
             config.policy.grants = vec![PolicyGrantConfig {
@@ -9973,55 +10030,59 @@ fn personal_setup_admission_uses_transaction_groups_and_exclusive_policy_authori
                 priority: None,
             }];
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
-        let mut conn = rusqlite::Connection::open(&store_path).unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
-        let allowed = || {
+        let runtime = BrokerRuntime::new(config).await.unwrap();
+        let tx = runtime.managed_store().unwrap().test_writer().await;
+        let allowed = async || {
             runtime
                 .has_per_user_setup_grant_at_conn(&tx, "agent-one", "fake")
+                .await
                 .unwrap()
         };
-        assert!(allowed(), "{authority}");
-        tx.execute(
-            "UPDATE policy_grants SET status='disabled' WHERE grant_id='personal-setup'",
-            [],
-        )
-        .unwrap();
-        assert_eq!(allowed(), authority == "toml", "{authority}");
-        tx.execute(
-            "UPDATE policy_grants SET status='active' WHERE grant_id='personal-setup'",
-            [],
-        )
-        .unwrap();
-        tx.execute(
-            "DELETE FROM principal_groups WHERE principal_id='agent-one'",
-            [],
-        )
-        .unwrap();
-        assert!(!allowed(), "{authority}");
+        assert!(allowed().await, "{authority}");
+        tx.raw()
+            .execute_typed(
+                "UPDATE policy_grants SET status='disabled' WHERE grant_id='personal-setup'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed().await, authority == "toml", "{authority}");
+        tx.raw()
+            .execute_typed(
+                "UPDATE policy_grants SET status='active' WHERE grant_id='personal-setup'",
+                &[],
+            )
+            .await
+            .unwrap();
+        tx.raw()
+            .execute_typed(
+                "DELETE FROM principal_groups WHERE principal_id='agent-one'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!allowed().await, "{authority}");
         // The caller's old identity and runtime policy snapshot still have the
         // group grant. Transactional admission must not reuse either one.
         assert!(runtime.has_any_per_user_policy_for_service(&agent_one_identity(), "fake"));
-        tx.execute(
+        tx.raw().execute_typed(
             "UPDATE policy_grant_subjects SET subject='user:agent-one' WHERE grant_id='personal-setup'",
-            [],
-        )
+            &[],
+        ).await
         .unwrap();
-        assert_eq!(allowed(), authority == "managed", "{authority}");
+        assert_eq!(allowed().await, authority == "managed", "{authority}");
         assert!(
             !runtime
                 .has_per_user_setup_grant_at_conn(&tx, "agent-one", "missing")
+                .await
                 .unwrap()
         );
     }
 }
 
-#[test]
-fn personal_setup_admission_uses_toml_identity_groups_instead_of_store_membership() {
+#[tokio::test]
+async fn personal_setup_admission_uses_toml_identity_groups_instead_of_store_membership() {
     for toml_member in [false, true] {
-        let store_path = temp_path("personal-setup-toml-groups.sqlite");
         let mut config = base_fake_config();
         let identity_token_path = write_temp_secret("personal-setup-identity");
         config.identity =
@@ -10048,18 +10109,17 @@ fn personal_setup_admission_uses_toml_identity_groups_instead_of_store_membershi
             credential_mode: "per_user".into(),
             priority: None,
         }];
-        config.managed_store = Some(ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: store_path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        });
-        let store = ManagedStore::open(
-            config.managed_store.as_ref().unwrap(),
-            &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .configure(&mut config, false);
+        let store = config
+            .postgresql
+            .as_ref()
+            .unwrap()
+            .fixture
+            .as_ref()
+            .unwrap()
+            .store();
         store
             .create_group(
                 crate::GroupWriteRequest {
@@ -10072,6 +10132,7 @@ fn personal_setup_admission_uses_toml_identity_groups_instead_of_store_membershi
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         store
             .create_or_update_principal(
@@ -10088,18 +10149,20 @@ fn personal_setup_admission_uses_toml_identity_groups_instead_of_store_membershi
                 },
                 &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         if !toml_member {
-            store.add_group("agent-one", "agents", "admin").unwrap();
+            store
+                .add_group("agent-one", "agents", "admin")
+                .await
+                .unwrap();
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
-        let mut conn = rusqlite::Connection::open(&store_path).unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
+        let tx = runtime.managed_store().unwrap().test_writer().await;
         assert_eq!(
             runtime
                 .has_per_user_setup_grant_at_conn(&tx, "agent-one", "fake")
+                .await
                 .unwrap(),
             toml_member,
             "configured membership must win over contradictory database membership"
@@ -10129,7 +10192,9 @@ async fn search_audit_preserves_exclusions_when_credential_resolution_fails() {
     grant.resources.resource_group_ids = vec!["all-except-eng".into()];
     config.policy.grants = vec![grant];
     // Configuration is valid, but the secret becomes unavailable before execution.
-    let runtime = BrokerRuntime::with_providers(config, vec![provider]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![provider])
+        .await
+        .unwrap();
     let token_ref = &runtime.config.credentials.service["jira"].token_ref;
     let path = token_ref.as_ref().unwrap().strip_prefix("file:").unwrap();
     fs::remove_file(path).unwrap();
@@ -10163,8 +10228,8 @@ async fn search_audit_preserves_exclusions_when_credential_resolution_fails() {
     );
 }
 
-#[test]
-fn resource_previews_resolve_hidden_and_mixed_live_references_exactly() {
+#[tokio::test]
+async fn resource_previews_resolve_hidden_and_mixed_live_references_exactly() {
     let mut config = base_fake_config();
     config
         .policy
@@ -10211,7 +10276,7 @@ fn resource_previews_resolve_hidden_and_mixed_live_references_exactly() {
             included_resource_ids: vec![],
             excluded_resource_ids: vec![],
         });
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = IdentityContext::anonymous();
     let options = runtime.agent_token_options_for_identity(&identity);
     assert!(
@@ -10309,30 +10374,23 @@ fn resource_previews_resolve_hidden_and_mixed_live_references_exactly() {
     assert!(!valid.access.is_empty());
 }
 
-#[test]
-fn initial_admin_bootstrap_rejects_reload_candidate_without_mutating_store() {
-    let path = temp_path("reload-empty-bootstrap.sqlite");
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: path.display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+#[tokio::test]
+async fn initial_admin_bootstrap_rejects_reload_candidate_without_mutating_store() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
     let mut config = base_fake_config();
     config.management.enabled = true;
     config.management.initial_admin.mode = "create_if_empty".into();
-    let error = prepare_managed_admin_roles(&config, Some(&store), None, false).unwrap_err();
+    let error = prepare_managed_admin_roles(&config, Some(&store), None, false)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("requires startup"));
-    assert_eq!(store.principal_count().unwrap(), 0);
+    assert_eq!(store.principal_count().await.unwrap(), 0);
 }
 
-#[test]
-fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding() {
+#[tokio::test]
+async fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding() {
     let path = write_temp_secret("distinct-caller-credential");
     let mut config = base_fake_config();
     let caller = crate::TrustedCallerConfig {
@@ -10351,7 +10409,7 @@ fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding(
         .identity
         .trusted_callers
         .insert("first".into(), caller.clone());
-    let original = BrokerRuntime::new(config.clone()).unwrap();
+    let original = BrokerRuntime::new(config.clone()).await.unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(
         CALLER_AUTHORIZATION_HEADER,
@@ -10364,10 +10422,10 @@ fn trusted_caller_credentials_are_distinct_and_rotation_changes_private_binding(
         .identity
         .trusted_callers
         .insert("second".into(), caller);
-    assert!(BrokerRuntime::new(config.clone()).is_err());
+    assert!(BrokerRuntime::new(config.clone()).await.is_err());
     config.identity.trusted_callers.remove("second");
     fs::write(&path, "rotated-caller-credential").unwrap();
-    let rotated = BrokerRuntime::new(config).unwrap();
+    let rotated = BrokerRuntime::new(config).await.unwrap();
     assert_eq!(
         rotated.admit_ingress(&headers).map(|_| ()),
         Err(IdentityFailure::CallerAuthenticationInvalid)
@@ -10388,7 +10446,7 @@ async fn predispatch_admission_preserves_retry_header_metadata_without_a_result(
     // The fake echo declares result schemas; a reserved refusal is delivered
     // without its result, so the conformance check never sees the malformed
     // retry value.
-    let runtime = BrokerRuntime::new(base_fake_config()).unwrap();
+    let runtime = BrokerRuntime::new(base_fake_config()).await.unwrap();
     for (value, expected) in [
         (json!(12), Some(12)),
         (json!(0), None),
@@ -10423,12 +10481,12 @@ async fn predispatch_admission_preserves_retry_header_metadata_without_a_result(
     }
 }
 
-#[test]
-fn unrelated_authorization_still_cannot_fall_back_to_forwarded_identity() {
+#[tokio::test]
+async fn unrelated_authorization_still_cannot_fall_back_to_forwarded_identity() {
     let mut config = base_fake_config();
     config.identity.mode = "anonymous".into();
     config.identity.sources.clear();
-    let mut runtime = BrokerRuntime::new(config).unwrap();
+    let mut runtime = BrokerRuntime::new(config).await.unwrap();
     install_test_callers(&mut runtime, false, true);
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -10443,7 +10501,7 @@ fn unrelated_authorization_still_cannot_fall_back_to_forwarded_identity() {
     );
     headers.insert("authorization", "Bearer unknown".parse().unwrap());
     assert_eq!(
-        runtime.resolve_identity(&headers).unwrap_err(),
+        runtime.resolve_identity(&headers).await.unwrap_err(),
         IdentityFailure::Invalid
     );
 }

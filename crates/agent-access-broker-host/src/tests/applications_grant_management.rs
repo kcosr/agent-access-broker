@@ -141,8 +141,8 @@ async fn removing_shared_grants_audits_each_removed_client_id() {
         };
     })
     .await;
-    let typed = issued_grant(&apps, &sign_in(&apps, TYPED, None).await);
-    let addressed = issued_grant(&apps, &sign_in(&apps, ADDRESS, None).await);
+    let typed = issued_grant(&apps, &sign_in(&apps, TYPED, None).await).await;
+    let addressed = issued_grant(&apps, &sign_in(&apps, ADDRESS, None).await).await;
     assert_eq!(typed.access_id, addressed.access_id);
     assert_eq!(typed.client_id.as_deref(), Some(TYPED));
     assert_eq!(addressed.client_id.as_deref(), Some(ADDRESS));
@@ -179,7 +179,7 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
     for restricted in [false, true] {
         let apps = installed_apps().await;
         let first = sign_in(&apps, EDITOR, None).await;
-        let first_grant = issued_grant(&apps, &first);
+        let first_grant = issued_grant(&apps, &first).await;
         let access_id = &first_grant.access_id;
         let first = if restricted {
             let (status, body) = apps
@@ -197,7 +197,7 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
         };
         let first_renewed = renew(&apps, EDITOR, refresh_token(&first)).await;
         let second = sign_in(&apps, EDITOR, Some(MCP_RESOURCE)).await;
-        let second_grant = issued_grant(&apps, &second);
+        let second_grant = issued_grant(&apps, &second).await;
         let pending_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
         let first_path = grant_path(OWN_ACCESS, access_id, &first_grant.id);
         let second_path = grant_path(OWN_ACCESS, access_id, &second_grant.id);
@@ -222,11 +222,7 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
         assert_eq!(apps.invoke(credential(&second)).await, StatusCode::OK);
         let second_renewed = renew(&apps, EDITOR, refresh_token(&second)).await;
         assert_eq!(second_renewed["read_only"], restricted);
-        let code_untouched = store_connection(&apps).query_row(
-            "SELECT consumed_at IS NULL FROM application_authorization_codes WHERE code_hash = ?1",
-            [token_hash(&apps, &pending_code)],
-            |row| row.get::<_, bool>(0),
-        ).unwrap();
+        let code_untouched = store_connection(&apps).await.query_one("SELECT consumed_at IS NULL FROM application_authorization_codes WHERE code_hash = $1", &[&token_hash(&apps, &pending_code)]).await.unwrap().get::<_, bool>(0);
         assert!(code_untouched);
 
         let (status, body) = remove_own_grant(&apps, &second_path).await;
@@ -248,7 +244,7 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
             invalid_grant()
         );
         assert_eq!(personal_access(&apps).await, json!([]));
-        assert!(application_grant_ids(&apps, EDITOR).is_empty());
+        assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
         let records = grant_removal_audit(&apps, OWN_REMOVE);
         assert_eq!(records.len(), 4);
         assert_removal_audit(&records[..2], "alice", None, EDITOR, &first_grant, 2);
@@ -265,7 +261,10 @@ async fn personal_grant_removal_disconnects_only_the_last_sign_in_and_keeps_rest
             assert_eq!(kept["grants"], json!([]));
             let reconnected = sign_in(&apps, EDITOR, None).await;
             assert_eq!(reconnected["read_only"], true);
-            assert_eq!(issued_grant(&apps, &reconnected).access_id, *access_id);
+            assert_eq!(
+                issued_grant(&apps, &reconnected).await.access_id,
+                *access_id
+            );
         } else {
             assert_eq!(admin, json!([]));
         }
@@ -284,14 +283,14 @@ async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_
     .await;
     let older = sign_in(&apps, CLIENT_ADDRESS, Some(MCP_RESOURCE)).await;
     let renewed = renew(&apps, CLIENT_ADDRESS, refresh_token(&older)).await;
-    let older_grant = issued_grant(&apps, &older);
+    let older_grant = issued_grant(&apps, &older).await;
     let newer = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let newer_grant = issued_grant(&apps, &newer);
+    let newer_grant = issued_grant(&apps, &newer).await;
     let confidential = apps.connect().await;
-    let confidential_grant = issued_grant(&apps, &confidential);
+    let confidential_grant = issued_grant(&apps, &confidential).await;
 
-    age_grant(&apps, &older_grant.id);
-    let older_grant = issued_grant(&apps, &older);
+    age_grant(&apps, &older_grant.id).await;
+    let older_grant = issued_grant(&apps, &older).await;
     for (lapsed_count, expires) in [(2, &older), (1, &renewed)] {
         for listing in [personal_access(&apps).await, apps.admin_access().await] {
             let installed = access_for(&listing, ASSISTANT);
@@ -306,7 +305,7 @@ async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_
             assert_eq!(confidential["grants"].as_array().unwrap().len(), 1);
             assert_listed_grant(confidential, &confidential_grant, false, 1);
         }
-        expire_broker_token(&apps, expires, 1);
+        expire_broker_token(&apps, expires, 1).await;
     }
     for listing in [personal_access(&apps).await, apps.admin_access().await] {
         let installed = access_for(&listing, ASSISTANT);
@@ -315,7 +314,11 @@ async fn personal_and_admin_lists_show_lapsed_live_and_confidential_grants_with_
         assert_eq!(installed["grants"].as_array().unwrap().len(), 1);
         assert_listed_grant(installed, &newer_grant, false, 1);
     }
-    assert!(application_grant_ids(&apps, ASSISTANT).contains(&older_grant.id));
+    assert!(
+        application_grant_ids(&apps, ASSISTANT)
+            .await
+            .contains(&older_grant.id)
+    );
 }
 
 async fn grant_for_other_person(apps: &Apps) -> StoredGrant {
@@ -335,13 +338,14 @@ async fn grant_for_other_person(apps: &Apps) -> StoredGrant {
             },
             true,
         )
+        .await
         .unwrap()
         .code
         .unwrap();
     let (status, minted) = exchange(apps, EDITOR, &code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK, "{minted}");
     assert_eq!(minted["principal_id"], "admin");
-    issued_grant(apps, &minted)
+    issued_grant(apps, &minted).await
 }
 
 fn assert_grant_not_found(status: StatusCode, body: Value) {
@@ -354,9 +358,9 @@ fn assert_grant_not_found(status: StatusCode, body: Value) {
 async fn removing_a_grant_requires_the_right_owner_access_and_browser_session() {
     let apps = installed_apps().await;
     let alice = sign_in(&apps, EDITOR, None).await;
-    let own = issued_grant(&apps, &alice);
+    let own = issued_grant(&apps, &alice).await;
     let another_application = sign_in(&apps, CLIENT_ADDRESS, None).await;
-    let another = issued_grant(&apps, &another_application);
+    let another = issued_grant(&apps, &another_application).await;
     let foreign = grant_for_other_person(&apps).await;
     let own_route = grant_path(OWN_ACCESS, &own.access_id, &own.id);
 
@@ -436,7 +440,7 @@ async fn removing_a_grant_requires_the_right_owner_access_and_browser_session() 
     );
 }
 
-fn auditor_token(apps: &Apps) -> String {
+async fn auditor_token(apps: &Apps) -> String {
     let snapshot = apps.fixture.state.current();
     let runtime = &snapshot.runtime;
     let store = apps.store();
@@ -455,6 +459,7 @@ fn auditor_token(apps: &Apps) -> String {
             },
             runtime.execution_context_registry(),
         )
+        .await
         .unwrap();
     store
         .issue_broker_token(
@@ -468,6 +473,7 @@ fn auditor_token(apps: &Apps) -> String {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -477,9 +483,9 @@ async fn auditors_can_list_sign_ins_but_only_administrators_can_remove_them() {
     let apps = installed_apps().await;
     let first = sign_in(&apps, EDITOR, None).await;
     let second = sign_in(&apps, EDITOR, Some(MCP_RESOURCE)).await;
-    let removed = issued_grant(&apps, &first);
-    let surviving = issued_grant(&apps, &second);
-    let auditor = auditor_token(&apps);
+    let removed = issued_grant(&apps, &first).await;
+    let surviving = issued_grant(&apps, &second).await;
+    let auditor = auditor_token(&apps).await;
     let list = admin_access_path("alice");
     let route = grant_path(&list, &removed.access_id, &removed.id);
     let (status, listed) = apps.bearer(Method::GET, &auditor, &list, None).await;
@@ -523,7 +529,7 @@ async fn auditors_can_list_sign_ins_but_only_administrators_can_remove_them() {
 async fn grant_removal_refuses_broker_secrets_as_ids_before_building_an_audit_target() {
     let apps = installed_apps().await;
     let token = sign_in(&apps, EDITOR, None).await;
-    let grant = issued_grant(&apps, &token);
+    let grant = issued_grant(&apps, &token).await;
     let supplied = "aab_example_pasted_value";
     let traces = install_trace_capture().start();
     let admin_access = admin_access_path("alice");
@@ -582,7 +588,7 @@ async fn grant_removal_refuses_broker_secrets_as_ids_before_building_an_audit_ta
 async fn refused_admin_grant_removal_audits_the_checked_path_principal() {
     let apps = installed_apps().await;
     let token = sign_in(&apps, EDITOR, None).await;
-    let grant = issued_grant(&apps, &token);
+    let grant = issued_grant(&apps, &token).await;
     let principal = "example-unregistered-person";
     let route = grant_path(&admin_access_path(principal), &grant.access_id, &grant.id);
     let (status, body) = apps
@@ -619,10 +625,10 @@ async fn neither_grant_removal_route_disconnects_a_hidden_lapsed_grant() {
     })
     .await;
     let old = sign_in(&apps, EDITOR, None).await;
-    let hidden = issued_grant(&apps, &old);
+    let hidden = issued_grant(&apps, &old).await;
     let pending_code = approve(&apps, EDITOR, PORT_RETURN, &[]).await;
-    age_grant(&apps, &hidden.id);
-    expire_broker_token(&apps, &old, 1);
+    age_grant(&apps, &hidden.id).await;
+    expire_broker_token(&apps, &old, 1).await;
 
     assert_eq!(personal_access(&apps).await, json!([]));
     let admin = apps.admin_access().await;
@@ -630,7 +636,7 @@ async fn neither_grant_removal_route_disconnects_a_hidden_lapsed_grant() {
     assert_eq!(access["connected"], false);
     assert_eq!(access["grants"], json!([]));
     let hidden_ids = BTreeSet::from([hidden.id.clone()]);
-    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, hidden_ids);
 
     let (status, body) = remove_own_grant(
         &apps,
@@ -638,18 +644,21 @@ async fn neither_grant_removal_route_disconnects_a_hidden_lapsed_grant() {
     )
     .await;
     assert_grant_not_found(status, body);
-    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, hidden_ids);
 
     let route = grant_path(&admin_access_path("alice"), &hidden.access_id, &hidden.id);
     let (status, body) = apps
         .bearer(Method::DELETE, &apps.fixture.admin_token, &route, None)
         .await;
     assert_grant_not_found(status, body);
-    assert_eq!(application_grant_ids(&apps, EDITOR), hidden_ids);
+    assert_eq!(application_grant_ids(&apps, EDITOR).await, hidden_ids);
 
     let (status, minted) = exchange(&apps, EDITOR, &pending_code, VERIFIER, &[]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(issued_grant(&apps, &minted).access_id, hidden.access_id);
+    assert_eq!(
+        issued_grant(&apps, &minted).await.access_id,
+        hidden.access_id
+    );
     assert_eq!(apps.invoke(credential(&minted)).await, StatusCode::OK);
 }
 
@@ -666,14 +675,18 @@ async fn whole_access_removal_deletes_hidden_lapsed_grant_rows() {
         .await;
         let expired = sign_in(&apps, EDITOR, None).await;
         let live = sign_in(&apps, EDITOR, None).await;
-        let hidden = issued_grant(&apps, &expired);
-        age_grant(&apps, &hidden.id);
-        expire_broker_token(&apps, &expired, 1);
-        assert!(application_grant_ids(&apps, EDITOR).contains(&hidden.id));
+        let hidden = issued_grant(&apps, &expired).await;
+        age_grant(&apps, &hidden.id).await;
+        expire_broker_token(&apps, &expired, 1).await;
+        assert!(
+            application_grant_ids(&apps, EDITOR)
+                .await
+                .contains(&hidden.id)
+        );
         let list = personal_access(&apps).await;
         let access = access_for(&list, EDITOR);
         assert_eq!(access["grants"].as_array().unwrap().len(), 1);
-        assert_listed_grant(access, &issued_grant(&apps, &live), false, 1);
+        assert_listed_grant(access, &issued_grant(&apps, &live).await, false, 1);
 
         let access_id = &hidden.access_id;
         let (status, body) = if admin_remove {
@@ -695,7 +708,7 @@ async fn whole_access_removal_deletes_hidden_lapsed_grant_rows() {
             (response.status(), response_json(response).await)
         };
         assert_removed(status, body);
-        assert!(application_grant_ids(&apps, EDITOR).is_empty());
+        assert!(application_grant_ids(&apps, EDITOR).await.is_empty());
         assert_eq!(
             apps.invoke(credential(&live)).await,
             StatusCode::UNAUTHORIZED

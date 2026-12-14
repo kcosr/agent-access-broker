@@ -226,18 +226,17 @@ fn group_snapshot(record: &ManagedResourceGroupRecord) -> CatalogAuditSnapshot {
     }
 }
 
-fn member_difference(
-    conn: &Connection,
+async fn member_difference(
+    conn: &Session,
     from: &[String],
     against: &[String],
 ) -> Result<CatalogAuditMemberList, ManagedStoreError> {
     let against: BTreeSet<_> = against.iter().collect();
     let ids: BTreeSet<_> = from.iter().filter(|id| !against.contains(id)).collect();
-    let items = ids
-        .iter()
-        .take(MAX_LIST_ITEMS)
-        .map(|id| resource_metadata_by_id(conn, id).map(|record| resource_entity(&record)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut items = Vec::new();
+    for id in ids.iter().take(MAX_LIST_ITEMS) {
+        items.push(resource_entity(&resource_metadata_by_id(conn, id).await?));
+    }
     Ok(CatalogAuditMemberList {
         count: ids.len(),
         truncated: ids.len() > items.len(),
@@ -245,8 +244,8 @@ fn member_difference(
     })
 }
 
-pub(super) fn group_change(
-    conn: &Connection,
+pub(super) async fn group_change(
+    conn: &Session,
     before: Option<&ManagedResourceGroupRecord>,
     after: Option<&ManagedResourceGroupRecord>,
 ) -> Result<ManagedCatalogAuditChange, ManagedStoreError> {
@@ -263,10 +262,10 @@ pub(super) fn group_change(
         .map(|r| r.definition.excluded_resource_ids.as_slice())
         .unwrap_or_default();
     let membership = CatalogAuditMembership {
-        included_added: member_difference(conn, after_included, before_included)?,
-        included_removed: member_difference(conn, before_included, after_included)?,
-        excluded_added: member_difference(conn, after_excluded, before_excluded)?,
-        excluded_removed: member_difference(conn, before_excluded, after_excluded)?,
+        included_added: member_difference(conn, after_included, before_included).await?,
+        included_removed: member_difference(conn, before_included, after_included).await?,
+        excluded_added: member_difference(conn, after_excluded, before_excluded).await?,
+        excluded_removed: member_difference(conn, before_excluded, after_excluded).await?,
     };
     let mut fields = Vec::new();
     if before.map(|r| &r.definition.name) != after.map(|r| &r.definition.name) {
@@ -306,9 +305,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn snapshots_preserve_event_time_labels_and_real_membership_deltas() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn snapshots_preserve_event_time_labels_and_real_membership_deltas() {
+        let (_temp, store) = store().await;
         let mut request = create(
             "repo",
             ResourceSelector::Exact {
@@ -316,7 +315,7 @@ mod tests {
             },
         );
         request.display_name = Some("  Original repository  ".into());
-        let created = store.create_resource(request, accept).unwrap();
+        let created = store.create_resource(request, accept).await.unwrap();
         assert_eq!(
             created.audit.target().display_name.as_deref(),
             Some("Original repository")
@@ -325,7 +324,10 @@ mod tests {
         assert_eq!(created.audit.after.as_ref().unwrap().entity.version, 1);
         let mut group_request = group("group", &["repo"], &[]);
         group_request.name = "Engineering repositories".into();
-        let group_created = store.create_resource_group(group_request, accept).unwrap();
+        let group_created = store
+            .create_resource_group(group_request, accept)
+            .await
+            .unwrap();
         let members = &group_created
             .audit
             .membership
@@ -340,7 +342,7 @@ mod tests {
         assert!(!members.truncated);
         let mut rename = patch("repo", 1);
         rename.display_name = Some(Some("Renamed repository".into()));
-        let renamed = store.patch_resource(rename, accept).unwrap();
+        let renamed = store.patch_resource(rename, accept).await.unwrap();
         assert_eq!(
             renamed
                 .audit
@@ -376,6 +378,7 @@ mod tests {
                 },
                 accept,
             )
+            .await
             .unwrap();
         let membership = changed.audit.membership.as_ref().unwrap();
         assert_eq!(membership.included_removed.count, 1);
@@ -402,10 +405,12 @@ mod tests {
                 },
                 accept,
             )
+            .await
             .unwrap();
         assert!(no_op.audit.changed_fields.is_empty());
         let deleted_group = store
             .delete_resource_group(delete("group", 3), accept)
+            .await
             .unwrap();
         assert_eq!(
             deleted_group.audit.target().display_name.as_deref(),
@@ -421,7 +426,10 @@ mod tests {
                 .count,
             1
         );
-        let deleted = store.delete_resource(delete("repo", 2), accept).unwrap();
+        let deleted = store
+            .delete_resource(delete("repo", 2), accept)
+            .await
+            .unwrap();
         assert_eq!(
             deleted.audit.target().display_name.as_deref(),
             Some("Renamed repository")
@@ -438,9 +446,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshots_preserve_absent_and_cleared_display_names() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn snapshots_preserve_absent_and_cleared_display_names() {
+        let (_temp, store) = store().await;
         let created = store
             .create_resource(
                 create(
@@ -451,6 +459,7 @@ mod tests {
                 ),
                 accept,
             )
+            .await
             .unwrap();
         assert_eq!(created.audit.target().display_name, None);
         assert!(!created.audit.target().display_name_truncated);
@@ -460,6 +469,7 @@ mod tests {
         assert!(serialized["after"].get("displayName").is_some());
         let grouped = store
             .create_resource_group(group("unnamed-group", &["unnamed"], &[]), accept)
+            .await
             .unwrap();
         let member = &grouped
             .audit
@@ -478,7 +488,7 @@ mod tests {
         // An explicit name equal to the selector is still distinct from no name.
         let mut named_request = patch("unnamed", 1);
         named_request.display_name = Some(Some("team/unnamed".into()));
-        let named = store.patch_resource(named_request, accept).unwrap();
+        let named = store.patch_resource(named_request, accept).await.unwrap();
         assert_eq!(
             named.audit.before.as_ref().unwrap().entity.display_name,
             None
@@ -496,7 +506,7 @@ mod tests {
         );
         let mut clear_request = patch("unnamed", 2);
         clear_request.display_name = Some(None);
-        let cleared = store.patch_resource(clear_request, accept).unwrap();
+        let cleared = store.patch_resource(clear_request, accept).await.unwrap();
         let cleared_json = serde_json::to_value(&cleared.audit).unwrap();
         assert_eq!(cleared_json["before"]["displayName"], "team/unnamed");
         assert_eq!(cleared_json["after"]["displayName"], Value::Null);
@@ -541,9 +551,9 @@ mod tests {
         assert_eq!(bounded.to_string().chars().count(), 512);
     }
 
-    #[test]
-    fn duplicate_error_identifies_existing_entry_and_rolls_back_patch() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn duplicate_error_identifies_existing_entry_and_rolls_back_patch() {
+        let (_temp, store) = store().await;
         store
             .create_resource(
                 create(
@@ -554,6 +564,7 @@ mod tests {
                 ),
                 accept,
             )
+            .await
             .unwrap();
         store
             .create_resource(
@@ -565,8 +576,9 @@ mod tests {
                 ),
                 accept,
             )
+            .await
             .unwrap();
-        let revision = store.policy_revision().unwrap();
+        let revision = store.policy_revision().await.unwrap();
         let duplicate = store
             .create_resource(
                 create(
@@ -577,6 +589,7 @@ mod tests {
                 ),
                 accept,
             )
+            .await
             .unwrap_err();
         let ManagedStoreError::ResourceConflict(existing) = duplicate else {
             panic!("expected structured conflict")
@@ -589,25 +602,28 @@ mod tests {
             value: "team/original".into(),
         });
         let ManagedStoreError::ResourceConflict(existing) =
-            store.patch_resource(change, accept).unwrap_err()
+            store.patch_resource(change, accept).await.unwrap_err()
         else {
             panic!("expected structured patch conflict")
         };
         assert_eq!(existing.id, "existing");
-        assert_eq!(store.policy_revision().unwrap(), revision);
-        assert_eq!(store.resource("other").unwrap().version, 1);
+        assert_eq!(store.policy_revision().await.unwrap(), revision);
+        assert_eq!(store.resource("other").await.unwrap().version, 1);
         // Keeping one's own selector is not a duplicate.
-        let no_op = store.patch_resource(patch("existing", 1), accept).unwrap();
+        let no_op = store
+            .patch_resource(patch("existing", 1), accept)
+            .await
+            .unwrap();
         assert!(no_op.audit.changed_fields.is_empty());
         assert!(matches!(
-            store.patch_resource(patch("existing", 1), accept),
+            store.patch_resource(patch("existing", 1), accept).await,
             Err(ManagedStoreError::VersionConflict)
         ));
     }
 
-    #[test]
-    fn audit_bounds_are_explicit_and_unicode_safe() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn audit_bounds_are_explicit_and_unicode_safe() {
+        let (_temp, store) = store().await;
         let mut ids = Vec::new();
         for index in 0..55 {
             let id = format!("repo-{index:02}");
@@ -618,12 +634,13 @@ mod tests {
                 },
             );
             request.display_name = Some("界".repeat(600));
-            store.create_resource(request, accept).unwrap();
+            store.create_resource(request, accept).await.unwrap();
             ids.push(id);
         }
         let refs: Vec<_> = ids.iter().map(String::as_str).collect();
         let result = store
             .create_resource_group(group("many", &refs, &[]), accept)
+            .await
             .unwrap();
         let included = &result.audit.membership.unwrap().included_added;
         assert_eq!(included.count, 55);
@@ -640,7 +657,7 @@ mod tests {
         );
         assert!(included.items[0].display_name_truncated);
         assert_eq!(result.audit.after.unwrap().included_count, Some(55));
-        let mut raw = store.resource("repo-00").unwrap();
+        let mut raw = store.resource("repo-00").await.unwrap();
         raw.definition.selector = ResourceSelector::Exact {
             value: "x".repeat(700),
         };

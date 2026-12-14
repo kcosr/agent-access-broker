@@ -1,3 +1,8 @@
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 #[path = "fake_smoke/token_issuance.rs"]
 mod token_issuance;
 
@@ -3447,13 +3452,13 @@ fn cli_admin_groups_update_rejects_conflicting_field_flags() {
 async fn cli_managed_resource_groups_update_existing_token_access_and_report_references() {
     use agent_access_core::{
         BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-        ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalWriteRequest,
+        PrincipalWriteRequest,
     };
 
     let application = fake_application();
     let fixture_dir = application.directory().clone();
     let document = fake_document(&fixture_dir, FakeAccess::Managed);
-    // Seed the managed store before the broker opens and locks it.
+    // Seed the managed store before starting the listener.
     let issuance_contexts = agent_access_core::ConfiguredExecutionContexts::from_config(Some(
         &agent_access_core::ExecutionContextConfig {
             allowed_values: vec!["default".into(), "internal".into()],
@@ -3461,20 +3466,8 @@ async fn cli_managed_resource_groups_update_existing_token_access_and_report_ref
         },
     ))
     .unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".to_string(),
-            path: fixture_dir
-                .join("resource-policy.sqlite")
-                .display()
-                .to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -3490,6 +3483,7 @@ async fn cli_managed_resource_groups_update_existing_token_access_and_report_ref
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -3502,6 +3496,7 @@ async fn cli_managed_resource_groups_update_existing_token_access_and_report_ref
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", fixture_dir.join("hash-key").display()),
@@ -3520,11 +3515,16 @@ async fn cli_managed_resource_groups_update_existing_token_access_and_report_ref
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     let admin_token_path = fixture_dir.secret_file("admin-token", admin.token).unwrap();
     drop(store);
 
-    let broker = application.config_document(document).start().await.unwrap();
+    let broker = application
+        .managed_document(&pg, document)
+        .start()
+        .await
+        .unwrap();
     let base_url = broker.public_url();
     let run = |token_path: &std::path::Path, args: &[&str], allowed: bool| {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-access"))
@@ -5790,7 +5790,7 @@ enum FakeAccess {
     /// and who is a member of group `agents`, echoes on TEST in context
     /// `internal`. The trusted caller `test_ingress` asserts the context.
     TrustedContext,
-    /// Managed identity, policy and store in `resource-policy.sqlite`, with
+    /// Managed identity and policy in a private PostgreSQL deployment, with
     /// management enabled, broker tokens and credential encryption keyed by
     /// `hash-key`, and the contexts `default` and `internal`.
     Managed,
@@ -6009,9 +6009,7 @@ header = "Authorization"
 scheme = "Bearer"
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 
 [credential_encryption]
 active_key = "test"
@@ -6031,7 +6029,6 @@ enabled = true
 authority = "managed"
 default_decision = "deny"
 "#,
-                store = toml_string(directory.join("resource-policy.sqlite").display()),
                 key = toml_string(key.display()),
                 hash_key = toml_string(format_args!("file:{}", key.display())),
             )

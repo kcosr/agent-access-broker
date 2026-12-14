@@ -49,7 +49,7 @@ async fn openapi_gateway_selected_personal_static_credentials_never_fall_back_to
         fixture
             .grant_for("bob", &["read_item"], "service", None)
             .await;
-        let bob = fixture.issue_agent_for("bob", false);
+        let bob = fixture.issue_agent_for("bob", false).await;
         let shared = fixture
             .gateway_as(&bob, Method::GET, "/items/alpha", "personal-shared-control")
             .send()

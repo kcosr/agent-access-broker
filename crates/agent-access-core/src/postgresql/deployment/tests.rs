@@ -107,6 +107,68 @@ fn malformed_or_ambiguous_approvals_are_rejected() {
     );
 }
 
+#[tokio::test]
+async fn inspection_never_approves_a_staged_target_and_offline_requires_a_stopped_predecessor() {
+    let server = Database::new().await;
+    let db = Driver::new(server.config());
+    let local = LocalDeployment::fixture();
+    let id = local.deployment_id;
+    let initial = DeploymentApproval::initial(&local).unwrap();
+    crate::postgresql::schema::initialize(&db, &initial)
+        .await
+        .unwrap();
+    let target = LocalDeployment {
+        configuration_revision: 2,
+        key_set_revision: 2,
+        settings_digest: [2; 32],
+        build: BuildIdentity::fixture(3),
+        ..local.clone()
+    };
+    let tx = db.begin(Class::Control).await.unwrap();
+    let term = ownership::claim(&tx, Uuid::new_v4(), "serving")
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        DeploymentApproval::inspect(&db, Uuid::new_v4())
+            .await
+            .is_err()
+    );
+    assert_eq!(DeploymentApproval::inspect(&db, id).await.unwrap(), initial);
+    assert!(initial.approve_offline(&db, &target).await.is_err());
+    assert_eq!(DeploymentApproval::inspect(&db, id).await.unwrap(), initial);
+
+    let tx = db.begin(Class::Control).await.unwrap();
+    ownership::surrender(&tx, term).await.unwrap();
+    tx.commit().await.unwrap();
+    for invalid in [
+        LocalDeployment {
+            configuration_revision: 3,
+            ..target.clone()
+        },
+        LocalDeployment {
+            deployment_id: Uuid::new_v4(),
+            ..target.clone()
+        },
+        LocalDeployment {
+            key_set_revision: 0,
+            ..target.clone()
+        },
+    ] {
+        assert!(initial.approve_offline(&db, &invalid).await.is_err());
+    }
+    let approved = initial.approve_offline(&db, &target).await.unwrap();
+    assert_eq!(approved.admission_revision, 2);
+    assert!(approved.admits(&target));
+    assert!(!approved.admits(&local));
+    assert!(initial.approve_offline(&db, &target).await.is_err());
+    assert_eq!(
+        DeploymentApproval::inspect(&db, id).await.unwrap(),
+        approved
+    );
+}
+
 async fn initialize(db: &Driver, local: &LocalDeployment) -> (DeploymentApproval, TermId) {
     let state = DeploymentApproval::initial(local).unwrap();
     let tx = db.begin(Class::Offline).await.unwrap();

@@ -88,6 +88,7 @@ pub(crate) struct HostNetwork {
     limits: ProviderLimits,
     outbound_tls: PreparedOutboundTls,
     egress: EgressProxyResolver,
+    store: Option<crate::ManagedStore>,
 }
 
 impl HostNetwork {
@@ -101,7 +102,13 @@ impl HostNetwork {
             limits,
             outbound_tls,
             egress: EgressProxyResolver::new(environment, global_proxy),
+            store: None,
         }
+    }
+
+    pub(crate) fn with_managed_store(mut self, store: Option<crate::ManagedStore>) -> Self {
+        self.store = store;
+        self
     }
 
     pub(crate) fn limits(&self) -> &ProviderLimits {
@@ -169,11 +176,24 @@ impl HostNetwork {
                 )));
             }
         };
-        let client = self
-            .client(&selection, spec.profile())?
+        let builder = self.client(&selection, spec.profile())?;
+        let builder = if self.store.is_some() {
+            // Each retry needs fresh authority, including an HTTP/2 retry.
+            builder.retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        let client = builder
             .build()
             .map_err(|error| HostConfigError::invalid(format!("{label} HTTP client: {error}")))?;
-        Ok(TransportClient::new(client, selection.route()))
+        let transport = TransportClient::new(client, selection.route());
+        Ok(match &self.store {
+            Some(store) => transport.with_authority(Arc::new(ManagedDispatch {
+                store: store.clone(),
+                bounded_oauth: matches!(caller, ClientCaller::HostOAuth),
+            })),
+            None => transport,
+        })
     }
 
     /// A gateway's client: the gateway's ordinary route, a connect
@@ -208,6 +228,76 @@ impl HostNetwork {
             profile,
             &self.limits,
         ))
+    }
+}
+
+struct ManagedDispatch {
+    store: crate::ManagedStore,
+    bounded_oauth: bool,
+}
+
+struct ManagedTransfer {
+    transfer: crate::postgresql::ownership::Transfer,
+    bounded_oauth: bool,
+}
+
+fn unavailable() -> agent_access_provider::ProviderError {
+    use agent_access_provider::{
+        ProviderError, ReasonCode,
+        host::{HostPort, port_failure},
+    };
+    port_failure(
+        HostPort::ManagedTransfer,
+        ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "outbound request owner unavailable",
+        ),
+    )
+}
+
+#[async_trait::async_trait]
+impl agent_access_provider::host::TransferAuthority for ManagedDispatch {
+    async fn start(
+        &self,
+    ) -> Result<
+        Arc<dyn agent_access_provider::host::OutboundTransfer>,
+        agent_access_provider::ProviderError,
+    > {
+        let transfer = self
+            .store
+            .start_transfer()
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(Arc::new(ManagedTransfer {
+            transfer,
+            bounded_oauth: self.bounded_oauth,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl agent_access_provider::host::OutboundTransfer for ManagedTransfer {
+    fn check_dispatch(&self) -> Result<(), agent_access_provider::ProviderError> {
+        self.transfer
+            .can_dispatch()
+            .then_some(())
+            .ok_or_else(unavailable)
+    }
+
+    fn can_continue(&self) -> bool {
+        self.bounded_oauth || self.transfer.can_continue()
+    }
+
+    async fn interrupted(&self) {
+        if self.bounded_oauth {
+            // The OAuth client has an independent total timeout and response
+            // limit. A consuming refresh can return a successor that needs
+            // cleanup even after this term is lost. Any follow-up request
+            // must independently pass start() again.
+            std::future::pending().await
+        } else {
+            self.transfer.cancelled().await
+        }
     }
 }
 
@@ -573,12 +663,12 @@ mod tests {
             &self,
             spec: &ClientTransportSpec<'_>,
         ) -> Result<TransportClient, UpstreamClientFactoryError> {
-            let (client, route) = self.inner.build_client(spec)?.into_parts();
+            let client = self.inner.build_client(spec)?;
             self.routes.lock().unwrap().push((
                 spec.base().origin().ascii_serialization(),
-                route.audit_value(),
+                client.route().audit_value(),
             ));
-            Ok(TransportClient::new(client, route))
+            Ok(client)
         }
     }
 

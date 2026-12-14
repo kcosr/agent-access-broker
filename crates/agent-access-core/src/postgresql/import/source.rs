@@ -31,52 +31,116 @@ pub(super) struct Plan {
 
 pub(super) struct Batch {
     pub table: Arc<Table>,
+    pub first_row: u64,
     pub rows: Vec<Vec<Cell>>,
 }
 
 pub(super) struct Source {
     db: Connection,
+    backup: Backup,
     pub plan: Arc<Plan>,
 }
 
-fn read_only(path: &Path) -> Result<Connection> {
-    // Do not follow links, enable URI parameters, create a database, change its
-    // journal mode, or adjust permissions on someone else's backup.
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        let metadata = match fs::symlink_metadata(name) {
-            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(ImportError::Open),
-            Ok(m) => m,
-        };
-        if !metadata.is_file() {
-            return Err(ImportError::Open);
+/// A private, stopped backup is a single file. SQLite's ordinary read-only
+/// open may still create or update WAL sidecars. Instead use immutable mode
+/// only after excluding journals, hold a shared file lock for both passes
+/// and recheck the path and metadata on completion. The lock coordinates
+/// backup tools. It does not substitute for stopping SQLite writers.
+struct Backup {
+    path: std::path::PathBuf,
+    _lock: fs::File,
+    original: fs::Metadata,
+}
+
+impl Backup {
+    fn open(path: &Path) -> Result<Self> {
+        let path = std::path::absolute(path).map_err(|_| ImportError::Open)?;
+        private_file(&path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        let file = options.open(&path).map_err(|_| ImportError::Open)?;
+        file.try_lock_shared().map_err(|_| ImportError::Unstable)?;
+        let original = file.metadata().map_err(|_| ImportError::Open)?;
+        let backup = Self {
+            path,
+            _lock: file,
+            original,
+        };
+        backup.check()?;
+        Ok(backup)
+    }
+
+    fn check(&self) -> Result<()> {
+        let current = private_file(&self.path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err(ImportError::Open);
+            let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+            if identity(&current) != identity(&self.original) {
+                return Err(ImportError::Unstable);
             }
         }
+        if current.len() != self.original.len()
+            || current.modified().ok() != self.original.modified().ok()
+        {
+            return Err(ImportError::Unstable);
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut name = self.path.as_os_str().to_os_string();
+            name.push(suffix);
+            match fs::symlink_metadata(name) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Ok(m) if m.is_file() => return Err(ImportError::Unstable),
+                _ => return Err(ImportError::Open),
+            }
+        }
+        Ok(())
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| ImportError::Open)?;
-    db.busy_timeout(Duration::ZERO)?;
-    db.execute_batch(
-        "PRAGMA trusted_schema=OFF;
-                      PRAGMA query_only=ON;
-                      PRAGMA foreign_keys=ON;
-                      PRAGMA temp_store=MEMORY;
-                      BEGIN DEFERRED;",
-    )?;
-    Ok(db)
+
+    fn connect(&self) -> Result<Connection> {
+        // Percent-encode the filename first. A literal '?' or '#' in a path
+        // must never supply its own URI options or redirect to another file.
+        let mut uri = url::Url::from_file_path(&self.path).map_err(|_| ImportError::Open)?;
+        uri.set_query(Some("immutable=1&mode=ro"));
+        let db = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| ImportError::Open)?;
+        db.busy_timeout(Duration::ZERO)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+             PRAGMA query_only=ON;
+             PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;
+             BEGIN DEFERRED;",
+        )?;
+        Ok(db)
+    }
+}
+
+fn private_file(path: &Path) -> Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ImportError::Open)?;
+    if !metadata.is_file() {
+        return Err(ImportError::Open);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        crate::fs_permissions::check_sensitive_file(&metadata).map_err(|_| ImportError::Open)?;
+        if !matches!(metadata.permissions().mode() & 0o7777, 0o400 | 0o600) {
+            return Err(ImportError::Open);
+        }
+    }
+    Ok(metadata)
 }
 
 fn objects(conn: &Connection) -> Result<Vec<(String, String, String, String)>> {
@@ -88,6 +152,57 @@ fn objects(conn: &Connection) -> Result<Vec<(String, String, String, String)>> {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+// Do not collapse "TEXT" and "TEX T" to the same declared type.
+fn sql_words(sql: &str) -> impl Iterator<Item = String> + '_ {
+    sql.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn check_definitions(db: &Connection, expected: &Connection) -> Result<()> {
+    use crate::sqlite_support::{SqliteStoreLabel, normalized_object_sql};
+    const LABEL: SqliteStoreLabel = SqliteStoreLabel {
+        name: "managed SQLite backup",
+        incompatible_message: "incompatible managed SQLite backup",
+    };
+    let actual = objects(db)?;
+    let known = objects(expected)?;
+    if actual.len() != known.len() {
+        return Err(ImportError::Format);
+    }
+    for ((kind, name, table, sql), (want_kind, want_name, want_table, want_sql)) in
+        actual.into_iter().zip(known)
+    {
+        if kind != want_kind || name != want_name || table != want_table {
+            return Err(ImportError::Format);
+        }
+        if sql == want_sql {
+            continue;
+        }
+        // The prior release tolerated whitespace and ASCII case changes.
+        // Its normalization also removes whitespace in literal CHECK values.
+        // Preserve quoted bytes and require exact SQL for commented bodies.
+        let normalize = |conn| {
+            normalized_object_sql(conn, &kind, &name, LABEL).map_err(|_| ImportError::Format)
+        };
+        if normalize(db)? != normalize(expected)?
+            || [&sql, &want_sql]
+                .iter()
+                .any(|text| text.contains("--") || text.contains("/*"))
+            || sql_words(&sql).ne(sql_words(&want_sql))
+            || ['\'', '"', '`'].iter().any(|&quote| {
+                sql.split(quote)
+                    .skip(1)
+                    .step_by(2)
+                    .ne(want_sql.split(quote).skip(1).step_by(2))
+            })
+        {
+            return Err(ImportError::Format);
+        }
+    }
+    Ok(())
 }
 
 fn catalog(db: &Connection) -> Result<Connection> {
@@ -103,12 +218,10 @@ fn catalog(db: &Connection) -> Result<Connection> {
         expected.execute_batch(sql)?;
         ledger.push((version, checksum));
     }
-    if ledger.len() != 33
-        || ledger.last().map(|v| v.0) != Some(SOURCE_VERSION)
-        || objects(db)? != objects(&expected)?
-    {
+    if ledger.len() != 33 || ledger.last().map(|v| v.0) != Some(SOURCE_VERSION) {
         return Err(ImportError::Format);
     }
+    check_definitions(db, &expected)?;
     let mut st =
         db.prepare("SELECT version,checksum,applied_at FROM schema_migrations ORDER BY version")?;
     let mut rows = st.query([])?;
@@ -291,7 +404,8 @@ fn scan(
 
 impl Source {
     pub fn prepare(path: &Path, keys: Option<&CredentialKeyRing>) -> Result<Self> {
-        let db = read_only(path)?;
+        let backup = Backup::open(path)?;
+        let db = backup.connect()?;
         if db.query_row("PRAGMA encoding", [], |row| row.get::<_, String>(0))? != "UTF-8" {
             return Err(ImportError::Format);
         }
@@ -322,8 +436,10 @@ impl Source {
             counters,
             schema: None,
         };
+        backup.check()?;
         Ok(Self {
             db,
+            backup,
             plan: Arc::new(Plan {
                 tables,
                 max_row_bytes,
@@ -333,16 +449,22 @@ impl Source {
     }
 
     pub fn stream(self, sender: mpsc::Sender<Batch>) -> Result<()> {
+        self.backup.check()?;
         for table in &self.plan.tables {
             let mut rows = Vec::new();
             let mut bytes = 0;
-            let send = |rows| {
+            let mut first_row = 1;
+            let mut send = |rows: Vec<Vec<Cell>>| {
+                let count = rows.len() as u64;
                 sender
                     .blocking_send(Batch {
                         table: Arc::clone(table),
+                        first_row,
                         rows,
                     })
-                    .map_err(|_| ImportError::Interrupted)
+                    .map_err(|_| ImportError::Interrupted)?;
+                first_row += count;
+                Ok::<(), ImportError>(())
             };
             let mut issues = SourceIssues::default();
             scan(&self.db, table, &mut issues, |values, size| {
@@ -361,6 +483,6 @@ impl Source {
                 send(rows)?;
             }
         }
-        Ok(())
+        self.backup.check()
     }
 }

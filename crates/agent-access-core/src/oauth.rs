@@ -26,7 +26,9 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
+use crate::managed_store::Session;
 use crate::network::{ClientCaller, HostNetwork};
+use crate::postgresql::late_return;
 use crate::{BackendRegistry, CredentialKeyRing, ManagedStore, ManagedStoreError};
 use agent_access_provider::{
     AuthorizationRequest, CodeExchange, InvocationScope, IssuedRefreshToken, OAuthCallbackIssuer,
@@ -295,7 +297,9 @@ impl From<OAuthDialectError> for OAuthError {
 impl From<ManagedStoreError> for OAuthError {
     fn from(error: ManagedStoreError) -> Self {
         match error {
-            ManagedStoreError::SchemaInvalid(_)
+            ManagedStoreError::OutcomeUnknown => Self::CommitUnknown,
+            ManagedStoreError::StorageFailure
+            | ManagedStoreError::SchemaInvalid(_)
             | ManagedStoreError::CredentialDecryptFailed
             | ManagedStoreError::CredentialEncryptFailed
             | ManagedStoreError::EncryptionKeyMissing(_)
@@ -306,12 +310,7 @@ impl From<ManagedStoreError> for OAuthError {
 }
 impl From<crate::postgresql::driver::DriverError> for OAuthError {
     fn from(error: crate::postgresql::driver::DriverError) -> Self {
-        use crate::postgresql::driver::Outcome;
-        match error.outcome() {
-            Outcome::Unknown => Self::CommitUnknown,
-            Outcome::Failed => Self::StorageInvalid,
-            _ => Self::Storage,
-        }
+        Self::from(ManagedStoreError::from(error))
     }
 }
 
@@ -683,6 +682,7 @@ struct ManagerInner {
     registrations: BTreeMap<String, ResolvedRegistration>,
     locks: SlotLocks,
     live_refresh_attempts: Mutex<BTreeSet<String>>,
+    returns: Mutex<returns::Sweep>,
     active: AtomicBool,
 }
 #[derive(Clone)]
@@ -707,7 +707,12 @@ impl OAuthManager {
         network: &HostNetwork,
     ) -> Result<Self, OAuthError> {
         config.validate()?;
-        let clients = network.client_factory(ClientCaller::HostOAuth);
+        // One dialect call may perform several requests. Bind this manager's
+        // exact term to every send, including discovery and revocation.
+        let clients = network
+            .clone()
+            .with_managed_store(Some(store.clone()))
+            .client_factory(ClientCaller::HostOAuth);
         let mut registrations = BTreeMap::new();
         for (id, registration) in &config.registrations {
             let dialect = dialects
@@ -771,48 +776,86 @@ impl OAuthManager {
                 registrations,
                 locks: Mutex::new(BTreeMap::new()),
                 live_refresh_attempts: Mutex::new(BTreeSet::new()),
+                returns: Mutex::default(),
                 active: AtomicBool::new(false),
             }),
         })
     }
-    pub fn activate(&self) -> Result<(), OAuthError> {
-        self.activate_with_directory_switch(None)
+    pub async fn activate(&self) -> Result<(), OAuthError> {
+        self.activate_with_directory_switch(None).await
     }
-    pub(crate) fn activate_with_directory_switch(
+    pub(crate) async fn activate_with_directory_switch(
         &self,
         directory_switch: Option<bool>,
     ) -> Result<(), OAuthError> {
-        self.inner.store.oauth_reconcile(
-            &self.inner.ring,
-            &self
-                .inner
-                .registrations
-                .iter()
-                .map(|(id, r)| {
-                    (
-                        id.clone(),
-                        crate::managed_store::oauth::ReconciledRegistration {
-                            fingerprint: r.fingerprint.clone(),
-                            credential_revision: r.credential_revision.clone(),
-                            revokes: r.dialect.supports_revocation(),
-                        },
-                    )
-                })
-                .collect(),
-            directory_switch,
-        )?;
+        self.inner
+            .store
+            .oauth_reconcile(
+                &self.inner.ring,
+                &self
+                    .inner
+                    .registrations
+                    .iter()
+                    .map(|(id, r)| {
+                        (
+                            id.clone(),
+                            crate::managed_store::oauth::ReconciledRegistration {
+                                fingerprint: r.fingerprint.clone(),
+                                credential_revision: r.credential_revision.clone(),
+                                revokes: r.dialect.supports_revocation(),
+                            },
+                        )
+                    })
+                    .collect(),
+                directory_switch,
+            )
+            .await?;
         self.inner.active.store(true, Ordering::Release);
         Ok(())
     }
     pub fn deactivate(&self) {
         self.inner.active.store(false, Ordering::Release);
     }
-    pub fn disable_all(store: &ManagedStore) -> Result<(), OAuthError> {
-        store.oauth_disable_all(None)
+    pub async fn disable_all(store: &ManagedStore) -> Result<(), OAuthError> {
+        store.oauth_disable_all(None).await
     }
     pub fn config(&self) -> &OAuthConfig {
         &self.inner.config
     }
+    /// Register with the process that authorized the operation before
+    /// spawning. A cancelled waiter cannot discard a submitted mutation,
+    /// nor can a detached task claim a new owner after suspension.
+    fn own<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, OAuthError>> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T, OAuthError>>, OAuthError> {
+        let permit = self
+            .inner
+            .store
+            .term()
+            .admit()
+            .map_err(ManagedStoreError::from)?;
+        // Keep large consent and refresh futures out of each nested task-local
+        // wrapper. This also keeps the poll stack bounded on a normal worker.
+        Ok(tokio::spawn(
+            InvocationScope::current().run(permit.scope(Box::pin(work))),
+        ))
+    }
+
+    fn dispatch(&self) -> Result<(), OAuthError> {
+        self.active()?;
+        let permit = self
+            .inner
+            .store
+            .term()
+            .admit()
+            .map_err(ManagedStoreError::from)?;
+        permit
+            .can_dispatch()
+            .then_some(())
+            .ok_or(OAuthError::Storage)
+    }
+
     fn active(&self) -> Result<(), OAuthError> {
         if !self.inner.active.load(Ordering::Acquire) {
             return Err(OAuthError::Stale);
@@ -821,26 +864,29 @@ impl OAuthManager {
     }
     /// The `iss` a consent callback for `registration` must carry, if its
     /// dialect requires one.
-    pub fn callback_issuer(
+    pub async fn callback_issuer(
         &self,
         owner: &str,
         session: &str,
         registration: &str,
         state: &str,
     ) -> Result<OAuthCallbackIssuer, OAuthError> {
-        self.callback_flow(owner, session, registration, state)?
+        self.callback_flow(owner, session, registration, state)
+            .await?
             .expected_issuer
             .ok_or(OAuthError::InvalidFlow)
     }
     /// Resolve navigation before completing or cancelling the one-use flow.
-    pub fn callback_return_path(
+    pub async fn callback_return_path(
         &self,
         owner: &str,
         session: &str,
         registration: &str,
         state: &str,
     ) -> Result<String, OAuthError> {
-        let flow = self.callback_flow(owner, session, registration, state)?;
+        let flow = self
+            .callback_flow(owner, session, registration, state)
+            .await?;
         Ok(match flow.admission.return_path {
             Some(OAuthReturnPath::Catalog) => format!(
                 "/ui/admin/catalog/services/{}/import",
@@ -855,7 +901,7 @@ impl OAuthManager {
             Some(OAuthReturnPath::Credentials) | None => "/ui/credentials".into(),
         })
     }
-    fn callback_flow(
+    async fn callback_flow(
         &self,
         owner: &str,
         session: &str,
@@ -863,7 +909,7 @@ impl OAuthManager {
         state: &str,
     ) -> Result<Flow, OAuthError> {
         self.active()?;
-        let slot = self.read(owner, registration)?;
+        let slot = self.read(owner, registration).await?;
         let flow = slot
             .flows
             .get(&digest(state))
@@ -896,30 +942,47 @@ impl OAuthManager {
                 .ok_or(OAuthError::Configuration)?,
         ))
     }
-    fn read(&self, owner: &str, registration: &str) -> Result<SlotState, OAuthError> {
+    async fn read(&self, owner: &str, registration: &str) -> Result<SlotState, OAuthError> {
         let r = self.registration(registration)?;
         self.inner
             .store
-            .oauth_read(&self.inner.ring, owner, registration, &r.fingerprint)?
+            .oauth_read(&self.inner.ring, owner, registration, &r.fingerprint)
+            .await?
             .ok_or(OAuthError::ReconnectRequired)
     }
-    fn update<T>(
+    async fn update<T>(
         &self,
         owner: &str,
         registration: &str,
-        change: impl FnOnce(
-            &rusqlite::Connection,
-            Option<SlotState>,
-        ) -> Result<(SlotState, T), OAuthError>,
+        change: impl FnOnce(&Session, Option<SlotState>) -> Result<(SlotState, T), OAuthError>,
+    ) -> Result<T, OAuthError> {
+        self.update_in(owner, registration, async |conn, current| {
+            change(conn, current)
+        })
+        .await
+    }
+
+    async fn update_in<T>(
+        &self,
+        owner: &str,
+        registration: &str,
+        change: impl AsyncFnOnce(&Session, Option<SlotState>) -> Result<(SlotState, T), OAuthError>,
     ) -> Result<T, OAuthError> {
         let r = self.registration(registration)?;
-        self.inner.store.oauth_update(
-            &self.inner.ring,
-            owner,
-            registration,
-            &r.fingerprint,
-            |conn, current| change(conn, current).map(|(next, result)| (Some(next), result)),
-        )
+        self.inner
+            .store
+            .oauth_update(
+                &self.inner.ring,
+                owner,
+                registration,
+                &r.fingerprint,
+                async |conn, current| {
+                    change(conn, current)
+                        .await
+                        .map(|(next, result)| (Some(next), result))
+                },
+            )
+            .await
     }
     fn lock(&self, owner: &str, registration: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.inner.locks.lock().expect("OAuth lock registry");
@@ -943,7 +1006,7 @@ impl OAuthManager {
         let _guard = lock.lock().await;
         self.active()?;
         let (r, profile) = self.profile(binding)?;
-        match self.read(owner, &binding.registration) {
+        match self.read(owner, &binding.registration).await {
             Ok(slot) => {
                 if intent == OAuthConnectIntent::Reconnect
                     && slot
@@ -957,14 +1020,16 @@ impl OAuthManager {
                     .connection
                     .as_ref()
                     .and_then(|c| c.family.attempt.as_ref())
-                    && attempt.expires_at <= now()
+                    && attempt.expires_at <= self.inner.store.oauth_clock().await?
                 {
                     self.fail_attempt(
                         owner,
                         &binding.registration,
                         &attempt.id,
                         OAuthError::RefreshUncertain,
-                    )?;
+                        None,
+                    )
+                    .await?;
                 }
             }
             Err(OAuthError::ReconnectRequired) => {}
@@ -985,6 +1050,7 @@ impl OAuthManager {
         let verifier = random_secret();
         let state_hash = digest(&state);
         let expires_at = now() + FLOW_TTL;
+        self.dispatch()?;
         let prepared = r
             .dialect
             .prepare_authorization(
@@ -997,22 +1063,24 @@ impl OAuthManager {
                 ),
             )
             .await?;
-        self.update(owner, &binding.registration, |conn, current| {
-            crate::managed_store::oauth::check_session(conn, owner, session)?;
+        self.update_in(owner, &binding.registration, async |conn, current| {
+            crate::managed_store::oauth::check_session(conn, owner, session).await?;
             crate::managed_store::oauth::check_admission(
                 conn,
                 owner,
                 &admission,
                 binding,
                 &runtime(),
-            )?;
+            )
+            .await?;
             // A principal without the bound sign-in cannot start consent.
             if let Some(login) = &r.config.login_binding {
                 let linked = crate::managed_store::oauth::linked_login_subject(
                     conn,
                     owner,
                     login_binding::login_provider(login)?,
-                )?;
+                )
+                .await?;
                 login_binding::owner_id(login, linked.as_deref())?;
             }
             let mut slot =
@@ -1063,7 +1131,8 @@ impl OAuthManager {
                 },
             );
             Ok((slot, ()))
-        })?;
+        })
+        .await?;
         tracing::info!(target:"agent_access_core::oauth",event="consent_pending",owner,registration=%binding.registration);
         Ok(OAuthConnectStart {
             authorization_url: prepared.url.to_string(),
@@ -1080,8 +1149,8 @@ impl OAuthManager {
         let lock = self.lock(owner, registration);
         let _guard = lock.lock().await;
         self.active()?;
-        self.update(owner, registration, |conn, current| {
-            crate::managed_store::oauth::check_session(conn, owner, session)?;
+        self.update_in(owner, registration, async |conn, current| {
+            crate::managed_store::oauth::check_session(conn, owner, session).await?;
             let mut slot = current.ok_or(OAuthError::InvalidFlow)?;
             let key = digest(state);
             let flow = slot.flows.get(&key).ok_or(OAuthError::InvalidFlow)?;
@@ -1090,7 +1159,8 @@ impl OAuthManager {
             }
             slot.flows.remove(&key);
             Ok((slot, ()))
-        })?;
+        })
+        .await?;
         tracing::info!(target:"agent_access_core::oauth",event="consent_cancelled",owner,registration,outcome="revalidation_required");
         Ok(())
     }
@@ -1118,11 +1188,11 @@ impl OAuthManager {
         let state = state.to_owned();
         let code = code.to_owned();
         // A disconnected browser waiter cannot interrupt code redemption between consumption and durable install.
-        tokio::spawn(InvocationScope::current().run(async move {
+        self.own(async move {
             manager
                 .complete_inner(&owner, &session, &registration, &state, &code, runtime)
                 .await
-        }))
+        })?
         .await
         .map_err(|_| OAuthError::Provider)?
     }
@@ -1139,59 +1209,65 @@ impl OAuthManager {
         let _guard = lock.lock().await;
         self.active()?;
         let key = digest(state);
-        let flow = self.update(owner, registration, |conn, current| {
-            crate::managed_store::oauth::check_session(conn, owner, session)?;
-            let mut slot = current.ok_or(OAuthError::InvalidFlow)?;
-            let flow = slot.flows.get_mut(&key).ok_or(OAuthError::InvalidFlow)?;
-            if flow.consumed
-                || flow.expires_at <= now()
-                || flow.session_hash != digest(session)
-                || flow.generation != slot.generation
-            {
-                return Err(OAuthError::InvalidFlow);
-            }
-            let binding = OAuthBinding {
-                registration: registration.into(),
-                permission_profile: flow.profile.clone(),
-            };
-            if let Err(error) = crate::managed_store::oauth::check_admission(
-                conn,
-                owner,
-                &flow.admission,
-                &binding,
-                &runtime(),
-            ) {
-                if matches!(error, OAuthError::SetupDenied | OAuthError::Stale) {
-                    // Only the exact valid, unclaimed flow may be retired on
-                    // deterministic admission loss. Preserve cancellation's
-                    // revalidation and generation semantics.
-                    slot.flows.remove(&key);
-                    return Ok((slot, Err(error)));
+        let flow = self
+            .update_in(owner, registration, async |conn, current| {
+                crate::managed_store::oauth::check_session(conn, owner, session).await?;
+                let mut slot = current.ok_or(OAuthError::InvalidFlow)?;
+                let flow = slot.flows.get_mut(&key).ok_or(OAuthError::InvalidFlow)?;
+                if flow.consumed
+                    || flow.expires_at <= now()
+                    || flow.session_hash != digest(session)
+                    || flow.generation != slot.generation
+                {
+                    return Err(OAuthError::InvalidFlow);
                 }
-                return Err(error);
-            }
-            flow.consumed = true;
-            let out = flow.clone();
-            Ok((slot, Ok(out)))
-        })??;
+                let binding = OAuthBinding {
+                    registration: registration.into(),
+                    permission_profile: flow.profile.clone(),
+                };
+                if let Err(error) = crate::managed_store::oauth::check_admission(
+                    conn,
+                    owner,
+                    &flow.admission,
+                    &binding,
+                    &runtime(),
+                )
+                .await
+                {
+                    if matches!(error, OAuthError::SetupDenied | OAuthError::Stale) {
+                        // Only the exact valid, unclaimed flow may be retired on
+                        // deterministic admission loss. Preserve cancellation's
+                        // revalidation and generation semantics.
+                        slot.flows.remove(&key);
+                        return Ok((slot, Err(error)));
+                    }
+                    return Err(error);
+                }
+                flow.consumed = true;
+                let out = flow.clone();
+                Ok((slot, Ok(out)))
+            })
+            .await??;
         let result = self
             .complete_claimed(owner, session, registration, (&key, &flow), code, runtime)
             .await;
         if result.is_err() {
             // Only a transaction actually claimed by this callback may be cleaned up.
             // Replay/wrong-session failures above cannot cancel another callback's work.
-            let _ = self.update(owner, registration, |_, current| {
-                let mut slot = current.ok_or(OAuthError::Stale)?;
-                if slot.generation == flow.generation
-                    && slot
-                        .flows
-                        .get(&key)
-                        .is_some_and(|f| f.consumed && f.session_hash == flow.session_hash)
-                {
-                    slot.flows.remove(&key);
-                }
-                Ok((slot, ()))
-            });
+            let _ = self
+                .update(owner, registration, |_, current| {
+                    let mut slot = current.ok_or(OAuthError::Stale)?;
+                    if slot.generation == flow.generation
+                        && slot
+                            .flows
+                            .get(&key)
+                            .is_some_and(|f| f.consumed && f.session_hash == flow.session_hash)
+                    {
+                        slot.flows.remove(&key);
+                    }
+                    Ok((slot, ()))
+                })
+                .await;
         }
         result
     }
@@ -1211,6 +1287,7 @@ impl OAuthManager {
         };
         let (r, profile) = self.profile(&binding)?;
         let client = r.client();
+        self.dispatch()?;
         let grant = r
             .dialect
             .exchange_code(
@@ -1222,6 +1299,7 @@ impl OAuthManager {
         let scopes = grant_scopes(&grant, profile.scope_mode)?;
         // Validate token bounds before presenting it to discovery endpoints.
         validate_access_grant(&grant)?;
+        self.dispatch()?;
         let identity = r
             .dialect
             .identity(&r.http, &client, &grant.access_token)
@@ -1239,9 +1317,11 @@ impl OAuthManager {
             let linked = self
                 .inner
                 .store
-                .oauth_linked_login_subject(owner, login_binding::login_provider(login)?)?;
+                .oauth_linked_login_subject(owner, login_binding::login_provider(login)?)
+                .await?;
             login_binding::check(login, linked.as_deref(), &identity.linked_identities)?;
         }
+        self.dispatch()?;
         let targets = validate_targets(
             r.dialect
                 .discover_targets(&r.http, &client, &grant.access_token, &scopes)
@@ -1267,22 +1347,22 @@ impl OAuthManager {
         let mut access = access_entry(grant, profile.scope_mode)?;
         access.targets_validated = true;
         self.active()?;
-        self.update(owner, registration, |conn, current| {
+        self.update_in(owner, registration, async |conn, current| {
             let mut slot = current.ok_or(OAuthError::Stale)?;
-            crate::managed_store::oauth::check_session(conn, owner, session)?;
+            crate::managed_store::oauth::check_session(conn, owner, session).await?;
             crate::managed_store::oauth::check_admission(
                 conn,
                 owner,
                 &flow.admission,
                 &binding,
                 &runtime(),
-            )?;
+            ).await?;
             if let Some(login) = &r.config.login_binding {
                 let linked = crate::managed_store::oauth::linked_login_subject(
                     conn,
                     owner,
                     login_binding::login_provider(login)?,
-                )?;
+                ).await?;
                 login_binding::check(login, linked.as_deref(), &identity.linked_identities)?;
             }
             if slot.generation != flow.generation
@@ -1306,7 +1386,7 @@ impl OAuthManager {
             // the provider until it is revoked.
             let superseded = match &slot.connection {
                 Some(previous) => {
-                    self.keep_family(conn, owner, r, previous, RevocationCause::Superseded)?
+                    self.keep_family(conn, owner, r, previous, RevocationCause::Superseded).await?
                 }
                 None => None,
             };
@@ -1334,7 +1414,7 @@ impl OAuthManager {
             });
             let public = public_connection(registration, &slot);
             Ok((slot, (public, superseded)))
-        })
+        }).await
         .map(|(public, superseded)| {
             if let Some(id) = superseded {
                 tracing::info!(target:"agent_access_core::oauth",event="remote_revocation_requested",owner,registration,revocation_id=%id,cause=RevocationCause::Superseded.as_str());
@@ -1347,7 +1427,11 @@ impl OAuthManager {
     /// connections to: `Ok` without a `login_binding`, and
     /// [`OAuthError::LoginBindingRequired`] when they cannot connect for
     /// lack of it. Consent start and installation check it again.
-    pub fn check_login_binding(&self, owner: &str, registration: &str) -> Result<(), OAuthError> {
+    pub async fn check_login_binding(
+        &self,
+        owner: &str,
+        registration: &str,
+    ) -> Result<(), OAuthError> {
         let r = self.registration(registration)?;
         let Some(login) = &r.config.login_binding else {
             return Ok(());
@@ -1355,31 +1439,30 @@ impl OAuthManager {
         let linked = self
             .inner
             .store
-            .oauth_linked_login_subject(owner, login_binding::login_provider(login)?)?;
+            .oauth_linked_login_subject(owner, login_binding::login_provider(login)?)
+            .await?;
         login_binding::owner_id(login, linked.as_deref()).map(|_| ())
     }
-    pub fn list(&self, owner: &str) -> Result<Vec<OAuthConnection>, OAuthError> {
+    pub async fn list(&self, owner: &str) -> Result<Vec<OAuthConnection>, OAuthError> {
         self.active()?;
-        self.inner
-            .registrations
-            .iter()
-            .map(|(id, r)| {
-                let slot = self
-                    .inner
-                    .store
-                    .oauth_read(&self.inner.ring, owner, id, &r.fingerprint)?
-                    .unwrap_or_else(|| SlotState::empty(&r.fingerprint, &r.credential_revision));
-                Ok(public_connection(id, &slot))
-            })
-            .collect()
+        let mut connections = Vec::with_capacity(self.inner.registrations.len());
+        for id in self.inner.registrations.keys() {
+            connections.push(self.status(owner, id).await?);
+        }
+        Ok(connections)
     }
-    pub fn status(&self, owner: &str, registration: &str) -> Result<OAuthConnection, OAuthError> {
+    pub async fn status(
+        &self,
+        owner: &str,
+        registration: &str,
+    ) -> Result<OAuthConnection, OAuthError> {
         self.active()?;
         let r = self.registration(registration)?;
         let slot = self
             .inner
             .store
-            .oauth_read(&self.inner.ring, owner, registration, &r.fingerprint)?
+            .oauth_read(&self.inner.ring, owner, registration, &r.fingerprint)
+            .await?
             .unwrap_or_else(|| SlotState::empty(&r.fingerprint, &r.credential_revision));
         Ok(public_connection(registration, &slot))
     }
@@ -1396,44 +1479,50 @@ impl OAuthManager {
     ) -> Result<RemoteRevocation, OAuthError> {
         self.active()?;
         let r = self.registration(registration)?;
-        let kept = self.inner.store.oauth_update(
-            &self.inner.ring,
-            owner,
-            registration,
-            &r.fingerprint,
-            |conn, current| {
-                let Some(connection) = current.as_ref().and_then(|slot| slot.connection.as_ref())
-                else {
-                    // Recheck inside the transaction: a previous connection
-                    // may have ended since the handler inspected it. Preserve
-                    // pending initial consent or the absence of a slot without
-                    // encrypting or writing anything.
-                    return Ok((None, None));
-                };
-                let kept =
-                    self.keep_family(conn, owner, r, connection, RevocationCause::Disconnect)?;
-                Ok((
-                    Some(SlotState::empty(&r.fingerprint, &r.credential_revision)),
-                    kept,
-                ))
-            },
-        )?;
+        let kept = self
+            .inner
+            .store
+            .oauth_update(
+                &self.inner.ring,
+                owner,
+                registration,
+                &r.fingerprint,
+                async |conn, current| {
+                    let Some(connection) =
+                        current.as_ref().and_then(|slot| slot.connection.as_ref())
+                    else {
+                        // Recheck inside the transaction: a previous connection
+                        // may have ended since the handler inspected it. Preserve
+                        // pending initial consent or the absence of a slot without
+                        // encrypting or writing anything.
+                        return Ok((None, None));
+                    };
+                    let kept = self
+                        .keep_family(conn, owner, r, connection, RevocationCause::Disconnect)
+                        .await?;
+                    Ok((
+                        Some(SlotState::empty(&r.fingerprint, &r.credential_revision)),
+                        kept,
+                    ))
+                },
+            )
+            .await?;
         if let Some(id) = kept {
             tracing::info!(target:"agent_access_core::oauth",event="remote_revocation_requested",owner,registration,revocation_id=%id,cause=RevocationCause::Disconnect.as_str());
             self.revoke_records(&[id]).await;
         }
-        self.remote_revocation(owner, registration)
+        self.remote_revocation(owner, registration).await
     }
     /// Local discovery only: inspect the exact binding without acquiring,
     /// refreshing, validating targets upstream, or changing durable state.
-    pub(crate) fn check_credential(
+    pub(crate) async fn check_credential(
         &self,
         owner: &str,
         binding: &OAuthBinding,
     ) -> Result<(), OAuthError> {
         self.active()?;
         let (registration, profile) = self.profile(binding)?;
-        let slot = self.read(owner, &binding.registration)?;
+        let slot = self.read(owner, &binding.registration).await?;
         if slot.flows.values().any(|flow| flow.expires_at > now()) {
             return Err(OAuthError::ConsentPending);
         }
@@ -1445,12 +1534,7 @@ impl OAuthManager {
             return Err(status_error(connection));
         }
         if let Some(attempt) = &connection.family.attempt {
-            let refresh_in_progress = self
-                .inner
-                .live_refresh_attempts
-                .lock()
-                .expect("OAuth live refresh attempts")
-                .contains(&attempt.id);
+            let refresh_in_progress = self.live(&attempt.id);
             if refresh_in_progress && connection.family.refresh_token.is_some() {
                 return eligible(
                     profile,
@@ -1458,7 +1542,7 @@ impl OAuthManager {
                     &connection.family.targets,
                 );
             }
-            if attempt.expires_at <= now() {
+            if attempt.expires_at <= self.inner.store.oauth_clock().await? {
                 // Match execution's interrupted-attempt classification without
                 // retiring the attempt or writing a cooldown during discovery.
                 return Err(refresh_error(
@@ -1488,9 +1572,9 @@ impl OAuthManager {
         )
     }
 
-    pub fn validate_lease(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
+    pub async fn validate_lease(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         self.active()?;
-        let slot = self.read(&lease.owner, &lease.binding.registration)?;
+        let slot = self.read(&lease.owner, &lease.binding.registration).await?;
         let c = slot.connection.as_ref().ok_or(OAuthError::Stale)?;
         if slot.flows.values().any(|f| f.expires_at > now())
             || consent_revalidation(c)
@@ -1557,11 +1641,11 @@ impl OAuthManager {
         let binding = binding.clone();
         // The owned task retains the single-flight lock through durable commitment even if every waiter cancels.
         // It keeps the caller's invocation context, so its upstream requests trace against it.
-        tokio::spawn(InvocationScope::current().run(async move {
+        self.own(async move {
             manager
                 .acquire_inner(&owner, &binding, rejected.as_deref(), pinned.as_ref())
                 .await
-        }))
+        })?
         .await
         .map_err(|_| OAuthError::RefreshUncertain)?
     }
@@ -1576,7 +1660,7 @@ impl OAuthManager {
         let _guard = lock.lock().await;
         self.active()?;
         let (r, profile) = self.profile(binding)?;
-        let slot = self.read(owner, &binding.registration)?;
+        let slot = self.read(owner, &binding.registration).await?;
         if slot.flows.values().any(|flow| flow.expires_at > now()) {
             return Err(OAuthError::ConsentPending);
         }
@@ -1593,16 +1677,18 @@ impl OAuthManager {
             return Err(status_error(connection));
         }
         if let Some(attempt) = &connection.family.attempt {
-            if attempt.expires_at <= now() {
+            if attempt.expires_at <= self.inner.store.oauth_clock().await? {
                 self.fail_attempt(
                     owner,
                     &binding.registration,
                     &attempt.id,
                     OAuthError::RefreshUncertain,
-                )?;
+                    None,
+                )
+                .await?;
                 return Err(
                     if r.dialect.refresh_replay(&r.config) == RefreshReplay::Reusable {
-                        let current = self.read(owner, &binding.registration)?;
+                        let current = self.read(owner, &binding.registration).await?;
                         cooldown_error(current.connection.as_ref().ok_or(OAuthError::Stale)?)
                     } else {
                         OAuthError::RefreshUncertain
@@ -1640,31 +1726,65 @@ impl OAuthManager {
             &connection.family.consent_scopes,
             &connection.family.targets,
         )?;
-        let attempt = RefreshAttempt {
-            id: Uuid::new_v4().to_string(),
+        let capacity = returns::reserve(r)?;
+        let id = Uuid::new_v4();
+        let mut attempt = RefreshAttempt {
+            id: id.to_string(),
             material_version: connection.family.material_version.clone(),
-            expires_at: now() + ATTEMPT_TTL,
+            expires_at: 0,
         };
-        // Register before persistence so every visible saved attempt already
-        // has its owner. Any failure or cancellation drops the marker.
+        // The live marker precedes persistence and survives until the
+        // successor has been installed or transferred to durable cleanup.
         let _live_attempt = LiveRefreshAttempt::new(&self.inner.live_refresh_attempts, &attempt.id);
-        self.update(owner, &binding.registration, |_, current| {
-            let mut current = current.ok_or(OAuthError::Stale)?;
-            current.flows.retain(|_, flow| flow.expires_at > now());
-            if !current.flows.is_empty() {
-                return Err(OAuthError::Stale);
-            }
-            let c = attempt.matching_connection(&slot, &mut current)?;
-            if c.family.attempt.is_some() {
-                return Err(OAuthError::Stale);
-            }
-            c.family.attempt = Some(attempt.clone());
-            Ok((current, ()))
-        })?;
+        let permit = self
+            .update_in(owner, &binding.registration, async |session, current| {
+                let mut current = current.ok_or(OAuthError::Stale)?;
+                current.flows.retain(|_, flow| flow.expires_at > now());
+                if !current.flows.is_empty() {
+                    return Err(OAuthError::Stale);
+                }
+                let c = attempt.matching_connection(&slot, &mut current)?;
+                if c.family.attempt.is_some() {
+                    return Err(OAuthError::Stale);
+                }
+                let permit = if capacity.is_some() {
+                    let term = self.inner.store.term();
+                    let origin = term.id();
+                    let permit = late_return::Permit::issue(
+                        session.raw(),
+                        late_return::Binding {
+                            deployment_id: term.local().deployment_id,
+                            holder_id: origin.holder_id,
+                            generation: origin.generation,
+                            owner: owner.into(),
+                            registration: binding.registration.clone(),
+                            fingerprint: r.fingerprint.clone(),
+                            slot_generation: slot.generation.clone(),
+                            connection_id: c.id.clone(),
+                            family_id: c.family.id.clone(),
+                            profile: binding.permission_profile.clone(),
+                            material_version: attempt.material_version.clone(),
+                        },
+                        id,
+                        &self.inner.ring,
+                    )
+                    .await?;
+                    attempt.expires_at = permit.identity.attempt_until();
+                    Some(permit)
+                } else {
+                    attempt.expires_at =
+                        crate::managed_store::oauth::clock(session).await? + ATTEMPT_TTL;
+                    None
+                };
+                c.family.attempt = Some(attempt.clone());
+                Ok((current, permit))
+            })
+            .await?;
         // A fence that ends the family while this attempt is in flight names
         // it in the family's revocation, which learns what it did.
         let fenced = (connection.family.id.as_str(), attempt.id.as_str());
         // The persisted attempt means possibly sent, even if the process dies immediately before this call.
+        self.dispatch()?;
         let started = Instant::now();
         let result = r
             .dialect
@@ -1680,11 +1800,9 @@ impl OAuthManager {
         let response = match result {
             Ok(value) => value,
             Err(error) => {
-                self.fail_attempt(owner, &binding.registration, &attempt.id, error.clone())
-                    .inspect_err(|_| {
-                        self.settle_fenced(owner, binding, r, fenced, Err(error.clone()))
-                    })?;
-                let current = self.read(owner, &binding.registration)?;
+                self.failed_refresh(owner, binding, r, fenced, permit.as_ref(), error.clone())
+                    .await?;
+                let current = self.read(owner, &binding.registration).await?;
                 let c = current.connection.as_ref().ok_or(OAuthError::Stale)?;
                 if c.status != OAuthConnectionStatus::Ready {
                     return Err(status_error(c));
@@ -1699,15 +1817,15 @@ impl OAuthManager {
             IssuedRefreshToken::Issued(token) if bounded(token, 32768) => Some(token.clone()),
             IssuedRefreshToken::Retained => connection.family.refresh_token.clone(),
             _ => {
-                self.fail_attempt(
+                self.failed_refresh(
                     owner,
-                    &binding.registration,
-                    &attempt.id,
+                    binding,
+                    r,
+                    fenced,
+                    permit.as_ref(),
                     OAuthError::InvalidResponse,
                 )
-                .inspect_err(|_| {
-                    self.settle_fenced(owner, binding, r, fenced, Err(OAuthError::InvalidResponse))
-                })?;
+                .await?;
                 return Err(refresh_error(
                     OAuthError::InvalidResponse,
                     r.dialect.refresh_replay(&r.config),
@@ -1715,18 +1833,18 @@ impl OAuthManager {
             }
         };
         let supersedes_other_access = response.supersedes_other_access;
-        let entry = match access_entry(response, profile.scope_mode) {
+        let mut entry = match access_entry(response, profile.scope_mode) {
             Ok(entry) => entry,
             Err(_) => {
-                self.fail_attempt(
+                self.failed_refresh(
                     owner,
-                    &binding.registration,
-                    &attempt.id,
+                    binding,
+                    r,
+                    fenced,
+                    permit.as_ref(),
                     OAuthError::InvalidResponse,
                 )
-                .inspect_err(|_| {
-                    self.settle_fenced(owner, binding, r, fenced, Err(OAuthError::InvalidResponse))
-                })?;
+                .await?;
                 return Err(refresh_error(
                     OAuthError::InvalidResponse,
                     r.dialect.refresh_replay(&r.config),
@@ -1736,39 +1854,55 @@ impl OAuthManager {
         // A fence that ended the family while this refresh was in flight
         // keeps the successor for revocation; it is never installed.
         let successor = (next_refresh.clone(), entry.token.clone());
-        let successor_material_version = Uuid::new_v4().to_string();
-        // Once rotation succeeds, persist the successor before any fallible target API call. Never repeat refresh to retry discovery.
-        self.update(owner, &binding.registration, |_, current| {
-            let mut current = current.ok_or(OAuthError::Stale)?;
-            current.flows.retain(|_, flow| flow.expires_at > now());
-            let c = attempt.matching_connection(&slot, &mut current)?;
-            if !c.family.attempt.as_ref().is_some_and(|a| {
-                a.id == attempt.id && a.material_version == attempt.material_version
-            }) {
-                return Err(OAuthError::Stale);
-            }
-            c.family.refresh_token = next_refresh;
-            c.family.material_version = successor_material_version;
-            c.family.attempt = None;
-            c.family.reset_failures();
-            c.reason = None;
-            if consent_revalidation(c) {
-                c.revalidation = ConsentRevalidation::Pending;
-            }
-            // Keep the prior admission evidence for successor renewal if discovery is unavailable,
-            // but no cached token may execute until its target evidence is revalidated.
-            for cached in c.family.access.values_mut() {
-                cached.targets_validated = false;
-            }
-            if supersedes_other_access {
-                c.family.access.clear();
-            }
-            c.family
-                .access
-                .insert(binding.permission_profile.clone(), entry.clone());
-            Ok((current, ()))
-        })
-        .inspect_err(|_| self.settle_fenced(owner, binding, r, fenced, Ok(successor)))?;
+        let successor_material_version = if let Some(permit) = &permit {
+            entry.version = permit.identity.successor_access_version.to_string();
+            permit.identity.successor_material_version.to_string()
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        // Confirmation of installation precedes any fallible target API call.
+        // A missing reply must never trigger a second provider refresh.
+        let install = self
+            .update_in(owner, &binding.registration, async |session, current| {
+                let mut current = current.ok_or(OAuthError::Stale)?;
+                current.flows.retain(|_, flow| flow.expires_at > now());
+                let c = attempt.matching_connection(&slot, &mut current)?;
+                if !c.family.attempt.as_ref().is_some_and(|a| {
+                    a.id == attempt.id && a.material_version == attempt.material_version
+                }) {
+                    return Err(OAuthError::Stale);
+                }
+                if let Some(permit) = &permit {
+                    permit.finish(session.raw()).await?;
+                }
+                c.family.refresh_token = next_refresh;
+                c.family.material_version = successor_material_version;
+                c.family.attempt = None;
+                c.family.reset_failures();
+                c.reason = None;
+                if consent_revalidation(c) {
+                    c.revalidation = ConsentRevalidation::Pending;
+                }
+                // Keep the prior admission evidence for successor renewal if discovery is unavailable,
+                // but no cached token may execute until its target evidence is revalidated.
+                for cached in c.family.access.values_mut() {
+                    cached.targets_validated = false;
+                }
+                if supersedes_other_access {
+                    c.family.access.clear();
+                }
+                c.family
+                    .access
+                    .insert(binding.permission_profile.clone(), entry.clone());
+                Ok((current, ()))
+            })
+            .await;
+        if let Err(error) = install {
+            self.return_successor(owner, binding, r, fenced, permit.zip(capacity), successor)
+                .await;
+            return Err(error);
+        }
+        drop(capacity);
         tracing::info!(target:"agent_access_core::oauth",event="refresh_result",owner,registration=%binding.registration,connection_id=%connection.id,attempt_id=%attempt.id,outcome="committed",duration_ms=started.elapsed().as_millis() as u64);
         self.validate_entry_targets(owner, binding, &slot, &entry, profile, r)
             .await
@@ -1784,7 +1918,7 @@ impl OAuthManager {
     ) -> Result<OAuthLease, OAuthError> {
         // Discovery failures keep the already committed successor; later calls retry discovery, never refresh replay.
         self.active()?;
-        let live = self.read(owner, &binding.registration)?;
+        let live = self.read(owner, &binding.registration).await?;
         let observed = live.connection.as_ref().ok_or(OAuthError::Stale)?;
         // A same-configuration reload has independent task locks. Consent may have started
         // since the caller selected this entry, so discovery cannot satisfy a required refresh.
@@ -1801,6 +1935,7 @@ impl OAuthManager {
         }
         let revalidating = consent_revalidation(observed);
         if revalidating && observed.subject.is_some() {
+            self.dispatch()?;
             let identity = r
                 .dialect
                 .identity(&r.http, &r.client(), &entry.token)
@@ -1811,41 +1946,44 @@ impl OAuthManager {
                 return Err(OAuthError::IdentityMismatch);
             }
         }
+        self.dispatch()?;
         let targets = validate_targets(
             r.dialect
                 .discover_targets(&r.http, &r.client(), &entry.token, &entry.scopes)
                 .await?,
         )?;
-        let current = self.update(owner, &binding.registration, |_, current| {
-            let mut current = current.ok_or(OAuthError::Stale)?;
-            current.flows.retain(|_, flow| flow.expires_at > now());
-            let c = current.connection.as_mut().ok_or(OAuthError::Stale)?;
-            if !current.flows.is_empty()
-                || current.generation != slot.generation
-                || c.revalidation != observed.revalidation
-                || c.family.material_version != observed.family.material_version
-                || !c
-                    .family
+        let current = self
+            .update(owner, &binding.registration, |_, current| {
+                let mut current = current.ok_or(OAuthError::Stale)?;
+                current.flows.retain(|_, flow| flow.expires_at > now());
+                let c = current.connection.as_mut().ok_or(OAuthError::Stale)?;
+                if !current.flows.is_empty()
+                    || current.generation != slot.generation
+                    || c.revalidation != observed.revalidation
+                    || c.family.material_version != observed.family.material_version
+                    || !c
+                        .family
+                        .access
+                        .get(&binding.permission_profile)
+                        .is_some_and(|e| e.version == entry.version)
+                {
+                    return Err(OAuthError::Stale);
+                }
+                c.family.targets = targets;
+                let eligible = eligible(profile, &entry.scopes, &c.family.targets).is_ok();
+                c.reason = (!eligible).then(|| OAuthError::Permission.code().into());
+                if revalidating && eligible {
+                    c.revalidation = ConsentRevalidation::None;
+                }
+                c.family
                     .access
-                    .get(&binding.permission_profile)
-                    .is_some_and(|e| e.version == entry.version)
-            {
-                return Err(OAuthError::Stale);
-            }
-            c.family.targets = targets;
-            let eligible = eligible(profile, &entry.scopes, &c.family.targets).is_ok();
-            c.reason = (!eligible).then(|| OAuthError::Permission.code().into());
-            if revalidating && eligible {
-                c.revalidation = ConsentRevalidation::None;
-            }
-            c.family
-                .access
-                .get_mut(&binding.permission_profile)
-                .expect("checked entry")
-                .targets_validated = true;
-            let result = current.clone();
-            Ok((current, result))
-        })?;
+                    .get_mut(&binding.permission_profile)
+                    .expect("checked entry")
+                    .targets_validated = true;
+                let result = current.clone();
+                Ok((current, result))
+            })
+            .await?;
         self.active()?;
         let c = current.connection.as_ref().ok_or(OAuthError::Stale)?;
         let eligibility = eligible(profile, &entry.scopes, &c.family.targets);
@@ -1866,39 +2004,54 @@ impl OAuthManager {
         eligibility?;
         Ok(make_lease(owner, binding, &current, c, entry, profile))
     }
-    /// After `attempt` could not record its result because a fence ended
-    /// its family, tells the family's revocation what the refresh did: `Ok`
-    /// holds the successor it issued; `Err` the refresh's failure, which
-    /// either proves nothing was consumed or leaves the outcome unknown.
-    fn settle_fenced(
+    fn live(&self, id: &str) -> bool {
+        self.inner
+            .live_refresh_attempts
+            .lock()
+            .expect("OAuth live refresh attempts")
+            .contains(id)
+    }
+
+    async fn failed_refresh(
         &self,
         owner: &str,
         binding: &OAuthBinding,
         r: &ResolvedRegistration,
         (family, attempt): (&str, &str),
-        result: Result<(Option<String>, String), OAuthError>,
-    ) {
-        if !r.dialect.supports_revocation() {
-            return;
-        }
-        let outcome = match result {
-            Ok((refresh, access)) => FencedRefresh::Succeeded { refresh, access },
-            Err(error)
-                if refresh_error(error.clone(), r.dialect.refresh_replay(&r.config))
-                    == OAuthError::RefreshUncertain =>
+        permit: Option<&late_return::Permit>,
+        error: OAuthError,
+    ) -> Result<(), OAuthError> {
+        let result = self
+            .fail_attempt(owner, &binding.registration, attempt, error.clone(), permit)
+            .await;
+        if result.is_err()
+            && r.dialect.supports_revocation()
+            && self.inner.store.term().can_commit()
+        {
+            let outcome = if refresh_error(error, r.dialect.refresh_replay(&r.config))
+                == OAuthError::RefreshUncertain
             {
                 FencedRefresh::Uncertain
-            }
-            Err(_) => FencedRefresh::NotConsumed,
-        };
-        self.settle_fenced_refresh((owner, &binding.registration, family), attempt, outcome);
+            } else {
+                FencedRefresh::NotConsumed
+            };
+            self.settle_fenced_refresh(
+                (owner, &binding.registration, family),
+                attempt,
+                outcome,
+                permit,
+            )
+            .await;
+        }
+        result
     }
-    fn fail_attempt(
+    async fn fail_attempt(
         &self,
         owner: &str,
         registration: &str,
         id: &str,
         error: OAuthError,
+        permit: Option<&late_return::Permit>,
     ) -> Result<(), OAuthError> {
         let registration_config = self.registration(registration)?;
         let replay = registration_config
@@ -1917,12 +2070,22 @@ impl OAuthManager {
             }
             _ => None,
         };
-        let (connection_id, delay, status, material_preserved, kept) =
-            self.update(owner, registration, |conn, current| {
+        let (connection_id, delay, status, material_preserved, kept) = self
+            .update_in(owner, registration, async |conn, current| {
                 let mut slot = current.ok_or(OAuthError::Stale)?;
                 let c = slot.connection.as_mut().ok_or(OAuthError::Stale)?;
-                if !c.family.attempt.as_ref().is_some_and(|a| a.id == id) {
-                    return Err(OAuthError::Stale);
+                let saved = c
+                    .family
+                    .attempt
+                    .as_ref()
+                    .filter(|a| a.id == id && a.material_version == c.family.material_version)
+                    .ok_or(OAuthError::Stale)?;
+                if let Some(permit) = permit {
+                    permit.finish(conn.raw()).await?;
+                } else if !self.live(id)
+                    && saved.expires_at > crate::managed_store::oauth::clock(conn).await?
+                {
+                    return Err(OAuthError::RefreshBusy);
                 }
                 let connection_id = c.id.clone();
                 if let Some(minimum) = minimum_delay {
@@ -1995,7 +2158,8 @@ impl OAuthManager {
                         registration_config,
                         c,
                         RevocationCause::RefreshUncertain,
-                    )?
+                    )
+                    .await?
                 } else {
                     None
                 };
@@ -2007,7 +2171,8 @@ impl OAuthManager {
                 let material_preserved = c.family.refresh_token.is_some();
                 let status = c.status.clone();
                 Ok((slot, (connection_id, 0, status, material_preserved, kept)))
-            })?;
+            })
+            .await?;
         tracing::info!(target:"agent_access_core::oauth",event="refresh_result",owner,registration,connection_id,attempt_id=id,outcome=error.code(),retry_after_seconds=delay,status=?status,material_preserved);
         if let Some(revocation_id) = kept {
             tracing::info!(target:"agent_access_core::oauth",event="remote_revocation_requested",owner,registration,revocation_id=%revocation_id,cause=RevocationCause::RefreshUncertain.as_str());
@@ -2378,7 +2543,7 @@ pub(crate) mod tests {
     use super::*;
     mod login_binding_lifecycle;
     mod revocation_lifecycle;
-    use crate::managed_store::oauth::{test_fixture, test_sql};
+    use crate::managed_store::oauth::{test_fixture, test_rows, test_sql};
     use crate::network::EgressProxyEnvironment;
     use crate::{OutboundTlsConfig, PreparedOutboundTls};
     use agent_access_fake::{OAUTH_STUB_BACKEND, STUB_OAUTH_DIALECT};
@@ -2700,8 +2865,58 @@ pub(crate) mod tests {
     fn admission() -> OAuthManagementAdmission {
         OAuthManagementAdmission::default()
     }
-    fn runtime(manager: &OAuthManager) -> OAuthRuntimeResolver {
-        let directory = manager.inner.store.path().parent().unwrap();
+    /// Verify both binary envelopes and the remaining columns returned by
+    /// PostgreSQL. A hex rendering alone could hide a raw bytea value.
+    async fn no_plaintext(store: &ManagedStore, tokens: &[&str]) {
+        for table in ["oauth_slots", "oauth_revocations", "oauth_refresh_results"] {
+            let sql = format!("SELECT to_jsonb(s)::text, ciphertext FROM {table} s");
+            for row in test_rows(store, &sql).await {
+                let text = row.get::<_, String>(0);
+                let bytes = row.get::<_, Option<Vec<u8>>>(1).unwrap_or_default();
+                for token in tokens {
+                    assert!(!text.contains(token), "plaintext in {table} metadata");
+                    assert!(
+                        !bytes.windows(token.len()).any(|v| v == token.as_bytes()),
+                        "plaintext in {table} payload"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Wiremock answers synchronously on its own server thread. Perform the
+    /// database mutation in the test runtime and acknowledge it before the
+    /// response is sent. This defines the interleaving without timed sleeps.
+    fn respond_after(
+        change: impl Future<Output = ()> + Send + 'static,
+        response: ResponseTemplate,
+    ) -> impl wiremock::Respond {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let start = signal.clone();
+        let (done, receive) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            start.notified().await;
+            change.await;
+            done.send(()).unwrap();
+        });
+        let receive = Mutex::new(receive);
+        move |_: &wiremock::Request| {
+            signal.notify_one();
+            receive
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .unwrap();
+            response.clone()
+        }
+    }
+
+    async fn runtime(manager: &OAuthManager) -> OAuthRuntimeResolver {
+        let secret = manager.config().registrations["stub"]
+            .client_secret_ref
+            .strip_prefix("file:")
+            .unwrap();
+        let directory = std::path::Path::new(secret).parent().unwrap();
         let key = directory.join("runtime-test-key");
         std::fs::write(&key, URL_SAFE_NO_PAD.encode([1_u8; 32])).unwrap();
         #[cfg(unix)]
@@ -2720,10 +2935,6 @@ pub(crate) mod tests {
             [policy]
             authority = "managed"
             default_decision = "deny"
-            [managed_store]
-            type = "sqlite"
-            path = {:?}
-            auto_migrate = true
             [credential_encryption]
             active_key = "one"
             [[credential_encryption.keys]]
@@ -2752,7 +2963,6 @@ pub(crate) mod tests {
             [limits]
             upload_spool_dir = {:?}
             "#,
-            directory.join("oauth.sqlite").display().to_string(),
             key.display().to_string(),
             directory.join("spool").display().to_string()
         );
@@ -2762,6 +2972,7 @@ pub(crate) mod tests {
             &Arc::new(test_registry()),
         )
         .unwrap();
+        manager.inner.store.fixture().configure(&mut config, false);
         config.oauth = manager.config().clone();
         // A login binding needs the Broker's Microsoft sign-in in its tenant.
         if let Some(login) = config
@@ -2779,7 +2990,7 @@ pub(crate) mod tests {
                 ..Default::default()
             };
         }
-        let runtime = Arc::new(crate::BrokerRuntime::new(config).unwrap());
+        let runtime = Arc::new(Box::pin(crate::BrokerRuntime::new(config)).await.unwrap());
         Arc::new(move || Arc::clone(&runtime))
     }
     fn config(server: &MockServer, secret_file: &std::path::Path) -> OAuthConfig {
@@ -2815,11 +3026,11 @@ pub(crate) mod tests {
     async fn discovery_checks_exact_oauth_binding_without_network_or_state_changes() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         assert_eq!(
-            manager.check_credential("user", &binding()),
+            manager.check_credential("user", &binding()).await,
             Err(OAuthError::ReconnectRequired)
         );
         connected(&manager, &server).await;
-        let original = manager.read("user", "stub").unwrap();
+        let original = manager.read("user", "stub").await.unwrap();
         let request_count = server.received_requests().await.unwrap().len();
         for scenario in [
             "ready",
@@ -2853,9 +3064,10 @@ pub(crate) mod tests {
             }
             manager
                 .update("user", "stub", |_, _| Ok((candidate, ())))
+                .await
                 .unwrap();
-            let before = serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap();
-            let result = manager.check_credential("user", &binding());
+            let before = serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap();
+            let result = manager.check_credential("user", &binding()).await;
             assert_eq!(
                 result.is_ok(),
                 matches!(
@@ -2866,7 +3078,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 before,
-                serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap()
+                serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap()
             );
             assert_eq!(
                 request_count,
@@ -2876,7 +3088,7 @@ pub(crate) mod tests {
         let mut wrong = binding();
         wrong.permission_profile = "unconfigured".into();
         assert_eq!(
-            manager.check_credential("user", &wrong),
+            manager.check_credential("user", &wrong).await,
             Err(OAuthError::Configuration)
         );
     }
@@ -2888,7 +3100,7 @@ pub(crate) mod tests {
             let mut config = original.config().clone();
             config.registrations.get_mut("stub").unwrap().rotation = rotation;
             let manager = stub_manager(store, ring, config).unwrap();
-            manager.activate().unwrap();
+            manager.activate().await.unwrap();
             connected(&manager, &server).await;
             let requests = server.received_requests().await.unwrap().len();
             for expired in [false, true] {
@@ -2903,14 +3115,16 @@ pub(crate) mod tests {
                         });
                         Ok((slot, ()))
                     })
+                    .await
                     .unwrap();
-                let before = serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap();
+                let before =
+                    serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap();
                 // A concurrent setup/acquire operation holding this lock is
                 // not the owner of the abandoned refresh attempt.
                 let lock = manager.lock("user", "stub");
                 let _other_operation = lock.lock().await;
                 assert_eq!(
-                    manager.check_credential("user", &binding()),
+                    manager.check_credential("user", &binding()).await,
                     Err(if !expired {
                         OAuthError::RefreshBusy
                     } else if rotation == OAuthRotation::PreserveOld {
@@ -2921,7 +3135,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     before,
-                    serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap()
+                    serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap()
                 );
                 assert_eq!(requests, server.received_requests().await.unwrap().len());
             }
@@ -2940,8 +3154,9 @@ pub(crate) mod tests {
                 connection.reason = Some(OAuthError::RequestRejected.code().into());
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
-        let broker = runtime(&manager)();
+        let broker = (runtime(&manager).await)();
         let identity = crate::IdentityContext {
             principal: "user".into(),
             principal_kind: Some(crate::PrincipalKind::User),
@@ -2951,6 +3166,7 @@ pub(crate) mod tests {
         let context = crate::ExecutionContext::new("default").unwrap();
         let service = broker
             .service_capabilities(&identity, &context, "oauth_stub")
+            .await
             .unwrap();
         assert!(service.actions.is_empty());
         assert_eq!(
@@ -2968,6 +3184,7 @@ pub(crate) mod tests {
         broker.deactivate_oauth();
         let service = broker
             .service_capabilities(&identity, &context, "oauth_stub")
+            .await
             .unwrap();
         assert!(service.actions.is_empty());
         assert_eq!(
@@ -2985,9 +3202,9 @@ pub(crate) mod tests {
     async fn oauth_only_connections_select_nothing_for_service_and_system_principals() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        let broker = runtime(&manager)();
+        let broker = (runtime(&manager).await)();
         let context = crate::ExecutionContext::new("default").unwrap();
-        let discover = |principal_kind| {
+        let discover = async |principal_kind| {
             let identity = crate::IdentityContext {
                 principal: "user".into(),
                 principal_kind,
@@ -2996,10 +3213,11 @@ pub(crate) mod tests {
             };
             broker
                 .service_capabilities(&identity, &context, "oauth_stub")
+                .await
                 .unwrap()
         };
         // The connected user's OAuth connection is selected and usable.
-        let service = discover(Some(crate::PrincipalKind::User));
+        let service = discover(Some(crate::PrincipalKind::User)).await;
         assert_eq!(
             service.availability.state,
             crate::AvailabilityState::Available
@@ -3012,7 +3230,7 @@ pub(crate) mod tests {
             Some(crate::PrincipalKind::System),
             None,
         ] {
-            let service = discover(kind);
+            let service = discover(kind).await;
             assert!(service.actions.is_empty(), "{kind:?}");
             assert_eq!(
                 service.availability.state,
@@ -3029,7 +3247,7 @@ pub(crate) mod tests {
             );
         }
         let requests = server.received_requests().await.unwrap().len();
-        let _ = discover(Some(crate::PrincipalKind::ServiceAccount));
+        let _ = discover(Some(crate::PrincipalKind::ServiceAccount)).await;
         assert_eq!(requests, server.received_requests().await.unwrap().len());
     }
 
@@ -3040,13 +3258,13 @@ pub(crate) mod tests {
         OAuthManager,
         MockServer,
     ) {
-        let (dir, store, ring) = test_fixture();
+        let (dir, store, ring) = test_fixture().await;
         let server = MockServer::start().await;
         let secret_file = dir.path().join("client-secret");
         std::fs::write(&secret_file, "application-secret").unwrap();
         let manager =
             stub_manager(store.clone(), ring.clone(), config(&server, &secret_file)).unwrap();
-        manager.activate().unwrap();
+        manager.activate().await.unwrap();
         (dir, store, ring, manager, server)
     }
     async fn identity(server: &MockServer) {
@@ -3071,7 +3289,7 @@ pub(crate) mod tests {
                 &binding(),
                 intent,
                 admission(),
-                runtime(manager),
+                runtime(manager).await,
             )
             .await
             .unwrap();
@@ -3096,7 +3314,7 @@ pub(crate) mod tests {
                 "stub",
                 &state,
                 "one-use-code",
-                runtime(manager),
+                runtime(manager).await,
             )
             .await
             .unwrap();
@@ -3110,14 +3328,14 @@ pub(crate) mod tests {
                     "stub",
                     &state,
                     "one-use-code",
-                    runtime(manager)
+                    runtime(manager).await
                 )
                 .await
                 .unwrap_err(),
             OAuthError::InvalidFlow
         );
     }
-    fn expire(manager: &OAuthManager) {
+    async fn expire(manager: &OAuthManager) {
         manager
             .update("user", "stub", |_, current| {
                 let mut current = current.unwrap();
@@ -3133,6 +3351,7 @@ pub(crate) mod tests {
                 entry.refresh_after = now() - 1;
                 Ok((current, ()))
             })
+            .await
             .unwrap();
     }
 
@@ -3277,10 +3496,17 @@ pub(crate) mod tests {
             profile.scope_mode = OAuthScopeMode::ServerDefault;
             profile.scopes = None;
             let mut manager = default_scope_manager(store.clone(), ring.clone(), config.clone());
-            manager.activate().unwrap();
+            manager.activate().await.unwrap();
             let state = start(&manager, OAuthConnectIntent::Connect).await;
             let connected = manager
-                .complete("user", "session", "stub", &state, code, runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    code,
+                    runtime(&manager).await,
+                )
                 .await
                 .unwrap();
             let original_scopes = if code == "unknown-scopes" {
@@ -3292,20 +3518,20 @@ pub(crate) mod tests {
             assert!(connected.subject_id.is_none());
             assert_eq!(connected.targets[0].scopes, original_scopes);
             let mut lease = manager.acquire("user", &binding()).await.unwrap();
-            manager.validate_lease(&lease).unwrap();
+            manager.validate_lease(&lease).await.unwrap();
             // The first response reports different scopes. The next omits them
             // and must recover original consent, even across a manager restart.
             for expected_scopes in [
                 BTreeSet::from(["records.audit".into()]),
                 original_scopes.clone(),
             ] {
-                let slot = manager.read("user", "stub").unwrap();
+                let slot = manager.read("user", "stub").await.unwrap();
                 let evidence = slot.discovery_revision();
                 let restarted = default_scope_manager(store.clone(), ring.clone(), config.clone());
-                restarted.activate().unwrap();
+                restarted.activate().await.unwrap();
                 manager.deactivate();
                 manager = restarted;
-                let restarted_slot = manager.read("user", "stub").unwrap();
+                let restarted_slot = manager.read("user", "stub").await.unwrap();
                 assert_eq!(restarted_slot.discovery_revision(), evidence);
                 assert_eq!(
                     restarted_slot
@@ -3324,11 +3550,11 @@ pub(crate) mod tests {
                         .access_version(),
                     lease.access_version()
                 );
-                expire(&manager);
+                expire(&manager).await;
                 let fresh = manager.acquire("user", &binding()).await.unwrap();
-                manager.validate_lease(&fresh).unwrap();
-                assert_eq!(manager.validate_lease(&lease), Err(OAuthError::Stale));
-                let slot = manager.read("user", "stub").unwrap();
+                manager.validate_lease(&fresh).await.unwrap();
+                assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
+                let slot = manager.read("user", "stub").await.unwrap();
                 let family = &slot.connection.as_ref().unwrap().family;
                 assert_eq!(family.consent_scopes, original_scopes);
                 assert_eq!(family.access["read"].scopes, expected_scopes);
@@ -3336,7 +3562,7 @@ pub(crate) mod tests {
                 lease = fresh;
             }
             manager.disconnect("user", "stub").await.unwrap();
-            assert_eq!(manager.validate_lease(&lease), Err(OAuthError::Stale));
+            assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
         }
     }
 
@@ -3347,7 +3573,7 @@ pub(crate) mod tests {
         explicit.registrations.get_mut("stub").unwrap().adapter =
             OAuthAdapter::new(DEFAULT_SCOPE_DIALECT.id());
         let manager = default_scope_manager(store.clone(), ring.clone(), explicit.clone());
-        manager.activate().unwrap();
+        manager.activate().await.unwrap();
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         manager
             .complete(
@@ -3356,18 +3582,26 @@ pub(crate) mod tests {
                 "stub",
                 &state,
                 "known-scopes",
-                runtime(&manager),
+                runtime(&manager).await,
             )
             .await
             .unwrap();
         let lease = manager.acquire("user", &binding()).await.unwrap();
-        let old_evidence = manager.read("user", "stub").unwrap().discovery_revision();
+        let old_evidence = manager
+            .read("user", "stub")
+            .await
+            .unwrap()
+            .discovery_revision();
         // Explicitly writing the default mode leaves the registration unchanged.
         let reloaded = default_scope_manager(store.clone(), ring.clone(), explicit.clone());
-        reloaded.activate().unwrap();
-        reloaded.validate_lease(&lease).unwrap();
+        reloaded.activate().await.unwrap();
+        reloaded.validate_lease(&lease).await.unwrap();
         assert_eq!(
-            reloaded.read("user", "stub").unwrap().discovery_revision(),
+            reloaded
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .discovery_revision(),
             old_evidence
         );
         let pending = start(&reloaded, OAuthConnectIntent::ReplaceAccount).await;
@@ -3382,13 +3616,13 @@ pub(crate) mod tests {
         profile.scope_mode = OAuthScopeMode::ServerDefault;
         profile.scopes = None;
         let successor = default_scope_manager(store, ring, changed);
-        successor.activate().unwrap();
+        successor.activate().await.unwrap();
         assert_eq!(
-            successor.status("user", "stub").unwrap().status,
+            successor.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::Disconnected
         );
         assert_eq!(
-            successor.validate_lease(&lease),
+            successor.validate_lease(&lease).await,
             Err(OAuthError::ReconnectRequired)
         );
         assert_eq!(
@@ -3399,14 +3633,14 @@ pub(crate) mod tests {
                     "stub",
                     &pending,
                     "known-scopes",
-                    runtime(&successor)
+                    runtime(&successor).await
                 )
                 .await
                 .unwrap_err(),
             OAuthError::InvalidFlow
         );
         assert!(matches!(
-            successor.read("user", "stub"),
+            successor.read("user", "stub").await,
             Err(OAuthError::ReconnectRequired)
         ));
         assert_eq!(
@@ -3421,12 +3655,16 @@ pub(crate) mod tests {
                 "stub",
                 &state,
                 "unknown-scopes",
-                runtime(&successor),
+                runtime(&successor).await,
             )
             .await
             .unwrap();
         assert_ne!(
-            successor.read("user", "stub").unwrap().discovery_revision(),
+            successor
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .discovery_revision(),
             old_evidence
         );
     }
@@ -3450,18 +3688,19 @@ pub(crate) mod tests {
                     .refresh_after = now() - 1;
                 Ok((current, ()))
             })
+            .await
             .unwrap();
         assert_eq!(
             manager.acquire("user", &binding()).await.unwrap().token(),
             "protected-access-0"
         );
-        expire(&manager);
+        expire(&manager).await;
         assert_eq!(
             manager.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::ReconnectRequired
         );
         assert_eq!(
-            manager.status("user", "stub").unwrap().status,
+            manager.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::ReconnectRequired
         );
         assert_eq!(
@@ -3491,12 +3730,26 @@ pub(crate) mod tests {
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await
+                )
                 .await
                 .unwrap_err(),
             OAuthError::InvalidResponse
         );
-        assert!(manager.read("user", "stub").unwrap().connection.is_none());
+        assert!(
+            manager
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .connection
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3512,10 +3765,11 @@ pub(crate) mod tests {
                         slot.connection.as_mut().unwrap().family.refresh_token = None;
                         Ok((slot, ()))
                     })
+                    .await
                     .unwrap();
             }
-            manager.mark_access_rejected(&rejected).unwrap();
-            assert!(manager.validate_lease(&rejected).is_err());
+            manager.mark_access_rejected(&rejected).await.unwrap();
+            assert!(manager.validate_lease(&rejected).await.is_err());
             assert_eq!(
                 server
                     .received_requests()
@@ -3536,11 +3790,11 @@ pub(crate) mod tests {
                     .await;
                 let current = manager.acquire("user", &binding()).await.unwrap();
                 assert_ne!(current.access_version(), rejected.access_version());
-                manager.mark_access_rejected(&rejected).unwrap();
-                assert!(manager.validate_lease(&current).is_ok());
+                manager.mark_access_rejected(&rejected).await.unwrap();
+                assert!(manager.validate_lease(&current).await.is_ok());
             } else {
                 assert_eq!(
-                    manager.status("user", "stub").unwrap().status,
+                    manager.status("user", "stub").await.unwrap().status,
                     OAuthConnectionStatus::ReconnectRequired
                 );
                 assert_eq!(
@@ -3562,8 +3816,16 @@ pub(crate) mod tests {
                 current.connection.as_mut().unwrap().subject = None;
                 Ok((current, ()))
             })
+            .await
             .unwrap();
-        assert!(manager.status("user", "stub").unwrap().subject_id.is_none());
+        assert!(
+            manager
+                .status("user", "stub")
+                .await
+                .unwrap()
+                .subject_id
+                .is_none()
+        );
         assert_eq!(
             manager
                 .connect(
@@ -3572,7 +3834,7 @@ pub(crate) mod tests {
                     &binding(),
                     OAuthConnectIntent::Reconnect,
                     admission(),
-                    runtime(&manager)
+                    runtime(&manager).await
                 )
                 .await
                 .err()
@@ -3581,10 +3843,17 @@ pub(crate) mod tests {
         );
         let state = start(&manager, OAuthConnectIntent::ReplaceAccount).await;
         manager
-            .complete("user", "session", "stub", &state, "code", runtime(&manager))
+            .complete(
+                "user",
+                "session",
+                "stub",
+                &state,
+                "code",
+                runtime(&manager).await,
+            )
             .await
             .unwrap();
-        assert!(manager.validate_lease(&old_lease).is_err());
+        assert!(manager.validate_lease(&old_lease).await.is_err());
     }
 
     #[tokio::test]
@@ -3599,6 +3868,7 @@ pub(crate) mod tests {
                 connection.family.refresh_token = None;
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
         let lease = manager.acquire("user", &binding()).await.unwrap();
         let state = start(&manager, OAuthConnectIntent::ReplaceAccount).await;
@@ -3612,7 +3882,7 @@ pub(crate) mod tests {
             .unwrap();
         let recovered = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(recovered.access_version, lease.access_version);
-        assert!(manager.validate_lease(&lease).is_ok());
+        assert!(manager.validate_lease(&lease).await.is_ok());
     }
 
     #[tokio::test]
@@ -3626,8 +3896,9 @@ pub(crate) mod tests {
                 slot.connection.as_mut().unwrap().subject = None;
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
-        let initial = manager.read("user", "stub").unwrap();
+        let initial = manager.read("user", "stub").await.unwrap();
         let mut bookkeeping = initial.clone();
         bookkeeping.connection.as_mut().unwrap().family.retry_count = 2;
         bookkeeping
@@ -3655,7 +3926,7 @@ pub(crate) mod tests {
             .await;
         let lease = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(lease.token(), "protected-access-1");
-        let current = manager.read("user", "stub").unwrap();
+        let current = manager.read("user", "stub").await.unwrap();
         assert_eq!(
             current.connection.as_ref().unwrap().revalidation,
             ConsentRevalidation::None
@@ -3679,7 +3950,7 @@ pub(crate) mod tests {
                     &binding(),
                     OAuthConnectIntent::Connect,
                     unnamed,
-                    runtime(&manager),
+                    runtime(&manager).await,
                 )
                 .await,
             Err(OAuthError::InvalidFlow)
@@ -3692,7 +3963,7 @@ pub(crate) mod tests {
                 &binding(),
                 OAuthConnectIntent::Connect,
                 request,
-                runtime(&manager),
+                runtime(&manager).await,
             )
             .await
             .unwrap();
@@ -3701,17 +3972,20 @@ pub(crate) mod tests {
         assert_eq!(
             manager
                 .callback_return_path("user", "session", "stub", &state)
+                .await
                 .unwrap(),
             "/ui/admin/catalog/services/oauth_stub/import"
         );
         assert!(
             manager
                 .callback_return_path("user", "other-session", "stub", &state)
+                .await
                 .is_err()
         );
         assert!(
             manager
                 .callback_return_path("user", "session", "stub", "wrong-state")
+                .await
                 .is_err()
         );
         manager
@@ -3721,12 +3995,14 @@ pub(crate) mod tests {
         assert!(
             manager
                 .callback_return_path("user", "session", "stub", &state)
+                .await
                 .is_err()
         );
         let default_state = start(&manager, OAuthConnectIntent::Connect).await;
         assert_eq!(
             manager
                 .callback_return_path("user", "session", "stub", &default_state)
+                .await
                 .unwrap(),
             "/ui/credentials"
         );
@@ -3757,17 +4033,20 @@ pub(crate) mod tests {
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         let expected = manager
             .callback_issuer("user", "session", "stub", &state)
+            .await
             .unwrap();
         assert!(expected.accepts(Some(&manager.config().registrations["stub"].base_url)));
         assert!(!expected.accepts(Some("https://other-issuer.example")));
         assert!(
             manager
                 .callback_issuer("user", "other-session", "stub", &state)
+                .await
                 .is_err()
         );
         assert!(
             manager
                 .callback_issuer("user", "session", "stub", "wrong-state")
+                .await
                 .is_err()
         );
         manager
@@ -3777,27 +4056,23 @@ pub(crate) mod tests {
         assert!(
             manager
                 .callback_issuer("user", "session", "stub", &state)
+                .await
                 .is_err()
         );
     }
 
     #[tokio::test]
     async fn lifecycle_encrypts_restart_and_revokes_stale_lease() {
-        let (dir, store, ring, manager, server) = fixture().await;
+        let (_dir, store, ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
         let lease = manager.acquire("user", &binding()).await.unwrap();
-        manager.validate_lease(&lease).unwrap();
+        manager.validate_lease(&lease).await.unwrap();
         assert_eq!(lease.token(), "protected-access-0");
-        for name in ["oauth.sqlite", "oauth.sqlite-wal"] {
-            if let Ok(bytes) = std::fs::read(dir.path().join(name)) {
-                assert!(!bytes.windows(16).any(|w| w == b"protected-access"));
-                assert!(!bytes.windows(17).any(|w| w == b"protected-refresh"));
-            }
-        }
-        store.check_ready(Some(&ring)).unwrap();
+        no_plaintext(&store, &["protected-access", "protected-refresh"]).await;
+        store.check_ready(Some(&ring)).await.unwrap();
         let restarted =
             stub_manager(store.clone(), ring.clone(), manager.config().clone()).unwrap();
-        restarted.activate().unwrap();
+        restarted.activate().await.unwrap();
         assert_eq!(
             restarted
                 .acquire("user", &binding())
@@ -3807,7 +4082,7 @@ pub(crate) mod tests {
             lease.access_version()
         );
         restarted.disconnect("user", "stub").await.unwrap();
-        assert_eq!(manager.validate_lease(&lease), Err(OAuthError::Stale));
+        assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
         assert_eq!(
             restarted.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::ReconnectRequired
@@ -3849,21 +4124,23 @@ pub(crate) mod tests {
                 );
                 state["flows"] = serde_json::Value::Object(flows);
             },
-        );
+        )
+        .await;
         // The slot still decodes, at activation too, without the old flow.
-        manager.activate().unwrap();
-        let slot = manager.read("user", "stub").unwrap();
+        manager.activate().await.unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         assert!(slot.flows.is_empty());
         assert!(slot.connection.is_some());
         assert_eq!(
             manager
                 .callback_return_path("user", "session", "stub", "old-state")
+                .await
                 .unwrap_err(),
             OAuthError::InvalidFlow
         );
         // The stored refresh material still renews access.
         successive_refreshes(&server).await;
-        expire(&manager);
+        expire(&manager).await;
         let lease = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(lease.token(), "protected-access-1");
         // The user can start consent again.
@@ -3882,7 +4159,7 @@ pub(crate) mod tests {
                     &binding(),
                     OAuthConnectIntent::Connect,
                     admission(),
-                    runtime(&manager)
+                    runtime(&manager).await
                 )
                 .await,
             Err(OAuthError::FlowLimit)
@@ -3895,23 +4172,30 @@ pub(crate) mod tests {
                     "stub",
                     &state,
                     "code",
-                    runtime(&manager)
+                    runtime(&manager).await
                 )
                 .await
                 .unwrap_err(),
             OAuthError::InvalidFlow
         );
-        test_sql(&store, "UPDATE policy_grants SET status='disabled'");
+        test_sql(&store, "UPDATE policy_grants SET status='disabled'").await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await
+                )
                 .await
                 .unwrap_err(),
             OAuthError::SetupDenied
         );
         assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(manager.read("user", "stub").unwrap().flows.is_empty());
-        test_sql(&store, "UPDATE policy_grants SET status='active'");
+        assert!(manager.read("user", "stub").await.unwrap().flows.is_empty());
+        test_sql(&store, "UPDATE policy_grants SET status='active'").await;
         connected(&manager, &server).await;
         let state = start(&manager, OAuthConnectIntent::Reconnect).await;
         server.reset().await;
@@ -3932,7 +4216,14 @@ pub(crate) mod tests {
             .await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await
+                )
                 .await
                 .unwrap_err(),
             OAuthError::IdentityMismatch
@@ -3940,6 +4231,7 @@ pub(crate) mod tests {
         assert_eq!(
             manager
                 .status("user", "stub")
+                .await
                 .unwrap()
                 .subject_id
                 .as_deref(),
@@ -3957,7 +4249,8 @@ pub(crate) mod tests {
             "UPDATE policy_grants SET status='disabled';
             INSERT INTO rights(right_id,principal_id,right_name,created_by,created_at)
             VALUES('legacy','user','credentials:self:write','admin','2026-01-01T00:00:00Z');",
-        );
+        )
+        .await;
         assert!(matches!(
             manager
                 .connect(
@@ -3966,14 +4259,14 @@ pub(crate) mod tests {
                     &binding(),
                     OAuthConnectIntent::Connect,
                     admission(),
-                    runtime(&manager),
+                    runtime(&manager).await,
                 )
                 .await,
             Err(OAuthError::SetupDenied)
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
         assert!(matches!(
-            manager.read("user", "stub"),
+            manager.read("user", "stub").await,
             Err(OAuthError::ReconnectRequired)
         ));
     }
@@ -3986,27 +4279,37 @@ pub(crate) mod tests {
         let during_exchange = store.clone();
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
-            .respond_with(move |_: &wiremock::Request| {
-                test_sql(
-                    &during_exchange,
-                    "UPDATE policy_grants SET status='disabled'",
-                );
-                ResponseTemplate::new(200).set_body_json(token(1))
-            })
+            .respond_with(respond_after(
+                async move {
+                    test_sql(
+                        &during_exchange,
+                        "UPDATE policy_grants SET status='disabled'",
+                    )
+                    .await;
+                },
+                ResponseTemplate::new(200).set_body_json(token(1)),
+            ))
             .expect(1)
             .mount(&server)
             .await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager),)
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await,
+                )
                 .await
                 .unwrap_err(),
             OAuthError::SetupDenied
         );
-        let slot = manager.read("user", "stub").unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         assert!(slot.connection.is_none());
         assert!(slot.flows.is_empty());
-        test_sql(&store, "UPDATE policy_grants SET status='active'");
+        test_sql(&store, "UPDATE policy_grants SET status='active'").await;
         start(&manager, OAuthConnectIntent::Connect).await;
     }
 
@@ -4014,19 +4317,20 @@ pub(crate) mod tests {
     async fn admission_storage_failure_preserves_the_matching_unclaimed_flow() {
         let (_dir, store, _ring, manager, server) = fixture().await;
         let state = start(&manager, OAuthConnectIntent::Connect).await;
-        let current = runtime(&manager);
+        let current = runtime(&manager).await;
         test_sql(
             &store,
             "UPDATE policy_grants SET actions_json='invalid-json'",
-        );
+        )
+        .await;
         assert_eq!(
             manager
                 .complete("user", "session", "stub", &state, "code", current,)
                 .await
                 .unwrap_err(),
-            OAuthError::Storage
+            OAuthError::StorageInvalid
         );
-        let slot = manager.read("user", "stub").unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         assert_eq!(slot.flows.len(), 1);
         assert!(!slot.flows[&digest(&state)].consumed);
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -4037,10 +4341,10 @@ pub(crate) mod tests {
         for external_evidence in [false, true] {
             let (_dir, store, _ring, manager, server) = fixture().await;
             connected(&manager, &server).await;
-            let current = runtime(&manager);
+            let current = runtime(&manager).await;
             test_sql(&store, "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
                 VALUES('oauth-users','active','2020-01-01T00:00:00Z','admin','2020-01-01T00:00:00Z','admin');
-                UPDATE policy_grant_subjects SET subject='group:oauth-users' WHERE grant_id='oauth';");
+                UPDATE policy_grant_subjects SET subject='group:oauth-users' WHERE grant_id='oauth';").await;
             if external_evidence {
                 test_sql(&store, "INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,external_subject,status,created_at,updated_at,created_by,updated_by)
                     VALUES('oidc-login','user','oidc','microsoft','external-user','active','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','admin','admin');
@@ -4052,12 +4356,12 @@ pub(crate) mod tests {
                     INSERT INTO oidc_membership_refresh_state(login_method_id,observed_at,evidence_at,valid_until,updated_at)
                     VALUES('oidc-login','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','2099-01-01T00:00:00Z','2020-01-01T00:00:00Z');
                     INSERT INTO external_principal_groups(login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at)
-                    VALUES('oidc-login','binding','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','2099-01-01T00:00:00Z','2020-01-01T00:00:00Z');");
+                    VALUES('oidc-login','binding','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z','2099-01-01T00:00:00Z','2020-01-01T00:00:00Z');").await;
             } else {
                 test_sql(
                     &store,
                     "INSERT INTO principal_groups VALUES('user','oauth-users','2020-01-01T00:00:00Z','admin')",
-                );
+                ).await;
             }
             let started = manager
                 .connect(
@@ -4077,20 +4381,17 @@ pub(crate) mod tests {
                 .unwrap()
                 .1
                 .into_owned();
-            let before = manager.read("user", "stub").unwrap();
+            let before = manager.read("user", "stub").await.unwrap();
             server.reset().await;
             identity(&server).await;
             let during_exchange = store.clone();
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
-                .respond_with(move |_: &wiremock::Request| {
-                    test_sql(&during_exchange, if external_evidence {
+                .respond_with(respond_after(async move {test_sql(&during_exchange, if external_evidence {
                         "UPDATE external_principal_groups SET valid_until='2020-01-02T00:00:00Z'"
                     } else {
                         "DELETE FROM principal_groups WHERE principal_id='user' AND group_id='oauth-users'"
-                    });
-                    ResponseTemplate::new(200).set_body_json(token(1))
-                })
+                    }).await;},ResponseTemplate::new(200).set_body_json(token(1))))
                 .expect(1)
                 .mount(&server).await;
             assert_eq!(
@@ -4107,7 +4408,7 @@ pub(crate) mod tests {
                     .unwrap_err(),
                 OAuthError::SetupDenied
             );
-            let after = manager.read("user", "stub").unwrap();
+            let after = manager.read("user", "stub").await.unwrap();
             assert_eq!(after.generation, before.generation);
             assert_eq!(
                 serde_json::to_value(&after.connection).unwrap(),
@@ -4134,7 +4435,7 @@ pub(crate) mod tests {
     async fn current_runtime_binding_is_rechecked_before_exchange_and_install() {
         for publish_during_exchange in [false, true] {
             let (_dir, _store, _ring, manager, server) = fixture().await;
-            let resolver = runtime(&manager);
+            let resolver = runtime(&manager).await;
             let published = Arc::new(arc_swap::ArcSwap::from(resolver()));
             let current = Arc::clone(&published);
             let resolver: OAuthRuntimeResolver = Arc::new(move || current.load_full());
@@ -4156,7 +4457,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .1
                 .into_owned();
-            let mut changed = published.load().config().clone();
+            let current_runtime = published.load_full();
+            let mut changed = current_runtime.config().clone();
             let alternate = changed.oauth.registrations["stub"].permission_profiles["read"].clone();
             changed
                 .oauth
@@ -4174,8 +4476,15 @@ pub(crate) mod tests {
                 .as_mut()
                 .unwrap()
                 .profile = "other".into();
-            let changed =
-                Arc::new(crate::BrokerRuntime::new_for_reload(changed, &published.load()).unwrap());
+            let changed = Arc::new(
+                crate::BrokerRuntime::new_for_reload(
+                    changed,
+                    &current_runtime,
+                    current_runtime.runtime_inputs(),
+                )
+                .await
+                .unwrap(),
+            );
             if publish_during_exchange {
                 identity(&server).await;
                 let current = Arc::clone(&published);
@@ -4201,7 +4510,7 @@ pub(crate) mod tests {
             if !publish_during_exchange {
                 assert!(server.received_requests().await.unwrap().is_empty());
             }
-            let slot = manager.read("user", "stub").unwrap();
+            let slot = manager.read("user", "stub").await.unwrap();
             assert!(slot.flows.is_empty());
             assert!(slot.connection.is_none());
         }
@@ -4210,12 +4519,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn consent_is_stale_once_no_connection_selects_its_registration() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
-        let published = Arc::new(arc_swap::ArcSwap::from(runtime(&manager)()));
+        let published = Arc::new(arc_swap::ArcSwap::from((runtime(&manager).await)()));
         let current = Arc::clone(&published);
         let resolver: OAuthRuntimeResolver = Arc::new(move || current.load_full());
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         // The connection is rebound to another registration.
-        let mut changed = published.load().config().clone();
+        let current_runtime = published.load_full();
+        let mut changed = current_runtime.config().clone();
         let mut registration = changed.oauth.registrations["stub"].clone();
         registration.redirect_uri = registration.redirect_uri.replace("/stub", "/stub_two");
         changed
@@ -4232,7 +4542,13 @@ pub(crate) mod tests {
             .unwrap()
             .registration = "stub_two".into();
         published.store(Arc::new(
-            crate::BrokerRuntime::new_for_reload(changed, &published.load()).unwrap(),
+            crate::BrokerRuntime::new_for_reload(
+                changed,
+                &current_runtime,
+                current_runtime.runtime_inputs(),
+            )
+            .await
+            .unwrap(),
         ));
         assert_eq!(
             manager
@@ -4242,13 +4558,13 @@ pub(crate) mod tests {
             OAuthError::Stale
         );
         assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(manager.read("user", "stub").unwrap().flows.is_empty());
+        assert!(manager.read("user", "stub").await.unwrap().flows.is_empty());
     }
 
     #[tokio::test]
     async fn runtime_publication_does_not_preserve_a_withdrawn_setup_grant() {
         let (_dir, store, _ring, manager, server) = fixture().await;
-        let published = Arc::new(arc_swap::ArcSwap::from(runtime(&manager)()));
+        let published = Arc::new(arc_swap::ArcSwap::from((runtime(&manager).await)()));
         let current = Arc::clone(&published);
         let resolver: OAuthRuntimeResolver = Arc::new(move || current.load_full());
         let started = manager
@@ -4271,9 +4587,13 @@ pub(crate) mod tests {
             .into_owned();
         // Like an unrelated imported-catalog publication, this gives the new
         // runtime its own policy holder while retaining the old OAuth manager.
-        let next = Arc::new(crate::BrokerRuntime::new(published.load().config().clone()).unwrap());
+        let next = Arc::new(
+            crate::BrokerRuntime::new(published.load().config().clone())
+                .await
+                .unwrap(),
+        );
         published.store(Arc::clone(&next));
-        test_sql(&store, "UPDATE policy_grants SET status='disabled'");
+        test_sql(&store, "UPDATE policy_grants SET status='disabled'").await;
         let identity = next.identity_from_principal_groups(
             "user".into(),
             Some(crate::PrincipalKind::User),
@@ -4291,7 +4611,7 @@ pub(crate) mod tests {
             OAuthError::SetupDenied
         );
         assert!(server.received_requests().await.unwrap().is_empty());
-        assert!(manager.read("user", "stub").unwrap().flows.is_empty());
+        assert!(manager.read("user", "stub").await.unwrap().flows.is_empty());
     }
 
     #[tokio::test]
@@ -4308,12 +4628,13 @@ pub(crate) mod tests {
                         connection.family.refresh_token = None;
                         Ok((slot, ()))
                     })
+                    .await
                     .unwrap();
             }
             let lease = manager.acquire("user", &binding()).await.unwrap();
             let state = start(&manager, OAuthConnectIntent::ReplaceAccount).await;
-            let before = manager.read("user", "stub").unwrap();
-            test_sql(&store, "UPDATE policy_grants SET status='disabled'");
+            let before = manager.read("user", "stub").await.unwrap();
+            test_sql(&store, "UPDATE policy_grants SET status='disabled'").await;
             // A valid session with unrelated state must never retire the real flow.
             assert_eq!(
                 manager
@@ -4323,29 +4644,39 @@ pub(crate) mod tests {
                         "stub",
                         "wrong-state",
                         "code",
-                        runtime(&manager),
+                        runtime(&manager).await,
                     )
                     .await
                     .unwrap_err(),
                 OAuthError::InvalidFlow
             );
-            assert_eq!(manager.read("user", "stub").unwrap().flows.len(), 1);
+            assert_eq!(manager.read("user", "stub").await.unwrap().flows.len(), 1);
             assert_eq!(
                 manager
-                    .complete("user", "session", "stub", &state, "code", runtime(&manager),)
+                    .complete(
+                        "user",
+                        "session",
+                        "stub",
+                        &state,
+                        "code",
+                        runtime(&manager).await,
+                    )
                     .await
                     .unwrap_err(),
                 OAuthError::SetupDenied
             );
-            let after = manager.read("user", "stub").unwrap();
+            let after = manager.read("user", "stub").await.unwrap();
             assert!(after.flows.is_empty());
             assert_eq!(after.generation, before.generation);
             assert_eq!(
                 serde_json::to_value(&after.connection).unwrap(),
                 serde_json::to_value(&before.connection).unwrap()
             );
-            assert_eq!(manager.validate_lease(&lease).is_ok(), unknown_access_only);
-            test_sql(&store, "UPDATE policy_grants SET status='active'");
+            assert_eq!(
+                manager.validate_lease(&lease).await.is_ok(),
+                unknown_access_only
+            );
+            test_sql(&store, "UPDATE policy_grants SET status='active'").await;
             start(&manager, OAuthConnectIntent::ReplaceAccount).await;
         }
     }
@@ -4357,10 +4688,18 @@ pub(crate) mod tests {
         test_sql(
             &store,
             "UPDATE principals SET self_service_enabled=0 WHERE principal_id='user'",
-        );
+        )
+        .await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await
+                )
                 .await
                 .unwrap_err(),
             OAuthError::SelfServiceDisabled
@@ -4374,7 +4713,7 @@ pub(crate) mod tests {
                     &binding(),
                     OAuthConnectIntent::Connect,
                     admission(),
-                    runtime(&manager)
+                    runtime(&manager).await
                 )
                 .await,
             Err(OAuthError::SelfServiceDisabled)
@@ -4382,7 +4721,8 @@ pub(crate) mod tests {
         test_sql(
             &store,
             "UPDATE principals SET self_service_enabled=1 WHERE principal_id='user'",
-        );
+        )
+        .await;
         manager
             .cancel("user", "session", "stub", &state)
             .await
@@ -4392,18 +4732,28 @@ pub(crate) mod tests {
         let during_exchange = store.clone();
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
-            .respond_with(move |_: &wiremock::Request| {
-                test_sql(
-                    &during_exchange,
-                    "UPDATE principals SET self_service_enabled=0 WHERE principal_id='user'",
-                );
-                ResponseTemplate::new(200).set_body_json(token(1))
-            })
+            .respond_with(respond_after(
+                async move {
+                    test_sql(
+                        &during_exchange,
+                        "UPDATE principals SET self_service_enabled=0 WHERE principal_id='user'",
+                    )
+                    .await;
+                },
+                ResponseTemplate::new(200).set_body_json(token(1)),
+            ))
             .mount(&server)
             .await;
         assert_eq!(
             manager
-                .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                .complete(
+                    "user",
+                    "session",
+                    "stub",
+                    &state,
+                    "code",
+                    runtime(&manager).await
+                )
                 .await
                 .unwrap_err(),
             OAuthError::SelfServiceDisabled
@@ -4447,8 +4797,56 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn delegated_rejection_marks_only_sent_access_and_allows_one_pinned_recovery() {
+    async fn delegated_acquisition_joins_a_401_between_selection_and_lending() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
+        connected(&manager, &server).await;
+        successive_refreshes(&server).await;
+        let sent =
+            ManagedOAuthLease::acquire(manager.clone(), "records".into(), "user".into(), binding())
+                .await
+                .unwrap();
+        let selected = manager.acquire("user", &binding()).await.unwrap();
+        assert_eq!(sent.access().version(), selected.access_version());
+        sent.mark_rejected(selected.access_version()).await.unwrap();
+        assert_eq!(
+            manager.validate_lease(&selected).await,
+            Err(OAuthError::Stale)
+        );
+
+        let (borrower, recovered) = tokio::join!(
+            ManagedOAuthLease::from_selected(manager.clone(), "records".into(), selected),
+            sent.recover_after_unauthorized(),
+        );
+        let recovered = recovered.unwrap();
+        assert_eq!(borrower.unwrap().access(), recovered);
+        assert_eq!(recovered, presenting(&recovered, "protected-access-1"));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|req| req.url.path() == "/oauth/token")
+                .count(),
+            1
+        );
+
+        // A fresh consent is a distinct binding, never a version refresh.
+        let selected = manager.acquire("user", &binding()).await.unwrap();
+        manager.disconnect("user", "stub").await.unwrap();
+        server.reset().await;
+        connected(&manager, &server).await;
+        server.reset().await;
+        let stale = ManagedOAuthLease::from_selected(manager, "records".into(), selected)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.reason_code(), ReasonCode::CredentialInvalid);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delegated_rejection_marks_only_sent_access_and_allows_one_pinned_recovery() {
+        let (_dir, store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
         successive_refreshes(&server).await;
         let acquire = || {
@@ -4458,12 +4856,12 @@ pub(crate) mod tests {
         let old = acquire().await.unwrap();
         let first = manager.acquire("user", &binding()).await.unwrap();
         credential.mark_rejected("different-version").await.unwrap();
-        manager.validate_lease(&first).unwrap();
+        manager.validate_lease(&first).await.unwrap();
         credential
             .mark_rejected(first.access_version())
             .await
             .unwrap();
-        assert_eq!(manager.validate_lease(&first), Err(OAuthError::Stale));
+        assert_eq!(manager.validate_lease(&first).await, Err(OAuthError::Stale));
         assert!(server.received_requests().await.unwrap().is_empty());
 
         let recovered = credential.recover_after_unauthorized().await.unwrap();
@@ -4475,7 +4873,18 @@ pub(crate) mod tests {
             .mark_rejected(first.access_version())
             .await
             .unwrap();
+        let slot_revision = async || {
+            test_rows(
+                &store,
+                "SELECT xmin::text FROM oauth_slots
+                WHERE owner_principal_id='user' AND registration_id='stub'",
+            )
+            .await[0]
+                .get::<_, String>(0)
+        };
+        let before = slot_revision().await;
         old.mark_rejected(first.access_version()).await.unwrap();
+        assert_eq!(slot_revision().await, before);
         let live = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(live.access_version(), recovered.version());
         assert_eq!(
@@ -4496,6 +4905,69 @@ pub(crate) mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn delegated_rejection_survives_deadline_and_waiter_cancellation() {
+        use crate::postgresql::driver::Class;
+        use agent_access_provider::host::{
+            provider_finalization_context, with_provider_finalization,
+        };
+        use tokio::time::{Instant, timeout};
+
+        for deadline in [true, false] {
+            let (_dir, store, _ring, manager, server) = fixture().await;
+            connected(&manager, &server).await;
+            let first = manager.acquire("user", &binding()).await.unwrap();
+            let credential = ManagedOAuthLease::acquire(
+                manager.clone(),
+                "records".into(),
+                "user".into(),
+                binding(),
+            )
+            .await
+            .unwrap();
+            server.reset().await;
+            let block = store.driver().begin(Class::Exclusive).await.unwrap();
+            // Poll until the exact-version write has been registered. The
+            // writer cannot finish while we hold the exclusive guard.
+            let rejection = credential.mark_rejected(first.access_version());
+            if deadline {
+                let failure = with_provider_finalization(
+                    provider_finalization_context(Some(Instant::now())),
+                    rejection,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    failure.reason_code(),
+                    ReasonCode::ManagedStoreOutcomeUnknown
+                );
+            } else {
+                tokio::select! {
+                    biased;
+                    result = rejection => panic!("writer bypassed serialization: {result:?}"),
+                    () = std::future::ready(()) => {},
+                }
+            }
+            assert!(store.term().outstanding() > 0);
+            // Pending means neither recovery nor another remote send is
+            // allowed on the unconfirmed version.
+            assert_eq!(
+                credential
+                    .recover_after_unauthorized()
+                    .await
+                    .unwrap_err()
+                    .reason_code(),
+                ReasonCode::ManagedStoreOutcomeUnknown,
+            );
+            block.rollback().await.unwrap();
+            timeout(std::time::Duration::from_secs(5), store.term().drained())
+                .await
+                .unwrap();
+            assert_eq!(manager.validate_lease(&first).await, Err(OAuthError::Stale));
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -4545,7 +5017,7 @@ pub(crate) mod tests {
 
         // Another invocation refreshed the connection: the lent access is
         // stale, and revalidation moves to the current access.
-        expire(&manager);
+        expire(&manager).await;
         let current = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(current.token(), "protected-access-1");
         credential.revalidate().await.unwrap();
@@ -4614,7 +5086,7 @@ pub(crate) mod tests {
 
         // Routine refresh by another invocation and this invocation's own
         // recovery keep the binding.
-        expire(&manager);
+        expire(&manager).await;
         manager.acquire("user", &binding()).await.unwrap();
         credential.revalidate().await.unwrap();
         assert_eq!(credential.binding_identity(), identity);
@@ -4697,7 +5169,7 @@ pub(crate) mod tests {
     async fn refresh_is_single_flight_and_survives_waiter_cancellation() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         identity(&server).await;
         let count = Arc::new(AtomicUsize::new(0));
@@ -4722,9 +5194,9 @@ pub(crate) mod tests {
         let worker = manager.clone();
         let task = tokio::spawn(async move { worker.acquire("user", &binding()).await });
         called.notified().await;
-        let before = serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap();
-        let discovered = manager.check_credential("user", &binding());
-        let after = serde_json::to_value(manager.read("user", "stub").unwrap()).unwrap();
+        let before = serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap();
+        let discovered = manager.check_credential("user", &binding()).await;
+        let after = serde_json::to_value(manager.read("user", "stub").await.unwrap()).unwrap();
         task.abort();
         release.send(()).unwrap();
         assert_eq!(discovered, Ok(()), "discovery must retain a live refresh");
@@ -4751,6 +5223,7 @@ pub(crate) mod tests {
         assert_eq!(
             manager
                 .read("user", "stub")
+                .await
                 .unwrap()
                 .connection
                 .unwrap()
@@ -4783,6 +5256,7 @@ pub(crate) mod tests {
                     c.subject = Some("different-account".into());
                     Ok((slot, ()))
                 })
+                .await
                 .unwrap();
             server.reset().await;
             let result = if recover {
@@ -4804,9 +5278,9 @@ pub(crate) mod tests {
         let mut config = original.config().clone();
         config.registrations.get_mut("stub").unwrap().rotation = OAuthRotation::PreserveOld;
         let manager = stub_manager(store.clone(), ring.clone(), config.clone()).unwrap();
-        manager.activate().unwrap();
+        manager.activate().await.unwrap();
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         manager
             .update("user", "stub", |_, current| {
                 let mut slot = current.unwrap();
@@ -4819,9 +5293,10 @@ pub(crate) mod tests {
                 });
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
         let manager = stub_manager(store, ring, config).unwrap();
-        manager.activate().unwrap();
+        manager.activate().await.unwrap();
         let recovery_start = now_millis();
         // An interrupted attempt is a failure, not throttling: refresh is
         // paused after it, reporting the failure.
@@ -4835,6 +5310,7 @@ pub(crate) mod tests {
         assert_eq!(*failure, OAuthError::Provider);
         let family = manager
             .read("user", "stub")
+            .await
             .unwrap()
             .connection
             .unwrap()
@@ -4844,7 +5320,7 @@ pub(crate) mod tests {
         assert!(retry >= remaining && retry <= 32);
         assert_eq!(family.refresh_token.as_deref(), Some("protected-refresh-0"));
         assert!(family.access.is_empty());
-        release_cooldown(&manager);
+        release_cooldown(&manager).await;
         server.reset().await;
         identity(&server).await;
         let mut response = token(1);
@@ -4858,7 +5334,7 @@ pub(crate) mod tests {
             manager.acquire("user", &binding()).await.unwrap().token(),
             "protected-access-1"
         );
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -4867,7 +5343,7 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         for attempt in 0..3 {
-            release_cooldown(&manager);
+            release_cooldown(&manager).await;
             assert_eq!(
                 manager.acquire("user", &binding()).await.unwrap_err(),
                 if attempt < 2 {
@@ -4876,7 +5352,12 @@ pub(crate) mod tests {
                     OAuthError::ReconnectRequired
                 }
             );
-            let c = manager.read("user", "stub").unwrap().connection.unwrap();
+            let c = manager
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .connection
+                .unwrap();
             assert!(c.family.access.is_empty());
             assert_eq!(
                 c.family.refresh_token.as_deref(),
@@ -4888,7 +5369,7 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(
-            manager.status("user", "stub").unwrap().status,
+            manager.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::ReconnectRequired
         );
         assert_eq!(
@@ -4905,9 +5386,9 @@ pub(crate) mod tests {
             let mut config = original.config().clone();
             config.registrations.get_mut("stub").unwrap().rotation = OAuthRotation::PreserveOld;
             let mut manager = stub_manager(store.clone(), ring.clone(), config.clone()).unwrap();
-            manager.activate().unwrap();
+            manager.activate().await.unwrap();
             connected(&manager, &server).await;
-            expire(&manager);
+            expire(&manager).await;
             server.reset().await;
             let dropped = if failure == "transport" {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4923,7 +5404,9 @@ pub(crate) mod tests {
                     "oauth",
                     &Url::parse(&r.config.base_url).unwrap(),
                     &r.dialect.upstream_allowlist(&r.config),
-                    &direct_network().client_factory(ClientCaller::HostOAuth),
+                    &direct_network()
+                        .with_managed_store(Some(store.clone()))
+                        .client_factory(ClientCaller::HostOAuth),
                 )
                 .unwrap();
                 Some(tokio::spawn(async move {
@@ -4972,7 +5455,12 @@ pub(crate) mod tests {
             if let Some(task) = dropped {
                 task.await.unwrap();
             }
-            let c = manager.read("user", "stub").unwrap().connection.unwrap();
+            let c = manager
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .connection
+                .unwrap();
             assert!(c.family.access.is_empty());
             assert!(c.family.attempt.is_none());
             if failure == "invalid_grant" {
@@ -4993,9 +5481,9 @@ pub(crate) mod tests {
             // The first backoff lasts one or two seconds, which a loaded host
             // can spend before the restarted manager acquires. Extend it so
             // the restart is checked inside the cooldown.
-            let retry_not_before = hold_cooldown(&manager);
+            let retry_not_before = hold_cooldown(&manager).await;
             let restarted = stub_manager(store, ring, config).unwrap();
-            restarted.activate().unwrap();
+            restarted.activate().await.unwrap();
             // The cooldown's cause survives a restart: only throttling reads
             // as throttling; a failure pauses refresh and names the failure.
             match restarted.acquire("user", &binding()).await.unwrap_err() {
@@ -5013,6 +5501,7 @@ pub(crate) mod tests {
             assert_eq!(
                 restarted
                     .read("user", "stub")
+                    .await
                     .unwrap()
                     .connection
                     .unwrap()
@@ -5020,7 +5509,7 @@ pub(crate) mod tests {
                     .retry_not_before,
                 retry_not_before
             );
-            release_cooldown(&restarted);
+            release_cooldown(&restarted).await;
             server.reset().await;
             identity(&server).await;
             Mock::given(method("POST"))
@@ -5040,7 +5529,7 @@ pub(crate) mod tests {
     async fn lost_response_fences_family_and_restart_never_replays() {
         let (_dir, store, ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -5053,13 +5542,18 @@ pub(crate) mod tests {
             OAuthError::RefreshUncertain
         );
         let restarted = stub_manager(store, ring, manager.config().clone()).unwrap();
-        restarted.activate().unwrap();
+        restarted.activate().await.unwrap();
         assert_eq!(
             restarted.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::RefreshUncertain
         );
         assert_eq!(
-            restarted.status("user", "stub").unwrap().reason.as_deref(),
+            restarted
+                .status("user", "stub")
+                .await
+                .unwrap()
+                .reason
+                .as_deref(),
             Some("oauth_refresh_uncertain")
         );
     }
@@ -5072,7 +5566,7 @@ pub(crate) mod tests {
     async fn a_second_process_reports_refresh_busy_while_another_refreshes() {
         let (_dir, store, ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         identity(&server).await;
         Mock::given(method("POST"))
@@ -5086,14 +5580,15 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         let other = stub_manager(store, ring, manager.config().clone()).unwrap();
-        other.activate().unwrap();
+        other.activate().await.unwrap();
         let refreshing = {
             let manager = manager.clone();
             tokio::spawn(async move { manager.acquire("user", &binding()).await })
         };
-        let persisted = || {
+        let persisted = async || {
             manager
                 .read("user", "stub")
+                .await
                 .unwrap()
                 .connection
                 .unwrap()
@@ -5102,7 +5597,7 @@ pub(crate) mod tests {
                 .is_some()
         };
         let started = std::time::Instant::now();
-        while !persisted() {
+        while !persisted().await {
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -5124,7 +5619,7 @@ pub(crate) mod tests {
     async fn discovery_failure_keeps_rotated_successor_without_replaying_refresh() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -5163,8 +5658,8 @@ pub(crate) mod tests {
             .unwrap()
             .client_secret_ref = format!("file:{}", new_secret.display());
         let successor = stub_manager(store.clone(), ring.clone(), changed).unwrap();
-        manager.validate_lease(&lease).unwrap();
-        successor.activate().unwrap();
+        manager.validate_lease(&lease).await.unwrap();
+        successor.activate().await.unwrap();
         manager.deactivate();
         assert_eq!(
             successor
@@ -5174,12 +5669,12 @@ pub(crate) mod tests {
                 .access_version(),
             lease.access_version()
         );
-        assert_eq!(manager.validate_lease(&lease), Err(OAuthError::Stale));
+        assert_eq!(manager.validate_lease(&lease).await, Err(OAuthError::Stale));
         let mut changed = successor.config().clone();
         changed.registrations.get_mut("stub").unwrap().client_id = "different-application".into();
         let changed = stub_manager(store, ring, changed).unwrap();
-        successor.validate_lease(&lease).unwrap();
-        changed.activate().unwrap();
+        successor.validate_lease(&lease).await.unwrap();
+        changed.activate().await.unwrap();
         assert_eq!(
             successor.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::Stale
@@ -5193,41 +5688,33 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn disconnect_without_a_slot_does_not_create_one_or_retain_an_encryption_key() {
         let (_dir, store, _ring, manager, _server) = fixture().await;
-        let database = rusqlite::Connection::open_with_flags(
-            store.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let slots = || {
-            database
-                .query_row("SELECT count(*) FROM oauth_slots", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
+        let slots = async || {
+            test_rows(&store, "SELECT count(*) FROM oauth_slots").await[0].get::<_, i64>(0)
         };
-        assert_eq!(slots(), 0);
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
+        assert_eq!(slots().await, 0);
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
         for _ in 0..2 {
             assert_eq!(
                 manager.disconnect("user", "stub").await.unwrap(),
                 RemoteRevocation::NotRequested
             );
         }
-        assert_eq!(slots(), 0);
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
+        assert_eq!(slots().await, 0);
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn disconnect_without_a_current_connection_preserves_pending_initial_consent() {
         let (_dir, store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        let previous = manager.status("user", "stub").unwrap().connection_id;
+        let previous = manager.status("user", "stub").await.unwrap().connection_id;
         assert!(previous.is_some());
         manager.disconnect("user", "stub").await.unwrap();
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         assert!(
             manager
                 .status("user", "stub")
+                .await
                 .unwrap()
                 .connection_id
                 .is_none()
@@ -5237,16 +5724,12 @@ pub(crate) mod tests {
         test_sql(
             &store,
             "UPDATE oauth_slots SET updated_at='2001-01-01T00:00:00Z'",
-        );
-        let database = rusqlite::Connection::open_with_flags(
-            store.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
-        .unwrap();
-        let snapshot = || {
-            database.query_row("SELECT hex(ciphertext)||'|'||hex(nonce)||'|'||updated_at||'|'||generation||'|'||config_fingerprint||'|'||key_id||'|'||payload_version||'|'||discovery_revision FROM oauth_slots WHERE owner_principal_id='user' AND registration_id='stub'",[],|row|row.get::<_,String>(0)).unwrap()
+        .await;
+        let snapshot = async || {
+            test_rows(&store,"SELECT to_jsonb(s)::text FROM oauth_slots s WHERE owner_principal_id='user' AND registration_id='stub'").await[0].get::<_,String>(0)
         };
-        let before = snapshot();
+        let before = snapshot().await;
         let requests = server.received_requests().await.unwrap().len();
         // A handler could have observed the previous connection before its
         // owner disconnected and started this new consent. The transaction
@@ -5257,7 +5740,7 @@ pub(crate) mod tests {
                 RemoteRevocation::NotRequested
             );
         }
-        assert_eq!(snapshot(), before);
+        assert_eq!(snapshot().await, before);
         assert_eq!(server.received_requests().await.unwrap().len(), requests);
         let connected = manager
             .complete(
@@ -5266,7 +5749,7 @@ pub(crate) mod tests {
                 "stub",
                 &state,
                 "new-consent-code",
-                runtime(&manager),
+                runtime(&manager).await,
             )
             .await
             .unwrap();
@@ -5282,7 +5765,7 @@ pub(crate) mod tests {
     async fn disconnected_inflight_refresh_cannot_resurrect_material() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         let called = Arc::new(tokio::sync::Notify::new());
         let (release, released) = std::sync::mpsc::channel();
@@ -5304,7 +5787,7 @@ pub(crate) mod tests {
         release.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap_err(), OAuthError::Stale);
         assert_eq!(
-            manager.status("user", "stub").unwrap().status,
+            manager.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::Disconnected
         );
     }
@@ -5354,22 +5837,24 @@ pub(crate) mod tests {
             .await;
         let state = start(&manager, OAuthConnectIntent::Connect).await;
         let m = manager.clone();
+        let resolver = runtime(&m).await;
         let callback = tokio::spawn(async move {
-            m.complete("user", "session", "stub", &state, "code", runtime(&m))
+            m.complete("user", "session", "stub", &state, "code", resolver)
                 .await
         });
         called.notified().await;
         test_sql(
             &store,
             "UPDATE broker_tokens SET revoked_at='2026-01-01T00:00:00Z' WHERE token_id='session'",
-        );
+        )
+        .await;
         release.send(()).unwrap();
         assert_eq!(
             callback.await.unwrap().unwrap_err(),
             OAuthError::InvalidFlow
         );
         assert_eq!(
-            manager.status("user", "stub").unwrap().status,
+            manager.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::Disconnected
         );
     }
@@ -5378,7 +5863,7 @@ pub(crate) mod tests {
     async fn fixing_application_secret_resumes_without_new_consent() {
         let (dir, store, ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -5393,7 +5878,7 @@ pub(crate) mod tests {
             OAuthError::ApplicationCredential
         );
         assert_eq!(
-            manager.status("user", "stub").unwrap().status,
+            manager.status("user", "stub").await.unwrap().status,
             OAuthConnectionStatus::OperatorActionRequired
         );
         let secret_file = dir.path().join("new-secret");
@@ -5405,7 +5890,7 @@ pub(crate) mod tests {
             .unwrap()
             .client_secret_ref = format!("file:{}", secret_file.display());
         let replacement = stub_manager(store, ring, config).unwrap();
-        replacement.activate().unwrap();
+        replacement.activate().await.unwrap();
         manager.deactivate();
         server.reset().await;
         identity(&server).await;
@@ -5435,7 +5920,7 @@ pub(crate) mod tests {
         for remove_target in [false, true] {
             let (_dir, _store, _ring, manager, server) = fixture().await;
             connected(&manager, &server).await;
-            expire(&manager);
+            expire(&manager).await;
             server.reset().await;
             let mut response = token(1);
             if !remove_target {
@@ -5463,7 +5948,12 @@ pub(crate) mod tests {
                 OAuthError::Permission
             );
             assert_eq!(
-                manager.status("user", "stub").unwrap().reason.as_deref(),
+                manager
+                    .status("user", "stub")
+                    .await
+                    .unwrap()
+                    .reason
+                    .as_deref(),
                 Some("oauth_permission_denied")
             );
             assert_eq!(
@@ -5471,7 +5961,12 @@ pub(crate) mod tests {
                 OAuthError::Permission
             );
             assert_eq!(
-                manager.status("user", "stub").unwrap().reason.as_deref(),
+                manager
+                    .status("user", "stub")
+                    .await
+                    .unwrap()
+                    .reason
+                    .as_deref(),
                 Some("oauth_permission_denied")
             );
         }
@@ -5598,14 +6093,14 @@ pub(crate) mod tests {
                         "stub",
                         &state,
                         "one-use-code",
-                        runtime(&manager)
+                        runtime(&manager).await
                     )
                     .await
                     .unwrap_err(),
                 OAuthError::Permission
             );
             assert_eq!(
-                manager.status("user", "stub").unwrap().status,
+                manager.status("user", "stub").await.unwrap().status,
                 OAuthConnectionStatus::Disconnected
             );
             let logged = events.named("permission_ineligible");
@@ -5736,7 +6231,7 @@ pub(crate) mod tests {
                     "stub",
                     &state,
                     "one-use-code",
-                    runtime(&manager)
+                    runtime(&manager).await
                 )
                 .await
                 .unwrap_err(),
@@ -5798,7 +6293,7 @@ pub(crate) mod tests {
     async fn ineligible_revalidation_is_recorded_once_where_it_is_decided() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         let mut response = token(1);
         response["scope"] = serde_json::json!("offline_access");
@@ -5817,14 +6312,14 @@ pub(crate) mod tests {
                 OAuthError::Permission
             );
             assert_eq!(
-                manager.check_credential("user", &binding()),
+                manager.check_credential("user", &binding()).await,
                 Err(OAuthError::Permission)
             );
         }
         let logged = events.named("permission_ineligible");
         assert_eq!(logged.len(), 1, "{logged:?}");
         let event = &logged[0];
-        let connection = manager.status("user", "stub").unwrap();
+        let connection = manager.status("user", "stub").await.unwrap();
         for (field, value) in [
             ("phase", "target_revalidation"),
             ("registration", "stub"),
@@ -5860,9 +6355,9 @@ pub(crate) mod tests {
             let mut config = manager.config().clone();
             config.registrations.get_mut("stub").unwrap().rotation = rotation;
             let manager = stub_manager(store, ring, config).unwrap();
-            manager.activate().unwrap();
+            manager.activate().await.unwrap();
             connected(&manager, &server).await;
-            expire(&manager);
+            expire(&manager).await;
             server.reset().await;
             identity(&server).await;
             let mut response = token(1);
@@ -5881,6 +6376,7 @@ pub(crate) mod tests {
                 assert_eq!(
                     manager
                         .read("user", "stub")
+                        .await
                         .unwrap()
                         .connection
                         .unwrap()
@@ -5917,7 +6413,7 @@ pub(crate) mod tests {
     }
 
     /// Extends the connection's cooldown by an hour and returns its new end.
-    fn hold_cooldown(manager: &OAuthManager) -> i64 {
+    async fn hold_cooldown(manager: &OAuthManager) -> i64 {
         manager
             .update("user", "stub", |_, current| {
                 let mut slot = current.unwrap();
@@ -5926,16 +6422,18 @@ pub(crate) mod tests {
                 let retry_not_before = family.retry_not_before;
                 Ok((slot, retry_not_before))
             })
+            .await
             .unwrap()
     }
 
-    fn release_cooldown(manager: &OAuthManager) {
+    async fn release_cooldown(manager: &OAuthManager) {
         manager
             .update("user", "stub", |_, current| {
                 let mut slot = current.unwrap();
                 slot.connection.as_mut().unwrap().family.retry_not_before = 0;
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
     }
 
@@ -5943,7 +6441,7 @@ pub(crate) mod tests {
     async fn proven_connection_failure_preserves_family_and_later_refresh_recovers() {
         let (_dir, _store, _ring, mut manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         // Point this test's private transport at a port bound without a
         // listener, which refuses connections and which no other socket can
         // take meanwhile; exercise reqwest's real is_connect classification.
@@ -5961,7 +6459,7 @@ pub(crate) mod tests {
             manager.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::BeforeSend
         );
-        let slot = manager.read("user", "stub").unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         let c = slot.connection.unwrap();
         assert_eq!(c.status, OAuthConnectionStatus::Ready);
         assert_eq!(
@@ -5976,7 +6474,7 @@ pub(crate) mod tests {
             .unwrap()
             .config
             .base_url = server.uri();
-        release_cooldown(&manager);
+        release_cooldown(&manager).await;
         server.reset().await;
         identity(&server).await;
         Mock::given(method("POST"))
@@ -6004,7 +6502,7 @@ pub(crate) mod tests {
         ] {
             let (_dir, _store, _ring, manager, server) = fixture().await;
             connected(&manager, &server).await;
-            expire(&manager);
+            expire(&manager).await;
             server.reset().await;
             identity(&server).await;
             Mock::given(method("POST"))
@@ -6037,7 +6535,7 @@ pub(crate) mod tests {
                 expected
             );
             assert_eq!(
-                manager.status("user", "stub").unwrap().status,
+                manager.status("user", "stub").await.unwrap().status,
                 OAuthConnectionStatus::Ready
             );
             // During the cooldown, throttling stays throttling and any other
@@ -6057,7 +6555,7 @@ pub(crate) mod tests {
                     .count(),
                 1
             );
-            release_cooldown(&manager);
+            release_cooldown(&manager).await;
             assert_eq!(
                 manager.acquire("user", &binding()).await.unwrap().token(),
                 "protected-access-1"
@@ -6077,7 +6575,10 @@ pub(crate) mod tests {
                 manager.acquire("user", &binding()).await.unwrap_err(),
                 OAuthError::ConsentPending
             );
-            assert_eq!(manager.validate_lease(&original), Err(OAuthError::Stale));
+            assert_eq!(
+                manager.validate_lease(&original).await,
+                Err(OAuthError::Stale)
+            );
             server.reset().await;
             identity(&server).await;
             match ending {
@@ -6093,6 +6594,7 @@ pub(crate) mod tests {
                         }
                         Ok((slot, ()))
                     })
+                    .await
                     .unwrap(),
                 _ => {
                     Mock::given(method("POST"))
@@ -6107,7 +6609,14 @@ pub(crate) mod tests {
                         .await;
                     assert_eq!(
                         manager
-                            .complete("user", "session", "stub", &state, "code", runtime(&manager))
+                            .complete(
+                                "user",
+                                "session",
+                                "stub",
+                                &state,
+                                "code",
+                                runtime(&manager).await
+                            )
                             .await
                             .unwrap_err(),
                         OAuthError::RequestRejected
@@ -6115,10 +6624,13 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(
-                manager.status("user", "stub").unwrap().status,
+                manager.status("user", "stub").await.unwrap().status,
                 OAuthConnectionStatus::Ready
             );
-            assert_eq!(manager.validate_lease(&original), Err(OAuthError::Stale));
+            assert_eq!(
+                manager.validate_lease(&original).await,
+                Err(OAuthError::Stale)
+            );
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
                 .respond_with(|request: &wiremock::Request| {
@@ -6133,7 +6645,7 @@ pub(crate) mod tests {
             let recovered = manager.acquire("user", &binding()).await.unwrap();
             assert_eq!(recovered.connection_id(), connection_id);
             assert_eq!(recovered.token(), "protected-access-1");
-            manager.validate_lease(&recovered).unwrap();
+            manager.validate_lease(&recovered).await.unwrap();
             assert!(
                 server
                     .received_requests()
@@ -6142,7 +6654,14 @@ pub(crate) mod tests {
                     .iter()
                     .any(|r| r.url.path() == "/me")
             );
-            assert!(manager.status("user", "stub").unwrap().reason.is_none());
+            assert!(
+                manager
+                    .status("user", "stub")
+                    .await
+                    .unwrap()
+                    .reason
+                    .is_none()
+            );
         }
     }
 
@@ -6181,14 +6700,14 @@ pub(crate) mod tests {
             manager.acquire("user", &binding()).await.unwrap_err(),
             OAuthError::IdentityMismatch
         );
-        assert_eq!(manager.validate_lease(&old), Err(OAuthError::Stale));
+        assert_eq!(manager.validate_lease(&old).await, Err(OAuthError::Stale));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn consent_waits_for_inflight_refresh_without_erasing_its_attempt() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         identity(&server).await;
         let called = Arc::new(tokio::sync::Notify::new());
@@ -6208,6 +6727,7 @@ pub(crate) mod tests {
         let refresh = tokio::spawn(async move { m.acquire("user", &binding()).await });
         called.notified().await;
         let m = manager.clone();
+        let resolver = runtime(&m).await;
         let consent = tokio::spawn(async move {
             m.connect(
                 "user",
@@ -6215,13 +6735,14 @@ pub(crate) mod tests {
                 &binding(),
                 OAuthConnectIntent::Reconnect,
                 admission(),
-                runtime(&m),
+                resolver,
             )
             .await
         });
         assert!(
             manager
                 .read("user", "stub")
+                .await
                 .unwrap()
                 .connection
                 .unwrap()
@@ -6229,11 +6750,11 @@ pub(crate) mod tests {
                 .attempt
                 .is_some()
         );
-        assert!(manager.read("user", "stub").unwrap().flows.is_empty());
+        assert!(manager.read("user", "stub").await.unwrap().flows.is_empty());
         release.send(()).unwrap();
         refresh.await.unwrap().unwrap();
         consent.await.unwrap().unwrap();
-        let current = manager.read("user", "stub").unwrap();
+        let current = manager.read("user", "stub").await.unwrap();
         assert_eq!(
             current.connection.unwrap().family.refresh_token.as_deref(),
             Some("protected-refresh-1")
@@ -6245,26 +6766,21 @@ pub(crate) mod tests {
     async fn cached_acquires_do_not_reencrypt_or_touch_the_persisted_slot() {
         let (_dir, store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        let database = rusqlite::Connection::open_with_flags(
-            store.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let snapshot = || {
-            database.query_row("SELECT hex(ciphertext)||'|'||hex(nonce)||'|'||updated_at||'|'||generation||'|'||config_fingerprint||'|'||key_id FROM oauth_slots WHERE owner_principal_id='user' AND registration_id='stub'",[],|row|row.get::<_,String>(0)).unwrap()
+        let snapshot = async || {
+            test_rows(&store,"SELECT to_jsonb(s)::text FROM oauth_slots s WHERE owner_principal_id='user' AND registration_id='stub'").await[0].get::<_,String>(0)
         };
-        let before = snapshot();
+        let before = snapshot().await;
         let first = manager.acquire("user", &binding()).await.unwrap();
         let second = manager.acquire("user", &binding()).await.unwrap();
         assert_eq!(first.access_version(), second.access_version());
-        assert_eq!(snapshot(), before);
+        assert_eq!(snapshot().await, before);
     }
 
     #[tokio::test]
     async fn explicit_throttling_wait_beyond_the_backoff_cap_is_honored_and_persisted() {
         let (_dir, store, ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -6282,6 +6798,7 @@ pub(crate) mod tests {
         assert!((3590..=3600).contains(&remaining), "{remaining}");
         let family = manager
             .read("user", "stub")
+            .await
             .unwrap()
             .connection
             .unwrap()
@@ -6290,7 +6807,7 @@ pub(crate) mod tests {
         assert!(family.retry_not_before <= after + 3_600_000);
         // The deadline survives a restart, and no refresh is sent before it.
         let restarted = stub_manager(store, ring, manager.config().clone()).unwrap();
-        restarted.activate().unwrap();
+        restarted.activate().await.unwrap();
         let OAuthError::RetryLater(remaining) =
             restarted.acquire("user", &binding()).await.unwrap_err()
         else {
@@ -6303,7 +6820,7 @@ pub(crate) mod tests {
     async fn transient_backoff_grows_to_bound_is_visible_and_resets_after_success() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        expire(&manager);
+        expire(&manager).await;
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -6315,7 +6832,7 @@ pub(crate) mod tests {
             .into_iter()
             .enumerate()
         {
-            release_cooldown(&manager);
+            release_cooldown(&manager).await;
             let before = now_millis();
             let error = manager.acquire("user", &binding()).await.unwrap_err();
             let after = now_millis();
@@ -6327,7 +6844,7 @@ pub(crate) mod tests {
             };
             let elapsed_seconds = (after - before).max(0) as u64 / 1000;
             assert!((delay.saturating_sub(elapsed_seconds).max(1)..=delay).contains(&remaining));
-            let slot = manager.read("user", "stub").unwrap();
+            let slot = manager.read("user", "stub").await.unwrap();
             let c = slot.connection.unwrap();
             assert_eq!(c.status, OAuthConnectionStatus::Ready);
             assert_eq!(
@@ -6338,23 +6855,40 @@ pub(crate) mod tests {
             assert!(c.family.retry_not_before >= before + delay as i64 * 1000);
             assert!(c.family.retry_not_before <= after + delay as i64 * 1000);
             assert_eq!(
-                manager.status("user", "stub").unwrap().reason.as_deref(),
+                manager
+                    .status("user", "stub")
+                    .await
+                    .unwrap()
+                    .reason
+                    .as_deref(),
                 Some("oauth_throttled")
             );
         }
         server.reset().await;
         identity(&server).await;
-        release_cooldown(&manager);
+        release_cooldown(&manager).await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(token(1)))
             .mount(&server)
             .await;
         manager.acquire("user", &binding()).await.unwrap();
-        let c = manager.read("user", "stub").unwrap().connection.unwrap();
+        let c = manager
+            .read("user", "stub")
+            .await
+            .unwrap()
+            .connection
+            .unwrap();
         assert_eq!(c.family.retry_count, 0);
         assert_eq!(c.family.retry_not_before, 0);
-        assert!(manager.status("user", "stub").unwrap().reason.is_none());
+        assert!(
+            manager
+                .status("user", "stub")
+                .await
+                .unwrap()
+                .reason
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -6373,7 +6907,7 @@ pub(crate) mod tests {
         ] {
             let (_dir, _store, _ring, manager, server) = fixture().await;
             connected(&manager, &server).await;
-            expire(&manager);
+            expire(&manager).await;
             server.reset().await;
             Mock::given(method("POST"))
                 .and(path("/oauth/token"))
@@ -6384,9 +6918,14 @@ pub(crate) mod tests {
                 .mount(&server)
                 .await;
             for count in 1..=3 {
-                release_cooldown(&manager);
+                release_cooldown(&manager).await;
                 let error = manager.acquire("user", &binding()).await.unwrap_err();
-                let c = manager.read("user", "stub").unwrap().connection.unwrap();
+                let c = manager
+                    .read("user", "stub")
+                    .await
+                    .unwrap()
+                    .connection
+                    .unwrap();
                 assert_eq!(c.family.rejection_count, count);
                 assert_eq!(
                     c.family.refresh_token.as_deref(),
@@ -6433,10 +6972,15 @@ pub(crate) mod tests {
                 1
             };
             for _ in 0..count {
-                release_cooldown(&manager);
+                release_cooldown(&manager).await;
                 assert!(manager.acquire("user", &binding()).await.is_err());
             }
-            let c = manager.read("user", "stub").unwrap().connection.unwrap();
+            let c = manager
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .connection
+                .unwrap();
             assert_eq!(c.revalidation, ConsentRevalidation::Required);
             assert_eq!(c.status, OAuthConnectionStatus::OperatorActionRequired);
             let secret = dir.path().join("fixed-credential");
@@ -6448,10 +6992,15 @@ pub(crate) mod tests {
                 .unwrap()
                 .client_secret_ref = format!("file:{}", secret.display());
             let successor = stub_manager(store, ring, config).unwrap();
-            successor.activate().unwrap();
+            successor.activate().await.unwrap();
             manager.deactivate();
-            assert_eq!(successor.validate_lease(&old), Err(OAuthError::Stale));
-            let c = successor.read("user", "stub").unwrap().connection.unwrap();
+            assert_eq!(successor.validate_lease(&old).await, Err(OAuthError::Stale));
+            let c = successor
+                .read("user", "stub")
+                .await
+                .unwrap()
+                .connection
+                .unwrap();
             assert_eq!(c.revalidation, ConsentRevalidation::Required);
             if token_error == "invalid_request" {
                 assert_eq!(c.status, OAuthConnectionStatus::OperatorActionRequired);
@@ -6490,7 +7039,7 @@ pub(crate) mod tests {
     async fn discovery_rejects_consent_or_entry_changed_before_its_live_read() {
         let (_dir, _store, _ring, manager, server) = fixture().await;
         connected(&manager, &server).await;
-        let slot = manager.read("user", "stub").unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         let entry = slot.connection.as_ref().unwrap().family.access["read"].clone();
         let state = start(&manager, OAuthConnectIntent::Reconnect).await;
         manager
@@ -6516,6 +7065,7 @@ pub(crate) mod tests {
                 c.family.access.get_mut("read").unwrap().version = Uuid::new_v4().to_string();
                 Ok((current, ()))
             })
+            .await
             .unwrap();
         assert_eq!(
             manager
@@ -6545,7 +7095,7 @@ pub(crate) mod tests {
             .mount(&server)
             .await;
         assert!(manager.acquire("user", &binding()).await.is_err());
-        let before = manager.read("user", "stub").unwrap();
+        let before = manager.read("user", "stub").await.unwrap();
         let c = before.connection.as_ref().unwrap();
         assert_eq!(c.revalidation, ConsentRevalidation::Pending);
         let version = c.family.access["read"].version.clone();
@@ -6569,7 +7119,7 @@ pub(crate) mod tests {
         let discovery = tokio::spawn(async move { old.acquire("user", &binding()).await });
         called.notified().await;
         let replacement = stub_manager(store, ring, manager.config().clone()).unwrap();
-        replacement.activate().unwrap();
+        replacement.activate().await.unwrap();
         manager.deactivate();
         let state = start(&replacement, OAuthConnectIntent::Reconnect).await;
         replacement
@@ -6580,6 +7130,7 @@ pub(crate) mod tests {
         assert_eq!(discovery.await.unwrap().unwrap_err(), OAuthError::Stale);
         let c = replacement
             .read("user", "stub")
+            .await
             .unwrap()
             .connection
             .unwrap();
@@ -6595,6 +7146,7 @@ pub(crate) mod tests {
         let state = start(&manager, OAuthConnectIntent::Reconnect).await;
         let mut expired = manager
             .read("user", "stub")
+            .await
             .unwrap()
             .flows
             .values()
@@ -6634,9 +7186,10 @@ pub(crate) mod tests {
                 slot.flows.insert("expired".into(), expired);
                 Ok((slot, ()))
             })
+            .await
             .unwrap();
         manager.acquire("user", &binding()).await.unwrap();
-        let slot = manager.read("user", "stub").unwrap();
+        let slot = manager.read("user", "stub").await.unwrap();
         assert!(slot.flows.is_empty());
         assert_eq!(
             slot.connection.unwrap().revalidation,

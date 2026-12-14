@@ -735,9 +735,11 @@ impl BrokerRuntime {
     ) -> Result<(), Option<Box<ProviderError>>> {
         let runtime = self.clone();
         let (service, mode, identity) = (service.to_owned(), mode.to_owned(), identity.clone());
-        managed_store_blocking(move || {
-            Ok(runtime.execution_credential_check(&service, &mode, &identity))
-        })
+        async move {
+            Ok(runtime
+                .execution_credential_check(&service, &mode, &identity)
+                .await)
+        }
         .await
         .unwrap_or_else(|error| Err(Some(Box::new(provider_error_from_managed_store(error)))))
     }

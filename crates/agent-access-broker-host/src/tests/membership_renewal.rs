@@ -15,10 +15,10 @@ use super::microsoft_oidc::{
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ExternalGroupBindingCreateRequest, GroupWriteRequest, ManagedStore, ManagedStoreConfig,
-    ManagedStoreOpenMode, MicrosoftOidcConfig, OidcMembershipRenewalEndedReason,
-    OidcMembershipRenewalFailureCode, OidcMembershipRenewalRecord, OidcMembershipRenewalState,
-    TrustedCallerConfig, TrustedCallerContextMode, TrustedCallerCredentialTransport,
+    ExternalGroupBindingCreateRequest, GroupWriteRequest, ManagedStore, MicrosoftOidcConfig,
+    OidcMembershipRenewalEndedReason, OidcMembershipRenewalFailureCode,
+    OidcMembershipRenewalRecord, OidcMembershipRenewalState, TrustedCallerConfig,
+    TrustedCallerContextMode, TrustedCallerCredentialTransport,
 };
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
@@ -48,7 +48,6 @@ struct Fixture {
     provider: FakeMicrosoftOidcProvider,
     clock: TestClock,
     store: ManagedStore,
-    store_path: PathBuf,
     audit_path: PathBuf,
     config: BrokerConfig,
     hasher: BrokerTokenHasher,
@@ -80,7 +79,6 @@ async fn fixture_configured(
     shutdown_timeout: Duration,
     edit: impl FnOnce(&mut BrokerConfig),
 ) -> Fixture {
-    let store_path = temp_path("membership-renewal.sqlite");
     let audit_path = temp_path("membership-renewal.audit.jsonl");
     let secret = |name: &str, value: String| {
         let path = temp_path(name);
@@ -115,12 +113,8 @@ async fn fixture_configured(
         }],
         groups: vec![],
     };
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.management.enabled = true;
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: secret(
@@ -216,12 +210,7 @@ async fn fixture_configured(
     );
     edit(&mut config);
 
-    let store = ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_group(
             GroupWriteRequest {
@@ -234,6 +223,7 @@ async fn fixture_configured(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_external_group_binding(ExternalGroupBindingCreateRequest {
@@ -241,6 +231,7 @@ async fn fixture_configured(
             group_id: "microsoft-users".to_string(),
             actor: "test".to_string(),
         })
+        .await
         .unwrap();
 
     let clock = TestClock::new(real_now());
@@ -261,7 +252,6 @@ async fn fixture_configured(
         provider,
         clock,
         store,
-        store_path,
         audit_path,
         config,
         hasher,
@@ -277,7 +267,7 @@ async fn fixture_configured(
     fixture.person = fixture
         .sign_in_person(FakeTokenClaims::valid(fixture.clock.now_timestamp()))
         .await;
-    fixture.expire(&fixture.person.method);
+    fixture.expire(&fixture.person.method).await;
     fixture
 }
 
@@ -287,23 +277,25 @@ impl Fixture {
         let external_subject = format!("entra:v1:{TENANT_ID}:{}", claims.user_object_id);
         let response = self.sign_in(claims, "renewal-sign-in").await;
         let cookie = session_cookie(&response).expect("signed in");
-        let principal = self
-            .store
-            .list_principals()
-            .unwrap()
-            .into_iter()
-            .find(|principal| {
-                self.store
-                    .list_login_methods(&principal.principal_id)
-                    .unwrap()
-                    .iter()
-                    .any(|method| method.external_subject.as_deref() == Some(&external_subject))
-            })
-            .unwrap()
-            .principal_id;
+        let mut subject = None;
+        for principal in self.store.list_principals().await.unwrap() {
+            if self
+                .store
+                .list_login_methods(&principal.principal_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|method| method.external_subject.as_deref() == Some(&external_subject))
+            {
+                subject = Some(principal.principal_id);
+                break;
+            }
+        }
+        let principal = subject.expect("signed-in principal");
         let method = self
             .store
             .list_login_methods(&principal)
+            .await
             .unwrap()
             .into_iter()
             .find(|method| method.method == "oidc")
@@ -322,9 +314,14 @@ impl Fixture {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap();
         let ring = self.broker.runtime().credential_key_ring().unwrap().clone();
-        let secret = self.store.reveal_identity_token(&principal, &ring).unwrap();
+        let secret = self
+            .store
+            .reveal_identity_token(&principal, &ring)
+            .await
+            .unwrap();
         Person {
             principal,
             method,
@@ -397,21 +394,23 @@ impl Fixture {
     }
 
     /// Runs `statements` on the managed store, as an operator's SQL would.
-    fn sql(&self, statements: &str) {
-        rusqlite::Connection::open(&self.store_path)
-            .unwrap()
-            .execute_batch(statements)
+    async fn sql(&self, statements: &str) {
+        self.store
+            .pg_client()
+            .await
+            .batch_execute(statements)
+            .await
             .unwrap();
     }
 
     /// Expires `method`'s evidence and makes its row due for an attempt.
-    fn expire(&self, method: &str) {
-        self.expire_evidence(method);
-        self.make_due(method);
+    async fn expire(&self, method: &str) {
+        self.expire_evidence(method).await;
+        self.make_due(method).await;
     }
 
     /// Expires `method`'s evidence only; the row's attempt state stays.
-    fn expire_evidence(&self, method: &str) {
+    async fn expire_evidence(&self, method: &str) {
         self.sql(&format!(
             "UPDATE oidc_membership_refresh_state
                SET evidence_at = '{LONG_AGO_START}', valid_until = '{LONG_AGO}'
@@ -419,20 +418,22 @@ impl Fixture {
              UPDATE external_principal_groups
                SET evidence_at = '{LONG_AGO_START}', valid_until = '{LONG_AGO}'
                WHERE login_method_id = '{method}';"
-        ));
+        ))
+        .await;
     }
 
     /// Clears `method`'s backoff and attempt interval; the stored token stays.
-    fn make_due(&self, method: &str) {
+    async fn make_due(&self, method: &str) {
         self.sql(&format!(
             "UPDATE oidc_membership_renewals SET state = 'active', last_failure_code = NULL,
                last_failure_at = NULL, next_attempt_after = NULL, last_attempt_at = NULL
              WHERE login_method_id = '{method}' AND state <> 'ended'"
-        ));
+        ))
+        .await;
     }
 
     /// Puts `method`'s evidence `seconds` from expiry by the provider's clock.
-    fn expires_in(&self, method: &str, seconds: i64) {
+    async fn expires_in(&self, method: &str, seconds: i64) {
         let at = |timestamp: i64| {
             chrono::DateTime::<chrono::Utc>::from_timestamp(timestamp, 0)
                 .unwrap()
@@ -447,23 +448,26 @@ impl Fixture {
              UPDATE external_principal_groups
                SET evidence_at = '{since}', observed_at = '{since}', valid_until = '{until}'
                WHERE login_method_id = '{method}';"
-        ));
-        self.make_due(method);
+        ))
+        .await;
+        self.make_due(method).await;
     }
 
-    fn renewal(&self, method: &str) -> Option<OidcMembershipRenewalRecord> {
-        self.store.oidc_membership_renewal(method).unwrap()
+    async fn renewal(&self, method: &str) -> Option<OidcMembershipRenewalRecord> {
+        self.store.oidc_membership_renewal(method).await.unwrap()
     }
 
-    fn valid_until(&self, method: &str) -> String {
-        rusqlite::Connection::open(&self.store_path)
-            .unwrap()
-            .query_row(
-                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = ?1",
-                [method],
-                |row| row.get(0),
+    async fn valid_until(&self, method: &str) -> String {
+        self.store
+            .pg_client()
+            .await
+            .query_one(
+                "SELECT valid_until FROM oidc_membership_refresh_state WHERE login_method_id = $1",
+                &[&method],
             )
+            .await
             .unwrap()
+            .get(0)
     }
 
     fn state(&self) -> Arc<crate::state::ReloadableState> {
@@ -705,7 +709,7 @@ async fn expired_evidence_renews_once_on_every_entry_point() {
     assert_eq!(f.provider.refresh_count(), 1);
 
     // MCP sessions are opened while the evidence is current.
-    f.expire(&person.method);
+    f.expire(&person.method).await;
     f.clock.advance_seconds(61);
     let session = f.mcp_session().await;
     let mut redemptions = f.provider.refresh_count();
@@ -720,9 +724,9 @@ async fn expired_evidence_renews_once_on_every_entry_point() {
         "git-forwarded",
         "cookie-discovery",
     ] {
-        f.expire(&person.method);
+        f.expire(&person.method).await;
         f.clock.advance_seconds(61);
-        let before = f.valid_until(&person.method);
+        let before = f.valid_until(&person.method).await;
         let request_id = format!("renewal-{case}");
         match case {
             "http-invoke" => {
@@ -798,8 +802,8 @@ async fn expired_evidence_renews_once_on_every_entry_point() {
         assert_eq!(details["effectiveGroupCount"], 1, "{case}");
         assert_eq!(details["policyGroups"], json!(["microsoft-users"]));
         assert_eq!(details["membershipChanged"], false, "{case}");
-        assert_ne!(f.valid_until(&person.method), before, "{case}");
-        let row = f.renewal(&person.method).unwrap();
+        assert_ne!(f.valid_until(&person.method).await, before, "{case}");
+        let row = f.renewal(&person.method).await.unwrap();
         assert_eq!(row.state, OidcMembershipRenewalState::Active, "{case}");
         assert_eq!(row.failure_count, 0, "{case}");
         assert!(row.last_renewed_at.is_some(), "{case}");
@@ -812,9 +816,9 @@ async fn expired_evidence_renews_once_on_every_entry_point() {
 }
 
 /// Waits until `condition` holds.
-async fn eventually(what: &str, condition: impl Fn() -> bool) {
+async fn eventually(what: &str, condition: impl AsyncFn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !condition() {
+    while !condition().await {
         assert!(std::time::Instant::now() < deadline, "timed out: {what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -854,25 +858,25 @@ async fn evidence_inside_the_window_renews_speculatively() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
-    let before = f.valid_until(&method);
+    f.expires_in(&method, 3600).await;
+    let before = f.valid_until(&method).await;
     let gate = gate();
     f.provider
         .push_refresh(FakeRefresh::Gate(Arc::clone(&gate)));
     let response = f.invoke("renewal-ahead").await;
     assert_eq!(response.status(), StatusCode::OK);
-    eventually("the redemption arrives", || {
+    eventually("the redemption arrives", async || {
         f.provider.refresh_arrivals() == 1
     })
     .await;
     // The request has finished; the renewal is still at Microsoft.
-    assert_eq!(f.renewal(&method).unwrap().last_renewed_at, None);
+    assert_eq!(f.renewal(&method).await.unwrap().last_renewed_at, None);
     gate.add_permits(1);
     f.state().membership_renewals.wait_idle().await;
     let audit = f.renewal_audit("renewal-ahead");
     assert_eq!(audit["action"], RENEWED);
     assert_eq!(audit["providerAudit"]["oidc"]["trigger"], "ahead");
-    assert!(f.valid_until(&method) > before);
+    assert!(f.valid_until(&method).await > before);
     // The renewed evidence is outside the window: nothing more happens.
     let response = f.invoke("renewal-ahead-after").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -886,15 +890,16 @@ async fn evidence_inside_the_window_renews_speculatively() {
 async fn renewal_overage_withdraws_access_and_recovers_using_the_rotated_token() {
     let f = fixture().await;
     let method = &f.person.method;
-    let membership = || {
+    let membership = async || {
         f.store
             .microsoft_membership(&f.person.principal)
+            .await
             .unwrap()
             .unwrap()
     };
     f.clock.advance_seconds(61);
-    f.expires_in(method, 3600);
-    let before = f.renewal(method).unwrap();
+    f.expires_in(method, 3600).await;
+    let before = f.renewal(method).await.unwrap();
     f.provider
         .push_refresh(token(|t| t.claims.groups = FakeGroupClaims::Overage));
     assert_eq!(
@@ -902,9 +907,9 @@ async fn renewal_overage_withdraws_access_and_recovers_using_the_rotated_token()
         StatusCode::OK
     );
     f.state().membership_renewals.wait_idle().await;
-    assert_eq!(membership().groups_received, Some(false));
-    assert_eq!(membership().valid_until, None);
-    let after = f.renewal(method).unwrap();
+    assert_eq!(membership().await.groups_received, Some(false));
+    assert_eq!(membership().await.valid_until, None);
+    let after = f.renewal(method).await.unwrap();
     assert_ne!(after.token_version, before.token_version);
     assert_eq!(
         after.last_failure_code,
@@ -922,8 +927,8 @@ async fn renewal_overage_withdraws_access_and_recovers_using_the_rotated_token()
         StatusCode::OK
     );
     assert_eq!(f.provider.refresh_arrivals(), 2);
-    assert_eq!(membership().groups_received, Some(true));
-    assert!(membership().valid_until.is_some());
+    assert_eq!(membership().await.groups_received, Some(true));
+    assert!(membership().await.valid_until.is_some());
 }
 
 #[tokio::test]
@@ -952,7 +957,7 @@ async fn concurrent_expired_requests_share_one_redemption() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     let gate = gate();
     f.provider
         .push_refresh(FakeRefresh::Gate(Arc::clone(&gate)));
@@ -982,7 +987,7 @@ async fn concurrent_expired_requests_share_one_redemption() {
             response.status()
         });
     }
-    eventually("the redemption arrives", || {
+    eventually("the redemption arrives", async || {
         f.provider.refresh_arrivals() == 1
     })
     .await;
@@ -1000,7 +1005,7 @@ async fn concurrent_expired_requests_share_one_redemption() {
     // evidence is expired again within the attempt interval) does not
     // redeem again: the durable attempt start refuses.
     f.state().membership_renewals.wait_idle().await;
-    f.expire_evidence(&method);
+    f.expire_evidence(&method).await;
     let response = f.invoke("renewal-stale-hint").await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(f.provider.refresh_arrivals(), 1);
@@ -1013,7 +1018,7 @@ async fn attempts_keep_their_interval_across_reload_and_sign_in() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     f.provider
         .push_refresh(status(503, None, FakeBody::Raw(b"busy".to_vec())));
     assert_eq!(
@@ -1021,7 +1026,7 @@ async fn attempts_keep_their_interval_across_reload_and_sign_in() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(f.provider.refresh_count(), 1);
-    let row = f.renewal(&method).unwrap();
+    let row = f.renewal(&method).await.unwrap();
     assert_eq!(row.state, OidcMembershipRenewalState::Retrying);
     let first_attempt = row.last_attempt_at.clone().unwrap();
 
@@ -1043,6 +1048,7 @@ async fn attempts_keep_their_interval_across_reload_and_sign_in() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     f.broker.reload_config(&f.config).await;
     assert_eq!(
@@ -1057,13 +1063,13 @@ async fn attempts_keep_their_interval_across_reload_and_sign_in() {
         "renewal-interval-sign-in",
     )
     .await;
-    let signed_in = f.renewal(&method).unwrap();
+    let signed_in = f.renewal(&method).await.unwrap();
     assert_eq!(signed_in.next_attempt_after, None);
     assert_eq!(
         signed_in.last_attempt_at.as_deref(),
         Some(first_attempt.as_str())
     );
-    f.expire_evidence(&method);
+    f.expire_evidence(&method).await;
     assert_eq!(
         f.invoke("renewal-interval-after-sign-in").await.status(),
         StatusCode::FORBIDDEN
@@ -1091,8 +1097,8 @@ async fn concurrent_throttles_never_shorten_the_provider_throttle() {
     claims.subject = "other-microsoft-subject".to_string();
     let other = f.sign_in_person(claims).await;
     f.clock.advance_seconds(61);
-    f.expires_in(&f.person.method, 3600);
-    f.expires_in(&other.method, 3600);
+    f.expires_in(&f.person.method, 3600).await;
+    f.expires_in(&other.method, 3600).await;
     let gate = gate();
     f.provider
         .push_refresh(FakeRefresh::Gate(Arc::clone(&gate)));
@@ -1113,13 +1119,13 @@ async fn concurrent_throttles_never_shorten_the_provider_throttle() {
             .status(),
         StatusCode::OK
     );
-    eventually("both redemptions arrive", || {
+    eventually("both redemptions arrive", async || {
         f.provider.refresh_arrivals() == 2
     })
     .await;
     let registry = &f.state().membership_renewals;
     gate.add_permits(1);
-    eventually("the first throttle", || {
+    eventually("the first throttle", async || {
         registry.throttled_until().is_some()
     })
     .await;
@@ -1151,7 +1157,7 @@ async fn concurrent_throttles_never_shorten_the_provider_throttle() {
         (&f.person.method, "renewal-throttle-a"),
         (&other.method, "renewal-throttle-b"),
     ] {
-        let row = f.renewal(method).unwrap();
+        let row = f.renewal(method).await.unwrap();
         assert_eq!(row.state, OidcMembershipRenewalState::Retrying);
         assert_eq!(
             row.last_failure_code,
@@ -1166,7 +1172,7 @@ async fn concurrent_throttles_never_shorten_the_provider_throttle() {
     }
     // While it lasts, no flight starts, even for a due person.
     f.clock.advance_seconds(200);
-    f.expire(&f.person.method);
+    f.expire(&f.person.method).await;
     assert_eq!(
         f.invoke("renewal-throttle-skipped").await.status(),
         StatusCode::FORBIDDEN
@@ -1485,7 +1491,7 @@ async fn every_classification_writes_its_row_and_audit() {
     for (case, script, expect) in cases {
         // Beyond any throttle or backoff of the previous case.
         f.clock.advance_seconds(301);
-        if f.renewal(&method).unwrap().state == OidcMembershipRenewalState::Ended {
+        if f.renewal(&method).await.unwrap().state == OidcMembershipRenewalState::Ended {
             f.sign_in(
                 FakeTokenClaims::valid(f.clock.now_timestamp()),
                 &format!("renewal-case-sign-in-{case}"),
@@ -1493,37 +1499,44 @@ async fn every_classification_writes_its_row_and_audit() {
             .await;
             f.clock.advance_seconds(1);
         }
-        f.expire(&method);
+        f.expire(&method).await;
         match case {
-            "stale-iat" | "stale-overage" => f.sql(&format!(
-                "UPDATE oidc_membership_renewals SET observation_iat = 0
+            "stale-iat" | "stale-overage" => {
+                f.sql(&format!(
+                    "UPDATE oidc_membership_renewals SET observation_iat = 0
                  WHERE login_method_id = '{method}'"
-            )),
-            "kept-newer" => f.sql(&format!(
-                "UPDATE oidc_membership_renewals SET observation_iat = {}
+                ))
+                .await
+            }
+            "kept-newer" => {
+                f.sql(&format!(
+                    "UPDATE oidc_membership_renewals SET observation_iat = {}
                  WHERE login_method_id = '{method}'",
-                f.clock.now_timestamp() + 1000
-            )),
+                    f.clock.now_timestamp() + 1000
+                ))
+                .await
+            }
             _ => {}
         }
         let now = f.clock.now_timestamp();
         for response in script(now) {
             f.provider.push_refresh(response);
         }
-        let before = f.renewal(&method).unwrap();
+        let before = f.renewal(&method).await.unwrap();
         let before_material = f
             .store
             .oidc_membership_renewal_material(
                 f.broker.runtime().credential_key_ring().unwrap(),
                 &method,
             )
+            .await
             .unwrap()
             .unwrap();
         let request_id = format!("renewal-case-{case}");
         let response = f.invoke(&request_id).await;
         redemptions += 1;
         assert_eq!(f.provider.refresh_arrivals(), redemptions, "{case}");
-        let row = f.renewal(&method).unwrap();
+        let row = f.renewal(&method).await.unwrap();
         let audit = f.renewal_audit(&request_id);
         let details = &audit["providerAudit"]["oidc"];
         assert_eq!(details["loginMethodId"], method.as_str(), "{case}");
@@ -1534,6 +1547,7 @@ async fn every_classification_writes_its_row_and_audit() {
                 f.broker.runtime().credential_key_ring().unwrap(),
                 &method,
             )
+            .await
             .unwrap();
         match expect {
             Expect::Renewed(evidence) => {
@@ -1641,7 +1655,7 @@ async fn while_redeeming<T: Send + 'static>(
     let arrivals = f.provider.refresh_arrivals();
     f.provider.push_refresh(FakeRefresh::Gate(Arc::clone(gate)));
     let handle = tokio::spawn(request);
-    eventually("the redemption arrives", || {
+    eventually("the redemption arrives", async || {
         f.provider.refresh_arrivals() == arrivals + 1
     })
     .await;
@@ -1684,7 +1698,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
 
     // A Broker token revoked during the wait.
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     let gate = gate();
     let waiting = while_redeeming(
         &f,
@@ -1694,6 +1708,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     .await;
     f.store
         .revoke_broker_token(&f.person.agent_token_id, "admin")
+        .await
         .unwrap();
     gate.add_permits(1);
     let response = waiting.await.unwrap();
@@ -1711,7 +1726,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     claims.subject = "other-microsoft-subject".to_string();
     let other = f.sign_in_person(claims).await;
     f.clock.advance_seconds(61);
-    f.expire(&other.method);
+    f.expire(&other.method).await;
     let gateway = f.gateway.clone();
     let basic = Fixture::git_basic(&other);
     let waiting = while_redeeming(&f, &gate, async move {
@@ -1734,6 +1749,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     .await;
     f.store
         .revoke_broker_token(&other.agent_token_id, "admin")
+        .await
         .unwrap();
     gate.add_permits(1);
     let response = waiting.await.unwrap();
@@ -1748,7 +1764,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     // the same fingerprint would succeed (echo is a read), so a rejection
     // shows that the original proof was revalidated.
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     let waiting = while_redeeming(
         &f,
         &gate,
@@ -1758,6 +1774,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
     let revision = f
         .store
         .identity_token_metadata(&f.person.principal)
+        .await
         .unwrap()
         .revision;
     f.store
@@ -1769,6 +1786,7 @@ async fn waiters_check_their_identity_again_after_the_wait() {
             },
             revision,
         )
+        .await
         .unwrap();
     gate.add_permits(1);
     let response = waiting.await.unwrap();
@@ -1787,13 +1805,13 @@ async fn session_recheck_after_renewal_preserves_the_cookie_only_while_identity_
         config.limits.auth_requests_per_source_per_minute = 3;
     })
     .await;
-    let conn = rusqlite::Connection::open(&f.store_path).unwrap();
+    let conn = f.store.pg_client().await;
     let gate = gate();
     f.clock.advance_seconds(61);
     let id = "renewal-session-outage";
     let waiting = while_redeeming(&f, &gate, f.session_request(&f.person, id)).await;
     // Renewal can commit, but the original cookie can no longer be checked.
-    fail_token_lookup(&conn);
+    fail_token_lookup(&conn).await;
     gate.add_permits(1);
     let response = waiting.await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1820,7 +1838,7 @@ async fn session_recheck_after_renewal_preserves_the_cookie_only_while_identity_
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(!limited.headers().contains_key(SET_COOKIE));
     assert_eq!(response_json(limited).await["reasonCode"], "rate_limited");
-    restore_token_lookup(&conn);
+    restore_token_lookup(&conn).await;
     let recovered = f
         .session_request(&f.person, "renewal-session-recovery")
         .await;
@@ -1832,7 +1850,7 @@ async fn session_recheck_after_renewal_preserves_the_cookie_only_while_identity_
     // A confirmed revocation during a later wait still clears the cookie.
     f.state().shared_ingress.expire_rate_windows();
     f.clock.advance_seconds(61);
-    f.expire(&f.person.method);
+    f.expire(&f.person.method).await;
     let waiting = while_redeeming(
         &f,
         &gate,
@@ -1842,7 +1860,8 @@ async fn session_recheck_after_renewal_preserves_the_cookie_only_while_identity_
     f.sql(
         "UPDATE broker_tokens SET revoked_at = '2000-01-01T00:00:00Z', revoked_by = 'admin'
            WHERE token_id IN (SELECT token_id FROM browser_sessions)",
-    );
+    )
+    .await;
     gate.add_permits(1);
     let revoked = waiting.await.unwrap();
     assert_eq!(revoked.status(), StatusCode::OK);
@@ -1869,7 +1888,7 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
     // A sign-in during the redemption: its token version fences the renewal
     // out; the waiter proceeds with the sign-in's evidence.
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     let waiting = while_redeeming(
         &f,
         &gate,
@@ -1882,11 +1901,11 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
         "renewal-concurrent-sign-in",
     )
     .await;
-    let signed_in = f.renewal(&method).unwrap();
+    let signed_in = f.renewal(&method).await.unwrap();
     gate.add_permits(1);
     assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
     f.state().membership_renewals.wait_idle().await;
-    assert_eq!(f.renewal(&method).unwrap(), signed_in);
+    assert_eq!(f.renewal(&method).await.unwrap(), signed_in);
     assert!(
         f.audits(RENEWED)
             .iter()
@@ -1897,7 +1916,7 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
 
     // A reload during the redemption discards the outcome.
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     f.store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -1913,6 +1932,7 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let waiting = while_redeeming(
         &f,
@@ -1920,7 +1940,7 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
         invoke_request(&f.app, Fixture::bearer(&f.person), "renewal-vs-reload"),
     )
     .await;
-    let attempted = f.renewal(&method).unwrap();
+    let attempted = f.renewal(&method).await.unwrap();
     f.broker.reload_config(&f.config).await;
     gate.add_permits(1);
     let response = waiting.await.unwrap();
@@ -1933,12 +1953,12 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
     );
     assert_eq!(response["result"]["retrySafe"], true, "{response}");
     f.state().membership_renewals.wait_idle().await;
-    assert_eq!(f.renewal(&method).unwrap(), attempted);
-    assert_eq!(f.valid_until(&method), LONG_AGO);
+    assert_eq!(f.renewal(&method).await.unwrap(), attempted);
+    assert_eq!(f.valid_until(&method).await, LONG_AGO);
 
     // An unlink during the redemption: the row is gone and stays gone.
     f.clock.advance_seconds(61);
-    f.make_due(&method);
+    f.make_due(&method).await;
     let waiting = while_redeeming(
         &f,
         &gate,
@@ -1947,11 +1967,12 @@ async fn sign_in_reload_and_unlink_during_a_renewal_supersede_it() {
     .await;
     f.store
         .unlink_oidc_login_method(&f.person.principal, "admin")
+        .await
         .unwrap();
     gate.add_permits(1);
     assert_eq!(waiting.await.unwrap().status(), StatusCode::FORBIDDEN);
     f.state().membership_renewals.wait_idle().await;
-    assert!(f.renewal(&method).is_none());
+    assert!(f.renewal(&method).await.is_none());
 }
 
 /// A redemption slower than the request's wait: the request proceeds with
@@ -1963,7 +1984,7 @@ async fn a_renewal_slower_than_the_wait_keeps_running() {
     let method = f.person.method.clone();
     *f.state().membership_renewals.test.wait.lock().unwrap() = Some(Duration::from_millis(300));
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     let gate = gate();
     let waiting = while_redeeming(
         &f,
@@ -1993,7 +2014,7 @@ async fn shutdown_cancels_an_unsubmitted_renewal() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
+    f.expires_in(&method, 3600).await;
     let gate = gate();
     let waiting = while_redeeming(
         &f,
@@ -2006,7 +2027,7 @@ async fn shutdown_cancels_an_unsubmitted_renewal() {
     )
     .await;
     assert_eq!(waiting.await.unwrap().status(), StatusCode::OK);
-    let attempted = f.renewal(&method).unwrap();
+    let attempted = f.renewal(&method).await.unwrap();
     assert!(attempted.last_attempt_at.is_some());
     let Fixture {
         broker,
@@ -2021,7 +2042,7 @@ async fn shutdown_cancels_an_unsubmitted_renewal() {
     let report = broker.stop().await;
     assert!(report.is_clean(), "{report:?}");
     assert_eq!(
-        store.oidc_membership_renewal(&method).unwrap(),
+        store.oidc_membership_renewal(&method).await.unwrap(),
         Some(attempted)
     );
     assert_eq!(provider.refresh_count(), 0);
@@ -2039,7 +2060,7 @@ async fn graceful_shutdown_drains_a_submitted_renewal_and_its_audit() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
+    f.expires_in(&method, 3600).await;
     let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
     *f.state()
         .membership_renewals
@@ -2071,7 +2092,11 @@ async fn graceful_shutdown_drains_a_submitted_renewal_and_its_audit() {
     });
     let report = broker.stop().await;
     assert!(report.is_clean(), "{report:?}");
-    let row = store.oidc_membership_renewal(&method).unwrap().unwrap();
+    let row = store
+        .oidc_membership_renewal(&method)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(row.last_renewed_at.is_some());
     let renewed = read_audit_records(&audit_path)
         .into_iter()
@@ -2089,7 +2114,7 @@ async fn forced_shutdown_reports_a_renewal_that_may_be_unaudited() {
     let f = fixture_with(Duration::from_millis(500)).await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
+    f.expires_in(&method, 3600).await;
     let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
     *f.state()
         .membership_renewals
@@ -2119,7 +2144,11 @@ async fn forced_shutdown_reports_a_renewal_that_may_be_unaudited() {
         release.release();
     });
     broker.stop().await;
-    let row = store.oidc_membership_renewal(&method).unwrap().unwrap();
+    let row = store
+        .oidc_membership_renewal(&method)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         row.last_renewed_at.is_some(),
         "the submitted write committed"
@@ -2140,7 +2169,7 @@ async fn draining_logs_each_unfinished_renewal() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
+    f.expires_in(&method, 3600).await;
     let barrier = Arc::new(crate::state::McpBlockingBarrier::default());
     *f.state()
         .membership_renewals
@@ -2173,8 +2202,8 @@ async fn draining_logs_each_unfinished_renewal() {
     assert_eq!(logged[0]["loginMethodId"], method.as_str());
     assert_eq!(logged[0]["phase"], "committing");
     barrier.release();
-    eventually("the write commits", || {
-        f.renewal(&method).unwrap().last_renewed_at.is_some()
+    eventually("the write commits", async || {
+        f.renewal(&method).await.unwrap().last_renewed_at.is_some()
     })
     .await;
     f.state().membership_renewals.wait_idle().await;
@@ -2229,7 +2258,7 @@ async fn renewal_logs_and_audit_never_carry_tokens_or_microsoft_text() {
     ];
     for (request_id, script) in cases.drain(..) {
         f.clock.advance_seconds(3601);
-        f.expire(&method);
+        f.expire(&method).await;
         if let Some(script) = script {
             f.provider.push_refresh(script);
         }
@@ -2304,7 +2333,7 @@ async fn renewals_apply_membership_changes_microsoft_reports() {
     let method = f.person.method.clone();
     f.provider.set_refresh_groups(FakeGroupClaims::Empty);
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     assert_eq!(
         f.invoke("renewal-group-removed").await.status(),
         StatusCode::FORBIDDEN
@@ -2323,7 +2352,7 @@ async fn renewals_apply_membership_changes_microsoft_reports() {
     f.provider
         .set_refresh_groups(FakeGroupClaims::Complete(vec![GROUP_ID.to_string()]));
     f.clock.advance_seconds(61);
-    f.expire(&method);
+    f.expire(&method).await;
     assert_eq!(
         f.invoke("renewal-group-added").await.status(),
         StatusCode::OK
@@ -2335,7 +2364,7 @@ async fn renewals_apply_membership_changes_microsoft_reports() {
 
 impl Fixture {
     /// An administrator's Broker token.
-    fn admin_token(&self) -> String {
+    async fn admin_token(&self) -> String {
         self.store
             .create_principal(
                 agent_access_core::PrincipalWriteRequest {
@@ -2351,6 +2380,7 @@ impl Fixture {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
         self.store
             .issue_broker_token(
@@ -2364,6 +2394,7 @@ impl Fixture {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     }
@@ -2412,7 +2443,7 @@ impl Fixture {
 async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
     let f = fixture().await;
     let method = f.person.method.clone();
-    let admin = f.admin_token();
+    let admin = f.admin_token().await;
     // An administrator viewing an expired person does not renew them.
     let oidc = f.admin_oidc(&admin, "renewal-admin-expired").await;
     assert_eq!(oidc["provider"], "microsoft");
@@ -2421,12 +2452,13 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
     assert_eq!(f.provider.refresh_arrivals(), 0);
 
     // Current evidence, so that /v1/me itself does not renew.
-    f.expires_in(&method, 7 * 3600);
-    let valid_until = f.valid_until(&method);
-    let set = |assignments: &str| {
+    f.expires_in(&method, 7 * 3600).await;
+    let valid_until = f.valid_until(&method).await;
+    let set = async |assignments: &str| {
         f.sql(&format!(
             "UPDATE oidc_membership_renewals SET {assignments} WHERE login_method_id = '{method}'"
         ))
+        .await
     };
     let failure = "last_renewed_at = '2026-10-20T00:30:00Z', last_failure_code = 'unavailable',
         last_failure_at = '2026-10-20T01:00:00Z', next_attempt_after = '2026-10-20T02:00:00Z'";
@@ -2452,9 +2484,9 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
         ("identity_mismatch", ended("identity_mismatch")),
     ] {
         if !assignments.is_empty() {
-            set(&assignments);
+            set(&assignments).await;
         }
-        let expected = serde_json::to_value(f.renewal(&method).unwrap().status()).unwrap();
+        let expected = serde_json::to_value(f.renewal(&method).await.unwrap().status()).unwrap();
         assert_eq!(expected["state"], state);
         let me = f
             .get_json(
@@ -2495,7 +2527,8 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
         "DELETE FROM oidc_membership_renewals WHERE login_method_id = '{method}';
          DELETE FROM external_principal_groups WHERE login_method_id = '{method}';
          DELETE FROM oidc_membership_refresh_state WHERE login_method_id = '{method}';"
-    ));
+    ))
+    .await;
     let me = f
         .get_json("/v1/me", &f.person.agent_token, "renewal-me-none")
         .await;
@@ -2519,7 +2552,7 @@ async fn me_and_the_admin_listing_report_renewal_status_in_every_state() {
 async fn relinking_a_linked_method_reports_its_renewal_status() {
     let f = fixture().await;
     let method = f.person.method.clone();
-    let admin = f.admin_token();
+    let admin = f.admin_token().await;
     let link = |request_id: &str| {
         f.send(
             &f.app,
@@ -2552,9 +2585,9 @@ async fn relinking_a_linked_method_reports_its_renewal_status() {
         if let Some(assignments) = assignments {
             f.sql(&format!(
                 "UPDATE oidc_membership_renewals SET {assignments} WHERE login_method_id = '{method}'"
-            ));
+            )).await;
         }
-        let record = f.renewal(&method).unwrap();
+        let record = f.renewal(&method).await.unwrap();
         let expected = serde_json::to_value(record.status()).unwrap();
         assert_eq!(expected["state"], state);
         let response = link(&format!("renewal-relink-{state}")).await;
@@ -2571,7 +2604,7 @@ async fn relinking_a_linked_method_reports_its_renewal_status() {
             expected,
             "{state}"
         );
-        assert_eq!(f.renewal(&method).unwrap(), record, "{state}");
+        assert_eq!(f.renewal(&method).await.unwrap(), record, "{state}");
     }
     assert_eq!(f.provider.refresh_arrivals(), 0);
 }
@@ -2588,7 +2621,10 @@ async fn me_reports_the_window_of_a_renewal_it_waited_for() {
         .await;
     assert_eq!(f.provider.refresh_count(), 1);
     let membership = &me["microsoftMembership"];
-    assert_eq!(membership["validUntil"], f.valid_until(&method).as_str());
+    assert_eq!(
+        membership["validUntil"],
+        f.valid_until(&method).await.as_str()
+    );
     assert_ne!(membership["validUntil"], LONG_AGO);
     assert_eq!(membership["renewal"]["state"], "active");
     assert!(membership["renewal"]["lastRenewedAt"].is_string());
@@ -2610,12 +2646,12 @@ async fn renewal_waits_hold_per_principal_capacity() {
     claims.user_object_id = OTHER_USER_OBJECT_ID.to_string();
     claims.subject = "other-microsoft-subject".to_string();
     let other = f.sign_in_person(claims).await;
-    f.expires_in(&other.method, 7 * 3600);
+    f.expires_in(&other.method, 7 * 3600).await;
     // Sessions opened while the person's evidence is current.
-    f.expires_in(&f.person.method, 7 * 3600);
+    f.expires_in(&f.person.method, 7 * 3600).await;
     let session = f.mcp_session().await;
     f.clock.advance_seconds(61);
-    f.expire(&f.person.method);
+    f.expire(&f.person.method).await;
 
     let gate = gate();
     let first = while_redeeming(
@@ -2740,7 +2776,7 @@ async fn the_attempt_time_is_read_after_the_start_waits_for_its_locks() {
     let f = fixture().await;
     let method = f.person.method.clone();
     f.clock.advance_seconds(61);
-    f.expires_in(&method, 3600);
+    f.expires_in(&method, 3600).await;
     let state = f.state();
     let held = state.policy_mutation_lock.lock().await;
     assert_eq!(
@@ -2749,14 +2785,14 @@ async fn the_attempt_time_is_read_after_the_start_waits_for_its_locks() {
     );
     // The flight waits for the mutation lock while time passes.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(f.renewal(&method).unwrap().last_attempt_at, None);
+    assert_eq!(f.renewal(&method).await.unwrap().last_attempt_at, None);
     f.clock.advance_seconds(20);
     let started_at = chrono::DateTime::<chrono::Utc>::from_timestamp(f.clock.now_timestamp(), 0)
         .unwrap()
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     drop(held);
     state.membership_renewals.wait_idle().await;
-    let row = f.renewal(&method).unwrap();
+    let row = f.renewal(&method).await.unwrap();
     assert_eq!(row.last_attempt_at.as_deref(), Some(started_at.as_str()));
     assert_eq!(f.renewal_audit("renewal-start-blocked")["action"], RENEWED);
 }
@@ -2780,23 +2816,25 @@ async fn microsoft_directory_switch_resumes_renewal_from_the_stored_token() {
             },
             f.broker.runtime().execution_context_registry(),
         )
+        .await
         .unwrap();
-    f.expires_in(method, 3600);
+    f.expires_in(method, 3600).await;
     let state = f.state();
     state.directory_refresh.stop();
     for on in [true, false, true] {
         let mut config = f.config.clone();
         config.browser_auth.oidc.microsoft.directory_enabled = on;
         f.broker.reload_config(&config).await;
-        assert!(f.renewal(method).is_some());
+        assert!(f.renewal(method).await.is_some());
         if on {
-            f.expire(method);
+            f.expire(method).await;
             let before = f.provider.refresh_arrivals();
             let store = f.broker.runtime().managed_store().unwrap().clone();
             assert!(store.microsoft_directory_enabled());
             assert!(
                 store
                     .effective_membership_at(&f.person.principal, "2100-01-01T00:00:00Z")
+                    .await
                     .unwrap()
                     .policy_groups
                     .is_empty()

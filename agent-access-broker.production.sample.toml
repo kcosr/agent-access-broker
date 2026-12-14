@@ -126,12 +126,26 @@ allowed_values = ["default"]
 default_context = "default"
 
 [managed_store]
-type = "sqlite"
-path = "/var/lib/agent-access-broker/state/managed-store.sqlite3"
+type = "postgresql"
+# Replace the example UUID with the one returned by store init or store import-sqlite.
+deployment_id = "f1360199-2eaa-4b21-8918-3ce4748932af"
+configuration_revision = 1
+key_set_revision = 1
 require_registered_principal_for_invocation = true
-# For first startup or a reviewed upgrade, temporarily set true. After startup,
-# restore false. Config validation is offline; it does not create the database.
-auto_migrate = false
+
+[postgresql]
+host = "db.example.test"
+port = 5432
+database = "broker"
+user = "broker_service"
+tls = "verify"
+password_file = "/etc/agent-access-broker/secrets/database-password"
+
+# Optional on a protected backend path. Only dedicated serving proxies
+# may send the second readiness check with X-Broker-Route-Check: confirmed.
+# Strip any client-supplied marker and allowlist actual socket peers.
+# [deployment.route_check]
+# proxy_peers = ["192.0.2.8"]
 
 # Each key file below contains an independently generated, unpadded base64url
 # encoding of 32 random bytes. Keep files owner-only and back them up separately
@@ -208,8 +222,7 @@ mode = "disabled"
 authority = "managed"
 default_decision = "deny"
 
-# SQLite powers portal audit searches; keep its database separate from the
-# managed store. Select retention to match your operational requirements.
+# SQLite powers portal audit searches. Keep this file local to one process.
 [audit]
 type = "sqlite"
 path = "/var/lib/agent-access-broker/audit/audit.sqlite3"

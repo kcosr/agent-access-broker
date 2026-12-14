@@ -271,6 +271,9 @@ impl NotificationTransport for HttpTransport {
             // reqwest's error string can contain the entire signed URL.
             match error {
                 // Nothing reached the Workflow, so repeating the send is safe.
+                UpstreamError::Authorization(failure) => {
+                    failure.with_mutation_receipt(MutationReceipt::not_applied())
+                }
                 UpstreamError::NotSent { .. } | UpstreamError::NotAllowed => {
                     ProviderError::error(error.reason_code(), "Teams notification request was not sent")
                         .with_mutation_receipt(MutationReceipt::not_applied())

@@ -2,6 +2,7 @@
 //! messages. TLS is end-to-end. A separate connection checks actual effects.
 use super::{Class, Database, Driver, Outcome, committed, deadline, fixture, insert};
 use crate::postgresql::config::PostgresqlConfig;
+use crate::postgresql::{ownership::OwnershipError, test_support::ManagedFixture};
 use std::{
     future::pending,
     net::Ipv4Addr,
@@ -167,6 +168,96 @@ async fn unlocked(driver: &Driver) -> bool {
         .get(0);
     tx.rollback().await.unwrap();
     ok
+}
+
+#[tokio::test]
+async fn dispatch_reaches_rollback_before_any_reply_and_cancellation_discards_the_socket() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let observer = store.pg_client().await;
+    let route = Relay::for_config(&fixture.config()).await;
+    let tx = route.driver.begin(Class::Read).await.unwrap();
+    let pid: i32 = tx
+        .query_typed_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    tx.commit().await.unwrap();
+    route.cut(REPLIES);
+    let permit = store.term().admit().unwrap();
+    let request = tokio::spawn({
+        let permit = permit.clone();
+        let driver = route.driver.clone();
+        async move { permit.authorize_dispatch(&driver).await }
+    });
+    route.observed().await;
+    // The TLS relay is dropping every response, including BEGIN. PostgreSQL
+    // must already have received the final command in that same flight.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let finished: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1
+                    AND state='idle' AND xact_start IS NULL AND query='ROLLBACK')",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if finished {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the read required an earlier response");
+    assert!(!request.is_finished());
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(route.driver.pools.size(Class::Read), 0);
+    permit.authorize_dispatch(&route.driver).await.unwrap();
+    assert_eq!(route.driver.pools.size(Class::Read), 1);
+}
+
+#[tokio::test]
+async fn broken_dispatch_connection_rejects_the_send_without_revoking_a_valid_term() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let route = Relay::for_config(&fixture.config()).await;
+    let permit = store.term().admit().unwrap();
+    let epoch = route.driver.pool_epoch();
+    route.cut(DAMAGED_TLS);
+    let Err(OwnershipError::Driver(error)) = permit.authorize_dispatch(&route.driver).await else {
+        panic!("expected the failed TLS channel to reject this send");
+    };
+    route.observed().await;
+    assert_eq!(error.outcome(), Outcome::Unavailable);
+    assert_ne!(route.driver.pool_epoch(), epoch);
+    assert_eq!(route.driver.pools.size(Class::Read), 0);
+    assert!(permit.can_dispatch());
+    permit.authorize_dispatch(&route.driver).await.unwrap();
+}
+
+#[tokio::test]
+async fn locally_closed_admission_wins_over_a_successful_dispatch_read() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let route = Relay::for_config(&fixture.config()).await;
+    let permit = store.term().admit().unwrap();
+    route.cut(REQUESTS);
+    let request = tokio::spawn({
+        let driver = route.driver.clone();
+        async move { permit.authorize_dispatch(&driver).await }
+    });
+    route.observed().await;
+    store.term().reconfirm();
+    route.pause.direction.store(0, SeqCst);
+    route.pause.resume.notify_one();
+    assert!(matches!(
+        request.await.unwrap(),
+        Err(OwnershipError::Closed)
+    ));
 }
 
 #[tokio::test]

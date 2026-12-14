@@ -159,22 +159,65 @@ impl<'a> ClientTransportSpec<'a> {
     }
 }
 
+/// Host ownership for an HTTP request. Each physical send, including a
+/// redirect or retry, needs a new transfer. The host releases any database
+/// locks before returning it.
+#[async_trait::async_trait]
+pub trait TransferAuthority: Send + Sync {
+    /// Refusal happens before dispatch and must retain the host failure.
+    async fn start(&self) -> Result<Arc<dyn OutboundTransfer>, ProviderError>;
+}
+
+/// A single outbound effect, held until the response body ends or is dropped.
+#[async_trait::async_trait]
+pub trait OutboundTransfer: Send + Sync {
+    /// Recheck local admission after the last await, just before sending.
+    fn check_dispatch(&self) -> Result<(), ProviderError>;
+
+    /// Check each frame, even when a pause resumes before a timer has fired.
+    fn can_continue(&self) -> bool;
+
+    /// Wakes blocked headers, uploads and response readers on loss of authority.
+    /// A bounded response needed to settle an outstanding grant may finish.
+    async fn interrupted(&self);
+}
+
 /// A configured client and the sanitized route its traffic takes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransportClient {
-    client: reqwest::Client,
-    route: EgressRoute,
+    pub(crate) client: reqwest::Client,
+    pub(crate) route: EgressRoute,
+    pub(crate) authority: Option<Arc<dyn TransferAuthority>>,
+}
+
+impl fmt::Debug for TransportClient {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("TransportClient")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TransportClient {
     /// A client the factory configured, with the route its traffic takes.
     pub fn new(client: reqwest::Client, route: EgressRoute) -> Self {
-        Self { client, route }
+        Self {
+            client,
+            route,
+            authority: None,
+        }
     }
 
-    /// The client and its route, for the SDK's upstream client wrapper.
-    pub fn into_parts(self) -> (reqwest::Client, EgressRoute) {
-        (self.client, self.route)
+    /// Bind this client to a host that requires per-send admission.
+    pub fn with_authority(mut self, authority: Arc<dyn TransferAuthority>) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    /// The route used for audit. A factory that records the route must
+    /// forward the original client including its authority.
+    pub fn route(&self) -> &EgressRoute {
+        &self.route
     }
 }
 
@@ -520,6 +563,9 @@ pub enum HostPort {
     /// [`DelegatedLease`]: acquiring, revalidating,
     /// rejecting and recovering a delegated credential.
     DelegatedLease,
+    /// Host ownership checks at the boundary of an outbound request or
+    /// command. Only the host can classify a failure on this port.
+    ManagedTransfer,
     /// The admitted operation the host hands a provider: its authority
     /// accessors and its provider state. A provider that asks for an
     /// authority its action was not admitted with
@@ -543,10 +589,20 @@ impl HostPort {
                         | ReasonCode::UpstreamRateLimited
                         | ReasonCode::ConcurrencyLimited
                         | ReasonCode::ManagedStoreUnavailable
+                        | ReasonCode::ManagedStoreOutcomeUnknown
                         | ReasonCode::OperationFailed
                 ) | (
                     Decision::Deny,
                     ReasonCode::VersionConflict | ReasonCode::CredentialInvalid
+                )
+            ),
+            Self::ManagedTransfer => matches!(
+                (decision, reason),
+                (
+                    Decision::Error,
+                    ReasonCode::ManagedStoreUnavailable
+                        | ReasonCode::ManagedStoreOutcomeUnknown
+                        | ReasonCode::OperationFailed
                 )
             ),
             Self::AdmittedOperation => matches!(

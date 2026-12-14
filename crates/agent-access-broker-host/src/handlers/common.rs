@@ -456,19 +456,10 @@ pub(crate) async fn resolve_identity_pending_pinned(
     ),
     agent_access_core::IdentityFailure,
 > {
-    // Keep identity resolution in the request's span for log correlation.
-    let span = tracing::Span::current();
-    let resolver = snapshot.clone();
-    let credential = headers.clone();
-    let (admission, admitted) = tokio::task::spawn_blocking(move || {
-        span.in_scope(|| {
-            resolver
-                .runtime
-                .resolve_identity_with_admission(&credential)
-        })
-    })
-    .await
-    .unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable))?;
+    let (admission, admitted) = snapshot
+        .runtime
+        .resolve_identity_with_admission(&headers)
+        .await?;
     let reloadable = state.reloadable.clone();
     let pin = admitted.proof.map(|proof| crate::mcp::IdentityPin {
         caller_security_epoch: admission
@@ -540,12 +531,7 @@ pub(crate) async fn resolve_identity_without_renewal(
     snapshot: Arc<RuntimeSnapshot>,
     headers: HeaderMap,
 ) -> Result<agent_access_core::IdentityContext, agent_access_core::IdentityFailure> {
-    let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
-        span.in_scope(|| snapshot.runtime.resolve_identity(&headers))
-    })
-    .await
-    .unwrap_or(Err(agent_access_core::IdentityFailure::Unavailable))
+    snapshot.runtime.resolve_identity(&headers).await
 }
 
 pub(crate) fn request_id_from_headers(

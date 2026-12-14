@@ -119,10 +119,16 @@ CREATE TRIGGER pending_microsoft_enrollment_update
 
 CREATE FUNCTION main.require_no_enrollment() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    subject_id text;
 BEGIN
+    IF TG_TABLE_NAME = 'principals' AND TG_OP = 'UPDATE' THEN
+        subject_id := OLD.principal_id;
+    ELSE
+        subject_id := NEW.principal_id;
+    END IF;
     IF EXISTS (SELECT FROM main.pending_microsoft_enrollments
-               WHERE principal_id = CASE WHEN TG_TABLE_NAME = 'principals' THEN OLD.principal_id
-                                         ELSE NEW.principal_id END) THEN
+               WHERE principal_id = subject_id) THEN
         RAISE EXCEPTION 'pending enrollment requires an unbound human principal'
             USING ERRCODE = '23514', CONSTRAINT = TG_NAME;
     END IF;

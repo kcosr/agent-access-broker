@@ -1,9 +1,8 @@
 //! HTTP MCP sessions bind the admitted human, gate, mapping, and caller epoch.
 use super::*;
 use agent_access_core::{
-    BrokerTokensConfig, CredentialKeyRing, ManagedStore, ManagedStoreConfig, PrincipalRole,
-    TrustedCallerConfig, TrustedCallerContextMode, TrustedCallerCredentialTransport,
-    UsernameBindingUpdate,
+    BrokerTokensConfig, CredentialKeyRing, ManagedStore, PrincipalRole, TrustedCallerConfig,
+    TrustedCallerContextMode, TrustedCallerCredentialTransport, UsernameBindingUpdate,
 };
 use agent_access_provider::{ScopeRequest, ScopeResolution};
 use axum::http::HeaderMap;
@@ -88,6 +87,31 @@ async fn fixture_with(
     customize: impl FnOnce(IsolatedBroker) -> IsolatedBroker,
 ) -> (Fixture, ManagedStore, Arc<UserProvider>) {
     let provider = UserProvider::new();
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    let store = database.store();
+    for principal in ["alice", "bob"] {
+        store
+            .create_principal(
+                PrincipalWriteRequest {
+                    agent_token_issuance: Default::default(),
+                    principal_id: principal.into(),
+                    kind: "user".into(),
+                    role: PrincipalRole::User,
+                    self_service_enabled: None,
+                    display_name: None,
+                    email: None,
+                    external_subject: None,
+                    created_by: "fixture".into(),
+                },
+                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .create_username_binding(principal, "linux", principal, false, "fixture")
+            .await
+            .unwrap();
+    }
     let fixture = Fixture::start(
         |config| {
             let directory = PathBuf::from(&config.limits.upload_spool_dir);
@@ -100,12 +124,7 @@ async fn fixture_with(
                 scheme: "Bearer".into(),
                 principals: vec![],
             }];
-            config.managed_store = Some(ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: directory.join("managed.sqlite").display().to_string(),
-                auto_migrate: true,
-                require_registered_principal_for_invocation: true,
-            });
+            database.configure(config, true);
             config.broker_tokens = Some(BrokerTokensConfig {
                 hash_key_ref: format!(
                     "file:{}",
@@ -149,31 +168,6 @@ async fn fixture_with(
             config.mcp.max_sessions = max_sessions;
             config.mcp.max_sessions_per_principal = max_sessions;
             config.policy.grants[0].subjects = vec!["user:alice".into(), "user:bob".into()];
-            let mut bootstrap = config.clone();
-            bootstrap.policy.grants.clear();
-            let runtime = BrokerRuntime::new(bootstrap).unwrap();
-            let store = runtime.managed_store().unwrap();
-            for principal in ["alice", "bob"] {
-                store
-                    .create_principal(
-                        PrincipalWriteRequest {
-                            agent_token_issuance: Default::default(),
-                            principal_id: principal.into(),
-                            kind: "user".into(),
-                            role: PrincipalRole::User,
-                            self_service_enabled: None,
-                            display_name: None,
-                            email: None,
-                            external_subject: None,
-                            created_by: "fixture".into(),
-                        },
-                        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-                    )
-                    .unwrap();
-                store
-                    .create_username_binding(principal, "linux", principal, false, "fixture")
-                    .unwrap();
-            }
         },
         {
             let provider = provider.clone();
@@ -181,13 +175,18 @@ async fn fixture_with(
         },
     )
     .await;
-    let store = fixture
-        .state
-        .current()
-        .runtime
-        .managed_store()
-        .unwrap()
-        .clone();
+    // The fixture inserts both principals before the Broker loads its
+    // encryption keys. Populate their encrypted token rows once the
+    // runtime can supply the same ring used by the fingerprint path.
+    let snapshot = fixture.state.current();
+    let store = snapshot.runtime.managed_store().unwrap().clone();
+    let ring = snapshot.runtime.credential_key_ring().unwrap();
+    for principal in ["alice", "bob"] {
+        store
+            .set_identity_token(principal, &uuid::Uuid::new_v4().to_string(), ring)
+            .await
+            .unwrap();
+    }
     (fixture, store, provider)
 }
 
@@ -264,6 +263,7 @@ async fn trusted_caller_mcp_uses_application_defaults_only_for_a_relayed_applica
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     publish_reload(&fixture, |config| {
         config.management.enabled = true;
@@ -284,8 +284,8 @@ async fn trusted_caller_mcp_uses_application_defaults_only_for_a_relayed_applica
     .await;
 
     let snapshot = fixture.state.current();
-    let connected = application::connect(&snapshot.runtime, "alice");
-    let key = application::mint(&snapshot.runtime, &connected, true);
+    let connected = application::connect(&snapshot.runtime, "alice").await;
+    let key = application::mint(&snapshot.runtime, &connected, true).await;
     let key_fingerprint = application::fingerprint(&key.issued.key);
     let ring = CredentialKeyRing::load(
         snapshot
@@ -296,7 +296,7 @@ async fn trusted_caller_mcp_uses_application_defaults_only_for_a_relayed_applica
             .unwrap(),
     )
     .unwrap();
-    let identity = store.reveal_identity_token("alice", &ring).unwrap();
+    let identity = store.reveal_identity_token("alice", &ring).await.unwrap();
     let identity_fingerprint = application::fingerprint(&identity);
     let relayed = |token: Option<&str>,
                    assertion: Option<(&str, &str)>,
@@ -403,31 +403,37 @@ async fn trusted_caller_mcp_uses_application_defaults_only_for_a_relayed_applica
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
-fn gate_aba(store: &ManagedStore) {
-    let gate = store.identity_access("alice").unwrap();
+async fn gate_aba(store: &ManagedStore) {
+    let gate = store.identity_access("alice").await.unwrap();
     let paused = store
         .set_identity_access_paused("alice", true, gate.version, "fixture")
+        .await
         .unwrap();
     store
         .set_identity_access_paused("alice", false, paused.version, "fixture")
+        .await
         .unwrap();
 }
-fn mapping_aba(store: &ManagedStore) {
+async fn mapping_aba(store: &ManagedStore) {
     let binding = store
         .list_username_bindings("alice")
+        .await
         .unwrap()
         .pop()
         .unwrap();
     store
         .delete_username_binding("alice", &binding.binding_id, binding.version)
+        .await
         .unwrap();
     store
         .create_username_binding("alice", "linux", "alice", false, "fixture")
+        .await
         .unwrap();
 }
-fn binding_enabled_aba(store: &ManagedStore) {
+async fn binding_enabled_aba(store: &ManagedStore) {
     let binding = store
         .list_username_bindings("alice")
+        .await
         .unwrap()
         .pop()
         .unwrap();
@@ -442,6 +448,7 @@ fn binding_enabled_aba(store: &ManagedStore) {
             binding.version,
             "fixture",
         )
+        .await
         .unwrap();
     store
         .update_username_binding(
@@ -454,6 +461,7 @@ fn binding_enabled_aba(store: &ManagedStore) {
             disabled.version,
             "fixture",
         )
+        .await
         .unwrap();
 }
 /// Reloads the fixture's configuration, changed by `change`; the user
@@ -592,7 +600,7 @@ async fn trusted_user_content_preferences_preserve_valid_admission_and_audited_q
 #[tokio::test]
 async fn trusted_user_read_and_write_dispatch_as_mapped_human_for_both_transports() {
     let (fixture, store, provider) = fixture(8).await;
-    store.remove_identity_token("alice").unwrap();
+    store.remove_identity_token("alice").await.unwrap();
     for relayed in [false, true] {
         let session = initialize(&fixture, relayed).await;
         for (id, write) in [(10, false), (11, true)] {
@@ -648,12 +656,12 @@ async fn trusted_user_read_and_write_dispatch_as_mapped_human_for_both_transport
 async fn trusted_user_old_sessions_never_revive_after_gate_and_mapping_aba_at_capacity() {
     let (fixture, store, _) = fixture(1).await;
     let mut session = initialize(&fixture, false).await;
-    for change in [
-        gate_aba as fn(&ManagedStore),
-        mapping_aba,
-        binding_enabled_aba,
-    ] {
-        change(&store);
+    for change in 0..3 {
+        match change {
+            0 => gate_aba(&store).await,
+            1 => mapping_aba(&store).await,
+            _ => binding_enabled_aba(&store).await,
+        }
         let stale = fixture
             .send(user_request(
                 false,
@@ -689,14 +697,17 @@ async fn trusted_user_body_intake_cannot_rebind_to_replacement_human() {
         .unwrap();
     let binding = store
         .list_username_bindings("alice")
+        .await
         .unwrap()
         .pop()
         .unwrap();
     store
         .delete_username_binding("alice", &binding.binding_id, binding.version)
+        .await
         .unwrap();
     store
         .create_username_binding("bob", "linux", "alice", false, "fixture")
+        .await
         .unwrap();
     release_tx.send(()).unwrap();
     assert_assertion_denied(pending.await.unwrap()).await;
@@ -733,8 +744,8 @@ async fn trusted_user_final_admission_rechecks_gate_mapping_and_caller_aba() {
             .await
             .unwrap();
         match mutation {
-            0 => gate_aba(&store),
-            1 => mapping_aba(&store),
+            0 => gate_aba(&store).await,
+            1 => mapping_aba(&store).await,
             _ => {
                 reload(&fixture, |config| {
                     config
@@ -779,7 +790,7 @@ async fn trusted_user_session_reaping_does_not_cancel_already_admitted_write() {
         .unwrap()
         .unwrap()
         .forget();
-    gate_aba(&store);
+    gate_aba(&store).await;
     let stale_cancel = fixture
         .send(user_request(
             false,
@@ -872,21 +883,19 @@ async fn trusted_user_unavailable_cleanup_retains_unconfirmed_sessions() {
 
     let (fixture, _, _) = fixture(1).await;
     let session = initialize(&fixture, false).await;
-    let path = fixture
+    let connection = fixture
         .state
         .current()
         .runtime
-        .config()
-        .managed_store
-        .as_ref()
+        .managed_store()
         .unwrap()
-        .path
-        .clone();
-    let connection = rusqlite::Connection::open(path).unwrap();
+        .pg_client()
+        .await;
     connection
-        .execute_batch(
+        .batch_execute(
             "ALTER TABLE principal_identity_access RENAME TO unavailable_identity_access",
         )
+        .await
         .unwrap();
     // Discard any stored completion: that pass may have read the table first.
     let _ = fixture
@@ -912,9 +921,10 @@ async fn trusted_user_unavailable_cleanup_retains_unconfirmed_sessions() {
         .unwrap();
     }
     connection
-        .execute_batch(
+        .batch_execute(
             "ALTER TABLE unavailable_identity_access RENAME TO principal_identity_access",
         )
+        .await
         .unwrap();
     let response = fixture
         .send(user_request(
@@ -948,7 +958,7 @@ async fn mcp_ordinary_and_fingerprint_reject_declared_and_actual_trailers() {
             .unwrap(),
     )
     .unwrap();
-    let token = store.reveal_identity_token("alice", &ring).unwrap();
+    let token = store.reveal_identity_token("alice", &ring).await.unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(token.as_bytes()));
     for fixture in [&ordinary, &managed] {
         for declared in [true, false] {
@@ -1014,7 +1024,7 @@ async fn trusted_user_discovery_queue_rechecks_the_original_mapping() {
         tokio::time::timeout(Duration::from_secs(5), barrier.reached.notified())
             .await
             .unwrap();
-        mapping_aba(&store);
+        mapping_aba(&store).await;
         barrier.release.add_permits(1);
         assert_assertion_denied(pending.await.unwrap()).await;
         assert_eq!(provider.executions.load(Ordering::SeqCst), 0);
@@ -1036,7 +1046,7 @@ async fn trusted_user_inventory_changes_preserve_username_sessions_and_expire_fi
             .unwrap(),
     )
     .unwrap();
-    let token = store.reveal_identity_token("alice", &ring).unwrap();
+    let token = store.reveal_identity_token("alice", &ring).await.unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(token.as_bytes()));
     let fingerprint_request = |session: Option<&str>, body| {
         let mut request = request(Method::POST, None, session, Some(body));
@@ -1066,8 +1076,11 @@ async fn trusted_user_inventory_changes_preserve_username_sessions_and_expire_fi
             .status(),
         StatusCode::ACCEPTED
     );
-    store.remove_identity_token("alice").unwrap();
-    store.set_identity_token("alice", &token, &ring).unwrap();
+    store.remove_identity_token("alice").await.unwrap();
+    store
+        .set_identity_token("alice", &token, &ring)
+        .await
+        .unwrap();
     let ping = json!({"jsonrpc":"2.0","id":70,"method":"ping"});
     assert_eq!(
         fixture
@@ -1144,6 +1157,7 @@ async fn trusted_user_aliases_share_principal_capacity_without_sharing_session_o
     let (fixture, store, _) = fixture(1).await;
     store
         .create_username_binding("alice", "linux", "alias", false, "fixture")
+        .await
         .unwrap();
     let session = initialize(&fixture, false).await;
     let mut alias_init = user_request(false, None, init());
@@ -1174,14 +1188,17 @@ async fn trusted_user_remapped_human_reclaims_stale_global_capacity_immediately(
     let _old_session = initialize(&fixture, false).await;
     let binding = store
         .list_username_bindings("alice")
+        .await
         .unwrap()
         .pop()
         .unwrap();
     store
         .delete_username_binding("alice", &binding.binding_id, binding.version)
+        .await
         .unwrap();
     store
         .create_username_binding("bob", "linux", "alice", false, "fixture")
+        .await
         .unwrap();
     // The stale Alice session occupied the only global slot. Bob must not wait
     // for background expiry merely because the old binding names another human.
@@ -1591,7 +1608,7 @@ async fn output_schema_selection_applies_alike_under_username_and_fingerprint_ad
             .unwrap(),
     )
     .unwrap();
-    let token = store.reveal_identity_token("alice", &ring).unwrap();
+    let token = store.reveal_identity_token("alice", &ring).await.unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(token.as_bytes()));
     // Direct username, relayed username and relayed fingerprint admission.
     let admitted = |admission: usize, uri: &str, session: Option<&str>, message: Value| {

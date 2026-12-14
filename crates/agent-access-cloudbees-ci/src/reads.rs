@@ -414,8 +414,12 @@ impl CloudbeesCiProvider {
                 action,
             )
             .await
-            .map_err(|error| {
-                ProviderError::error(error.reason_code(), "CloudBees CI download request failed")
+            .map_err(|error| match error {
+                agent_access_provider::UpstreamError::Authorization(failure) => *failure,
+                other => ProviderError::error(
+                    other.reason_code(),
+                    "CloudBees CI download request failed",
+                ),
             })?;
         complete_upstream_trace(&mut response, None);
         match response.status() {

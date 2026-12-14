@@ -112,6 +112,7 @@ impl Permit {
         Ok(Deposit {
             identity: self.identity,
             capability: self.capability,
+            retry_until: self.retry_until,
             envelope,
         })
     }
@@ -119,6 +120,9 @@ impl Permit {
 
 impl Locked<'_> {
     pub(crate) fn successor(&self, ring: &CredentialKeyRing) -> Result<Option<Successor>, Error> {
+        if !self.receipt_valid {
+            return Err(Error::Invalid);
+        }
         self.envelope
             .as_ref()
             .map(|sealed| self.identity.decrypt(ring, sealed))

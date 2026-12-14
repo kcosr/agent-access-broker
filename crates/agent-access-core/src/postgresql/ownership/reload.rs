@@ -5,8 +5,8 @@
 use std::{future::Future, sync::Arc};
 
 use super::{
-    DeploymentApproval, LocalDeployment, OwnershipError, Permit, Result, Term, Transaction,
-    approval, check, schema,
+    DeploymentApproval, LocalDeployment, OwnershipError, Permit, Result, Term, Transaction, check,
+    schema,
 };
 use crate::postgresql::{
     deployment::ReleaseApproval,
@@ -40,16 +40,52 @@ impl Drop for Change {
 }
 
 impl Term {
+    /// Reject a stale proposal before recording the candidate authorization
+    /// in the local audit. The actual write repeats these checks after the
+    /// audit, under a new guard. No guard crosses local I/O.
+    pub async fn validate_reload(
+        self: &Arc<Self>,
+        driver: &Driver,
+        target: &LocalDeployment,
+    ) -> Result<()> {
+        let permit = self.admit()?;
+        let tx = driver.begin(Class::Control).await?;
+        schema::check_ledger(&tx).await?;
+        let local = self.local();
+        let approved = permit.checked_approval(&tx, false).await?;
+        if local.as_ref() != target {
+            approved.reload_target(&local, target, true)?;
+        }
+        tx.commit().await?;
+        if !permit.can_dispatch() {
+            return Err(OwnershipError::Closed);
+        }
+        Ok(())
+    }
+
+    /// Settle an interrupted approval before choosing which files to stage.
+    /// This is a readback only. Normal admission, claim and reconciliation
+    /// are still mandatory before a candidate can serve.
+    pub async fn reload_was_approved(driver: &Driver, target: &LocalDeployment) -> Result<bool> {
+        let tx = driver.begin(Class::Control).await?;
+        schema::check_ledger(&tx).await?;
+        let current = DeploymentApproval::read(&tx).await?;
+        tx.commit().await?;
+        Ok(current.admits(target))
+    }
+
     /// Run only after authorized reload and restart-only checks. The host
     /// must retain this future through a definitive result independently of
     /// the client. No database guard spans reconciliation or publication.
+    /// A returned permit belongs to the published generation's background
+    /// work only. The request's old permission remains permanently invalid.
     pub async fn apply_reload<T, E>(
         self: &Arc<Self>,
         driver: &Driver,
         target: Arc<LocalDeployment>,
         reconcile: impl Future<Output = std::result::Result<T, E>>,
         publish: impl FnOnce(T) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), ReloadError<E>> {
+    ) -> std::result::Result<Option<Permit>, ReloadError<E>> {
         let mut change = Change {
             permit: self
                 .begin_reload(target.clone())
@@ -57,7 +93,7 @@ impl Term {
             resume: true,
         };
         let (tx, current, pending) = self
-            .prepare(driver, &target)
+            .prepare(driver, &target, &change.permit)
             .await
             .map_err(ReloadError::Refused)?;
         change.resume = false;
@@ -86,20 +122,26 @@ impl Term {
         if !self.end_reload(permit.generation(), true) {
             return Err(ReloadError::Pending(OwnershipError::Closed));
         }
-        Ok(())
+        Ok(self.after_reload(permit.generation()))
     }
 
     async fn prepare(
         &self,
         driver: &Driver,
         target: &LocalDeployment,
+        permit: &Permit,
     ) -> Result<(Transaction, DeploymentApproval, DeploymentApproval)> {
         let tx = driver.begin(Class::Control).await?;
         schema::check_ledger(&tx).await?;
-        check(&tx, self.id()).await?;
         let local = self.local();
-        let current = approval(&tx, &local, false).await?;
-        let pending = current.reload(&tx, self.id(), &local, target, true).await?;
+        let current = permit.checked_approval(&tx, false).await?;
+        let pending = if local.as_ref() == target {
+            // Local-only changes (for example a listener identity refresh)
+            // keep the previously approved deployment revision.
+            current.clone()
+        } else {
+            current.reload(&tx, self.id(), &local, target, true).await?
+        };
         Ok((tx, current, pending))
     }
 
@@ -107,9 +149,8 @@ impl Term {
     pub(super) async fn complete_pending(&self, driver: &Driver, permit: &Permit) -> Result<()> {
         let tx = driver.begin(Class::Control).await?;
         schema::check_ledger(&tx).await?;
-        check(&tx, self.id()).await?;
         let local = self.local();
-        let current = approval(&tx, &local, true).await?;
+        let current = permit.checked_approval(&tx, true).await?;
         if !current.pending {
             tx.commit().await?;
             return Ok(());
@@ -158,7 +199,14 @@ async fn commit_approval(
         Err(error) if error.outcome() == Outcome::Unknown => {
             let tx = driver.begin(Class::Control).await?;
             schema::check_ledger(&tx).await?;
-            check(&tx, permit.term().id()).await?;
+            if let Err(error) = check(&tx, permit.term().id()).await {
+                if matches!(error, OwnershipError::Replaced) {
+                    // The exclusive guard orders this readback against all
+                    // renewals. A later clock regression must not revive it.
+                    permit.term().retire();
+                }
+                return Err(error);
+            }
             let actual = DeploymentApproval::read(&tx).await?;
             tx.commit().await?;
             if &actual == target {

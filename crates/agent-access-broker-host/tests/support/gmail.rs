@@ -5,13 +5,14 @@
 //! serves the Gmail provider against that server through the fixture control.
 //! Requests reach the broker over its loopback listener. Each includer names
 //! its test support types through its own module.
+mod postgresql;
 use super::{
     AssemblyIdentity, BrokerComposition, FixtureDir, IsolatedBroker, ProviderFixture, RunningBroker,
 };
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    LocalPasswordHasher, LocalPasswordWriteRequest, ManagedStore, ManagedStoreConfig,
-    ManagedStoreOpenMode, PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
+    LocalPasswordHasher, LocalPasswordWriteRequest, PrincipalAccessPatchRequest, PrincipalRole,
+    PrincipalWriteRequest, postgresql::test_support::ManagedFixture,
 };
 use agent_access_provider::REQUEST_ID_HEADER;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -55,7 +56,7 @@ fn toml_string(value: impl Display) -> String {
 /// development Google registration and alice's per-user Gmail grant for every
 /// action, under TOML policy. The broker's public origin, redirect URI and
 /// HTTP MCP URL name `127.0.0.1` without a port; requests send that host.
-fn gmail_document(directory: &FixtureDir) -> String {
+fn gmail_document(directory: &FixtureDir, database: &ManagedFixture) -> String {
     let secret_ref =
         |name: &str| toml_string(format_args!("file:{}", directory.join(name).display()));
     let actions: Vec<_> = agent_access_gmail::descriptor()
@@ -78,11 +79,7 @@ type = "broker_tokens"
 header = "Authorization"
 scheme = "Bearer"
 
-[managed_store]
-type = "sqlite"
-path = {store}
-require_registered_principal_for_invocation = false
-auto_migrate = true
+{store}
 
 [management]
 enabled = true
@@ -157,7 +154,7 @@ public_url = "http://127.0.0.1/mcp"
 [limits]
 upload_spool_dir = {spool}
 "#,
-        store = toml_string(directory.join("store.sqlite").display()),
+        store = postgresql::document(database),
         hash_key = secret_ref("hash-key"),
         encryption_key = toml_string(directory.join("encryption-key").display()),
         csrf_key = secret_ref("csrf-key"),
@@ -194,18 +191,8 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
     secret("encryption-key", URL_SAFE_NO_PAD.encode([24_u8; 32]));
     secret("client-secret", "stub-client-secret".into());
 
-    // Seed the managed store before the broker opens and locks it.
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let database = ManagedFixture::new().await;
+    let store = database.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -221,6 +208,7 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -233,6 +221,7 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_principal(
@@ -249,6 +238,7 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .enable_local_password(
@@ -261,6 +251,7 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
                 actor: "test".into(),
             },
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: hash_key,
@@ -279,12 +270,14 @@ pub(crate) async fn gmail_fixture() -> GmailFixture {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     drop(store);
 
     let broker = application
-        .config_document(gmail_document(&directory))
+        .config_document(gmail_document(&directory, &database))
+        .with_managed_fixture(database.handle())
         .provider_fixture(
             "gmail",
             ProviderFixture::instance(agent_access_gmail::test_support::provider(&server.uri())),

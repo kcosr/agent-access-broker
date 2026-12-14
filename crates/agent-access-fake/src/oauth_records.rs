@@ -294,8 +294,11 @@ impl OAuthRecordsProvider {
                     .with_authorization(&authorization),
             )
             .await
-            .map_err(|error| {
-                ProviderError::error(error.reason_code(), "OAuth records upstream unavailable")
+            .map_err(|error| match error {
+                agent_access_provider::UpstreamError::Authorization(failure) => *failure,
+                other => {
+                    ProviderError::error(other.reason_code(), "OAuth records upstream unavailable")
+                }
             })
     }
 

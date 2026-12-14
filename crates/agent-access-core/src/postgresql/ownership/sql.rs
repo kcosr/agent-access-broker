@@ -111,13 +111,22 @@ fn lifetime(row: Row) -> Result<Duration> {
     ))
 }
 
-/// Offline bootstrap/import owns its own ledger and approval checks. Never
-/// commit, release the guard or turn a pre-commit result into a local Term here.
+#[cfg(test)]
 pub(crate) async fn claim(
     tx: &Transaction,
     holder_id: Uuid,
     node_id: &str,
 ) -> Result<Option<TermId>> {
+    Ok(claim_for(tx, holder_id, node_id).await?.map(|(id, _)| id))
+}
+
+/// Offline bootstrap/import owns its own ledger and approval checks. Never
+/// commit, release the guard or turn a pre-commit result into a local Term here.
+pub(crate) async fn claim_for(
+    tx: &Transaction,
+    holder_id: Uuid,
+    node_id: &str,
+) -> Result<Option<(TermId, Duration)>> {
     exclusive(tx)?;
     let observed = observe(tx, holder_id).await?;
     if !observed.available {
@@ -126,7 +135,7 @@ pub(crate) async fn claim(
     let proposed = observed.proposed(holder_id)?;
     Ok(acquire(tx, proposed, node_id, &observed)
         .await?
-        .map(|_| proposed))
+        .map(|remaining| (proposed, remaining)))
 }
 
 pub(super) async fn acquire(
@@ -187,9 +196,9 @@ pub(super) async fn lock_slot(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn renew(tx: &Transaction, id: TermId) -> Result<()> {
+pub(crate) async fn renew(tx: &Transaction, id: TermId) -> Result<Duration> {
     lock_slot(tx).await?;
-    extend_locked(tx, id).await.map(|_| ())
+    extend_locked(tx, id).await
 }
 
 /// Caller must have acquired lock_slot and checked eligibility in this

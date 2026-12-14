@@ -641,11 +641,19 @@ async fn bearer_store_outage_after_rate_wait_keeps_the_charge_without_reading_th
 
     // Fail Alice's token recheck, leaving the admin token usable to wake
     // the queue without having to wait for the rate window to expire.
-    let conn = rusqlite::Connection::open(&fixture.store_path).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER fail_alice_lookup BEFORE UPDATE OF last_used_at ON broker_tokens
-         WHEN OLD.principal_id = 'alice' BEGIN SELECT RAISE(ABORT, 'private-alice-lookup'); END;",
+    let conn = fixture.database.store().pg_client().await;
+    conn.batch_execute(
+        "CREATE FUNCTION main.fail_alice_lookup() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF OLD.principal_id = 'alice' THEN
+                RAISE EXCEPTION 'private-alice-lookup' USING ERRCODE = '58000';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_alice_lookup BEFORE UPDATE OF last_used_at ON main.broker_tokens
+         FOR EACH ROW EXECUTE FUNCTION main.fail_alice_lookup();",
     )
+    .await
     .unwrap();
     let changed = authed_json_request(
         fixture.app.clone(),
@@ -686,7 +694,7 @@ async fn bearer_store_outage_after_rate_wait_keeps_the_charge_without_reading_th
     assert!(record.get("identitySource").is_none());
     assert!(!record.to_string().contains("private-alice-lookup"));
 
-    conn.execute_batch("DROP TRIGGER fail_alice_lookup")
+    conn.batch_execute("DROP TRIGGER fail_alice_lookup ON main.broker_tokens; DROP FUNCTION main.fail_alice_lookup();").await
         .unwrap();
     let after = detail(&fixture.app, "Authorization", token).await;
     assert_eq!(after["limits"]["invocations"]["countedRequests"], 2);
@@ -815,10 +823,12 @@ async fn git_revocation_during_rate_wait(exhaust_auth_budget: bool) {
     let store = runtime.managed_store().unwrap();
     let tokens = store
         .list_broker_tokens_for_principal("gateway-user")
+        .await
         .unwrap();
     assert_eq!(tokens.len(), 1);
     store
         .revoke_broker_token(&tokens[0].token_id, "test")
+        .await
         .unwrap();
     if exhaust_auth_budget {
         let invalid = gateway_get(

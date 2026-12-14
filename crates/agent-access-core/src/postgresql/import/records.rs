@@ -92,9 +92,10 @@ fn catalog(db: &Connection) -> Result<()> {
     };
     let mut size = serde_json::to_vec(&empty).map_err(invalid)?.len();
     let mut separator = 0;
-    let mut statement=db.prepare(
-        "SELECT service,definition_json,status,version,created_at,created_by,updated_at,updated_by,accepted_metadata_json
-         FROM imported_services ORDER BY service"
+    let mut statement = db.prepare(
+        "SELECT service,definition_json,status,version,created_at,created_by,
+                updated_at,updated_by,accepted_metadata_json
+         FROM imported_services ORDER BY service",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -164,12 +165,23 @@ fn catalog(db: &Connection) -> Result<()> {
 }
 
 fn document(db: &Connection, service: &str) -> Result<Option<ImportedDocumentMetadata>> {
-    let data=db.query_row(
-        "SELECT filename,byte_length,sha256,content FROM imported_source_documents WHERE service=?1",
-        [service],|r|Ok((ImportedDocumentMetadata{
-            filename:r.get(0)?,byte_length:u64::from(r.get::<_,u32>(1)?),sha256:r.get(2)?
-        },r.get::<_,Vec<u8>>(3)?))
-    ).optional()?;
+    let data = db
+        .query_row(
+            "SELECT filename,byte_length,sha256,content
+         FROM imported_source_documents WHERE service=?1",
+            [service],
+            |r| {
+                Ok((
+                    ImportedDocumentMetadata {
+                        filename: r.get(0)?,
+                        byte_length: u64::from(r.get::<_, u32>(1)?),
+                        sha256: r.get(2)?,
+                    },
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
     let Some((meta, bytes)) = data else {
         return Ok(None);
     };

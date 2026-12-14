@@ -133,6 +133,7 @@ pub enum ReasonCode {
     CredentialEncryptFailed,
     CredentialDecryptFailed,
     ManagedStoreUnavailable,
+    ManagedStoreOutcomeUnknown,
     ManagedStoreMigrationRequired,
     EncryptionKeyMissing,
     EncryptionKeyInvalid,
@@ -293,6 +294,7 @@ impl ReasonCode {
             Self::CredentialEncryptFailed => "credential_encrypt_failed",
             Self::CredentialDecryptFailed => "credential_decrypt_failed",
             Self::ManagedStoreUnavailable => "managed_store_unavailable",
+            Self::ManagedStoreOutcomeUnknown => "managed_store_outcome_unknown",
             Self::ManagedStoreMigrationRequired => "managed_store_migration_required",
             Self::EncryptionKeyMissing => "encryption_key_missing",
             Self::EncryptionKeyInvalid => "encryption_key_invalid",
@@ -474,6 +476,7 @@ impl ReasonCode {
             | Self::CredentialDecryptFailed
             | Self::CursorSigningUnavailable
             | Self::ManagedStoreUnavailable
+            | Self::ManagedStoreOutcomeUnknown
             | Self::SnapshotTimeout
             | Self::BrokerAccessKeyAnswerTooLarge
             | Self::ManagedStoreMigrationRequired
@@ -591,6 +594,7 @@ impl ReasonCode {
             Self::CredentialEncryptFailed,
             Self::CredentialDecryptFailed,
             Self::ManagedStoreUnavailable,
+            Self::ManagedStoreOutcomeUnknown,
             Self::ManagedStoreMigrationRequired,
             Self::EncryptionKeyMissing,
             Self::EncryptionKeyInvalid,

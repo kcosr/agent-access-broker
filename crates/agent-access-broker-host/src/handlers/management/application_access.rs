@@ -24,7 +24,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::OnceCell, net::SocketAddr};
+use std::{net::SocketAddr, sync::OnceLock};
 
 /// An access with its application's current registration.
 #[derive(Serialize)]
@@ -172,8 +172,10 @@ pub(crate) async fn authorization_inspect(
     let applications = context.snapshot.runtime.applications().clone();
     let access_key_types = context.snapshot.runtime.access_key_types().clone();
     let principal = context.identity.principal.clone();
-    let read = management_store_call(&context, move |store| {
-        let pending = store.application_authorization_request(&hasher, &request)?;
+    let read = management_store_call(&context, move |store| async move {
+        let pending = store
+            .application_authorization_request(&hasher, &request)
+            .await?;
         // Resolve the original client ID against this generation.
         let application = applications
             .resolve_client_id(&pending.client_id)
@@ -183,13 +185,16 @@ pub(crate) async fn authorization_inspect(
             return Err(ManagedStoreError::ApplicationAuthorizationInvalid);
         }
         let connect = application.connect();
-        let denial = store.application_connect_denial(
-            &principal,
-            application.id(),
-            connect != ApplicationConnectLevel::None,
-        )?;
+        let denial = store
+            .application_connect_denial(
+                &principal,
+                application.id(),
+                connect != ApplicationConnectLevel::None,
+            )
+            .await?;
         let narrowed = store
-            .list_application_access(&principal)?
+            .list_application_access(&principal)
+            .await?
             .into_iter()
             .any(|access| access.application_id == pending.application_id && access.read_only);
         let key_types: Vec<_> = application
@@ -295,25 +300,27 @@ pub(crate) async fn authorization_decide(
     let applications = context.snapshot.runtime.applications().clone();
     let issuer = issuer(&context.snapshot);
     let principal = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let issuer = issuer
             .as_deref()
             .ok_or(ManagedStoreError::ApplicationAuthorizationInvalid)?;
-        let identified_client = OnceCell::new();
-        let decided = store.decide_application_authorization(
-            &hasher,
-            &request,
-            &principal,
-            &|client_id| {
-                let application = applications.resolve_client_id(client_id)?;
-                let registration = application.registration_for_client(client_id);
-                if let Some(client_id) = &registration.client_id {
-                    identified_client.get_or_init(|| (application.id(), client_id.clone()));
-                }
-                Some(registration)
-            },
-            decision == ConsentDecision::Approve,
-        );
+        let identified_client = OnceLock::new();
+        let decided = store
+            .decide_application_authorization(
+                &hasher,
+                &request,
+                &principal,
+                &|client_id| {
+                    let application = applications.resolve_client_id(client_id)?;
+                    let registration = application.registration_for_client(client_id);
+                    if let Some(client_id) = &registration.client_id {
+                        identified_client.get_or_init(|| (application.id(), client_id.clone()));
+                    }
+                    Some(registration)
+                },
+                decision == ConsentDecision::Approve,
+            )
+            .await;
         let decided = match decided {
             Err(error @ ManagedStoreError::ApplicationAccessDenied(_)) => {
                 let Some((application_id, client_id)) = identified_client.into_inner() else {
@@ -392,8 +399,8 @@ async fn list(
     connected_only: bool,
 ) -> Response {
     let applications = context.snapshot.runtime.applications().clone();
-    match management_store_call(context, move |store| {
-        store.list_application_access(&principal)
+    match management_store_call(context, move |store| async move {
+        store.list_application_access(&principal).await
     })
     .await
     {
@@ -435,11 +442,12 @@ pub(crate) async fn remove_own(
     {
         return *response;
     }
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         // The person ends their consent. A row an administrator restricted
         // stays, disconnected, so removing it cannot lift the restriction.
-        let (removed, row_removed) =
-            store.disconnect_application_access(&principal, &access, &principal)?;
+        let (removed, row_removed) = store
+            .disconnect_application_access(&principal, &access, &principal)
+            .await?;
         let after = (!row_removed).then(|| settings(&removed));
         let completion = json!({"principal": removed.principal_id, "accessId": removed.access_id,
             "applicationId": removed.application_id, "before": settings(&removed), "after": after,
@@ -571,19 +579,15 @@ pub(crate) async fn admin_patch(
     }
     let applications = context.snapshot.runtime.applications().clone();
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
         let update = ApplicationAccessUpdate {
             enabled: body.enabled,
             read_only: body.read_only,
         };
         // The store reads both states in its transaction; a no-op keeps the version.
-        let (before, after) = store.update_application_access(
-            &principal,
-            &access,
-            update,
-            body.expected_version,
-            &actor,
-        )?;
+        let (before, after) = store
+            .update_application_access(&principal, &access, update, body.expected_version, &actor)
+            .await?;
         let completion = json!({"principal": after.principal_id, "accessId": after.access_id,
             "applicationId": after.application_id, "before": settings(&before),
             "after": settings(&after)});
@@ -635,9 +639,10 @@ pub(crate) async fn admin_delete(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
-        let removed =
-            store.remove_application_access(&principal, &access, expected_version, &actor)?;
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
+        let removed = store
+            .remove_application_access(&principal, &access, expected_version, &actor)
+            .await?;
         let completion = json!({"principal": removed.principal_id, "accessId": removed.access_id,
             "applicationId": removed.application_id, "before": settings(&removed), "after": null});
         Ok((json!({"removed": true}), completion))
@@ -699,8 +704,10 @@ async fn remove_grant(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    committed_identity_mutation(state, context, operation, target, move |store| {
-        let removed = store.remove_application_grant(&principal, &access, &grant, &actor)?;
+    committed_identity_mutation(state, context, operation, target, move |store| async move {
+        let removed = store
+            .remove_application_grant(&principal, &access, &grant, &actor)
+            .await?;
         let mut completion = json!({
             "principal": removed.access.principal_id,
             "applicationId": removed.access.application_id,

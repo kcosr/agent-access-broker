@@ -72,6 +72,9 @@ pub struct PostgresqlConfig {
     pub client_cert_file: Option<PathBuf>,
     pub client_key_file: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
+    #[cfg(any(test, feature = "test-support"))]
+    #[serde(skip)]
+    pub fixture: Option<super::test_support::ManagedFixture>,
 }
 
 impl fmt::Debug for PostgresqlConfig {

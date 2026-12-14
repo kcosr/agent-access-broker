@@ -130,12 +130,8 @@ async fn fixture(limit: Option<u32>) -> Fixture {
         resource_groups: vec![],
     };
     config.management.enabled = true;
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.path().join("store.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash.display()),
         ..Default::default()
@@ -156,7 +152,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
         allowed_endpoints: vec![format!("{base}/one"), format!("{base}/two")],
         disabled_services: vec![],
     };
-    let initial = BrokerRuntime::new(config.clone()).unwrap();
+    let initial = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = initial.managed_store().unwrap();
     let ring = initial.credential_key_ring().unwrap();
     for principal in ["admin", "alice", "bob", "charlie"] {
@@ -175,6 +171,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -188,6 +185,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     for service in ["one", "two"] {
         let definition = ImportedServiceDefinition {
@@ -215,6 +213,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
         };
         let draft = store
             .create_imported_service(definition, "admin", |_| Ok(()))
+            .await
             .unwrap()
             .catalog;
         let record = draft
@@ -235,11 +234,13 @@ async fn fixture(limit: Option<u32>) -> Fixture {
                 },
                 ring,
                 &BrokerRuntime::new(config.clone())
+                    .await
                     .unwrap()
                     .prepare_imported_secret_contract(service, ImportedCredentialPurpose::Execution)
                     .unwrap(),
                 |_, _| Ok(()),
             )
+            .await
             .unwrap()
             .catalog;
         let record = configured
@@ -267,6 +268,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
                 },
                 |_| Ok(()),
             )
+            .await
             .unwrap();
         store
             .upsert_imported_user_credential(
@@ -283,18 +285,21 @@ async fn fixture(limit: Option<u32>) -> Fixture {
                 },
                 agent_access_core::CredentialManagementPurpose::Administrative,
                 &BrokerRuntime::new(config.clone())
+                    .await
                     .unwrap()
                     .prepare_imported_connection_contract(service)
                     .unwrap()
                     .unwrap(),
             )
+            .await
             .unwrap();
     }
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let tokens=["alice","bob","charlie"].into_iter().map(|principal|{
-        let issued=store.issue_broker_token(&hasher,BrokerTokenIssueRequest{principal_id:principal.into(),name:"MCP fixture".into(),token_class:BrokerTokenClass::AgentInvoke,scopes:json!({"allowedServices":["one","two"],"readOnly": false, "allowedExecutionContexts":["internal","external"]}),expires_at:None,created_by:"admin".into()}).unwrap();
-        (principal.into(),issued.token)
-    }).collect();
+    let mut tokens = BTreeMap::new();
+    for principal in ["alice", "bob", "charlie"] {
+        let issued=store.issue_broker_token(&hasher,BrokerTokenIssueRequest{principal_id:principal.into(),name:"MCP fixture".into(),token_class:BrokerTokenClass::AgentInvoke,scopes:json!({"allowedServices":["one","two"],"readOnly": false, "allowedExecutionContexts":["internal","external"]}),expires_at:None,created_by:"admin".into()}).await.unwrap();
+        tokens.insert(principal.into(), issued.token);
+    }
     drop(initial);
     let broker = TestBroker::start_config(&config).await;
     let runtime = broker.runtime();
@@ -322,6 +327,7 @@ async fn fixture(limit: Option<u32>) -> Fixture {
                     description: None,
                     created_by: "admin".into(),
                 })
+                .await
                 .unwrap();
         }
     }
@@ -640,6 +646,7 @@ async fn scoped_mcp_admin_warnings_do_not_block_aggregate_and_follow_publication
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token;
     async fn management(

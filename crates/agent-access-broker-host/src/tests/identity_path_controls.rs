@@ -6,8 +6,8 @@ use super::mcp::{rpc_body, structured};
 use super::*;
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ManagedPolicyGrantCreateRequest, ManagedStoreConfig, PrincipalRole, TrustedCallerConfig,
-    TrustedCallerContextMode, TrustedCallerCredentialTransport,
+    ManagedPolicyGrantCreateRequest, PrincipalRole, TrustedCallerConfig, TrustedCallerContextMode,
+    TrustedCallerCredentialTransport,
 };
 use agent_access_provider::ServiceProvider;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -209,12 +209,8 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
             allow_identity_token_resolution: false,
         },
     );
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: dir.path().join("managed.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: format!("file:{}", key.display()),
         ..Default::default()
@@ -262,7 +258,7 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
     config.policy.resource_groups.clear();
 
     configure(&mut config);
-    let bootstrap = BrokerRuntime::new(config.clone()).unwrap();
+    let bootstrap = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = bootstrap.managed_store().unwrap().clone();
     for (principal, role) in [
         ("alice", PrincipalRole::User),
@@ -283,18 +279,21 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
         .create_username_binding("alice", "linux", "alice", false, "fixture")
+        .await
         .unwrap();
-    seed_managed_fixture_resources(&store);
+    seed_managed_fixture_resources(&store).await;
     let secret = store
         .reveal_identity_token("alice", bootstrap.credential_key_ring().unwrap())
+        .await
         .unwrap();
     let fingerprint = format!("sha256:{:x}", Sha256::digest(secret.as_bytes()));
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: BrokerTokenClass, scopes: Value| {
+    let issue = async |principal: &str, token_class: BrokerTokenClass, scopes: Value| {
         store
             .issue_broker_token(
                 &hasher,
@@ -307,6 +306,7 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
                     created_by: "fixture".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
@@ -314,8 +314,9 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
         "alice",
         BrokerTokenClass::AgentInvoke,
         json!({"readOnly": false, "allowedExecutionContexts": ["default"]}),
-    );
-    let admin_token = issue("admin", BrokerTokenClass::Admin, json!({}));
+    )
+    .await;
+    let admin_token = issue("admin", BrokerTokenClass::Admin, json!({})).await;
     drop(bootstrap);
 
     let provider = Arc::new(PathProvider::default());
@@ -357,6 +358,7 @@ async fn fixture_with_config(configure: impl FnOnce(&mut BrokerConfig)) -> Fixtu
                 description: None,
                 created_by: "fixture".into(),
             })
+            .await
             .unwrap();
     }
     Fixture {

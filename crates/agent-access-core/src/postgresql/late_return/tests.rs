@@ -100,8 +100,24 @@ async fn only_a_rolled_back_install_leaves_a_permit() {
         // Treat the installation reply as lost. A deposit cannot supersede
         // an installed successor or rewrite the preexisting active slot.
         let deposit = permit.seal(&ring, &successor()).unwrap();
-        assert_eq!(deposit.submit(&driver, deadline()).await.unwrap(), !commit);
-        assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+        assert_eq!(
+            deposit.submit(&driver, deadline()).await.unwrap(),
+            if commit {
+                DepositStatus::Refused
+            } else {
+                DepositStatus::Accepted
+            }
+        );
+        // Losing the acknowledgement and retrying with the same sealed
+        // bytes confirms an existing receipt without another insert.
+        assert_eq!(
+            deposit.submit(&driver, deadline()).await.unwrap(),
+            if commit {
+                DepositStatus::Refused
+            } else {
+                DepositStatus::Accepted
+            }
+        );
         let tx = writer(&driver).await;
         let record = lock(&tx, id).await.unwrap();
         if commit {
@@ -114,7 +130,10 @@ async fn only_a_rolled_back_install_leaves_a_permit() {
             locked.consume().await.unwrap();
         }
         tx.commit_if(|| true).await.unwrap();
-        assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+        assert_eq!(
+            deposit.submit(&driver, deadline()).await.unwrap(),
+            DepositStatus::Refused
+        );
     }
 }
 
@@ -126,14 +145,20 @@ async fn no_global_lock_or_overwrite_during_an_unconfirmed_deposit() {
     let id = permit.identity.attempt_id;
     let mut deposit = permit.seal(&ring, &successor()).unwrap();
     let sender = driver.begin(Class::Auxiliary).await.unwrap();
-    assert!(deposit.append(&sender).await.unwrap());
+    assert_eq!(
+        deposit.append(&sender).await.unwrap(),
+        DepositStatus::Accepted
+    );
     let tx = writer(&driver).await;
     assert!(lock(&tx, id).await.unwrap().is_none());
     tx.commit_if(|| true).await.unwrap();
     sender.commit().await.unwrap();
 
     deposit.envelope.ciphertext[0] ^= 1;
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     let tx = writer(&driver).await;
     assert_eq!(candidates(&tx, None).await.unwrap(), vec![id]);
     assert!(candidates(&tx, Some(id)).await.unwrap().is_empty());
@@ -154,16 +179,28 @@ async fn reject_wrong_capability_stale_identity_and_tampered_result() {
     let id = permit.identity.attempt_id;
     let mut deposit = permit.seal(&ring, &successor()).unwrap();
     deposit.capability[0] ^= 1;
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     deposit.capability[0] ^= 1;
     deposit.identity.binding.generation += 1;
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     deposit.identity.binding.generation -= 1;
     deposit.identity.binding.family_id.push('x');
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     deposit.identity.binding.family_id.pop();
     deposit.envelope.ciphertext[0] ^= 1;
-    assert!(deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Accepted
+    );
     let tx = writer(&driver).await;
     let record = lock(&tx, id).await.unwrap().unwrap();
     assert!(matches!(record.successor(&ring), Err(Error::Invalid)));
@@ -182,12 +219,18 @@ async fn rewrap_a_received_result_without_reviving_a_used_permit() {
     assert!(!locked.rewrap(&keys, "new").await.unwrap());
     tx.commit_if(|| true).await.unwrap();
     let deposit = permit.seal(&keys, &successor()).unwrap();
-    assert!(deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Accepted
+    );
     let tx = writer(&driver).await;
     assert_eq!(rewrap(&tx, &keys, "old", "new").await.unwrap(), 1);
     assert_eq!(rewrap(&tx, &keys, "old", "new").await.unwrap(), 0);
     tx.commit_if(|| true).await.unwrap();
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     let tx = writer(&driver).await;
     let locked = lock(&tx, id).await.unwrap().unwrap();
     assert_eq!(locked.required_key(), "new");
@@ -221,7 +264,10 @@ async fn sender_returning_after_five_minutes_cannot_deposit_even_before_pruning(
     permit.identity.issued_at = stamp.try_get("issued_at").unwrap();
     tx.commit_if(|| true).await.unwrap();
     let deposit = permit.seal(&keys, &successor()).unwrap();
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
     let tx = writer(&driver).await;
     let locked = lock(&tx, id).await.unwrap().unwrap();
     assert!(locked.deposit_expired);
@@ -229,5 +275,157 @@ async fn sender_returning_after_five_minutes_cannot_deposit_even_before_pruning(
     assert!(locked.successor(&keys).unwrap().is_none());
     locked.consume().await.unwrap();
     tx.commit_if(|| true).await.unwrap();
-    assert!(!deposit.submit(&driver, deadline()).await.unwrap());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
+}
+
+#[tokio::test]
+async fn only_a_lock_collision_with_the_exact_permit_is_retryable() {
+    let (_db, driver) = fixture().await;
+    let keys = ring(&["old"]);
+    let permit = issue(&driver, &keys).await;
+    let id = permit.identity.attempt_id;
+    let mut deposit = permit.seal(&keys, &successor()).unwrap();
+    let owner = writer(&driver).await;
+    assert!(lock(&owner, id).await.unwrap().is_some());
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Busy
+    );
+    deposit.capability[0] ^= 1;
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Refused
+    );
+    deposit.capability[0] ^= 1;
+    owner.rollback().await.unwrap();
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Accepted
+    );
+    assert_eq!(
+        deposit.submit(&driver, deadline()).await.unwrap(),
+        DepositStatus::Accepted
+    );
+}
+
+#[tokio::test]
+async fn sealed_return_survives_a_cancelled_waiter_and_an_outage_longer_than_five_seconds() {
+    use crate::oauth::returns::ReturnTasks;
+    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    let (mut db, driver) = fixture().await;
+    let ring = ring(&["old"]);
+    let permit = issue(&driver, &ring).await;
+    let sealed = permit.seal(&ring, &successor()).unwrap();
+    let id = sealed.attempt_id();
+    let tasks = ReturnTasks::default();
+    db.stop();
+    let waiter = tasks
+        .submit(driver.clone(), sealed, CAPACITY.try_acquire().unwrap())
+        .unwrap();
+    // The authorization task and its caller can both exit. No live owner,
+    // request, key ring or access tokens are needed to retry this return.
+    drop(waiter);
+    drop(ring);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(CAPACITY.try_acquire().is_err());
+    db.start();
+    assert_eq!(tasks.drain(Duration::from_secs(30)).await, 0);
+    assert_eq!(CAPACITY.available_permits(), 1);
+    let tx = writer(&driver).await;
+    let locked = lock(&tx, id).await.unwrap().unwrap();
+    assert!(locked.successor(&self::ring(&["old"])).unwrap().is_some());
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn deadline_and_process_shutdown_each_bound_retries_on_a_locked_permit() {
+    use crate::oauth::returns::ReturnTasks;
+    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    let (_db, driver) = fixture().await;
+    let ring = ring(&["old"]);
+    for close in [false, true] {
+        let tasks = ReturnTasks::default();
+        let permit = issue(&driver, &ring).await;
+        let mut sealed = permit.seal(&ring, &successor()).unwrap();
+        let id = sealed.attempt_id();
+        let owner = writer(&driver).await;
+        assert!(lock(&owner, id).await.unwrap().is_some());
+        if !close {
+            // Shorten the local deadline only. PostgreSQL would still accept
+            // the receipt if the sender continued after this bound.
+            sealed.retry_until = Instant::now() + Duration::from_millis(500);
+        }
+        let waiter = tasks
+            .submit(driver.clone(), sealed, CAPACITY.try_acquire().unwrap())
+            .unwrap();
+        if close {
+            assert_eq!(tasks.drain(Duration::from_millis(50)).await, 1);
+        }
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(3), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(tasks.drain(Duration::from_secs(1)).await, 0);
+        assert_eq!(CAPACITY.available_permits(), 1);
+        owner.rollback().await.unwrap();
+        let tx = writer(&driver).await;
+        let locked = lock(&tx, id).await.unwrap().unwrap();
+        assert!(locked.successor(&ring).unwrap().is_none());
+        tx.rollback().await.unwrap();
+        let after_close = issue(&driver, &ring)
+            .await
+            .seal(&ring, &successor())
+            .unwrap();
+        assert!(
+            tasks
+                .submit(driver.clone(), after_close, CAPACITY.try_acquire().unwrap())
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_return_commit_reply_retries_exactly_the_same_envelope() {
+    use crate::{
+        managed_store::commit_fault::lose_commit_reply,
+        oauth::returns::ReturnTasks,
+        postgresql::{driver::FaultRelay, test_support::ManagedFixture},
+    };
+    static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    let store = ManagedFixture::new().await.store();
+    let ring = ring(&["old"]);
+    let permit = issue(store.driver(), &ring).await;
+    let sealed = permit.seal(&ring, &successor()).unwrap();
+    let id = sealed.attempt_id();
+    let old_nonce = sealed.envelope.nonce;
+    let relay = FaultRelay::for_config(&store.fixture().config()).await;
+    let tasks = ReturnTasks::default();
+    let accepted = lose_commit_reply(&store, &relay, "INSERT", async {
+        let task = tasks
+            .submit(
+                relay.driver.clone(),
+                sealed,
+                CAPACITY.try_acquire().unwrap(),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap()
+    })
+    .await;
+    assert!(accepted);
+    let tx = writer(store.driver()).await;
+    let locked = lock(&tx, id).await.unwrap().unwrap();
+    assert_eq!(locked.envelope.as_ref().unwrap().nonce, old_nonce);
+    assert!(locked.successor(&ring).unwrap().is_some());
+    tx.rollback().await.unwrap();
 }

@@ -34,14 +34,7 @@ impl TestOwner {
         let task = tokio::spawn(async move { supervisor.run(&host).await });
         let term = tokio::time::timeout(Duration::from_secs(15), async {
             rx.changed().await.map_err(|_| OwnershipError::Closed)?;
-            let term = rx
-                .borrow_and_update()
-                .clone()
-                .ok_or(OwnershipError::Closed)?;
-            while !term.serving() {
-                tokio::task::yield_now().await;
-            }
-            Ok::<_, OwnershipError>(term)
+            rx.borrow_and_update().clone().ok_or(OwnershipError::Closed)
         })
         .await
         .map_err(|_| OwnershipError::Closed)??;
@@ -92,7 +85,11 @@ impl Lifecycle for Host {
         Ok(())
     }
 
-    fn publish(&self, term: &Arc<Term>) -> Result<()> {
+    fn publish(&self, _term: &Arc<Term>) -> Result<()> {
+        Ok(())
+    }
+
+    fn started(&self, term: &Arc<Term>) -> Result<()> {
         self.published.send_replace(Some(term.clone()));
         Ok(())
     }

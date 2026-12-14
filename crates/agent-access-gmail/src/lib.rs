@@ -245,6 +245,15 @@ impl GmailProvider {
                 )
                 .await
                 .map_err(|e| {
+                    if let UpstreamError::Authorization(failure) = e {
+                        // The current attempt was refused before sending.
+                        // A previous attempt here could only have returned 401.
+                        return if mutation.is_some() && method != Method::GET {
+                            failure.with_mutation_receipt(MutationReceipt::not_applied())
+                        } else {
+                            *failure
+                        };
+                    }
                     if method == Method::GET {
                         return ProviderError::error(e.reason_code(), "Gmail request failed");
                     }

@@ -139,7 +139,6 @@ impl Transaction {
         self.class
     }
 
-    #[cfg(test)]
     pub(crate) fn commit_witness(&self) -> CommitWitness {
         self.witness.clone()
     }

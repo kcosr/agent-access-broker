@@ -6,14 +6,14 @@ const LIST: &str = "issue.transition.list";
 const APPLY: &str = "issue.transition.apply";
 
 async fn start(access: JiraAccess, actions: &[&str]) -> (RunningBroker, Arc<StubJiraBackend>) {
-    let (broker, backend, ()) = start_configured(access, actions, |_, _| ()).await;
+    let (broker, backend, ()) = start_configured(access, actions, async |_, _| (None, ())).await;
     (broker, backend)
 }
 
 async fn start_configured<T>(
     access: JiraAccess,
     actions: &[&str],
-    configure: impl FnOnce(&IsolatedBroker, &mut toml::Value) -> T,
+    configure: impl AsyncFnOnce(&IsolatedBroker, &mut toml::Value) -> (Option<ManagedFixture>, T),
 ) -> (RunningBroker, Arc<StubJiraBackend>, T) {
     let backend = Arc::new(StubJiraBackend {
         issues: [("PROJ-1", "10001", "PROJ"), ("OTHER-1", "10002", "OTHER")]
@@ -46,10 +46,10 @@ async fn start_configured<T>(
     for grant in document["policy"]["grants"].as_array_mut().unwrap() {
         grant["actions"] = toml::Value::try_from(actions).unwrap();
     }
-    let extra = configure(&application, &mut document);
+    let (pg, extra) = configure(&application, &mut document).await;
     let config = document["providers"]["jira"].clone().try_into().unwrap();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(pg.as_ref(), toml::to_string(&document).unwrap())
         .provider_fixture(
             "jira",
             ProviderFixture::instance(jira_service(config, Default::default(), backend.clone())),
@@ -366,14 +366,13 @@ async fn jira_transitions_run_through_both_mcp_transports() {
     stop(broker).await;
 }
 
-pub(super) fn configure_read_only_token(
+pub(super) async fn configure_read_only_token(
     application: &IsolatedBroker,
     document: &mut toml::Value,
-) -> String {
+) -> (Option<ManagedFixture>, String) {
     use agent_access_core::{
         BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-        ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole,
-        PrincipalWriteRequest,
+        PrincipalRole, PrincipalWriteRequest,
     };
     let key = application
         .directory()
@@ -382,16 +381,12 @@ pub(super) fn configure_read_only_token(
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([41_u8; 32]),
         )
         .unwrap();
-    let path = application.directory().join("jira-read-only-tokens.sqlite");
     for (name, value) in [
         (
             "identity",
             json!({"mode":"required","authority":"managed","sources":[{"name":"broker","type":"broker_tokens","header":"Authorization","scheme":"Bearer"}]}),
         ),
-        (
-            "managed_store",
-            json!({"type":"sqlite","path":path,"auto_migrate":true}),
-        ),
+        ("managed_store", json!({"type":"postgresql"})),
         (
             "broker_tokens",
             json!({"hash_key_ref":format!("file:{}",key.display())}),
@@ -420,17 +415,8 @@ pub(super) fn configure_read_only_token(
             toml::Value::try_from(vec!["default"]).unwrap(),
         );
     let contexts = agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: path.display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -446,13 +432,14 @@ pub(super) fn configure_read_only_token(
             },
             &contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", key.display()),
         ..Default::default()
     })
     .unwrap();
-    store
+    let token = store
         .issue_broker_token_with_catalog(
             &hasher,
             BrokerTokenIssueRequest {
@@ -469,8 +456,10 @@ pub(super) fn configure_read_only_token(
             },
             None,
         )
+        .await
         .unwrap()
-        .token
+        .token;
+    (Some(pg), token)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

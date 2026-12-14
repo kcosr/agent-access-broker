@@ -10,9 +10,13 @@
 //! add a successor are plain columns, rewritten without re-encryption; the
 //! attempt stays named after the payload is erased, so a late successor is
 //! still captured.
+mod retirement;
+mod returns;
+
 use super::*;
-use crate::oauth::RemoteRevocation;
 use crate::oauth::revocation::{KeptFamily, RevocationCause, RevocationMaterial};
+use crate::oauth::{OAuthError, RemoteRevocation};
+use crate::postgresql::late_return;
 
 const AAD_DOMAIN: &str = "broker-oauth-revocation";
 const COLUMNS: &str = "revocation_id,owner_principal_id,registration_id,config_fingerprint,family_id,cause,state,refresh_attempt_id,due_at,key_id,nonce,ciphertext";
@@ -97,7 +101,7 @@ impl RevocationRow {
     }
 }
 
-fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
+fn from_row(row: &Record) -> Decoded<StoredRow> {
     Ok(StoredRow {
         id: row.get(0)?,
         owner: row.get(1)?,
@@ -207,7 +211,10 @@ fn invalid_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("OAuth revocation row is invalid".into())
 }
 
-pub(super) fn decode(ring: &CredentialKeyRing, row: StoredRow) -> Result<RevocationRow, ManagedStoreError> {
+pub(super) fn decode(
+    ring: &CredentialKeyRing,
+    row: StoredRow,
+) -> Result<RevocationRow, ManagedStoreError> {
     let material = decrypt(ring, &row)?;
     Ok(RevocationRow {
         cause: RevocationCause::parse(&row.cause).ok_or_else(invalid_row)?,
@@ -225,8 +232,8 @@ pub(super) fn decode(ring: &CredentialKeyRing, row: StoredRow) -> Result<Revocat
 
 /// Stores a new revocation, with each of its tokens due at once, and
 /// returns its ID.
-pub(crate) fn insert(
-    conn: &Connection,
+pub(crate) async fn insert(
+    conn: &Session,
     ring: &CredentialKeyRing,
     new: NewRevocation<'_>,
 ) -> Result<String, ManagedStoreError> {
@@ -254,9 +261,9 @@ pub(crate) fn insert(
     conn.execute(
         &format!(
             "INSERT INTO oauth_revocations({COLUMNS},created_at,updated_at,payload_version)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,1)"
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,1)"
         ),
-        params![
+        bind![
             id,
             new.owner,
             new.registration,
@@ -272,14 +279,15 @@ pub(crate) fn insert(
             at,
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(id)
 }
 
 /// Rewrites `row`'s state, refresh attempt, schedule and payload under the
 /// active key, or erases the payload once `material` is `None`.
-fn write(
-    conn: &Connection,
+async fn write(
+    conn: &Session,
     ring: &CredentialKeyRing,
     row: &RevocationRow,
 ) -> Result<(), ManagedStoreError> {
@@ -298,10 +306,10 @@ fn write(
         .transpose()?;
     conn.execute(
         "UPDATE oauth_revocations
-         SET state=?2, refresh_attempt_id=?3, due_at=?4, payload_version=?5, key_id=?6, nonce=?7,
-             ciphertext=?8, updated_at=?9
-         WHERE revocation_id=?1",
-        params![
+         SET state=$2, refresh_attempt_id=$3, due_at=$4, payload_version=$5, key_id=$6, nonce=$7,
+             ciphertext=$8, updated_at=$9
+         WHERE revocation_id=$1",
+        bind![
             row.id,
             row.state.as_str(),
             row.refresh_attempt,
@@ -313,21 +321,22 @@ fn write(
             now_string(),
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
-fn read_one(
-    conn: &Connection,
+async fn read_one(
+    conn: &Session,
     ring: &CredentialKeyRing,
     id: &str,
 ) -> Result<Option<RevocationRow>, ManagedStoreError> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM oauth_revocations WHERE revocation_id=?1"),
-        [id],
+    conn.fetch_optional(
+        &format!("SELECT {COLUMNS} FROM oauth_revocations WHERE revocation_id=$1"),
+        bind![id],
         from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .map(|row| decode(ring, row))
     .transpose()
@@ -337,21 +346,21 @@ fn read_one(
 /// issued, then deletes the slots. Principal disablement calls it inside
 /// its transaction, so the owner's connections end and their families are
 /// kept atomically. Returns how many families it kept.
-pub(super) fn end_owner_slots(
-    conn: &Connection,
+pub(super) async fn end_owner_slots(
+    conn: &Session,
     capture: Option<&RevocationCapture>,
     owner: &str,
 ) -> Result<usize, ManagedStoreError> {
     let mut kept = 0;
     if let Some(capture) = capture {
-        for (registration, state) in oauth::owner_slots(conn, &capture.ring, owner)? {
+        for (registration, state) in oauth::owner_slots(conn, &capture.ring, owner).await? {
             let Some(fingerprint) = capture.registrations.get(&registration) else {
                 continue;
             };
             if state.config_fingerprint != *fingerprint {
                 continue;
             }
-            let now = crate::oauth::revocation::clock();
+            let now = oauth::clock(conn).await?;
             let Some(family) = crate::oauth::revocation::slot_family(&state, now) else {
                 continue;
             };
@@ -366,29 +375,32 @@ pub(super) fn end_owner_slots(
                     family,
                     now,
                 },
-            )?;
+            )
+            .await?;
             kept += 1;
         }
     }
     conn.execute(
-        "DELETE FROM oauth_slots WHERE owner_principal_id=?1",
-        [owner],
+        "DELETE FROM oauth_slots WHERE owner_principal_id=$1",
+        bind![owner],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(kept)
 }
 
 /// Every revocation still holding tokens decrypts under `ring`.
-pub(super) fn check_ready(
-    conn: &Connection,
+pub(super) async fn check_ready(
+    conn: &Session,
     ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {COLUMNS} FROM oauth_revocations WHERE ciphertext IS NOT NULL"
-        ))
-        .map_err(sql_unavailable)?;
-    let rows = collect_rows(statement.query_map([], from_row).map_err(sql_unavailable)?)?;
+    let statement =
+        &format!("SELECT {COLUMNS} FROM oauth_revocations WHERE ciphertext IS NOT NULL");
+    let rows = collect_rows(
+        conn.fetch(statement, bind![], from_row)
+            .await
+            .map_err(sql_unavailable)?,
+    )?;
     for row in rows {
         let ring = ring.ok_or_else(|| {
             ManagedStoreError::EncryptionKeyMissing(row.key.clone().unwrap_or_default())
@@ -400,22 +412,19 @@ pub(super) fn check_ready(
 
 /// Re-encrypts every payload under `from` with `to`, keeping its state,
 /// schedule and outcomes.
-pub(super) fn rewrap(
-    conn: &mut Connection,
+pub(super) async fn rewrap(
+    store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = conn.transaction().map_err(sql_unavailable)?;
+    let tx = store.begin(Class::Exclusive).await?;
+    let result = async {
     let rows = {
-        let mut statement = tx
-            .prepare(&format!(
-                "SELECT {COLUMNS} FROM oauth_revocations WHERE key_id=?1"
-            ))
-            .map_err(sql_unavailable)?;
+        let statement = &format!("SELECT {COLUMNS} FROM oauth_revocations WHERE key_id=$1");
         collect_rows(
-            statement
-                .query_map([from], from_row)
+            tx.fetch(statement, bind![from], from_row)
+                .await
                 .map_err(sql_unavailable)?,
         )?
     };
@@ -424,207 +433,261 @@ pub(super) fn rewrap(
         let material = decrypt(ring, &row)?.ok_or_else(invalid_row)?;
         let encrypted = encrypt(ring, row.identity(), &row.cause, &material, to)?;
         tx.execute(
-            "UPDATE oauth_revocations SET key_id=?2, nonce=?3, ciphertext=?4 WHERE revocation_id=?1",
-            params![row.id, encrypted.key_id, encrypted.nonce, encrypted.ciphertext],
-        )
+            "UPDATE oauth_revocations SET key_id=$2, nonce=$3, ciphertext=$4 WHERE revocation_id=$1",
+            bind![row.id, encrypted.key_id, encrypted.nonce, encrypted.ciphertext],
+        ).await
         .map_err(sql_unavailable)?;
     }
-    tx.commit().map_err(sql_unavailable)?;
-    Ok(count)
+    let returns = late_return::rewrap(tx.raw(), ring, from, to)
+        .await
+        .map_err(|error| match error {
+            late_return::Error::Driver(error) => ManagedStoreError::from(error),
+            late_return::Error::Crypto(error) => error,
+            _ => ManagedStoreError::CredentialDecryptFailed,
+        })?;
+    Ok(count + returns)
+    }.await;
+    tx.finish(result).await
 }
 
-/// Gives every revocation still holding tokens a final outcome without
-/// contacting a provider: no configured registration can revoke them, nor
-/// the successor a refresh still in flight may return, which leaves that
-/// family unconfirmed and is no longer captured. OAuth disablement calls it
-/// inside its transaction.
-pub(super) fn abandon_all(conn: &Connection, now: i64) -> Result<u64, ManagedStoreError> {
+/// A removed or replaced registration can no longer safely revoke. Clear
+/// both the correlation and its deposit capability before that configuration
+/// can be selected again. OAuth disablement removes every registration.
+pub(super) async fn abandon_retired(conn: &Session, now: i64) -> Result<u64, ManagedStoreError> {
     let changed = conn
         .execute(
-            "UPDATE oauth_revocations
-             SET state = CASE WHEN state = 'unconfirmed' OR refresh_attempt_id IS NOT NULL
-                              THEN 'unconfirmed' ELSE 'failed' END,
-                 refresh_attempt_id=NULL, due_at=?1, payload_version=NULL, key_id=NULL,
-                 nonce=NULL, ciphertext=NULL, updated_at=?2
-             WHERE ciphertext IS NOT NULL",
-            params![
+            "UPDATE oauth_revocations AS v
+         SET state = CASE WHEN state = 'unconfirmed' OR refresh_attempt_id IS NOT NULL
+                          THEN 'unconfirmed' ELSE 'failed' END,
+             refresh_attempt_id=NULL, due_at=$1, payload_version=NULL, key_id=NULL,
+             nonce=NULL, ciphertext=NULL, updated_at=$2
+         WHERE (ciphertext IS NOT NULL OR refresh_attempt_id IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM oauth_registrations r
+             WHERE r.registration_id=v.registration_id AND r.fingerprint=v.config_fingerprint)",
+            bind![
                 now + crate::oauth::revocation::RETENTION_SECONDS,
                 now_string()
             ],
         )
-        .map_err(sql_unavailable)?;
+        .await?;
     conn.execute(
-        "UPDATE oauth_revocations SET refresh_attempt_id=NULL WHERE refresh_attempt_id IS NOT NULL",
-        [],
+        "DELETE FROM oauth_refresh_permits AS p WHERE NOT EXISTS (
+             SELECT 1 FROM oauth_registrations r WHERE r.registration_id=p.registration_id
+               AND r.fingerprint=p.config_fingerprint)",
+        bind![],
     )
-    .map_err(sql_unavailable)?;
-    Ok(changed as u64)
+    .await?;
+    Ok(changed)
 }
 
 impl ManagedStore {
     /// The stored states of `owner`'s `registration` revocations.
-    pub(crate) fn oauth_revocation_states(
+    pub(crate) async fn oauth_revocation_states(
         &self,
         owner: &str,
         registration: &str,
     ) -> Result<Vec<RemoteRevocation>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT state FROM oauth_revocations
-                 WHERE owner_principal_id=?1 AND registration_id=?2",
-            )
-            .map_err(sql_unavailable)?;
-        let states = collect_rows(
-            statement
-                .query_map(params![owner, registration], |row| row.get::<_, String>(0))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement = "SELECT state FROM oauth_revocations
+                 WHERE owner_principal_id=$1 AND registration_id=$2";
+            let states = collect_rows(
+                conn.fetch(statement, bind![owner, registration], |row| {
+                    row.get::<String>(0)
+                })
+                .await
                 .map_err(sql_unavailable)?,
-        )?;
-        states
-            .iter()
-            .map(|state| RemoteRevocation::parse_stored(state).ok_or_else(invalid_row))
-            .collect()
+            )?;
+            states
+                .iter()
+                .map(|state| RemoteRevocation::parse_stored(state).ok_or_else(invalid_row))
+                .collect()
+        }
+        .await;
+        conn.finish(result).await
     }
 
     /// The states of every revocation of `owner`'s families, by
     /// registration, configured or not.
-    pub(crate) fn oauth_revocation_states_by_registration(
+    pub(crate) async fn oauth_revocation_states_by_registration(
         &self,
         owner: &str,
     ) -> Result<BTreeMap<String, Vec<RemoteRevocation>>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT registration_id,state FROM oauth_revocations
-                 WHERE owner_principal_id=?1",
-            )
-            .map_err(sql_unavailable)?;
-        let rows = collect_rows(
-            statement
-                .query_map([owner], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement = "SELECT registration_id,state FROM oauth_revocations
+                 WHERE owner_principal_id=$1";
+            let rows = collect_rows(
+                conn.fetch(statement, bind![owner], |row| {
+                    Ok((row.get::<String>(0)?, row.get::<String>(1)?))
                 })
+                .await
                 .map_err(sql_unavailable)?,
-        )?;
-        let mut states = BTreeMap::<String, Vec<RemoteRevocation>>::new();
-        for (registration, state) in rows {
-            states
-                .entry(registration)
-                .or_default()
-                .push(RemoteRevocation::parse_stored(&state).ok_or_else(invalid_row)?);
+            )?;
+            let mut states = BTreeMap::<String, Vec<RemoteRevocation>>::new();
+            for (registration, state) in rows {
+                states
+                    .entry(registration)
+                    .or_default()
+                    .push(RemoteRevocation::parse_stored(&state).ok_or_else(invalid_row)?);
+            }
+            Ok(states)
         }
-        Ok(states)
+        .await;
+        conn.finish(result).await
     }
 
     /// Up to `limit` revocations due at `now`, earliest first.
-    pub(crate) fn oauth_revocations_due(
+    pub(crate) async fn oauth_revocations_due(
         &self,
         now: i64,
         limit: usize,
     ) -> Result<Vec<String>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(
-                "SELECT revocation_id FROM oauth_revocations
-                 WHERE due_at<=?1 AND ciphertext IS NOT NULL
-                 ORDER BY due_at, revocation_id LIMIT ?2",
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let statement = "SELECT revocation_id FROM oauth_revocations
+                 WHERE due_at<=$1 AND ciphertext IS NOT NULL
+                 ORDER BY due_at, revocation_id LIMIT $2";
+            collect_rows(
+                conn.fetch(statement, bind![now, limit as i64], |row| row.get(0))
+                    .await
+                    .map_err(sql_unavailable)?,
             )
-            .map_err(sql_unavailable)?;
-        collect_rows(
-            statement
-                .query_map(params![now, limit as i64], |row| row.get(0))
-                .map_err(sql_unavailable)?,
-        )
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    /// When the earliest revocation still holding tokens is due.
-    pub(crate) fn oauth_revocation_next_due(&self) -> Result<Option<i64>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        conn.query_row(
-            "SELECT MIN(due_at) FROM oauth_revocations WHERE ciphertext IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_unavailable)
+    /// Read the earliest outstanding due date and the database clock together.
+    pub(crate) async fn oauth_revocation_next_due(
+        &self,
+    ) -> Result<(Option<i64>, i64), ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            conn.fetch_one(
+                "SELECT MIN(due_at), floor(extract(epoch FROM clock_timestamp()))::bigint
+                   FROM oauth_revocations WHERE ciphertext IS NOT NULL",
+                bind![],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .await
+            .map_err(sql_unavailable)
+        }
+        .await;
+        conn.finish(result).await
     }
 
     /// Deletes the finished revocations whose answering period ended.
-    pub(crate) fn oauth_revocations_prune(&self, now: i64) -> Result<u64, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let deleted = conn
-            .execute(
-                "DELETE FROM oauth_revocations WHERE ciphertext IS NULL AND due_at<=?1",
-                [now],
-            )
-            .map_err(sql_unavailable)?;
-        Ok(deleted as u64)
+    pub(crate) async fn oauth_revocations_prune(&self, now: i64) -> Result<u64, ManagedStoreError> {
+        let conn = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM oauth_revocations AS v WHERE ciphertext IS NULL AND due_at<=$1
+                 AND NOT EXISTS (SELECT 1 FROM oauth_refresh_permits p
+                     WHERE p.attempt_id::text=v.refresh_attempt_id
+                       AND p.owner_principal_id=v.owner_principal_id
+                       AND p.registration_id=v.registration_id
+                       AND p.config_fingerprint=v.config_fingerprint
+                       AND p.family_id=v.family_id)",
+                    bind![now],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            Ok(deleted as u64)
+        }
+        .await;
+        conn.finish(result).await
     }
 
-    pub(crate) fn oauth_revocation_read(
+    pub(crate) async fn oauth_revocation_read(
         &self,
         ring: &CredentialKeyRing,
         id: &str,
     ) -> Result<Option<RevocationRow>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        read_one(&conn, ring, id)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = read_one(&conn, ring, id).await;
+        conn.finish(result).await
     }
 
     /// Applies `change` to revocation `id` as it is now, in one transaction,
     /// and returns the stored result.
-    pub(crate) fn oauth_revocation_update(
+    pub(crate) async fn oauth_revocation_update(
         &self,
         ring: &CredentialKeyRing,
         id: &str,
         change: impl FnOnce(&mut RevocationRow),
     ) -> Result<Option<RevocationRow>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let Some(mut row) = read_one(&tx, ring, id)? else {
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let Some(mut row) = read_one(&tx, ring, id).await? else {
+                return Ok(None);
+            };
+            change(&mut row);
+            write(&tx, ring, &row).await?;
+            Ok(Some(row))
+        }
+        .await;
+        if matches!(result, Ok(None)) {
+            tx.rollback().await?;
             return Ok(None);
-        };
-        change(&mut row);
-        write(&tx, ring, &row)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(Some(row))
+        }
+        tx.finish(result).await
     }
 
     /// Applies `change`, in one transaction, to the revocation of
     /// `owner`'s `registration` family `family` that still names refresh
     /// attempt `attempt`, whether or not it holds tokens any more, and
     /// returns the stored result. `None` when no revocation names it.
-    pub(crate) fn oauth_revocation_settle(
+    pub(crate) async fn oauth_revocation_settle(
         &self,
         ring: &CredentialKeyRing,
         (owner, registration, family): (&str, &str, &str),
         attempt: &str,
-        change: impl FnOnce(&mut RevocationRow) -> Result<(), ManagedStoreError>,
-    ) -> Result<Option<RevocationRow>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let Some(stored) = tx
-            .query_row(
-                &format!(
-                    "SELECT {COLUMNS} FROM oauth_revocations
-                     WHERE owner_principal_id=?1 AND registration_id=?2 AND family_id=?3
-                       AND refresh_attempt_id=?4"
-                ),
-                params![owner, registration, family, attempt],
-                from_row,
-            )
-            .optional()
-            .map_err(sql_unavailable)?
-        else {
+        permit: Option<&late_return::Permit>,
+        change: impl FnOnce(&mut RevocationRow, i64) -> Result<(), ManagedStoreError>,
+    ) -> Result<Option<RevocationRow>, OAuthError> {
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let Some(stored) = tx
+                .fetch_optional(
+                    &format!(
+                        "SELECT {COLUMNS} FROM oauth_revocations
+                     WHERE owner_principal_id=$1 AND registration_id=$2 AND family_id=$3
+                       AND refresh_attempt_id=$4"
+                    ),
+                    bind![owner, registration, family, attempt],
+                    from_row,
+                )
+                .await
+                .map_err(sql_unavailable)?
+            else {
+                return Ok(None);
+            };
+            let mut row = decode(ring, stored)?;
+            oauth::check_configuration(&tx, registration, &row.fingerprint).await?;
+            if let Some(permit) = permit {
+                let b = &permit.identity.binding;
+                if b.owner != owner
+                    || b.registration != registration
+                    || b.family_id != family
+                    || b.fingerprint != row.fingerprint
+                    || permit.identity.attempt_id.to_string() != attempt
+                {
+                    return Err(OAuthError::Stale);
+                }
+                permit.finish(tx.raw()).await?;
+            }
+            change(&mut row, oauth::clock(&tx).await?)?;
+            write(&tx, ring, &row).await?;
+            Ok(Some(row))
+        }
+        .await;
+        if matches!(result, Ok(None)) {
+            tx.rollback().await?;
             return Ok(None);
-        };
-        let mut row = decode(ring, stored)?;
-        change(&mut row)?;
-        write(&tx, ring, &row)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(Some(row))
+        }
+        oauth::finish(tx, result).await
     }
 
     /// Lets principal disablement keep revoking registrations' families:
@@ -642,21 +705,18 @@ impl ManagedStore {
     /// A refresh still awaited keeps its expiry. Decrypts with the key ring
     /// the active OAuth configuration set. Returns how many it changed.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn oauth_revocations_due_now(&self) -> Result<usize, ManagedStoreError> {
+    pub async fn oauth_revocations_due_now(&self) -> Result<usize, ManagedStoreError> {
         let ring = self
             .oauth_revocation_capture()
             .ok_or_else(|| ManagedStoreError::EncryptionKeyMissing("oauth".into()))?
             .ring;
         let ids: Vec<String> = {
-            let conn = self.connection.lock().unwrap();
-            let mut statement = conn
-                .prepare("SELECT revocation_id FROM oauth_revocations WHERE ciphertext IS NOT NULL")
-                .map_err(sql_unavailable)?;
-            collect_rows(
-                statement
-                    .query_map([], |row| row.get(0))
-                    .map_err(sql_unavailable)?,
-            )?
+            let conn = self.begin(Class::Snapshot).await?;
+            let statement =
+                "SELECT revocation_id FROM oauth_revocations WHERE ciphertext IS NOT NULL";
+            let ids = collect_rows(conn.fetch(statement, bind![], |row| row.get(0)).await?)?;
+            conn.commit().await?;
+            ids
         };
         for id in &ids {
             self.oauth_revocation_update(&ring, id, |row| {
@@ -664,7 +724,8 @@ impl ManagedStore {
                     material.make_due();
                 }
                 row.due_at = 0;
-            })?;
+            })
+            .await?;
         }
         Ok(ids.len())
     }

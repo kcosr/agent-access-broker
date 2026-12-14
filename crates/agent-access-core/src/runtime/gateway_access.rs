@@ -67,7 +67,7 @@ impl GatewayAccess {
         } = self
         {
             let (store, fence) = material.as_ref().clone();
-            super::managed_store_blocking(move || store.validate_credential_material_fence(&fence))
+            async move { store.validate_credential_material_fence(&fence).await }
                 .await
                 .map_err(super::provider_error_from_managed_store)?;
         }
@@ -518,7 +518,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn imported_material_recheck_keeps_tokio_timers_live_while_store_is_locked() {
         use base64::Engine;
-        use std::sync::mpsc;
         use std::time::Duration;
         let temp = tempfile::TempDir::new().unwrap();
         #[cfg(unix)]
@@ -527,17 +526,9 @@ mod tests {
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let registry = crate::ConfiguredExecutionContexts::from_config(None).unwrap();
-        let store = crate::ManagedStore::open(
-            &crate::ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: temp.path().join("store.sqlite").display().to_string(),
-                auto_migrate: true,
-                require_registered_principal_for_invocation: false,
-            },
-            &registry,
-            crate::ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         store
             .create_principal(
                 crate::PrincipalWriteRequest {
@@ -553,6 +544,7 @@ mod tests {
                 },
                 &registry,
             )
+            .await
             .unwrap();
         let key_path = temp.path().join("key");
         std::fs::write(
@@ -585,6 +577,7 @@ mod tests {
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let (credential, fence) = store
             .resolve_user_credential_with_material_fence(
@@ -595,25 +588,18 @@ mod tests {
                 &["token".into()],
                 None,
             )
+            .await
             .unwrap();
         let access = GatewayAccess::ImportedStatic {
             credential,
             placement: agent_access_provider::CredentialPlacement::bearer(),
             personal_fence: Some(Box::new((store.clone(), fence.clone()))),
         };
-        let (locked, ready) = tokio::sync::oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let mut released_normally = false;
-            store.with_credential_test_connection_lock(|| {
-                locked.send(()).unwrap();
-                // Watchdog bounds a regression that mistakenly blocks the sole
-                // Tokio worker; it does not establish the expected test ordering.
-                released_normally = released.recv_timeout(Duration::from_secs(5)).is_ok();
-            });
-            released_normally
-        });
-        ready.await.unwrap();
+        let mut blocker = store.pg_client().await;
+        let tx = blocker.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE credentials IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
         fence.validate_current().unwrap();
         let recheck = access.recheck_imported_material();
         tokio::pin!(recheck);
@@ -622,12 +608,8 @@ mod tests {
             result = &mut recheck => panic!("locked store check completed before its release: {result:?}"),
             _ = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
-        release.send(()).unwrap();
+        tx.rollback().await.unwrap();
         recheck.await.unwrap();
-        assert!(
-            holder.join().unwrap(),
-            "store watchdog fired before Tokio's timer"
-        );
     }
 
     #[test]

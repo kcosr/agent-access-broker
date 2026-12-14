@@ -834,6 +834,8 @@ impl MicrosoftOidcHttpClient {
             .apply(reqwest::Client::builder())
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            // Every retry needs a new authority check, including HTTP/2.
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(10))
             .no_proxy()

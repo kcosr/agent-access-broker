@@ -505,10 +505,28 @@ pub(super) fn prepare_protocol_request_body(
             if done {
                 return None;
             }
-            let next = match timeout(idle, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => Some(Err(GatewayBodyError::IdleTimeout)),
+            let next = tokio::select! {
+                biased;
+                () = gateway_transfer_interrupted(progress.transfer.get()) => None,
+                result = timeout(idle, stream.next()) => match result {
+                    Ok(next) => next,
+                    Err(_) => Some(Err(GatewayBodyError::IdleTimeout)),
+                },
             };
+            // Suspension can race a ready read. Never return a newly read
+            // frame to the upstream transport after losing this term.
+            if progress
+                .transfer
+                .get()
+                .is_some_and(|transfer| !transfer.can_continue())
+            {
+                owner._permits.take();
+                progress.finish_audit(Some(ReasonCode::ManagedStoreUnavailable));
+                return Some((
+                    Err(io::Error::other("gateway transfer interrupted")),
+                    (stream, failure, progress, idle, sent, cap, true, owner),
+                ));
+            }
             let bytes = match next {
                 None => {
                     progress.mark_complete();

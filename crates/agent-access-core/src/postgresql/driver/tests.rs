@@ -7,6 +7,7 @@ use super::{Class, Driver, Outcome, Transaction, sql};
 use crate::postgresql::{config::PostgresqlTls, test_support::Database};
 
 mod auth;
+mod dispatch;
 mod pgbouncer;
 pub(crate) mod wire;
 

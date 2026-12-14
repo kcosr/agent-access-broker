@@ -5,8 +5,8 @@ use crate::imports::{
     ImportedDiscoveryCredential, ImportedInvocationLimit,
 };
 use crate::{
-    AggregateInvocationLimitConfig, InvocationLimit, InvocationLimitConfig, ManagedStoreConfig,
-    PrincipalRole, PrincipalWriteRequest,
+    AggregateInvocationLimitConfig, InvocationLimit, InvocationLimitConfig, PrincipalRole,
+    PrincipalWriteRequest,
 };
 
 struct Fixture {
@@ -14,7 +14,7 @@ struct Fixture {
     config: BrokerConfig,
 }
 
-fn fixture() -> Fixture {
+async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let mut config = crate::runtime::tests::base_fake_config();
     config.identity.authority = "managed".into();
@@ -23,19 +23,11 @@ fn fixture() -> Fixture {
     config.policy.grants.clear();
     config.policy.resources.clear();
     config.policy.resource_groups.clear();
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory
-            .path()
-            .join("store")
-            .join("store.sqlite")
-            .display()
-            .to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    });
+    crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .configure(&mut config, false);
     config.limits.upload_spool_dir = directory.path().join("spool").display().to_string();
-    let initial = BrokerRuntime::new(config.clone()).unwrap();
+    let initial = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = initial.managed_store().unwrap();
     store
         .create_principal(
@@ -52,6 +44,7 @@ fn fixture() -> Fixture {
             },
             &crate::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     // Retained imports load even when their adapter and operator gate are no
     // longer available. No provider build or upstream connection is needed.
@@ -78,6 +71,7 @@ fn fixture() -> Fixture {
                 "admin",
                 |_| Ok(()),
             )
+            .await
             .unwrap();
     }
     drop(initial);
@@ -142,7 +136,7 @@ fn assert_aggregate_limits(runtime: &BrokerRuntime) {
     assert_eq!(from_source.aggregate_limits(), &expected);
 }
 
-fn update(
+async fn update(
     runtime: &BrokerRuntime,
     service: &str,
     change: impl FnOnce(&mut ImportedServiceRecord),
@@ -151,6 +145,7 @@ fn update(
     change(&mut record);
     let prepared = runtime
         .prepare_imported_service_change(&record, None)
+        .await
         .unwrap();
     runtime
         .managed_store()
@@ -168,6 +163,7 @@ fn update(
             },
             |catalog| runtime.with_imported_catalog(catalog.clone(), prepared),
         )
+        .await
         .unwrap()
         .value
 }
@@ -189,9 +185,9 @@ fn config_errors(error: ConfigError) -> String {
 
 #[tokio::test]
 async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_independently() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     crate::validate_broker_config(&fixture.config).unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert_limits(&runtime, "records", 2, 10, 7);
     assert_limits(&runtime, "other_import", 2, 10, 11);
     assert_eq!(
@@ -213,6 +209,7 @@ async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_in
             limit: crate::InvocationLimit::new(3, 15).unwrap(),
             actor: "admin".into(),
         })
+        .await
         .unwrap();
     let personal = runtime
         .effective_invocation_limit("admin", "records")
@@ -237,7 +234,9 @@ async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_in
         .get_mut("records")
         .unwrap()
         .max_wait = None;
-    let reloaded = BrokerRuntime::new_for_reload(config.clone(), &runtime).unwrap();
+    let reloaded = BrokerRuntime::reload_for_test(config.clone(), &runtime)
+        .await
+        .unwrap();
     assert_limits(&reloaded, "records", 2, 10, 11);
 
     // Catalog loading follows managed_store, not imports.enabled or either
@@ -245,32 +244,36 @@ async fn imported_limits_startup_and_reload_resolve_toml_wait_and_stored_rate_in
     // and changes identity/policy back to TOML.
     config.identity.authority = "toml".into();
     config.policy.authority = "toml".into();
-    let restarted = BrokerRuntime::new(config).unwrap();
+    let restarted = BrokerRuntime::new(config).await.unwrap();
     assert_limits(&restarted, "records", 2, 10, 11);
 }
 
-#[test]
-fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() {
-    let fixture = fixture();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+#[tokio::test]
+async fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() {
+    let fixture = fixture().await;
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let runtime = update(&runtime, "other_import", |record| {
         record.definition.display_name = "Other records".into();
-    });
+    })
+    .await;
     assert_limits(&runtime, "records", 2, 10, 7);
     let runtime = update(&runtime, "records", |record| {
         record.definition.invocation_limit = Some(ImportedInvocationLimit {
             requests: 4,
             window_seconds: 20,
         });
-    });
+    })
+    .await;
     assert_limits(&runtime, "records", 4, 20, 7);
     let runtime = update(&runtime, "records", |record| {
         record.definition.invocation_limit = None;
-    });
+    })
+    .await;
     assert_limits(&runtime, "records", 9, 30, 7);
     let mut runtime = update(&runtime, "other_import", |record| {
         record.definition.invocation_limit = None;
-    });
+    })
+    .await;
     assert_limits(&runtime, "other_import", 100, 60, 11);
 
     // A successful discovery refresh publishes a new catalog even when its
@@ -278,6 +281,7 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
     let record = runtime.imported_catalog().service("records").unwrap();
     let prepared = runtime
         .prepare_imported_service_change(record, None)
+        .await
         .unwrap();
     let refreshed = runtime
         .managed_store()
@@ -296,6 +300,7 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
             },
             |catalog| runtime.with_imported_catalog(catalog.clone(), prepared),
         )
+        .await
         .unwrap();
     runtime = refreshed.value;
     assert_limits(&runtime, "records", 9, 30, 7);
@@ -304,9 +309,9 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
         ImportedServiceStatus::Disabled,
         ImportedServiceStatus::Retired,
     ] {
-        runtime = update(&runtime, "records", |record| record.status = status);
+        runtime = update(&runtime, "records", |record| record.status = status).await;
         assert_limits(&runtime, "records", 9, 30, 7);
-        let restarted = BrokerRuntime::new(fixture.config.clone()).unwrap();
+        let restarted = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
         assert_eq!(
             restarted
                 .imported_catalog()
@@ -319,10 +324,10 @@ fn imported_limit_publications_preserve_wait_and_restore_source_rate_fallback() 
     }
 }
 
-#[test]
-fn imported_limit_unknown_names_fail_startup_and_reload_after_catalog_loading() {
-    let fixture = fixture();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+#[tokio::test]
+async fn imported_limit_unknown_names_fail_startup_and_reload_after_catalog_loading() {
+    let fixture = fixture().await;
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let mut config = fixture.config.clone();
     let limit = config
         .limits
@@ -337,8 +342,8 @@ fn imported_limit_unknown_names_fail_startup_and_reload_after_catalog_loading() 
         .insert("reocrds".into(), limit);
     crate::validate_broker_config(&config).unwrap();
     for error in [
-        failure(BrokerRuntime::new(config.clone())),
-        failure(BrokerRuntime::new_for_reload(config, &runtime)),
+        failure(BrokerRuntime::new(config.clone()).await),
+        failure(BrokerRuntime::reload_for_test(config, &runtime).await),
     ] {
         assert!(
             error
@@ -349,10 +354,10 @@ fn imported_limit_unknown_names_fail_startup_and_reload_after_catalog_loading() 
     assert_limits(&runtime, "records", 2, 10, 7);
 }
 
-#[test]
-fn aggregate_unknown_names_fail_startup_and_reload_after_catalog_loading() {
-    let fixture = fixture();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+#[tokio::test]
+async fn aggregate_unknown_names_fail_startup_and_reload_after_catalog_loading() {
+    let fixture = fixture().await;
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let mut config = fixture.config.clone();
     let limit = config
         .limits
@@ -367,8 +372,8 @@ fn aggregate_unknown_names_fail_startup_and_reload_after_catalog_loading() {
         .insert("reocrds".into(), limit);
     crate::validate_broker_config(&config).unwrap();
     for error in [
-        failure(BrokerRuntime::new(config.clone())),
-        failure(BrokerRuntime::new_for_reload(config, &runtime)),
+        failure(BrokerRuntime::new(config.clone()).await),
+        failure(BrokerRuntime::reload_for_test(config, &runtime).await),
     ] {
         assert!(
             error.contains(
@@ -380,9 +385,9 @@ fn aggregate_unknown_names_fail_startup_and_reload_after_catalog_loading() {
     assert_aggregate_limits(&runtime);
 }
 
-#[test]
-fn aggregate_offline_deferral_keeps_name_syntax_and_rate_validation() {
-    let fixture = fixture();
+#[tokio::test]
+async fn aggregate_offline_deferral_keeps_name_syntax_and_rate_validation() {
+    let fixture = fixture().await;
     for service in ["records/invalid", "missing"] {
         let mut config = fixture.config.clone();
         config.limits.invocations.aggregate.insert(
@@ -419,9 +424,9 @@ fn aggregate_offline_deferral_keeps_name_syntax_and_rate_validation() {
     );
 }
 
-#[test]
-fn imported_limit_offline_deferral_keeps_name_syntax_and_limit_validation() {
-    let fixture = fixture();
+#[tokio::test]
+async fn imported_limit_offline_deferral_keeps_name_syntax_and_limit_validation() {
+    let fixture = fixture().await;
     for service in ["records/invalid", "missing"] {
         let mut config = fixture.config.clone();
         config.limits.invocations.services.insert(

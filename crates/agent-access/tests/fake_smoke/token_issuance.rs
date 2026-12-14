@@ -1,7 +1,9 @@
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use super::*;
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalRole, PrincipalWriteRequest,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    PrincipalRole, PrincipalWriteRequest,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -21,17 +23,8 @@ async fn cli_issuance_policy_and_inherited_read_only_tokens_drive_a_real_broker(
         },
     ))
     .unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: files.join("resource-policy.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -47,6 +40,7 @@ async fn cli_issuance_policy_and_inherited_read_only_tokens_drive_a_real_broker(
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", files.join("hash-key").display()),
@@ -65,10 +59,15 @@ async fn cli_issuance_policy_and_inherited_read_only_tokens_drive_a_real_broker(
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap();
     let admin_path = files.secret_file("admin.token", admin.token).unwrap();
     drop(store);
-    let broker = application.config_document(document).start().await.unwrap();
+    let broker = application
+        .managed_document(&pg, document)
+        .start()
+        .await
+        .unwrap();
     let url = broker.public_url();
     let run = |token: &Path, args: &[&str], success: bool| -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-access"));

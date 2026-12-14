@@ -9,7 +9,7 @@ use tokio_postgres::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Binding, Deposit, Envelope, Error, Identity, Locked, Permit};
+use super::{Binding, Deposit, DepositStatus, Envelope, Error, Identity, Locked, Permit};
 use crate::{
     CredentialKeyRing,
     postgresql::driver::{Class, Driver, Transaction},
@@ -89,6 +89,7 @@ impl Permit {
                 issued_at: field(&row, "issued_at")?,
             },
             capability,
+            retry_until: Instant::now() + std::time::Duration::from_secs(300),
         })
     }
 
@@ -109,24 +110,30 @@ impl Deposit {
     /// This is the only statement a displaced sender may submit. Its evidence
     /// cannot authorize a grant. The CTE samples the clock only after locking
     /// the permit, so an on-time insert remains eligible across a delayed commit.
-    /// A false result carries no information about the original installation.
-    pub(crate) async fn submit(&self, driver: &Driver, deadline: Instant) -> Result<bool, Error> {
+    /// A snapshot match without a lock is a transient collision. Match every
+    /// immutable field again when locking. Only the receipt clock sampled
+    /// afterwards can authorize a deposit.
+    pub(crate) async fn submit(
+        &self,
+        driver: &Driver,
+        deadline: Instant,
+    ) -> Result<DepositStatus, Error> {
         let tx = driver.begin_until(Class::Auxiliary, deadline).await?;
         let inserted = self.append(&tx).await?;
         tx.commit().await?;
         Ok(inserted)
     }
 
-    pub(super) async fn append(&self, tx: &Transaction) -> Result<bool, Error> {
+    pub(super) async fn append(&self, tx: &Transaction) -> Result<DepositStatus, Error> {
         if tx.class() != Class::Auxiliary {
             return Err(Error::Invalid);
         }
         let id = &self.identity;
         let b = &id.binding;
-        let inserted = tx
-            .execute_typed(
-                "WITH allowed AS MATERIALIZED (
-                 SELECT attempt_id,issued_key_id,issued_at,accept_until
+        let row = tx
+            .query_typed_one(
+                "WITH candidate AS MATERIALIZED (
+                 SELECT *
                  FROM main.oauth_refresh_permits
                  WHERE attempt_id=$1 AND deployment_id=$2 AND holder_id=$3 AND generation=$4
                    AND owner_principal_id=$5 AND registration_id=$6 AND config_fingerprint=$7
@@ -136,15 +143,31 @@ impl Deposit {
                    AND issued_key_id=$15 AND capability_hash=sha256($16)
                    AND issued_at=$17 AND octet_length($18)=12
                    AND octet_length($19) BETWEEN 17 AND 135168
-                 FOR UPDATE SKIP LOCKED
+             ), allowed AS MATERIALIZED (
+                 SELECT p.attempt_id,p.issued_key_id,p.issued_at,p.accept_until
+                 FROM main.oauth_refresh_permits p
+                 JOIN candidate c ON c.attempt_id=p.attempt_id AND p=c
+                 FOR UPDATE OF p SKIP LOCKED
              ), sampled AS MATERIALIZED (
                  SELECT *,clock_timestamp() AS received_at FROM allowed
+             ), appended AS (
+                 INSERT INTO main.oauth_refresh_results
+                     (attempt_id,payload_version,key_id,nonce,ciphertext,received_at)
+                 SELECT attempt_id,1,issued_key_id,$18,$19,received_at FROM sampled
+                 WHERE received_at>=issued_at AND received_at<accept_until
+                 ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id
              )
-             INSERT INTO main.oauth_refresh_results
-                 (attempt_id,payload_version,key_id,nonce,ciphertext,received_at)
-             SELECT attempt_id,1,issued_key_id,$18,$19,received_at FROM sampled
-             WHERE received_at>=issued_at AND received_at<accept_until
-             ON CONFLICT (attempt_id) DO NOTHING",
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM appended) THEN 'accepted'
+                         WHEN EXISTS (
+                             SELECT 1 FROM allowed a
+                               JOIN main.oauth_refresh_results r USING (attempt_id)
+                             WHERE r.payload_version=1 AND r.key_id=a.issued_key_id
+                               AND r.nonce=$18 AND r.ciphertext=$19
+                               AND r.received_at>=a.issued_at AND r.received_at<a.accept_until
+                         ) THEN 'accepted'
+                         WHEN EXISTS (SELECT 1 FROM candidate)
+                          AND NOT EXISTS (SELECT 1 FROM allowed) THEN 'busy'
+                         ELSE 'refused' END AS status",
                 &[
                     (&id.attempt_id, Type::UUID),
                     (&b.deployment_id, Type::UUID),
@@ -168,7 +191,12 @@ impl Deposit {
                 ],
             )
             .await?;
-        Ok(inserted == 1)
+        match field::<String>(&row, "status")?.as_str() {
+            "accepted" => Ok(DepositStatus::Accepted),
+            "busy" => Ok(DepositStatus::Busy),
+            "refused" => Ok(DepositStatus::Refused),
+            _ => Err(Error::Invalid),
+        }
     }
 }
 
@@ -206,13 +234,14 @@ pub(crate) async fn lock(tx: &Transaction, attempt_id: Uuid) -> Result<Option<Lo
     let issued_at: DateTime<Utc> = field(&row, "issued_at")?;
     let accept_until: DateTime<Utc> = field(&row, "accept_until")?;
     let now: DateTime<Utc> = field(&row, "db_now")?;
+    // Always expose the immutable attempt. A corrupted result may be
+    // quarantined or explicitly abandoned, but cannot block expiry of the
+    // independently verified active predecessor.
+    let mut receipt_valid = true;
     let envelope = if let Some(received) = field::<Option<DateTime<Utc>>>(&row, "received_at")? {
-        if received < issued_at
-            || received >= accept_until
-            || field::<i32>(&row, "payload_version")? != 1
-        {
-            return Err(Error::Invalid);
-        }
+        receipt_valid = received >= issued_at
+            && received < accept_until
+            && field::<i32>(&row, "payload_version")? == 1;
         Some(Envelope {
             key_id: field(&row, "key_id")?,
             nonce: array(&row, "nonce")?,
@@ -225,6 +254,7 @@ pub(crate) async fn lock(tx: &Transaction, attempt_id: Uuid) -> Result<Option<Lo
         tx,
         now,
         deposit_expired: now >= accept_until,
+        receipt_valid,
         identity: Identity {
             attempt_id,
             binding: Binding {

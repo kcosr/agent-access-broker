@@ -1,0 +1,322 @@
+//! Route each new request, including requests on a pre-existing connection.
+//! Only the service shell and a TLS identity belong to the connection.
+
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use agent_access_core::postgresql::ownership::{Permit, Transfer};
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, HttpBody},
+    extract::{ConnectInfo, Request},
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
+};
+use futures_util::future::BoxFuture;
+use hyper::body::{Frame, SizeHint};
+use serde_json::json;
+use tower::ServiceExt;
+
+use super::{Servers, Service, ShutdownCoordinator};
+use crate::owner_drain::OwnerLease;
+
+#[cfg(test)]
+mod tests;
+
+impl Service {
+    pub(super) fn listen(
+        self: &Arc<Self>,
+        servers: &mut Servers,
+        shutdown: &ShutdownCoordinator,
+        listener: tokio::net::TcpListener,
+        gateway: bool,
+    ) -> Result<()> {
+        let tls = self.tls(gateway).map(|initial| {
+            let site = self.clone();
+            Arc::new(move || site.tls(gateway).unwrap_or_else(|| initial.clone()))
+                as crate::http_server::TlsConfigProvider
+        });
+        let name = if gateway { "gateway" } else { "public" };
+        tracing::info!(event = "broker_listening", nodeId = %self.staged.load().node_id, listener = name,
+            address = %listener.local_addr()?, scheme = if tls.is_some() { "https" } else { "http" });
+        servers.serve(listener, self.router(gateway), shutdown.clone(), tls, name);
+        Ok(())
+    }
+
+    fn tls(&self, gateway: bool) -> Option<Arc<rustls::ServerConfig>> {
+        let identities = match self.active.load_full() {
+            Some(owner) => owner.state.current().listener_tls.clone(),
+            None => self.staged.load().listener_tls.clone(),
+        };
+        if gateway {
+            identities.gateway
+        } else {
+            identities.public
+        }
+    }
+
+    pub(super) fn router(self: &Arc<Self>, gateway: bool) -> Router {
+        let site = self.clone();
+        let router = Router::new().fallback(move |request: Request| {
+            let site = site.clone();
+            async move { site.request(request, gateway).await }
+        });
+        if gateway {
+            router
+        } else {
+            router.layer(axum::middleware::from_fn(
+                crate::handlers::applications::protocol_error_contract,
+            ))
+        }
+    }
+
+    async fn request(&self, mut request: Request, gateway: bool) -> Response {
+        let monitor = !gateway && matches!(*request.method(), Method::GET | Method::HEAD);
+        if monitor && request.uri().path() == "/v1/healthz" {
+            return Json(json!({"status": "ok"})).into_response();
+        }
+        let readiness = monitor && request.uri().path() == "/v1/readyz";
+        let format = if readiness {
+            FailureFormat::Readiness
+        } else if gateway {
+            FailureFormat::Gateway
+        } else if request.uri().path() == "/mcp" || request.uri().path().starts_with("/mcp/") {
+            FailureFormat::Mcp
+        } else {
+            FailureFormat::Json
+        };
+        if readiness
+            && request.method() == Method::GET
+            && let Some(route) = &self.route
+            && let Some(peer) = request.extensions().get::<ConnectInfo<SocketAddr>>()
+            && let Some(config) = &self.staged.load().config.deployment.route_check
+            && config.accepts(peer.0.ip(), request.headers())
+        {
+            route.confirmed();
+        }
+        request.headers_mut().remove("x-broker-route-check");
+
+        let Some(active) = self.active.load_full() else {
+            return format.unavailable(false);
+        };
+        let Some(request_lease) = active.requests.try_register() else {
+            return format.unavailable(false);
+        };
+        let Ok(permit) = active.term.admit() else {
+            return format.unavailable(false);
+        };
+        if readiness {
+            // A probe neither initiates nor waits for a full integrity scan.
+            return if permit.scope(active.ready()).await
+                && permit.can_dispatch()
+                && self
+                    .active
+                    .load_full()
+                    .is_some_and(|now| Arc::ptr_eq(&now, &active))
+            {
+                Json(json!({"status": "ready"})).into_response()
+            } else {
+                format.unavailable(false)
+            };
+        }
+        let app = if gateway {
+            let Some(router) = active.gateway.as_ref() else {
+                return format.unavailable(false);
+            };
+            router
+        } else {
+            &active.public
+        };
+        // The HTTP response is independent of any outbound provider effect.
+        // Retain the exact term and cancellation handle even if the handler
+        // itself is still awaiting the result when a suspension occurs.
+        let Ok(transfer) = permit.start_transfer() else {
+            return format.unavailable(false);
+        };
+        let mut response = permit
+            .scope(app.clone().oneshot(request))
+            .await
+            .unwrap_or_else(|never| match never {});
+        let completed = completed_invocation(&mut response);
+        let transfer = match response.extensions_mut().remove::<Transfer>() {
+            Some(upstream) if upstream.belongs_to(&permit) => upstream,
+            Some(_) => {
+                permit.sync_scope(|| drop(response));
+                return format.unavailable(true);
+            }
+            None => transfer,
+        };
+        if !completed && !transfer.can_continue() {
+            permit.sync_scope(|| drop(response));
+            return format.unavailable(true);
+        }
+        response.map(|body| {
+            Body::new(ServingBody::new(
+                body,
+                permit,
+                transfer,
+                request_lease,
+                completed,
+            ))
+        })
+    }
+}
+
+struct ActiveResponse {
+    permit: Permit,
+    transfer: Transfer,
+    cancelled: BoxFuture<'static, ()>,
+    _request: OwnerLease,
+    completed: bool,
+}
+
+struct ServingBody {
+    body: Body,
+    owner: Option<ActiveResponse>,
+}
+
+impl ServingBody {
+    fn new(
+        body: Body,
+        permit: Permit,
+        transfer: Transfer,
+        request: OwnerLease,
+        completed: bool,
+    ) -> Self {
+        let listener = transfer.clone();
+        Self {
+            body,
+            owner: Some(ActiveResponse {
+                permit,
+                transfer,
+                cancelled: Box::pin(async move { listener.cancelled().await }),
+                _request: request,
+                completed,
+            }),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            // A terminal audit initiated on drop must inherit this admission.
+            owner
+                .permit
+                .sync_scope(|| drop(std::mem::take(&mut self.body)));
+        }
+    }
+}
+
+impl Drop for ServingBody {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl HttpBody for ServingBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let Some(owner) = this.owner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if owner.completed
+            || (owner.cancelled.as_mut().poll(cx).is_pending() && owner.transfer.can_continue())
+        {
+            let frame = owner
+                .permit
+                .sync_scope(|| Pin::new(&mut this.body).poll_frame(cx));
+            if owner.transfer.can_continue()
+                || (owner.completed && frame.is_ready() && this.body.is_end_stream())
+            {
+                if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+                    this.finish();
+                }
+                return frame;
+            }
+        }
+        this.finish();
+        Poll::Ready(Some(Err(axum::Error::new(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "managed response interrupted",
+        )))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+fn completed_invocation(response: &mut Response) -> bool {
+    response
+        .extensions_mut()
+        .remove::<crate::handlers::data::CompletedInvocation>()
+        .is_some()
+        && response.extensions().get::<Transfer>().is_none()
+        && !response.headers().contains_key("set-cookie")
+        && !response.headers().contains_key("location")
+}
+
+#[derive(Clone, Copy)]
+enum FailureFormat {
+    Readiness,
+    Gateway,
+    Mcp,
+    Json,
+}
+
+impl FailureFormat {
+    fn unavailable(self, interrupted: bool) -> Response {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let (execution, message) = if interrupted {
+            (
+                "unknown",
+                "Broker operation interrupted. Check the outcome before retrying.",
+            )
+        } else {
+            ("not_dispatched", "Broker is not accepting new work.")
+        };
+        let response = match self {
+            Self::Readiness => (
+                status,
+                Json(json!({
+                    "status": "not_ready", "reason": "active runtime is not ready"
+                })),
+            )
+                .into_response(),
+            Self::Gateway => {
+                (status, format!("{message} (executionState={execution})\n")).into_response()
+            }
+            Self::Mcp => (
+                status,
+                Json(json!({
+                    "error": message, "executionState": execution, "retrySafe": false,
+                })),
+            )
+                .into_response(),
+            Self::Json => (
+                status,
+                Json(json!({
+                    "decision": "error", "reasonCode": "managed_store_unavailable",
+                    "error": {"message": message},
+                    "result": {"executionState": execution, "retrySafe": false}
+                })),
+            )
+                .into_response(),
+        };
+        ([("cache-control", "no-store")], response).into_response()
+    }
+}

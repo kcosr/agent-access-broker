@@ -238,6 +238,7 @@ async fn lookup_fixture(
                 attributes: Default::default(),
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     fixture
@@ -245,7 +246,7 @@ async fn lookup_fixture(
 
 impl OAuthFixture {
     /// Grants alice `record.locate` on collection `alpha` in `context`.
-    fn grant_locate(&self, id: &str, mode: &str, context: &str, priority: Option<i32>) {
+    async fn grant_locate(&self, id: &str, mode: &str, context: &str, priority: Option<i32>) {
         self.runtime
             .create_managed_policy_grant(ManagedPolicyGrantCreateRequest {
                 grant_id: Some(id.into()),
@@ -263,6 +264,7 @@ impl OAuthFixture {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
 
@@ -318,7 +320,9 @@ fn assert_one_delegated_binding(seen: &[(&'static str, Seen)]) -> DelegatedBindi
 async fn lookups_and_execution_share_one_lease_and_one_recovery() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", None)
+        .await;
     fixture.connect("").await;
     fixture.successive_refreshes().await;
 
@@ -360,8 +364,12 @@ async fn lookups_and_execution_share_one_lease_and_one_recovery() {
 async fn shared_lookup_planning_lends_the_execution_lease_to_execution_lookups() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, true).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", Some(10));
-    fixture.grant_locate("locate-service", "service", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", Some(10))
+        .await;
+    fixture
+        .grant_locate("locate-service", "service", "default", None)
+        .await;
     fixture.connect("").await;
 
     let (status, body) = fixture
@@ -406,7 +414,9 @@ async fn shared_lookup_planning_lends_the_execution_lease_to_execution_lookups()
 async fn requests_without_a_candidate_grant_acquire_nothing() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-setup-only", "per_user", "setup-only", None);
+    fixture
+        .grant_locate("locate-setup-only", "per_user", "setup-only", None)
+        .await;
     fixture.connect_expiring("", 1).await;
     fixture.successive_refreshes().await;
     // The first access is now due for refresh.
@@ -430,7 +440,9 @@ async fn requests_without_a_candidate_grant_acquire_nothing() {
     assert_eq!(record["agentRequestId"], "locate-no-candidate");
     assert!(record.get("credentialConnection").is_none(), "{record}");
 
-    fixture.grant_locate("locate-default", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-default", "per_user", "default", None)
+        .await;
     let (status, body) = fixture
         .invoke(
             "record.locate",
@@ -455,7 +467,9 @@ async fn requests_without_a_candidate_grant_acquire_nothing() {
 async fn a_final_denial_after_a_delegated_lookup_dispatches_nothing() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", None)
+        .await;
     fixture.connect("").await;
 
     let (status, body) = fixture
@@ -497,7 +511,9 @@ async fn a_final_denial_after_a_delegated_lookup_dispatches_nothing() {
 async fn a_throttled_lookup_recovery_is_reported_with_its_retry_time() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", None)
+        .await;
     fixture.connect("").await;
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
@@ -528,7 +544,9 @@ async fn a_throttled_lookup_recovery_is_reported_with_its_retry_time() {
 async fn pending_consent_blocks_delegated_lookups_before_scope_resolution() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", None)
+        .await;
     fixture.connect("").await;
     let reconnect = fixture
         .browser(
@@ -560,28 +578,31 @@ async fn pending_consent_blocks_delegated_lookups_before_scope_resolution() {
 async fn discovery_offers_lookup_backed_actions_once_connected() {
     let provider = Arc::new(LookupRecordsProvider::default());
     let fixture = lookup_fixture(&provider, false).await;
-    fixture.grant_locate("locate-personal", "per_user", "default", None);
+    fixture
+        .grant_locate("locate-personal", "per_user", "default", None)
+        .await;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         "Authorization",
         format!("Bearer {}", fixture.agent_token).parse().unwrap(),
     );
-    let identity = fixture.runtime.resolve_identity(&headers).unwrap();
+    let identity = fixture.runtime.resolve_identity(&headers).await.unwrap();
     let context = ExecutionContext::new("default").unwrap();
-    let discover = || {
+    let discover = async || {
         fixture
             .runtime
             .service_capabilities(&identity, &context, "oauth_stub")
+            .await
             .unwrap()
     };
 
-    let unconnected = discover();
+    let unconnected = discover().await;
     assert!(unconnected.actions.is_empty());
     assert_eq!(unconnected.availability.requirements.len(), 1);
     assert_eq!(unconnected.availability.requirements[0].resolution, "user");
 
     fixture.connect("").await;
-    let connected = discover();
+    let connected = discover().await;
     assert_eq!(
         connected.availability.state,
         agent_access_core::AvailabilityState::Available

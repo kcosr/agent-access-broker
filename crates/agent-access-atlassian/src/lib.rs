@@ -12,7 +12,7 @@ mod oauth;
 
 pub use access::{
     AtlassianAccessError, AtlassianCredential, AtlassianDownloadError, AtlassianWriteVerification,
-    PresentedAccess, is_delegated_access_failure,
+    PresentedAccess, first_write_access_failure, is_delegated_access_failure, is_transfer_refusal,
 };
 pub use oauth::{ATLASSIAN_OAUTH_AUDIENCE, ATLASSIAN_OAUTH_DIALECT};
 

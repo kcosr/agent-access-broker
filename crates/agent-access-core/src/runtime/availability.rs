@@ -84,12 +84,32 @@ impl UnavailableCredential {
         }
     }
 
+    fn from_store(error: ManagedStoreError) -> Self {
+        // A failed query cannot establish that a credential is absent.
+        // OperationFailed also occurs outside the managed store.
+        let failed = matches!(error, ManagedStoreError::StorageFailure);
+        let error = provider_error_from_managed_store(error);
+        if !failed {
+            return Self::from_provider(error);
+        }
+        Self {
+            reason: error.reason_code().as_str().into(),
+            unknown: true,
+            administrator: true,
+            failure: Some(Box::new(error)),
+        }
+    }
+
     fn from_provider(error: ProviderError) -> Self {
-        let unknown = error.reason_code() == ReasonCode::ManagedStoreUnavailable;
+        let unknown = matches!(
+            error.reason_code().standard(),
+            Some(ReasonCode::ManagedStoreUnavailable | ReasonCode::ManagedStoreOutcomeUnknown)
+        );
         let administrator = matches!(
             error.reason_code().standard(),
             Some(
                 ReasonCode::ManagedStoreUnavailable
+                    | ReasonCode::ManagedStoreOutcomeUnknown
                     | ReasonCode::ManagedStoreMigrationRequired
                     | ReasonCode::EncryptionKeyMissing
                     | ReasonCode::EncryptionKeyInvalid
@@ -133,7 +153,7 @@ impl UnavailableCredential {
 }
 
 impl BrokerRuntime {
-    pub(super) fn available_service_descriptors(
+    pub(super) async fn available_service_descriptors(
         &self,
         identity: &IdentityContext,
         context: &ExecutionContext,
@@ -143,9 +163,11 @@ impl BrokerRuntime {
         let Ok(token) = parsed_agent_invoke_token_caveats(identity) else {
             return Vec::new();
         };
-        self.visible_service_descriptors_for_service(identity, context, snapshot, selected)
-            .into_iter()
-            .map(|descriptor| {
+        let descriptors =
+            self.visible_service_descriptors_for_service(identity, context, snapshot, selected);
+        let mut available = Vec::with_capacity(descriptors.len());
+        for descriptor in descriptors {
+            available.push(
                 self.available_service_descriptor(
                     descriptor,
                     identity,
@@ -153,15 +175,17 @@ impl BrokerRuntime {
                     snapshot,
                     token.as_ref(),
                 )
-            })
-            .collect()
+                .await,
+            );
+        }
+        available
     }
 
     /// Whether caller discovery lists `action` for `identity` in `context`:
     /// [`Self::available_service_descriptors`] on `snapshot`, with the
     /// catalog's own policy, token and local credential checks. Like
     /// discovery, it contacts no upstream, refreshes no OAuth connection and
-    /// records no credential use; its store reads run off the async executor.
+    /// records no credential use. Its store reads use the managed database pool.
     /// A failed check counts as not listed.
     pub(super) async fn caller_discovers_action(
         &self,
@@ -171,21 +195,13 @@ impl BrokerRuntime {
         service: &str,
         action: &str,
     ) -> bool {
-        let runtime = self.clone();
-        let snapshot = Arc::clone(snapshot);
-        let (identity, context) = (identity.clone(), context.clone());
-        let (service, action) = (service.to_owned(), action.to_owned());
-        managed_store_blocking(move || {
-            Ok(runtime
-                .available_service_descriptors(&identity, &context, &snapshot, Some(&service))
-                .iter()
-                .any(|available| available.descriptor.action(&action).is_some()))
-        })
-        .await
-        .unwrap_or(false)
+        self.available_service_descriptors(identity, context, snapshot, Some(service))
+            .await
+            .iter()
+            .any(|available| available.descriptor.action(action).is_some())
     }
 
-    fn available_service_descriptor(
+    async fn available_service_descriptor(
         &self,
         mut descriptor: ServiceDescriptor,
         identity: &IdentityContext,
@@ -294,16 +310,20 @@ impl BrokerRuntime {
                 for needed_mode in needed {
                     let static_lookup =
                         needed_mode == "per_user" && action.lookup.credential_required();
-                    let result = checks
-                        .entry((needed_mode, static_lookup))
-                        .or_insert_with(|| {
-                            self.check_discovery_credential(
-                                &descriptor.service,
-                                needed_mode,
-                                identity,
-                                static_lookup,
-                            )
-                        });
+                    let result = match checks.entry((needed_mode, static_lookup)) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let result = self
+                                .check_discovery_credential(
+                                    &descriptor.service,
+                                    needed_mode,
+                                    identity,
+                                    static_lookup,
+                                )
+                                .await;
+                            entry.insert(result)
+                        }
+                    };
                     if let Err(error) = result {
                         usable = false;
                         unknown |= error.unknown;
@@ -396,13 +416,14 @@ impl BrokerRuntime {
     /// Whether the caller's execution credential for `mode` is locally
     /// usable, by the check caller discovery applies: `Err(None)` when it is
     /// absent, `Err(Some(error))` when the store or its keys failed.
-    pub(super) fn execution_credential_check(
+    pub(super) async fn execution_credential_check(
         &self,
         service: &str,
         mode: &str,
         identity: &IdentityContext,
     ) -> Result<(), Option<Box<ProviderError>>> {
         self.check_discovery_credential(service, mode, identity, false)
+            .await
             .map_err(|unavailable| unavailable.failure)
     }
 
@@ -410,7 +431,7 @@ impl BrokerRuntime {
     /// `personal_lookup` marks a `per_user` credential the action's lookups
     /// also use, which is needed even when the service needs no execution
     /// credential.
-    fn check_discovery_credential(
+    async fn check_discovery_credential(
         &self,
         service: &str,
         mode: &str,
@@ -465,9 +486,9 @@ impl BrokerRuntime {
                         .requirement(ImportedCredentialPurpose::Execution)
                         .ok_or_else(UnavailableCredential::missing)?,
                 )
+                .await
                 .map(drop)
-                .map_err(provider_error_from_managed_store)
-                .map_err(UnavailableCredential::from_provider);
+                .map_err(UnavailableCredential::from_store);
         }
         let credential = match mode {
             "service" => self.effective_credentials.service.get(service),
@@ -476,7 +497,7 @@ impl BrokerRuntime {
         }
         .ok_or_else(UnavailableCredential::missing)?;
         if credential.kind == "connection" {
-            return self.check_connection_credential(service, identity);
+            return self.check_connection_credential(service, identity).await;
         }
         load_execution_credential(service, mode, credential, Some(identity))
             .map(drop)
@@ -489,7 +510,7 @@ impl BrokerRuntime {
     /// `service`'s credential connection: the stored token row, or the OAuth
     /// connection, which serves execution and lookups alike. An unavailable
     /// selection is reported as an administrator requirement.
-    fn check_connection_credential(
+    async fn check_connection_credential(
         &self,
         service: &str,
         identity: &IdentityContext,
@@ -505,6 +526,7 @@ impl BrokerRuntime {
                 };
                 manager
                     .check_credential(&identity.principal, &oauth.binding())
+                    .await
                     .map_err(UnavailableCredential::from_oauth)
             }
             crate::Selection::Token(profiles) => {
@@ -523,12 +545,11 @@ impl BrokerRuntime {
                         crate::CONNECTION_CREDENTIAL_NAME,
                         profiles,
                         self.imported_connection_requirement(connection.id)
-                            .map_err(provider_error_from_managed_store)
-                            .map_err(UnavailableCredential::from_provider)?
+                            .map_err(UnavailableCredential::from_store)?
                             .as_ref(),
                     )
-                    .map_err(provider_error_from_managed_store)
-                    .map_err(UnavailableCredential::from_provider)
+                    .await
+                    .map_err(UnavailableCredential::from_store)
             }
         }
     }

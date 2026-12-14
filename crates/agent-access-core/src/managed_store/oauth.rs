@@ -76,7 +76,7 @@ pub(super) struct Row {
     pub(super) nonce: Vec<u8>,
     pub(super) ciphertext: Vec<u8>,
 }
-fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+fn from_row(r: &Record) -> Decoded<Row> {
     Ok(Row {
         owner: r.get(0)?,
         registration: r.get(1)?,
@@ -124,22 +124,22 @@ pub(super) fn decrypt(ring: &CredentialKeyRing, row: &Row) -> Result<SlotState, 
 /// Rewrites a stored slot's plaintext JSON in place, under the same
 /// generation and fingerprint, as an earlier version might have stored it.
 #[cfg(test)]
-pub(crate) fn edit_stored_slot_json(
+pub(crate) async fn edit_stored_slot_json(
     store: &ManagedStore,
     ring: &CredentialKeyRing,
     owner: &str,
     registration: &str,
     edit: impl FnOnce(&mut serde_json::Value),
 ) {
-    let conn = store.connection.lock().unwrap();
+    let conn = store.begin(Class::Exclusive).await.unwrap();
     let row = conn
-        .query_row(
+        .fetch_one(
             &format!(
-                "SELECT {COLUMNS} FROM oauth_slots WHERE owner_principal_id=?1 AND registration_id=?2"
+                "SELECT {COLUMNS} FROM oauth_slots WHERE owner_principal_id=$1 AND registration_id=$2"
             ),
-            params![owner, registration],
+            bind![owner, registration],
             from_row,
-        )
+        ).await
         .unwrap();
     let mut state = serde_json::to_value(decrypt(ring, &row).unwrap()).unwrap();
     edit(&mut state);
@@ -152,10 +152,11 @@ pub(crate) fn edit_stored_slot_json(
     )
     .unwrap();
     conn.execute(
-        "UPDATE oauth_slots SET nonce=?3, ciphertext=?4 WHERE owner_principal_id=?1 AND registration_id=?2",
-        params![owner, registration, encrypted.nonce, encrypted.ciphertext],
-    )
+        "UPDATE oauth_slots SET nonce=$3, ciphertext=$4 WHERE owner_principal_id=$1 AND registration_id=$2",
+        bind![owner, registration, encrypted.nonce, encrypted.ciphertext],
+    ).await
     .unwrap();
+    conn.commit().await.unwrap();
 }
 
 const COLUMNS: &str =
@@ -171,58 +172,102 @@ pub(crate) struct ReconciledRegistration {
 }
 
 /// Every slot `owner` holds, decrypted, by registration.
-pub(super) fn owner_slots(
-    conn: &Connection,
+pub(super) async fn owner_slots(
+    conn: &Session,
     ring: &CredentialKeyRing,
     owner: &str,
 ) -> Result<Vec<(String, SlotState)>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {COLUMNS} FROM oauth_slots WHERE owner_principal_id=?1"
-        ))
-        .map_err(sql_unavailable)?;
+    let statement = &format!("SELECT {COLUMNS} FROM oauth_slots WHERE owner_principal_id=$1");
     let rows = collect_rows(
-        statement
-            .query_map([owner], from_row)
+        conn.fetch(statement, bind![owner], from_row)
+            .await
             .map_err(sql_unavailable)?,
     )?;
     rows.into_iter()
         .map(|row| Ok((row.registration.clone(), decrypt(ring, &row)?)))
         .collect()
 }
-fn read(
-    conn: &Connection,
+pub(super) async fn read(
+    conn: &Session,
     ring: &CredentialKeyRing,
     owner: &str,
     registration: &str,
 ) -> Result<Option<SlotState>, ManagedStoreError> {
-    let row = conn.query_row(&format!("SELECT {COLUMNS} FROM oauth_slots WHERE owner_principal_id=?1 AND registration_id=?2"),params![owner,registration],from_row)
-        .optional().map_err(sql_unavailable)?;
+    let row = conn
+        .fetch_optional(
+            &format!(
+                "SELECT {COLUMNS} FROM oauth_slots
+                WHERE owner_principal_id=$1 AND registration_id=$2"
+            ),
+            bind![owner, registration],
+            from_row,
+        )
+        .await?;
     row.map(|r| decrypt(ring, &r)).transpose()
 }
-fn write(
-    conn: &Connection,
+pub(super) async fn write(
+    conn: &Session,
     ring: &CredentialKeyRing,
     owner: &str,
     registration: &str,
     state: &SlotState,
 ) -> Result<(), ManagedStoreError> {
     let encrypted = encrypt(ring, owner, registration, state, ring.active_key_id())?;
-    conn.execute("INSERT INTO oauth_slots(owner_principal_id,registration_id,generation,config_fingerprint,payload_version,key_id,nonce,ciphertext,updated_at,discovery_revision) VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8,?9) ON CONFLICT(owner_principal_id,registration_id) DO UPDATE SET generation=excluded.generation,config_fingerprint=excluded.config_fingerprint,key_id=excluded.key_id,nonce=excluded.nonce,ciphertext=excluded.ciphertext,updated_at=excluded.updated_at,discovery_revision=excluded.discovery_revision",
-        params![owner,registration,state.generation,state.config_fingerprint,encrypted.key_id,encrypted.nonce,encrypted.ciphertext,now_string(),state.discovery_revision()]).map_err(sql_unavailable)?;
+    conn.execute(
+        "INSERT INTO oauth_slots(
+           owner_principal_id, registration_id, generation, config_fingerprint,
+           payload_version, key_id, nonce, ciphertext, updated_at, discovery_revision
+         ) VALUES($1,$2,$3,$4,1,$5,$6,$7,$8,$9)
+         ON CONFLICT(owner_principal_id,registration_id) DO UPDATE SET
+           generation=excluded.generation, config_fingerprint=excluded.config_fingerprint,
+           key_id=excluded.key_id, nonce=excluded.nonce, ciphertext=excluded.ciphertext,
+           updated_at=excluded.updated_at, discovery_revision=excluded.discovery_revision",
+        bind![
+            owner,
+            registration,
+            state.generation,
+            state.config_fingerprint,
+            encrypted.key_id,
+            encrypted.nonce,
+            encrypted.ciphertext,
+            now_string(),
+            state.discovery_revision(),
+        ],
+    )
+    .await?;
     Ok(())
 }
 
-pub(crate) fn check_session(
-    conn: &Connection,
+pub(crate) async fn check_session(
+    conn: &Session,
     owner: &str,
     session: &str,
 ) -> Result<(), OAuthError> {
-    require_self_service(conn, owner).map_err(|error| match error {
-        ManagedStoreError::SelfServiceDisabled => OAuthError::SelfServiceDisabled,
-        _ => OAuthError::Principal,
-    })?;
-    let allowed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM browser_sessions s JOIN broker_tokens t ON t.token_id=s.token_id JOIN principal_login_methods l ON l.login_method_id=s.login_method_id WHERE s.token_id=?1 AND s.principal_id=?2 AND t.principal_id=?2 AND t.token_class IN ('user_manage','admin') AND t.revoked_at IS NULL AND t.paused_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>?3) AND l.status='active' AND s.password_change_required=0)",params![session,owner,normalized_now_string()],|r|r.get(0)).map_err(|_|OAuthError::Storage)?;
+    require_self_service(conn, owner)
+        .await
+        .map_err(|error| match error {
+            ManagedStoreError::SelfServiceDisabled => OAuthError::SelfServiceDisabled,
+            ManagedStoreError::PrincipalDisabled | ManagedStoreError::PrincipalNotFound => {
+                OAuthError::Principal
+            }
+            other => other.into(),
+        })?;
+    let allowed: bool = conn
+        .fetch_one(
+            "SELECT EXISTS(
+           SELECT 1 FROM browser_sessions s
+           JOIN broker_tokens t ON t.token_id=s.token_id
+           JOIN principal_login_methods l ON l.login_method_id=s.login_method_id
+           WHERE s.token_id=$1 AND s.principal_id=$2 AND t.principal_id=$2
+             AND t.token_class IN ('user_manage','admin')
+             AND t.revoked_at IS NULL AND t.paused_at IS NULL
+             AND (t.expires_at IS NULL OR t.expires_at>$3)
+             AND l.status='active' AND s.password_change_required=0
+         )",
+            bind![session, owner, normalized_now_string()],
+            |r| r.get(0),
+        )
+        .await?;
     if !allowed {
         return Err(OAuthError::InvalidFlow);
     }
@@ -242,14 +287,14 @@ pub(crate) fn check_session(
 /// administrator-discovery admission. A connection rebound to another
 /// registration or profile, or a flow naming a service that no longer
 /// consumes the registration, is stale.
-pub(crate) fn check_admission(
-    conn: &Connection,
+pub(crate) async fn check_admission(
+    conn: &Session,
     owner: &str,
     admission: &OAuthManagementAdmission,
     binding: &OAuthBinding,
     runtime: &crate::BrokerRuntime,
 ) -> Result<(), OAuthError> {
-    let owner_kind = super::principal_kind_at_conn(conn, owner).map_err(|_| OAuthError::Storage)?;
+    let owner_kind = super::principal_kind_at_conn(conn, owner).await?;
     let credentials = runtime.effective_credentials();
     let mut consumers = Vec::new();
     for (id, connection) in &credentials.connections {
@@ -280,22 +325,21 @@ pub(crate) fn check_admission(
                     .require_import_destination(&record.definition)
                     .is_ok()
                 && super::imported_store::oauth_admission_version(conn, service, record.version)
-                    .map_err(|_| OAuthError::Storage)?;
+                    .await?;
             if !current {
                 fenced = true;
                 continue;
             }
             if runtime
                 .has_per_user_setup_grant_at_conn(conn, owner, service)
-                .map_err(|_| OAuthError::Storage)?
-                || super::imported_store::admin_oauth_admission(conn, owner, service)
-                    .map_err(|_| OAuthError::Storage)?
+                .await?
+                || super::imported_store::admin_oauth_admission(conn, owner, service).await?
             {
                 return Ok(());
             }
         } else if runtime
             .has_per_user_setup_grant_at_conn(conn, owner, service)
-            .map_err(|_| OAuthError::Storage)?
+            .await?
         {
             return Ok(());
         }
@@ -308,145 +352,188 @@ pub(crate) fn check_admission(
 }
 /// The external subject of the owner's active login method at the external
 /// sign-in `provider`, such as `microsoft`, when they have linked one.
-pub(crate) fn linked_login_subject(
-    conn: &Connection,
+pub(crate) async fn linked_login_subject(
+    conn: &Session,
     owner: &str,
     provider: &str,
 ) -> Result<Option<String>, OAuthError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT external_subject FROM principal_login_methods
-         WHERE principal_id = ?1 AND method = 'oidc' AND external_provider = ?2
+         WHERE principal_id = $1 AND method = 'oidc' AND external_provider = $2
            AND status = 'active'",
-        params![owner, provider],
+        bind![owner, provider],
         |row| row.get(0),
     )
-    .optional()
-    .map_err(|_| OAuthError::Storage)
+    .await
+    .map_err(OAuthError::from)
 }
-fn active(conn: &Connection, owner: &str) -> Result<(), OAuthError> {
-    let p = principal_by_id_without_groups(conn, owner).map_err(|_| OAuthError::Principal)?;
+/// Wall time shared by all owners, sampled only after acquiring this transaction's lock.
+pub(crate) async fn clock(tx: &Session) -> Result<i64, ManagedStoreError> {
+    Ok(tx
+        .fetch_one(
+            "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+            bind![],
+            |r| r.get(0),
+        )
+        .await?)
+}
+
+pub(super) async fn active(conn: &Session, owner: &str) -> Result<(), OAuthError> {
+    let p = principal_by_id_without_groups(conn, owner)
+        .await
+        .map_err(|error| match error {
+            ManagedStoreError::PrincipalDisabled | ManagedStoreError::PrincipalNotFound => {
+                OAuthError::Principal
+            }
+            other => other.into(),
+        })?;
     if p.status != "active" || p.kind != "user" {
         return Err(OAuthError::Principal);
     }
     Ok(())
 }
 
+/// A domain-level refusal leaves a healthy socket. Explicitly finish the
+/// session on those paths too, keeping the original reason on rollback.
+pub(super) async fn finish<T>(tx: Session, result: Result<T, OAuthError>) -> Result<T, OAuthError> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 impl ManagedStore {
+    pub(crate) async fn oauth_clock(&self) -> Result<i64, ManagedStoreError> {
+        let tx = self.begin(Class::Read).await?;
+        let result = clock(&tx).await;
+        tx.finish(result).await
+    }
+
     /// Applies a slot change under its ownership and configuration transaction.
     /// Returning no replacement leaves the persisted slot untouched, including
     /// its absence; any other work in the callback shares this transaction.
-    pub(crate) fn oauth_update<T>(
+    pub(crate) async fn oauth_update<T>(
         &self,
         ring: &CredentialKeyRing,
         owner: &str,
         registration: &str,
         configuration: &str,
-        change: impl FnOnce(
-            &Connection,
+        change: impl AsyncFnOnce(
+            &Session,
             Option<SlotState>,
         ) -> Result<(Option<SlotState>, T), OAuthError>,
     ) -> Result<T, OAuthError> {
-        let mut conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| OAuthError::Storage)?;
-        check_configuration(&tx, registration, configuration)?;
-        active(&tx, owner)?;
-        let current = read(&tx, ring, owner, registration)?;
-        let (next, result) = change(&tx, current)?;
-        if let Some(next) = next {
-            write(&tx, ring, owner, registration, &next)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            check_configuration(&tx, registration, configuration).await?;
+            active(&tx, owner).await?;
+            let current = read(&tx, ring, owner, registration).await?;
+            let (next, result) = change(&tx, current).await?;
+            if let Some(next) = next {
+                write(&tx, ring, owner, registration, &next).await?;
+            }
+            Ok(result)
         }
-        tx.commit().map_err(|_| OAuthError::Storage)?;
-        Ok(result)
+        .await;
+        finish(tx, result).await
     }
-    pub(crate) fn oauth_linked_login_subject(
+    pub(crate) async fn oauth_linked_login_subject(
         &self,
         owner: &str,
         provider: &str,
     ) -> Result<Option<String>, OAuthError> {
-        let conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
-        linked_login_subject(&conn, owner, provider)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = linked_login_subject(&conn, owner, provider).await;
+        finish(conn, result).await
     }
-    pub(crate) fn oauth_read(
+    pub(crate) async fn oauth_read(
         &self,
         ring: &CredentialKeyRing,
         owner: &str,
         registration: &str,
         configuration: &str,
     ) -> Result<Option<SlotState>, OAuthError> {
-        let conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
-        check_configuration(&conn, registration, configuration)?;
-        active(&conn, owner)?;
-        Ok(read(&conn, ring, owner, registration)?)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            check_configuration(&conn, registration, configuration).await?;
+            active(&conn, owner).await?;
+            Ok(read(&conn, ring, owner, registration).await?)
+        }
+        .await;
+        finish(conn, result).await
     }
-    pub(crate) fn oauth_reconcile(
+    pub(crate) async fn oauth_reconcile(
         &self,
         ring: &CredentialKeyRing,
         registrations: &BTreeMap<String, ReconciledRegistration>,
         directory_switch: Option<bool>,
     ) -> Result<(), OAuthError> {
-        let mut conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| OAuthError::Storage)?;
-        tx.execute("DELETE FROM oauth_registrations", [])
-            .map_err(|_| OAuthError::Storage)?;
-        for (id, registration) in registrations {
-            tx.execute(
-                "INSERT INTO oauth_registrations(registration_id,fingerprint) VALUES(?1,?2)",
-                params![id, registration.fingerprint],
-            )
-            .map_err(|_| OAuthError::Storage)?;
-        }
-        let rows = {
-            let mut statement = tx
-                .prepare(&format!("SELECT {COLUMNS} FROM oauth_slots"))
-                .map_err(|_| OAuthError::Storage)?;
-            collect_rows(
-                statement
-                    .query_map([], from_row)
-                    .map_err(|_| OAuthError::Storage)?,
-            )?
-        };
-        let mut events = Vec::new();
-        for row in rows {
-            // A changed registration may have no client the provider
-            // accepts revocation from, so its slots end without one.
-            if registrations
-                .get(&row.registration)
-                .map(|registration| &registration.fingerprint)
-                != Some(&row.fingerprint)
-            {
-                events.push((
-                    row.owner.clone(),
-                    row.registration.clone(),
-                    "configuration_invalidated",
-                ));
-                // Deleting the slot also deletes every flow/attempt ID. Late jobs cannot install without a matching ID.
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            tx.execute("DELETE FROM oauth_registrations", bind![])
+                .await?;
+            for (id, registration) in registrations {
                 tx.execute(
-                    "DELETE FROM oauth_slots WHERE owner_principal_id=?1 AND registration_id=?2",
-                    params![row.owner, row.registration],
+                    "INSERT INTO oauth_registrations(registration_id,fingerprint) VALUES($1,$2)",
+                    bind![id, registration.fingerprint],
                 )
-                .map_err(|_| OAuthError::Storage)?;
-            } else {
-                let mut state = decrypt(ring, &row)?;
-                let revision = &registrations[&row.registration].credential_revision;
-                if state.credential_revision != *revision {
+                .await?;
+            }
+            // A registration retired in this transaction can never regain its
+            // old permits, even if the exact configuration is later restored.
+            super::oauth_revocation::abandon_retired(&tx, clock(&tx).await?).await?;
+            let rows = {
+                let statement = &format!("SELECT {COLUMNS} FROM oauth_slots");
+                collect_rows(tx.fetch(statement, bind![], from_row).await?)?
+            };
+            let mut events = Vec::new();
+            for row in rows {
+                // A changed registration may have no client the provider
+                // accepts revocation from, so its slots end without one.
+                if registrations
+                    .get(&row.registration)
+                    .map(|registration| &registration.fingerprint)
+                    != Some(&row.fingerprint)
+                {
                     events.push((
                         row.owner.clone(),
                         row.registration.clone(),
-                        "application_credential_rotated",
+                        "configuration_invalidated",
                     ));
-                    state.reconcile_credential(revision);
-                    write(&tx, ring, &row.owner, &row.registration, &state)?;
+                    // Deleting the slot also deletes every flow/attempt ID. Late jobs cannot install without a matching ID.
+                    tx.execute(
+                        "DELETE FROM oauth_slots
+                         WHERE owner_principal_id=$1 AND registration_id=$2",
+                        bind![row.owner, row.registration],
+                    )
+                    .await?;
+                } else {
+                    let mut state = decrypt(ring, &row)?;
+                    let revision = &registrations[&row.registration].credential_revision;
+                    if state.credential_revision != *revision {
+                        events.push((
+                            row.owner.clone(),
+                            row.registration.clone(),
+                            "application_credential_rotated",
+                        ));
+                        state.reconcile_credential(revision);
+                        write(&tx, ring, &row.owner, &row.registration, &state).await?;
+                    }
                 }
             }
+            if let Some(enabled) = directory_switch {
+                super::microsoft_directory::apply_switch_tx(&tx, enabled).await?;
+            }
+            Ok(events)
         }
-        if let Some(enabled) = directory_switch {
-            super::microsoft_directory::apply_switch_tx(&tx, enabled)?;
-        }
-        tx.commit().map_err(|_| OAuthError::Storage)?;
+        .await;
+        let events = finish(tx, result).await?;
         self.configure_oauth_revocation(Some(super::oauth_revocation::RevocationCapture {
             ring: ring.clone(),
             registrations: registrations
@@ -463,58 +550,65 @@ impl ManagedStore {
 }
 
 #[cfg(test)]
-pub(crate) fn test_fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
+pub(crate) fn test_key_ring(active: &str) -> CredentialKeyRing {
+    CredentialKeyRing {
+        active_key: active.into(),
+        keys: Arc::new(BTreeMap::from([
+            ("one".into(), [1u8; 32]),
+            ("two".into(), [2u8; 32]),
+        ])),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_fixture() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
     let dir = tempfile::TempDir::new().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: dir.path().join("oauth.sqlite").display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: true,
-        },
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    let ring = CredentialKeyRing {
-        active_key: "one".into(),
-        keys: Arc::new(BTreeMap::from([
-            ("one".into(), [1u8; 32]),
-            ("two".into(), [2u8; 32]),
-        ])),
-    };
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    let ring = test_key_ring("one");
     {
-        let conn = store.connection.lock().unwrap();
-        conn.execute_batch(r#"INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by,role,self_service_enabled) VALUES('user','user','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','user',1);
+        test_sql(&store,r#"INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by,role,self_service_enabled) VALUES('user','user','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','user',1);
             INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by,role,self_service_enabled) VALUES('admin','user','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','admin',0);
             INSERT INTO principal_login_methods(login_method_id,principal_id,method,status,password_hash_phc,created_at,updated_at,created_by,updated_by) VALUES('login','user','local_password','active','unused-test-password-hash','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','admin');
             INSERT INTO broker_tokens(token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,created_by) VALUES('session','session-hash','user','browser','user_manage','[]','2026-01-01T00:00:00Z','admin');
             INSERT INTO browser_sessions(token_id,principal_id,login_method,login_method_id,auth_time,created_at) VALUES('session','user','local_password','login','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
             INSERT INTO policy_grants(grant_id,grant_order,service,actions_json,resources_json,credential_mode,status,version,created_at,created_by,updated_at,updated_by) VALUES('oauth','0','oauth_stub','["account.view"]','{"resourceIds":[],"resourceGroupIds":[]}','per_user','active',1,'2026-01-01T00:00:00Z','admin','2026-01-01T00:00:00Z','admin');
             INSERT INTO policy_grant_subjects VALUES('oauth','user:user',0);
-            INSERT INTO policy_grant_contexts VALUES('oauth','default',0);"#).unwrap();
+            INSERT INTO policy_grant_contexts VALUES('oauth','default',0);"#).await;
     }
     (dir, store, ring)
 }
 
 #[cfg(test)]
-pub(crate) fn test_sql(store: &ManagedStore, sql: &str) {
-    store.connection.lock().unwrap().execute_batch(sql).unwrap();
+pub(crate) async fn test_sql(store: &ManagedStore, sql: &str) {
+    let tx = store.begin(Class::Exclusive).await.unwrap();
+    tx.raw().batch_execute(sql).await.unwrap();
+    tx.commit().await.unwrap();
 }
 
-pub(super) fn check_ready(
-    conn: &Connection,
+#[cfg(test)]
+pub(crate) async fn test_rows(store: &ManagedStore, sql: &str) -> Vec<tokio_postgres::Row> {
+    let tx = store.begin(Class::Read).await.unwrap();
+    let rows = tx.raw().query_typed(sql, &[]).await.unwrap();
+    tx.commit().await.unwrap();
+    rows
+}
+
+pub(super) async fn check_ready(
+    conn: &Session,
     ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
-    let mut stmt = conn
-        .prepare(&format!("SELECT {COLUMNS} FROM oauth_slots"))
+    let stmt = &format!("SELECT {COLUMNS} FROM oauth_slots");
+    let rows = conn
+        .fetch(stmt, bind![], from_row)
+        .await
         .map_err(sql_unavailable)?;
-    let rows = stmt.query_map([], from_row).map_err(sql_unavailable)?;
     for row in rows {
         let row = row.map_err(sql_unavailable)?;
         let ring = ring.ok_or_else(|| ManagedStoreError::EncryptionKeyMissing(row.key.clone()))?;
@@ -522,81 +616,91 @@ pub(super) fn check_ready(
     }
     Ok(())
 }
-pub(super) fn rewrap(
-    conn: &mut Connection,
+pub(super) async fn rewrap(
+    store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = conn.transaction().map_err(sql_unavailable)?;
-    let rows = {
-        let mut stmt = tx
-            .prepare(&format!(
-                "SELECT {COLUMNS} FROM oauth_slots WHERE key_id=?1"
-            ))
-            .map_err(sql_unavailable)?;
-        collect_rows(stmt.query_map([from], from_row).map_err(sql_unavailable)?)?
-    };
-    let count = rows.len() as u64;
-    for row in rows {
-        let state = decrypt(ring, &row)?;
-        let encrypted = encrypt(ring, &row.owner, &row.registration, &state, to)?;
-        tx.execute("UPDATE oauth_slots SET key_id=?3,nonce=?4,ciphertext=?5 WHERE owner_principal_id=?1 AND registration_id=?2",params![row.owner,row.registration,to,encrypted.nonce,encrypted.ciphertext]).map_err(sql_unavailable)?;
+    let tx = store.begin(Class::Exclusive).await?;
+    let result = async {
+        let rows = {
+            let stmt = &format!("SELECT {COLUMNS} FROM oauth_slots WHERE key_id=$1");
+            collect_rows(
+                tx.fetch(stmt, bind![from], from_row)
+                    .await
+                    .map_err(sql_unavailable)?,
+            )?
+        };
+        let count = rows.len() as u64;
+        for row in rows {
+            let state = decrypt(ring, &row)?;
+            let encrypted = encrypt(ring, &row.owner, &row.registration, &state, to)?;
+            tx.execute(
+                "UPDATE oauth_slots SET key_id=$3, nonce=$4, ciphertext=$5
+             WHERE owner_principal_id=$1 AND registration_id=$2",
+                bind![
+                    row.owner,
+                    row.registration,
+                    to,
+                    encrypted.nonce,
+                    encrypted.ciphertext
+                ],
+            )
+            .await?;
+        }
+        Ok(count)
     }
-    tx.commit().map_err(sql_unavailable)?;
-    Ok(count)
+    .await;
+    tx.finish(result).await
 }
 
-fn check_configuration(
-    conn: &Connection,
+pub(super) async fn check_configuration(
+    conn: &Session,
     registration: &str,
     configuration: &str,
 ) -> Result<(), OAuthError> {
     let current: Option<String> = conn
-        .query_row(
-            "SELECT fingerprint FROM oauth_registrations WHERE registration_id=?1",
-            [registration],
+        .fetch_optional(
+            "SELECT fingerprint FROM oauth_registrations WHERE registration_id=$1",
+            bind![registration],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(|_| OAuthError::Storage)?;
+        .await?;
     if current.as_deref() != Some(configuration) {
         return Err(OAuthError::Stale);
     }
     Ok(())
 }
 impl ManagedStore {
-    pub(crate) fn oauth_disable_all(
+    pub(crate) async fn oauth_disable_all(
         &self,
         directory_switch: Option<bool>,
     ) -> Result<(), OAuthError> {
-        let mut conn = self.connection.lock().map_err(|_| OAuthError::Storage)?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| OAuthError::Storage)?;
-        let affected = {
-            let mut statement = tx
-                .prepare("SELECT owner_principal_id,registration_id FROM oauth_slots")
-                .map_err(|_| OAuthError::Storage)?;
-            collect_rows(
-                statement
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let affected = {
+                let statement = "SELECT owner_principal_id,registration_id FROM oauth_slots";
+                collect_rows(
+                    tx.fetch(statement, bind![], |row| {
+                        Ok((row.get::<String>(0)?, row.get::<String>(1)?))
                     })
-                    .map_err(|_| OAuthError::Storage)?,
-            )?
-        };
-        tx.execute("DELETE FROM oauth_slots", [])
-            .map_err(|_| OAuthError::Storage)?;
-        tx.execute("DELETE FROM oauth_registrations", [])
-            .map_err(|_| OAuthError::Storage)?;
-        // Without a registration no client can revoke the kept families.
-        let abandoned =
-            super::oauth_revocation::abandon_all(&tx, crate::oauth::revocation::clock())?;
-        if let Some(enabled) = directory_switch {
-            super::microsoft_directory::apply_switch_tx(&tx, enabled)?;
+                    .await?,
+                )?
+            };
+            tx.execute("DELETE FROM oauth_slots", bind![]).await?;
+            tx.execute("DELETE FROM oauth_registrations", bind![])
+                .await?;
+            // Without a registration no client can revoke the kept families.
+            let abandoned =
+                super::oauth_revocation::abandon_retired(&tx, clock(&tx).await?).await?;
+            if let Some(enabled) = directory_switch {
+                super::microsoft_directory::apply_switch_tx(&tx, enabled).await?;
+            }
+            Ok((affected, abandoned))
         }
-        tx.commit().map_err(|_| OAuthError::Storage)?;
+        .await;
+        let (affected, abandoned) = finish(tx, result).await?;
         self.configure_oauth_revocation(None);
         for (owner, registration) in affected {
             tracing::info!(target:"agent_access_core::oauth",event="activation_reconciliation",owner,registration,outcome="oauth_disabled");
@@ -608,22 +712,12 @@ impl ManagedStore {
     }
 }
 
-/// The additive revision column leaves existing encrypted OAuth slots intact.
-pub(super) fn validate_discovery_revision_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    super::imported_store::validate_structure_with_extension(
-        conn,
-        include_str!("oauth_discovery_revision.sql"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn snapshot_aad_key_readiness_rewrap_and_principal_disable() {
-        let (_dir, store, ring) = test_fixture();
+    #[tokio::test]
+    async fn snapshot_aad_key_readiness_rewrap_and_principal_disable() {
+        let (_dir, store, ring) = test_fixture().await;
         store
             .oauth_reconcile(
                 &ring,
@@ -637,6 +731,7 @@ mod tests {
                 )]),
                 None,
             )
+            .await
             .unwrap();
         let state = SlotState {
             generation: "generation".into(),
@@ -646,48 +741,47 @@ mod tests {
             connection: None,
         };
         store
-            .oauth_update(&ring, "user", "stub", "fingerprint", |_, _| {
+            .oauth_update(&ring, "user", "stub", "fingerprint", async |_, _| {
                 Ok((Some(state), ()))
             })
+            .await
             .unwrap();
-        assert!(store.active_credentials_need_key_ring().unwrap());
-        assert_eq!(store.active_credential_key_ids().unwrap(), ["one"]);
-        assert!(store.check_ready(None).is_err());
-        store.check_ready(Some(&ring)).unwrap();
-        let revision = || {
-            store
-                .connection
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT discovery_revision FROM oauth_slots WHERE owner_principal_id='user'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .unwrap()
+        assert!(store.active_credentials_need_key_ring().await.unwrap());
+        assert_eq!(store.active_credential_key_ids().await.unwrap(), ["one"]);
+        assert!(store.check_ready(None).await.is_err());
+        store.check_ready(Some(&ring)).await.unwrap();
+        let revision = async || {
+            test_rows(
+                &store,
+                "SELECT discovery_revision FROM oauth_slots WHERE owner_principal_id='user'",
+            )
+            .await[0]
+                .get::<_, String>(0)
         };
-        let original_revision = revision();
+        let original_revision = revision().await;
         assert!(!original_revision.is_empty());
         assert_eq!(
             store
                 .rewrap_credentials(&ring, "one", "two", "admin")
+                .await
                 .unwrap()
                 .rewrapped,
             1
         );
-        assert_eq!(store.active_credential_key_ids().unwrap(), ["two"]);
-        assert_eq!(revision(), original_revision);
-        store.check_ready(Some(&ring)).unwrap();
+        assert_eq!(store.active_credential_key_ids().await.unwrap(), ["two"]);
+        assert_eq!(revision().await, original_revision);
+        store.check_ready(Some(&ring)).await.unwrap();
         // Altering unencrypted routing metadata must fail authenticated decryption.
-        test_sql(&store, "UPDATE oauth_slots SET generation='attacker'");
-        assert!(store.check_ready(Some(&ring)).is_err());
-        test_sql(&store, "UPDATE oauth_slots SET generation='generation'");
-        store.set_principal_enabled("user", false).unwrap();
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
-        store.set_principal_enabled("user", true).unwrap();
+        test_sql(&store, "UPDATE oauth_slots SET generation='attacker'").await;
+        assert!(store.check_ready(Some(&ring)).await.is_err());
+        test_sql(&store, "UPDATE oauth_slots SET generation='generation'").await;
+        store.set_principal_enabled("user", false).await.unwrap();
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
+        store.set_principal_enabled("user", true).await.unwrap();
         assert!(
             store
                 .oauth_read(&ring, "user", "stub", "fingerprint")
+                .await
                 .unwrap()
                 .is_none()
         );

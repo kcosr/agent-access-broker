@@ -308,7 +308,7 @@ pub(crate) struct MembershipRenewals {
 pub(crate) struct TestHooks {
     /// Replaces [`RENEWAL_WAIT`].
     pub(crate) wait: Mutex<Option<Duration>>,
-    /// Blocks the next outcome write inside its blocking store call.
+    /// Pauses the next submitted outcome inside its owned store task.
     pub(crate) commit_gate: Mutex<Option<Arc<crate::state::McpBlockingBarrier>>>,
 }
 
@@ -429,11 +429,13 @@ impl MembershipRenewals {
                             // The renewal keeps the triggering request's span
                             // for log correlation, and outlives the request.
                             self.tracker.spawn(
-                                async move {
-                                    registry.run(task_state, task_flight, permit).await;
-                                }
-                                .in_current_span()
-                                .with_current_subscriber(),
+                                agent_access_core::postgresql::ownership::Permit::inherit(
+                                    async move {
+                                        registry.run(task_state, task_flight, permit).await;
+                                    }
+                                    .in_current_span()
+                                    .with_current_subscriber(),
+                                ),
                             );
                             Some(flight)
                         }
@@ -571,11 +573,12 @@ impl MembershipRenewals {
         // them records when it ran, so the attempt interval holds.
         let clock = provider.clock_arc();
         let attempt = state
-            .token_store_call_from_snapshot(Arc::clone(&snapshot), move |runtime| {
+            .token_store_call_from_snapshot(Arc::clone(&snapshot), move |runtime| async move {
                 runtime
                     .managed_store()
                     .ok_or_else(|| ManagedStoreError::Unavailable("managed store".into()))?
                     .start_oidc_membership_renewal(&start_ring, &request, || clock.now())
+                    .await
             })
             .await;
         let start = match attempt {
@@ -659,15 +662,16 @@ impl MembershipRenewals {
         #[cfg(test)]
         let gate = self.test.commit_gate.lock().unwrap().take();
         let written = state
-            .token_store_call_from_snapshot(Arc::clone(&snapshot), move |runtime| {
+            .token_store_call_from_snapshot(Arc::clone(&snapshot), move |runtime| async move {
                 #[cfg(test)]
                 if let Some(gate) = gate {
-                    gate.wait();
+                    gate.wait_async().await;
                 }
                 runtime
                     .managed_store()
                     .ok_or_else(|| ManagedStoreError::Unavailable("managed store".into()))?
                     .commit_oidc_membership_renewal(request)
+                    .await
             })
             .await;
         let attempt = Attempt {

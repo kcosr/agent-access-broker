@@ -681,7 +681,7 @@ async fn gateway_request_body_rejects_get_bodies_and_caps_chunked_bodies() {
     assert_eq!(error.reason_code(), ReasonCode::GatewayRequestCapExceeded);
 }
 
-fn managed_gateway_body_fixture(
+async fn managed_gateway_body_fixture(
     token_action: &str,
     startup_cap: Option<usize>,
     configure: impl FnOnce(&mut BrokerConfig),
@@ -689,7 +689,7 @@ fn managed_gateway_body_fixture(
     let temp = test_temp_dir();
     let service_token_path = temp.join("gateway-early-service-token");
     let hash_key_path = temp.join("gateway-early-hash-key");
-    let store_path = temp.join("gateway-early-store.sqlite");
+
     let audit_path = temp.join("gateway-early.audit.jsonl");
     std::fs::write(&service_token_path, "upstream-token").unwrap();
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([29_u8; 32])).unwrap();
@@ -708,13 +708,8 @@ fn managed_gateway_body_fixture(
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -739,12 +734,7 @@ fn managed_gateway_body_fixture(
         .unwrap()["allow_push"] = toml::Value::Boolean(true);
 
     configure(&mut config);
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -760,6 +750,7 @@ fn managed_gateway_body_fixture(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -783,10 +774,11 @@ fn managed_gateway_body_fixture(
                 created_by: "test".to_string(),
             },
         )
+        .await
         .unwrap();
     drop(store);
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let body_hard_cap = startup_cap.unwrap_or(runtime.max_http_body_bytes());
     let audit_registry = runtime.audit_registry();
     let snapshot = RuntimeSnapshot::new(
@@ -815,7 +807,7 @@ fn managed_gateway_body_fixture(
 
 #[tokio::test]
 async fn token_disallowed_receive_pack_does_not_poll_request_body() {
-    let (state, authorization) = managed_gateway_body_fixture("repo.fetch", None, |_| {});
+    let (state, authorization) = managed_gateway_body_fixture("repo.fetch", None, |_| {}).await;
     let body_polled = Arc::new(AtomicBool::new(false));
     let body_polled_by_stream = Arc::clone(&body_polled);
     let body = Body::from_stream(stream::poll_fn(move |_| {
@@ -872,7 +864,8 @@ async fn receive_pack_probe_passes_push_admission_and_counts_as_a_pack_post() {
                 window: "1m".to_string(),
             },
         );
-    });
+    })
+    .await;
     let forwarded = receive_pack_response(
         Arc::clone(&state),
         authorization.clone(),
@@ -951,7 +944,7 @@ async fn receive_pack_probe_is_forwarded_with_the_credential_and_audited() {
         .protocol_fields
         .get_mut("git")
         .unwrap()["allow_push"] = toml::Value::Boolean(true);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -1067,7 +1060,8 @@ async fn receive_pack_probe_gets_the_refusal_of_its_push() {
                 .get_mut("gitlab_git")
                 .unwrap()
                 .allowed_upstream_hosts = vec!["https://blocked.example.com/**".into()];
-        });
+        })
+        .await;
         let mut refusals = Vec::new();
         for (request_id, body) in [
             ("gateway-refused-push", Body::from(push.clone())),
@@ -1161,7 +1155,8 @@ async fn gateway_router_streamed_receive_pack_preserves_request_cap_classificati
                     .get_mut("gitlab_git")
                     .unwrap()
                     .request_body_max_bytes = gateway_cap;
-            });
+            })
+            .await;
         let payload = receive_pack_payload(
             RECEIVE_PACK_OLD,
             RECEIVE_PACK_NEW,
@@ -1196,7 +1191,8 @@ async fn gateway_router_uses_matched_idle_timeout_and_explicit_total_timeout() {
             gateway.streaming_idle_timeout_ms = Some(500);
             gateway.protocol_fields.get_mut("git").unwrap()["deny_ref_patterns"] =
                 toml::Value::Array(vec![toml::Value::String("refs/heads/main".into())]);
-        });
+        })
+        .await;
         let payload = receive_pack_payload(
             RECEIVE_PACK_OLD,
             RECEIVE_PACK_NEW,
@@ -1239,7 +1235,7 @@ async fn token_namespace_caveat_limits_git_gateway_repository_before_forwarding(
     let temp = test_temp_dir();
     let service_token_path = temp.join("gateway-namespace-service-token");
     let hash_key_path = temp.join("gateway-namespace-hash-key");
-    let store_path = temp.join("gateway-namespace-store.sqlite");
+
     let audit_path = temp.join("gateway-namespace.audit.jsonl");
     std::fs::write(&service_token_path, "upstream-token").unwrap();
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([31_u8; 32])).unwrap();
@@ -1267,13 +1263,8 @@ async fn token_namespace_caveat_limits_git_gateway_repository_before_forwarding(
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -1310,12 +1301,7 @@ async fn token_namespace_caveat_limits_git_gateway_repository_before_forwarding(
     gateway.upstream_base_url = format!("https://{upstream_addr}");
     gateway.allowed_upstream_hosts = vec![format!("https://{upstream_addr}/**")];
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -1331,6 +1317,7 @@ async fn token_namespace_caveat_limits_git_gateway_repository_before_forwarding(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
@@ -1361,10 +1348,11 @@ async fn token_namespace_caveat_limits_git_gateway_repository_before_forwarding(
                 resource_groups: config.policy.resource_groups.clone(),
             }),
         )
+        .await
         .unwrap();
     drop(store);
 
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let body_hard_cap = runtime.max_http_body_bytes();
     let audit_registry = runtime.audit_registry();
     let snapshot = RuntimeSnapshot::new(
@@ -1468,6 +1456,91 @@ async fn prepare_gateway_request_body_streams_upload_pack_posts() {
 }
 
 #[tokio::test]
+async fn losing_the_gateway_term_interrupts_upload_and_header_waits_and_refuses_late_bytes() {
+    let (state, _) = managed_gateway_body_fixture("repo.push", None, |_| {}).await;
+    let runtime = state.current().runtime.clone();
+    let store = runtime.managed_store().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let audit = GatewayAttemptAudit {
+        runtime: &runtime,
+        method: &Method::GET,
+        upstream_url: &url,
+        egress_proxy: &serde_json::Value::Null,
+        protocol: &GatewayAuditDetails {
+            kind: "git".into(),
+            key: "git".into(),
+            facts: None,
+            path: "/".into(),
+            request_bytes: Arc::default(),
+        },
+    };
+    let limits = GatewayForwardLimits {
+        request_body_max_bytes: 1024,
+        response_body_max_bytes: 1024,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let upload = audit.start_transfer().await.unwrap().unwrap();
+    let (body, _, progress) = gateway_request_stream_body(
+        Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()),
+        &limits,
+    );
+    assert!(progress.transfer.set(upload.clone()).is_ok());
+    let read = body.collect();
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+
+    let send = send_gateway_upstream(
+        audit.start_transfer().await.unwrap(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url.clone()),
+        None,
+        None,
+        limits.idle_timeout,
+        &audit,
+        Instant::now(),
+    );
+    let expire = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut first_byte = [0u8];
+        socket.read_exact(&mut first_byte).await.unwrap();
+        // No headers or request body frames will arrive. The independent
+        // ownership signal must wake both transport waits before idle expiry.
+        store
+            .pg_client()
+            .await
+            .batch_execute("UPDATE main.broker_ownership SET lease_until = clock_timestamp()")
+            .await
+            .unwrap();
+        store.term().reconfirm();
+        upload.cancelled().await;
+        socket
+    };
+    let (sent, read, _socket) = timeout(Duration::from_secs(8), async {
+        tokio::join!(send, read, expire)
+    })
+    .await
+    .expect("ownership loss must unblock stalled I/O");
+    assert!(
+        matches!(sent, Err(error) if error.reason_code() == ReasonCode::ManagedStoreUnavailable)
+    );
+    assert!(read.is_err());
+    assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
+    assert!(!upload.can_continue());
+    assert!(audit.start_transfer().await.is_err());
+
+    // The client can poll an upload on an unrelated task after suspension.
+    let (ready, _, progress) = gateway_request_stream_body(Body::from("late"), &limits);
+    assert!(progress.transfer.set(upload).is_ok());
+    assert!(ready.collect().await.is_err());
+    assert_eq!(progress.bytes.load(Ordering::Relaxed), 0);
+    drain_gateway_test_audit(&runtime).await;
+}
+
+#[tokio::test]
 async fn gateway_send_watchdog_tracks_upload_and_response_header_idle_timeouts() {
     let result = gateway_send_with_upload_watchdog(
         std::future::pending::<Result<(), ()>>(),
@@ -1540,6 +1613,7 @@ async fn gateway_forwarding_maps_dispatched_upload_pack_cap_to_uncertain_error()
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -1621,6 +1695,7 @@ async fn unsubmitted_upload_drop_preserves_final_fence_denial() {
         &identity_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".into(),
@@ -1728,6 +1803,7 @@ async fn gateway_forwarding_preserves_upload_pack_content_encoding() {
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -1908,13 +1984,8 @@ async fn shared_cache_cannot_replay_git_discovery_between_broker_tokens() {
         }],
         groups: vec![],
     };
-    let store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: temp.join("store.sqlite").display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -1936,12 +2007,7 @@ async fn shared_cache_cannot_replay_git_discovery_between_broker_tokens() {
     let gateway = config.gateways.get_mut("gitlab_git").unwrap();
     gateway.upstream_base_url = format!("https://{upstream_addr}");
     gateway.allowed_upstream_hosts = vec![format!("https://{upstream_addr}/**")];
-    let store = agent_access_core::ManagedStore::open(
-        &store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
     let mut tokens = Vec::new();
@@ -1961,11 +2027,12 @@ async fn shared_cache_cannot_replay_git_discovery_between_broker_tokens() {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        tokens.push(store.issue_broker_token(&hasher, agent_access_core::BrokerTokenIssueRequest { principal_id: principal.into(), name: "cache test".into(), token_class: agent_access_core::BrokerTokenClass::AgentInvoke, scopes: json!({"allowedServices":["gitlab_git"], "readOnly": false, "allowedExecutionContexts":["default"]}), expires_at: None, created_by: "test".into() }).unwrap().token);
+        tokens.push(store.issue_broker_token(&hasher, agent_access_core::BrokerTokenIssueRequest { principal_id: principal.into(), name: "cache test".into(), token_class: agent_access_core::BrokerTokenClass::AgentInvoke, scopes: json!({"allowedServices":["gitlab_git"], "readOnly": false, "allowedExecutionContexts":["default"]}), expires_at: None, created_by: "test".into() }).await.unwrap().token);
     }
     drop(store);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let body_hard_cap = runtime.max_http_body_bytes();
     let audit_registry = runtime.audit_registry();
     let snapshot = RuntimeSnapshot::new(
@@ -2086,6 +2153,7 @@ async fn gateway_forwarding_sanitizes_headers_and_audits_before_upstream_respons
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -2225,7 +2293,7 @@ async fn gateway_streaming_response_outlives_global_request_timeout_while_data_f
 
     let mut config = test_forwarding_config(&token_path, &identity_token_path, &audit_path);
     config.limits.request_timeout_ms = 10;
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -2307,6 +2375,7 @@ async fn gateway_forwarding_holds_permits_until_response_body_finishes() {
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -2396,6 +2465,7 @@ async fn gateway_upstream_429_passes_through_and_is_audited_as_upstream_rate_lim
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -2489,6 +2559,7 @@ async fn gateway_streaming_response_cap_applies_without_content_length() {
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
@@ -2598,7 +2669,7 @@ async fn gateway_forwarding_streams_receive_pack_after_prefix_authorization() {
         .protocol_fields
         .get_mut("git")
         .unwrap()["allow_push"] = toml::Value::Boolean(true);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -2756,7 +2827,7 @@ async fn gateway_forwarding_receive_pack_upload_outlives_idle_timeout_while_data
         .protocol_fields
         .get_mut("git")
         .unwrap()["allow_push"] = toml::Value::Boolean(true);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let identity = runtime.identity_from_principal_groups(
         "gateway-user".to_string(),
         None,
@@ -2994,6 +3065,7 @@ async fn gateway_presents_a_static_bearer_service_credential_as_configured() {
         &identity_token_path,
         &audit_path,
     ))
+    .await
     .unwrap();
 
     assert_eq!(
@@ -3033,7 +3105,7 @@ async fn gateway_basic_service_credential_keeps_its_own_username() {
     let credential = config.credentials.service.get_mut("gitlab_git").unwrap();
     credential.kind = "basic_api_token".to_string();
     credential.username_ref = Some(format!("file:{}", username_path.display()));
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
 
     for (token_auth, request_id) in [
         (
@@ -3062,19 +3134,14 @@ async fn gateway_presents_a_per_user_managed_bearer_credential_as_configured() {
     let token_path = temp.join("gateway-presentation-unused-service-token");
     let identity_token_path = temp.join("gateway-presentation-managed-identity-token");
     let key_path = temp.join("gateway-presentation-managed-key");
-    let store_path = temp.join("gateway-presentation-managed.sqlite");
+
     let audit_path = temp.join("gateway-presentation-managed.audit.jsonl");
     std::fs::write(&token_path, "service-token").unwrap();
     std::fs::write(&identity_token_path, "identity-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([41_u8; 32])).unwrap();
     let mut config = test_forwarding_config(&token_path, &identity_token_path, &audit_path);
-    let store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -3113,12 +3180,7 @@ async fn gateway_presents_a_per_user_managed_bearer_credential_as_configured() {
         .unwrap()
         .credential_modes = vec!["per_user".to_string()];
     config.policy.grants[0].credential_mode = "per_user".to_string();
-    let store = agent_access_core::ManagedStore::open(
-        &store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -3134,9 +3196,10 @@ async fn gateway_presents_a_per_user_managed_bearer_credential_as_configured() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     drop(store);
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     runtime
         .managed_store()
         .unwrap()
@@ -3154,6 +3217,7 @@ async fn gateway_presents_a_per_user_managed_bearer_credential_as_configured() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
 
     assert_eq!(
@@ -3252,7 +3316,7 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
     let token_path = temp.join("shared-gitlab-unused-service-token");
     let identity_token_path = temp.join("shared-gitlab-identity-token");
     let key_path = temp.join("shared-gitlab-key");
-    let store_path = temp.join("shared-gitlab.sqlite");
+
     let audit_path = temp.join("shared-gitlab.audit.jsonl");
     std::fs::write(&token_path, "service-token").unwrap();
     std::fs::write(&identity_token_path, "identity-token").unwrap();
@@ -3273,13 +3337,8 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
     let descriptor = agent_access_gitlab::gitlab_descriptor(&gitlab_config);
     config.providers = agent_access_core::ProvidersConfig::new(Arc::new(crate::backend_registry()))
         .with(gitlab_config);
-    let store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.credential_encryption = Some(agent_access_core::CredentialEncryptionConfig {
         active_key: "fixture".into(),
         keys: vec![agent_access_core::CredentialEncryptionKeyConfig {
@@ -3322,12 +3381,7 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
     rest_grant.service = "gitlab".to_string();
     rest_grant.actions = vec!["project.view".to_string()];
     config.policy.grants.push(rest_grant);
-    let store = agent_access_core::ManagedStore::open(
-        &store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_principal(
             agent_access_core::PrincipalWriteRequest {
@@ -3343,6 +3397,7 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     drop(store);
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3353,6 +3408,7 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
             seen: seen.clone(),
         })],
     )
+    .await
     .unwrap();
     // One token, stored once under the connection's ID.
     runtime
@@ -3372,6 +3428,7 @@ async fn a_shared_gitlab_connection_serves_rest_and_the_git_gateway() {
             },
             agent_access_core::CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
 
     let identity = runtime.identity_from_principal_groups(
@@ -3563,6 +3620,7 @@ pub(super) fn test_forwarding_config(
             lookup: BTreeMap::new(),
         },
         managed_store: None,
+        postgresql: None,
         credential_encryption: None,
         management: agent_access_core::ManagementConfig::default(),
         broker_tokens: None,
@@ -3930,7 +3988,8 @@ async fn known_length_receive_pack_refusal_retains_head_audit_and_policy_precede
             gateway.upstream_base_url = upstream.clone();
             gateway.allowed_upstream_hosts = vec![format!("{upstream}/**")];
             gateway.request_body_max_bytes = Some(8);
-        });
+        })
+        .await;
         let runtime = state.current().runtime.clone();
         let response = build_gateway_router(state)
             .oneshot(
@@ -3989,8 +4048,9 @@ async fn refused_connection_does_not_claim_uncertain_upload_processing() {
     let audit_path = temp.join("connect-failure.jsonl");
     std::fs::write(&token, "upstream-token").unwrap();
     std::fs::write(&identity_token, "identity-token").unwrap();
-    let runtime =
-        BrokerRuntime::new(test_forwarding_config(&token, &identity_token, &audit_path)).unwrap();
+    let runtime = BrokerRuntime::new(test_forwarding_config(&token, &identity_token, &audit_path))
+        .await
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -4087,6 +4147,7 @@ async fn abandoned_pending_or_accepted_uploads_remain_uncertain_without_body_pol
         std::fs::write(&identity_token, "identity-token").unwrap();
         let runtime =
             BrokerRuntime::new(test_forwarding_config(&token, &identity_token, &audit_path))
+                .await
                 .unwrap();
         let identity = runtime.identity_from_principal_groups(
             "gateway-user".into(),

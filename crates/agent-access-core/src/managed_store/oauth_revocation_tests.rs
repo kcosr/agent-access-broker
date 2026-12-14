@@ -1,9 +1,10 @@
-//! Pending OAuth revocation storage: migration `028_oauth_revocations` from
-//! a schema-027 store, its structural validator and ledger row, key
-//! readiness, the used-key inventory, rewrap, and the frozen encrypted
-//! record.
+//! OAuth revocation rows imported from schema 046 and written on PostgreSQL.
+//! The frozen release vector, key inventory, readiness, rewrap and constraints
+//! must remain valid independently of the storage engine.
 use super::*;
+use crate::managed_store::oauth::test_sql as test_sql_revocation;
 use crate::oauth::revocation::{KeptFamily, MemberOutcome, MemberType, RevocationMember};
+use crate::postgresql::test_support::ManagedFixture;
 
 // A pending revocation as the first release of `028_oauth_revocations`
 // wrote it under key `golden` (`[9; 32]`). Upgrades must keep decrypting
@@ -60,53 +61,13 @@ fn golden_material() -> RevocationMaterial {
     }
 }
 
-fn store_at(path: &Path, through: Option<&str>) -> ManagedStore {
-    let config = ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: path.display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: false,
-    };
-    let migrations = match through {
-        Some(version) => {
-            let end = MANAGED_STORE_MIGRATIONS
-                .iter()
-                .position(|migration| migration.version == version)
-                .unwrap()
-                + 1;
-            &MANAGED_STORE_MIGRATIONS[..end]
-        }
-        None => MANAGED_STORE_MIGRATIONS,
-    };
-    ManagedStore::open_with_catalog(
-        &config,
-        &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-        ManagedStoreMigrationCatalog { migrations },
-    )
-    .unwrap()
-}
-
-fn private_dir() -> tempfile::TempDir {
-    let temp = tempfile::TempDir::new().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    temp
-}
-
-fn insert_golden(store: &ManagedStore) {
+async fn insert_golden(store: &ManagedStore) {
     let (id, fingerprint, nonce, ciphertext) = GOLDEN_REVOCATION;
-    store
-        .connection
-        .lock()
-        .unwrap()
-        .execute(
+    let tx = store.begin(Class::Exclusive).await.unwrap();
+    tx.execute(
             "INSERT INTO oauth_revocations(revocation_id,owner_principal_id,registration_id,config_fingerprint,family_id,cause,state,refresh_attempt_id,due_at,created_at,updated_at,payload_version,key_id,nonce,ciphertext)
-             VALUES(?1,'alice','gitlab',?2,?3,'disconnect','pending',?4,1792000001,'2026-10-16T00:00:00Z','2026-10-16T00:00:00Z',1,'golden',?5,?6)",
-            params![
+             VALUES($1,'alice','gitlab',$2,$3,'disconnect','pending',$4,1792000001,'2026-10-16T00:00:00Z','2026-10-16T00:00:00Z',1,'golden',$5,$6)",
+            bind![
                 id,
                 fingerprint,
                 GOLDEN_FAMILY,
@@ -115,7 +76,8 @@ fn insert_golden(store: &ManagedStore) {
                 golden_hex(ciphertext)
             ],
         )
-        .unwrap();
+        .await.unwrap();
+    tx.commit().await.unwrap();
 }
 
 fn assert_golden(row: &RevocationRow) {
@@ -144,11 +106,10 @@ fn assert_golden(row: &RevocationRow) {
     assert_eq!(material.state(), RemoteRevocation::Pending);
 }
 
-#[test]
-fn golden_revocation_record_still_decrypts() {
-    let temp = private_dir();
-    let store = store_at(&temp.path().join("store.sqlite"), None);
-    insert_golden(&store);
+#[tokio::test]
+async fn golden_revocation_record_still_decrypts() {
+    let store = ManagedFixture::new().await.store();
+    insert_golden(&store).await;
     let ring = golden_ring();
     let (id, fingerprint, _, _) = GOLDEN_REVOCATION;
     assert_eq!(
@@ -162,8 +123,14 @@ fn golden_revocation_record_still_decrypts() {
             r#"["broker-oauth-revocation",1,"{id}","alice","gitlab","{fingerprint}","{GOLDEN_FAMILY}","disconnect","golden"]"#
         )
     );
-    assert_golden(&store.oauth_revocation_read(&ring, id).unwrap().unwrap());
-    store.check_ready(Some(&ring)).unwrap();
+    assert_golden(
+        &store
+            .oauth_revocation_read(&ring, id)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    store.check_ready(Some(&ring)).await.unwrap();
     // Every bound column is authenticated.
     for (column, value) in [
         ("owner_principal_id", "mallory"),
@@ -175,83 +142,23 @@ fn golden_revocation_record_still_decrypts() {
         test_sql_revocation(
             &store,
             &format!("UPDATE oauth_revocations SET {column}='{value}'"),
-        );
-        assert!(store.check_ready(Some(&ring)).is_err(), "{column}");
-        test_sql_revocation(&store, "DELETE FROM oauth_revocations");
-        insert_golden(&store);
+        )
+        .await;
+        assert!(store.check_ready(Some(&ring)).await.is_err(), "{column}");
+        test_sql_revocation(&store, "DELETE FROM oauth_revocations").await;
+        insert_golden(&store).await;
     }
 }
 
-fn test_sql_revocation(store: &ManagedStore, sql: &str) {
-    store.connection.lock().unwrap().execute_batch(sql).unwrap();
-}
-
-/// A store at schema 027 with OAuth slots and credentials upgrades to 028
-/// with its rows unchanged and its ledger extended by one row; the new
-/// table then holds and checks revocations.
-#[test]
-fn schema_027_upgrades_to_028_with_rows_unchanged() {
-    let temp = private_dir();
-    let path = temp.path().join("store.sqlite");
-    let previous = store_at(&path, Some(MANAGED_STORE_COMMAND_IMPORTS_VERSION));
-    let ring = golden_ring();
-    let snapshot = |conn: &Connection| -> Vec<String> {
-        let mut statement = conn
-            .prepare("SELECT owner_principal_id||'|'||registration_id||'|'||generation||'|'||config_fingerprint||'|'||key_id||'|'||hex(nonce)||'|'||hex(ciphertext)||'|'||discovery_revision FROM oauth_slots ORDER BY 1")
-            .unwrap();
-        statement
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
-    let before = {
-        let conn = previous.connection.lock().unwrap();
-        conn.execute_batch(
-            "INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by,role,self_service_enabled) VALUES('alice','user','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','user',1);
-             INSERT INTO oauth_registrations(registration_id,fingerprint) VALUES('gitlab','fingerprint');
-             INSERT INTO oauth_slots(owner_principal_id,registration_id,generation,config_fingerprint,payload_version,key_id,nonce,ciphertext,updated_at,discovery_revision)
-               VALUES('alice','gitlab','generation','fingerprint',1,'golden',x'000102030405060708090a0b',x'00112233445566778899aabbccddeeff00','2026-01-01T00:00:00Z','revision');",
-        )
-        .unwrap();
-        assert!(!sqlite_object_exists(&conn, "table", "oauth_revocations").unwrap());
-        snapshot(&conn)
-    };
-    drop(previous);
-    let ledger_before = migration_ledger(&path);
-    assert_eq!(
-        ledger_before.last().map(|row| row.0.as_str()),
-        Some("027_command_imports")
-    );
-
-    let store = store_at(&path, None);
-    assert!(store.migration_applied_this_open(MANAGED_STORE_OAUTH_REVOCATIONS_VERSION));
-    let ledger = migration_ledger(&path);
-    assert_eq!(&ledger[..ledger_before.len()], ledger_before.as_slice());
-    assert_eq!(ledger.len(), MANAGED_STORE_MIGRATIONS.len());
-    assert_eq!(
-        ledger[ledger_before.len()],
-        (
-            "028_oauth_revocations".to_string(),
-            sha256_hex(include_str!("oauth_revocations.sql").as_bytes())
-        )
-    );
-    assert_eq!(
-        store.status().unwrap().schema_version,
-        MANAGED_STORE_SCHEMA_VERSION
-    );
-    let conn = store.connection.lock().unwrap();
-    assert_eq!(snapshot(&conn), before);
-    assert!(sqlite_object_exists(&conn, "table", "oauth_revocations").unwrap());
-    // The constraints keep pending rows encrypted and finished rows empty,
-    // and name a refresh attempt only while revocation is pending or
-    // unconfirmed.
+#[tokio::test]
+async fn revocation_state_and_ciphertext_constraints() {
+    let store = ManagedFixture::new().await.store();
     for (state, attempt, material) in [
         ("pending", "NULL", "NULL,NULL,NULL,NULL"),
         (
             "revoked",
             "NULL",
-            "1,'golden',x'000102030405060708090a0b',x'00112233445566778899aabbccddeeff'",
+            "1,'golden',decode('000102030405060708090a0b','hex'),decode('00112233445566778899aabbccddeeff','hex')",
         ),
         ("pending", "NULL", "1,NULL,NULL,NULL"),
         ("unknown", "NULL", "NULL,NULL,NULL,NULL"),
@@ -259,81 +166,39 @@ fn schema_027_upgrades_to_028_with_rows_unchanged() {
         ("failed", "'attempt'", "NULL,NULL,NULL,NULL"),
         ("unconfirmed", "''", "NULL,NULL,NULL,NULL"),
     ] {
-        assert!(
-            conn.execute(
+        let tx = store.begin(Class::Exclusive).await.unwrap();
+        let rejected = tx.raw().batch_execute(
                 &format!(
                     "INSERT INTO oauth_revocations(revocation_id,owner_principal_id,registration_id,config_fingerprint,family_id,cause,state,refresh_attempt_id,due_at,created_at,updated_at,payload_version,key_id,nonce,ciphertext)
                      VALUES('00000000-0000-4000-8000-000000000000','alice','gitlab','fingerprint','family','disconnect','{state}',{attempt},0,'t','t',{material})"
                 ),
-                [],
-            )
-            .is_err(),
+        ).await.unwrap_err();
+        assert_eq!(
+            rejected.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
             "{state} {attempt} {material}"
         );
+        tx.rollback().await.unwrap();
     }
     // A finished unconfirmed revocation may still name its attempt.
-    conn.execute(
+    test_sql_revocation(&store,
         "INSERT INTO oauth_revocations(revocation_id,owner_principal_id,registration_id,config_fingerprint,family_id,cause,state,refresh_attempt_id,due_at,created_at,updated_at)
          VALUES('00000000-0000-4000-8000-000000000000','alice','gitlab','fingerprint','family','refresh_uncertain','unconfirmed','attempt',0,'t','t')",
-        [],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM oauth_revocations", []).unwrap();
-    drop(conn);
-    insert_golden(&store);
-    assert_golden(
-        &store
-            .oauth_revocation_read(&ring, GOLDEN_REVOCATION.0)
-            .unwrap()
-            .unwrap(),
-    );
-    drop(store);
-    // A fully migrated store is admitted again through its validator.
-    store_at(&path, None);
+    ).await;
 }
 
-fn migration_ledger(path: &Path) -> Vec<(String, String)> {
-    let conn = Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
-        .unwrap();
-    statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-/// The 028 validator rejects a store whose revocation table drifted from
-/// the migration.
-#[test]
-fn structural_validator_rejects_a_drifted_revocation_table() {
+#[tokio::test]
+async fn structural_validator_rejects_a_drifted_revocation_table() {
     for drift in [
-        "DROP INDEX oauth_revocations_due",
-        "DROP TABLE oauth_revocations; CREATE TABLE oauth_revocations(revocation_id TEXT PRIMARY KEY)",
+        "DROP INDEX main.oauth_revocations_due",
+        "DROP TABLE main.oauth_revocations; CREATE TABLE main.oauth_revocations(revocation_id TEXT PRIMARY KEY)",
     ] {
-        let temp = private_dir();
-        let path = temp.path().join("store.sqlite");
-        drop(store_at(&path, None));
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(drift)
-            .unwrap();
-        let config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: path.display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        };
+        let store = ManagedFixture::new().await.store();
+        test_sql_revocation(&store, drift).await;
         assert!(
-            matches!(
-                ManagedStore::open(
-                    &config,
-                    &test_execution_contexts(),
-                    ManagedStoreOpenMode::Startup
-                ),
-                Err(ManagedStoreError::SchemaInvalid(_))
-            ),
+            crate::postgresql::schema::verify(store.driver())
+                .await
+                .is_err(),
             "{drift}"
         );
     }
@@ -342,19 +207,18 @@ fn structural_validator_rejects_a_drifted_revocation_table() {
 /// Pending revocations join key readiness and the used-key inventory, and
 /// rewrap moves them with their state, schedule and outcomes; finished ones
 /// hold no key.
-#[test]
-fn revocations_join_key_readiness_inventory_and_rewrap() {
-    let temp = private_dir();
-    let store = store_at(&temp.path().join("store.sqlite"), None);
+#[tokio::test]
+async fn revocations_join_key_readiness_inventory_and_rewrap() {
+    let store = ManagedFixture::new().await.store();
     let ring = golden_ring();
-    assert!(store.active_credential_key_ids().unwrap().is_empty());
-    insert_golden(&store);
+    assert!(store.active_credential_key_ids().await.unwrap().is_empty());
+    insert_golden(&store).await;
     let finished = {
-        let conn = store.connection.lock().unwrap();
+        let conn = store.begin(Class::Exclusive).await.unwrap();
         let mut material = golden_material();
         material.refresh_awaited_until = None;
         material.members.truncate(1);
-        insert(
+        let id = insert(
             &conn,
             &ring,
             NewRevocation {
@@ -370,7 +234,10 @@ fn revocations_join_key_readiness_inventory_and_rewrap() {
                 now: 5,
             },
         )
-        .unwrap()
+        .await
+        .unwrap();
+        conn.commit().await.unwrap();
+        id
     };
     store
         .oauth_revocation_update(&ring, &finished, |row| {
@@ -379,17 +246,21 @@ fn revocations_join_key_readiness_inventory_and_rewrap() {
             row.state = material.state();
             row.due_at = 99;
         })
+        .await
         .unwrap();
-    assert_eq!(store.active_credential_key_ids().unwrap(), ["golden"]);
-    assert!(store.active_credentials_need_key_ring().unwrap());
-    assert!(store.check_ready(None).is_err());
+    assert_eq!(store.active_credential_key_ids().await.unwrap(), ["golden"]);
+    assert!(store.active_credentials_need_key_ring().await.unwrap());
+    assert!(store.check_ready(None).await.is_err());
     let without_golden = CredentialKeyRing {
         active_key: "next".into(),
         keys: Arc::new(BTreeMap::from([("next".into(), [10; 32])])),
     };
-    assert!(store.check_ready(Some(&without_golden)).is_err());
-    store.check_ready(Some(&ring)).unwrap();
-    let mut states = store.oauth_revocation_states("alice", "gitlab").unwrap();
+    assert!(store.check_ready(Some(&without_golden)).await.is_err());
+    store.check_ready(Some(&ring)).await.unwrap();
+    let mut states = store
+        .oauth_revocation_states("alice", "gitlab")
+        .await
+        .unwrap();
     states.sort_by_key(|state| state.as_str());
     assert_eq!(
         states,
@@ -398,39 +269,43 @@ fn revocations_join_key_readiness_inventory_and_rewrap() {
     assert_eq!(
         store
             .rewrap_credentials(&ring, "golden", "next", "admin")
+            .await
             .unwrap()
             .rewrapped,
         1
     );
-    assert_eq!(store.active_credential_key_ids().unwrap(), ["next"]);
-    store.check_ready(Some(&without_golden)).unwrap();
+    assert_eq!(store.active_credential_key_ids().await.unwrap(), ["next"]);
+    store.check_ready(Some(&without_golden)).await.unwrap();
     let row = store
         .oauth_revocation_read(&without_golden, GOLDEN_REVOCATION.0)
+        .await
         .unwrap()
         .unwrap();
     assert_golden(&row);
     // The schedule and the finished row's answer are unchanged.
     let finished = store
         .oauth_revocation_read(&without_golden, &finished)
+        .await
         .unwrap()
         .unwrap();
     assert!(finished.material.is_none());
     assert_eq!(finished.state, RemoteRevocation::Revoked);
     assert_eq!(finished.due_at, 99);
     assert_eq!(
-        store.oauth_revocation_next_due().unwrap(),
+        store.oauth_revocation_next_due().await.unwrap().0,
         Some(1_792_000_001)
     );
     assert_eq!(
-        store.oauth_revocations_due(1_792_000_001, 8).unwrap(),
+        store.oauth_revocations_due(1_792_000_001, 8).await.unwrap(),
         [GOLDEN_REVOCATION.0]
     );
     assert!(
         store
             .oauth_revocations_due(1_792_000_000, 8)
+            .await
             .unwrap()
             .is_empty()
     );
-    assert_eq!(store.oauth_revocations_prune(99).unwrap(), 1);
-    assert_eq!(store.oauth_revocations_prune(99).unwrap(), 0);
+    assert_eq!(store.oauth_revocations_prune(99).await.unwrap(), 1);
+    assert_eq!(store.oauth_revocations_prune(99).await.unwrap(), 0);
 }

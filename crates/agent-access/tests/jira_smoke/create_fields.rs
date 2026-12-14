@@ -158,10 +158,10 @@ async fn start_with_custom_fields(
     .unwrap();
     configure_bearer_mcp(&application, &mut document);
     document["policy"]["grants"][0]["actions"] = toml::Value::try_from(vec![READ, WRITE]).unwrap();
-    let token = if read_only {
-        transitions::configure_read_only_token(&application, &mut document)
+    let (pg, token) = if read_only {
+        transitions::configure_read_only_token(&application, &mut document).await
     } else {
-        "agent-token".to_owned()
+        (None, "agent-token".to_owned())
     };
     document["credentials"]
         .as_table_mut()
@@ -192,7 +192,7 @@ async fn start_with_custom_fields(
         .push(format!("{}/**", server.uri()));
     let gateway = server.uri();
     let broker = application
-        .config_document(toml::to_string(&document).unwrap())
+        .managed_document(pg.as_ref(), toml::to_string(&document).unwrap())
         .provider_fixture(
             "jira",
             ProviderFixture::factory(move |context| {

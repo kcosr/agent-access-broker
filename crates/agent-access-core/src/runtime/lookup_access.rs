@@ -78,26 +78,31 @@ fn personal_lookup_from_execution(
     }
 }
 
-/// Whether `error` is a delegated lease's failure that lookup concealment
-/// passes on, because it describes the caller's OAuth connection rather than
-/// the resource a lookup named: consent pending (`version_conflict`), a
-/// refresh in progress (`concurrency_limited`) or a throttled refresh
-/// (`upstream_rate_limited`, with its retry metadata), or managed storage
-/// failing to validate or persist access. A reconnect
-/// requirement (`credential_invalid`) passes for every origin. A provider's
-/// own failure with one of these reasons stays concealed.
-pub(super) fn is_public_lease_failure(error: &ProviderError) -> bool {
-    error.reason_code().host_port() == Some(agent_access_provider::host::HostPort::DelegatedLease)
-        && matches!(
-            error.reason_code().standard(),
+/// Return only host failures that describe access and reveal no resource
+/// details. A transfer refusal means the host could not authorize a send.
+/// A delegated lease can also report connection state or retry metadata.
+/// Provider failures using the same reason codes remain concealed.
+pub(super) fn is_public_access_failure(error: &ProviderError) -> bool {
+    use agent_access_provider::host::HostPort;
+
+    let reason = error.reason_code();
+    match reason.host_port() {
+        Some(HostPort::ManagedTransfer) => {
+            reason.standard() == Some(ReasonCode::ManagedStoreUnavailable)
+        }
+        Some(HostPort::DelegatedLease) => matches!(
+            reason.standard(),
             Some(
                 ReasonCode::VersionConflict
                     | ReasonCode::ConcurrencyLimited
                     | ReasonCode::UpstreamRateLimited
                     | ReasonCode::ManagedStoreUnavailable
+                    | ReasonCode::ManagedStoreOutcomeUnknown
                     | ReasonCode::OperationFailed
             )
-        )
+        ),
+        _ => false,
+    }
 }
 
 impl BrokerRuntime {
@@ -371,7 +376,9 @@ mod tests {
     /// reject the drift without touching the lease or the shared credential.
     #[tokio::test]
     async fn planning_drift_from_a_personal_lookup_to_service_is_rejected() {
-        let runtime = BrokerRuntime::new(super::super::tests::base_fake_config()).unwrap();
+        let runtime = BrokerRuntime::new(super::super::tests::base_fake_config())
+            .await
+            .unwrap();
         let service_policy = PolicyDecision {
             credential_mode: "service".into(),
             matched_grant: MatchedGrantAudit {
@@ -424,6 +431,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn managed_transfer_refusal_passes_lookup_concealment_only_with_host_origin() {
+        let error = ProviderError::error(
+            ReasonCode::ManagedStoreUnavailable,
+            "outbound request owner unavailable",
+        );
+        let refusal = port_failure(HostPort::ManagedTransfer, error.clone());
+        assert_eq!(public_lookup_scope_error(refusal.clone()), refusal);
+        let other = port_failure(
+            HostPort::ManagedTransfer,
+            ProviderError::error(ReasonCode::OperationFailed, "private detail"),
+        );
+        for concealed in [error, other] {
+            assert_eq!(
+                public_lookup_scope_error(concealed).reason_code(),
+                ReasonCode::ScopeUnresolved
+            );
+        }
+    }
+
     /// Lookup concealment passes on the caller's OAuth connection state from
     /// the delegated lease port, with its retry metadata, but conceals the
     /// same reasons from a provider and every other lease failure.
@@ -439,13 +466,20 @@ mod tests {
         let lease_failures = [
             ProviderError::deny(ReasonCode::VersionConflict, "oauth_consent_pending"),
             ProviderError::error(ReasonCode::ConcurrencyLimited, "oauth_refresh_busy"),
-            ProviderError::error(ReasonCode::ManagedStoreUnavailable, "oauth_commit_unknown"),
+            ProviderError::error(
+                ReasonCode::ManagedStoreUnavailable,
+                "oauth_storage_unavailable",
+            ),
+            ProviderError::error(
+                ReasonCode::ManagedStoreOutcomeUnknown,
+                "oauth_commit_unknown",
+            ),
             ProviderError::error(ReasonCode::OperationFailed, "oauth_storage_invalid"),
             throttled(),
         ];
         for failure in lease_failures.clone() {
             let failure = port_failure(HostPort::DelegatedLease, failure);
-            assert!(is_public_lease_failure(&failure));
+            assert!(is_public_access_failure(&failure));
             assert_eq!(public_lookup_scope_error(failure.clone()), failure);
         }
         let concealed = |error: ProviderError| {
@@ -458,7 +492,7 @@ mod tests {
             assert!(public.result.is_none());
         };
         for failure in lease_failures {
-            assert!(!is_public_lease_failure(&failure));
+            assert!(!is_public_access_failure(&failure));
             concealed(failure);
         }
         concealed(port_failure(

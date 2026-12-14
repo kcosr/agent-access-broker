@@ -277,7 +277,7 @@ async fn namespace_search_combines_consecutive_ranks_and_orders_matched_grants_b
                 selection(&["engineering"], &[]),
             ),
         ];
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let selected = plan(&runtime).unwrap();
         assert_eq!(selected.matched_grants.len(), 2);
         assert_eq!(selected.matched_grants[0].subject, first_subject);
@@ -330,7 +330,7 @@ async fn empty_disabled_and_context_ineligible_candidates_are_removed_before_ran
                 resource.allowed_execution_contexts = vec!["external".into()];
             }
         }
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         // An empty authored selection is rejected at configuration admission;
         // inject that case to exercise the runtime's defensive candidate filter.
         config.policy.grants.push(high);
@@ -362,7 +362,7 @@ async fn mixed_modes_in_disjoint_top_namespace_grants_deny_the_whole_search() {
         "service",
         selection(&["all"], &[]),
     )];
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     // Install the unavailable personal mode after validation to prove mixed-mode
     // denial happens before credentials or a lower band's broad authority.
     config.policy.grants.extend([
@@ -385,6 +385,7 @@ async fn mixed_modes_in_disjoint_top_namespace_grants_deny_the_whole_search() {
     assert!(
         runtime
             .visible_services(&IdentityContext::anonymous(), &context())
+            .await
             .is_empty()
     );
     let options = runtime.agent_token_options_for_identity(&IdentityContext::anonymous());
@@ -402,8 +403,8 @@ async fn mixed_modes_in_disjoint_top_namespace_grants_deny_the_whole_search() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[test]
-fn incompatible_band_blocks_itself_and_every_band_below_it() {
+#[tokio::test]
+async fn incompatible_band_blocks_itself_and_every_band_below_it() {
     for mixed_barrier in [false, true] {
         let (mut config, _) = config();
         config.policy.grants = vec![
@@ -416,7 +417,7 @@ fn incompatible_band_blocks_itself_and_every_band_below_it() {
             grant("group:anonymous", 20, "service", selection(&["labs"], &[])),
             grant("group:anonymous", 0, "service", selection(&["all"], &[])),
         ];
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         if mixed_barrier {
             // The compatible grant sorts first within the barrier's tied band.
             config.policy.grants.push(grant(
@@ -465,7 +466,7 @@ async fn selected_unsupported_or_unconfigured_mode_never_reveals_a_lower_band() 
             "service",
             selection(&["all"], &[]),
         )];
-        let mut runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let mut runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         config.policy.grants.push(grant(
             "user:anonymous",
             10,
@@ -502,8 +503,8 @@ async fn selected_unsupported_or_unconfigured_mode_never_reveals_a_lower_band() 
     }
 }
 
-#[test]
-fn credential_availability_filters_the_selected_band_without_selecting_a_lower_mode() {
+#[tokio::test]
+async fn credential_availability_filters_the_selected_band_without_selecting_a_lower_mode() {
     let (mut config, _) = config();
     config.policy.grants = vec![grant(
         "group:anonymous",
@@ -511,7 +512,7 @@ fn credential_availability_filters_the_selected_band_without_selecting_a_lower_m
         "service",
         selection(&["engineering"], &[]),
     )];
-    let mut runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let mut runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let lower = grant("group:anonymous", 0, "per_user", selection(&["labs"], &[]));
     config.policy.grants.push(lower.clone());
     runtime
@@ -568,7 +569,7 @@ async fn token_reaches_a_lower_same_mode_search_grant_across_discovery_preview_a
             selection(&["engineering"], &[]),
         ),
     ];
-    let runtime = BrokerRuntime::new(config).unwrap();
+    let runtime = BrokerRuntime::new(config).await.unwrap();
     let caveats = caveats(selection(&["labs"], &[]));
     let identity = token(&caveats);
     let mut selected = plan(&runtime).unwrap();
@@ -599,7 +600,12 @@ async fn token_reaches_a_lower_same_mode_search_grant_across_discovery_preview_a
             allowed
         );
     }
-    assert!(!runtime.visible_services(&identity, &context()).is_empty());
+    assert!(
+        !runtime
+            .visible_services(&identity, &context())
+            .await
+            .is_empty()
+    );
     let response = runtime
         .invoke(operation(identity), InvokeRequest::new(json!({})))
         .await;
@@ -636,7 +642,7 @@ async fn inactive_exclusions_persist_and_an_independent_exact_grant_restores_one
                 selection(&["private-tool"], &[]),
             ),
         ];
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let selected = plan(&runtime).unwrap();
         for (path, allowed) in [
             ("engineering/public/tool", true),
@@ -719,7 +725,7 @@ async fn catalog_preview_picker_and_invocation_agree_on_union_coverage_holes() {
                 selection(&["secret"], &[]),
             ));
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let identity = IdentityContext::anonymous();
         let selected = plan(&runtime).unwrap();
         assert_eq!(
@@ -730,6 +736,7 @@ async fn catalog_preview_picker_and_invocation_agree_on_union_coverage_holes() {
         );
         let catalog = runtime
             .service_discovery(&identity, &context(), SERVICE)
+            .await
             .unwrap()
             .resource_access(&ResourceAccessQuery::default())
             .unwrap();

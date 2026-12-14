@@ -209,20 +209,22 @@ impl ResolvedAttestedIdentity {
 }
 
 impl ManagedStore {
-    pub fn identity_access(
+    pub async fn identity_access(
         &self,
         principal: &str,
     ) -> Result<IdentityAccessRecord, ManagedStoreError> {
         validate_principal_id(principal)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        let record = identity_access_conn(&tx, principal)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            require_human(&tx, principal).await?;
+            let record = identity_access_conn(&tx, principal).await?;
+            Ok(record)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn set_identity_access_paused(
+    pub async fn set_identity_access_paused(
         &self,
         principal: &str,
         paused: bool,
@@ -232,56 +234,56 @@ impl ManagedStore {
         validate_principal_id(principal)?;
         validate_actor(updated_by)?;
         validate_expected_version(expected_version)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        let previous = identity_access_conn(&tx, principal)?;
-        require_version(previous.version, expected_version)?;
-        if previous.paused != paused {
-            tx.execute(
-                "UPDATE principal_identity_access SET paused=?2, version=version+1,
-                 updated_at=?3, updated_by=?4 WHERE principal_id=?1",
-                params![principal, paused, normalized_now_string(), updated_by],
-            )
-            .map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_human(&tx, principal).await?;
+            let previous = identity_access_conn(&tx, principal).await?;
+            require_version(previous.version, expected_version)?;
+            if previous.paused != paused {
+                tx.execute(
+                    "UPDATE principal_identity_access SET paused=$2, version=version+1,
+                 updated_at=$3, updated_by=$4 WHERE principal_id=$1",
+                    bind![principal, paused, normalized_now_string(), updated_by],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            }
+            let record = identity_access_conn(&tx, principal).await?;
+            Ok(record)
         }
-        let record = identity_access_conn(&tx, principal)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn list_username_bindings(
+    pub async fn list_username_bindings(
         &self,
         principal: &str,
     ) -> Result<Vec<UsernameBindingRecord>, ManagedStoreError> {
         validate_principal_id(principal)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        identity_access_conn(&tx, principal)?;
-        let records = {
-            let mut statement = tx
-                .prepare(
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            require_human(&tx, principal).await?;
+            identity_access_conn(&tx, principal).await?;
+            let records = {
+                let statement =
                     "SELECT binding_id, principal_id, namespace, username, enabled, read_only,
                      version, created_at, created_by, updated_at, updated_by
-                     FROM principal_username_bindings WHERE principal_id=?1
-                     ORDER BY namespace, username, binding_id",
-                )
-                .map_err(sql_unavailable)?;
-            collect_rows(
-                statement
-                    .query_map([principal], binding_from_row)
-                    .map_err(sql_unavailable)?,
-            )?
-        };
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(records)
+                     FROM principal_username_bindings WHERE principal_id=$1
+                     ORDER BY namespace, username, binding_id";
+                collect_rows(
+                    tx.fetch(statement, bind![principal], binding_from_row)
+                        .await
+                        .map_err(sql_unavailable)?,
+                )?
+            };
+            Ok(records)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// The management owner additionally admits the namespace against its pinned config.
-    pub fn create_username_binding(
+    pub async fn create_username_binding(
         &self,
         principal: &str,
         namespace: &str,
@@ -292,18 +294,16 @@ impl ManagedStore {
         validate_principal_id(principal)?;
         validate_username_identity(namespace, username)?;
         validate_actor(created_by)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        identity_access_conn(&tx, principal)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+require_human(&tx, principal).await?;
+        identity_access_conn(&tx, principal).await?;
         let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM principal_username_bindings WHERE namespace=?1 AND username=?2)",
-                params![namespace, username],
+            .fetch_one(
+                "SELECT EXISTS(SELECT 1 FROM principal_username_bindings WHERE namespace=$1 AND username=$2)",
+                bind![namespace, username],
                 |row| row.get(0),
-            )
+            ).await
             .map_err(sql_unavailable)?;
         if exists {
             return Err(ManagedStoreError::IdentityBindingConflict);
@@ -314,21 +314,22 @@ impl ManagedStore {
             "INSERT INTO principal_username_bindings
              (binding_id, principal_id, namespace, username, enabled, read_only, version,
               created_at, created_by, updated_at, updated_by)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, 1, ?6, ?7, ?6, ?7)",
-            params![
+             VALUES ($1, $2, $3, $4, 1, $5, 1, $6, $7, $6, $7)",
+            bind![
                 binding_id, principal, namespace, username, read_only, now, created_by
             ],
-        )
+        ).await
         .map_err(sql_unavailable)?;
-        let record = username_binding_conn(&tx, principal, &binding_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        let record = username_binding_conn(&tx, principal, &binding_id).await?;
+Ok(record)
+}.await;
+        tx.finish(result).await
     }
 
     /// Applies the requested settings with one version increment, or writes
     /// nothing when they already hold. Returns the binding before and after,
     /// read in the transaction.
-    pub fn update_username_binding(
+    pub async fn update_username_binding(
         &self,
         principal: &str,
         binding_id: &str,
@@ -345,36 +346,37 @@ impl ManagedStore {
                 "identity binding update requires enabled or readOnly",
             ));
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        identity_access_conn(&tx, principal)?;
-        let before = username_binding_conn(&tx, principal, binding_id)?;
-        require_version(before.version, expected_version)?;
-        let enabled = update.enabled.unwrap_or(before.enabled);
-        let read_only = update.read_only.unwrap_or(before.read_only);
-        if (enabled, read_only) != (before.enabled, before.read_only) {
-            tx.execute(
-                "UPDATE principal_username_bindings SET enabled=?2, read_only=?3,
-                 version=version+1, updated_at=?4, updated_by=?5 WHERE binding_id=?1",
-                params![
-                    binding_id,
-                    enabled,
-                    read_only,
-                    normalized_now_string(),
-                    updated_by
-                ],
-            )
-            .map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_human(&tx, principal).await?;
+            identity_access_conn(&tx, principal).await?;
+            let before = username_binding_conn(&tx, principal, binding_id).await?;
+            require_version(before.version, expected_version)?;
+            let enabled = update.enabled.unwrap_or(before.enabled);
+            let read_only = update.read_only.unwrap_or(before.read_only);
+            if (enabled, read_only) != (before.enabled, before.read_only) {
+                tx.execute(
+                    "UPDATE principal_username_bindings SET enabled=$2, read_only=$3,
+                 version=version+1, updated_at=$4, updated_by=$5 WHERE binding_id=$1",
+                    bind![
+                        binding_id,
+                        enabled,
+                        read_only,
+                        normalized_now_string(),
+                        updated_by
+                    ],
+                )
+                .await
+                .map_err(sql_unavailable)?;
+            }
+            let after = username_binding_conn(&tx, principal, binding_id).await?;
+            Ok((before, after))
         }
-        let after = username_binding_conn(&tx, principal, binding_id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok((before, after))
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn delete_username_binding(
+    pub async fn delete_username_binding(
         &self,
         principal: &str,
         binding_id: &str,
@@ -383,24 +385,25 @@ impl ManagedStore {
         validate_principal_id(principal)?;
         validate_canonical_uuid(binding_id, "identity binding ID")?;
         validate_expected_version(expected_version)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            require_human(&tx, principal).await?;
+            identity_access_conn(&tx, principal).await?;
+            let previous = username_binding_conn(&tx, principal, binding_id).await?;
+            require_version(previous.version, expected_version)?;
+            tx.execute(
+                "DELETE FROM principal_username_bindings WHERE binding_id=$1",
+                bind![binding_id],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        require_human(&tx, principal)?;
-        identity_access_conn(&tx, principal)?;
-        let previous = username_binding_conn(&tx, principal, binding_id)?;
-        require_version(previous.version, expected_version)?;
-        tx.execute(
-            "DELETE FROM principal_username_bindings WHERE binding_id=?1",
-            [binding_id],
-        )
-        .map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(previous)
+            Ok(previous)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn resolve_username_identity(
+    pub async fn resolve_username_identity(
         &self,
         namespace: &str,
         username: &str,
@@ -408,129 +411,146 @@ impl ManagedStore {
         if !is_safe_identifier(namespace) || !crate::is_valid_identity_username(username) {
             return Err(ManagedStoreError::AttestedIdentityDenied);
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let (principal, proof) = resolve_username_conn(&tx, namespace, username)?;
-        let resolved = with_membership(self.microsoft_directory, &tx, principal, proof, None)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(resolved)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let (principal, proof) = resolve_username_conn(&tx, namespace, username).await?;
+            let resolved =
+                with_membership(self.microsoft_directory, &tx, principal, proof, None).await?;
+            Ok(resolved)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn resolve_identity_fingerprint_with_proof(
+    pub async fn resolve_identity_fingerprint_with_proof(
         &self,
         fingerprint: &str,
-        registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
         access_key_types: &AccessKeyTypes,
     ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let (principal, proof, scopes) = resolve_fingerprint_conn(
-            self.microsoft_directory,
-            &tx,
-            fingerprint,
-            &policy,
-            registration,
-            access_key_types,
-        )?;
-        let resolved = with_membership(self.microsoft_directory, &tx, principal, proof, scopes)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(resolved)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let (principal, proof, scopes) = resolve_fingerprint_conn(
+                self.microsoft_directory,
+                &tx,
+                fingerprint,
+                &policy,
+                registration,
+                access_key_types,
+            )
+            .await?;
+            let resolved =
+                with_membership(self.microsoft_directory, &tx, principal, proof, scopes).await?;
+            Ok(resolved)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Atomic final admission: an old proof cannot resolve as a newly mapped human.
-    pub fn revalidate_attested_identity(
+    pub async fn revalidate_attested_identity(
         &self,
         expected: &AttestedIdentityProof,
-        registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
         access_key_types: &AccessKeyTypes,
     ) -> Result<ResolvedAttestedIdentity, ManagedStoreError> {
         let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let (principal, current, scopes) = resolve_proof_conn(
-            self.microsoft_directory,
-            &tx,
-            expected,
-            &policy,
-            registration,
-            access_key_types,
-        )?;
-        if current != *expected {
-            return Err(ManagedStoreError::AttestedIdentityDenied);
-        }
-        let resolved = with_membership(self.microsoft_directory, &tx, principal, current, scopes)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(resolved)
-    }
-
-    /// One authoritative read snapshot for a caller-bounded cleanup batch.
-    /// Unavailability/corruption is an error, never evidence that a session is stale.
-    pub fn batch_proof_current(
-        &self,
-        proofs: &[AttestedIdentityProof],
-        registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
-        access_key_types: &AccessKeyTypes,
-    ) -> Result<Vec<bool>, ManagedStoreError> {
-        let policy = self.account_username_policy();
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let mut current = Vec::with_capacity(proofs.len());
-        for expected in proofs {
-            match resolve_proof_conn(
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let (principal, current, scopes) = resolve_proof_conn(
                 self.microsoft_directory,
                 &tx,
                 expected,
                 &policy,
                 registration,
                 access_key_types,
-            ) {
-                Ok((_, proof, _)) => current.push(proof == *expected),
-                Err(ManagedStoreError::AttestedIdentityDenied) => current.push(false),
-                Err(error) => return Err(error),
+            )
+            .await?;
+            if current != *expected {
+                return Err(ManagedStoreError::AttestedIdentityDenied);
             }
+            let resolved =
+                with_membership(self.microsoft_directory, &tx, principal, current, scopes).await?;
+            Ok(resolved)
         }
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(current)
+        .await;
+        tx.finish(result).await
+    }
+
+    /// One authoritative read snapshot for a caller-bounded cleanup batch.
+    /// Unavailability/corruption is an error, never evidence that a session is stale.
+    pub async fn batch_proof_current(
+        &self,
+        proofs: &[AttestedIdentityProof],
+        registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
+        access_key_types: &AccessKeyTypes,
+    ) -> Result<Vec<bool>, ManagedStoreError> {
+        let policy = self.account_username_policy();
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let mut current = Vec::with_capacity(proofs.len());
+            for expected in proofs {
+                match resolve_proof_conn(
+                    self.microsoft_directory,
+                    &tx,
+                    expected,
+                    &policy,
+                    registration,
+                    access_key_types,
+                )
+                .await
+                {
+                    Ok((_, proof, _)) => current.push(proof == *expected),
+                    Err(ManagedStoreError::AttestedIdentityDenied) => current.push(false),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(current)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// What a command-import request names about its caller, read in one
     /// transaction: the stored principal's kind, display name and email, the
     /// label of the agent token the call used, and the namespace and name of
     /// the trusted username binding it asserted.
-    pub(crate) fn command_caller(
+    pub(crate) async fn command_caller(
         &self,
         principal_id: &str,
         token_id: Option<&str>,
         username_binding_id: Option<&str>,
     ) -> Result<CommandCallerRecord, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let principal = principal_by_id_without_groups(&tx, principal_id)?;
-        let token_label = token_id
-            .map(|token_id| {
-                let token = broker_token_by_id(&tx, token_id)?;
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let principal = principal_by_id_without_groups(&tx, principal_id).await?;
+            let token_label = if let Some(token_id) = token_id {
+                let token = broker_token_by_id(&tx, token_id).await?;
                 if token.principal_id != principal_id {
                     return Err(ManagedStoreError::BrokerTokenNotFound);
                 }
-                Ok(token.name)
+                Some(token.name)
+            } else {
+                None
+            };
+            let username = if let Some(binding_id) = username_binding_id {
+                let binding = username_binding_conn(&tx, principal_id, binding_id).await?;
+                Some((binding.namespace, binding.username))
+            } else {
+                None
+            };
+            Ok(CommandCallerRecord {
+                kind: principal.kind,
+                display_name: principal.display_name,
+                email: principal.email,
+                token_label,
+                username,
             })
-            .transpose()?;
-        let username = username_binding_id
-            .map(|binding_id| {
-                username_binding_conn(&tx, principal_id, binding_id)
-                    .map(|binding| (binding.namespace, binding.username))
-            })
-            .transpose()?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(CommandCallerRecord {
-            kind: principal.kind,
-            display_name: principal.display_name,
-            email: principal.email,
-            token_label,
-            username,
-        })
+        }
+        .await;
+        tx.finish(result).await
     }
 }
 
@@ -569,20 +589,23 @@ fn require_version(actual: i64, expected: i64) -> Result<(), ManagedStoreError> 
     Ok(())
 }
 
-fn require_human(conn: &Connection, principal: &str) -> Result<PrincipalRecord, ManagedStoreError> {
-    let record = principal_by_id_without_groups(conn, principal)?;
+async fn require_human(
+    conn: &Session,
+    principal: &str,
+) -> Result<PrincipalRecord, ManagedStoreError> {
+    let record = principal_by_id_without_groups(conn, principal).await?;
     require_interactive_principal(&record)?;
     Ok(record)
 }
 
-pub(super) fn identity_access_conn(
-    conn: &Connection,
+pub(super) async fn identity_access_conn(
+    conn: &Session,
     principal: &str,
 ) -> Result<IdentityAccessRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT principal_id, incarnation, paused, version, updated_at, updated_by
-         FROM principal_identity_access WHERE principal_id=?1",
-        [principal],
+         FROM principal_identity_access WHERE principal_id=$1",
+        bind![principal],
         |row| {
             Ok(IdentityAccessRecord {
                 principal_id: row.get(0)?,
@@ -594,12 +617,12 @@ pub(super) fn identity_access_conn(
             })
         },
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or_else(|| ManagedStoreError::SchemaInvalid("human identity access gate is missing".into()))
 }
 
-fn binding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsernameBindingRecord> {
+fn binding_from_row(row: &Record) -> Decoded<UsernameBindingRecord> {
     Ok(UsernameBindingRecord {
         binding_id: row.get(0)?,
         principal_id: row.get(1)?,
@@ -615,28 +638,28 @@ fn binding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsernameBinding
     })
 }
 
-fn username_binding_conn(
-    conn: &Connection,
+async fn username_binding_conn(
+    conn: &Session,
     principal: &str,
     binding_id: &str,
 ) -> Result<UsernameBindingRecord, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT binding_id, principal_id, namespace, username, enabled, read_only, version,
          created_at, created_by, updated_at, updated_by
-         FROM principal_username_bindings WHERE binding_id=?1 AND principal_id=?2",
-        params![binding_id, principal],
+         FROM principal_username_bindings WHERE binding_id=$1 AND principal_id=$2",
+        bind![binding_id, principal],
         binding_from_row,
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or(ManagedStoreError::IdentityBindingNotFound)
 }
 
-fn eligible_human(
-    conn: &Connection,
+async fn eligible_human(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<(PrincipalRecord, IdentityAccessRecord), ManagedStoreError> {
-    let principal = match principal_by_id_without_groups(conn, principal_id) {
+    let principal = match principal_by_id_without_groups(conn, principal_id).await {
         Ok(principal) => principal,
         Err(ManagedStoreError::PrincipalNotFound) => {
             return Err(ManagedStoreError::AttestedIdentityDenied);
@@ -647,33 +670,33 @@ fn eligible_human(
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
     // A missing gate is corruption even for an inactive human, never an unpaused default.
-    let gate = identity_access_conn(conn, principal_id)?;
+    let gate = identity_access_conn(conn, principal_id).await?;
     if principal.status != "active" || gate.paused {
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
     Ok((principal, gate))
 }
 
-fn resolve_username_conn(
-    conn: &Connection,
+async fn resolve_username_conn(
+    conn: &Session,
     namespace: &str,
     username: &str,
 ) -> Result<(PrincipalRecord, AttestedIdentityProof), ManagedStoreError> {
     let binding = conn
-        .query_row(
+        .fetch_optional(
             "SELECT binding_id, principal_id, namespace, username, enabled, read_only, version,
              created_at, created_by, updated_at, updated_by
-             FROM principal_username_bindings WHERE namespace=?1 AND username=?2",
-            params![namespace, username],
+             FROM principal_username_bindings WHERE namespace=$1 AND username=$2",
+            bind![namespace, username],
             binding_from_row,
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
     if !binding.enabled {
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
-    let (principal, gate) = eligible_human(conn, &binding.principal_id)?;
+    let (principal, gate) = eligible_human(conn, &binding.principal_id).await?;
     let proof = AttestedIdentityProof {
         principal_id: binding.principal_id,
         gate_incarnation: gate.incarnation,
@@ -689,22 +712,22 @@ fn resolve_username_conn(
     Ok((principal, proof))
 }
 
-fn resolve_fingerprint_conn(
+async fn resolve_fingerprint_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     fingerprint: &str,
     policy: &AccountUsernamePolicy,
-    registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+    registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
     access_key_types: &AccessKeyTypes,
 ) -> Result<IdentityProofResolution, ManagedStoreError> {
     let row: Option<(String, i64, bool, bool)> = conn
-        .query_row(
+        .fetch_optional(
             "SELECT principal_id, revision, enabled, read_only
-             FROM principal_identity_tokens WHERE fingerprint=?1",
-            [fingerprint],
+             FROM principal_identity_tokens WHERE fingerprint=$1",
+            bind![fingerprint],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     let Some((principal_id, inventory_revision, enabled, read_only)) = row else {
         return application_keys::resolve(
@@ -714,13 +737,14 @@ fn resolve_fingerprint_conn(
             policy,
             registration,
             access_key_types,
-        );
+        )
+        .await;
     };
     // A disabled token keeps its secret but resolves like an unknown fingerprint.
     if !enabled {
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
-    let (principal, gate) = eligible_human(conn, &principal_id)?;
+    let (principal, gate) = eligible_human(conn, &principal_id).await?;
     let proof = AttestedIdentityProof {
         principal_id,
         gate_incarnation: gate.incarnation,
@@ -734,12 +758,12 @@ fn resolve_fingerprint_conn(
     Ok((principal, proof, None))
 }
 
-fn resolve_proof_conn(
+async fn resolve_proof_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     proof: &AttestedIdentityProof,
     policy: &AccountUsernamePolicy,
-    registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+    registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
     access_key_types: &AccessKeyTypes,
 ) -> Result<IdentityProofResolution, ManagedStoreError> {
     match &proof.kind {
@@ -748,22 +772,26 @@ fn resolve_proof_conn(
             username,
             ..
         } => resolve_username_conn(conn, namespace, username)
+            .await
             .map(|(principal, proof)| (principal, proof, None)),
         AttestedIdentityKind::Fingerprint { fingerprint, .. }
-        | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => resolve_fingerprint_conn(
-            directory_on,
-            conn,
-            fingerprint,
-            policy,
-            registration,
-            access_key_types,
-        ),
+        | AttestedIdentityKind::ApplicationKey { fingerprint, .. } => {
+            resolve_fingerprint_conn(
+                directory_on,
+                conn,
+                fingerprint,
+                policy,
+                registration,
+                access_key_types,
+            )
+            .await
+        }
     }
 }
 
-fn with_membership(
+async fn with_membership(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     mut principal: PrincipalRecord,
     proof: AttestedIdentityProof,
     application_key_scopes: Option<Value>,
@@ -773,9 +801,11 @@ fn with_membership(
         conn,
         &principal.principal_id,
         &normalized_now_string(),
-    )?;
+    )
+    .await?;
     principal.groups = membership.groups;
-    let membership_renewal = oidc_membership_renewal::renewal_hint(conn, &principal.principal_id)?;
+    let membership_renewal =
+        oidc_membership_renewal::renewal_hint(conn, &principal.principal_id).await?;
     Ok(ResolvedAttestedIdentity {
         principal,
         policy_groups: membership.policy_groups,
@@ -785,37 +815,20 @@ fn with_membership(
     })
 }
 
-pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = Connection::open_in_memory().map_err(sql_unavailable)?;
-    for migration in MANAGED_STORE_MIGRATIONS {
-        expected
-            .execute_batch(migration.sql)
-            .map_err(sql_unavailable)?;
-        if migration.version == MANAGED_STORE_TRUSTED_USER_IDENTITY_VERSION {
-            break;
-        }
-    }
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_integrity(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
-}
-
 /// The identity-token row invariant of `029_identity_access_path_controls`:
 /// exactly one row for every human (rows for non-humans fail
 /// [`check_integrity`]). It applies only from that version, so the historical
 /// validators, which run before its backfill, keep using [`check_integrity`]
 /// alone.
-pub(super) fn check_identity_token_rows(conn: &Connection) -> Result<(), ManagedStoreError> {
+pub(super) async fn check_identity_token_rows(conn: &Session) -> Result<(), ManagedStoreError> {
     let missing: bool = conn
-        .query_row(
+        .fetch_one(
             "SELECT EXISTS(SELECT 1 FROM principals p LEFT JOIN principal_identity_tokens t
                ON t.principal_id=p.principal_id WHERE p.kind='user' AND t.principal_id IS NULL)",
-            [],
+            bind![],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if missing {
         return Err(identity_tokens::missing_row());
@@ -823,9 +836,9 @@ pub(super) fn check_identity_token_rows(conn: &Connection) -> Result<(), Managed
     Ok(())
 }
 
-pub(super) fn check_integrity(conn: &Connection) -> Result<(), ManagedStoreError> {
+pub(super) async fn check_integrity(conn: &Session) -> Result<(), ManagedStoreError> {
     let invalid: bool = conn
-        .query_row(
+        .fetch_one(
             "SELECT EXISTS(SELECT 1 FROM principals p LEFT JOIN principal_identity_access a
            ON a.principal_id=p.principal_id WHERE p.kind='user' AND a.principal_id IS NULL)
          OR EXISTS(SELECT 1 FROM principal_identity_access a JOIN principals p
@@ -834,22 +847,22 @@ pub(super) fn check_integrity(conn: &Connection) -> Result<(), ManagedStoreError
            ON p.principal_id=b.principal_id WHERE p.kind<>'user')
          OR EXISTS(SELECT 1 FROM principal_identity_tokens t JOIN principals p
            ON p.principal_id=t.principal_id WHERE p.kind<>'user')",
-            [],
+            bind![],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if invalid {
         return Err(ManagedStoreError::SchemaInvalid(
             "attested identity records require complete human gate coverage".into(),
         ));
     }
-    let mut statement = conn
-        .prepare("SELECT namespace, username FROM principal_username_bindings")
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    let statement = "SELECT namespace, username FROM principal_username_bindings";
+    let rows = conn
+        .fetch(statement, bind![], |row| {
+            Ok((row.get::<String>(0)?, row.get::<String>(1)?))
         })
+        .await
         .map_err(sql_unavailable)?;
     for row in rows {
         let (namespace, username) = row.map_err(sql_unavailable)?;

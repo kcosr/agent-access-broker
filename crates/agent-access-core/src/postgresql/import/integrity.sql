@@ -16,6 +16,14 @@ SELECT EXISTS (SELECT 1 FROM policy_revisions WHERE id=1 AND generation>=0)
        WHERE p.kind<>'user'
    )
    AND NOT EXISTS (
+       SELECT 1 FROM access_keys k JOIN principals p USING(principal_id)
+       WHERE p.kind<>'user' AND (p.kind<>'service_account' OR k.origin<>'administrator')
+   )
+   AND NOT EXISTS (
+       SELECT 1 FROM account_usernames a JOIN principals p ON a.account_username=p.principal_id
+       WHERE p.kind='service_account' AND p.principal_id<>a.principal_id
+   )
+   AND NOT EXISTS (
        SELECT 1 FROM account_usernames a JOIN principals p USING(principal_id)
        WHERE a.holder_kind<>p.kind
    )

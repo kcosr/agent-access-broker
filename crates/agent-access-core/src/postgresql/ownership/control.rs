@@ -1,7 +1,7 @@
 //! Ordered election and renewal. There is one serial caller per process.
 //! Neither standby polls nor observers can create a local capability.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -104,6 +104,17 @@ impl Control {
     }
 
     async fn readback(&self, local: &LocalDeployment, id: TermId) -> Result<Confirmation> {
+        let poll = self.driver.begin(Class::ControlRead).await?;
+        schema::check_ledger(&poll).await?;
+        approval(&poll, local, true).await?;
+        let observed = sql::observe(&poll, self.process_id).await?;
+        poll.commit().await?;
+        // A predecessor can still be visible while a COMMIT is in flight.
+        // An equal or later generation held by somebody else conclusively
+        // excludes us, including a free row left by a later surrender.
+        if observed.generation >= id.generation && observed.owner() != Some(id) {
+            return Err(OwnershipError::Replaced);
+        }
         let started = Instant::now();
         let tx = self.driver.begin(Class::Control).await?;
         sql::lock_slot(&tx).await?;
@@ -125,17 +136,51 @@ impl Control {
     /// After a missed renewal, repeat complete schema admission and wait
     /// for a still-live lease. No other authority decision shares this lane.
     pub async fn renew(&self, term: &Term, reconnect: bool, allow_pending: bool) -> Result<()> {
+        let retry_until = term
+            .cutoff()
+            .checked_sub(Duration::from_secs(3))
+            .unwrap_or_else(Instant::now);
+        loop {
+            let result = self
+                .renew_once(term, reconnect, allow_pending, retry_until)
+                .await;
+            if reconnect || !busy(&result) || Instant::now() >= retry_until {
+                return result;
+            }
+            // A PostgreSQL lock timeout is a confirmed refusal before
+            // renewal. A single bounded exclusive writer may outlast the
+            // one-second lock wait. Keep the old local cutoff unchanged.
+            let delay = Duration::from_millis(60 + rand::random::<u64>() % 90);
+            if Instant::now() + delay >= retry_until {
+                return result;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn renew_once(
+        &self,
+        term: &Term,
+        reconnect: bool,
+        allow_pending: bool,
+        retry_until: Instant,
+    ) -> Result<()> {
+        use super::gate::Phase;
+
         let admission = term.admission_generation();
-        if !reconnect
-            && matches!(
-                term.phase(),
-                super::gate::Phase::Suspended | super::gate::Phase::Reconfirming
-            )
+        if matches!(
+            term.phase(),
+            Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
+        ) || (!reconnect && matches!(term.phase(), Phase::Suspended | Phase::Reconfirming))
         {
             return Err(OwnershipError::Closed);
         }
         let started = Instant::now();
-        let tx = self.driver.begin(Class::Renewal).await?;
+        let tx = if reconnect {
+            self.driver.begin(Class::Renewal).await?
+        } else {
+            self.driver.begin_until(Class::Renewal, retry_until).await?
+        };
         sql::lock_slot(&tx).await?;
         if reconnect {
             schema::admit(&tx).await?;
@@ -148,6 +193,12 @@ impl Control {
         }
         let id = term.id();
         let remaining = sql::extend_locked(&tx, id).await?;
+        if matches!(
+            term.phase(),
+            Phase::Discarding | Phase::UnconfirmedDrain | Phase::Retired
+        ) {
+            return Err(OwnershipError::Closed);
+        }
         tx.commit().await?;
         term.confirmed_renewal(
             admission,
@@ -174,4 +225,10 @@ impl Control {
         tx.commit().await?;
         Ok(())
     }
+}
+
+pub(super) fn busy<T>(outcome: &Result<T>) -> bool {
+    matches!(outcome, Err(OwnershipError::Driver(error))
+        if error.outcome() == Outcome::NotApplied
+        && error.code().is_some_and(|code| code.code() == "55P03"))
 }

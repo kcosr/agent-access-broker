@@ -1,15 +1,16 @@
 //! Application keys identified through the trusted fingerprint forwarding path.
 use super::*;
 
-pub(super) fn resolve(
+pub(super) async fn resolve(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     fingerprint: &str,
     policy: &AccountUsernamePolicy,
-    registration: &dyn Fn(&str) -> Option<ApplicationRegistration>,
+    registration: &(dyn Fn(&str) -> Option<ApplicationRegistration> + Sync),
     access_key_types: &AccessKeyTypes,
 ) -> Result<IdentityProofResolution, ManagedStoreError> {
-    let record = access_keys::token_by(conn, "broker_tools_fingerprint", fingerprint)?
+    let record = access_keys::token_by(conn, "broker_tools_fingerprint", fingerprint)
+        .await?
         .filter(|record| record.origin == AccessKeyOrigin::Application)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
     let now = Utc::now();
@@ -24,19 +25,21 @@ pub(super) fn resolve(
             registration,
             &record,
             now
-        )?,
+        )
+        .await?,
         AccessKeyResolution::Active(_)
     ) {
         return Err(ManagedStoreError::AttestedIdentityDenied);
     }
-    let access = application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))?
+    let access = application_access::key_access(conn, &record.key_id, &normalized_timestamp(now))
+        .await?
         .filter(|access| access.enabled)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
     let terms = registration(&access.application_id)
         .filter(|current| current.application_id == access.application_id)
         .and_then(|current| current.terms)
         .ok_or(ManagedStoreError::AttestedIdentityDenied)?;
-    let (principal, gate) = eligible_human(conn, &record.principal_id)?;
+    let (principal, gate) = eligible_human(conn, &record.principal_id).await?;
     let scopes = application_access::token_scopes(&terms, access.read_only);
     let proof = AttestedIdentityProof {
         principal_id: record.principal_id,

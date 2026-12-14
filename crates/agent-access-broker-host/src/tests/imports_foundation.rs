@@ -81,7 +81,7 @@ fn grant(principal: &str, mode: &str) -> ManagedPolicyGrantCreateRequest {
         created_by: "admin".into(),
     }
 }
-pub(super) fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     create_private_dir(directory.path());
     let key = directory.path().join("key");
@@ -113,12 +113,8 @@ pub(super) fn fixture() -> Fixture {
         resource_groups: vec![],
     };
     config.management.enabled = true;
-    config.managed_store = Some(agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".into(),
-        path: directory.path().join("store.sqlite").display().to_string(),
-        auto_migrate: true,
-        require_registered_principal_for_invocation: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.broker_tokens = Some(BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash.display()),
         ..Default::default()
@@ -139,7 +135,7 @@ pub(super) fn fixture() -> Fixture {
         allowed_endpoints: vec!["https://synthetic.invalid/mcp".into()],
         disabled_services: vec![],
     };
-    let initial = BrokerRuntime::new(config.clone()).unwrap();
+    let initial = BrokerRuntime::new(config.clone()).await.unwrap();
     let store = initial.managed_store().unwrap();
     let ring = initial.credential_key_ring().unwrap();
     for principal in ["admin", "alice", "bob", "charlie"] {
@@ -158,6 +154,7 @@ pub(super) fn fixture() -> Fixture {
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -171,12 +168,14 @@ pub(super) fn fixture() -> Fixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let draft = store
         .create_imported_service(definition(), "admin", |_| Ok(()))
+        .await
         .unwrap()
         .catalog;
-    let draft_runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let draft_runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     let configured = store
         .write_imported_secret(
             ImportedSecretWriteRequest {
@@ -197,6 +196,7 @@ pub(super) fn fixture() -> Fixture {
                 .unwrap(),
             |_, _| Ok(()),
         )
+        .await
         .unwrap()
         .catalog;
     let mut accept = update(&configured, ImportedServiceStatus::Enabled);
@@ -204,8 +204,11 @@ pub(super) fn fixture() -> Fixture {
         definition: conformance_import_action(),
         status: ImportedActionStatus::Enabled,
     }];
-    store.update_imported_service(accept, |_| Ok(())).unwrap();
-    let accepted_runtime = BrokerRuntime::new(config.clone()).unwrap();
+    store
+        .update_imported_service(accept, |_| Ok(()))
+        .await
+        .unwrap();
+    let accepted_runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     store
         .upsert_imported_user_credential(
             ring,
@@ -225,15 +228,17 @@ pub(super) fn fixture() -> Fixture {
                 .unwrap()
                 .unwrap(),
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let tokens=["alice","bob","charlie"].into_iter().map(|principal| {
-        let issued=store.issue_broker_token(&hasher,BrokerTokenIssueRequest{principal_id:principal.into(),name:"import fixture".into(),token_class:BrokerTokenClass::AgentInvoke,scopes:json!({"allowedServices":["observability"],"readOnly": false, "allowedExecutionContexts":["default"]}),expires_at:None,created_by:"admin".into()}).unwrap();
-        (principal.into(),issued.token)
-    }).collect();
+    let mut tokens = BTreeMap::new();
+    for principal in ["alice", "bob", "charlie"] {
+        let issued=store.issue_broker_token(&hasher,BrokerTokenIssueRequest{principal_id:principal.into(),name:"import fixture".into(),token_class:BrokerTokenClass::AgentInvoke,scopes:json!({"allowedServices":["observability"],"readOnly": false, "allowedExecutionContexts":["default"]}),expires_at:None,created_by:"admin".into()}).await.unwrap();
+        tokens.insert(principal.into(), issued.token);
+    }
     drop(initial);
     // Restart reconstructs descriptors, credential bindings and providers from DB.
-    let runtime = BrokerRuntime::new(config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
     for (principal, mode) in [
         ("alice", "service"),
         ("bob", "per_user"),
@@ -241,6 +246,7 @@ pub(super) fn fixture() -> Fixture {
     ] {
         runtime
             .create_managed_policy_grant(grant(principal, mode))
+            .await
             .unwrap();
     }
     Fixture {
@@ -281,7 +287,7 @@ pub(super) async fn import_broker(config: &BrokerConfig) -> TestBroker {
 
 #[tokio::test]
 async fn imported_foundation_reconstructs_service_and_per_user_authority_on_restart() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     for (principal, mode) in [("alice", "service"), ("bob", "per_user")] {
         let (status, body) = invoke(
             &fixture.runtime,
@@ -324,10 +330,10 @@ async fn imported_foundation_reconstructs_service_and_per_user_authority_on_rest
 
 #[tokio::test]
 async fn imported_foundation_operator_disable_retains_grants_but_denies_calls() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     let mut disabled = fixture.config.clone();
     disabled.imports.enabled = false;
-    let runtime = BrokerRuntime::new(disabled).unwrap();
+    let runtime = BrokerRuntime::new(disabled).await.unwrap();
     assert_eq!(
         runtime.imported_catalog().services[0].actions[0]
             .definition
@@ -339,6 +345,7 @@ async fn imported_foundation_operator_disable_retains_grants_but_denies_calls() 
             .managed_store()
             .unwrap()
             .policy_grant("import-alice")
+            .await
             .is_ok()
     );
     assert!(!runtime.imported_action_available("observability", "inspect"));
@@ -352,9 +359,10 @@ async fn imported_foundation_operator_disable_retains_grants_but_denies_calls() 
     assert!(
         runtime
             .create_managed_policy_grant(grant("admin", "service"))
+            .await
             .is_err()
     );
-    let restored = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let restored = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert_eq!(
         invoke(
             &restored,
@@ -369,7 +377,7 @@ async fn imported_foundation_operator_disable_retains_grants_but_denies_calls() 
 
 #[tokio::test]
 async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits_work() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     let store = fixture.runtime.managed_store().unwrap();
     store
         .update_imported_service(
@@ -379,14 +387,16 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
             ),
             |_| Ok(()),
         )
+        .await
         .unwrap();
-    let disabled = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let disabled = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert!(!disabled.imported_action_available("observability", "inspect"));
     assert!(
         disabled
             .managed_store()
             .unwrap()
             .policy_grant("import-bob")
+            .await
             .is_ok()
     );
     disabled
@@ -404,6 +414,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
             description: Some(Some("Retained while disabled".into())),
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     let (status, body) = invoke(&disabled, &fixture.tokens["alice"], "import-admin-disabled").await;
     assert!(!status.is_success(), "{body}");
@@ -414,8 +425,9 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
             update(disabled.imported_catalog(), ImportedServiceStatus::Retired),
             |_| Ok(()),
         )
+        .await
         .unwrap();
-    let retired = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let retired = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert_eq!(
         retired.imported_catalog().services[0].status,
         ImportedServiceStatus::Retired
@@ -425,6 +437,7 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
             .managed_store()
             .unwrap()
             .policy_grant("import-bob")
+            .await
             .is_ok()
     );
     assert!(
@@ -432,13 +445,14 @@ async fn imported_foundation_admin_disable_is_durable_and_unrelated_policy_edits
             .managed_store()
             .unwrap()
             .create_imported_service(definition(), "admin", |_| Ok(()))
+            .await
             .is_err()
     );
 }
 
 #[tokio::test]
 async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publication() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     let broker = import_broker(&fixture.config).await;
     let state = broker.state();
     let old = state.current();
@@ -447,28 +461,34 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
         ImportedServiceStatus::Disabled,
     );
     let (entered_send, entered_receive) = tokio::sync::oneshot::channel();
-    let (continue_send, continue_receive) = std::sync::mpsc::channel();
+    let (continue_send, continue_receive) = tokio::sync::oneshot::channel();
     let caller = {
         let state = state.clone();
         let snapshot = old.clone();
         tokio::spawn(async move {
             state
-                .imported_service_mutation(snapshot, move |runtime| {
+                .imported_service_mutation(snapshot, move |runtime| async move {
                     let _ = entered_send.send(());
-                    continue_receive.recv().unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), continue_receive)
+                        .await
+                        .unwrap()
+                        .unwrap();
                     let mut candidate = runtime
                         .imported_catalog()
                         .service("observability")
                         .unwrap()
                         .clone();
                     candidate.status = request.status;
-                    let prepared = runtime.prepare_imported_service_change(&candidate, None)?;
+                    let prepared = runtime
+                        .prepare_imported_service_change(&candidate, None)
+                        .await?;
                     let result = runtime
                         .managed_store()
                         .unwrap()
                         .update_imported_service(request, |catalog| {
                             runtime.with_imported_catalog(catalog.clone(), prepared)
-                        })?;
+                        })
+                        .await?;
                     Ok((result.value, ()))
                 })
                 .await
@@ -500,6 +520,7 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
             .managed_store()
             .unwrap()
             .imported_catalog()
+            .await
             .unwrap(),
         *current.runtime.imported_catalog()
     );
@@ -508,7 +529,7 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
             .imported_action_available("observability", "inspect")
     );
     let stale = state
-        .imported_service_mutation(old, |_| -> Result<(BrokerRuntime, ()), ManagedStoreError> {
+        .imported_service_mutation::<(), _, _>(old, |_| async move {
             panic!("stale snapshot must fail before invoking the mutation")
         })
         .await;
@@ -517,11 +538,15 @@ async fn imported_foundation_cancelled_waiter_does_not_abandon_commit_or_publica
 
 #[tokio::test]
 async fn unsupported_personal_binding_keeps_precedence_and_ambiguity_fail_closed() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     let mut shared = grant("bob", "service");
     shared.grant_id = Some("bob-shared".into());
     shared.priority = Some(-1);
-    fixture.runtime.create_managed_policy_grant(shared).unwrap();
+    fixture
+        .runtime
+        .create_managed_policy_grant(shared)
+        .await
+        .unwrap();
     let mut change = update(
         fixture.runtime.imported_catalog(),
         ImportedServiceStatus::Enabled,
@@ -539,8 +564,9 @@ async fn unsupported_personal_binding_keeps_precedence_and_ambiguity_fail_closed
         .managed_store()
         .unwrap()
         .update_imported_service(change, |_| Ok(()))
+        .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     let (status, body) = invoke(
         &runtime,
         &fixture.tokens["bob"],
@@ -552,40 +578,44 @@ async fn unsupported_personal_binding_keeps_precedence_and_ambiguity_fail_closed
     let mut shared = grant("bob", "service");
     shared.grant_id = Some("bob-shared-same-band".into());
     assert!(
-        matches!(runtime.create_managed_policy_grant(shared), Err(ManagedStoreError::PolicyValidationIssues(issues)) if issues.iter().any(|issue| issue.code == "credential_mode_ambiguous"))
+        matches!(runtime.create_managed_policy_grant(shared).await, Err(ManagedStoreError::PolicyValidationIssues(issues)) if issues.iter().any(|issue| issue.code == "credential_mode_ambiguous"))
     );
 }
 
 #[tokio::test]
 async fn ordinary_policy_edits_preserve_token_store_snapshot_identity() {
-    let fixture = fixture();
+    let fixture = fixture().await;
     let broker = import_broker(&fixture.config).await;
     let state = broker.state();
     let admitted = state.current();
     state
-        .managed_policy_mutation_from_snapshot(admitted.clone(), move |runtime| {
+        .managed_policy_mutation_from_snapshot(admitted.clone(), move |runtime| async move {
             let mut request = grant("admin", "service");
             request.grant_id = Some("admin-new".into());
-            runtime.create_managed_policy_grant(request).map(|_| ())
+            runtime
+                .create_managed_policy_grant(request)
+                .await
+                .map(|_| ())
         })
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&admitted, &state.current()));
     state
-        .token_store_call_from_snapshot(admitted, |runtime| {
+        .token_store_call_from_snapshot(admitted, |runtime| async move {
             runtime
                 .managed_store()
                 .unwrap()
                 .principal("admin")
+                .await
                 .map(|_| ())
         })
         .await
         .unwrap();
 }
 
-#[test]
-fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparations() {
-    let fixture = fixture();
+#[tokio::test]
+async fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparations() {
+    let fixture = fixture().await;
     let runtime = &fixture.runtime;
     let store = runtime.managed_store().unwrap();
     let mut other = runtime.imported_catalog().services[0].clone();
@@ -595,11 +625,13 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     other.slot_versions.clear();
     let prepared = runtime
         .prepare_imported_service_change(&other, None)
+        .await
         .unwrap();
     let draft = store
         .create_imported_service(other.definition, "admin", |catalog| {
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
+        .await
         .unwrap();
     runtime.retire_superseded_import_dispatch(&draft.value);
     assert!(runtime.imported_action_available("observability", "inspect"));
@@ -608,6 +640,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     let prepared = draft
         .value
         .prepare_imported_service_change(&mismatched, None)
+        .await
         .unwrap();
     assert!(
         draft
@@ -620,6 +653,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     let prepared = draft
         .value
         .prepare_imported_service_change(&mismatched, None)
+        .await
         .unwrap();
     assert!(
         draft
@@ -633,6 +667,7 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
             runtime.imported_catalog().service("observability").unwrap(),
             None,
         )
+        .await
         .unwrap();
     assert!(
         draft
@@ -643,9 +678,9 @@ fn unrelated_import_edits_preserve_other_dispatch_and_reject_mismatched_preparat
     );
 }
 
-#[test]
-fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
-    let fixture = fixture();
+#[tokio::test]
+async fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
+    let fixture = fixture().await;
     let mut request = grant("alice", "service");
     request.grant_id = Some("retained-disabled".into());
     request.subjects = vec!["user:alice".into(), "user:bob".into()];
@@ -653,6 +688,7 @@ fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
     fixture
         .runtime
         .create_managed_policy_grant(request)
+        .await
         .unwrap();
     fixture
         .runtime
@@ -665,8 +701,9 @@ fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
             ),
             |_| Ok(()),
         )
+        .await
         .unwrap();
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     runtime
         .patch_managed_policy_grant(agent_access_core::ManagedPolicyGrantPatchRequest {
             grant_id: "retained-disabled".into(),
@@ -682,6 +719,7 @@ fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
             description: None,
             updated_by: "admin".into(),
         })
+        .await
         .unwrap();
     assert!(
         runtime
@@ -690,25 +728,29 @@ fn disabled_grants_can_narrow_retained_references_but_cannot_be_reactivated() {
                 expected_version: 2,
                 updated_by: "admin".into()
             })
+            .await
             .is_err()
     );
 }
 
-#[test]
-fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
-    let fixture = fixture();
+#[tokio::test]
+async fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
+    let fixture = fixture().await;
     let mut action = conformance_import_action();
     action.input_schema["properties"]["message"]["pattern"] = json!("(");
-    let connection =
-        rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
+    let connection = agent_access_core::postgresql::test_support::test_client(
+        fixture.config.postgresql.as_ref().unwrap(),
+    )
+    .await;
     connection
         .execute(
-            "UPDATE imported_actions SET definition_json=?1 WHERE service='observability'",
-            [serde_json::to_string(&action).unwrap()],
+            "UPDATE imported_actions SET definition_json=$1 WHERE service='observability'",
+            &[&serde_json::to_string(&action).unwrap()],
         )
+        .await
         .unwrap();
     drop(connection);
-    let runtime = BrokerRuntime::new(fixture.config.clone()).unwrap();
+    let runtime = BrokerRuntime::new(fixture.config.clone()).await.unwrap();
     assert!(!runtime.imported_action_available("observability", "inspect"));
     let request = update(runtime.imported_catalog(), ImportedServiceStatus::Disabled);
     let mut candidate = runtime
@@ -719,6 +761,7 @@ fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
     candidate.status = ImportedServiceStatus::Disabled;
     let prepared = runtime
         .prepare_imported_service_change(&candidate, None)
+        .await
         .unwrap();
     runtime
         .managed_store()
@@ -726,13 +769,14 @@ fn unavailable_import_semantics_do_not_block_restart_or_cleanup() {
         .update_imported_service(request, |catalog| {
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
+        .await
         .unwrap();
-    assert!(BrokerRuntime::new(fixture.config.clone()).is_ok());
+    assert!(BrokerRuntime::new(fixture.config.clone()).await.is_ok());
 }
 
-#[test]
-fn retained_unavailable_oauth_binding_does_not_block_other_import_administration() {
-    let fixture = fixture();
+#[tokio::test]
+async fn retained_unavailable_oauth_binding_does_not_block_other_import_administration() {
+    let fixture = fixture().await;
     let mut definition = definition();
     definition.execution_bindings[1] = agent_access_core::imports::ImportedCredentialBinding {
         owner_mode: ImportedCredentialMode::PerUser,
@@ -885,7 +929,7 @@ fn tools_import(service: &str, profile: &str) -> ImportedServiceDefinition {
 }
 
 /// Publishes a new draft import through `runtime`.
-fn publish_draft(
+async fn publish_draft(
     runtime: &BrokerRuntime,
     definition: ImportedServiceDefinition,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
@@ -903,13 +947,16 @@ fn publish_draft(
         updated_at: String::new(),
         updated_by: "admin".into(),
     };
-    let prepared = runtime.prepare_imported_service_change(&record, None)?;
+    let prepared = runtime
+        .prepare_imported_service_change(&record, None)
+        .await?;
     runtime
         .managed_store()
         .unwrap()
         .create_imported_service(definition, "admin", |catalog| {
             runtime.with_imported_catalog(catalog.clone(), prepared)
         })
+        .await
         .map(|mutation| mutation.value)
 }
 
@@ -927,17 +974,23 @@ fn startup_error(result: Result<BrokerRuntime, agent_access_core::RuntimeError>)
 /// Connections sharing an OAuth registration, configured or synthesized for
 /// imports, must use one permission profile; publication and startup check
 /// the complete effective set.
-#[test]
-fn connections_sharing_a_registration_need_one_profile_at_publication_and_startup() {
-    let fixture = fixture();
+#[tokio::test]
+async fn connections_sharing_a_registration_need_one_profile_at_publication_and_startup() {
+    let fixture = fixture().await;
     let config = mcp_oauth_config(&fixture);
-    let runtime = BrokerRuntime::new_for_reload(config.clone(), &fixture.runtime).unwrap();
+    let runtime = crate::tests::reload_runtime(config.clone(), &fixture.runtime)
+        .await
+        .unwrap();
 
-    let runtime = publish_draft(&runtime, tools_import("tools_read", "read")).unwrap();
+    let runtime = publish_draft(&runtime, tools_import("tools_read", "read"))
+        .await
+        .unwrap();
     // The same profile shares the registration.
-    let runtime = publish_draft(&runtime, tools_import("tools_again", "read")).unwrap();
+    let runtime = publish_draft(&runtime, tools_import("tools_again", "read"))
+        .await
+        .unwrap();
     // Another profile of the registration is rejected and not published.
-    let Err(error) = publish_draft(&runtime, tools_import("tools_write", "write")) else {
+    let Err(error) = publish_draft(&runtime, tools_import("tools_write", "write")).await else {
         panic!("an import with another profile of a shared registration must not publish");
     };
     assert!(
@@ -951,6 +1004,7 @@ fn connections_sharing_a_registration_need_one_profile_at_publication_and_startu
             .managed_store()
             .unwrap()
             .imported_catalog()
+            .await
             .unwrap()
             .service("tools_write")
             .is_none()
@@ -973,14 +1027,16 @@ fn connections_sharing_a_registration_need_one_profile_at_publication_and_startu
         );
         config
     };
-    let error = startup_error(BrokerRuntime::new_for_reload(configured("write"), &runtime));
+    let error = startup_error(crate::tests::reload_runtime(configured("write"), &runtime).await);
     assert!(
         error.contains("credential connections configured and tools_again share OAuth registration tools with different permission profiles (write and read)"),
         "{error}"
     );
     // ...and at publication.
-    let shared = BrokerRuntime::new_for_reload(configured("read"), &runtime).unwrap();
-    let Err(error) = publish_draft(&shared, tools_import("tools_write", "write")) else {
+    let shared = crate::tests::reload_runtime(configured("read"), &runtime)
+        .await
+        .unwrap();
+    let Err(error) = publish_draft(&shared, tools_import("tools_write", "write")).await else {
         panic!("an import must not take another profile of a configured connection's registration");
     };
     assert!(
@@ -995,23 +1051,24 @@ fn connections_sharing_a_registration_need_one_profile_at_publication_and_startu
         .managed_store()
         .unwrap()
         .create_imported_service(tools_import("tools_write", "write"), "admin", |_| Ok(()))
+        .await
         .unwrap();
-    let error = startup_error(BrokerRuntime::new_for_reload(config, &runtime));
+    let error = startup_error(crate::tests::reload_runtime(config, &runtime).await);
     assert!(
         error.contains("credential connections tools_again and tools_write share OAuth registration tools with different permission profiles (read and write)"),
         "{error}"
     );
 }
 
-#[test]
-fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() {
+#[tokio::test]
+async fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() {
     let connection = || agent_access_core::ConnectionConfig {
         display_name: None,
         token_profiles: Some(vec!["token".into()]),
         service_account_token_profiles: None,
         oauth: None,
     };
-    let fixture = fixture();
+    let fixture = fixture().await;
     // A configured connection holding a retained import's ID.
     let mut colliding = fixture.config.clone();
     colliding
@@ -1023,9 +1080,9 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
         Ok(_) => panic!("a colliding connection must not start"),
         Err(error) => error.to_string(),
     };
-    let startup = rejection(BrokerRuntime::new(colliding.clone()));
+    let startup = rejection(BrokerRuntime::new(colliding.clone()).await);
     assert!(startup.contains(expected), "{startup}");
-    let reload = rejection(BrokerRuntime::new_for_reload(colliding, &fixture.runtime));
+    let reload = rejection(crate::tests::reload_runtime(colliding, &fixture.runtime).await);
     assert!(reload.contains(expected), "{reload}");
 
     // Creating an import under a configured connection's ID.
@@ -1034,7 +1091,9 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
         .credentials
         .connections
         .insert("tickets".into(), connection());
-    let runtime = BrokerRuntime::new_for_reload(config, &fixture.runtime).unwrap();
+    let runtime = crate::tests::reload_runtime(config, &fixture.runtime)
+        .await
+        .unwrap();
     let mut definition = definition();
     definition.service = "tickets".into();
     let record = agent_access_core::ImportedServiceRecord {
@@ -1053,14 +1112,15 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
     };
     let prepared = runtime
         .prepare_imported_service_change(&record, None)
+        .await
         .unwrap();
-    let Err(error) =
-        runtime
-            .managed_store()
-            .unwrap()
-            .create_imported_service(definition, "admin", |catalog| {
-                runtime.with_imported_catalog(catalog.clone(), prepared)
-            })
+    let Err(error) = runtime
+        .managed_store()
+        .unwrap()
+        .create_imported_service(definition, "admin", |catalog| {
+            runtime.with_imported_catalog(catalog.clone(), prepared)
+        })
+        .await
     else {
         panic!("an import must not take a configured connection's ID");
     };
@@ -1075,8 +1135,8 @@ fn configured_connection_ids_collide_with_imports_on_startup_reload_and_write() 
     assert!(runtime.imported_catalog().service("tickets").is_none());
 }
 
-#[test]
-fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
+#[tokio::test]
+async fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
     // A native kind selected without a provider table still owns its name.
     static OBSERVABILITY_KIND: agent_access_provider::BackendRegistration =
         agent_access_provider::BackendRegistration::new(
@@ -1084,7 +1144,7 @@ fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
             "observability",
             agent_access_provider::parse_backend_config::<agent_access_fake::FakeProviderConfig>,
         );
-    let fixture = fixture();
+    let fixture = fixture().await;
     let mut colliding = fixture.config.clone();
     colliding.providers = ProvidersConfig::new(Arc::new(
         agent_access_core::BackendRegistry::new([&OBSERVABILITY_KIND])
@@ -1102,9 +1162,9 @@ fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
         Ok(_) => panic!("a colliding composition must not start"),
         Err(error) => error.to_string(),
     };
-    let startup = rejection(BrokerRuntime::new(colliding.clone()));
+    let startup = rejection(BrokerRuntime::new(colliding.clone()).await);
     assert!(startup.contains(expected), "{startup}");
-    let reload = rejection(BrokerRuntime::new_for_reload(colliding, &fixture.runtime));
+    let reload = rejection(crate::tests::reload_runtime(colliding, &fixture.runtime).await);
     assert!(reload.contains(expected), "{reload}");
     // The failed candidates leave the published runtime serving the import.
     assert!(
@@ -1136,14 +1196,15 @@ fn import_identity_collisions_name_both_owners_on_startup_reload_and_write() {
     };
     let prepared = runtime
         .prepare_imported_service_change(&record, None)
+        .await
         .unwrap();
-    let Err(error) =
-        runtime
-            .managed_store()
-            .unwrap()
-            .create_imported_service(definition, "admin", |catalog| {
-                runtime.with_imported_catalog(catalog.clone(), prepared)
-            })
+    let Err(error) = runtime
+        .managed_store()
+        .unwrap()
+        .create_imported_service(definition, "admin", |catalog| {
+            runtime.with_imported_catalog(catalog.clone(), prepared)
+        })
+        .await
     else {
         panic!("an import must not take a selected native kind's name");
     };

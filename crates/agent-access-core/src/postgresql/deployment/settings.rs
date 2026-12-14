@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use agent_access_provider::{EgressProxyConfig, OAuthRegistrationConfig};
 use serde_json::{Value, json};
 
-use super::DeploymentError;
+use super::{BuildIdentity, DeploymentError, LocalDeployment};
 use crate::{network::EgressProxyEnvironment, *};
 
 #[derive(Clone)]
@@ -23,17 +23,40 @@ pub struct RuntimeInputs {
     pub outbound_tls: PreparedOutboundTls,
 }
 
-impl RuntimeInputs {
-    /// Build the non-secret deployment comparison after validation, before
-    /// merging any database-managed overrides into the configuration.
-    pub fn settings_digest(
-        &self,
+impl LocalDeployment {
+    /// Bind the installed release and the validated, static configuration
+    /// before adding any imported or database-managed runtime settings.
+    pub fn from_config(
         config: &BrokerConfig,
-        key_set_revision: i64,
-    ) -> Result<[u8; 32], DeploymentError> {
-        digest(config, self, key_set_revision)
+        build: BuildIdentity,
+        runtime: &RuntimeInputs,
+    ) -> Result<Self, DeploymentError> {
+        let store = config
+            .managed_store
+            .as_ref()
+            .ok_or(DeploymentError::Invalid)?;
+        let deployment_id = store
+            .deployment_id
+            .filter(|id| !id.is_nil())
+            .ok_or(DeploymentError::Invalid)?;
+        if store.configuration_revision < 1
+            || store.kind != "postgresql"
+            || config.postgresql.is_none()
+            || !build.is_valid()
+        {
+            return Err(DeploymentError::Invalid);
+        }
+        Ok(Self {
+            deployment_id,
+            configuration_revision: store.configuration_revision,
+            key_set_revision: store.key_set_revision,
+            settings_digest: digest(config, runtime, store.key_set_revision)?,
+            build,
+        })
     }
+}
 
+impl RuntimeInputs {
     /// Load on a blocking worker before admission. Use the same proxy
     /// environment and prepared trust set for the activated runtime.
     pub fn from_process(
@@ -432,7 +455,8 @@ fn configured_contexts(value: Option<&ExecutionContextConfig>) -> Result<Value, 
 fn shared_settings(config: &BrokerConfig) -> Result<Value, DeploymentError> {
     Ok(project!(config, BrokerConfig {
         deployment => project!(deployment, DeploymentConfig {
-            environment, allow_production_anonymous, enable_fake_service
+            environment, allow_production_anonymous, enable_fake_service,
+            route_check => route_check.is_some()
         } omit { node_id }),
         network => network_settings(network),
         execution_context => configured_contexts(execution_context.as_ref())?,
@@ -452,7 +476,9 @@ fn shared_settings(config: &BrokerConfig) -> Result<Value, DeploymentError> {
         local_socket => project!(local_socket, LocalSocketConfig {
             operations, refused_os_accounts
         } omit { path }),
-        managed_store => managed_store.as_ref().map(|m| m.require_registered_principal_for_invocation),
+        managed_store => managed_store.as_ref().map(|m| project!(m, ManagedStoreConfig {
+            kind, require_registered_principal_for_invocation
+        } omit { deployment_id, configuration_revision, key_set_revision })),
         credential_encryption => credential_encryption.as_ref().map(encryption),
         management => management_settings(management),
         broker_tokens => broker_tokens.as_ref().map(broker_token_settings),
@@ -465,7 +491,7 @@ fn shared_settings(config: &BrokerConfig) -> Result<Value, DeploymentError> {
         gateways => gateways_settings(gateways, config.providers.registry())?,
         limits => limits_settings(limits),
         audit => audit.as_ref().map(audit_settings),
-    }))
+    } omit { postgresql }))
 }
 
 pub(super) fn digest(
@@ -538,6 +564,108 @@ initial_password = "PRIVATE_BOOTSTRAP"
             proxies: EgressProxyEnvironment::empty(),
             outbound_tls: crate::tests::test_outbound_tls(),
         }
+    }
+
+    #[test]
+    fn node_local_connections_and_peers_do_not_conceal_shared_policy_changes() {
+        let runtime = runtime();
+        let mut config = config();
+        config.postgresql = Some(toml::from_str(
+            "host='db.example.test'\nuser='broker'\ndatabase='managed'\npassword_file='/PRIVATE_DB'",
+        ).unwrap());
+        let mut store: ManagedStoreConfig = toml::from_str("type='postgresql'").unwrap();
+        store.provision_id();
+        config.managed_store = Some(store);
+        let local = |c: &BrokerConfig| {
+            LocalDeployment::from_config(c, BuildIdentity::fixture(1), &runtime).unwrap()
+        };
+        let baseline = local(&config);
+        let db = config.postgresql.as_mut().unwrap();
+        db.host = "other.example.test".into();
+        db.user = "standby".into();
+        db.password_file = Some("/PRIVATE_OTHER".into());
+        assert_eq!(baseline, local(&config));
+        assert!(
+            !shared_settings(&config)
+                .unwrap()
+                .to_string()
+                .contains("PRIVATE_")
+        );
+        let route = |peer: &str| crate::postgresql::config::RouteCheckConfig {
+            proxy_peers: vec![peer.parse().unwrap()],
+        };
+        config.deployment.route_check = Some(route("192.0.2.1"));
+        let routed = local(&config);
+        assert_ne!(baseline.settings_digest, routed.settings_digest);
+        config.deployment.route_check = Some(route("192.0.2.2"));
+        assert_eq!(routed, local(&config));
+        config
+            .managed_store
+            .as_mut()
+            .unwrap()
+            .require_registered_principal_for_invocation = true;
+        assert_ne!(routed.settings_digest, local(&config).settings_digest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measured_programs_and_portal_assets_are_path_independent_but_content_sensitive() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let prepare = |name: &str| {
+            let root = temp.path().join(name);
+            let assets = root.join("portal");
+            fs::create_dir_all(&assets).unwrap();
+            fs::write(assets.join("index.html"), "shared").unwrap();
+            let program = root.join("program");
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut c = config();
+            c.portal.enabled = true;
+            c.portal.static_dir = Some(assets.display().to_string());
+            let mut command: CommandImportConfig = toml::from_str("path='/program'").unwrap();
+            command.path = program.display().to_string();
+            command.working_dir = root.display().to_string();
+            c.command_imports.insert("review".into(), command);
+            c
+        };
+        let first = prepare("first");
+        let mut second = prepare("second");
+        let status = json!({"assembly": {}, "host": {}, "sdk": {}, "modules": [], "inventoryFingerprint": "v1"});
+        assert!(BuildIdentity::measure(&json!({}), &first).is_err());
+        let expected = BuildIdentity::measure(&status, &first).unwrap();
+        assert_eq!(expected, BuildIdentity::measure(&status, &second).unwrap());
+        let runtime = runtime();
+        let settings = digest(&first, &runtime, 1).unwrap();
+        assert_eq!(settings, digest(&second, &runtime, 1).unwrap());
+        let mut rebuild = status.clone();
+        rebuild["assembly"]["version"] = json!("v2");
+        assert_ne!(expected, BuildIdentity::measure(&rebuild, &first).unwrap());
+
+        let alternate = temp.path().join("second");
+        let portal = alternate.join("portal");
+        fs::write(portal.join("index.html"), "changed").unwrap();
+        assert_ne!(expected, BuildIdentity::measure(&status, &second).unwrap());
+        fs::write(portal.join("index.html"), "shared").unwrap();
+        symlink(&alternate, portal.join("escape")).unwrap();
+        assert!(BuildIdentity::measure(&status, &second).is_err());
+        fs::remove_file(portal.join("escape")).unwrap();
+        fs::write(alternate.join("program"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_ne!(expected, BuildIdentity::measure(&status, &second).unwrap());
+        assert_eq!(settings, digest(&second, &runtime, 1).unwrap());
+        fs::write(alternate.join("program"), "#!/bin/sh\nexit 0\n").unwrap();
+        second.portal.enabled = false;
+        assert_ne!(expected, BuildIdentity::measure(&status, &second).unwrap());
+        assert_ne!(settings, digest(&second, &runtime, 1).unwrap());
+        second.portal.enabled = true;
+        let program = second.command_imports.remove("review").unwrap();
+        second.command_imports.insert("other".into(), program);
+        assert_ne!(expected, BuildIdentity::measure(&status, &second).unwrap());
+        assert_ne!(settings, digest(&second, &runtime, 1).unwrap());
     }
 
     #[test]

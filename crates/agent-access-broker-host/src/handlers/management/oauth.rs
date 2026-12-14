@@ -48,6 +48,18 @@ async fn targeted_error(
     let (status, reason) = match failure {
         OAuthError::SelfServiceDisabled => (StatusCode::FORBIDDEN, ReasonCode::SelfServiceDisabled),
         OAuthError::SetupDenied => (StatusCode::FORBIDDEN, ReasonCode::ServiceActionDenied),
+        OAuthError::CommitUnknown => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ReasonCode::ManagedStoreOutcomeUnknown,
+        ),
+        OAuthError::Storage => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ReasonCode::ManagedStoreUnavailable,
+        ),
+        OAuthError::StorageInvalid => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ReasonCode::OperationFailed,
+        ),
         _ => (StatusCode::BAD_REQUEST, ReasonCode::CredentialInvalid),
     };
     private_response(
@@ -130,7 +142,7 @@ fn selected_registrations(
     registrations
 }
 
-fn setup_unavailable_reason(
+async fn setup_unavailable_reason(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     service: &str,
@@ -146,7 +158,7 @@ fn setup_unavailable_reason(
     let store = runtime.managed_store().ok_or(OAuthError::Storage)?;
     let admin_discovery = store
         .can_manage_imported_oauth(&identity.principal, service)
-        .map_err(|_| OAuthError::Storage)?;
+        .await?;
     Ok(
         (!admin_discovery && !runtime.has_any_per_user_policy_for_service(identity, service))
             .then_some("no_personal_access"),
@@ -155,7 +167,7 @@ fn setup_unavailable_reason(
 
 /// The consumers of a registration the user may set up through, and why
 /// the others are unavailable.
-fn entitlement(
+async fn entitlement(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     consumers: &[String],
@@ -163,7 +175,7 @@ fn entitlement(
     let mut entitled = Vec::new();
     let mut reasons = Vec::new();
     for service in consumers {
-        match setup_unavailable_reason(runtime, identity, service)? {
+        match setup_unavailable_reason(runtime, identity, service).await? {
             None => entitled.push(service.clone()),
             Some(reason) => reasons.push(reason),
         }
@@ -181,7 +193,7 @@ pub(crate) async fn list(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    match connection_rows(&context.snapshot.runtime, &context.identity, false, true) {
+    match connection_rows(&context.snapshot.runtime, &context.identity, false, true).await {
         Ok(rows) => private_response(
             management_success_response(&context, operation, None, json!(rows)).await,
         ),
@@ -192,7 +204,7 @@ pub(crate) async fn list(
 /// Shared metadata projection. Administrative reads describe the target's
 /// connections without checking owner-only consent prerequisites. A disabled
 /// or non-human target has no live connection but can retain remote cleanup.
-fn connection_rows(
+async fn connection_rows(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     administrative: bool,
@@ -206,7 +218,7 @@ fn connection_rows(
         };
     };
     let (owned_connections, live_owner) = if active_human {
-        match manager.list(&identity.principal) {
+        match manager.list(&identity.principal).await {
             Ok(connections) => (connections, true),
             // The target may have been disabled since resolving its identity.
             Err(OAuthError::Principal) if administrative => (Vec::new(), false),
@@ -215,7 +227,7 @@ fn connection_rows(
     } else {
         (Vec::new(), false)
     };
-    let revocations = manager.remote_revocations(&identity.principal)?;
+    let revocations = manager.remote_revocations(&identity.principal).await?;
     let remote_revocation = |registration: &str| {
         revocations
             .get(registration)
@@ -230,7 +242,7 @@ fn connection_rows(
     };
     for (registration_id, selected) in &selected_registrations {
         let registration_id = registration_id.clone();
-        let (entitled, reasons) = entitlement(runtime, identity, &selected.consumers)?;
+        let (entitled, reasons) = entitlement(runtime, identity, &selected.consumers).await?;
         let connection = owned_connections
             .iter()
             .find(|c| c.registration == registration_id);
@@ -255,7 +267,10 @@ fn connection_rows(
             // A registration bound to a Broker sign-in the user has not
             // linked cannot connect; consent start and installation check
             // it again.
-            match manager.check_login_binding(&identity.principal, &registration_id) {
+            match manager
+                .check_login_binding(&identity.principal, &registration_id)
+                .await
+            {
                 Ok(()) => None,
                 Err(OAuthError::LoginBindingRequired) => Some("login_binding_required"),
                 Err(failure) => return Err(failure),
@@ -376,10 +391,10 @@ async fn administered_identity(
     target: Option<Value>,
 ) -> Result<(IdentityContext, bool), Box<Response>> {
     let principal = principal.to_string();
-    let (record, groups) = match management_store_call(context, move |store| {
+    let (record, groups) = match management_store_call(context, move |store| async move {
         Ok((
-            store.principal(&principal)?,
-            store.policy_groups(&principal)?,
+            store.principal(&principal).await?,
+            store.policy_groups(&principal).await?,
         ))
     })
     .await
@@ -426,7 +441,7 @@ pub(crate) async fn admin_list(
             Ok(identity) => identity,
             Err(response) => return *response,
         };
-    match connection_rows(&context.snapshot.runtime, &identity, true, active_human) {
+    match connection_rows(&context.snapshot.runtime, &identity, true, active_human).await {
         Ok(rows) => private_response(
             management_success_response(&context, operation, target, json!(rows)).await,
         ),
@@ -478,7 +493,7 @@ pub(crate) async fn admin_disconnect(
     // Use the owner's state inside the disconnect transaction: an earlier
     // disabled-state snapshot must not skip a connection made after re-enable.
     let result = match manager.disconnect(&principal, &registration).await {
-        Err(OAuthError::Principal) => manager.remote_revocation(&principal, &registration),
+        Err(OAuthError::Principal) => manager.remote_revocation(&principal, &registration).await,
         result => result,
     };
     match result {
@@ -524,7 +539,9 @@ pub(crate) async fn connect(
         &context.snapshot.runtime,
         &context.identity,
         &selected.consumers,
-    ) {
+    )
+    .await
+    {
         Ok(entitlement) => entitlement,
         Err(failure) => return error(&context, operation, failure).await,
     };
@@ -610,7 +627,10 @@ pub(crate) async fn disconnect(
     if !manager.config().registrations.contains_key(&registration) {
         return error(&context, operation, OAuthError::Configuration).await;
     }
-    let owned = match manager.status(&context.identity.principal, &registration) {
+    let owned = match manager
+        .status(&context.identity.principal, &registration)
+        .await
+    {
         Ok(connection) => connection.connection_id.is_some(),
         Err(failure) => return error(&context, operation, failure).await,
     };
@@ -631,7 +651,9 @@ pub(crate) async fn disconnect(
             .disconnect(&context.identity.principal, &registration)
             .await
     } else {
-        manager.remote_revocation(&context.identity.principal, &registration)
+        manager
+            .remote_revocation(&context.identity.principal, &registration)
+            .await
     };
     let remote_revocation = match remote_revocation {
         Ok(state) => state,
@@ -704,24 +726,30 @@ pub(crate) async fn callback(
     let Some(manager) = context.snapshot.runtime.oauth_manager() else {
         return error(&context, operation, OAuthError::Configuration).await;
     };
-    let issuer = match manager.callback_issuer(
-        &context.identity.principal,
-        session(&context).unwrap(),
-        &registration,
-        state_token,
-    ) {
+    let issuer = match manager
+        .callback_issuer(
+            &context.identity.principal,
+            session(&context).unwrap(),
+            &registration,
+            state_token,
+        )
+        .await
+    {
         Ok(issuer) => issuer,
         Err(oauth_error) => return error(&context, operation, oauth_error).await,
     };
     if !issuer.accepts(params.get("iss").map(String::as_str)) {
         return error(&context, operation, OAuthError::InvalidFlow).await;
     }
-    let return_path = match manager.callback_return_path(
-        &context.identity.principal,
-        session(&context).unwrap(),
-        &registration,
-        state_token,
-    ) {
+    let return_path = match manager
+        .callback_return_path(
+            &context.identity.principal,
+            session(&context).unwrap(),
+            &registration,
+            state_token,
+        )
+        .await
+    {
         Ok(path) => path,
         Err(oauth_error) => return error(&context, operation, oauth_error).await,
     };

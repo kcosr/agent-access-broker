@@ -27,7 +27,9 @@ pub use gate::{Permit, Term, Transfer};
 pub(crate) use offer::OFFER_DDL;
 pub use offer::RouteObserver;
 pub use reload::ReloadError;
-pub(crate) use sql::{DDL, SEED_SQL, check, claim, renew, surrender};
+#[cfg(test)]
+pub(crate) use sql::claim;
+pub(crate) use sql::{DDL, SEED_SQL, check, claim_for, renew, surrender};
 pub use supervisor::{Lifecycle, Supervisor};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -47,6 +49,52 @@ const RENEW_AFTER: Duration = Duration::from_secs(10);
 pub struct TermId {
     pub holder_id: Uuid,
     pub generation: i64,
+}
+
+/// Safe for authenticated configuration status. Process identities,
+/// endpoints and approval digests stay out of the response.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipStatus {
+    role: &'static str,
+    generation: i64,
+    approved_configuration_revision: i64,
+    applied_configuration_revision: i64,
+    key_set_revision: i64,
+    admission_revision: i64,
+    last_renewal_age_ms: u64,
+    reconciliation: &'static str,
+}
+
+impl Term {
+    pub async fn status(
+        self: &std::sync::Arc<Self>,
+        driver: &super::driver::Driver,
+    ) -> Result<OwnershipStatus> {
+        let permit = self.admit()?;
+        let tx = driver.begin(super::driver::Class::Read).await?;
+        let local = self.local();
+        let approved = permit.checked_approval(&tx, false).await?;
+        tx.commit().await?;
+        if !permit.can_dispatch() {
+            return Err(OwnershipError::Closed);
+        }
+        Ok(OwnershipStatus {
+            role: "serving",
+            generation: self.id().generation,
+            approved_configuration_revision: approved.configuration_revision,
+            applied_configuration_revision: local.configuration_revision,
+            key_set_revision: approved.key_set_revision,
+            admission_revision: approved.admission_revision,
+            last_renewal_age_ms: self
+                .confirmed()
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+            reconciliation: "complete",
+        })
+    }
 }
 
 #[derive(Clone, Debug, Error)]
@@ -120,4 +168,44 @@ async fn approval(
         return Err(OwnershipError::Ineligible);
     }
     Ok(approved)
+}
+
+impl Permit {
+    fn snapshot_approval(
+        &self,
+        row: Option<tokio_postgres::Row>,
+        allow_pending: bool,
+    ) -> Result<DeploymentApproval> {
+        let (state, owned) = DeploymentApproval::decode_authority(row)?;
+        if !state.admits(&self.term().local()) || (state.pending && !allow_pending) {
+            return Err(OwnershipError::Ineligible);
+        }
+        if !owned {
+            return Err(OwnershipError::Replaced);
+        }
+        Ok(state)
+    }
+
+    /// An unlocked snapshot can predate renewal or an approved change. Ask
+    /// the supervisor for an ordered recheck on mismatch. A failed data
+    /// connection alone says nothing about the lease.
+    pub(crate) async fn authorize_dispatch(&self, driver: &super::driver::Driver) -> Result<()> {
+        let term = self.term();
+        let id = term.id();
+        let row = driver
+            .dispatch_snapshot(id.holder_id, id.generation)
+            .await?;
+        let result = self.snapshot_approval(row, false);
+        if matches!(
+            result,
+            Err(OwnershipError::Replaced | OwnershipError::Ineligible)
+        ) && self.can_commit()
+        {
+            term.reconfirm();
+        }
+        result?;
+        self.can_dispatch()
+            .then_some(())
+            .ok_or(OwnershipError::Closed)
+    }
 }

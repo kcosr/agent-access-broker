@@ -11,6 +11,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 /// Holds the manager of the runtime generation that acquired it, so a lease
 /// taken before a reload is judged by the configuration it was issued under.
@@ -18,10 +20,18 @@ pub(crate) struct ManagedOAuthLease {
     manager: OAuthManager,
     /// The invoked service, named when its connection's refresh is throttled.
     service: String,
-    current: Mutex<OAuthLease>,
+    state: Arc<Mutex<LeaseState>>,
     /// Fixed at acquisition; replacement access must belong to it.
     binding: DelegatedBindingId,
     recovered: AtomicBool,
+}
+
+struct LeaseState {
+    current: OAuthLease,
+    /// A pending or unconfirmed rejection prevents revalidation or recovery
+    /// through another clone. Never infer success from a dropped waiter.
+    rejection: Option<OAuthError>,
+    revision: u64,
 }
 
 impl ManagedOAuthLease {
@@ -37,33 +47,57 @@ impl ManagedOAuthLease {
             .acquire(&owner, &binding)
             .await
             .map_err(|error| oauth_provider_error(&service, error))?;
-        manager
-            .validate_lease(&lease)
-            .map_err(|error| oauth_provider_error(&service, error))?;
-        Ok(delegated_credential(Arc::new(Self {
+        Self::from_selected(manager, service, lease).await
+    }
+
+    /// A concurrent 401 can retire the version between selection and this
+    /// final check. Join its refresh once under the original connection pin,
+    /// just as a lease already lent to the invocation would do.
+    pub(super) async fn from_selected(
+        manager: OAuthManager,
+        service: String,
+        lease: OAuthLease,
+    ) -> Result<DelegatedCredential, ProviderError> {
+        let selected = Arc::new(Self {
             manager,
             binding: delegated_binding_identity(&service, &lease),
             service,
-            current: Mutex::new(lease),
+            state: Arc::new(Mutex::new(LeaseState {
+                current: lease,
+                rejection: None,
+                revision: 0,
+            })),
             recovered: AtomicBool::new(false),
-        })))
+        });
+        selected.revalidate().await?;
+        Ok(delegated_credential(selected))
     }
 
-    fn current(&self) -> OAuthLease {
-        self.current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    fn snapshot(&self) -> Result<(OAuthLease, u64), ProviderError> {
+        let state = self.state.lock().expect("OAuth lease");
+        if let Some(error) = &state.rejection {
+            return Err(self.error(error.clone()));
+        }
+        Ok((state.current.clone(), state.revision))
     }
 
-    fn replace(&self, lease: OAuthLease) -> Result<(), ProviderError> {
-        if delegated_binding_identity(&self.service, &lease) != self.binding {
+    /// Check again after any asynchronous validation. A 401 may have
+    /// invalidated this version while the database read was in progress.
+    fn confirm(&self, revision: u64, next: Option<OAuthLease>) -> Result<(), ProviderError> {
+        let mut state = self.state.lock().expect("OAuth lease");
+        if let Some(error) = &state.rejection {
+            return Err(self.error(error.clone()));
+        }
+        if state.revision != revision {
             return Err(self.error(OAuthError::Stale));
         }
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = lease;
+        if let Some(lease) = next {
+            if delegated_binding_identity(&self.service, &lease) != self.binding {
+                return Err(self.error(OAuthError::Stale));
+            }
+            state.current = lease;
+            state.revision += 1;
+        }
         Ok(())
     }
 
@@ -104,16 +138,49 @@ impl DelegatedLease for ManagedOAuthLease {
     }
 
     async fn mark_rejected(&self, version: &str) -> Result<(), ProviderError> {
-        let lease = self.current();
-        if lease.access_version() != version {
-            return Ok(());
-        }
-        self.manager
-            .mark_access_rejected(&lease)
+        let lease = {
+            let mut state = self.state.lock().expect("OAuth lease");
+            if state.current.access_version() != version {
+                return Ok(());
+            }
+            if let Some(error) = &state.rejection {
+                return Err(self.error(error.clone()));
+            }
+            state.revision += 1;
+            state.rejection = Some(OAuthError::CommitUnknown);
+            state.current.clone()
+        };
+        // Register before the first await. The host deadline bounds this
+        // caller's wait. The owner has its own bounded storage budget and
+        // keeps the same admission until it records the exact outcome.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = agent_access_provider::current_provider_finalization()
+            .and_then(|context| context.deadline())
+            .map_or(deadline, |host| deadline.min(host));
+        let manager = self.manager.clone();
+        let state = self.state.clone();
+        let task = self
+            .manager
+            .own(async move {
+                let result = timeout_at(deadline, manager.mark_access_rejected(&lease))
+                    .await
+                    .unwrap_or(Err(OAuthError::CommitUnknown));
+                state.lock().expect("OAuth lease").rejection = result.as_ref().err().cloned();
+                result
+            })
+            .map_err(|error| {
+                self.state.lock().expect("OAuth lease").rejection = Some(error.clone());
+                self.error(error)
+            })?;
+        timeout_at(wait, task)
+            .await
+            .map_err(|_| self.error(OAuthError::CommitUnknown))?
+            .map_err(|_| self.error(OAuthError::CommitUnknown))?
             .map_err(|error| self.error(error))
     }
+
     fn access(&self) -> DelegatedAccess {
-        let lease = self.current();
+        let lease = self.state.lock().expect("OAuth lease").current.clone();
         DelegatedAccess::new(
             lease.token().to_owned(),
             lease.target().to_owned(),
@@ -127,18 +194,20 @@ impl DelegatedLease for ManagedOAuthLease {
     /// acquired once more; the manager decides whether the connection can
     /// still issue access.
     async fn revalidate(&self) -> Result<(), ProviderError> {
-        match self.manager.validate_lease(&self.current()) {
-            Ok(()) => Ok(()),
+        let (current, revision) = self.snapshot()?;
+        match self.manager.validate_lease(&current).await {
+            Ok(()) => self.confirm(revision, None),
             Err(OAuthError::Stale) => {
                 let lease = self
                     .manager
-                    .reacquire_pinned(&self.current(), false)
+                    .reacquire_pinned(&current, false)
                     .await
                     .map_err(|error| self.error(error))?;
                 self.manager
                     .validate_lease(&lease)
+                    .await
                     .map_err(|error| self.error(error))?;
-                self.replace(lease)?;
+                self.confirm(revision, Some(lease))?;
                 Ok(())
             }
             Err(error) => Err(self.error(error)),
@@ -146,6 +215,7 @@ impl DelegatedLease for ManagedOAuthLease {
     }
 
     async fn recover_after_unauthorized(&self) -> Result<DelegatedAccess, ProviderError> {
+        let (rejected, revision) = self.snapshot()?;
         if self.recovered.swap(true, Ordering::SeqCst) {
             return Err(port_failure(
                 HostPort::DelegatedLease,
@@ -155,7 +225,6 @@ impl DelegatedLease for ManagedOAuthLease {
                 ),
             ));
         }
-        let rejected = self.current();
         let lease = self
             .manager
             .reacquire_pinned(&rejected, true)
@@ -163,37 +232,52 @@ impl DelegatedLease for ManagedOAuthLease {
             .map_err(|error| self.error(error))?;
         self.manager
             .validate_lease(&lease)
+            .await
             .map_err(|error| self.error(error))?;
-        self.replace(lease)?;
+        self.confirm(revision, Some(lease))?;
         Ok(self.access())
     }
 }
 
 impl OAuthManager {
     /// A late 401 must not revoke a newer connection, family, or access entry.
-    pub(super) fn mark_access_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
+    pub(super) async fn mark_access_rejected(&self, lease: &OAuthLease) -> Result<(), OAuthError> {
         self.active()?;
-        self.update(&lease.owner, &lease.binding.registration, |_, current| {
-            let mut slot = current.ok_or(OAuthError::Stale)?;
-            let connection = slot.connection.as_mut().ok_or(OAuthError::Stale)?;
-            if slot.generation != lease.generation
-                || slot.config_fingerprint != lease.config_fingerprint
-                || connection.id != lease.connection_id
-            {
-                return Err(OAuthError::Stale);
-            }
-            let entries = &mut connection.family.access;
-            if entries
-                .get(&lease.binding.permission_profile)
-                .is_some_and(|entry| entry.version == lease.access_version)
-            {
-                entries.remove(&lease.binding.permission_profile);
-                if connection.family.refresh_token.is_none() && entries.is_empty() {
-                    connection.status = super::OAuthConnectionStatus::ReconnectRequired;
-                }
-            }
-            Ok((slot, ()))
-        })
+        let registration = &lease.binding.registration;
+        let r = self.registration(registration)?;
+        self.inner
+            .store
+            .oauth_update(
+                &self.inner.ring,
+                &lease.owner,
+                registration,
+                &r.fingerprint,
+                async |_, current| {
+                    let mut slot = current.ok_or(OAuthError::Stale)?;
+                    let connection = slot.connection.as_mut().ok_or(OAuthError::Stale)?;
+                    if slot.generation != lease.generation
+                        || slot.config_fingerprint != lease.config_fingerprint
+                        || connection.id != lease.connection_id
+                    {
+                        return Err(OAuthError::Stale);
+                    }
+                    let entries = &mut connection.family.access;
+                    if entries
+                        .get(&lease.binding.permission_profile)
+                        .is_none_or(|entry| entry.version != lease.access_version)
+                    {
+                        // Another caller already retired this entry. Do not
+                        // rewrite a newer grant, even with identical contents.
+                        return Ok((None, ()));
+                    }
+                    entries.remove(&lease.binding.permission_profile);
+                    if connection.family.refresh_token.is_none() && entries.is_empty() {
+                        connection.status = super::OAuthConnectionStatus::ReconnectRequired;
+                    }
+                    Ok((Some(slot), ()))
+                },
+            )
+            .await
     }
 }
 
@@ -205,8 +289,11 @@ fn oauth_provider_error(service: &str, error: OAuthError) -> ProviderError {
 
 fn oauth_failure(service: &str, error: OAuthError) -> ProviderError {
     match error {
-        OAuthError::Storage | OAuthError::CommitUnknown => {
+        OAuthError::Storage => {
             ProviderError::error(ReasonCode::ManagedStoreUnavailable, error.code())
+        }
+        OAuthError::CommitUnknown => {
+            ProviderError::error(ReasonCode::ManagedStoreOutcomeUnknown, error.code())
         }
         OAuthError::StorageInvalid => {
             ProviderError::error(ReasonCode::OperationFailed, error.code())
@@ -301,7 +388,7 @@ mod tests {
             ),
             (
                 OAuthError::CommitUnknown,
-                ReasonCode::ManagedStoreUnavailable,
+                ReasonCode::ManagedStoreOutcomeUnknown,
                 503,
             ),
             (OAuthError::StorageInvalid, ReasonCode::OperationFailed, 500),

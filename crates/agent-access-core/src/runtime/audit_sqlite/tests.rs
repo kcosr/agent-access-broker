@@ -1340,7 +1340,9 @@ async fn a_full_database_fails_closed_and_recovers_without_a_restart() {
     config.audit = Some(sqlite_config(&path));
     config.limits.upload_spool_dir = temp_path("full-spool").display().to_string();
     let provider = Arc::new(CountingProvider::default());
-    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)]).unwrap();
+    let runtime = BrokerRuntime::with_providers(config, vec![Arc::clone(&provider)])
+        .await
+        .unwrap();
     let invoke = |id: &str| {
         runtime.invoke_owned(
             supervised_context(id),

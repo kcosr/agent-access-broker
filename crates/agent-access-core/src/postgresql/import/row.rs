@@ -80,8 +80,10 @@ impl Cell {
                     return Err(IssueKind::Nul);
                 }
                 let text = std::str::from_utf8(bytes).map_err(|_| IssueKind::Utf8)?;
+                // IgnoredAny skips numeric range and UTF-16 escape checks.
+                // Validate a single value, then copy the original text.
                 if column.name.ends_with("_json")
-                    && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+                    && serde_json::from_str::<serde_json::Value>(text).is_err()
                 {
                     return Err(IssueKind::Json);
                 }

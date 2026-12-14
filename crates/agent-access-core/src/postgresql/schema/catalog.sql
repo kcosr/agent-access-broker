@@ -6,6 +6,20 @@ WITH namespace AS (
     SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = 'main'
 ), relations AS (
     SELECT c.* FROM pg_catalog.pg_class c JOIN namespace n ON c.relnamespace = n.oid
+), privileges(acl) AS (
+    -- Named defaults on an otherwise empty schema are how the DDL owner
+    -- pre-authorizes the runtime role. Explicit defaults for PUBLIC would
+    -- expose the next object installed in this schema.
+    SELECT d.defaclacl FROM pg_default_acl d JOIN namespace n
+        ON d.defaclrole = n.nspowner AND d.defaclnamespace IN (0, n.oid)
+    WHERE d.defaclobjtype IN ('r','S','f','n')
+    UNION ALL
+    SELECT c.relacl FROM relations c
+    UNION ALL
+    SELECT a.attacl FROM pg_attribute a JOIN relations c ON a.attrelid = c.oid
+    UNION ALL
+    SELECT coalesce(p.proacl, acldefault('f', p.proowner))
+    FROM pg_proc p JOIN namespace n ON p.pronamespace = n.oid
 ), items(item) AS (
     SELECT jsonb_build_array('relation', c.relname, c.relkind, c.relpersistence,
         c.relrowsecurity, c.relforcerowsecurity, c.relispartition, c.relowner = n.nspowner)
@@ -56,6 +70,8 @@ WITH namespace AS (
 SELECT sha256(convert_to(string_agg(item::text, E'\n' ORDER BY item::text COLLATE "C"), 'UTF8')),
        NOT EXISTS (
             SELECT FROM namespace n, aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
-            WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner
+            WHERE a.grantee = 0 OR (a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner)
+       ) AND NOT EXISTS (
+            SELECT FROM privileges p, aclexplode(p.acl) a WHERE a.grantee = 0
        )
 FROM items

@@ -1,37 +1,47 @@
-fn access_principal(
+async fn access_principal(
     store: &ManagedStore,
     id: &str,
     kind: &str,
     role: PrincipalRole,
     self_service_enabled: Option<bool>,
 ) -> Result<PrincipalRecord, ManagedStoreError> {
-    store.create_principal(PrincipalWriteRequest {
-        agent_token_issuance: test_principal_issuance(PrincipalAgentTokenIssuance::Inherit),
-        principal_id: id.into(),
-        kind: kind.into(),
-        role,
-        self_service_enabled,
-        display_name: None,
-        email: None,
-        external_subject: None,
-        created_by: "test".into(),
-    }, &test_execution_contexts())
+    store
+        .create_principal(
+            PrincipalWriteRequest {
+                agent_token_issuance: test_principal_issuance(PrincipalAgentTokenIssuance::Inherit),
+                principal_id: id.into(),
+                kind: kind.into(),
+                role,
+                self_service_enabled,
+                display_name: None,
+                email: None,
+                external_subject: None,
+                created_by: "test".into(),
+            },
+            &test_execution_contexts(),
+        )
+        .await
 }
-fn access_patch(
+async fn access_patch(
     store: &ManagedStore,
     id: &str,
     role: Option<PrincipalRole>,
     enabled: Option<bool>,
 ) -> Result<PrincipalAccessChange, ManagedStoreError> {
-    store.patch_principal_access(PrincipalAccessPatchRequest {
-        agent_token_issuance: None,
-        principal_id: id.into(),
-        role,
-        self_service_enabled: enabled,
-        actor: "test".into(),
-    }, &test_execution_contexts())
+    store
+        .patch_principal_access(
+            PrincipalAccessPatchRequest {
+                agent_token_issuance: None,
+                principal_id: id.into(),
+                role,
+                self_service_enabled: enabled,
+                actor: "test".into(),
+            },
+            &test_execution_contexts(),
+        )
+        .await
 }
-fn access_token(
+async fn access_token(
     store: &ManagedStore,
     id: &str,
     class: BrokerTokenClass,
@@ -41,26 +51,25 @@ fn access_token(
     } else {
         json!({})
     };
-    store.issue_broker_token(
-        &broker_token_hasher_for_test(9),
-        BrokerTokenIssueRequest {
-            principal_id: id.into(),
-            name: "test".into(),
-            token_class: class,
-            scopes,
-            expires_at: None,
-            created_by: "test".into(),
-        },
-    )
+    store
+        .issue_broker_token(
+            &broker_token_hasher_for_test(9),
+            BrokerTokenIssueRequest {
+                principal_id: id.into(),
+                name: "test".into(),
+                token_class: class,
+                scopes,
+                expires_at: None,
+                created_by: "test".into(),
+            },
+        )
+        .await
 }
-#[test]
-fn principal_access_roles_and_personal_permission_are_independent() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")), &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+#[tokio::test]
+async fn principal_access_roles_and_personal_permission_are_independent() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
     for role in [
         PrincipalRole::User,
         PrincipalRole::Auditor,
@@ -69,7 +78,9 @@ fn principal_access_roles_and_personal_permission_are_independent() {
     ] {
         for enabled in [false, true] {
             let id = format!("{}-{enabled}", role.as_str());
-            access_principal(&store, &id, "user", role, Some(enabled)).unwrap();
+            access_principal(&store, &id, "user", role, Some(enabled))
+                .await
+                .unwrap();
             if role == PrincipalRole::ServicePolicyManager {
                 for service in ["jira", "confluence"] {
                     store
@@ -80,10 +91,11 @@ fn principal_access_roles_and_personal_permission_are_independent() {
                                 created_by: "test".into(),
                             },
                         )
+                        .await
                         .unwrap();
                 }
             }
-            let authority = store.management_authority(&id).unwrap();
+            let authority = store.management_authority(&id).await.unwrap();
             assert_eq!(authority.principal.role, role);
             assert_eq!(authority.principal.self_service_enabled, enabled);
             assert_eq!(
@@ -120,6 +132,7 @@ fn principal_access_roles_and_personal_permission_are_independent() {
             PrincipalRole::ServicePolicyManager,
             None
         )
+        .await
         .unwrap()
         .self_service_enabled
     );
@@ -131,6 +144,7 @@ fn principal_access_roles_and_personal_permission_are_independent() {
             PrincipalRole::User,
             None
         )
+        .await
         .unwrap()
         .self_service_enabled
     );
@@ -142,55 +156,84 @@ fn principal_access_roles_and_personal_permission_are_independent() {
                 kind,
                 PrincipalRole::Auditor,
                 None
-            ),
+            )
+            .await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
     }
     assert!(matches!(
-        access_patch(&store, "service", None, Some(true)),
+        access_patch(&store, "service", None, Some(true)).await,
         Err(ManagedStoreError::InputInvalid(_))
     ));
-    access_patch(&store, "system", None, Some(false)).unwrap();
-    assert!(access_token(&store, "system", BrokerTokenClass::UserManage).is_ok());
-    assert!(access_token(&store, "system", BrokerTokenClass::Admin).is_err());
+    access_patch(&store, "system", None, Some(false))
+        .await
+        .unwrap();
+    assert!(
+        access_token(&store, "system", BrokerTokenClass::UserManage)
+            .await
+            .is_ok()
+    );
+    assert!(
+        access_token(&store, "system", BrokerTokenClass::Admin)
+            .await
+            .is_err()
+    );
 }
-#[test]
-fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_only_on_change() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")), &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    access_principal(&store, "root", "user", PrincipalRole::Admin, None).unwrap();
-    access_principal(&store, "alice", "user", PrincipalRole::Auditor, None).unwrap();
-    let token = access_token(&store, "alice", BrokerTokenClass::Admin).unwrap();
-    let personal = access_token(&store, "alice", BrokerTokenClass::UserManage).unwrap();
-    let agent = access_token(&store, "alice", BrokerTokenClass::AgentInvoke).unwrap();
+#[tokio::test]
+async fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_only_on_change()
+{
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    access_principal(&store, "root", "user", PrincipalRole::Admin, None)
+        .await
+        .unwrap();
+    access_principal(&store, "alice", "user", PrincipalRole::Auditor, None)
+        .await
+        .unwrap();
+    let token = access_token(&store, "alice", BrokerTokenClass::Admin)
+        .await
+        .unwrap();
+    let personal = access_token(&store, "alice", BrokerTokenClass::UserManage)
+        .await
+        .unwrap();
+    let agent = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
     for change in [
-        access_patch(&store, "alice", Some(PrincipalRole::Auditor), None).unwrap(),
-        access_patch(&store, "alice", None, Some(false)).unwrap(),
+        access_patch(&store, "alice", Some(PrincipalRole::Auditor), None)
+            .await
+            .unwrap(),
+        access_patch(&store, "alice", None, Some(false))
+            .await
+            .unwrap(),
     ] {
         assert!(change.revoked_admin_token_ids.is_empty());
         assert!(
             store
                 .resolve_broker_token(&broker_token_hasher_for_test(9), &token.token)
+                .await
                 .is_ok()
         );
     }
-    let promoted = access_patch(&store, "alice", Some(PrincipalRole::Admin), None).unwrap();
+    let promoted = access_patch(&store, "alice", Some(PrincipalRole::Admin), None)
+        .await
+        .unwrap();
     assert_eq!(
         promoted.revoked_admin_token_ids,
         vec![token.record.token_id]
     );
     assert!(matches!(
-        store.resolve_broker_token(&broker_token_hasher_for_test(9), &token.token),
+        store
+            .resolve_broker_token(&broker_token_hasher_for_test(9), &token.token)
+            .await,
         Err(ManagedStoreError::BrokerTokenRevoked)
     ));
     for token in [personal, agent] {
         assert!(
             store
                 .resolve_broker_token(&broker_token_hasher_for_test(9), &token.token)
+                .await
                 .is_ok()
         );
     }
@@ -200,6 +243,7 @@ fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_onl
         Some(PrincipalRole::ServicePolicyManager),
         None,
     )
+    .await
     .unwrap();
     for service in ["jira", "confluence"] {
         store
@@ -208,17 +252,19 @@ fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_onl
                 principal_id: "alice".into(),
                 created_by: "test".into(),
             })
+            .await
             .unwrap();
     }
-    store.set_principal_enabled("alice", false).unwrap();
+    store.set_principal_enabled("alice", false).await.unwrap();
     assert_eq!(
         store
             .service_policy_management_assignments(None)
+            .await
             .unwrap()
             .len(),
         2
     );
-    store.set_principal_enabled("alice", true).unwrap();
+    store.set_principal_enabled("alice", true).await.unwrap();
     assert!(
         access_patch(
             &store,
@@ -226,11 +272,14 @@ fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_onl
             Some(PrincipalRole::ServicePolicyManager),
             None
         )
+        .await
         .unwrap()
         .removed_services
         .is_empty()
     );
-    let changed = access_patch(&store, "alice", Some(PrincipalRole::Auditor), None).unwrap();
+    let changed = access_patch(&store, "alice", Some(PrincipalRole::Auditor), None)
+        .await
+        .unwrap();
     assert_eq!(changed.removed_services, vec!["confluence", "jira"]);
     access_patch(
         &store,
@@ -238,31 +287,36 @@ fn principal_access_role_changes_revoke_admin_tokens_and_remove_direct_scope_onl
         Some(PrincipalRole::ServicePolicyManager),
         None,
     )
+    .await
     .unwrap();
     assert!(
         store
             .management_authority("alice")
+            .await
             .unwrap()
             .policy_write_scope
             .is_empty()
     );
     assert!(matches!(
-        access_patch(&store, "root", Some(PrincipalRole::User), None),
+        access_patch(&store, "root", Some(PrincipalRole::User), None).await,
         Err(ManagedStoreError::InputInvalid(_))
     ));
     assert!(matches!(
-        store.set_principal_enabled("root", false),
+        store.set_principal_enabled("root", false).await,
         Err(ManagedStoreError::InputInvalid(_))
     ));
-    access_patch(&store, "root", None, Some(false)).unwrap();
-    assert_eq!(store.active_admin_principal_count().unwrap(), 1);
+    access_patch(&store, "root", None, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(store.active_admin_principal_count().await.unwrap(), 1);
 }
-#[test]
-fn self_service_disablement_blocks_transactional_writes_without_changing_invocation_material() {
-    let temp = TempDir::new().unwrap();
-    let config = store_config(&temp.path().join("store.sqlite"));
-    let store = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
-    create_alice(&store);
+#[tokio::test]
+async fn self_service_disablement_blocks_transactional_writes_without_changing_invocation_material()
+{
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    create_alice(&store).await;
     let ring = key_ring("k1");
     let credential = || CredentialWriteRequest {
         owner_principal_id: "alice".into(),
@@ -276,8 +330,11 @@ fn self_service_disablement_blocks_transactional_writes_without_changing_invocat
     };
     store
         .upsert_user_credential(&ring, credential(), CredentialManagementPurpose::Personal)
+        .await
         .unwrap();
-    let token = access_token(&store, "alice", BrokerTokenClass::AgentInvoke).unwrap();
+    let token = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
     store
         .pause_principal_agent_token(
             "alice",
@@ -285,8 +342,11 @@ fn self_service_disablement_blocks_transactional_writes_without_changing_invocat
             "alice",
             AgentTokenManagementPurpose::Personal,
         )
+        .await
         .unwrap();
-    access_patch(&store, "alice", None, Some(false)).unwrap();
+    access_patch(&store, "alice", None, Some(false))
+        .await
+        .unwrap();
     let self_issue = || SelfAgentTokenIssueRequest {
         principal_id: "alice".into(),
         name: "self".into(),
@@ -295,29 +355,41 @@ fn self_service_disablement_blocks_transactional_writes_without_changing_invocat
         created_by: "alice".into(),
     };
     assert!(matches!(
-        store.issue_self_agent_token(&broker_token_hasher_for_test(9), self_issue(), &test_issuance_environment(AgentTokenIssuanceAuthority::Managed)),
+        store
+            .issue_self_agent_token(
+                &broker_token_hasher_for_test(9),
+                self_issue(),
+                &test_issuance_environment(AgentTokenIssuanceAuthority::Managed)
+            )
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     assert!(matches!(
-        store.resume_principal_agent_token(
-            "alice",
-            &token.record.token_id,
-            "alice",
-            AgentTokenManagementPurpose::Personal
-        ),
+        store
+            .resume_principal_agent_token(
+                "alice",
+                &token.record.token_id,
+                "alice",
+                AgentTokenManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     assert!(matches!(
-        store.upsert_user_credential(&ring, credential(), CredentialManagementPurpose::Personal),
+        store
+            .upsert_user_credential(&ring, credential(), CredentialManagementPurpose::Personal)
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     assert!(matches!(
-        store.delete_user_credential(
-            "alice",
-            "jira",
-            "default",
-            CredentialManagementPurpose::Personal
-        ),
+        store
+            .delete_user_credential(
+                "alice",
+                "jira",
+                "default",
+                CredentialManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     store
@@ -326,114 +398,43 @@ fn self_service_disablement_blocks_transactional_writes_without_changing_invocat
             credential(),
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     store
         .resume_broker_token_with_catalog(&token.record.token_id, "test", None)
+        .await
         .unwrap();
     assert!(
         store
             .resolve_broker_token(&broker_token_hasher_for_test(9), &token.token)
+            .await
             .is_ok()
     );
     assert!(
         store
-            .resolve_user_credential(&ring, "alice", "jira", "default", &["jira-cloud-api-token".to_string()])
+            .resolve_user_credential(
+                &ring,
+                "alice",
+                "jira",
+                "default",
+                &["jira-cloud-api-token".to_string()]
+            )
+            .await
             .is_ok()
     );
-    create_alice(&store); // profile synchronization does not reset disabled self-service
-    assert!(!store.principal("alice").unwrap().self_service_enabled);
-}
-#[test]
-fn principal_access_upgrade_preserves_admins_and_dependents_and_rejects_existing_assignments() {
-    for has_assignment in [false, true] {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("store.sqlite");
-        let config = store_config(&path);
-        let previous = ManagedStore::open_with_catalog(
-            &config, &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-            ManagedStoreMigrationCatalog {
-                migrations: &MANAGED_STORE_MIGRATIONS[..MANAGED_STORE_MIGRATIONS
-                    .iter()
-                    .position(|migration| {
-                        migration.version == MANAGED_STORE_PRINCIPAL_ACCESS_VERSION
-                    })
-                    .unwrap()],
-            },
-        )
-        .unwrap();
-        previous.connection.lock().unwrap().execute_batch("INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by) VALUES ('admin','user','active','2026-01-01','2026-01-01','test'),('alice','user','active','2026-01-01','2026-01-01','test'),('system','system','active','2026-01-01','2026-01-01','test'),('service','service_account','active','2026-01-01','2026-01-01','test'); INSERT INTO principal_roles VALUES('admin','admin','2026-01-01','test'); INSERT INTO broker_tokens(token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,created_by) VALUES('11111111-1111-4111-8111-111111111111','hash','alice','retained','user_manage','{}','2026-01-01','test'); INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by) VALUES('team','active','2026-01-01','test','2026-01-01','test'); INSERT INTO principal_groups(principal_id,group_id,created_at,created_by) VALUES('alice','team','2026-01-01','test');").unwrap();
-        let token_hasher = broker_token_hasher_for_test(9);
-        let stale_admin_id = "22222222-2222-4222-8222-222222222222";
-        let stale_admin_secret = "synthetic-legacy-admin-token";
-        previous.connection.lock().unwrap().execute(
-            "INSERT INTO broker_tokens(token_id,token_hash,principal_id,name,token_class,scopes_json,created_at,created_by) VALUES(?1,?2,'alice','legacy admin','admin','{}','2026-01-01','test')",
-            params![stale_admin_id, token_hasher.hash(stale_admin_secret).unwrap()],
-        ).unwrap();
-        if has_assignment {
-            previous.connection.lock().unwrap().execute("INSERT INTO service_policy_management_assignments(assignment_id,service,principal_id,created_at,created_by) VALUES('assignment','jira','alice','2026-01-01','test')",[]).unwrap();
-        }
-        drop(previous);
-        let before = migration_rows(&path);
-        let result = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup);
-        if has_assignment {
-            assert!(result.is_err());
-            assert_eq!(migration_rows(&path), before);
-            let conn = Connection::open(&path).unwrap();
-            assert!(sqlite_object_exists(&conn, "table", "principal_roles").unwrap());
-            assert!(!table_columns(&conn, "principals").contains(&"role".to_string()));
-            continue;
-        }
-        let store = result.unwrap();
-        assert_eq!(store.principal("admin").unwrap().role, PrincipalRole::Admin);
-        assert_eq!(store.principal("alice").unwrap().groups, vec!["team"]);
-        assert_eq!(store.list_broker_tokens().unwrap().len(), 2);
-        for id in ["admin", "alice", "system"] {
-            assert!(store.principal(id).unwrap().self_service_enabled);
-        }
-        assert!(!store.principal("service").unwrap().self_service_enabled);
-        assert!(
-            store
-                .broker_token("11111111-1111-4111-8111-111111111111")
-                .unwrap()
-                .revoked_at
-                .is_none()
-        );
-        assert!(
-            store
-                .broker_token(stale_admin_id)
-                .unwrap()
-                .revoked_at
-                .is_none()
-        );
-        assert!(matches!(
-            store.resolve_broker_token(&token_hasher, stale_admin_secret),
-            Err(ManagedStoreError::BrokerTokenClassDenied)
-        ));
-        let promoted = access_patch(&store, "alice", Some(PrincipalRole::Auditor), None).unwrap();
-        assert_eq!(promoted.revoked_admin_token_ids, vec![stale_admin_id]);
-        assert!(matches!(
-            store.resolve_broker_token(&token_hasher, stale_admin_secret),
-            Err(ManagedStoreError::BrokerTokenRevoked)
-        ));
-        run_foreign_key_check(&store.connection.lock().unwrap()).unwrap();
-        drop(store);
-        let reopened = ManagedStore::open(&config, &test_execution_contexts(), ManagedStoreOpenMode::Startup).unwrap();
-        assert!(!reopened.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        assert_eq!(&migration_rows(&path)[..before.len()], before.as_slice());
-    }
+    create_alice(&store).await; // profile synchronization does not reset disabled self-service
+    assert!(!store.principal("alice").await.unwrap().self_service_enabled);
 }
 
-#[test]
-fn principal_access_administrative_token_and_credential_cleanup_remain_available() {
-    let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")), &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    create_alice(&store);
-    access_principal(&store, "bob", "user", PrincipalRole::User, Some(false)).unwrap();
+#[tokio::test]
+async fn principal_access_administrative_token_and_credential_cleanup_remain_available() {
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    create_alice(&store).await;
+    access_principal(&store, "bob", "user", PrincipalRole::User, Some(false))
+        .await
+        .unwrap();
     let ring = key_ring("k1");
     let request = |name: &str| CredentialWriteRequest {
         owner_principal_id: "alice".into(),
@@ -451,6 +452,7 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             request("tuple"),
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     let by_id = store
         .upsert_user_credential(
@@ -458,16 +460,23 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             request("id"),
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
-    let token = access_token(&store, "alice", BrokerTokenClass::AgentInvoke).unwrap();
-    access_patch(&store, "alice", None, Some(false)).unwrap();
+    let token = access_token(&store, "alice", BrokerTokenClass::AgentInvoke)
+        .await
+        .unwrap();
+    access_patch(&store, "alice", None, Some(false))
+        .await
+        .unwrap();
     assert!(matches!(
-        store.pause_principal_agent_token(
-            "alice",
-            &token.record.token_id,
-            "alice",
-            AgentTokenManagementPurpose::Personal
-        ),
+        store
+            .pause_principal_agent_token(
+                "alice",
+                &token.record.token_id,
+                "alice",
+                AgentTokenManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     store
@@ -477,19 +486,23 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "admin",
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert!(matches!(
-        store.resume_principal_agent_token(
-            "alice",
-            &token.record.token_id,
-            "alice",
-            AgentTokenManagementPurpose::Personal
-        ),
+        store
+            .resume_principal_agent_token(
+                "alice",
+                &token.record.token_id,
+                "alice",
+                AgentTokenManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::SelfServiceDisabled)
     ));
     assert!(
         store
             .broker_token(&token.record.token_id)
+            .await
             .unwrap()
             .paused_at
             .is_some()
@@ -501,13 +514,16 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "admin",
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     for purpose in [
         AgentTokenManagementPurpose::Personal,
         AgentTokenManagementPurpose::Administrative,
     ] {
         assert!(matches!(
-            store.pause_principal_agent_token("bob", &token.record.token_id, "admin", purpose),
+            store
+                .pause_principal_agent_token("bob", &token.record.token_id, "admin", purpose)
+                .await,
             Err(ManagedStoreError::BrokerTokenNotFound)
         ));
     }
@@ -518,15 +534,19 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "jira",
             "tuple",
             &["jira-cloud-api-token".to_string()],
-            CredentialManagementPurpose::Administrative)
+            CredentialManagementPurpose::Administrative,
+        )
+        .await
         .unwrap();
-    store.set_principal_enabled("alice", false).unwrap();
+    store.set_principal_enabled("alice", false).await.unwrap();
     assert!(matches!(
-        store.mark_user_credential_verified_if_current(
-            &verification.target,
-            "local_verified",
-            CredentialManagementPurpose::Personal
-        ),
+        store
+            .mark_user_credential_verified_if_current(
+                &verification.target,
+                "local_verified",
+                CredentialManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::PrincipalDisabled)
     ));
     let completed = store
@@ -535,6 +555,7 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "local_verified",
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert_eq!(
         completed.verification_status.as_deref(),
@@ -546,6 +567,7 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "upstream_unauthorized",
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert_eq!(
         failed.last_verification_error_code.as_deref(),
@@ -556,11 +578,13 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
         material_version: Uuid::new_v4().to_string(),
     };
     assert!(matches!(
-        store.mark_user_credential_verified_if_current(
-            &stale,
-            "local_verified",
-            CredentialManagementPurpose::Administrative
-        ),
+        store
+            .mark_user_credential_verified_if_current(
+                &stale,
+                "local_verified",
+                CredentialManagementPurpose::Administrative
+            )
+            .await,
         Err(ManagedStoreError::VersionConflict)
     ));
     store
@@ -570,6 +594,7 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "admin",
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     store
         .resume_principal_agent_token(
@@ -578,33 +603,40 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "admin",
             AgentTokenManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     assert!(matches!(
-        store.upsert_user_credential(
-            &ring,
-            request("new"),
-            CredentialManagementPurpose::Administrative
-        ),
+        store
+            .upsert_user_credential(
+                &ring,
+                request("new"),
+                CredentialManagementPurpose::Administrative
+            )
+            .await,
         Err(ManagedStoreError::PrincipalDisabled)
     ));
     assert!(matches!(
-        store.resolve_user_credential_for_verification(
-            &ring,
-            "alice",
-            "jira",
-            "tuple",
-            &["jira-cloud-api-token".to_string()],
-            CredentialManagementPurpose::Administrative
-        ),
+        store
+            .resolve_user_credential_for_verification(
+                &ring,
+                "alice",
+                "jira",
+                "tuple",
+                &["jira-cloud-api-token".to_string()],
+                CredentialManagementPurpose::Administrative
+            )
+            .await,
         Err(ManagedStoreError::PrincipalDisabled)
     ));
     assert!(matches!(
-        store.delete_user_credential(
-            "alice",
-            "jira",
-            "tuple",
-            CredentialManagementPurpose::Personal
-        ),
+        store
+            .delete_user_credential(
+                "alice",
+                "jira",
+                "tuple",
+                CredentialManagementPurpose::Personal
+            )
+            .await,
         Err(ManagedStoreError::PrincipalDisabled)
     ));
     store
@@ -614,12 +646,20 @@ fn principal_access_administrative_token_and_credential_cleanup_remain_available
             "tuple",
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
     store
         .delete_user_credential_by_id(
             &by_id.credential_id,
             CredentialManagementPurpose::Administrative,
         )
+        .await
         .unwrap();
-    assert!(store.list_credentials(Some("alice")).unwrap().is_empty());
+    assert!(
+        store
+            .list_credentials(Some("alice"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

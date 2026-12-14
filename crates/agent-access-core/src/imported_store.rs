@@ -160,71 +160,85 @@ pub struct ImportedMutationResult<T> {
 }
 
 impl ManagedStore {
-    pub fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
-        catalog(&self.connection.lock().unwrap())
+    pub async fn imported_catalog(&self) -> Result<ImportedCatalog, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = catalog(&conn).await;
+        conn.finish(result).await
     }
-    pub fn imported_discovery_credential_versions(
+    pub async fn imported_discovery_credential_versions(
         &self,
         service: &str,
         expected_service_version: u64,
         requirement: Option<&crate::imports::ImportedCredentialRequirement>,
     ) -> Result<BTreeMap<String, String>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let record = service_record(&conn, service)?
-            .ok_or_else(|| input_invalid("imported service was not found"))?;
-        if record.version != expected_service_version {
-            return Err(ManagedStoreError::VersionConflict);
-        }
-        if let crate::imports::ImportedDiscoveryCredential::PerUser { principal } =
-            &record.definition.discovery
-            && !record.definition.execution_bindings.iter().any(|b| {
-                b.owner_mode == crate::imports::ImportedCredentialMode::PerUser
-                    && b.mechanism == crate::imports::ImportedAuthMechanism::Oauth
-            })
-        {
-            let kind = requirement
-                .ok_or(ManagedStoreError::CredentialNotFound)?
-                .require_kind()?;
-            let metadata = credential_metadata_by_tuple(&conn, principal, service, "default")?;
-            if metadata.profile != kind.personal_profile()
-                || metadata.credential_kind != kind.credential_kind()
-            {
-                return Err(ManagedStoreError::CredentialNotFound);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let record = service_record(&conn, service)
+                .await?
+                .ok_or_else(|| input_invalid("imported service was not found"))?;
+            if record.version != expected_service_version {
+                return Err(ManagedStoreError::VersionConflict);
             }
+            if let crate::imports::ImportedDiscoveryCredential::PerUser { principal } =
+                &record.definition.discovery
+                && !record.definition.execution_bindings.iter().any(|b| {
+                    b.owner_mode == crate::imports::ImportedCredentialMode::PerUser
+                        && b.mechanism == crate::imports::ImportedAuthMechanism::Oauth
+                })
+            {
+                let kind = requirement
+                    .ok_or(ManagedStoreError::CredentialNotFound)?
+                    .require_kind()?;
+                let metadata =
+                    credential_metadata_by_tuple(&conn, principal, service, "default").await?;
+                if metadata.profile != kind.personal_profile()
+                    || metadata.credential_kind != kind.credential_kind()
+                {
+                    return Err(ManagedStoreError::CredentialNotFound);
+                }
+            }
+            discovery_versions(&conn, &record).await
         }
-        discovery_versions(&conn, &record)
+        .await;
+        conn.finish(result).await
     }
-    pub fn imported_preview(
+    pub async fn imported_preview(
         &self,
         service: &str,
     ) -> Result<Option<ImportedPreview>, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let Some(preview) = preview(&conn, service)? else {
-            return Ok(None);
-        };
-        let record = service_record(&conn, service)?
-            .ok_or_else(|| input_invalid("imported service was not found"))?;
-        if preview.service_version != record.version
-            || preview.catalog_revision != revision(&conn)?
-            || discovery_versions(&conn, &record).ok().as_ref()
-                != Some(&preview.credential_versions)
-            || DateTime::parse_from_rfc3339(&preview.expires_at).map_err(|_| invalid_data())?
-                <= Utc::now()
-        {
-            return Ok(None);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let Some(preview) = preview(&conn, service).await? else {
+                return Ok(None);
+            };
+            let record = service_record(&conn, service)
+                .await?
+                .ok_or_else(|| input_invalid("imported service was not found"))?;
+            if preview.service_version != record.version
+                || preview.catalog_revision != revision(&conn).await?
+                || discovery_versions(&conn, &record).await.ok().as_ref()
+                    != Some(&preview.credential_versions)
+                || DateTime::parse_from_rfc3339(&preview.expires_at).map_err(|_| invalid_data())?
+                    <= Utc::now()
+            {
+                return Ok(None);
+            }
+            Ok(Some(preview))
         }
-        Ok(Some(preview))
+        .await;
+        conn.finish(result).await
     }
-    pub fn create_imported_service<T>(
+    pub async fn create_imported_service<T>(
         &self,
         definition: ImportedServiceDefinition,
         actor: &str,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.create_imported_service_with_routes(definition, None, actor, validate)
+            .await
     }
 
-    pub fn create_imported_service_with_routes<T>(
+    pub async fn create_imported_service_with_routes<T>(
         &self,
         definition: ImportedServiceDefinition,
         gateway_routes: Option<crate::imports::ImportedGatewayRouteCandidate>,
@@ -234,33 +248,41 @@ impl ManagedStore {
         definition.validate().map_err(input_invalid)?;
         validate_actor(actor)?;
         let json = bounded_json(&definition, 32768)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_import_admin(&tx, actor)?;
-        require_discovery_owner(&definition, actor)?;
-        require_unused_service_identity(&tx, &definition.service)?;
-        if service_record(&tx, &definition.service)?.is_some() {
-            return Err(input_invalid(
-                "imported service identity already exists and cannot be recycled",
-            ));
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            require_import_admin(&tx, actor).await?;
+            require_discovery_owner(&definition, actor)?;
+            require_unused_service_identity(&tx, &definition.service).await?;
+            if service_record(&tx, &definition.service).await?.is_some() {
+                return Err(input_invalid(
+                    "imported service identity already exists and cannot be recycled",
+                ));
+            }
+            if count_table(&tx, "imported_services").await? >= IMPORT_MAX_SERVICES as u64 {
+                return Err(input_invalid("imported service capacity is exhausted"));
+            }
+            let now = normalized_now_string();
+            tx.execute(
+                "INSERT INTO imported_services(service, definition_json, status, version,
+                     created_at, created_by, updated_at, updated_by)
+                 VALUES($1, $2, 'draft', 1, $3, $4, $3, $4)",
+                bind![definition.service, json, now, actor,],
+            )
+            .await?;
+            if let Some(routes) = &gateway_routes {
+                super::imported_gateway_routes::write(&tx, &definition.service, None, routes)
+                    .await?;
+            }
+            prepare_publication(&tx, validate).await
         }
-        if count_table(&tx, "imported_services")? >= IMPORT_MAX_SERVICES as u64 {
-            return Err(input_invalid("imported service capacity is exhausted"));
-        }
-        let now = normalized_now_string();
-        tx.execute("INSERT INTO imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,'draft',1,?3,?4,?3,?4)", params![definition.service,json,now,actor]).map_err(sql_unavailable)?;
-        if let Some(routes) = &gateway_routes {
-            super::imported_gateway_routes::write(&tx, &definition.service, None, routes)?;
-        }
-        finish(tx, validate)
+        .await;
+        finish(tx, staged).await
     }
     /// Updates an imported service. An acceptance whose resource type
     /// changes delete attribute values or drop types must also publish the
     /// managed policy, so it is rejected here; use
     /// [`Self::update_imported_service_with_policy`].
-    pub fn update_imported_service<T>(
+    pub async fn update_imported_service<T>(
         &self,
         request: ImportedServiceUpdateRequest,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
@@ -273,6 +295,7 @@ impl ManagedStore {
                 "this acceptance changes stored resources and must publish the managed policy",
             )),
         })
+        .await
         .map(|(result, _)| result)
     }
     /// Updates an imported service. An acceptance applies its resource type
@@ -284,7 +307,7 @@ impl ManagedStore {
     /// the import's resource types, `validate` receives the transaction's
     /// resource catalog, and any advanced policy state, to check against the
     /// new registry and publish with the catalog.
-    pub fn update_imported_service_with_policy<T>(
+    pub async fn update_imported_service_with_policy<T>(
         &self,
         request: ImportedServiceUpdateRequest,
         validate: impl FnOnce(
@@ -293,229 +316,259 @@ impl ManagedStore {
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<(ImportedMutationResult<T>, super::ImportedTypeEffects), ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
-        let old = require_version(
-            &tx,
-            &request.definition.service,
-            request.expected_version,
-            request.expected_catalog_revision,
-        )?;
-        let newly_enabled = request.status == ImportedServiceStatus::Enabled
-            && old.status != ImportedServiceStatus::Enabled;
-        if request.definition != old.definition || newly_enabled {
-            request.definition.validate().map_err(input_invalid)?;
-        }
-        if request.definition.discovery != old.definition.discovery {
-            require_discovery_owner(&request.definition, &request.actor)?;
-        }
-        validate_actions(
-            &request.definition.service,
-            &request.actions,
-            &old.actions,
-            newly_enabled,
-        )?;
-        let empty_draft_edit = old.status == ImportedServiceStatus::Draft
-            && old.actions.is_empty()
-            && request.actions.is_empty()
-            && request.accepted_preview.is_none();
-        if !old.definition.same_base_destination(&request.definition)
-            || (!empty_draft_edit && !old.definition.same_destination(&request.definition))
-        {
-            return Err(input_invalid(
-                "changing an import destination requires a new service identity",
-            ));
-        }
-        if empty_draft_edit && !old.definition.same_destination(&request.definition) {
-            if request.discovery_source == crate::imports::ImportedDiscoverySource::Remote {
-                tx.execute(
-                    "DELETE FROM imported_source_documents WHERE service=?1",
-                    [&request.definition.service],
-                )
-                .map_err(sql_unavailable)?;
-            }
-            // Settings are adapter-owned, so conservatively invalidate both token
-            // purposes for any destination/settings/delivery change. Do not
-            // repurpose another user's stored personal token or silently delete it.
-            let has_personal_credentials: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM credentials WHERE service=?1)",
-                    [&request.definition.service],
-                    |row| row.get(0),
-                )
-                .map_err(sql_unavailable)?;
-            if has_personal_credentials {
-                return Err(input_invalid(
-                    "remove personal credentials before changing draft connection settings or token delivery",
-                ));
-            }
-            tx.execute(
-                "DELETE FROM imported_secret_material WHERE service=?1 AND purpose IN ('execution','discovery')",
-                [&request.definition.service],
-            ).map_err(sql_unavailable)?;
-        }
-        if old.status == ImportedServiceStatus::Retired
-            && request.status != ImportedServiceStatus::Retired
-        {
-            return Err(input_invalid(
-                "retired imported service identities cannot be reused",
-            ));
-        }
-        if old.status != ImportedServiceStatus::Draft
-            && request.status == ImportedServiceStatus::Draft
-        {
-            return Err(input_invalid(
-                "accepted imported services cannot become drafts",
-            ));
-        }
-        if let Some(acceptance) = &request.accepted_preview {
-            require_discovery_owner(&old.definition, &request.actor)?;
-            let pending = preview(&tx, &request.definition.service)?
-                .ok_or(ManagedStoreError::VersionConflict)?;
-            if pending.service_version != old.version
-                || pending.catalog_revision != request.expected_catalog_revision
-                || pending.manifest_hash != acceptance.manifest_hash
-                || pending.config_revision != acceptance.config_revision
-                || pending.credential_versions != acceptance.credential_versions
-                || discovery_versions(&tx, &old)? != acceptance.credential_versions
-                || DateTime::parse_from_rfc3339(&pending.expires_at).map_err(|_| invalid_data())?
-                    <= Utc::now()
-            {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-        }
-        if old.status != ImportedServiceStatus::Draft
-            && old.definition.execution_bindings.iter().any(|binding| {
-                !request
-                    .definition
-                    .execution_bindings
-                    .iter()
-                    .any(|candidate| candidate.owner_mode == binding.owner_mode)
-            })
-        {
-            return Err(input_invalid(
-                "accepted credential modes must be retained as unavailable bindings",
-            ));
-        }
-        validate_retained_actions(&request.actions, &old.actions)?;
-        // The accepted credential declaration is fixed once stored, and it
-        // bounds the import's credential modes after every update, including
-        // the acceptance that stores it.
-        let metadata = match &request.accepted_preview {
-            Some(acceptance) => {
-                check_accepted_metadata(&old, acceptance.accepted_metadata.as_ref())?;
-                acceptance.accepted_metadata.as_ref()
-            }
-            None => old.accepted_metadata.as_ref(),
-        };
-        if let Some(metadata) = metadata {
-            metadata
-                .admits_bindings(&request.definition)
-                .map_err(input_invalid)?;
-        }
-        // Retire old mappings before inserting replacements, regardless of the
-        // caller's order, so the live-source uniqueness constraint stays valid.
-        for action in request
-            .actions
-            .iter()
-            .filter(|action| action.status == ImportedActionStatus::Retired)
-            .chain(
-                request
-                    .actions
-                    .iter()
-                    .filter(|action| action.status != ImportedActionStatus::Retired),
-            )
-        {
-            let old_action = old
-                .actions
-                .iter()
-                .find(|v| v.definition.action == action.definition.action);
-            let changed = old_action
-                .is_none_or(|v| v.definition != action.definition || v.status != action.status);
-            let version = old_action.map_or(1, |v| v.version + u64::from(changed));
-            let definition_json =
-                bounded_json(&action.definition, crate::imports::IMPORT_MAX_TOOL_BYTES)?;
-            let hash = sha256_hex(definition_json.as_bytes());
-            let source =
-                serde_json::to_string(&action.definition.source).map_err(|_| invalid_data())?;
-            tx.execute("INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(service,action) DO UPDATE SET definition_json=excluded.definition_json,definition_hash=excluded.definition_hash,status=excluded.status,version=excluded.version", params![request.definition.service,action.definition.action,source,definition_json,hash,action.status.as_str(),db_version(version)?]).map_err(sql_unavailable)?;
-        }
-        let json = bounded_json(&request.definition, 32768)?;
-        tx.execute("UPDATE imported_services SET definition_json=?2,status=?3,version=version+1,updated_at=?4,updated_by=?5 WHERE service=?1",params![request.definition.service,json,request.status.as_str(),normalized_now_string(),request.actor]).map_err(sql_unavailable)?;
-        let accepted_metadata = request
-            .accepted_preview
-            .as_ref()
-            .and_then(|acceptance| acceptance.accepted_metadata.as_ref());
-        let (effects, policy) = match accepted_metadata {
-            Some(metadata) => {
-                let plan = crate::imports::ImportedTypeAcceptance::plan(
-                    old.accepted_metadata.as_ref(),
-                    metadata,
-                )
-                .map_err(input_invalid)?;
-                super::imported_resource_types::apply_type_acceptance(&tx, &plan, &request.actor)?
-            }
-            None => Default::default(),
-        };
-        // Any change to the resource types is checked against every stored
-        // resource, effects or not, so a mismatch fails here rather than at
-        // the next startup.
-        let old_types = old
-            .accepted_metadata
-            .as_ref()
-            .map_or(&[][..], |old| &old.resource_types[..]);
-        let types_changed =
-            accepted_metadata.is_some_and(|metadata| metadata.resource_types != old_types);
-        let loaded;
-        let transaction = if types_changed {
-            let catalog = match &policy {
-                Some(policy) => &policy.catalog,
-                None => {
-                    loaded = super::resources::resource_catalog(&tx)?;
-                    &loaded
-                }
-            };
-            Some(super::ImportedTypeTransaction {
-                catalog,
-                policy: policy.as_ref(),
-            })
-        } else {
-            None
-        };
-        if let Some(acceptance) = &request.accepted_preview {
-            write_accepted_metadata(
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            require_import_admin(&tx, &request.actor).await?;
+            let old = require_version(
                 &tx,
                 &request.definition.service,
-                acceptance.accepted_metadata.as_ref(),
+                request.expected_version,
+                request.expected_catalog_revision,
+            ).await?;
+            let newly_enabled = request.status == ImportedServiceStatus::Enabled
+                && old.status != ImportedServiceStatus::Enabled;
+            if request.definition != old.definition || newly_enabled {
+                request.definition.validate().map_err(input_invalid)?;
+            }
+            if request.definition.discovery != old.definition.discovery {
+                require_discovery_owner(&request.definition, &request.actor)?;
+            }
+            validate_actions(
+                &request.definition.service,
+                &request.actions,
+                &old.actions,
+                newly_enabled,
             )?;
-        }
-        tx.execute(
-            "DELETE FROM imported_previews WHERE service=?1",
-            [&request.definition.service],
-        )
-        .map_err(sql_unavailable)?;
-        let result = finish(tx, |catalog| validate(catalog, transaction))?;
-        Ok((result, effects))
+            let empty_draft_edit = old.status == ImportedServiceStatus::Draft
+                && old.actions.is_empty()
+                && request.actions.is_empty()
+                && request.accepted_preview.is_none();
+            if !old.definition.same_base_destination(&request.definition)
+                || (!empty_draft_edit && !old.definition.same_destination(&request.definition))
+            {
+                return Err(input_invalid(
+                    "changing an import destination requires a new service identity",
+                ));
+            }
+            if empty_draft_edit && !old.definition.same_destination(&request.definition) {
+                if request.discovery_source == crate::imports::ImportedDiscoverySource::Remote {
+                    tx.execute(
+                        "DELETE FROM imported_source_documents WHERE service=$1",
+                        bind![&request.definition.service],
+                    ).await
+                    .map_err(sql_unavailable)?;
+                }
+                // Settings are adapter-owned, so conservatively invalidate both token
+                // purposes for any destination/settings/delivery change. Do not
+                // repurpose another user's stored personal token or silently delete it.
+                let has_personal_credentials: bool = tx
+                    .fetch_one(
+                        "SELECT EXISTS(SELECT 1 FROM credentials WHERE service=$1)",
+                        bind![&request.definition.service],
+                        |row| row.get(0),
+                    ).await
+                    .map_err(sql_unavailable)?;
+                if has_personal_credentials {
+                    return Err(input_invalid(
+                        "remove personal credentials before changing draft connection settings or token delivery",
+                    ));
+                }
+                tx.execute(
+                    "DELETE FROM imported_secret_material WHERE service=$1 AND purpose IN ('execution','discovery')",
+                    bind![&request.definition.service],
+                ).await.map_err(sql_unavailable)?;
+            }
+            if old.status == ImportedServiceStatus::Retired
+                && request.status != ImportedServiceStatus::Retired
+            {
+                return Err(input_invalid(
+                    "retired imported service identities cannot be reused",
+                ));
+            }
+            if old.status != ImportedServiceStatus::Draft
+                && request.status == ImportedServiceStatus::Draft
+            {
+                return Err(input_invalid(
+                    "accepted imported services cannot become drafts",
+                ));
+            }
+            if let Some(acceptance) = &request.accepted_preview {
+                require_discovery_owner(&old.definition, &request.actor)?;
+                let pending = preview(&tx, &request.definition.service).await?
+                    .ok_or(ManagedStoreError::VersionConflict)?;
+                if pending.service_version != old.version
+                    || pending.catalog_revision != request.expected_catalog_revision
+                    || pending.manifest_hash != acceptance.manifest_hash
+                    || pending.config_revision != acceptance.config_revision
+                    || pending.credential_versions != acceptance.credential_versions
+                    || discovery_versions(&tx, &old).await? != acceptance.credential_versions
+                    || DateTime::parse_from_rfc3339(&pending.expires_at).map_err(|_| invalid_data())?
+                        <= Utc::now()
+                {
+                    return Err(ManagedStoreError::VersionConflict);
+                }
+            }
+            if old.status != ImportedServiceStatus::Draft
+                && old.definition.execution_bindings.iter().any(|binding| {
+                    !request
+                        .definition
+                        .execution_bindings
+                        .iter()
+                        .any(|candidate| candidate.owner_mode == binding.owner_mode)
+                })
+            {
+                return Err(input_invalid(
+                    "accepted credential modes must be retained as unavailable bindings",
+                ));
+            }
+            validate_retained_actions(&request.actions, &old.actions)?;
+            // The accepted credential declaration is fixed once stored, and it
+            // bounds the import's credential modes after every update, including
+            // the acceptance that stores it.
+            let metadata = match &request.accepted_preview {
+                Some(acceptance) => {
+                    check_accepted_metadata(&old, acceptance.accepted_metadata.as_ref())?;
+                    acceptance.accepted_metadata.as_ref()
+                }
+                None => old.accepted_metadata.as_ref(),
+            };
+            if let Some(metadata) = metadata {
+                metadata
+                    .admits_bindings(&request.definition)
+                    .map_err(input_invalid)?;
+            }
+            // Retire old mappings before inserting replacements, regardless of the
+            // caller's order, so the live-source uniqueness constraint stays valid.
+            for action in request
+                .actions
+                .iter()
+                .filter(|action| action.status == ImportedActionStatus::Retired)
+                .chain(
+                    request
+                        .actions
+                        .iter()
+                        .filter(|action| action.status != ImportedActionStatus::Retired),
+                )
+            {
+                let old_action = old
+                    .actions
+                    .iter()
+                    .find(|v| v.definition.action == action.definition.action);
+                let changed = old_action
+                    .is_none_or(|v| v.definition != action.definition || v.status != action.status);
+                let version = old_action.map_or(1, |v| v.version + u64::from(changed));
+                let definition_json =
+                    bounded_json(&action.definition, crate::imports::IMPORT_MAX_TOOL_BYTES)?;
+                let hash = sha256_hex(definition_json.as_bytes());
+                let source =
+                    serde_json::to_string(&action.definition.source).map_err(|_| invalid_data())?;
+                tx.execute(
+                    "INSERT INTO imported_actions(service, action, source_json,
+                         definition_json, definition_hash, status, version)
+                     VALUES($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT(service, action) DO UPDATE
+                     SET definition_json=excluded.definition_json,
+                         definition_hash=excluded.definition_hash, status=excluded.status, version=excluded.version",
+                    bind![
+                        request.definition.service,
+                        action.definition.action,
+                        source,
+                        definition_json,
+                        hash,
+                        action.status.as_str(),
+                        db_version(version)?,
+                    ],
+                ).await?;
+            }
+            let json = bounded_json(&request.definition, 32768)?;
+            tx.execute(
+                "UPDATE imported_services
+                 SET definition_json=$2, status=$3, version=version+1, updated_at=$4,
+                     updated_by=$5
+                 WHERE service=$1",
+                bind![
+                    request.definition.service,
+                    json,
+                    request.status.as_str(),
+                    normalized_now_string(),
+                    request.actor,
+                ],
+            ).await?;
+            let accepted_metadata = request
+                .accepted_preview
+                .as_ref()
+                .and_then(|acceptance| acceptance.accepted_metadata.as_ref());
+            let (effects, policy) = match accepted_metadata {
+                Some(metadata) => {
+                    let plan = crate::imports::ImportedTypeAcceptance::plan(
+                        old.accepted_metadata.as_ref(),
+                        metadata,
+                    )
+                    .map_err(input_invalid)?;
+                    super::imported_resource_types::apply_type_acceptance(&tx, &plan, &request.actor).await?
+                }
+                None => Default::default(),
+            };
+            // Any change to the resource types is checked against every stored
+            // resource, effects or not, so a mismatch fails here rather than at
+            // the next startup.
+            let old_types = old
+                .accepted_metadata
+                .as_ref()
+                .map_or(&[][..], |old| &old.resource_types[..]);
+            let types_changed =
+                accepted_metadata.is_some_and(|metadata| metadata.resource_types != old_types);
+            let loaded;
+            let transaction = if types_changed {
+                let catalog = match &policy {
+                    Some(policy) => &policy.catalog,
+                    None => {
+                        loaded = super::resources::resource_catalog(&tx).await?;
+                        &loaded
+                    }
+                };
+                Some(super::ImportedTypeTransaction {
+                    catalog,
+                    policy: policy.as_ref(),
+                })
+            } else {
+                None
+            };
+            if let Some(acceptance) = &request.accepted_preview {
+                write_accepted_metadata(
+                    &tx,
+                    &request.definition.service,
+                    acceptance.accepted_metadata.as_ref(),
+                ).await?;
+            }
+            tx.execute(
+                "DELETE FROM imported_previews WHERE service=$1",
+                bind![&request.definition.service],
+            ).await
+            .map_err(sql_unavailable)?;
+            let result = prepare_publication(&tx, |catalog| validate(catalog, transaction)).await?;
+            Ok((result, effects))
+        }.await;
+        finish(tx, staged).await
     }
-    pub fn write_imported_preview<T>(
+    pub async fn write_imported_preview<T>(
         &self,
         request: ImportedPreviewWriteRequest,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.write_imported_preview_inner(request, None, validate)
+            .await
     }
-    pub fn write_imported_document_preview<T>(
+    pub async fn write_imported_document_preview<T>(
         &self,
         request: ImportedPreviewWriteRequest,
         upload: &crate::PreparedImportedDocumentUpload,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         self.write_imported_preview_inner(request, Some(upload), validate)
+            .await
     }
-    fn write_imported_preview_inner<T>(
+    async fn write_imported_preview_inner<T>(
         &self,
         request: ImportedPreviewWriteRequest,
         upload: Option<&crate::PreparedImportedDocumentUpload>,
@@ -524,93 +577,113 @@ impl ManagedStore {
         validate_actor(&request.actor)?;
         validate_preview_context(&request.config_revision, &request.credential_versions)?;
         let manifest = bounded_json(&request.manifest, IMPORT_MAX_MANIFEST_BYTES)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
-        let record = require_version(
-            &tx,
-            &request.service,
-            request.expected_version,
-            request.expected_catalog_revision,
-        )?;
-        require_discovery_owner(&record.definition, &request.actor)?;
-        if record.status == ImportedServiceStatus::Retired {
-            return Err(input_invalid(
-                "retired imported services cannot be refreshed",
-            ));
-        }
-        if discovery_versions(&tx, &record)? != request.credential_versions {
-            return Err(ManagedStoreError::VersionConflict);
-        }
-        if let Some(upload) = upload {
-            upload.validate(&record, request.expected_catalog_revision)?;
-            super::imported_documents::write(&tx, &request.service, upload)?;
-        }
-        if let Some(routes) = &request.gateway_routes {
-            super::imported_gateway_routes::write(
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            require_import_admin(&tx, &request.actor).await?;
+            let record = require_version(
                 &tx,
                 &request.service,
-                record.gateway_routes.as_ref(),
-                routes,
-            )?;
-        }
-        let mut seen = BTreeSet::new();
-        for action in &request.quarantine_actions {
-            if !seen.insert(action) {
-                return Err(input_invalid("duplicate quarantine action"));
+                request.expected_version,
+                request.expected_catalog_revision,
+            )
+            .await?;
+            require_discovery_owner(&record.definition, &request.actor)?;
+            if record.status == ImportedServiceStatus::Retired {
+                return Err(input_invalid(
+                    "retired imported services cannot be refreshed",
+                ));
             }
-            let stored = record
-                .actions
-                .iter()
-                .find(|r| r.definition.action == *action)
-                .ok_or_else(|| input_invalid("quarantine action was not found"))?;
-            if stored.status != ImportedActionStatus::Retired
-                && stored.status != ImportedActionStatus::Quarantined
-            {
-                tx.execute("UPDATE imported_actions SET status='quarantined',version=version+1 WHERE service=?1 AND action=?2",params![request.service,action]).map_err(sql_unavailable)?;
+            if discovery_versions(&tx, &record).await? != request.credential_versions {
+                return Err(ManagedStoreError::VersionConflict);
             }
+            if let Some(upload) = upload {
+                upload.validate(&record, request.expected_catalog_revision)?;
+                super::imported_documents::write(&tx, &request.service, upload).await?;
+            }
+            if let Some(routes) = &request.gateway_routes {
+                super::imported_gateway_routes::write(
+                    &tx,
+                    &request.service,
+                    record.gateway_routes.as_ref(),
+                    routes,
+                )
+                .await?;
+            }
+            let mut seen = BTreeSet::new();
+            for action in &request.quarantine_actions {
+                if !seen.insert(action) {
+                    return Err(input_invalid("duplicate quarantine action"));
+                }
+                let stored = record
+                    .actions
+                    .iter()
+                    .find(|r| r.definition.action == *action)
+                    .ok_or_else(|| input_invalid("quarantine action was not found"))?;
+                if stored.status != ImportedActionStatus::Retired
+                    && stored.status != ImportedActionStatus::Quarantined
+                {
+                    tx.execute(
+                        "UPDATE imported_actions
+                         SET status='quarantined', version=version+1
+                         WHERE service=$1 AND action=$2",
+                        bind![request.service, action,],
+                    )
+                    .await?;
+                }
+            }
+            let now = Utc::now();
+            let pending = ImportedPreview {
+                service: request.service.clone(),
+                service_version: record.version + 1,
+                catalog_revision: request.expected_catalog_revision + 1,
+                config_revision: request.config_revision,
+                credential_versions: request.credential_versions,
+                manifest_hash: sha256_hex(manifest.as_bytes()),
+                manifest: request.manifest,
+                created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+                expires_at: (now + Duration::seconds(IMPORT_PREVIEW_TTL_SECONDS))
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                created_by: request.actor.clone(),
+            };
+            tx.execute(
+                "INSERT INTO imported_previews(service, preview_json)
+                 VALUES($1, $2)
+                 ON CONFLICT(service) DO UPDATE
+                 SET preview_json=excluded.preview_json",
+                bind![
+                    request.service,
+                    bounded_json(&pending, IMPORT_MAX_MANIFEST_BYTES + 262144)?,
+                ],
+            )
+            .await?;
+            touch(&tx, &request.service, &request.actor).await?;
+            prepare_publication(&tx, validate).await
         }
-        let now = Utc::now();
-        let pending = ImportedPreview {
-            service: request.service.clone(),
-            service_version: record.version + 1,
-            catalog_revision: request.expected_catalog_revision + 1,
-            config_revision: request.config_revision,
-            credential_versions: request.credential_versions,
-            manifest_hash: sha256_hex(manifest.as_bytes()),
-            manifest: request.manifest,
-            created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
-            expires_at: (now + Duration::seconds(IMPORT_PREVIEW_TTL_SECONDS))
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            created_by: request.actor.clone(),
-        };
-        tx.execute("INSERT INTO imported_previews(service,preview_json) VALUES(?1,?2) ON CONFLICT(service) DO UPDATE SET preview_json=excluded.preview_json",params![request.service,bounded_json(&pending,IMPORT_MAX_MANIFEST_BYTES + 262144)?]).map_err(sql_unavailable)?;
-        touch(&tx, &request.service, &request.actor)?;
-        finish(tx, validate)
+        .await;
+        finish(tx, staged).await
     }
 }
 
 // Services are an authority namespace, not just a presentation label. A removed
 // built-in may leave credentials or delegated administration behind in this DB.
 // Import creation must never attach a new endpoint to that retained authority.
-fn require_unused_service_identity(
-    conn: &Connection,
+async fn require_unused_service_identity(
+    conn: &Session,
     service: &str,
 ) -> Result<(), ManagedStoreError> {
     let used: bool = conn
-        .query_row(
+        .fetch_one(
             "SELECT EXISTS(
-            SELECT 1 FROM credentials WHERE service=?1
-            UNION ALL SELECT 1 FROM rights WHERE service=?1
-            UNION ALL SELECT 1 FROM policy_grants WHERE service=?1
-            UNION ALL SELECT 1 FROM service_policy_management_assignments WHERE service=?1
-            UNION ALL SELECT 1 FROM principal_service_limits WHERE service=?1
+            SELECT 1 FROM credentials WHERE service=$1
+            UNION ALL SELECT 1 FROM rights WHERE service=$1
+            UNION ALL SELECT 1 FROM policy_grants WHERE service=$1
+            UNION ALL SELECT 1 FROM service_policy_management_assignments WHERE service=$1
+            UNION ALL SELECT 1 FROM principal_service_limits WHERE service=$1
         )",
-            [service],
+            bind![service],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if used {
         return Err(input_invalid(
@@ -633,28 +706,26 @@ fn require_discovery_owner(
 }
 
 impl ManagedStore {
-    pub fn can_manage_imported_oauth(
+    pub async fn can_manage_imported_oauth(
         &self,
         actor: &str,
         service: &str,
     ) -> Result<bool, ManagedStoreError> {
-        let conn = self
-            .connection
-            .lock()
-            .map_err(|_| ManagedStoreError::Unavailable("managed store lock".into()))?;
-        admin_oauth_admission(&conn, actor, service)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = admin_oauth_admission(&conn, actor, service).await;
+        conn.finish(result).await
     }
 }
-pub(super) fn admin_oauth_admission(
-    conn: &Connection,
+pub(super) async fn admin_oauth_admission(
+    conn: &Session,
     actor: &str,
     service: &str,
 ) -> Result<bool, ManagedStoreError> {
-    let principal = principal_by_id_without_groups(conn, actor)?;
+    let principal = principal_by_id_without_groups(conn, actor).await?;
     if principal.status != "active" || principal.role != PrincipalRole::Admin {
         return Ok(false);
     }
-    let Some(record) = service_record(conn, service)? else {
+    let Some(record) = service_record(conn, service).await? else {
         return Ok(false);
     };
     Ok(
@@ -666,17 +737,18 @@ pub(super) fn admin_oauth_admission(
             }),
     )
 }
-pub(super) fn oauth_admission_version(
-    conn: &Connection,
+pub(super) async fn oauth_admission_version(
+    conn: &Session,
     service: &str,
     version: u64,
 ) -> Result<bool, ManagedStoreError> {
-    Ok(service_record(conn, service)?
+    Ok(service_record(conn, service)
+        .await?
         .is_some_and(|r| r.version == version && r.status != ImportedServiceStatus::Retired))
 }
 
-fn require_import_admin(conn: &Connection, actor: &str) -> Result<(), ManagedStoreError> {
-    let principal = principal_by_id_without_groups(conn, actor)?;
+async fn require_import_admin(conn: &Session, actor: &str) -> Result<(), ManagedStoreError> {
+    let principal = principal_by_id_without_groups(conn, actor).await?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
@@ -685,8 +757,8 @@ fn require_import_admin(conn: &Connection, actor: &str) -> Result<(), ManagedSto
     }
     Ok(())
 }
-fn discovery_versions(
-    conn: &Connection,
+async fn discovery_versions(
+    conn: &Session,
     record: &ImportedServiceRecord,
 ) -> Result<BTreeMap<String, String>, ManagedStoreError> {
     let mut versions = BTreeMap::new();
@@ -712,7 +784,11 @@ fn discovery_versions(
             );
         }
         crate::imports::ImportedDiscoveryCredential::PerUser { principal } => {
-            if principal_by_id_without_groups(conn, principal)?.status != "active" {
+            if principal_by_id_without_groups(conn, principal)
+                .await?
+                .status
+                != "active"
+            {
                 return Err(ManagedStoreError::PrincipalDisabled);
             }
             let oauth = record.definition.execution_bindings.iter().find(|b| {
@@ -724,7 +800,7 @@ fn discovery_versions(
                     .registration_id
                     .as_deref()
                     .ok_or(ManagedStoreError::CredentialNotFound)?;
-                let version: Option<String> = conn.query_row("SELECT s.generation || ':' || s.config_fingerprint || ':' || s.discovery_revision FROM oauth_slots s JOIN oauth_registrations r ON r.registration_id=s.registration_id AND r.fingerprint=s.config_fingerprint WHERE s.owner_principal_id=?1 AND s.registration_id=?2", params![principal,registration], |r| r.get(0)).optional().map_err(sql_unavailable)?;
+                let version: Option<String> = conn.fetch_optional("SELECT s.generation || ':' || s.config_fingerprint || ':' || s.discovery_revision FROM oauth_slots s JOIN oauth_registrations r ON r.registration_id=s.registration_id AND r.fingerprint=s.config_fingerprint WHERE s.owner_principal_id=$1 AND s.registration_id=$2", bind![principal,registration], |r| r.get(0)).await.map_err(sql_unavailable)?;
                 versions.insert(
                     "personal_oauth".into(),
                     version.ok_or(ManagedStoreError::CredentialNotFound)?,
@@ -735,7 +811,8 @@ fn discovery_versions(
                     principal,
                     &record.definition.service,
                     "default",
-                )?;
+                )
+                .await?;
                 if metadata.status != "active" {
                     return Err(ManagedStoreError::CredentialNotFound);
                 }
@@ -858,53 +935,77 @@ fn invalid_data() -> ManagedStoreError {
 fn db_version(value: u64) -> Result<i64, ManagedStoreError> {
     i64::try_from(value).map_err(|_| input_invalid("import version exceeds database range"))
 }
-fn row_version(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+fn row_version(row: &Record, index: usize) -> Decoded<u64> {
     let value: i64 = row.get(index)?;
-    u64::try_from(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(index, Type::Integer, Box::new(error))
-    })
+    u64::try_from(value).map_err(|_| DriverError::failed())
 }
-pub(crate) fn revision(conn: &Connection) -> Result<u64, ManagedStoreError> {
-    conn.query_row(
+pub(crate) async fn revision(conn: &Session) -> Result<u64, ManagedStoreError> {
+    conn.fetch_one(
         "SELECT revision FROM imported_catalog_revision WHERE singleton=1",
-        [],
+        bind![],
         |r| row_version(r, 0),
     )
+    .await
     .map_err(sql_unavailable)
 }
-fn require_version(
-    conn: &Connection,
+async fn require_version(
+    conn: &Session,
     service: &str,
     version: u64,
     catalog_revision: u64,
 ) -> Result<ImportedServiceRecord, ManagedStoreError> {
-    if revision(conn)? != catalog_revision {
+    if revision(conn).await? != catalog_revision {
         return Err(ManagedStoreError::VersionConflict);
     }
-    let record = service_record(conn, service)?
+    let record = service_record(conn, service)
+        .await?
         .ok_or_else(|| input_invalid("imported service was not found"))?;
     if record.version != version {
         return Err(ManagedStoreError::VersionConflict);
     }
     Ok(record)
 }
-fn touch(conn: &Connection, service: &str, actor: &str) -> Result<(), ManagedStoreError> {
-    conn.execute("UPDATE imported_services SET version=version+1,updated_at=?2,updated_by=?3 WHERE service=?1", params![service,normalized_now_string(),actor]).map_err(sql_unavailable)?;
+async fn touch(conn: &Session, service: &str, actor: &str) -> Result<(), ManagedStoreError> {
+    conn.execute(
+        "UPDATE imported_services
+         SET version=version+1, updated_at=$2, updated_by=$3
+         WHERE service=$1",
+        bind![service, normalized_now_string(), actor,],
+    )
+    .await?;
     Ok(())
 }
-fn finish<T>(
-    tx: rusqlite::Transaction<'_>,
+async fn prepare_publication<T>(
+    tx: &Session,
     validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
 ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
     tx.execute(
         "UPDATE imported_catalog_revision SET revision=revision+1 WHERE singleton=1",
-        [],
+        bind![],
     )
+    .await
     .map_err(sql_unavailable)?;
-    let catalog = catalog(&tx)?;
+    let catalog = catalog(tx).await?;
     let value = validate(&catalog)?;
-    tx.commit().map_err(sql_unavailable)?;
     Ok(ImportedMutationResult { catalog, value })
+}
+
+/// A validation error is a normal rejection. Roll it back explicitly to
+/// return a clean connection. A successful mutation must publish its catalog.
+async fn finish<T>(
+    tx: Session,
+    result: Result<T, ManagedStoreError>,
+) -> Result<T, ManagedStoreError> {
+    match result {
+        Ok(value) => {
+            tx.commit_for_publication().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 /// Checks the metadata an acceptance stores against the accepted record. The
 /// execution credential's declaration is fixed once stored: stored slots and
@@ -927,8 +1028,8 @@ fn check_accepted_metadata(
 }
 /// Stores the metadata accepted with the actions, already checked by
 /// [`check_accepted_metadata`].
-fn write_accepted_metadata(
-    conn: &Connection,
+async fn write_accepted_metadata(
+    conn: &Session,
     service: &str,
     metadata: Option<&ImportedServiceMetadata>,
 ) -> Result<(), ManagedStoreError> {
@@ -939,20 +1040,24 @@ fn write_accepted_metadata(
         })
         .transpose()?;
     conn.execute(
-        "UPDATE imported_services SET accepted_metadata_json=?2 WHERE service=?1",
-        params![service, json],
+        "UPDATE imported_services SET accepted_metadata_json=$2 WHERE service=$1",
+        bind![service, json],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
-fn preview(conn: &Connection, service: &str) -> Result<Option<ImportedPreview>, ManagedStoreError> {
+async fn preview(
+    conn: &Session,
+    service: &str,
+) -> Result<Option<ImportedPreview>, ManagedStoreError> {
     let json: Option<String> = conn
-        .query_row(
-            "SELECT preview_json FROM imported_previews WHERE service=?1",
-            [service],
+        .fetch_optional(
+            "SELECT preview_json FROM imported_previews WHERE service=$1",
+            bind![service],
             |r| r.get(0),
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     json.map(|v| {
         serde_json::from_str(&v)
@@ -961,102 +1066,120 @@ fn preview(conn: &Connection, service: &str) -> Result<Option<ImportedPreview>, 
     })
     .transpose()
 }
-/// The imported-service columns of a schema. A structural validator of an
-/// earlier migration runs before later migrations add columns, so it reads
-/// only the columns its own schema has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImportSchema {
-    /// `023_imported_services` through `026_trusted_user_identity`: no
-    /// `accepted_metadata_json`.
-    BeforeCommandImports,
-    /// `027_command_imports` through `031_oidc_membership_renewal`.
-    CommandImports,
-    /// `032_imported_source_documents` and later.
-    SourceDocuments,
-    /// `035_imported_gateway_routes` and later.
-    GatewayRoutes,
-}
-fn catalog(conn: &Connection) -> Result<ImportedCatalog, ManagedStoreError> {
-    catalog_at(conn, ImportSchema::GatewayRoutes)
-}
-fn catalog_at(
-    conn: &Connection,
-    schema: ImportSchema,
-) -> Result<ImportedCatalog, ManagedStoreError> {
-    let mut statement = conn
-        .prepare("SELECT service FROM imported_services ORDER BY service")
-        .map_err(sql_unavailable)?;
-    let names: Vec<String> = collect_rows(
-        statement
-            .query_map([], |r| r.get(0))
-            .map_err(sql_unavailable)?,
-    )?;
-    let services = names
-        .iter()
-        .map(|name| service_record_at(conn, name, schema)?.ok_or_else(invalid_data))
-        .collect::<Result<Vec<_>, _>>()?;
+async fn catalog(conn: &Session) -> Result<ImportedCatalog, ManagedStoreError> {
+    let services = load_records(conn, None).await?.into_values().collect();
     let result = ImportedCatalog {
-        revision: revision(conn)?,
+        revision: revision(conn).await?,
         services,
     };
     // Includes retained tombstones, but never pending manifests or plaintext.
     bounded_json(&result, 64 * 1024 * 1024)?;
     Ok(result)
 }
-pub(crate) fn contains_service(
-    conn: &Connection,
+pub(crate) async fn contains_service(
+    conn: &Session,
     service: &str,
 ) -> Result<bool, ManagedStoreError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM imported_services WHERE service=?1)",
-        [service],
+    conn.fetch_one(
+        "SELECT EXISTS(SELECT 1 FROM imported_services WHERE service=$1)",
+        bind![service],
         |row| row.get(0),
     )
+    .await
     .map_err(sql_unavailable)
 }
 
-pub(crate) fn service_record(
-    conn: &Connection,
-    service: &str,
-) -> Result<Option<ImportedServiceRecord>, ManagedStoreError> {
-    service_record_at(conn, service, ImportSchema::GatewayRoutes)
+/// Load one service or the whole catalog from a single snapshot. Read
+/// independent one-to-many collections separately so a service's actions
+/// never multiply its credential slots or duplicate a route manifest.
+async fn load_records(
+    conn: &Session,
+    only: Option<&str>,
+) -> Result<BTreeMap<String, ImportedServiceRecord>, ManagedStoreError> {
+    let mut services = BTreeMap::new();
+    for row in conn
+        .records(
+            "SELECT s.service, s.definition_json, s.status, s.version,
+                s.created_at, s.created_by, s.updated_at, s.updated_by, s.accepted_metadata_json,
+                d.filename, d.byte_length, d.sha256
+           FROM imported_services s
+           LEFT JOIN imported_source_documents d ON d.service = s.service
+          WHERE ($1 IS NULL OR s.service = $1) ORDER BY s.service",
+            bind![only],
+        )
+        .await?
+    {
+        let service: String = row.get(0)?;
+        let entry = decode_service(&row, &service)?;
+        services.insert(service, entry);
+    }
+    if services.is_empty() {
+        return Ok(services);
+    }
+
+    for row in conn
+        .records(
+            "SELECT service, definition_json, status, version, definition_hash
+           FROM imported_actions WHERE ($1 IS NULL OR service = $1) ORDER BY service, action",
+            bind![only],
+        )
+        .await?
+    {
+        let service: String = row.get(0)?;
+        let entry = services.get_mut(&service).ok_or_else(invalid_data)?;
+        entry.actions.push(ImportedActionRecord {
+            definition: serde_json::from_str(&row.get::<String>(1)?)
+                .map(|crate::ObjectOnly(definition)| definition)
+                .map_err(|_| invalid_data())?,
+            status: serde_json::from_value(Value::String(row.get(2)?))
+                .map_err(|_| invalid_data())?,
+            version: row_version(&row, 3)?,
+            definition_hash: row.get(4)?,
+        });
+    }
+    for row in conn
+        .records(
+            "SELECT service, purpose, material_version FROM imported_secret_material
+          WHERE ($1 IS NULL OR service = $1) ORDER BY service, purpose",
+            bind![only],
+        )
+        .await?
+    {
+        let service: String = row.get(0)?;
+        let entry = services.get_mut(&service).ok_or_else(invalid_data)?;
+        let purpose =
+            serde_json::from_value(Value::String(row.get(1)?)).map_err(|_| invalid_data())?;
+        entry.slot_versions.insert(purpose, row.get(2)?);
+    }
+    super::imported_gateway_routes::visit(conn, only, |service, route| {
+        let entry = services.get_mut(service).ok_or_else(invalid_data)?;
+        entry.gateway_routes = Some(route);
+        Ok(())
+    })
+    .await?;
+    Ok(services)
 }
-fn service_record_at(
-    conn: &Connection,
+
+pub(crate) async fn service_record(
+    conn: &Session,
     service: &str,
-    schema: ImportSchema,
 ) -> Result<Option<ImportedServiceRecord>, ManagedStoreError> {
-    let metadata_column = match schema {
-        ImportSchema::BeforeCommandImports => "NULL",
-        ImportSchema::CommandImports
-        | ImportSchema::SourceDocuments
-        | ImportSchema::GatewayRoutes => "accepted_metadata_json",
-    };
-    type ServiceRow = (
-        String,
-        String,
-        u64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-    );
-    let row: Option<ServiceRow> = conn.query_row(&format!("SELECT definition_json,status,version,created_at,created_by,updated_at,updated_by,{metadata_column} FROM imported_services WHERE service=?1"),[service],|r| Ok((r.get(0)?,r.get(1)?,row_version(r,2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional().map_err(sql_unavailable)?;
-    let Some((
-        definition,
-        status,
-        version,
-        created_at,
-        created_by,
-        updated_at,
-        updated_by,
-        accepted_metadata,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    let accepted_metadata = accepted_metadata
+    Ok(load_records(conn, Some(service)).await?.remove(service))
+}
+
+fn decode_service(row: &Record, service: &str) -> Result<ImportedServiceRecord, ManagedStoreError> {
+    let crate::ObjectOnly(definition): crate::ObjectOnly<ImportedServiceDefinition> =
+        serde_json::from_str(&row.get::<String>(1)?).map_err(|_| invalid_data())?;
+    // Evolving adapter/config validation must not make retained records unreadable.
+    // The runtime marks unsupported records unavailable. Administrators can retire them.
+    if service == "broker"
+        || definition.service != service
+        || !agent_access_provider::is_service_name(service)
+    {
+        return Err(invalid_data());
+    }
+    let accepted_metadata = row
+        .get::<Option<String>>(8)?
         .map(|json| {
             let crate::ObjectOnly(metadata): crate::ObjectOnly<ImportedServiceMetadata> =
                 serde_json::from_str(&json).map_err(|_| invalid_data())?;
@@ -1064,82 +1187,29 @@ fn service_record_at(
             Ok::<_, ManagedStoreError>(metadata)
         })
         .transpose()?;
-    let crate::ObjectOnly(definition): crate::ObjectOnly<ImportedServiceDefinition> =
-        serde_json::from_str(&definition).map_err(|_| invalid_data())?;
-    // Evolving adapter/config validation must not make retained records unreadable.
-    // The runtime marks unsupported records unavailable; administrators can retire them.
-    if service == "broker"
-        || definition.service != service
-        || !agent_access_provider::is_service_name(service)
-    {
-        return Err(invalid_data());
-    }
-    let status = serde_json::from_value(Value::String(status)).map_err(|_| invalid_data())?;
-    let mut statement = conn.prepare("SELECT definition_json,status,version,definition_hash FROM imported_actions WHERE service=?1 ORDER BY action").map_err(sql_unavailable)?;
-    let rows: Vec<(String, String, u64, String)> = collect_rows(
-        statement
-            .query_map([service], |r| {
-                Ok((r.get(0)?, r.get(1)?, row_version(r, 2)?, r.get(3)?))
-            })
-            .map_err(sql_unavailable)?,
-    )?;
-    let actions = rows
-        .into_iter()
-        .map(|(definition, status, version, definition_hash)| {
-            Ok(ImportedActionRecord {
-                definition: serde_json::from_str(&definition)
-                    .map(|crate::ObjectOnly(definition)| definition)
-                    .map_err(|_| invalid_data())?,
-                status: serde_json::from_value(Value::String(status))
-                    .map_err(|_| invalid_data())?,
-                version,
-                definition_hash,
-            })
-        })
-        .collect::<Result<Vec<_>, ManagedStoreError>>()?;
-    let mut statement = conn.prepare("SELECT purpose,material_version FROM imported_secret_material WHERE service=?1 ORDER BY purpose").map_err(sql_unavailable)?;
-    let versions: Vec<(String, String)> = collect_rows(
-        statement
-            .query_map([service], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_unavailable)?,
-    )?;
-    let slot_versions = versions
-        .into_iter()
-        .map(|(purpose, version)| {
-            Ok((
-                serde_json::from_value(Value::String(purpose)).map_err(|_| invalid_data())?,
-                version,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>, ManagedStoreError>>()?;
-    let document = if matches!(
-        schema,
-        ImportSchema::SourceDocuments | ImportSchema::GatewayRoutes
-    ) {
-        super::imported_documents::metadata(conn, service)?
-    } else {
-        None
+    let document = match row.get::<Option<u64>>(10)? {
+        Some(length) => Some(super::imported_documents::metadata(
+            row.get(9)?,
+            length,
+            row.get(11)?,
+        )?),
+        None => None,
     };
-    Ok(Some(ImportedServiceRecord {
-        gateway_routes: if schema == ImportSchema::GatewayRoutes {
-            super::imported_gateway_routes::read(conn, service)?
-        } else {
-            None
-        },
-        document,
+    Ok(ImportedServiceRecord {
         definition,
-        status,
-        version,
-        actions,
-        slot_versions,
+        status: serde_json::from_value(Value::String(row.get(2)?)).map_err(|_| invalid_data())?,
+        version: row_version(row, 3)?,
+        created_at: row.get(4)?,
+        created_by: row.get(5)?,
+        updated_at: row.get(6)?,
+        updated_by: row.get(7)?,
         accepted_metadata,
-        created_at,
-        created_by,
-        updated_at,
-        updated_by,
-    }))
+        document,
+        actions: Vec::new(),
+        slot_versions: BTreeMap::new(),
+        gateway_routes: None,
+    })
 }
-
 /// Never derive Debug or Serialize for raw service token inputs.
 pub struct ImportedSecretWriteRequest {
     pub service: String,
@@ -1198,7 +1268,7 @@ pub(super) struct SecretRow {
     pub(super) ciphertext: Vec<u8>,
 }
 impl ManagedStore {
-    pub fn write_imported_secret<T>(
+    pub async fn write_imported_secret<T>(
         &self,
         request: ImportedSecretWriteRequest,
         ring: &CredentialKeyRing,
@@ -1209,86 +1279,106 @@ impl ManagedStore {
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            require_import_admin(&tx, &request.actor).await?;
+            let record = require_version(
+                &tx,
+                &request.service,
+                request.expected_version,
+                request.expected_catalog_revision,
+            ).await?;
+            if record.status == ImportedServiceStatus::Retired {
+                return Err(input_invalid(
+                    "retired imports cannot receive new credentials",
+                ));
+            }
+            let requirement = contract.validate(revision(&tx).await?, &record, request.purpose, false)?;
+            let kind = requirement.require_kind()?;
+            let plaintext = requirement.plaintext(&request.token, request.username.as_deref())?;
+            let mut row = SecretRow {
+                service: request.service.clone(),
+                purpose: request.purpose.as_str().into(),
+                credential_kind: kind.credential_kind().into(),
+                material_version: Uuid::new_v4().to_string(),
+                key_id: ring.active_key_id().into(),
+                nonce: Vec::new(),
+                ciphertext: Vec::new(),
+            };
+            let encrypted = encrypt(ring, &row, &plaintext)?;
+            row.nonce = encrypted.nonce;
+            row.ciphertext = encrypted.ciphertext;
+            tx.execute(
+                "INSERT INTO imported_secret_material(service, purpose, credential_kind,
+                     material_version, key_id, nonce, ciphertext)
+                 VALUES($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT(service, purpose) DO UPDATE
+                 SET credential_kind=excluded.credential_kind,
+                     material_version=excluded.material_version, key_id=excluded.key_id, nonce=excluded.nonce, ciphertext=excluded.ciphertext",
+                bind![
+                    row.service,
+                    row.purpose,
+                    row.credential_kind,
+                    row.material_version,
+                    row.key_id,
+                    row.nonce,
+                    row.ciphertext,
+                ],
+            ).await?;
+            touch(&tx, &request.service, &request.actor).await?;
+            tx.execute(
+                "DELETE FROM imported_previews WHERE service=$1",
+                bind![&request.service],
+            ).await
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
-        let record = require_version(
-            &tx,
-            &request.service,
-            request.expected_version,
-            request.expected_catalog_revision,
-        )?;
-        if record.status == ImportedServiceStatus::Retired {
-            return Err(input_invalid(
-                "retired imports cannot receive new credentials",
-            ));
-        }
-        let requirement = contract.validate(revision(&tx)?, &record, request.purpose, false)?;
-        let kind = requirement.require_kind()?;
-        let plaintext = requirement.plaintext(&request.token, request.username.as_deref())?;
-        let mut row = SecretRow {
-            service: request.service.clone(),
-            purpose: request.purpose.as_str().into(),
-            credential_kind: kind.credential_kind().into(),
-            material_version: Uuid::new_v4().to_string(),
-            key_id: ring.active_key_id().into(),
-            nonce: Vec::new(),
-            ciphertext: Vec::new(),
-        };
-        let encrypted = encrypt(ring, &row, &plaintext)?;
-        row.nonce = encrypted.nonce;
-        row.ciphertext = encrypted.ciphertext;
-        tx.execute("INSERT INTO imported_secret_material(service,purpose,credential_kind,material_version,key_id,nonce,ciphertext) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(service,purpose) DO UPDATE SET credential_kind=excluded.credential_kind,material_version=excluded.material_version,key_id=excluded.key_id,nonce=excluded.nonce,ciphertext=excluded.ciphertext",params![row.service,row.purpose,row.credential_kind,row.material_version,row.key_id,row.nonce,row.ciphertext]).map_err(sql_unavailable)?;
-        touch(&tx, &request.service, &request.actor)?;
-        tx.execute(
-            "DELETE FROM imported_previews WHERE service=?1",
-            [&request.service],
-        )
-        .map_err(sql_unavailable)?;
-        use sha2::Digest as _;
-        let proof = ImportedSecretWriteProof {
-            service: request.service,
-            purpose: request.purpose,
-            material_version: row.material_version,
-            token_digest: Sha256::digest(request.token.as_bytes()).into(),
-        };
-        finish(tx, |catalog| validate(catalog, &proof))
+            use sha2::Digest as _;
+            let proof = ImportedSecretWriteProof {
+                service: request.service,
+                purpose: request.purpose,
+                material_version: row.material_version,
+                token_digest: Sha256::digest(request.token.as_bytes()).into(),
+            };
+            prepare_publication(&tx, |catalog| validate(catalog, &proof)).await
+        }.await;
+        finish(tx, staged).await
     }
-    pub fn delete_imported_secret<T>(
+    pub async fn delete_imported_secret<T>(
         &self,
         request: ImportedSecretDeleteRequest,
         validate: impl FnOnce(&ImportedCatalog) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         validate_actor(&request.actor)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
+            require_import_admin(&tx, &request.actor).await?;
+            require_version(
+                &tx,
+                &request.service,
+                request.expected_version,
+                request.expected_catalog_revision,
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM imported_secret_material WHERE service=$1 AND purpose=$2",
+                bind![request.service, request.purpose.as_str()],
+            )
+            .await
             .map_err(sql_unavailable)?;
-        require_import_admin(&tx, &request.actor)?;
-        require_version(
-            &tx,
-            &request.service,
-            request.expected_version,
-            request.expected_catalog_revision,
-        )?;
-        tx.execute(
-            "DELETE FROM imported_secret_material WHERE service=?1 AND purpose=?2",
-            params![request.service, request.purpose.as_str()],
-        )
-        .map_err(sql_unavailable)?;
-        touch(&tx, &request.service, &request.actor)?;
-        tx.execute(
-            "DELETE FROM imported_previews WHERE service=?1",
-            [&request.service],
-        )
-        .map_err(sql_unavailable)?;
-        finish(tx, validate)
+            touch(&tx, &request.service, &request.actor).await?;
+            tx.execute(
+                "DELETE FROM imported_previews WHERE service=$1",
+                bind![&request.service],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            prepare_publication(&tx, validate).await
+        }
+        .await;
+        finish(tx, staged).await
     }
     /// The host must authorize the purpose and compare its admitted service and
     /// action revisions before resolving. A stale token is never substituted.
-    pub fn resolve_imported_secret(
+    pub async fn resolve_imported_secret(
         &self,
         service: &str,
         purpose: ImportedCredentialPurpose,
@@ -1296,8 +1386,9 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
         requirement: &crate::imports::ImportedCredentialRequirement,
     ) -> Result<ExecutionCredential, ManagedStoreError> {
-        let (kind, plaintext) =
-            self.imported_secret_plaintext(service, purpose, expected_material_version, ring)?;
+        let (kind, plaintext) = self
+            .imported_secret_plaintext(service, purpose, expected_material_version, ring)
+            .await?;
         let secret = if kind == "bearer_token" {
             serde_json::json!({"token": plaintext})
         } else {
@@ -1311,15 +1402,16 @@ impl ManagedStore {
     /// A service-owned slot as a command import receives it, decrypted at
     /// `expected_material_version` exactly as [`Self::resolve_imported_secret`]
     /// decrypts it for execution. The plaintext stays in zeroizing storage.
-    pub(crate) fn resolve_imported_command_credential(
+    pub(crate) async fn resolve_imported_command_credential(
         &self,
         service: &str,
         purpose: ImportedCredentialPurpose,
         expected_material_version: &str,
         ring: &CredentialKeyRing,
     ) -> Result<crate::imports::CommandCredential, ManagedStoreError> {
-        let (kind, plaintext) =
-            self.imported_secret_plaintext(service, purpose, expected_material_version, ring)?;
+        let (kind, plaintext) = self
+            .imported_secret_plaintext(service, purpose, expected_material_version, ring)
+            .await?;
         match kind.as_str() {
             "bearer_token" => Ok(crate::imports::CommandCredential::token(plaintext)),
             "basic_api_token" => {
@@ -1336,39 +1428,44 @@ impl ManagedStore {
 
     /// The stored kind and decrypted plaintext of a slot at
     /// `expected_material_version`.
-    fn imported_secret_plaintext(
+    async fn imported_secret_plaintext(
         &self,
         service: &str,
         purpose: ImportedCredentialPurpose,
         expected_material_version: &str,
         ring: &CredentialKeyRing,
     ) -> Result<(String, String), ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        let row = secret_row(&conn, service, purpose.as_str())?
-            .ok_or(ManagedStoreError::CredentialNotFound)?;
-        if row.material_version != expected_material_version {
-            return Err(ManagedStoreError::VersionConflict);
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let row = secret_row(&conn, service, purpose.as_str())
+                .await?
+                .ok_or(ManagedStoreError::CredentialNotFound)?;
+            if row.material_version != expected_material_version {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let plaintext = decrypt(ring, &row)?;
+            Ok((row.credential_kind, plaintext))
         }
-        let plaintext = decrypt(ring, &row)?;
-        Ok((row.credential_kind, plaintext))
+        .await;
+        conn.finish(result).await
     }
 }
-fn secret_row(
-    conn: &Connection,
+async fn secret_row(
+    conn: &Session,
     service: &str,
     purpose: &str,
 ) -> Result<Option<SecretRow>, ManagedStoreError> {
-    conn.query_row("SELECT service,purpose,credential_kind,material_version,key_id,nonce,ciphertext FROM imported_secret_material WHERE service=?1 AND purpose=?2",params![service,purpose],secret_from_row).optional().map_err(sql_unavailable)
+    conn.fetch_optional("SELECT service,purpose,credential_kind,material_version,key_id,nonce,ciphertext FROM imported_secret_material WHERE service=$1 AND purpose=$2",bind![service,purpose],secret_from_row).await.map_err(sql_unavailable)
 }
-fn secret_rows(conn: &Connection) -> Result<Vec<SecretRow>, ManagedStoreError> {
-    let mut statement = conn.prepare("SELECT service,purpose,credential_kind,material_version,key_id,nonce,ciphertext FROM imported_secret_material ORDER BY service,purpose").map_err(sql_unavailable)?;
+async fn secret_rows(conn: &Session) -> Result<Vec<SecretRow>, ManagedStoreError> {
+    let statement = "SELECT service,purpose,credential_kind,material_version,key_id,nonce,ciphertext FROM imported_secret_material ORDER BY service,purpose";
     collect_rows(
-        statement
-            .query_map([], secret_from_row)
+        conn.fetch(statement, bind![], secret_from_row)
+            .await
             .map_err(sql_unavailable)?,
     )
 }
-fn secret_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SecretRow> {
+fn secret_from_row(row: &Record) -> Decoded<SecretRow> {
     Ok(SecretRow {
         service: row.get(0)?,
         purpose: row.get(1)?,
@@ -1418,7 +1515,10 @@ fn encrypt(
         ciphertext,
     })
 }
-pub(super) fn decrypt(ring: &CredentialKeyRing, row: &SecretRow) -> Result<String, ManagedStoreError> {
+pub(super) fn decrypt(
+    ring: &CredentialKeyRing,
+    row: &SecretRow,
+) -> Result<String, ManagedStoreError> {
     let key = ring
         .keys
         .get(&row.key_id)
@@ -1441,153 +1541,58 @@ pub(super) fn decrypt(ring: &CredentialKeyRing, row: &SecretRow) -> Result<Strin
         .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
     String::from_utf8(plaintext).map_err(|_| ManagedStoreError::CredentialDecryptFailed)
 }
-pub(super) fn check_ready(
-    conn: &Connection,
+pub(super) async fn check_ready(
+    conn: &Session,
     ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
-    for row in secret_rows(conn)? {
+    for row in secret_rows(conn).await? {
         let ring =
             ring.ok_or_else(|| ManagedStoreError::EncryptionKeyMissing(row.key_id.clone()))?;
         decrypt(ring, &row)?;
     }
     Ok(())
 }
-pub(super) fn rewrap(
-    conn: &mut Connection,
+pub(super) async fn rewrap(
+    store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = conn.transaction().map_err(sql_unavailable)?;
-    let mut count = 0;
-    for mut row in secret_rows(&tx)?.into_iter().filter(|r| r.key_id == from) {
-        let plaintext = decrypt(ring, &row)?;
-        row.key_id = to.into();
-        let encrypted = encrypt(ring, &row, &plaintext)?;
-        tx.execute("UPDATE imported_secret_material SET key_id=?3,nonce=?4,ciphertext=?5 WHERE service=?1 AND purpose=?2",params![row.service,row.purpose,to,encrypted.nonce,encrypted.ciphertext]).map_err(sql_unavailable)?;
-        count += 1;
-    }
-    tx.commit().map_err(sql_unavailable)?;
-    Ok(count)
-}
-pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    validate_structure_with_extension(conn, "")
-}
-/// The structure after `027_command_imports`: every migration through it,
-/// with readable imported records, including their accepted metadata.
-pub(super) fn validate_command_imports_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_COMMAND_IMPORTS_VERSION)
-}
-/// The structure after `028_oauth_revocations`: every migration through it,
-/// whose pending OAuth revocations the table's constraints keep well formed;
-/// key readiness decrypts their payloads.
-pub(super) fn validate_oauth_revocations_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_OAUTH_REVOCATIONS_VERSION)
-}
-/// The structure after `029_identity_access_path_controls`: every migration
-/// through it, with exactly one identity-token row for every human. Earlier
-/// versions admit humans without one.
-pub(super) fn validate_identity_access_path_controls_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_IDENTITY_ACCESS_PATH_CONTROLS_VERSION)?;
-    identity_access::check_identity_token_rows(conn)
-}
-/// Preserve the complete prior schema and human identity invariants when
-/// admitting the group enrollment setting.
-pub(super) fn validate_group_auto_enrollment_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_GROUP_AUTO_ENROLLMENT_VERSION)?;
-    identity_access::check_identity_token_rows(conn)
-}
-/// The structure after `031_oidc_membership_renewal`: every migration
-/// through it, with exactly one identity-token row for every human and
-/// well-formed membership-renewal rows of Microsoft login methods; key
-/// readiness decrypts their payloads. Only the latest validator runs on
-/// admission, so it repeats the invariants of the 029 and 030 validators:
-/// the structure through 031 includes the group enrollment column.
-pub(super) fn validate_oidc_membership_renewal_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_OIDC_MEMBERSHIP_RENEWAL_VERSION)?;
-    identity_access::check_identity_token_rows(conn)?;
-    oidc_membership_renewal::check_rows(conn)
-}
-pub(super) fn validate_imported_source_documents_structure(
-    conn: &Connection,
-) -> Result<(), ManagedStoreError> {
-    validate_structure_through(conn, MANAGED_STORE_IMPORTED_SOURCE_DOCUMENTS_VERSION)?;
-    identity_access::check_identity_token_rows(conn)?;
-    oidc_membership_renewal::check_rows(conn)?;
-    super::imported_documents::check_rows(conn)
-}
-/// The structure every migration through `version` creates, with readable
-/// imported records, including their accepted metadata. Replay only SQL: the
-/// expected schema never runs data seeds or requires a configuration registry.
-pub(super) fn validate_structure_through(
-    conn: &Connection,
-    version: &str,
-) -> Result<(), ManagedStoreError> {
-    let expected = Connection::open_in_memory().map_err(sql_unavailable)?;
-    for migration in MANAGED_STORE_MIGRATIONS {
-        expected
-            .execute_batch(migration.sql)
-            .map_err(sql_unavailable)?;
-        if migration.version == version {
-            break;
+    let tx = store.begin(Class::Exclusive).await?;
+    let result = async {
+        let mut count = 0;
+        for mut row in secret_rows(&tx)
+            .await?
+            .into_iter()
+            .filter(|r| r.key_id == from)
+        {
+            let plaintext = decrypt(ring, &row)?;
+            row.key_id = to.into();
+            let encrypted = encrypt(ring, &row, &plaintext)?;
+            tx.execute(
+                "UPDATE imported_secret_material
+                 SET key_id=$3, nonce=$4, ciphertext=$5
+                 WHERE service=$1 AND purpose=$2",
+                bind![
+                    row.service,
+                    row.purpose,
+                    to,
+                    encrypted.nonce,
+                    encrypted.ciphertext,
+                ],
+            )
+            .await?;
+            count += 1;
         }
+        Ok(count)
     }
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    identity_access::check_integrity(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)?;
-    catalog_at(
-        conn,
-        if version >= MANAGED_STORE_IMPORTED_GATEWAY_ROUTES_VERSION {
-            ImportSchema::GatewayRoutes
-        } else if version >= MANAGED_STORE_IMPORTED_SOURCE_DOCUMENTS_VERSION {
-            ImportSchema::SourceDocuments
-        } else {
-            ImportSchema::CommandImports
-        },
-    )?;
-    Ok(())
-}
-pub(super) fn validate_structure_with_extension(
-    conn: &Connection,
-    extension: &str,
-) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    for sql in [
-        OAUTH_SQL,
-        REGISTERED_RESOURCE_TYPES_SQL,
-        RESOURCE_ATTRIBUTES_SQL,
-        LOCAL_PASSWORD_FAILURES_SQL,
-        PRINCIPAL_SERVICE_LIMITS_SQL,
-        IMPORTED_SERVICES_SQL,
-        extension,
-    ] {
-        expected.execute_batch(sql).map_err(sql_unavailable)?;
-    }
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)?;
-    catalog_at(conn, ImportSchema::BeforeCommandImports)?;
-    Ok(())
+    .await;
+    tx.finish(result).await
 }
 
 #[cfg(test)]
 impl ManagedStore {
-    fn write_imported_secret_for_test<T>(
+    async fn write_imported_secret_for_test<T>(
         &self,
         request: ImportedSecretWriteRequest,
         ring: &CredentialKeyRing,
@@ -1597,21 +1602,22 @@ impl ManagedStore {
         ) -> Result<T, ManagedStoreError>,
     ) -> Result<ImportedMutationResult<T>, ManagedStoreError> {
         let prepared = crate::PreparedImportedCredentialContract::for_test(
-            self.imported_catalog()?,
+            self.imported_catalog().await?,
             &request.service,
             request.purpose,
             false,
         )?;
         self.write_imported_secret(request, ring, &prepared, validate)
+            .await
     }
-    fn resolve_imported_secret_for_test(
+    async fn resolve_imported_secret_for_test(
         &self,
         service: &str,
         purpose: ImportedCredentialPurpose,
         version: &str,
         ring: &CredentialKeyRing,
     ) -> Result<ExecutionCredential, ManagedStoreError> {
-        let catalog = self.imported_catalog()?;
+        let catalog = self.imported_catalog().await?;
         let record = catalog
             .service(service)
             .ok_or(ManagedStoreError::CredentialNotFound)?;
@@ -1629,13 +1635,14 @@ impl ManagedStore {
                 .requirement(purpose)
                 .ok_or(ManagedStoreError::CredentialNotFound)?,
         )
+        .await
     }
-    fn imported_discovery_credential_versions_for_test(
+    async fn imported_discovery_credential_versions_for_test(
         &self,
         service: &str,
         version: u64,
     ) -> Result<BTreeMap<String, String>, ManagedStoreError> {
-        let catalog = self.imported_catalog()?;
+        let catalog = self.imported_catalog().await?;
         let record = catalog
             .service(service)
             .ok_or(ManagedStoreError::CredentialNotFound)?;
@@ -1649,16 +1656,17 @@ impl ManagedStore {
             version,
             contract.requirement(ImportedCredentialPurpose::Execution),
         )
+        .await
     }
-    fn upsert_user_credential_for_test(
+    async fn upsert_user_credential_for_test(
         &self,
         ring: &CredentialKeyRing,
         request: CredentialWriteRequest,
         purpose: CredentialManagementPurpose,
     ) -> Result<CredentialMetadata, ManagedStoreError> {
-        let catalog = self.imported_catalog()?;
+        let catalog = self.imported_catalog().await?;
         if catalog.service(&request.service).is_none() {
-            return self.upsert_user_credential(ring, request, purpose);
+            return self.upsert_user_credential(ring, request, purpose).await;
         }
         let prepared = crate::PreparedImportedCredentialContract::for_test(
             catalog,
@@ -1667,6 +1675,7 @@ impl ManagedStore {
             true,
         )?;
         self.upsert_imported_user_credential(ring, request, purpose, &prepared)
+            .await
     }
 }
 
@@ -1685,9 +1694,9 @@ mod tests {
     include!("managed_store/imported_document_tests.rs");
     include!("managed_store/imported_gateway_route_tests.rs");
     include!("managed_store/imported_gateway_credentials_tests.rs");
-    fn fixture() -> (
+    async fn fixture() -> (
         tempfile::TempDir,
-        ManagedStoreConfig,
+        crate::postgresql::test_support::ManagedFixture,
         ManagedStore,
         CredentialKeyRing,
     ) {
@@ -1697,18 +1706,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: temp.path().join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        };
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let config = crate::postgresql::test_support::ManagedFixture::new().await;
+        let store = config.store();
         let ring = CredentialKeyRing {
             active_key: "old".into(),
             keys: Arc::new(BTreeMap::from([
@@ -1733,6 +1732,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -1745,6 +1745,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         (temp, config, store, ring)
     }
@@ -1833,20 +1834,153 @@ mod tests {
             actor: "admin".into(),
         }
     }
-    #[test]
-    fn draft_persists_without_principal_and_candidate_failure_rolls_back() {
-        let (_temp, config, store, _) = fixture();
+    #[tokio::test]
+    async fn rejected_imports_roll_back_and_reuse_the_writer_connection() {
+        async fn backend(store: &ManagedStore) -> i64 {
+            let tx = store.test_writer().await;
+            let pid = tx
+                .fetch_one("SELECT pg_backend_pid()", bind![], |row| row.get(0))
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            pid
+        }
+        // This private fixture executes its data operations serially.
+        let (_temp, _config, store, _) = fixture().await;
+        let pid = backend(&store).await;
+        // Reject once before any write, then again after building the
+        // proposed catalog, before its validation could allow publication.
+        assert!(
+            store
+                .create_imported_service(definition(), "absent", accept)
+                .await
+                .is_err()
+        );
+        assert_eq!(backend(&store).await, pid);
         assert!(
             store
                 .create_imported_service(definition(), "admin", reject)
+                .await
+                .is_err()
+        );
+        assert_eq!(backend(&store).await, pid);
+        assert_eq!(
+            store.imported_catalog().await.unwrap(),
+            ImportedCatalog::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_catalog_uses_bounded_ordered_reads_and_private_integrity_pages() {
+        let (_temp, _config, store, _) = fixture().await;
+        let tx = store.test_writer().await;
+        let service = serde_json::to_string(&definition()).unwrap();
+        let now = normalized_now_string();
+        tx.execute(
+            "INSERT INTO imported_services
+                    (service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
+             SELECT name,replace($1,'observability',name),'disabled',1,$2,'admin',$2,'admin'
+               FROM (SELECT 'meter-' || lpad(i::text,3,'0') AS name FROM generate_series(1,$3) i) s",
+            bind![service,now,IMPORT_MAX_SERVICES],
+        ).await.unwrap();
+        for name in ["second", "first"] {
+            let mut tool = action().definition;
+            tool.action = name.to_owned();
+            tool.source = json!({"toolName":name});
+            let def = serde_json::to_string(&tool).unwrap();
+            let source = serde_json::to_string(&tool.source).unwrap();
+            let hash = sha256_hex(def.as_bytes());
+            tx.execute(
+                "INSERT INTO imported_actions
+                        (service,action,source_json,definition_json,definition_hash,status,version)
+                 SELECT service,$1,$2,$3,$4,'enabled',1 FROM imported_services",
+                bind![name, source, def, hash],
+            )
+            .await
+            .unwrap();
+        }
+        // Exceed one page for both private 4 MiB payload types.
+        let route = gateway_route_candidate("/private-route");
+        let manifest = String::from_utf8(route.encoded().unwrap()).unwrap();
+        let digest = route.content_hash().unwrap();
+        tx.execute(
+            "INSERT INTO imported_gateway_routes (service,manifest_json,content_hash,generation)
+             SELECT service,$1,$2,1 FROM imported_services ORDER BY service LIMIT 17",
+            bind![manifest, digest],
+        )
+        .await
+        .unwrap();
+        let bytes = b"{}".as_slice();
+        let digest = sha256_hex(bytes);
+        tx.execute(
+            "INSERT INTO imported_source_documents (service,filename,byte_length,sha256,content)
+             SELECT service,service || '.json',2,$1,$2 FROM imported_services ORDER BY service LIMIT 17",
+            bind![digest,bytes],
+        ).await.unwrap();
+        tx.commit().await.unwrap();
+
+        query::BUSINESS_READS
+            .scope(std::cell::RefCell::default(), async {
+                let catalog = store.imported_catalog().await.unwrap();
+                query::BUSINESS_READS.with(|trace| {
+                    let reads = trace.borrow();
+                    // Services and document receipts, actions, slot versions,
+                    // two route batches and the revision for the whole catalog.
+                    assert_eq!(reads.len(), 6, "unexpected catalog reads: {reads:#?}");
+                    assert!(reads.iter().all(|sql| {
+                        !["d.content", "ciphertext", "nonce", "preview_json"]
+                            .iter()
+                            .any(|private| sql.contains(private))
+                    }));
+                });
+                assert_eq!(catalog.services.len(), IMPORT_MAX_SERVICES);
+                for (index, record) in catalog.services.iter().enumerate() {
+                    let name = format!("meter-{:03}", index + 1);
+                    assert_eq!(record.definition.service, name);
+                    assert_eq!(record.actions.len(), 2);
+                    assert_eq!(record.actions[0].definition.action, "first");
+                    assert_eq!(record.actions[1].definition.action, "second");
+                    assert_eq!(record.gateway_routes.is_some(), index < 17);
+                    assert_eq!(record.document.is_some(), index < 17);
+                    if index < 17 {
+                        assert_eq!(
+                            record.document.as_ref().unwrap().filename,
+                            Some(format!("{name}.json"))
+                        );
+                    }
+                }
+                let tx = store.test_writer().await;
+                let selected = service_record(&tx, "meter-017").await.unwrap().unwrap();
+                assert_eq!(selected, catalog.services[16]);
+                query::BUSINESS_READS.with(|trace| trace.borrow_mut().clear());
+                super::super::imported_gateway_routes::check_rows(&tx)
+                    .await
+                    .unwrap();
+                super::super::imported_documents::check_rows(&tx)
+                    .await
+                    .unwrap();
+                query::BUSINESS_READS.with(|trace| assert_eq!(trace.borrow().len(), 4));
+                tx.rollback().await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn draft_persists_without_principal_and_candidate_failure_rolls_back() {
+        let (_temp, config, store, _) = fixture().await;
+        assert!(
+            store
+                .create_imported_service(definition(), "admin", reject)
+                .await
                 .is_err()
         );
         assert_eq!(
-            store.imported_catalog().unwrap(),
+            store.imported_catalog().await.unwrap(),
             ImportedCatalog::default()
         );
         let result = store
             .create_imported_service(definition(), "admin", |c| Ok(c.services.len()))
+            .await
             .unwrap();
         assert_eq!(result.value, 1);
         assert_eq!(result.catalog.revision, 1);
@@ -1854,31 +1988,27 @@ mod tests {
             result.catalog.services[0].status,
             ImportedServiceStatus::Draft
         );
-        assert_eq!(
-            count_table(&store.connection.lock().unwrap(), "principals").unwrap(),
-            1
-        );
+        let tx = store.test_writer().await;
+        assert_eq!(count_table(&tx, "principals").await.unwrap(), 1);
+        tx.rollback().await.unwrap();
         drop(store);
-        let reopened = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-        assert_eq!(reopened.imported_catalog().unwrap(), result.catalog);
+        let reopened = config.store();
+        assert_eq!(reopened.imported_catalog().await.unwrap(), result.catalog);
         assert!(
             reopened
                 .create_imported_service(definition(), "admin", accept)
+                .await
                 .is_err()
         );
     }
-    #[test]
-    fn empty_draft_can_choose_connection_settings_but_acceptance_freezes_them() {
-        let (_temp, _config, store, _) = fixture();
+    #[tokio::test]
+    async fn empty_draft_can_choose_connection_settings_but_acceptance_freezes_them() {
+        let (_temp, _config, store, _) = fixture().await;
         let mut definition = definition();
         definition.discovery = ImportedDiscoveryCredential::Anonymous;
         let draft = store
             .create_imported_service(definition, "admin", accept)
+            .await
             .unwrap()
             .catalog;
         assert!(
@@ -1887,12 +2017,18 @@ mod tests {
                     "observability",
                     draft.services[0].version
                 )
+                .await
                 .unwrap()
                 .is_empty()
         );
         let mut retarget = update(&draft);
         retarget.definition.endpoint = "https://other.example/api".into();
-        assert!(store.update_imported_service(retarget, accept).is_err());
+        assert!(
+            store
+                .update_imported_service(retarget, accept)
+                .await
+                .is_err()
+        );
         let mut edit = update(&draft);
         edit.status = ImportedServiceStatus::Draft;
         edit.definition
@@ -1901,7 +2037,11 @@ mod tests {
         edit.definition.execution_bindings[0].delivery = ImportedCredentialDelivery::RawHeader {
             name: "X-Api-Key".into(),
         };
-        let configured = store.update_imported_service(edit, accept).unwrap().catalog;
+        let configured = store
+            .update_imported_service(edit, accept)
+            .await
+            .unwrap()
+            .catalog;
         let mut accept_with_retarget = update(&configured);
         accept_with_retarget.actions.push(action());
         accept_with_retarget
@@ -1911,24 +2051,26 @@ mod tests {
         assert!(
             store
                 .update_imported_service(accept_with_retarget, accept)
+                .await
                 .is_err()
         );
         let mut acceptance = update(&configured);
         acceptance.actions.push(action());
         let accepted = store
             .update_imported_service(acceptance, accept)
+            .await
             .unwrap()
             .catalog;
         let mut edit = update(&accepted);
         edit.definition
             .connection_settings
             .insert("selectedProfile".into(), "other".into());
-        assert!(store.update_imported_service(edit, accept).is_err());
+        assert!(store.update_imported_service(edit, accept).await.is_err());
     }
 
-    #[test]
-    fn draft_destination_changes_invalidate_saved_tokens_atomically() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn draft_destination_changes_invalidate_saved_tokens_atomically() {
+        let (_temp, _config, store, ring) = fixture().await;
         let mut definition = definition();
         definition.discovery = ImportedDiscoveryCredential::Slot;
         definition
@@ -1936,6 +2078,7 @@ mod tests {
             .insert("definitionUrl".into(), "https://docs.example/old".into());
         let mut catalog = store
             .create_imported_service(definition, "admin", accept)
+            .await
             .unwrap()
             .catalog;
         for delivery_change in [false, true] {
@@ -1947,6 +2090,7 @@ mod tests {
                 write.purpose = purpose;
                 catalog = store
                     .write_imported_secret_for_test(write, &ring, |catalog, _| accept(catalog))
+                    .await
                     .unwrap()
                     .catalog;
             }
@@ -1966,17 +2110,24 @@ mod tests {
                 }
                 edit
             };
-            assert!(store.update_imported_service(change(), reject).is_err());
-            assert_eq!(store.imported_catalog().unwrap(), saved);
+            assert!(
+                store
+                    .update_imported_service(change(), reject)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.imported_catalog().await.unwrap(), saved);
             for (purpose, version) in &saved.services[0].slot_versions {
                 assert!(
                     store
                         .resolve_imported_secret_for_test("observability", *purpose, version, &ring)
+                        .await
                         .is_ok()
                 );
             }
             catalog = store
                 .update_imported_service(change(), accept)
+                .await
                 .unwrap()
                 .catalog;
             assert!(catalog.services[0].slot_versions.is_empty());
@@ -1986,27 +2137,26 @@ mod tests {
                         "observability",
                         catalog.services[0].version
                     )
+                    .await
                     .is_err()
             );
             for (purpose, version) in &saved.services[0].slot_versions {
                 assert!(matches!(
-                    store.resolve_imported_secret_for_test(
-                        "observability",
-                        *purpose,
-                        version,
-                        &ring
-                    ),
+                    store
+                        .resolve_imported_secret_for_test("observability", *purpose, version, &ring)
+                        .await,
                     Err(ManagedStoreError::CredentialNotFound)
                 ));
             }
         }
     }
 
-    #[test]
-    fn draft_destination_changes_cannot_repurpose_personal_credentials() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn draft_destination_changes_cannot_repurpose_personal_credentials() {
+        let (_temp, _config, store, ring) = fixture().await;
         let catalog = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         store
@@ -2024,6 +2174,7 @@ mod tests {
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let mut edit = update(&catalog);
         edit.status = ImportedServiceStatus::Draft;
@@ -2032,85 +2183,114 @@ mod tests {
         };
         let error = store
             .update_imported_service(edit, accept)
+            .await
             .err()
             .unwrap()
             .to_string();
         assert!(error.contains("remove personal credentials"));
-        assert_eq!(store.imported_catalog().unwrap(), catalog);
+        assert_eq!(store.imported_catalog().await.unwrap(), catalog);
     }
 
-    #[test]
-    fn definitions_enforce_retention_destination_and_optimistic_versions() {
-        let (_temp, _config, store, _) = fixture();
+    #[tokio::test]
+    async fn definitions_enforce_retention_destination_and_optimistic_versions() {
+        let (_temp, _config, store, _) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let mut request = update(&draft);
         request.actions.push(action());
         let accepted = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(accepted.services[0].actions[0].version, 1);
         assert!(matches!(
-            store.update_imported_service(update(&draft), accept),
+            store.update_imported_service(update(&draft), accept).await,
             Err(ManagedStoreError::VersionConflict)
         ));
         let mut request = update(&accepted);
         request.definition.endpoint = "https://other.example/mcp".into();
-        assert!(store.update_imported_service(request, accept).is_err());
+        assert!(
+            store
+                .update_imported_service(request, accept)
+                .await
+                .is_err()
+        );
         let mut request = update(&accepted);
         request.actions.clear();
-        assert!(store.update_imported_service(request, accept).is_err());
+        assert!(
+            store
+                .update_imported_service(request, accept)
+                .await
+                .is_err()
+        );
         let mut request = update(&accepted);
         request.actions[0].definition.source = json!({"toolName":"different"});
-        assert!(store.update_imported_service(request, accept).is_err());
+        assert!(
+            store
+                .update_imported_service(request, accept)
+                .await
+                .is_err()
+        );
         let mut request = update(&accepted);
         request.actions[0].status = ImportedActionStatus::Retired;
         request.status = ImportedServiceStatus::Retired;
         let retired = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(retired.services[0].actions[0].version, 2);
         assert!(
             store
                 .update_imported_service(update(&retired), accept)
+                .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().unwrap(), retired);
+        assert_eq!(store.imported_catalog().await.unwrap(), retired);
         assert!(
             store
                 .create_imported_service(definition(), "admin", accept)
+                .await
                 .is_err()
         );
     }
-    #[test]
-    fn retired_sources_allow_fresh_actions_but_reserve_old_names() {
-        let (_temp, _config, store, _) = fixture();
+    #[tokio::test]
+    async fn retired_sources_allow_fresh_actions_but_reserve_old_names() {
+        let (_temp, _config, store, _) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let mut request = update(&draft);
         request.actions.push(action());
         let accepted = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         let mut duplicate = update(&accepted);
         let mut replacement = action();
         replacement.definition.action = "query_replacement".into();
         duplicate.actions.push(replacement.clone());
-        assert!(store.update_imported_service(duplicate, accept).is_err());
-        assert_eq!(store.imported_catalog().unwrap(), accepted);
+        assert!(
+            store
+                .update_imported_service(duplicate, accept)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.imported_catalog().await.unwrap(), accepted);
         let mut request = update(&accepted);
         request.actions[0].status = ImportedActionStatus::Retired;
         // New mapping first exercises transaction ordering against the SQL index.
         request.actions.insert(0, replacement);
         let replaced = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(replaced.services[0].actions.len(), 2);
@@ -2121,7 +2301,12 @@ mod tests {
             .find(|action| action.definition.action == "query")
             .unwrap()
             .status = ImportedActionStatus::Enabled;
-        assert!(store.update_imported_service(request, accept).is_err());
+        assert!(
+            store
+                .update_imported_service(request, accept)
+                .await
+                .is_err()
+        );
         let mut request = update(&replaced);
         request
             .actions
@@ -2132,6 +2317,7 @@ mod tests {
         request.actions.insert(0, third);
         let replaced_twice = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(replaced_twice.services[0].actions.len(), 3);
@@ -2146,22 +2332,24 @@ mod tests {
         // The index independently rejects two non-retired identities for a source.
         assert!(
             store
-                .connection
-                .lock()
-                .unwrap()
+                .pg_client()
+                .await
                 .execute(
                     "UPDATE imported_actions SET status='enabled' WHERE action='query'",
-                    []
+                    &[]
                 )
+                .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().unwrap(), replaced_twice);
+        assert_eq!(store.imported_catalog().await.unwrap(), replaced_twice);
     }
-    #[test]
-    fn near_limit_catalog_can_replace_many_actions_without_spending_live_capacity_on_tombstones() {
-        let (_temp, config, store, _) = fixture();
+    #[tokio::test]
+    async fn near_limit_catalog_can_replace_many_actions_without_spending_live_capacity_on_tombstones()
+     {
+        let (_temp, config, store, _) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let mut request = update(&draft);
@@ -2176,6 +2364,7 @@ mod tests {
             .collect();
         let accepted = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         let mut request = update(&accepted);
@@ -2192,6 +2381,7 @@ mod tests {
         assert!(serde_json::to_vec(&request.actions).unwrap().len() > IMPORT_MAX_MANIFEST_BYTES);
         let replaced = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(
@@ -2210,13 +2400,10 @@ mod tests {
                 .count(),
             600
         );
-        let reopened = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(reopened.imported_catalog().unwrap(), replaced);
+
+        drop(store);
+        let reopened = config.store();
+        assert_eq!(reopened.imported_catalog().await.unwrap(), replaced);
     }
 
     #[test]
@@ -2242,23 +2429,26 @@ mod tests {
         active.definition.annotations = json!({"payload":"x".repeat(200 * 1024)});
         assert!(validate_action_capacity(&vec![active; 85]).is_err());
     }
-    #[test]
-    fn complete_observation_quarantines_atomically_and_preview_acceptance_is_bound() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn complete_observation_quarantines_atomically_and_preview_acceptance_is_bound() {
+        let (_temp, _config, store, ring) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let draft = store
             .write_imported_secret_for_test(slot(&draft, "discovery-token"), &ring, |catalog, _| {
                 accept(catalog)
             })
+            .await
             .unwrap()
             .catalog;
         let mut request = update(&draft);
         request.actions.push(action());
         let accepted = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         let mut request = pending(&accepted);
@@ -2266,19 +2456,31 @@ mod tests {
         assert!(
             store
                 .write_imported_preview(request.clone(), reject)
+                .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().unwrap(), accepted);
-        assert!(store.imported_preview("observability").unwrap().is_none());
+        assert_eq!(store.imported_catalog().await.unwrap(), accepted);
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let observed = store
             .write_imported_preview(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(
             observed.services[0].actions[0].status,
             ImportedActionStatus::Quarantined
         );
-        let preview = store.imported_preview("observability").unwrap().unwrap();
+        let preview = store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(preview.catalog_revision, observed.revision);
         let mut request = update(&observed);
         request.accepted_preview = Some(ImportedPreviewAcceptance {
@@ -2288,69 +2490,104 @@ mod tests {
             accepted_metadata: None,
         });
         assert!(matches!(
-            store.update_imported_service(request.clone(), accept),
+            store.update_imported_service(request.clone(), accept).await,
             Err(ManagedStoreError::VersionConflict)
         ));
         request.accepted_preview.as_mut().unwrap().manifest_hash = preview.manifest_hash;
         request.actions[0].status = ImportedActionStatus::Enabled;
         let accepted = store
             .update_imported_service(request, accept)
+            .await
             .unwrap()
             .catalog;
         assert_eq!(
             accepted.services[0].actions[0].status,
             ImportedActionStatus::Enabled
         );
-        assert!(store.imported_preview("observability").unwrap().is_none());
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
-    #[test]
-    fn preview_expires_and_rotating_credentials_invalidates_it() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn preview_expires_and_rotating_credentials_invalidates_it() {
+        let (_temp, _config, store, ring) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let draft = store
             .write_imported_secret_for_test(slot(&draft, "discovery-token"), &ring, |catalog, _| {
                 accept(catalog)
             })
+            .await
             .unwrap()
             .catalog;
         let observed = store
             .write_imported_preview(pending(&draft), accept)
+            .await
             .unwrap()
             .catalog;
-        let mut expired = store.imported_preview("observability").unwrap().unwrap();
+        let mut expired = store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .unwrap();
         expired.expires_at = "2000-01-01T00:00:00Z".into();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE imported_previews SET preview_json=?1",
-                [serde_json::to_string(&expired).unwrap()],
+                "UPDATE imported_previews SET preview_json=$1",
+                &[&serde_json::to_string(&expired).unwrap()],
             )
+            .await
             .unwrap();
-        assert!(store.imported_preview("observability").unwrap().is_none());
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let refreshed = store
             .write_imported_preview(pending(&observed), accept)
+            .await
             .unwrap()
             .catalog;
-        assert!(store.imported_preview("observability").unwrap().is_some());
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_some()
+        );
         store
             .write_imported_secret_for_test(
                 slot(&refreshed, "sentinel-token"),
                 &ring,
                 |catalog, _| accept(catalog),
             )
+            .await
             .unwrap();
-        assert!(store.imported_preview("observability").unwrap().is_none());
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
-    #[test]
-    fn secrets_are_service_owned_encrypted_versioned_and_retained_in_key_inventory() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn secrets_are_service_owned_encrypted_versioned_and_retained_in_key_inventory() {
+        let (_temp, _config, store, ring) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         assert!(
@@ -2360,15 +2597,17 @@ mod tests {
                     &ring,
                     |catalog, _| reject(catalog)
                 )
+                .await
                 .is_err()
         );
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
         let with_secret = store
             .write_imported_secret_for_test(
                 slot(&draft, "unique-private-sentinel"),
                 &ring,
                 |catalog, _| accept(catalog),
             )
+            .await
             .unwrap()
             .catalog;
         let version = &with_secret.services[0].slot_versions[&ImportedCredentialPurpose::Execution];
@@ -2386,25 +2625,27 @@ mod tests {
                     version,
                     &ring
                 )
+                .await
                 .unwrap(),
             bearer_credential("unique-private-sentinel")
         );
         assert!(matches!(
-            store.resolve_imported_secret_for_test(
-                "observability",
-                ImportedCredentialPurpose::Execution,
-                "stale",
-                &ring
-            ),
+            store
+                .resolve_imported_secret_for_test(
+                    "observability",
+                    ImportedCredentialPurpose::Execution,
+                    "stale",
+                    &ring
+                )
+                .await,
             Err(ManagedStoreError::VersionConflict)
         ));
-        let row = secret_row(
-            &store.connection.lock().unwrap(),
-            "observability",
-            "execution",
-        )
-        .unwrap()
-        .unwrap();
+        let tx = store.test_writer().await;
+        let row = secret_row(&tx, "observability", "execution")
+            .await
+            .unwrap()
+            .unwrap();
+        tx.rollback().await.unwrap();
         assert!(
             !row.ciphertext
                 .windows("unique-private-sentinel".len())
@@ -2414,17 +2655,25 @@ mod tests {
         retire.status = ImportedServiceStatus::Retired;
         let retired = store
             .update_imported_service(retire, accept)
+            .await
             .unwrap()
             .catalog;
-        assert_eq!(store.active_credential_key_ids().unwrap(), vec!["old"]);
-        assert!(store.check_ready(None).is_err());
-        store.check_ready(Some(&ring)).unwrap();
+        assert_eq!(
+            store.active_credential_key_ids().await.unwrap(),
+            vec!["old"]
+        );
+        assert!(store.check_ready(None).await.is_err());
+        store.check_ready(Some(&ring)).await.unwrap();
         let summary = store
             .rewrap_credentials(&ring, "old", "new", "admin")
+            .await
             .unwrap();
         assert_eq!(summary.rewrapped, 1);
-        assert_eq!(store.active_credential_key_ids().unwrap(), vec!["new"]);
-        assert_eq!(store.imported_catalog().unwrap(), retired);
+        assert_eq!(
+            store.active_credential_key_ids().await.unwrap(),
+            vec!["new"]
+        );
+        assert_eq!(store.imported_catalog().await.unwrap(), retired);
         assert_eq!(
             store
                 .resolve_imported_secret_for_test(
@@ -2433,13 +2682,13 @@ mod tests {
                     version,
                     &ring
                 )
+                .await
                 .unwrap(),
             bearer_credential("unique-private-sentinel")
         );
-        assert_eq!(
-            count_table(&store.connection.lock().unwrap(), "principals").unwrap(),
-            1
-        );
+        let tx = store.test_writer().await;
+        assert_eq!(count_table(&tx, "principals").await.unwrap(), 1);
+        tx.rollback().await.unwrap();
         let delete = ImportedSecretDeleteRequest {
             service: "observability".into(),
             purpose: ImportedCredentialPurpose::Execution,
@@ -2447,88 +2696,44 @@ mod tests {
             expected_catalog_revision: retired.revision,
             actor: "admin".into(),
         };
-        store.delete_imported_secret(delete, accept).unwrap();
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
+        store.delete_imported_secret(delete, accept).await.unwrap();
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
     }
-    #[test]
-    fn ciphertext_cannot_move_between_purposes() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn ciphertext_cannot_move_between_purposes() {
+        let (_temp, _config, store, ring) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         store
             .write_imported_secret_for_test(slot(&draft, "private-token"), &ring, |catalog, _| {
                 accept(catalog)
             })
+            .await
             .unwrap();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
                 "UPDATE imported_secret_material SET purpose='discovery'",
-                [],
+                &[],
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.check_ready(Some(&ring)),
+            store.check_ready(Some(&ring)).await,
             Err(ManagedStoreError::CredentialDecryptFailed)
         ));
     }
-    #[test]
-    fn prior_schema_migrates_forward_and_preserves_existing_ledger() {
-        let (temp, _config, store, _) = fixture();
-        drop(store);
-        let config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: temp.path().join("previous.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        };
-        let old = ManagedStore::open_with_catalog(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-            ManagedStoreMigrationCatalog {
-                migrations: &MANAGED_STORE_MIGRATIONS[..9],
-            },
-        )
-        .unwrap();
-        assert!(
-            !sqlite_object_exists(
-                &old.connection.lock().unwrap(),
-                "table",
-                "imported_services"
-            )
-            .unwrap()
-        );
-        drop(old);
-        assert!(matches!(
-            ManagedStore::open(
-                &config,
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            ),
-            Err(ManagedStoreError::MigrationRequired)
-        ));
-        let migrated = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert!(migrated.migration_applied_this_open(MANAGED_STORE_SCHEMA_VERSION));
-        assert_eq!(
-            migrated.imported_catalog().unwrap(),
-            ImportedCatalog::default()
-        );
-    }
-    #[test]
-    fn administrator_demotion_is_checked_inside_mutation_transaction() {
-        let (_temp, _config, store, ring) = fixture();
+
+    #[tokio::test]
+    async fn administrator_demotion_is_checked_inside_mutation_transaction() {
+        let (_temp, _config, store, ring) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         store
@@ -2548,6 +2753,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -2560,6 +2766,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -2572,28 +2779,32 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.update_imported_service(update(&draft), accept),
+            store.update_imported_service(update(&draft), accept).await,
             Err(ManagedStoreError::RightMissing)
         ));
         assert!(matches!(
-            store.write_imported_secret_for_test(slot(&draft, "secret"), &ring, |catalog, _| {
-                accept(catalog)
-            }),
+            store
+                .write_imported_secret_for_test(slot(&draft, "secret"), &ring, |catalog, _| {
+                    accept(catalog)
+                })
+                .await,
             Err(ManagedStoreError::RightMissing)
         ));
         let mut other = definition();
         other.service = "another".into();
         assert!(matches!(
-            store.create_imported_service(other, "admin", accept),
+            store.create_imported_service(other, "admin", accept).await,
             Err(ManagedStoreError::RightMissing)
         ));
-        assert_eq!(store.imported_catalog().unwrap(), draft);
+        assert_eq!(store.imported_catalog().await.unwrap(), draft);
     }
-    #[test]
-    fn personal_discovery_rotation_invalidates_observation_and_acceptance_without_service_change() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn personal_discovery_rotation_invalidates_observation_and_acceptance_without_service_change()
+     {
+        let (_temp, _config, store, ring) = fixture().await;
         let mut definition = definition();
         definition
             .execution_bindings
@@ -2606,12 +2817,14 @@ mod tests {
         };
         let draft = store
             .create_imported_service(definition, "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let draft = store
             .write_imported_secret_for_test(slot(&draft, "service-token"), &ring, |catalog, _| {
                 accept(catalog)
             })
+            .await
             .unwrap()
             .catalog;
         let token = |secret: &str| CredentialWriteRequest {
@@ -2630,6 +2843,7 @@ mod tests {
                 token("first-token"),
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let mut request = pending(&draft);
         request.credential_versions = store
@@ -2637,21 +2851,34 @@ mod tests {
                 "observability",
                 draft.services[0].version,
             )
+            .await
             .unwrap();
         let observed = store
             .write_imported_preview(request.clone(), accept)
+            .await
             .unwrap()
             .catalog;
-        let preview = store.imported_preview("observability").unwrap().unwrap();
+        let preview = store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .unwrap();
         store
             .upsert_user_credential_for_test(
                 &ring,
                 token("rotated-token"),
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
-        assert_eq!(store.imported_catalog().unwrap(), observed);
-        assert!(store.imported_preview("observability").unwrap().is_none());
+        assert_eq!(store.imported_catalog().await.unwrap(), observed);
+        assert!(
+            store
+                .imported_preview("observability")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let mut accept_request = update(&observed);
         accept_request.accepted_preview = Some(ImportedPreviewAcceptance {
             manifest_hash: preview.manifest_hash,
@@ -2660,20 +2887,20 @@ mod tests {
             accepted_metadata: None,
         });
         assert!(matches!(
-            store.update_imported_service(accept_request, accept),
+            store.update_imported_service(accept_request, accept).await,
             Err(ManagedStoreError::VersionConflict)
         ));
         request.expected_version = observed.services[0].version;
         request.expected_catalog_revision = observed.revision;
         assert!(matches!(
-            store.write_imported_preview(request, accept),
+            store.write_imported_preview(request, accept).await,
             Err(ManagedStoreError::VersionConflict)
         ));
     }
-    #[test]
-    fn import_identity_cannot_reuse_retained_service_credentials_or_authority() {
+    #[tokio::test]
+    async fn import_identity_cannot_reuse_retained_service_credentials_or_authority() {
         for leftover in ["credential", "right", "grant", "manager", "limit"] {
-            let (_temp, _config, store, ring) = fixture();
+            let (_temp, _config, store, ring) = fixture().await;
             if leftover == "credential" {
                 store
                     .upsert_user_credential_for_test(
@@ -2690,6 +2917,7 @@ mod tests {
                         },
                         crate::CredentialManagementPurpose::Administrative,
                     )
+                    .await
                     .unwrap();
             } else {
                 let sql = match leftover {
@@ -2707,23 +2935,25 @@ mod tests {
                     }
                     _ => unreachable!(),
                 };
-                store.connection.lock().unwrap().execute(sql, []).unwrap();
+                store.pg_client().await.execute(sql, &[]).await.unwrap();
             }
-            let rejected = store.create_imported_service(definition(), "admin", accept);
+            let rejected = store
+                .create_imported_service(definition(), "admin", accept)
+                .await;
             assert!(
                 matches!(rejected, Err(ManagedStoreError::InputInvalid(ref reason)) if reason.contains("identity already in use")),
                 "{leftover}: {rejected:?}"
             );
             assert_eq!(
-                store.imported_catalog().unwrap(),
+                store.imported_catalog().await.unwrap(),
                 ImportedCatalog::default()
             );
         }
     }
 
-    #[test]
-    fn personal_discovery_requires_its_owner_for_selection_observation_and_acceptance() {
-        let (_temp, _config, store, ring) = fixture();
+    #[tokio::test]
+    async fn personal_discovery_requires_its_owner_for_selection_observation_and_acceptance() {
+        let (_temp, _config, store, ring) = fixture().await;
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -2741,6 +2971,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         store
             .patch_principal_access(
@@ -2753,6 +2984,7 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         let mut personal = definition();
         personal
@@ -2765,7 +2997,9 @@ mod tests {
             principal: "second-admin".into(),
         };
         assert!(matches!(
-            store.create_imported_service(personal.clone(), "admin", accept),
+            store
+                .create_imported_service(personal.clone(), "admin", accept)
+                .await,
             Err(ManagedStoreError::RightMissing)
         ));
         personal.discovery = ImportedDiscoveryCredential::PerUser {
@@ -2773,12 +3007,14 @@ mod tests {
         };
         let draft = store
             .create_imported_service(personal, "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let draft = store
             .write_imported_secret_for_test(slot(&draft, "service-token"), &ring, |catalog, _| {
                 accept(catalog)
             })
+            .await
             .unwrap()
             .catalog;
         store
@@ -2796,13 +3032,14 @@ mod tests {
                 },
                 crate::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let mut changed = update(&draft);
         changed.definition.discovery = ImportedDiscoveryCredential::PerUser {
             principal: "second-admin".into(),
         };
         assert!(matches!(
-            store.update_imported_service(changed, accept),
+            store.update_imported_service(changed, accept).await,
             Err(ManagedStoreError::RightMissing)
         ));
         let mut observation = pending(&draft);
@@ -2811,19 +3048,27 @@ mod tests {
                 "observability",
                 draft.services[0].version,
             )
+            .await
             .unwrap();
         observation.actor = "second-admin".into();
         assert!(matches!(
-            store.write_imported_preview(observation.clone(), accept),
+            store
+                .write_imported_preview(observation.clone(), accept)
+                .await,
             Err(ManagedStoreError::RightMissing)
         ));
-        assert_eq!(store.imported_catalog().unwrap(), draft);
+        assert_eq!(store.imported_catalog().await.unwrap(), draft);
         observation.actor = "admin".into();
         let observed = store
             .write_imported_preview(observation, accept)
+            .await
             .unwrap()
             .catalog;
-        let preview = store.imported_preview("observability").unwrap().unwrap();
+        let preview = store
+            .imported_preview("observability")
+            .await
+            .unwrap()
+            .unwrap();
         let mut acceptance = update(&observed);
         acceptance.actor = "second-admin".into();
         acceptance.accepted_preview = Some(ImportedPreviewAcceptance {
@@ -2833,45 +3078,52 @@ mod tests {
             accepted_metadata: None,
         });
         assert!(matches!(
-            store.update_imported_service(acceptance, accept),
+            store.update_imported_service(acceptance, accept).await,
             Err(ManagedStoreError::RightMissing)
         ));
         // Cleanup by another base administrator uses no personal token.
         let mut disable = update(&observed);
         disable.actor = "second-admin".into();
-        store.update_imported_service(disable, accept).unwrap();
+        store
+            .update_imported_service(disable, accept)
+            .await
+            .unwrap();
     }
 
-    #[test]
-    fn reserved_broker_namespace_is_rejected_even_in_persisted_imports() {
-        let (_temp, _config, store, _) = fixture();
+    #[tokio::test]
+    async fn reserved_broker_namespace_is_rejected_even_in_persisted_imports() {
+        let (_temp, _config, store, _) = fixture().await;
         let mut reserved = definition();
         reserved.service = "broker".into();
         assert!(
             store
                 .create_imported_service(reserved.clone(), "admin", accept)
+                .await
                 .is_err()
         );
         store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE imported_services SET service='broker', definition_json=?1",
-                [serde_json::to_string(&reserved).unwrap()],
+                "UPDATE imported_services SET service='broker', definition_json=$1",
+                &[&serde_json::to_string(&reserved).unwrap()],
             )
+            .await
             .unwrap();
-        assert!(store.imported_catalog().is_err());
+        assert!(store.imported_catalog().await.is_err());
     }
 
-    #[test]
-    fn retained_semantically_invalid_records_remain_readable_and_can_be_disabled_or_retired() {
-        let (_temp, config, store, _) = fixture();
+    #[tokio::test]
+    async fn retained_semantically_invalid_records_remain_readable_and_can_be_disabled_or_retired()
+    {
+        let (_temp, config, store, _) = fixture().await;
         let draft = store
             .create_imported_service(definition(), "admin", accept)
+            .await
             .unwrap()
             .catalog;
         let mut enabled = update(&draft);
@@ -2879,6 +3131,7 @@ mod tests {
         enabled.status = ImportedServiceStatus::Enabled;
         let enabled = store
             .update_imported_service(enabled, accept)
+            .await
             .unwrap()
             .catalog;
         let mut unsupported = enabled.services[0].definition.clone();
@@ -2888,64 +3141,63 @@ mod tests {
         let mut unsupported_action = action().definition;
         unsupported_action.input_schema = json!({"type":"object","properties":{"x":{"$ref":"https://unsupported.invalid/schema"}}});
         {
-            let conn = store.connection.lock().unwrap();
+            let conn = store.pg_client().await;
             conn.execute(
-                "UPDATE imported_services SET definition_json=?1",
-                [serde_json::to_string(&unsupported).unwrap()],
+                "UPDATE imported_services SET definition_json=$1",
+                &[&serde_json::to_string(&unsupported).unwrap()],
             )
+            .await
             .unwrap();
             conn.execute(
-                "UPDATE imported_actions SET definition_json=?1",
-                [serde_json::to_string(&unsupported_action).unwrap()],
+                "UPDATE imported_actions SET definition_json=$1",
+                &[&serde_json::to_string(&unsupported_action).unwrap()],
             )
+            .await
             .unwrap();
         }
         drop(store);
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
-        let retained = store.imported_catalog().unwrap();
+        let store = config.store();
+        let retained = store.imported_catalog().await.unwrap();
         let disabled = store
             .update_imported_service(update(&retained), accept)
+            .await
             .unwrap()
             .catalog;
         let mut enable = update(&disabled);
         enable.status = ImportedServiceStatus::Enabled;
         assert!(matches!(
-            store.update_imported_service(enable, accept),
+            store.update_imported_service(enable, accept).await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         let mut disable_action = update(&disabled);
         disable_action.actions[0].status = ImportedActionStatus::Disabled;
         let disabled = store
             .update_imported_service(disable_action, accept)
+            .await
             .unwrap()
             .catalog;
         let mut enable_action = update(&disabled);
         enable_action.actions[0].status = ImportedActionStatus::Enabled;
         assert!(matches!(
-            store.update_imported_service(enable_action, accept),
+            store.update_imported_service(enable_action, accept).await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         let mut retire = update(&disabled);
         retire.status = ImportedServiceStatus::Retired;
-        store.update_imported_service(retire, accept).unwrap();
+        store.update_imported_service(retire, accept).await.unwrap();
         let mut wrong_identity = unsupported;
         wrong_identity.service = "different".into();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE imported_services SET definition_json=?1",
-                [serde_json::to_string(&wrong_identity).unwrap()],
+                "UPDATE imported_services SET definition_json=$1",
+                &[&serde_json::to_string(&wrong_identity).unwrap()],
             )
+            .await
             .unwrap();
         assert!(
-            store.imported_catalog().is_err(),
+            store.imported_catalog().await.is_err(),
             "stored identity mismatch remains structural corruption"
         );
     }

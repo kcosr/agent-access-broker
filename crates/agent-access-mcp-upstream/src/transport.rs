@@ -12,6 +12,7 @@ use crate::{
     schema::encode_header,
 };
 use agent_access_core::imports::HOST_IMPLEMENTATION;
+use agent_access_core::postgresql::ownership::Permit;
 use agent_access_provider::{
     CredentialPlacement, DelegatedAccessError, DelegatedCredential, InvocationScope, ProviderError,
     ProviderFinalizationContext, ReasonCode, UpstreamAuthorization, UpstreamCall, UpstreamClient,
@@ -95,6 +96,7 @@ struct OperationContext {
     deadline: Instant,
     finalization: Option<ProviderFinalizationContext>,
     scope: InvocationScope,
+    permit: Option<Permit>,
 }
 
 impl Operation {
@@ -123,6 +125,7 @@ impl Operation {
                 deadline,
                 finalization,
                 scope: InvocationScope::current(),
+                permit: Permit::current(),
             }),
             state,
         }
@@ -264,7 +267,7 @@ impl Operation {
                 biased;
                 _ = self.context.parent.cancelled() => {},
                 _ = tokio::time::sleep_until(deadline) => {},
-                _ = self.context.scope.clone().run(cleanup) => {},
+                _ = self.context.run(cleanup) => {},
             }
         };
         tokio::pin!(completion);
@@ -295,6 +298,16 @@ impl Drop for Operation {
 }
 
 impl OperationContext {
+    // rmcp can drive this transport on its own tasks. A send or cleanup
+    // must retain the original admission even across a same-term reload.
+    async fn run<F: Future>(&self, future: F) -> F::Output {
+        let scoped = self.scope.clone().run(future);
+        match &self.permit {
+            Some(permit) => permit.scope(scoped).await,
+            None => scoped.await,
+        }
+    }
+
     fn mark_locally_interrupted(&self) {
         let mut state = self.state.lock().expect("wire state");
         if !state.closed && !state.cleanup {
@@ -415,15 +428,20 @@ impl OperationContext {
                 if method == "tools/call"
                     && matches!(
                         error,
-                        UpstreamError::NotAllowed | UpstreamError::NotSent { .. }
+                        UpstreamError::NotAllowed
+                            | UpstreamError::NotSent { .. }
+                            | UpstreamError::Authorization(_)
                     )
                 {
                     self.state.lock().expect("wire state").call_dispatched = false;
                 }
-                ProviderError::error(
-                    error.reason_code(),
-                    "imported MCP request could not complete",
-                )
+                match error {
+                    UpstreamError::Authorization(failure) => *failure,
+                    error => ProviderError::error(
+                        error.reason_code(),
+                        "imported MCP request could not complete",
+                    ),
+                }
             })?;
         let status = response.status().as_u16();
         {
@@ -630,7 +648,7 @@ impl Transport<RoleClient> for HostTransport {
                     context.mark_locally_interrupted();
                     Err(cancelled())
                 },
-                result = tokio::time::timeout_at(context.deadline, context.scope.clone().run(operation)) => {
+                result = tokio::time::timeout_at(context.deadline, context.run(operation)) => {
                     result.unwrap_or_else(|_| {
                         context.mark_locally_interrupted();
                         Err(ProviderError::error(ReasonCode::UpstreamTimeout, "imported MCP request exceeded its deadline"))

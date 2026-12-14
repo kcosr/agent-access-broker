@@ -173,11 +173,11 @@ pub(super) fn validate_principal_access(
         ))
     }
 }
-pub(super) fn require_self_service(
-    conn: &Connection,
+pub(super) async fn require_self_service(
+    conn: &Session,
     principal_id: &str,
 ) -> Result<(), ManagedStoreError> {
-    let principal = principal_by_id_without_groups(conn, principal_id)?;
+    let principal = principal_by_id_without_groups(conn, principal_id).await?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
@@ -186,27 +186,27 @@ pub(super) fn require_self_service(
     }
     Ok(())
 }
-pub(super) fn management_authority_conn(
+pub(super) async fn management_authority_conn(
     directory_on: bool,
-    conn: &Connection,
+    conn: &Session,
     principal_id: &str,
 ) -> Result<ManagedManagementAuthority, ManagedStoreError> {
-    let principal = principal_by_id(directory_on, conn, principal_id)?;
+    let principal = principal_by_id(directory_on, conn, principal_id).await?;
     if principal.status != "active" {
         return Err(ManagedStoreError::PrincipalDisabled);
     }
     let authorities = if principal.role == PrincipalRole::ServicePolicyManager {
-        let mut statement = conn.prepare("SELECT service, assignment_id FROM service_policy_management_assignments WHERE principal_id=?1 ORDER BY service, assignment_id").map_err(sql_unavailable)?;
+        let statement = "SELECT service, assignment_id FROM service_policy_management_assignments WHERE principal_id=$1 ORDER BY service, assignment_id";
         collect_rows(
-            statement
-                .query_map([principal_id], |row| {
-                    Ok(EffectiveServicePolicyManagementAuthority {
-                        service: row.get(0)?,
-                        assignment_id: row.get(1)?,
-                        principal_id: principal_id.into(),
-                    })
+            conn.fetch(statement, bind![principal_id], |row| {
+                Ok(EffectiveServicePolicyManagementAuthority {
+                    service: row.get(0)?,
+                    assignment_id: row.get(1)?,
+                    principal_id: principal_id.into(),
                 })
-                .map_err(sql_unavailable)?,
+            })
+            .await
+            .map_err(sql_unavailable)?,
         )?
     } else {
         Vec::new()
@@ -234,55 +234,58 @@ pub(super) fn management_authority_conn(
 }
 
 impl ManagedStore {
-    pub fn management_authority(
+    pub async fn management_authority(
         &self,
         principal_id: &str,
     ) -> Result<ManagedManagementAuthority, ManagedStoreError> {
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let authority = management_authority_conn(self.microsoft_directory, &tx, principal_id)?;
-        tx.commit().map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Snapshot).await?;
+        let authority =
+            management_authority_conn(self.microsoft_directory, &tx, principal_id).await?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(authority)
     }
-    pub fn effective_service_policy_management_services(
+    pub async fn effective_service_policy_management_services(
         &self,
         principal_id: &str,
     ) -> Result<Vec<String>, ManagedStoreError> {
         Ok(self
-            .management_authority(principal_id)?
+            .management_authority(principal_id)
+            .await?
             .authorities
             .into_iter()
             .map(|authority| authority.service)
             .collect())
     }
-    pub fn effective_service_policy_management_authorities(
+    pub async fn effective_service_policy_management_authorities(
         &self,
         principal_id: &str,
     ) -> Result<Vec<EffectiveServicePolicyManagementAuthority>, ManagedStoreError> {
-        Ok(self.management_authority(principal_id)?.authorities)
+        Ok(self.management_authority(principal_id).await?.authorities)
     }
-    pub fn patch_principal_access(
+    pub async fn patch_principal_access(
         &self,
         request: PrincipalAccessPatchRequest,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<PrincipalAccessChange, ManagedStoreError> {
         self.patch_principal_access_inner(request, None, false, registry)
+            .await
     }
 
     /// Changes an account's access settings in one transaction, replacing
     /// its access key type setting when one is given. A setting equal to the
     /// stored one writes nothing.
-    pub fn patch_principal_access_with_access_key_types(
+    pub async fn patch_principal_access_with_access_key_types(
         &self,
         request: PrincipalAccessPatchRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, PrincipalAccessKeyTypes>>,
         registry: &ConfiguredExecutionContexts,
     ) -> Result<PrincipalAccessChange, ManagedStoreError> {
         self.patch_principal_access_inner(request, access_key_types, true, registry)
+            .await
     }
 
-    fn patch_principal_access_inner(
+    async fn patch_principal_access_inner(
         &self,
         request: PrincipalAccessPatchRequest,
         access_key_types: Option<AccessKeyTypesWrite<'_, PrincipalAccessKeyTypes>>,
@@ -307,11 +310,9 @@ impl ManagedStore {
         if let Some(write) = &access_key_types {
             write.setting.validate(write.configured)?;
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let principal = principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let principal =
+            principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
         let role = request.role.unwrap_or(principal.role);
         let self_service_enabled = request
             .self_service_enabled
@@ -322,8 +323,8 @@ impl ManagedStore {
             .unwrap_or_else(|| principal.agent_token_issuance.clone());
         let role_changed = role != principal.role;
         if role_changed
-            && principal_is_active_admin(&tx, &request.principal_id)?
-            && active_admin_principal_count(&tx)? <= 1
+            && principal_is_active_admin(&tx, &request.principal_id).await?
+            && active_admin_principal_count(&tx).await? <= 1
         {
             return Err(input_invalid("last active admin cannot lose admin role"));
         }
@@ -331,30 +332,31 @@ impl ManagedStore {
         let mut revoked_admin_token_ids = Vec::new();
         let now = normalized_now_string();
         if role_changed {
-            let mut statement = tx.prepare("SELECT service FROM service_policy_management_assignments WHERE principal_id=?1 ORDER BY service").map_err(sql_unavailable)?;
+            let statement = "SELECT service FROM service_policy_management_assignments WHERE principal_id=$1 ORDER BY service";
             removed_services = collect_rows(
-                statement
-                    .query_map([&request.principal_id], |row| row.get(0))
+                tx.fetch(statement, bind![&request.principal_id], |row| row.get(0))
+                    .await
                     .map_err(sql_unavailable)?,
             )?;
             tx.execute(
-                "DELETE FROM service_policy_management_assignments WHERE principal_id=?1",
-                [&request.principal_id],
+                "DELETE FROM service_policy_management_assignments WHERE principal_id=$1",
+                bind![&request.principal_id],
             )
+            .await
             .map_err(sql_unavailable)?;
-            let mut statement = tx.prepare("SELECT token_id FROM broker_tokens WHERE principal_id=?1 AND token_class='admin' AND revoked_at IS NULL ORDER BY token_id").map_err(sql_unavailable)?;
+            let statement = "SELECT token_id FROM broker_tokens WHERE principal_id=$1 AND token_class='admin' AND revoked_at IS NULL ORDER BY token_id";
             revoked_admin_token_ids = collect_rows(
-                statement
-                    .query_map([&request.principal_id], |row| row.get(0))
+                tx.fetch(statement, bind![&request.principal_id], |row| row.get(0))
+                    .await
                     .map_err(sql_unavailable)?,
             )?;
-            tx.execute("UPDATE broker_tokens SET revoked_at=?2, revoked_by=?3 WHERE principal_id=?1 AND token_class='admin' AND revoked_at IS NULL", params![request.principal_id,now,request.actor]).map_err(sql_unavailable)?;
+            tx.execute("UPDATE broker_tokens SET revoked_at=$2, revoked_by=$3 WHERE principal_id=$1 AND token_class='admin' AND revoked_at IS NULL", bind![request.principal_id,now,request.actor]).await.map_err(sql_unavailable)?;
         }
         if role_changed
             || self_service_enabled != principal.self_service_enabled
             || agent_token_issuance != principal.agent_token_issuance
         {
-            tx.execute("UPDATE principals SET role=?2,self_service_enabled=?3,agent_token_issuance=?4,updated_at=?5 WHERE principal_id=?1",params![request.principal_id,role.as_str(),self_service_enabled,agent_token_issuance.mode.as_str(),now]).map_err(sql_unavailable)?;
+            tx.execute("UPDATE principals SET role=$2,self_service_enabled=$3,agent_token_issuance=$4,updated_at=$5 WHERE principal_id=$1",bind![request.principal_id,role.as_str(),self_service_enabled,agent_token_issuance.mode.as_str(),now]).await.map_err(sql_unavailable)?;
         }
         if agent_token_issuance != principal.agent_token_issuance {
             agent_token_issuance::replace_contexts(
@@ -362,26 +364,30 @@ impl ManagedStore {
                 true,
                 &request.principal_id,
                 &agent_token_issuance.allowed_execution_contexts,
-            )?;
+            )
+            .await?;
         }
         let access_key_types = access_key_types::write_principal_setting(
             &tx,
             &request.principal_id,
             access_key_types,
             report_access_key_types,
-        )?;
+        )
+        .await?;
         if access_key_types
             .as_ref()
             .is_some_and(|change| change.previous != change.current)
         {
             tx.execute(
-                "UPDATE principals SET updated_at = ?2 WHERE principal_id = ?1",
-                params![request.principal_id, now],
+                "UPDATE principals SET updated_at = $2 WHERE principal_id = $1",
+                bind![request.principal_id, now],
             )
+            .await
             .map_err(sql_unavailable)?;
         }
         let result = PrincipalAccessChange {
-            principal: principal_by_id(self.microsoft_directory, &tx, &request.principal_id)?,
+            principal: principal_by_id(self.microsoft_directory, &tx, &request.principal_id)
+                .await?,
             previous_role: principal.role,
             previous_self_service_enabled: principal.self_service_enabled,
             previous_agent_token_issuance: principal.agent_token_issuance,
@@ -389,101 +395,80 @@ impl ManagedStore {
             removed_services,
             revoked_admin_token_ids,
         };
-        tx.commit().map_err(sql_unavailable)?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(result)
     }
-    pub fn put_service_policy_management_assignment(
+    pub async fn put_service_policy_management_assignment(
         &self,
         request: ServicePolicyManagementAssignmentPutRequest,
     ) -> Result<ServicePolicyManagementAssignmentRecord, ManagedStoreError> {
         validate_policy_grant_service_field(&request.service)?;
         validate_principal_id(&request.principal_id)?;
         validate_actor(&request.created_by)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
         let authority =
-            management_authority_conn(self.microsoft_directory, &tx, &request.principal_id)?;
+            management_authority_conn(self.microsoft_directory, &tx, &request.principal_id).await?;
         if authority.principal.role != PrincipalRole::ServicePolicyManager {
             return Err(input_invalid(
                 "service policy scope requires the service_policy_manager role",
             ));
         }
-        tx.execute("INSERT OR IGNORE INTO service_policy_management_assignments (assignment_id,service,principal_id,created_at,created_by) VALUES (?1,?2,?3,?4,?5)",params![Uuid::new_v4().to_string(),request.service,request.principal_id,normalized_now_string(),request.created_by]).map_err(sql_unavailable)?;
-        let assignment = service_policy_management_assignments(&tx, Some(&request.service))?
+        tx.execute("INSERT INTO service_policy_management_assignments (assignment_id,service,principal_id,created_at,created_by) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",bind![Uuid::new_v4().to_string(),request.service,request.principal_id,normalized_now_string(),request.created_by]).await.map_err(sql_unavailable)?;
+        let assignment = service_policy_management_assignments(&tx, Some(&request.service))
+            .await?
             .into_iter()
             .find(|assignment| assignment.principal_id == request.principal_id)
             .ok_or(ManagedStoreError::PrincipalNotFound)?;
-        tx.commit().map_err(sql_unavailable)?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(assignment)
     }
-    pub fn delete_service_policy_management_assignment(
+    pub async fn delete_service_policy_management_assignment(
         &self,
         service: &str,
         principal_id: &str,
     ) -> Result<bool, ManagedStoreError> {
         validate_policy_grant_service_field(service)?;
         validate_principal_id(principal_id)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let changed = tx.execute("DELETE FROM service_policy_management_assignments WHERE service=?1 AND principal_id=?2",params![service,principal_id]).map_err(sql_unavailable)?;
-        tx.commit().map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        let changed = tx.execute("DELETE FROM service_policy_management_assignments WHERE service=$1 AND principal_id=$2",bind![service,principal_id]).await.map_err(sql_unavailable)?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(changed != 0)
     }
-    pub fn service_policy_management_assignments(
+    pub async fn service_policy_management_assignments(
         &self,
         service: Option<&str>,
     ) -> Result<Vec<ServicePolicyManagementAssignmentRecord>, ManagedStoreError> {
-        if let Some(service) = service {
-            validate_policy_grant_service_field(service)?;
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+            if let Some(service) = service {
+                validate_policy_grant_service_field(service)?;
+            }
+            service_policy_management_assignments(&conn, service).await
         }
-        service_policy_management_assignments(&self.connection.lock().unwrap(), service)
+        .await;
+        conn.finish(result).await
     }
 }
-fn service_policy_management_assignments(
-    conn: &Connection,
+async fn service_policy_management_assignments(
+    conn: &Session,
     service: Option<&str>,
 ) -> Result<Vec<ServicePolicyManagementAssignmentRecord>, ManagedStoreError> {
-    let mut statement = conn.prepare("SELECT a.assignment_id,a.service,a.principal_id,p.display_name,p.status,a.created_at,a.created_by FROM service_policy_management_assignments a JOIN principals p ON p.principal_id=a.principal_id WHERE (?1 IS NULL OR a.service=?1) ORDER BY a.service,a.principal_id").map_err(sql_unavailable)?;
+    let statement = "SELECT a.assignment_id,a.service,a.principal_id,p.display_name,p.status,a.created_at,a.created_by FROM service_policy_management_assignments a JOIN principals p ON p.principal_id=a.principal_id WHERE ($1::text IS NULL OR a.service=$1) ORDER BY a.service,a.principal_id";
     collect_rows(
-        statement
-            .query_map([service], |row| {
-                Ok(ServicePolicyManagementAssignmentRecord {
-                    assignment_id: row.get(0)?,
-                    service: row.get(1)?,
-                    principal_id: row.get(2)?,
-                    display_name: row.get(3)?,
-                    principal_status: row.get(4)?,
-                    created_at: row.get(5)?,
-                    created_by: row.get(6)?,
-                })
+        conn.fetch(statement, bind![service], |row| {
+            Ok(ServicePolicyManagementAssignmentRecord {
+                assignment_id: row.get(0)?,
+                service: row.get(1)?,
+                principal_id: row.get(2)?,
+                display_name: row.get(3)?,
+                principal_status: row.get(4)?,
+                created_at: row.get(5)?,
+                created_by: row.get(6)?,
             })
-            .map_err(sql_unavailable)?,
+        })
+        .await
+        .map_err(sql_unavailable)?,
     )
-}
-
-pub(super) fn validate_structure(conn: &Connection) -> Result<(), ManagedStoreError> {
-    let expected = expected_schema_connection(true, true)?;
-    for sql in [
-        OAUTH_SQL,
-        REGISTERED_RESOURCE_TYPES_SQL,
-        RESOURCE_ATTRIBUTES_SQL,
-        LOCAL_PASSWORD_FAILURES_SQL,
-        PRINCIPAL_SERVICE_LIMITS_SQL,
-        IMPORTED_SERVICES_SQL,
-        include_str!("oauth_discovery_revision.sql"),
-        include_str!("principal_access.sql"),
-    ] {
-        expected.execute_batch(sql).map_err(sql_unavailable)?;
-    }
-    compare_schema(conn, &expected)?;
-    run_foreign_key_check(conn)?;
-    run_quick_check(conn)?;
-    check_secret_material_ready(conn, None)?;
-    check_policy_revision_ready(conn)
 }
 
 /// The operation's authorization purpose is independent of its target owner.
@@ -502,15 +487,19 @@ pub enum CredentialManagementPurpose {
     Administrative,
 }
 impl CredentialManagementPurpose {
-    pub(super) fn check_active_owner(
+    pub(super) async fn check_active_owner(
         self,
-        conn: &Connection,
+        conn: &Session,
         principal_id: &str,
     ) -> Result<(), ManagedStoreError> {
         if self == Self::Personal {
-            return require_self_service(conn, principal_id);
+            return require_self_service(conn, principal_id).await;
         }
-        if principal_by_id_without_groups(conn, principal_id)?.status != "active" {
+        if principal_by_id_without_groups(conn, principal_id)
+            .await?
+            .status
+            != "active"
+        {
             return Err(ManagedStoreError::PrincipalDisabled);
         }
         Ok(())

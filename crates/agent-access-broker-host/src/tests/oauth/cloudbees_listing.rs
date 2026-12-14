@@ -30,6 +30,7 @@ async fn cloudbees_job_listing_honors_token_resource_and_action_ceilings() {
                 attributes: Default::default(),
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
         fixture
             .runtime
@@ -49,18 +50,19 @@ async fn cloudbees_job_listing_honors_token_resource_and_action_ceilings() {
                 description: None,
                 created_by: "admin".into(),
             })
+            .await
             .unwrap();
     }
     Mock::given(method("GET")).and(path("/ci/api/json")).and(header_is("authorization","Basic Y2ktc2VydmljZTpjaS1zZXJ2aWNlLXRva2Vu"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"jobs":[{"name":"A","fullName":"A","displayName":"Allowed A"},{"name":"B","fullName":"B","displayName":"Restricted B"}]}))).mount(&server).await;
-    let issue = |name: &str, actions: Vec<&str>| {
+    let issue = async |name: &str, actions: Vec<&str>| {
         fixture.runtime.managed_store().unwrap().issue_broker_token(fixture.runtime.broker_token_hasher().unwrap(),BrokerTokenIssueRequest {
         principal_id:"alice".into(),name:name.into(),token_class:BrokerTokenClass::AgentInvoke,
         scopes:json!({"readOnly": false, "allowedExecutionContexts":["default"],"allowedServices":["cloudbees_ci"],"serviceRestrictions":{"cloudbees_ci":{"actions":actions,"resources":{"resourceIds":["ci-A"]}}}}),expires_at:None,created_by:"test".into(),
-    }).unwrap().token
+    }).await.unwrap().token
     };
-    let narrow = issue("one job", vec!["job.list"]);
-    let view_only = issue("view only", vec!["job.view"]);
+    let narrow = issue("one job", vec!["job.list"]).await;
+    let view_only = issue("view only", vec!["job.view"]).await;
     for (token, count) in [(&fixture.agent_token, 2), (&narrow, 1)] {
         let response = authed_json_request(
             fixture.app.clone(),

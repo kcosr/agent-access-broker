@@ -1,6 +1,25 @@
 -- Relationships that a single FK or CHECK cannot describe. Revoked and
 -- historical grant links are intentionally retained after a grant is gone.
-SELECT NOT EXISTS (
+-- The last allocated identity can be higher than all surviving rows after
+-- pruning or rollback. Read both sequences without consuming either.
+WITH flow AS (
+    SELECT last_value - (NOT is_called)::int AS high
+    FROM main.oidc_authorization_flows_flow_sequence_seq
+), request AS (
+    SELECT last_value - (NOT is_called)::int AS high
+    FROM main.application_authorization_requests_request_sequence_seq
+)
+SELECT (SELECT high < 9223372036854775807 FROM flow)
+   AND (SELECT high < 9223372036854775807 FROM request)
+   AND NOT EXISTS (
+    SELECT FROM main.oidc_authorization_flows
+    WHERE flow_sequence < 1 OR flow_sequence > (SELECT high FROM flow)
+) AND NOT EXISTS (
+    SELECT FROM main.oidc_subject_flow_watermarks WHERE last_flow_sequence > (SELECT high FROM flow)
+) AND NOT EXISTS (
+    SELECT FROM main.application_authorization_requests
+    WHERE request_sequence < 1 OR request_sequence > (SELECT high FROM request)
+) AND NOT EXISTS (
     SELECT FROM main.principals p
     LEFT JOIN main.principal_identity_access a USING (principal_id)
     LEFT JOIN main.principal_identity_tokens t USING (principal_id)
@@ -18,6 +37,12 @@ SELECT NOT EXISTS (
     SELECT FROM main.access_keys t WHERE t.origin <> 'application' AND NOT EXISTS (
         SELECT FROM main.access_key_type_links e WHERE e.key_id = t.key_id
     )
+) AND NOT EXISTS (
+    SELECT FROM main.access_keys k JOIN main.principals p USING (principal_id)
+    WHERE p.kind <> 'user' AND (p.kind <> 'service_account' OR k.origin <> 'administrator')
+) AND NOT EXISTS (
+    SELECT FROM main.account_usernames a JOIN main.principals p ON a.account_username = p.principal_id
+    WHERE p.kind = 'service_account' AND p.principal_id <> a.principal_id
 ) AND NOT EXISTS (
     SELECT FROM main.account_usernames a JOIN main.principals p USING (principal_id)
     WHERE p.kind <> a.holder_kind

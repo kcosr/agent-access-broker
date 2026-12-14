@@ -4,7 +4,9 @@ use crate::BrokerBuildStatus;
 use crate::composition::BrokerComposition;
 use crate::identity::AssemblyIdentity;
 use crate::listener_tls::ListenerTlsFiles;
-use crate::reload::{start_reloadable_state, validate_shutdown_timeout};
+#[cfg(test)]
+use crate::reload::start_reloadable_state;
+use crate::reload::{Prepared, validate_shutdown_timeout};
 use crate::router::{build_gateway_router, public_router};
 use crate::state::ReloadableState;
 use agent_access_core::{AuditRuntimeRegistry, BrokerConfig, BrokerRuntime, RuntimeError};
@@ -23,12 +25,17 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
+mod managed;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use managed::initialize_test_service;
+
 pub(crate) const DEFAULT_LOG_FILTER: &str = "agent_access_broker=info,agent_access_broker_host=info,agent_access_core=info,agent_access_provider=info,axum=warn,tower=warn";
 
 /// Settings of one `serve` run.
 #[derive(Debug, Clone)]
 pub(crate) struct ServeOptions {
     pub(crate) config_path: PathBuf,
+    pub(crate) release_approval: Option<PathBuf>,
     pub(crate) listen: SocketAddr,
     pub(crate) gateway_listen: Option<SocketAddr>,
     pub(crate) local_socket: Option<PathBuf>,
@@ -152,6 +159,8 @@ impl ServeControl {
 /// none, and outside test-support builds the type is empty.
 #[derive(Default)]
 pub(crate) struct StartupHooks {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) managed_fixture: Option<agent_access_core::postgresql::test_support::ManagedFixture>,
     /// Loopback listeners bound before startup, so the test knows their
     /// addresses before it writes the configuration.
     #[cfg(any(test, feature = "test-support"))]
@@ -181,10 +190,12 @@ pub(crate) struct StartupHooks {
 
 impl StartupHooks {
     /// Builds the startup generation's runtime.
-    pub(crate) fn startup_runtime(
+    pub(crate) async fn startup_runtime(
         &self,
         config: BrokerConfig,
         audit_registry: Arc<AuditRuntimeRegistry>,
+        store: Option<agent_access_core::ManagedStore>,
+        inputs: &agent_access_core::postgresql::deployment::RuntimeInputs,
     ) -> Result<BrokerRuntime, RuntimeError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(fixtures) = &self.provider_fixtures {
@@ -192,9 +203,12 @@ impl StartupHooks {
                 config,
                 audit_registry,
                 fixtures.clone(),
-            );
+                store,
+                inputs,
+            )
+            .await;
         }
-        BrokerRuntime::new_with_audit_registry(config, audit_registry)
+        BrokerRuntime::new_with_audit_registry(config, audit_registry, store, inputs).await
     }
 
     /// Builds the startup generation's snapshot.
@@ -260,7 +274,7 @@ pub(crate) struct Listening {
 }
 
 /// How a completed shutdown drained.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DrainReport {
     /// Pending-admission owners or retained identity reads still running.
     pub(crate) unfinished_admissions: usize,
@@ -279,6 +293,17 @@ pub(crate) struct DrainReport {
     pub(crate) forced: bool,
     /// Why the audit store failed to drain, if it did.
     pub(crate) audit_error: Option<String>,
+}
+
+impl DrainReport {
+    pub(crate) fn is_clean(&self) -> bool {
+        !self.forced
+            && self.audit_error.is_none()
+            && self.unfinished_admissions == 0
+            && self.unfinished_operations == 0
+            && self.unfinished_command_processes == 0
+            && self.unfinished_application_owners == 0
+    }
 }
 
 /// Serves until a shutdown request, a listener failure, or a startup error,
@@ -380,36 +405,67 @@ async fn run_service(
     #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_mut))]
     mut startup: StartupHooks,
 ) -> Result<DrainReport> {
-    let ServeOptions {
-        config_path,
-        listen,
-        gateway_listen,
-        local_socket,
-        listener_tls_files,
-        body_hard_cap,
-        reload_timeout,
-        shutdown_timeout,
-    } = options;
-    validate_shutdown_timeout(shutdown_timeout)?;
-    if listener_tls_files.gateway.is_some() && gateway_listen.is_none() {
+    validate_shutdown_timeout(options.shutdown_timeout)?;
+    if options.listener_tls_files.gateway.is_some() && options.gateway_listen.is_none() {
         anyhow::bail!("gateway TLS requires --gateway-listen");
     }
+    let backends = Arc::clone(composition.registry());
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_mut))]
+    let mut prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+        let prepared = Prepared::read(options, backends, build, None)?;
+        #[cfg(target_os = "linux")]
+        if prepared.config.managed_store.is_some() && prepared.config.local_socket.path.is_some() {
+            crate::local_socket::BoundLocalSocket::preflight(&prepared.config.local_socket)?;
+        }
+        Ok(prepared)
+    })
+    .await??;
+    // Test-only, already commissioned domain fixtures have a real owner.
+    // Their lifetime is tied to the fixture, not this isolated listener.
+    #[cfg(any(test, feature = "test-support"))]
+    let store = if let Some(fixture) = startup.managed_fixture.take() {
+        let endpoint = prepared
+            .config
+            .postgresql
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture endpoint"))?;
+        let expected = prepared
+            .config
+            .managed_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing managed fixture settings"))?;
+        endpoint.fixture = Some(fixture.clone());
+        let mut check = prepared.config.clone();
+        fixture.configure(
+            &mut check,
+            expected.require_registered_principal_for_invocation,
+        );
+        let provisioned = check.managed_store.take().unwrap();
+        anyhow::ensure!(
+            prepared.config.postgresql == check.postgresql
+                && expected.deployment_id == provisioned.deployment_id,
+            "isolated test fixture does not own this deployment"
+        );
+        Some(fixture.store())
+    } else {
+        None
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let store = None;
+    if prepared.config.managed_store.is_some() && store.is_none() {
+        return managed::serve(prepared, signals, startup).await;
+    }
+    if prepared.options.release_approval.is_some() {
+        anyhow::bail!("--release-approval requires managed PostgreSQL storage");
+    }
+    let listen = prepared.options.listen;
+    let gateway_listen = prepared.options.gateway_listen;
+    let shutdown_timeout = prepared.options.shutdown_timeout;
     #[cfg(any(test, feature = "test-support"))]
     let listening = startup.listening.take();
     #[cfg(any(test, feature = "test-support"))]
     let prebound = startup.listeners.take();
-    let state = start_reloadable_state(
-        config_path,
-        Arc::clone(composition.registry()),
-        build,
-        body_hard_cap,
-        reload_timeout,
-        shutdown_timeout,
-        listener_tls_files,
-        local_socket,
-        startup,
-    )
-    .await?;
+    let state = prepared.activate(startup, store).await?;
     #[cfg(any(test, feature = "test-support"))]
     let (public_listener, gateway_listener) = match prebound {
         Some(prebound) => prebound.into_tokio()?,
@@ -425,9 +481,7 @@ async fn run_service(
     } else {
         None
     };
-    // Its first pass resumes the revocations a previous process left pending.
-    state.oauth_revocations.start(&state);
-    state.directory_refresh.start(&state);
+    start_workers(&state);
 
     let coordinator = ShutdownCoordinator::new();
     let SignalSource { shutdown, reload } = signals;
@@ -519,6 +573,16 @@ async fn run_service(
         shutdown_timeout,
     )
     .await
+}
+
+fn start_workers(state: &Arc<ReloadableState>) {
+    state.oauth_revocations.start(state);
+    state.directory_refresh.start(state);
+    crate::handlers::management::account_usernames::fill_missing_after_publication(
+        state,
+        state.current(),
+        "startup",
+    );
 }
 
 type BoundListeners = (
@@ -634,8 +698,17 @@ impl Servers {
         coordinator: ShutdownCoordinator,
     ) {
         let force = self.force.clone();
+        let worker = state
+            .current()
+            .runtime
+            .managed_store()
+            .map(|store| managed::ActiveWorker {
+                shutdown: coordinator.clone(),
+                term: store.term().clone(),
+            });
         self.tasks.spawn(
             async move {
+                let _worker = worker;
                 listener
                     .serve(
                         state,
@@ -664,10 +737,39 @@ async fn drain_lifecycle(
     state: Arc<ReloadableState>,
     mcp: crate::mcp::Endpoint,
     coordinator: ShutdownCoordinator,
-    mut servers: Servers,
+    servers: Servers,
     reload_signal_task: JoinHandle<()>,
     shutdown_signal_task: JoinHandle<()>,
     reload_tasks: Arc<tokio::sync::Mutex<Vec<JoinHandle<()>>>>,
+    shutdown_timeout: Duration,
+) -> Result<DrainReport> {
+    drain_runtime(
+        state,
+        mcp,
+        coordinator,
+        servers,
+        Some(LifecycleTasks {
+            reload_signal_task,
+            shutdown_signal_task,
+            reload_tasks,
+        }),
+        shutdown_timeout,
+    )
+    .await
+}
+
+struct LifecycleTasks {
+    reload_signal_task: JoinHandle<()>,
+    shutdown_signal_task: JoinHandle<()>,
+    reload_tasks: Arc<tokio::sync::Mutex<Vec<JoinHandle<()>>>>,
+}
+
+async fn drain_runtime(
+    state: Arc<ReloadableState>,
+    mcp: crate::mcp::Endpoint,
+    coordinator: ShutdownCoordinator,
+    mut servers: Servers,
+    lifecycle: Option<LifecycleTasks>,
     shutdown_timeout: Duration,
 ) -> Result<DrainReport> {
     let mut listener_error = None;
@@ -765,21 +867,27 @@ async fn drain_lifecycle(
     let session_budget = remaining_shutdown_time(&coordinator, shutdown_timeout)
         .unwrap_or_default()
         .max(SHUTDOWN_DRAIN_FLOOR);
-    if tokio::time::timeout(session_budget, mcp.close_sessions())
+    let mut incomplete = tokio::time::timeout(session_budget, mcp.close_sessions())
         .await
-        .is_err()
-    {
+        .is_err();
+    if incomplete {
         tracing::warn!(event = "mcp_session_shutdown_unfinished");
     }
 
-    let lifecycle_timed_out = drain_reload_tasks_until_deadline(
-        reload_signal_task,
-        shutdown_signal_task,
-        reload_tasks,
-        &coordinator,
-        shutdown_timeout,
-    )
-    .await;
+    let managed_cycle = lifecycle.is_none();
+    let lifecycle_timed_out = match lifecycle {
+        Some(tasks) => {
+            drain_reload_tasks_until_deadline(
+                tasks.reload_signal_task,
+                tasks.shutdown_signal_task,
+                tasks.reload_tasks,
+                &coordinator,
+                shutdown_timeout,
+            )
+            .await
+        }
+        None => false,
+    };
     if lifecycle_timed_out {
         let canceled = state.cancel_terminal_audits();
         tracing::warn!(
@@ -792,6 +900,7 @@ async fn drain_lifecycle(
         Ok(unfinished) => unfinished,
         Err(error) => {
             tracing::error!(event = "operation_shutdown_failed", error = %error);
+            incomplete = true;
             0
         }
     };
@@ -818,6 +927,7 @@ async fn drain_lifecycle(
         .await
     {
         tracing::warn!(event = "oauth_revocation_shutdown_unfinished");
+        incomplete = true;
     }
     if !state
         .directory_refresh
@@ -829,11 +939,12 @@ async fn drain_lifecycle(
         .await
     {
         tracing::warn!(event = "microsoft_directory_shutdown_unfinished");
+        incomplete = true;
     }
     // Submitted membership renewal writes run to completion and append their
     // audit records before the audit store closes. Each one that does not
     // finish in time is logged: it may commit without its record.
-    state
+    let unfinished_renewals = state
         .membership_renewals
         .drain(
             remaining_shutdown_time(&coordinator, shutdown_timeout)
@@ -841,12 +952,22 @@ async fn drain_lifecycle(
                 .max(SHUTDOWN_DRAIN_FLOOR),
         )
         .await;
+    incomplete |= !unfinished_renewals.is_empty();
     let remaining =
         remaining_shutdown_time(&coordinator, shutdown_timeout).unwrap_or(SHUTDOWN_DRAIN_FLOOR);
     let unfinished_admissions = state
         .admission_owners
         .drain(remaining.max(SHUTDOWN_DRAIN_FLOOR))
         .await;
+    // Managed listeners remain open across terms. Detached effects may
+    // survive their HTTP response and depend on shutdown of a worker above.
+    // Finish all registrations in this term before closing its audit writer.
+    if managed_cycle && let Some(store) = state.current().runtime.managed_store() {
+        let remaining = remaining_shutdown_time(&coordinator, shutdown_timeout).unwrap_or_default();
+        incomplete |= tokio::time::timeout(remaining, store.term().drained())
+            .await
+            .is_err();
+    }
     // Detached mutation owners (application tokens, sign-ins, access key
     // mints and the management mutations that hold a lease) finish before
     // the audit writers close: a mint's completion audit is its only record.
@@ -876,7 +997,7 @@ async fn drain_lifecycle(
         unfinished_operations,
         unfinished_command_processes,
         unfinished_application_owners,
-        forced: timed_out || lifecycle_timed_out,
+        forced: timed_out || lifecycle_timed_out || incomplete,
         audit_error,
     })
 }
@@ -894,9 +1015,11 @@ async fn drain_servers_until_deadline(
             Ok(Some(Ok(Ok(())))) => {}
             Ok(Some(Ok(Err(error)))) => {
                 tracing::error!(event = "listener_drain_failed", error = %error);
+                return true;
             }
             Ok(Some(Err(error))) => {
                 tracing::error!(event = "listener_task_failed", error = %error);
+                return true;
             }
             Ok(None) => break,
             Err(_) => return true,
@@ -937,7 +1060,7 @@ async fn drain_lifecycle_handle(
         Ok(Ok(())) => false,
         Ok(Err(error)) => {
             tracing::error!(event = "lifecycle_task_failed", error = %error);
-            false
+            true
         }
         Err(_) => {
             handle.abort();
@@ -962,6 +1085,7 @@ enum ShutdownCause {
     Signal(&'static str),
     ListenerError(String),
     ListenerFinished,
+    RoleChange,
     /// An isolated test application asked to shut down.
     #[cfg(any(test, feature = "test-support"))]
     Requested,
@@ -1045,6 +1169,7 @@ fn log_shutdown_started(cause: &ShutdownCause) {
         ShutdownCause::Signal(signal) => ("signal", Some(*signal)),
         ShutdownCause::ListenerError(error) => ("listener_error", Some(error.as_str())),
         ShutdownCause::ListenerFinished => ("listener_finished", None),
+        ShutdownCause::RoleChange => ("ownership_retired", None),
         #[cfg(any(test, feature = "test-support"))]
         ShutdownCause::Requested => ("requested", None),
     };

@@ -534,6 +534,7 @@ upload_spool_dir={spool:?}
                 stop: unknown.then(|| control.clone()),
             })],
         )
+        .await
         .unwrap();
         let context = GovernedOperationContext {
             admission: None,

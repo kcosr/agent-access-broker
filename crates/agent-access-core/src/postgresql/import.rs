@@ -9,6 +9,8 @@ mod source;
 mod target;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::legacy_snapshot;
 
 use std::{fmt, path::PathBuf, sync::Arc};
 
@@ -132,8 +134,14 @@ impl fmt::Display for SourceIssues {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
-    #[error("expected a readable, private SQLite backup with regular, unlinked files")]
+    #[error(
+        "expected a readable private SQLite backup with single-link regular files (0400 or 0600 on Unix)"
+    )]
     Open,
+    #[error(
+        "expected an unlocked, stopped, standalone SQLite backup. Make a consistent checkpointed backup with no WAL, SHM or journal files. Never remove sidecars by hand"
+    )]
+    Unstable,
     #[error("invalid or incompatible managed SQLite schema, ledger or encoding")]
     Format,
     #[error("cannot read the managed SQLite snapshot")]
@@ -152,6 +160,12 @@ pub enum ImportError {
     Ownership,
     #[error("target schema or deployment changed before verification")]
     Target,
+    #[error("PostgreSQL rejected {table} rows {first} through {last} in primary-key order")]
+    RejectedPage {
+        table: String,
+        first: u64,
+        last: u64,
+    },
     #[error("target contents differ for table {0}")]
     Mismatch(String),
     #[error(transparent)]
@@ -215,4 +229,30 @@ pub async fn import_sqlite(
         schema: Some(schema),
         ..plan.report.clone()
     })
+}
+
+/// Create an empty 046 fixture for operator and importer tests.
+/// Refuse to reuse or modify an existing file.
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_test_source(path: &std::path::Path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+        .unwrap();
+    for (version, checksum, sql) in catalog::CATALOG {
+        db.execute_batch(sql).unwrap();
+        db.execute(
+            "INSERT INTO schema_migrations VALUES(?1,?2,'2026-12-14T00:00:00Z')",
+            [version, checksum],
+        )
+        .unwrap();
+    }
+    db.execute_batch("COMMIT;").unwrap();
 }

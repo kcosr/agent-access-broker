@@ -1,3 +1,7 @@
+mod access;
+mod grants;
+mod material;
+
 use std::fs;
 
 use rusqlite::Connection;
@@ -17,18 +21,7 @@ impl Backup {
     fn new() -> Self {
         let root = TempDir::new().unwrap();
         let path = root.path().join("source.sqlite");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
-            .unwrap();
-        for (version, checksum, sql) in super::catalog::CATALOG {
-            db.execute_batch(sql).unwrap();
-            db.execute(
-                "INSERT INTO schema_migrations VALUES(?1,?2,'2026-12-14T00:00:00Z')",
-                [version, checksum],
-            )
-            .unwrap();
-        }
-        db.execute_batch("COMMIT;").unwrap();
+        create_test_source(&path);
         Self { _root: root, path }
     }
 
@@ -182,7 +175,7 @@ async fn verified_import_preserves_exact_rows_across_pages_and_surviving_high_wa
         schema::verify(&driver).await.unwrap()
     );
     let tx = driver.begin(Class::Snapshot).await.unwrap();
-    let valid=tx.query_typed_one(
+    let valid = tx.query_typed_one(
         "SELECT (SELECT holder_id IS NULL AND generation=1 FROM main.broker_ownership)
               AND (SELECT last_value=9007199254740994 AND NOT is_called FROM main.oidc_authorization_flows_flow_sequence_seq)
               AND (SELECT last_value=9007199254740995 AND NOT is_called FROM main.application_authorization_requests_request_sequence_seq)
@@ -211,7 +204,9 @@ fn source_field_diagnostics_cover_every_incompatible_cell_and_no_values() {
     copy.change(
         "UPDATE principals SET display_name=CAST(X'c080' AS TEXT),email=X'7fff';
          INSERT INTO rights(right_id,principal_id,right_name,resource_scope_json,created_by,created_at)
-         VALUES (NULL,'alice','read','{secret','admin','t'),('other','alice','write','[','admin','t')"
+         VALUES (NULL,'alice','read','{secret','admin','t'),('other','alice','write','[','admin','t'),
+                ('overflow','alice','read','1e900','admin','t'),
+                ('surrogate','alice','read','\"\\ud800\"','admin','t')"
     );
     let Err(ImportError::Rows(issues)) = Source::prepare(&copy.path, None) else {
         panic!("invalid source admitted")
@@ -221,7 +216,7 @@ fn source_field_diagnostics_cover_every_incompatible_cell_and_no_values() {
         ("display_name", IssueKind::Utf8, 1),
         ("email", IssueKind::Storage, 1),
         ("right_id", IssueKind::Null, 1),
-        ("resource_scope_json", IssueKind::Json, 2),
+        ("resource_scope_json", IssueKind::Json, 4),
     ] {
         assert!(
             issues
@@ -238,6 +233,12 @@ fn source_refuses_older_newer_reordered_or_modified_schema_without_upgrading() {
     let copy = Backup::new();
     let db = Connection::open(&copy.path).unwrap();
     for sql in [
+        "DELETE FROM schema_migrations WHERE version >= '037'",
+        "DELETE FROM schema_migrations WHERE version >= '041'",
+        "DELETE FROM schema_migrations WHERE version >= '042'",
+        "DELETE FROM schema_migrations WHERE version >= '043'",
+        "DELETE FROM schema_migrations WHERE version >= '044'",
+        "DELETE FROM schema_migrations WHERE version >= '045'",
         "DELETE FROM schema_migrations WHERE version LIKE '046_%'",
         "DELETE FROM schema_migrations WHERE version LIKE '033_%'",
         "INSERT INTO schema_migrations VALUES('047_unknown','future','now')",
@@ -309,6 +310,18 @@ fn source_rejects_regressed_exhausted_or_ambiguous_allocators() {
 #[test]
 fn source_refuses_missing_gates_invalid_contexts_or_broken_links() {
     for sql in [
+        "INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by)
+          VALUES('robot','service_account','active','t','t','admin');
+         DELETE FROM account_usernames WHERE principal_id='robot';
+         INSERT INTO account_usernames(account_username,principal_id,holder_kind,incarnation,
+                  origin,assigned_at,assigned_by)
+         VALUES('robot','alice','user','inc','administrator','t','admin')",
+        "INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by)
+          VALUES('robot','service_account','active','t','t','admin');
+         INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+          VALUES('ak_1',printf('%043d',1),'robot','test','administrator','inc','t','admin');
+         INSERT INTO access_key_type_links(key_id,access_key_type,access_key_type_order) VALUES('ak_1','test',0);
+         UPDATE principals SET kind='system' WHERE principal_id='robot'",
         "DELETE FROM principal_identity_access",
         "DELETE FROM principal_identity_tokens",
         "UPDATE principals SET agent_token_issuance='read_only'",
@@ -324,7 +337,7 @@ fn source_refuses_missing_gates_invalid_contexts_or_broken_links() {
                                    created_at,created_by,application_access_id)
             VALUES ('token','dummy','alice','test','admin','[]','t','admin','missing')",
     ] {
-        let copy=Backup::new();
+        let copy = Backup::new();
         copy.change(ALICE);
         copy.change(sql);
         assert!(matches!(Source::prepare(&copy.path,None),Err(ImportError::Integrity)),"{sql}");
@@ -381,4 +394,387 @@ fn source_rejects_links_and_missing_files() {
         Source::prepare(&copy.path, None),
         Err(ImportError::Open)
     ));
+}
+
+#[tokio::test]
+async fn unverified_targets_are_ineligible_and_never_resumed() {
+    let (_db, driver, approval) = empty().await;
+    let copy = Backup::new();
+    let source = Source::prepare(&copy.path, None).unwrap();
+    let plan = Arc::clone(&source.plan);
+    let target = target::Target::start(&driver, &approval).await.unwrap();
+    assert!(matches!(
+        schema::verify(&driver).await,
+        Err(SchemaError::Incomplete)
+    ));
+    assert!(matches!(
+        schema::initialize(&driver, &approval).await,
+        Err(SchemaError::Nonempty)
+    ));
+    let (sender, mut receiver) = mpsc::channel(1);
+    let reader = spawn_blocking(move || source.stream(sender));
+    while let Some(batch) = receiver.recv().await {
+        target.write(batch).await.unwrap();
+    }
+    reader.await.unwrap().unwrap();
+    // Simulate an altered page, even though the row still satisfies all
+    // constraints and its count is unchanged.
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    tx.batch_execute("UPDATE main.policy_revisions SET generation=11")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(target.finish(&plan).await,Err(ImportError::Mismatch(name)) if name=="policy_revisions")
+    );
+    assert!(matches!(
+        schema::verify(&driver).await,
+        Err(SchemaError::Incomplete)
+    ));
+    assert!(matches!(
+        schema::migrate(&driver, approval.deployment_id).await,
+        Err(SchemaError::Incomplete)
+    ));
+    assert!(matches!(
+        import_sqlite(&driver, &approval, copy.path.clone(), None).await,
+        Err(ImportError::Schema(SchemaError::Nonempty))
+    ));
+    let tx = driver.begin(Class::Snapshot).await.unwrap();
+    let row = tx
+        .query_typed_one(
+            "SELECT generation=11 AND NOT EXISTS(SELECT FROM main.schema_migrations)
+         FROM main.policy_revisions",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_index_limit_refuses_a_page_without_logging_values_or_admitting_the_target() {
+    let copy = Backup::new();
+    copy.change(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<129)
+         INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+            SELECT 'a'||x,'active','t','admin','t','admin' FROM n;
+         INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
+            VALUES ('zz-private-'||hex(randomblob(16384)), 'active','t','admin','t','admin');",
+    );
+    let before = fs::read(&copy.path).unwrap();
+    let (_db, driver, approval) = empty().await;
+    let error = import_sqlite(&driver, &approval, copy.path.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:?} {error}").contains("zz-private-"));
+    assert!(
+        matches!(error, ImportError::RejectedPage { ref table, first:129,last:130 } if table=="groups"),
+        "{error}"
+    );
+    assert!(matches!(
+        schema::verify(&driver).await,
+        Err(SchemaError::Incomplete)
+    ));
+    assert_eq!(fs::read(&copy.path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn losing_the_import_term_stops_before_the_next_page() {
+    let (_db, driver, approval) = empty().await;
+    let copy = Backup::new();
+    let source = Source::prepare(&copy.path, None).unwrap();
+    let target = target::Target::start(&driver, &approval).await.unwrap();
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    tx.batch_execute(
+        "UPDATE main.broker_ownership SET holder_id=gen_random_uuid(),generation=generation+1",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (sender, mut receiver) = mpsc::channel(1);
+    let reader = spawn_blocking(move || source.stream(sender));
+    let page = receiver.recv().await.unwrap();
+    drop(receiver);
+    assert!(matches!(
+        reader.await.unwrap(),
+        Err(ImportError::Interrupted)
+    ));
+    assert!(matches!(
+        target.write(page).await,
+        Err(ImportError::Ownership)
+    ));
+    let tx = driver.begin(Class::Snapshot).await.unwrap();
+    let row = tx
+        .query_typed_one(
+            "SELECT NOT EXISTS(SELECT FROM main.schema_migrations)
+             AND NOT EXISTS(SELECT FROM main.policy_revisions)
+             AND NOT EXISTS(SELECT FROM main.imported_catalog_revision)
+             AND NOT EXISTS(SELECT FROM main.access_key_snapshot_sequence)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    tx.commit().await.unwrap();
+}
+
+#[test]
+fn real_wal_requires_a_checkpointed_backup_without_mutating_any_files() {
+    let copy = Backup::new();
+    let writer = Connection::open(&copy.path).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    writer.execute_batch(ALICE).unwrap();
+    let wal = copy.path.with_extension("sqlite-wal");
+    let shm = copy.path.with_extension("sqlite-shm");
+    let bytes = || [&copy.path, &wal, &shm].map(|path| fs::read(path).unwrap());
+    let before = bytes();
+    assert!(!before[1].is_empty());
+    assert!(matches!(
+        Source::prepare(&copy.path, None),
+        Err(ImportError::Unstable)
+    ));
+    assert!(before == bytes());
+    drop(writer); // SQLite itself checkpoints the committed WAL on close.
+    assert!(!wal.exists() && !shm.exists());
+    let before = fs::read(&copy.path).unwrap();
+    let source = Source::prepare(&copy.path, None).unwrap();
+    assert_eq!(source.plan.report.rows, 6);
+    drop(source);
+    assert!(before == fs::read(&copy.path).unwrap());
+    assert!(!wal.exists() && !shm.exists());
+
+    for suffix in ["wal", "shm", "journal"] {
+        let sidecar = copy.path.with_extension(format!("sqlite-{suffix}"));
+        fs::write(&sidecar, b"fixture").unwrap();
+        assert!(matches!(
+            Source::prepare(&copy.path, None),
+            Err(ImportError::Unstable)
+        ));
+        assert_eq!(fs::read(&sidecar).unwrap(), b"fixture");
+        fs::remove_file(sidecar).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn source_uri_escapes_path_and_holds_shared_lock_until_the_last_scan() {
+    let copy = Backup::new();
+    let name = copy
+        .path
+        .with_file_name("backup ?mode=rw#literal%00.sqlite");
+    fs::rename(&copy.path, &name).unwrap();
+    let writer = fs::File::open(&name).unwrap();
+    writer.try_lock().unwrap();
+    assert!(matches!(
+        Source::prepare(&name, None),
+        Err(ImportError::Unstable)
+    ));
+    writer.unlock().unwrap();
+
+    let held = Source::prepare(&name, None).unwrap();
+    assert!(writer.try_lock().is_err());
+    // Simulate an uncooperative replacement between preflight and scanning.
+    fs::rename(&name, &copy.path).unwrap();
+    create_test_source(&name);
+    let (sender, mut receiver) = mpsc::channel(1);
+    assert!(matches!(held.stream(sender), Err(ImportError::Unstable)));
+    assert!(receiver.blocking_recv().is_none());
+    writer.try_lock().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_read_only_backup_is_valid_and_permission_errors_never_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let copy = Backup::new();
+    fs::set_permissions(&copy.path, fs::Permissions::from_mode(0o400)).unwrap();
+    Source::prepare(&copy.path, None).unwrap();
+    assert_eq!(
+        fs::metadata(&copy.path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    fs::set_permissions(&copy.path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(matches!(
+        Source::prepare(&copy.path, None),
+        Err(ImportError::Open)
+    ));
+    assert_eq!(
+        fs::metadata(&copy.path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+fn imported_service(copy: &Backup) {
+    use rusqlite::params;
+    use sha2::{Digest, Sha256};
+    let db = Connection::open(&copy.path).unwrap();
+    let service = r#"{"service":"inventory","displayName":"Inventory","adapterKind":"mcp","endpoint":"https://example.test","executionBindings":[],"discovery":{"kind":"anonymous"}}"#;
+    db.execute(
+        "INSERT INTO imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
+         VALUES('inventory',?1,'retired',8,'t','admin','u','admin')", [service]
+    ).unwrap();
+    let source = r#"{"toolName":"search"}"#;
+    let definition = r#"{"action":"find","source":{"toolName":"search"},"description":"Find","inputSchema":{},"annotations":null,"readOnly":true}"#;
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    db.execute(
+        "INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version)
+         VALUES('inventory','find',?1,?2,?3,'retired',87)",
+        params![source,definition,hash(definition.as_bytes())]
+    ).unwrap();
+    let routes = r#"{"version":1,"data":{}}"#;
+    db.execute(
+        "INSERT INTO imported_gateway_routes VALUES('inventory',?1,?2,15)",
+        params![routes, hash(routes.as_bytes())],
+    )
+    .unwrap();
+    let content = b"{\r\n    \"example\" : 42\r\n}";
+    db.execute(
+        "INSERT INTO imported_source_documents VALUES('inventory','original.json',?1,?2,?3)",
+        params![content.len() as i64, hash(content), content.as_slice()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn retained_catalog_requires_valid_persisted_shapes_and_exact_hashes() {
+    let copy = Backup::new();
+    imported_service(&copy);
+    Source::prepare(&copy.path, None).unwrap();
+    for sql in [
+        "UPDATE imported_actions SET definition_hash='wrong'",
+        "UPDATE imported_actions SET source_json='{}'",
+        "UPDATE imported_actions SET action='someone-else'",
+        "UPDATE imported_services SET definition_json='{}'",
+        "UPDATE imported_services SET accepted_metadata_json='[]'",
+        "UPDATE imported_gateway_routes SET manifest_json='{}'",
+        "UPDATE imported_source_documents SET filename='../file'",
+        "UPDATE imported_source_documents SET content=zeroblob(byte_length)",
+    ] {
+        let variant = Backup::new();
+        imported_service(&variant);
+        variant.change(sql);
+        assert!(
+            matches!(
+                Source::prepare(&variant.path, None),
+                Err(ImportError::Integrity)
+            ),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unexpected_postgresql_control_state_never_receives_a_seal() {
+    let (_db, driver, approval) = empty().await;
+    let copy = Backup::new();
+    let source = Source::prepare(&copy.path, None).unwrap();
+    let plan = Arc::clone(&source.plan);
+    let target = target::Target::start(&driver, &approval).await.unwrap();
+    let (sender, mut receiver) = mpsc::channel(1);
+    let reader = spawn_blocking(move || source.stream(sender));
+    while let Some(batch) = receiver.recv().await {
+        target.write(batch).await.unwrap();
+    }
+    reader.await.unwrap().unwrap();
+    let tx = driver.begin(Class::Offline).await.unwrap();
+    tx.batch_execute(
+        "INSERT INTO main.broker_mutation (singleton,holder_id,generation,operation_id)
+        VALUES(true,gen_random_uuid(),1,gen_random_uuid())",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        target.finish(&plan).await,
+        Err(ImportError::Schema(SchemaError::Integrity))
+    ));
+    assert!(matches!(
+        schema::verify(&driver).await,
+        Err(SchemaError::Incomplete)
+    ));
+}
+
+#[test]
+fn formatting_changes_cannot_hide_different_quoted_values_in_the_backup() {
+    for (replacement, valid) in [
+        ("kind    text", true),
+        ("kind TEXT", true),
+        ("kind TEX T", false),
+    ] {
+        let copy = Backup::new();
+        copy.change(&format!(
+            "PRAGMA writable_schema=ON;
+             UPDATE sqlite_schema SET sql=replace(sql,'kind TEXT','{replacement}')
+             WHERE type='table' AND name='principals';
+             PRAGMA writable_schema=OFF"
+        ));
+        assert_eq!(
+            Source::prepare(&copy.path, None).is_ok(),
+            valid,
+            "{replacement}"
+        );
+    }
+    for changed in ["'USER'", "'us er'"] {
+        let copy = Backup::new();
+        let db = Connection::open(&copy.path).unwrap();
+        db.execute_batch("PRAGMA writable_schema=ON").unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE sqlite_schema SET sql=replace(sql,?1,?2)
+                  WHERE type='table' AND name='principals'",
+                ["'user'", changed]
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        assert!(matches!(
+            Source::prepare(&copy.path, None),
+            Err(ImportError::Format)
+        ));
+    }
+}
+
+/// A 046 backup with live and expired pre-fingerprint rows for the
+/// end-to-end access-key resolution snapshot regression.
+pub(crate) fn legacy_snapshot(path: &std::path::Path, raw: &str, expired: &str) {
+    use chrono::{Duration, SecondsFormat, Utc};
+    create_test_source(path);
+    let id = "ak_legacy";
+    let now = (Utc::now() - Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    {
+        let source = Connection::open(path).unwrap();
+        source
+            .execute(
+                "INSERT INTO principals
+             (principal_id, kind, status, created_at, updated_at, created_by, role,
+              self_service_enabled, agent_token_issuance)
+             VALUES ('robot','service_account','active',?1,?1,'admin','user',0,'disabled')",
+                [&now],
+            )
+            .unwrap();
+        source.execute_batch(
+            "INSERT INTO principal_access_key_types VALUES('robot','batch','allow'),('robot','inference','allow')"
+        ).unwrap();
+        source.execute(
+            "INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
+             SELECT ?1,?2,'robot','test','administrator',incarnation,?3,'admin'
+               FROM account_usernames WHERE principal_id='robot'",
+            rusqlite::params![id,crate::test_token_hasher().hash(raw).unwrap(),now],
+        ).unwrap();
+        source.execute(
+            "INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,
+                                     created_at,created_by,expires_at)
+             SELECT 'ak_expired',?1,'robot','test','administrator',incarnation,?2,'admin',?3
+               FROM account_usernames WHERE principal_id='robot'",
+            rusqlite::params![crate::test_token_hasher().hash(expired).unwrap(),
+                 (Utc::now()-Duration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs,true),now],
+        ).unwrap();
+        source.execute_batch(
+            "INSERT INTO access_key_type_links VALUES ('ak_expired','batch',0),('ak_legacy','inference',0)"
+        ).unwrap();
+    }
 }

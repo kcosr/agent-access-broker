@@ -3,6 +3,10 @@
 //! Set `AGENT_ACCESS_TEST_PG_BIN` to the directory containing the server tools
 //! if they are not on PATH. The executable tests also require OpenSSL.
 
+#[path = "test_fixture.rs"]
+mod fixture;
+pub use fixture::{FixtureHandle, ManagedFixture};
+
 use super::config::{PostgresqlConfig, PostgresqlTls};
 use std::env;
 use std::fs;
@@ -13,6 +17,19 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
+
+/// Connect directly to an isolated database using the production client's
+/// TLS, authentication, admission and asynchronous protocol processing.
+pub async fn test_client(config: &PostgresqlConfig) -> tokio_postgres::Client {
+    let client = super::driver::test_client(config).await;
+    // This helper connects only to private test postmasters, outside the
+    // serving pools. Fixture queries use the product's trusted search path.
+    client
+        .batch_execute("SET search_path = pg_catalog,main,pg_temp")
+        .await
+        .expect("PostgreSQL test search path");
+    client
+}
 
 pub struct Database {
     root: TempDir,
@@ -185,13 +202,13 @@ impl Database {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(bootstrap.stdin.take().unwrap(), "CREATE ROLE broker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}';\nCREATE DATABASE broker_test OWNER broker;").unwrap();
+        writeln!(bootstrap.stdin.take().unwrap(), "CREATE ROLE broker LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}';\nCREATE ROLE broker_service LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}';\nCREATE DATABASE broker_test OWNER broker;").unwrap();
         let output = bootstrap.wait_with_output().unwrap();
         assert!(
             output.status.success() && !output.stderr.windows(6).any(|s| s == b"ERROR:"),
             "offline database setup failed"
         );
-        fs::write(dir.join("data/pg_hba.conf"), "hostssl broker_test broker 127.0.0.1/32 scram-sha-256\nhost all all all reject\nlocal all all reject\n").unwrap();
+        fs::write(dir.join("data/pg_hba.conf"), "hostssl broker_test broker,broker_service 127.0.0.1/32 scram-sha-256\nhost all all all reject\nlocal all all reject\n").unwrap();
         let port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -207,6 +224,7 @@ impl Database {
             client_cert_file: None,
             client_key_file: None,
             password_file: Some(password_file),
+            fixture: None,
         };
         let mut db = Self {
             root,

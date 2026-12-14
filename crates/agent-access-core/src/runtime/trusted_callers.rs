@@ -606,34 +606,36 @@ impl BrokerRuntime {
             .map_err(|_| IdentityFailure::ExecutionContextInvalid)
     }
 
-    pub fn resolve_admitted_identity(
+    pub async fn resolve_admitted_identity(
         &self,
         headers: &HeaderMap,
         admission: &IngressAdmission,
     ) -> Result<IdentityContext, IdentityFailure> {
         self.resolve_admitted_identity_with_proof(headers, admission)
+            .await
             .map(|resolved| resolved.identity)
     }
 
-    pub fn resolve_admitted_identity_with_proof(
+    pub async fn resolve_admitted_identity_with_proof(
         &self,
         headers: &HeaderMap,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
         let mut resolved = if admission.is_username() {
-            self.resolve_username_identity(admission)?
+            self.resolve_username_identity(admission).await?
         } else {
             self.resolve_identity_with_anonymous_fallback(
                 headers,
                 admission,
                 self.config.identity.mode != "required",
-            )?
+            )
+            .await?
         };
         resolved.identity.caller_id = admission.caller_id().map(str::to_owned);
         Ok(resolved)
     }
 
-    fn resolve_username_identity(
+    async fn resolve_username_identity(
         &self,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
@@ -650,13 +652,14 @@ impl BrokerRuntime {
             .as_ref()
             .ok_or(IdentityFailure::Unavailable)?
             .resolve_username_identity(namespace, name)
+            .await
             .map_err(username_store_failure)?;
         Ok(self.attested_identity(resolved, admission))
     }
 
     /// The forwarded identity of `admission`'s fingerprint, with its proof
     /// and the membership renewal hint read with it.
-    pub fn resolve_forwarded_identity_with_proof(
+    pub async fn resolve_forwarded_identity_with_proof(
         &self,
         admission: &IngressAdmission,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
@@ -672,11 +675,12 @@ impl BrokerRuntime {
                 &|id| self.applications.registration(id),
                 &self.access_key_types,
             )
+            .await
             .map_err(|_| IdentityFailure::Invalid)?;
         Ok(self.attested_identity(resolved, admission))
     }
 
-    pub fn revalidate_admitted_identity(
+    pub async fn revalidate_admitted_identity(
         &self,
         proof: &crate::AttestedIdentityProof,
         admission: &IngressAdmission,
@@ -718,6 +722,7 @@ impl BrokerRuntime {
                 &|id| self.applications.registration(id),
                 &self.access_key_types,
             )
+            .await
             .map_err(|error| {
                 if admission.is_username() {
                     username_store_failure(error)

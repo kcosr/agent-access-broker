@@ -36,7 +36,34 @@ struct Page {
 }
 
 impl Page {
-    async fn commit(self) -> Result<()> {
+    const BUDGET: Duration = Duration::from_secs(20);
+
+    async fn begin(driver: &Driver) -> Result<Self> {
+        // Include checkout and advisory lock waits in the same bounded page.
+        // Set both server limits *before* the lease statement. A slow server
+        // cannot keep a disconnected loader's statement or idle transaction
+        // open for the driver's longer general offline budget.
+        let deadline = Instant::now() + Self::BUDGET;
+        let tx = driver.begin_until(Class::Offline, deadline).await?;
+        tx.batch_execute(
+            "SET LOCAL statement_timeout='10s';
+             SET LOCAL idle_in_transaction_session_timeout='5s'",
+        )
+        .await?;
+        Ok(Self { tx, deadline })
+    }
+
+    fn require_lease(&self, lifetime: Duration) -> Result<()> {
+        // The server returns a duration from its sampled claim/renewal.
+        // Never compare a server timestamp with a client wall clock.
+        if lifetime < Self::BUDGET + Duration::from_secs(10) || Instant::now() >= self.deadline {
+            return Err(ImportError::Ownership);
+        }
+        Ok(())
+    }
+
+    async fn commit(self, term: TermId) -> Result<()> {
+        ownership::check(&self.tx, term).await?;
         self.tx.commit_if(|| Instant::now() < self.deadline).await?;
         Ok(())
     }
@@ -44,14 +71,14 @@ impl Page {
 
 impl<'a> Target<'a> {
     pub async fn start(driver: &'a Driver, approval: &'a DeploymentApproval) -> Result<Self> {
-        let tx = driver.begin(Class::Offline).await?;
-        schema::bootstrap(&tx, approval).await?;
-        let initial_catalog = schema::catalog(&tx).await?;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let term = ownership::claim(&tx, Uuid::new_v4(), "offline-import")
+        let page = Page::begin(driver).await?;
+        schema::bootstrap(&page.tx, approval).await?;
+        let initial_catalog = schema::catalog(&page.tx).await?;
+        let (term, lifetime) = ownership::claim_for(&page.tx, Uuid::new_v4(), "offline-import")
             .await?
             .ok_or(ImportError::Ownership)?;
-        tx.commit_if(|| Instant::now() < deadline).await?;
+        page.require_lease(lifetime)?;
+        page.commit(term).await?;
         Ok(Self {
             driver,
             approval,
@@ -61,18 +88,18 @@ impl<'a> Target<'a> {
     }
 
     async fn page(&self) -> Result<Page> {
-        let tx = self.driver.begin(Class::Offline).await?;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        ownership::renew(&tx, self.term).await?;
-        if DeploymentApproval::read(&tx).await? != *self.approval
-            || tx
+        let page = Page::begin(self.driver).await?;
+        page.require_lease(ownership::renew(&page.tx, self.term).await?)?;
+        if DeploymentApproval::read(&page.tx).await? != *self.approval
+            || page
+                .tx
                 .query_typed_opt("SELECT 1 FROM main.schema_migrations LIMIT 1", &[])
                 .await?
                 .is_some()
         {
             return Err(ImportError::Target);
         }
-        Ok(Page { tx, deadline })
+        Ok(page)
     }
 
     pub async fn write(&self, batch: Batch) -> Result<()> {
@@ -100,10 +127,30 @@ impl<'a> Target<'a> {
             sql.push(')');
         }
         let page = self.page().await?;
-        if page.tx.execute_typed(&sql, &bindings).await? != count as u64 {
+        let written =
+            page.tx
+                .execute_typed(&sql, &bindings)
+                .await
+                .map_err(|error| {
+                    // SQLite cannot predict PostgreSQL's index tuple limits, which
+                    // depend on server page size and compression. Identify the range
+                    // on a data, constraint or limit error without exposing keys.
+                    if error.code().is_some_and(|state| {
+                        matches!(state.code().get(..2), Some("22" | "23" | "54"))
+                    }) {
+                        ImportError::RejectedPage {
+                            table: batch.table.name.clone(),
+                            first: batch.first_row,
+                            last: batch.first_row + count as u64 - 1,
+                        }
+                    } else {
+                        ImportError::Driver(error)
+                    }
+                })?;
+        if written != count as u64 {
             return Err(ImportError::Target);
         }
-        page.commit().await
+        page.commit(self.term).await
     }
 
     async fn install(&self, counters: &Counters) -> Result<[u8; 32]> {
@@ -114,7 +161,7 @@ impl<'a> Target<'a> {
         sequence_positions(&page.tx, counters, true).await?;
         schema::install_triggers(&page.tx).await?;
         let catalog = schema::catalog(&page.tx).await?;
-        page.commit().await?;
+        page.commit(self.term).await?;
         Ok(catalog)
     }
 
@@ -143,7 +190,7 @@ impl<'a> Target<'a> {
             let sql = if cursor.is_empty() { &first } else { &next };
             let args = cursor.iter().map(Cell::bind).collect::<Vec<_>>();
             let rows = page.tx.query_typed(sql, &args).await?;
-            page.commit().await?;
+            page.commit(self.term).await?;
             for row in &rows {
                 let cells = table
                     .columns
@@ -177,7 +224,7 @@ impl<'a> Target<'a> {
         }
         let verification = self.page().await?;
         schema::integrity(&verification.tx).await?;
-        verification.commit().await?;
+        verification.commit(self.term).await?;
 
         let Page { tx, deadline } = self.page().await?;
         if schema::catalog(&tx).await? != expected {
@@ -190,7 +237,15 @@ impl<'a> Target<'a> {
         if Instant::now() >= deadline {
             return Err(ImportError::Ownership);
         }
-        Ok(schema::commit(tx, self.driver, self.approval, self.term.generation, info).await?)
+        Ok(schema::commit(
+            tx,
+            self.driver,
+            self.approval,
+            self.term.generation,
+            info,
+            || Instant::now() < deadline,
+        )
+        .await?)
     }
 }
 

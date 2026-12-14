@@ -1,4 +1,9 @@
 //! Managed endpoint, real CLI and stdio MCP against an offline Teams transport.
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 #[path = "teams_smoke/plain_inputs.rs"]
 mod plain_inputs;
 
@@ -6,9 +11,8 @@ use agent_access_broker_host::test_support::{
     FixtureDir, IsolatedBroker, ProviderFixture, RunningBroker,
 };
 use agent_access_core::{
-    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig, ManagedStore,
-    ManagedStoreConfig, ManagedStoreOpenMode, PrincipalAccessPatchRequest, PrincipalRole,
-    PrincipalWriteRequest,
+    BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
+    PrincipalAccessPatchRequest, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -146,9 +150,7 @@ scheme = "Bearer"
 allowed_values = ["default"]
 default_context = "default"
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 [broker_tokens]
 hash_key_ref = {hash_key}
 [credential_encryption]
@@ -172,7 +174,6 @@ public_url = {mcp_public_url}
 type = "jsonl"
 path = {audit}
 "#,
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = toml_string(format_args!("file:{}", key.display())),
         key = toml_string(key.display()),
         spool = toml_string(directory.join("spool").display()),
@@ -192,20 +193,11 @@ async fn fixture() -> Fixture {
         .secret_file("key", URL_SAFE_NO_PAD.encode([37_u8; 32]))
         .unwrap();
 
-    // Seed the managed store before the broker opens and locks it.
+    // Seed the managed store before starting the listener.
     let issuance_contexts =
         agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &issuance_contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let pg = ManagedFixture::new().await;
+    let store = pg.store();
     store
         .create_principal(
             PrincipalWriteRequest {
@@ -221,6 +213,7 @@ async fn fixture() -> Fixture {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     store
         .patch_principal_access(
@@ -233,13 +226,14 @@ async fn fixture() -> Fixture {
             },
             &issuance_contexts,
         )
+        .await
         .unwrap();
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
         hash_key_ref: format!("file:{}", key.display()),
         ..Default::default()
     })
     .unwrap();
-    let issue = |class, name: &str| {
+    let issue = async |class, name: &str| {
         let scopes = if class == BrokerTokenClass::AgentInvoke {
             json!({"allowedExecutionContexts":["default"],"readOnly":false})
         } else {
@@ -257,11 +251,12 @@ async fn fixture() -> Fixture {
                     created_by: "test".into(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let agent_token = issue(BrokerTokenClass::AgentInvoke, "agent");
-    let admin_token = issue(BrokerTokenClass::Admin, "admin");
+    let agent_token = issue(BrokerTokenClass::AgentInvoke, "agent").await;
+    let admin_token = issue(BrokerTokenClass::Admin, "admin").await;
     drop(store);
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -277,7 +272,7 @@ async fn fixture() -> Fixture {
     // The listener is already bound, so HTTP MCP can name its address.
     let base = application.public_url();
     let broker = application
-        .config_document(teams_document(&directory, &format!("{base}/mcp")))
+        .managed_document(&pg, teams_document(&directory, &format!("{base}/mcp")))
         .provider_fixture("teams", ProviderFixture::instance(transport))
         .start()
         .await

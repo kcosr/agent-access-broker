@@ -8,6 +8,10 @@ use crate::lifecycle::StartupHooks;
 use crate::listener_tls::ListenerTlsFiles;
 use crate::observability;
 use crate::state::{AppState, ReloadableState, RuntimeSnapshot};
+use agent_access_core::postgresql::{
+    deployment::{BuildIdentity, LocalDeployment, RuntimeInputs},
+    ownership::{Permit, ReloadError},
+};
 use agent_access_core::{
     AuditConfig, AuditRecord, AuditRuntimeRegistry, AuditStoreType, BackendRegistry, BrokerConfig,
     BrokerRuntime, ConfigError, RuntimeError, SourceContext, StateLockSet, audit_file_identity_key,
@@ -45,9 +49,197 @@ pub(crate) struct ReloadAttemptSummary {
     message: Option<String>,
 }
 
-/// Loads, validates and locks the startup configuration and builds its
-/// generation-1 state, with what `hooks` add for an isolated test
-/// application.
+/// Read-only process prerequisites. Local path locks and listener identities
+/// survive term changes. A passive candidate never builds a business runtime.
+#[derive(Clone)]
+pub(crate) struct Prepared {
+    pub(crate) options: crate::lifecycle::ServeOptions,
+    pub(crate) backends: Arc<BackendRegistry>,
+    pub(crate) build: BrokerBuildStatus,
+    pub(crate) config: BrokerConfig,
+    pub(crate) hash: String,
+    pub(crate) node_id: String,
+    pub(crate) hard_cap: usize,
+    pub(crate) state_locks: Arc<StateLockSet>,
+    pub(crate) listener_tls: crate::listener_tls::ListenerTlsIdentities,
+    pub(crate) inputs: RuntimeInputs,
+}
+
+fn startup_error(error: RuntimeError) -> anyhow::Error {
+    let details = match &error {
+        RuntimeError::Config(ConfigError::Invalid { errors }) => Some(errors.join("; ")),
+        _ => None,
+    };
+    let error = anyhow::Error::new(error);
+    match details {
+        Some(details) => error.context(details),
+        None => error,
+    }
+}
+
+impl Prepared {
+    pub(crate) fn read(
+        options: crate::lifecycle::ServeOptions,
+        backends: Arc<BackendRegistry>,
+        build: BrokerBuildStatus,
+        previous: Option<&Self>,
+    ) -> anyhow::Result<Self> {
+        validate_reload_timeout(options.reload_timeout)?;
+        let (mut config, raw) = load_broker_config_with_raw(&options.config_path, &backends)?;
+        if let Some(path) = &options.local_socket {
+            config.local_socket.path = Some(path.clone());
+        }
+        let startup_body_limit = config
+            .limits
+            .max_http_body_bytes
+            .try_into()
+            .unwrap_or(usize::MAX);
+        let hard_cap = options
+            .body_hard_cap
+            .map(validate_body_hard_cap_value)
+            .transpose()?
+            .unwrap_or_else(|| previous.map_or(startup_body_limit, |old| old.hard_cap));
+        if startup_body_limit > hard_cap {
+            anyhow::bail!("limits.max_http_body_bytes exceeds --max-http-body-hard-cap-bytes");
+        }
+        validate_broker_config(&config)?;
+        let listener_tls = options.listener_tls_files.load()?;
+        let node_id = resolve_node_id(&config.deployment)?;
+        let hash = config_hash(&raw);
+        let state_locks = StateLockSet::acquire_for_config(
+            &config,
+            &options.config_path,
+            &build.lock_holder(&node_id),
+            previous.map(|old| old.state_locks.as_ref()),
+        )?;
+        let inputs = if let Some(old) = previous {
+            if old.node_id != node_id
+                || old.config.local_socket != config.local_socket
+                || old.config.audit.as_ref().map(|a| a.kind)
+                    != config.audit.as_ref().map(|a| a.kind)
+                || !same_storage(&old.config, &config)
+            {
+                anyhow::bail!("restart required for this deployment change");
+            }
+            old.inputs.reload(&config)
+        } else {
+            RuntimeInputs::from_process(
+                &config,
+                listener_tls.public.is_some(),
+                options
+                    .gateway_listen
+                    .map(|_| listener_tls.gateway.is_some()),
+                config.local_socket.path.is_some(),
+                options.body_hard_cap,
+            )
+        }
+        .map_err(|error| startup_error(error.into()))?;
+        Ok(Self {
+            options,
+            backends,
+            build,
+            config,
+            hash,
+            node_id,
+            hard_cap,
+            state_locks,
+            listener_tls,
+            inputs,
+        })
+    }
+
+    pub(crate) async fn activate(
+        self,
+        #[cfg_attr(not(test), allow(unused_mut))] mut hooks: StartupHooks,
+        store: Option<agent_access_core::ManagedStore>,
+    ) -> anyhow::Result<Arc<ReloadableState>> {
+        let Self {
+            options,
+            backends,
+            build: build_status,
+            config,
+            hash,
+            hard_cap,
+            state_locks,
+            listener_tls,
+            inputs,
+            ..
+        } = self;
+        let crate::lifecycle::ServeOptions {
+            config_path,
+            reload_timeout,
+            shutdown_timeout,
+            listener_tls_files,
+            local_socket: local_socket_override,
+            ..
+        } = options;
+        let audit_registry = Arc::new(AuditRuntimeRegistry::new());
+        let runtime = hooks
+            .startup_runtime(config, Arc::clone(&audit_registry), store, &inputs)
+            .await
+            .map_err(startup_error)?
+            .with_config_generation(1);
+        runtime.local_state_readiness().await?;
+        let mut snapshot = hooks
+            .startup_snapshot(1, hash, runtime, state_locks)
+            .await?;
+        Arc::make_mut(&mut snapshot).listener_tls = listener_tls;
+        snapshot.reconcile_microsoft_oidc_provider().await?;
+        // A registration narrowed while the broker was down applies from the start.
+        // Nothing is serving yet, and ordinary admission never consults the
+        // registration: a token minted under an earlier registration would keep
+        // its authority. Startup and reload both require reconciliation.
+        let reconciliation = reconcile_application_tokens(
+            &snapshot,
+            ApplicationReconciliationAudit {
+                agent_request_id: "startup",
+                broker_request_id: &new_broker_request_id(),
+                trigger: "startup",
+                identity: None,
+                source: &SourceContext {
+                    listener: "startup".to_string(),
+                    remote: "process".to_string(),
+                    proxy_chain: vec![],
+                    agent_request_id_generated: None,
+                },
+            },
+        )
+        .await;
+        if matches!(reconciliation, ApplicationTokenOutcome::Failed) {
+            anyhow::bail!(
+                "application token reconciliation failed at startup: tokens minted under an earlier application registration could keep authority the current configuration no longer grants; restore access to the managed store and start again"
+            );
+        }
+        if let Some(store) = snapshot.runtime.managed_store() {
+            store.apply_directory_switch().await?;
+        }
+        snapshot.warn_if_no_active_administrator("startup").await;
+        let mut state = ReloadableState::from_snapshot(
+            config_path,
+            backends,
+            build_status,
+            snapshot,
+            hard_cap,
+            reload_timeout,
+            shutdown_timeout,
+            audit_registry,
+        );
+        state.listener_tls_files = listener_tls_files;
+        state.local_socket_override = local_socket_override;
+        #[cfg(test)]
+        let state = hooks.customize_state(state);
+        Ok(Arc::new(state))
+    }
+}
+
+fn same_storage(old: &BrokerConfig, new: &BrokerConfig) -> bool {
+    old.postgresql == new.postgresql
+        && old.managed_store.as_ref().map(|cfg| cfg.deployment_id)
+            == new.managed_store.as_ref().map(|cfg| cfg.deployment_id)
+        && old.deployment.route_check == new.deployment.route_check
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_reloadable_state(
     config_path: PathBuf,
@@ -57,112 +249,25 @@ pub(crate) async fn start_reloadable_state(
     reload_timeout: Duration,
     shutdown_timeout: Duration,
     listener_tls_files: ListenerTlsFiles,
-    local_socket_override: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(unused_mut))] mut hooks: StartupHooks,
+    local_socket: Option<PathBuf>,
+    hooks: StartupHooks,
 ) -> anyhow::Result<Arc<ReloadableState>> {
-    validate_reload_timeout(reload_timeout)?;
-    let (mut config, raw) = load_broker_config_with_raw(&config_path, &backends)?;
-    if let Some(path) = &local_socket_override {
-        config.local_socket.path = Some(path.clone());
-    }
-    let startup_body_limit = config
-        .limits
-        .max_http_body_bytes
-        .try_into()
-        .unwrap_or(usize::MAX);
-    let hard_cap = body_hard_cap
-        .map(validate_body_hard_cap_value)
-        .transpose()?
-        .unwrap_or(startup_body_limit);
-    if startup_body_limit > hard_cap {
-        anyhow::bail!("limits.max_http_body_bytes exceeds --max-http-body-hard-cap-bytes");
-    }
-    validate_broker_config(&config)?;
-    let files = listener_tls_files.clone();
-    let listener_tls = tokio::task::spawn_blocking(move || files.load()).await??;
-    let node_id = resolve_node_id(&config.deployment)?;
-    let hash = config_hash(&raw);
-    let state_locks = StateLockSet::acquire_for_config(
-        &config,
-        &config_path,
-        &build_status.lock_holder(&node_id),
-        None,
-    )?;
-    let audit_registry = Arc::new(AuditRuntimeRegistry::new());
-    let runtime = hooks
-        .startup_runtime(config, Arc::clone(&audit_registry))
-        .map_err(|error| {
-            let details = match &error {
-                RuntimeError::Config(ConfigError::Invalid { errors }) => Some(errors.join("; ")),
-                _ => None,
-            };
-            let error = anyhow::Error::new(error);
-            match details {
-                Some(details) => error.context(details),
-                None => error,
-            }
-        })?
-        .with_config_generation(1);
-    runtime.local_state_readiness().await?;
-    let mut snapshot = hooks
-        .startup_snapshot(1, hash, runtime, state_locks)
-        .await?;
-    Arc::make_mut(&mut snapshot).listener_tls = listener_tls;
-    snapshot.reconcile_microsoft_oidc_provider()?;
-    // A registration narrowed while the broker was down applies from the start.
-    // Nothing is serving yet, and ordinary admission never consults the
-    // registration: a token minted under an earlier registration would keep
-    // its authority. So unlike a reload, which has already published its
-    // generation, startup does not continue when this fails.
-    let reconciliation = reconcile_application_tokens(
-        &snapshot,
-        ApplicationReconciliationAudit {
-            agent_request_id: "startup",
-            broker_request_id: &new_broker_request_id(),
-            trigger: "startup",
-            identity: None,
-            source: &SourceContext {
-                listener: "startup".to_string(),
-                remote: "process".to_string(),
-                proxy_chain: vec![],
-                agent_request_id_generated: None,
-            },
-        },
-    )
-    .await;
-    if matches!(reconciliation, ApplicationTokenOutcome::Failed) {
-        anyhow::bail!(
-            "application token reconciliation failed at startup: tokens minted under an earlier application registration could keep authority the current configuration no longer grants; restore access to the managed store and start again"
-        );
-    }
-    if let Some(store) = snapshot.runtime.managed_store() {
-        store.apply_directory_switch()?;
-    }
-    snapshot.warn_if_no_active_administrator("startup").await;
-    let mut state = ReloadableState::from_snapshot(
+    let listen = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+    let options = crate::lifecycle::ServeOptions {
         config_path,
-        backends,
-        build_status,
-        snapshot,
-        hard_cap,
+        release_approval: None,
+        listen,
+        gateway_listen: listener_tls_files.gateway.is_some().then_some(listen),
+        local_socket,
+        listener_tls_files,
+        body_hard_cap,
         reload_timeout,
         shutdown_timeout,
-        audit_registry,
-    );
-    state.listener_tls_files = listener_tls_files;
-    state.local_socket_override = local_socket_override;
-    #[cfg(test)]
-    let state = hooks.customize_state(state);
-    let state = Arc::new(state);
-    // Existing accounts that follow their email get their names here, when
-    // the feature is first configured. It runs beside serving and never
-    // stops it: a failure is audited and tried again at the next reload.
-    crate::handlers::management::account_usernames::fill_missing_after_publication(
-        &state,
-        state.current(),
-        "startup",
-    );
-    Ok(state)
+    };
+    tokio::task::spawn_blocking(move || Prepared::read(options, backends, build_status, None))
+        .await??
+        .activate(hooks, None)
+        .await
 }
 
 struct CandidateAdmission {
@@ -184,6 +289,13 @@ fn admit_candidate_config(
 ) -> Result<CandidateAdmission, ReloadFailure> {
     deadline.check()?;
     let (mut config, hash) = load_candidate_config(config_path, backends)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if let (Some(new), Some(old)) = (
+        &mut config.postgresql,
+        &previous_runtime.config().postgresql,
+    ) {
+        new.fixture = old.fixture.clone();
+    }
     if let Some(path) = local_socket_override {
         config.local_socket.path = Some(path.to_owned());
     }
@@ -250,6 +362,12 @@ fn admit_restart_only_settings(
     candidate: &BrokerConfig,
 ) -> Result<String, Vec<String>> {
     let mut errors = Vec::new();
+    if !same_storage(previous.config(), candidate) {
+        errors.push(
+            "changing the managed deployment, endpoint or route check requires a restart"
+                .to_string(),
+        );
+    }
     if previous.config().local_socket != candidate.local_socket {
         errors.push("changing local_socket requires a restart".to_string());
     }
@@ -291,39 +409,130 @@ fn audit_type_label(kind: Option<AuditStoreType>) -> String {
     }
 }
 
-fn build_candidate_runtime(
+/// Local file loading and measurement run on a blocking worker. Managed
+/// PostgreSQL reads below are async and keep the current request scope.
+struct CandidateFiles {
+    admitted: CandidateAdmission,
+    listener_tls: crate::listener_tls::ListenerTlsIdentities,
+    inputs: RuntimeInputs,
+    target: Option<Arc<LocalDeployment>>,
+}
+
+fn candidate_files(
     admission: CandidateAdmission,
-    generation: u64,
-    previous_runtime: BrokerRuntime,
+    previous_runtime: &BrokerRuntime,
     listener_tls_files: &ListenerTlsFiles,
-    deadline: ReloadDeadline,
+    build_status: &BrokerBuildStatus,
+    deadline: &ReloadDeadline,
+) -> Result<CandidateFiles, ReloadFailure> {
+    let hash = admission.hash.clone();
+    deadline.check_with_hash(Some(hash.clone()))?;
+    let fail = |message: String| {
+        ReloadFailure::new(
+            AdminDecision::Error,
+            ReasonCode::ConfigAdmissionFailed,
+            vec![message],
+            Some(hash.clone()),
+        )
+    };
+    let listener_tls = listener_tls_files
+        .load()
+        .map_err(|error| fail(error.to_string()))?;
+    let inputs = previous_runtime
+        .runtime_inputs()
+        .reload(&admission.config)
+        .map_err(|error| runtime_admission_failure(error.into(), Some(hash.clone())))?;
+    let target = if admission.config.managed_store.is_some() {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fixture) = admission
+            .config
+            .postgresql
+            .as_ref()
+            .and_then(|pg| pg.fixture.as_ref())
+        {
+            return Ok(CandidateFiles {
+                target: Some(fixture.store().term().local()),
+                admitted: admission,
+                listener_tls,
+                inputs,
+            });
+        }
+        let build = BuildIdentity::measure(build_status, &admission.config)
+            .map_err(|error| fail(error.to_string()))?;
+        Some(Arc::new(
+            LocalDeployment::from_config(&admission.config, build, &inputs)
+                .map_err(|error| fail(error.to_string()))?,
+        ))
+    } else {
+        None
+    };
+    deadline.check_with_hash(Some(hash))?;
+    Ok(CandidateFiles {
+        admitted: admission,
+        listener_tls,
+        inputs,
+        target,
+    })
+}
+
+async fn build_candidate_runtime(
+    files: CandidateFiles,
+    generation: u64,
+    previous_runtime: &BrokerRuntime,
+    deadline: &ReloadDeadline,
 ) -> Result<CandidateRuntime, ReloadFailure> {
     let CandidateAdmission {
         config,
         hash,
         state_locks,
-    } = admission;
+    } = files.admitted;
     deadline.check_with_hash(Some(hash.clone()))?;
-    // Read both identities for every candidate, even when the TOML hash did
-    // not change. Nothing becomes visible until the runtime publishes.
-    let listener_tls = listener_tls_files.load().map_err(|error| {
-        ReloadFailure::new(
-            AdminDecision::Error,
-            ReasonCode::ConfigAdmissionFailed,
-            vec![error.to_string()],
-            Some(hash.clone()),
+    let timed_out = || reload_timeout_failure(Some(hash.clone()));
+    let remaining = || deadline.remaining().ok_or_else(timed_out);
+    if let (Some(store), Some(target)) = (previous_runtime.managed_store(), &files.target) {
+        tokio::time::timeout(
+            remaining()?,
+            store.term().validate_reload(store.driver(), target),
         )
-    })?;
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|_| {
+            ReloadFailure::new(
+                AdminDecision::Error,
+                ReasonCode::ConfigAdmissionFailed,
+                vec!["deployment approval refused this revision".to_owned()],
+                Some(hash.clone()),
+            )
+        })?;
+    }
+    let prepare = BrokerRuntime::prepare_for_reload(config, previous_runtime, &files.inputs);
+    tokio::pin!(prepare);
+    let prepared = match tokio::time::timeout(remaining()?, &mut prepare).await {
+        Ok(result) => {
+            result.map_err(|error| runtime_admission_failure(error, Some(hash.clone())))?
+        }
+        Err(_) => {
+            // Provider constructors are synchronous. Keep the candidate's
+            // locks until their worker exits. A late result cannot proceed
+            // to database admission or open the candidate audit writer.
+            deadline.cancel();
+            let _ = prepare.await;
+            return Err(timed_out());
+        }
+    };
     deadline.check_with_hash(Some(hash.clone()))?;
-    let runtime = BrokerRuntime::new_for_reload(config, &previous_runtime)
+    let runtime = tokio::time::timeout(remaining()?, prepared.build())
+        .await
+        .map_err(|_| timed_out())?
         .map_err(|error| runtime_admission_failure(error, Some(hash.clone())))?
         .with_config_generation(generation);
     deadline.check_with_hash(Some(hash.clone()))?;
     let mut snapshot = RuntimeSnapshot::new(generation, hash.clone(), runtime, state_locks);
-    Arc::make_mut(&mut snapshot).listener_tls = listener_tls;
+    Arc::make_mut(&mut snapshot).listener_tls = files.listener_tls;
     Ok(CandidateRuntime {
         config_hash: hash,
         snapshot,
+        target: files.target,
     })
 }
 
@@ -526,6 +735,23 @@ pub(crate) async fn admin_config_status(
         Err(response) => return *response,
     };
     let mut result = state.reloadable.status_result(&context.snapshot);
+    result["ownership"] = match context.snapshot.runtime.managed_store() {
+        None => Value::Null,
+        Some(store) => match store.term().status(store.driver()).await {
+            Ok(status) => json!(status),
+            Err(_) => {
+                return management_context_error_response(
+                    &context,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    operation,
+                    ReasonCode::ManagedStoreUnavailable,
+                    "managed ownership is unavailable",
+                    None,
+                )
+                .await;
+            }
+        },
+    };
     let (provider, failing_mappings) = if context.snapshot.runtime.config().identity.authority
         == "managed"
         && context.snapshot.runtime.managed_store().is_some()
@@ -534,11 +760,12 @@ pub(crate) async fn admin_config_status(
         // not hide the active configuration or its reload/health diagnostics.
         context
             .snapshot
-            .managed_store_call(|store| {
+            .managed_store_call(|store| async move {
                 Ok((
-                    store.oidc_provider_state().ok().flatten(),
+                    store.oidc_provider_state().await.ok().flatten(),
                     store
                         .microsoft_directory_failing_mappings()
+                        .await
                         .unwrap_or_default(),
                 ))
             })
@@ -706,10 +933,8 @@ const APPLICATION_TOKEN_RECONCILIATION_FAILED: &str =
     "application token reconciliation failed; it runs again at the next reload or startup";
 
 /// Ends the live application tokens the generation `snapshot` no longer
-/// mints and audits the result: one record per application whose tokens were
-/// ended, or one failure record. The caller holds the mutation fence and has
-/// already published or started `snapshot`, so a rejected or abandoned
-/// candidate never reaches this, and nothing here can reject the generation.
+/// mints and audits each change or failure. The caller holds the mutation
+/// fence. Publication requires successful reconciliation.
 async fn reconcile_application_tokens(
     snapshot: &RuntimeSnapshot,
     input: ApplicationReconciliationAudit<'_>,
@@ -823,52 +1048,6 @@ async fn append_application_reconciliation_record(
             "application token reconciliation finished but its audit record is unavailable"
         );
     }
-}
-
-/// What the reconciliation owner needs after the reload's waiter may be gone.
-struct ApplicationTokenFinalization {
-    snapshot: Arc<RuntimeSnapshot>,
-    agent_request_id: String,
-    broker_request_id: String,
-    identity: Option<agent_access_core::IdentityContext>,
-    source: SourceContext,
-    /// The reload's mutation fence: no token is minted and no other reload
-    /// or policy mutation starts until reconciliation and its audit are done.
-    fence: tokio::sync::OwnedMutexGuard<()>,
-    /// The reloading request's admitted capacity, when a request reloaded.
-    permit: Option<crate::ingress::guards::IngressPermit>,
-    /// The owner's place in the shutdown drain, taken before the reload
-    /// yields after publication: shutdown waits for the store work and its
-    /// audit before the audit writers close.
-    lease: crate::owner_drain::OwnerLease,
-    #[cfg(test)]
-    barrier: Option<Arc<crate::state::McpBlockingBarrier>>,
-}
-
-/// Owns the reconciliation of a published generation through its store work
-/// and audit, then hands the fence back with the outcome. When the reload's
-/// waiter was cancelled, the fence is released here instead.
-async fn finalize_application_tokens(
-    input: ApplicationTokenFinalization,
-) -> (tokio::sync::OwnedMutexGuard<()>, ApplicationTokenOutcome) {
-    #[cfg(test)]
-    if let Some(barrier) = input.barrier.clone() {
-        let _ = tokio::task::spawn_blocking(move || barrier.wait()).await;
-    }
-    let outcome = reconcile_application_tokens(
-        &input.snapshot,
-        ApplicationReconciliationAudit {
-            agent_request_id: &input.agent_request_id,
-            broker_request_id: &input.broker_request_id,
-            trigger: "reload",
-            identity: input.identity.as_ref(),
-            source: &input.source,
-        },
-    )
-    .await;
-    drop(input.permit);
-    drop(input.lease);
-    (input.fence, outcome)
 }
 
 async fn append_admin_audit(
@@ -1002,6 +1181,7 @@ impl AdminDecision {
 struct CandidateRuntime {
     config_hash: String,
     snapshot: Arc<RuntimeSnapshot>,
+    target: Option<Arc<LocalDeployment>>,
 }
 
 #[derive(Clone)]
@@ -1124,6 +1304,28 @@ pub(crate) struct ConfigOperationResponse {
     pub(crate) result: Value,
 }
 
+impl ConfigOperationResponse {
+    pub(crate) fn signal_result(success: bool) -> Self {
+        if success {
+            Self {
+                status: StatusCode::OK,
+                decision: AdminDecision::Allow,
+                reason_code: None,
+                message: None,
+                result: Value::Null,
+            }
+        } else {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                decision: AdminDecision::Error,
+                reason_code: Some(ReasonCode::ConfigAdmissionFailed),
+                message: Some("deployment reload was not accepted".to_owned()),
+                result: Value::Null,
+            }
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl ConfigOperationResponse {
     /// `allow`, `deny` or `error`, as audited.
@@ -1205,19 +1407,45 @@ impl ReloadableState {
         source: SourceContext,
         identity: Option<agent_access_core::IdentityContext>,
     ) -> ConfigOperationResponse {
-        let result = self
-            .reload_and_publish(
-                trigger,
-                agent_request_id,
-                broker_request_id,
-                source,
-                identity,
-            )
-            .await;
-        self.current()
-            .warn_if_no_active_administrator("reload")
-            .await;
-        result
+        // Retain the original caller's authority through the complete change,
+        // reconciliation and audit, even if the HTTP waiter disconnects.
+        let state = self.clone();
+        let lease = self.application_owners.register();
+        let permit = matches!(trigger, ReloadTrigger::AdminHttp)
+            .then(|| {
+                self.shared_ingress
+                    .try_global_concurrency(self.current().runtime.limits().max_concurrent_requests)
+                    .ok()
+            })
+            .flatten();
+        let owner = async move {
+            let _lease = lease;
+            let _permit = permit;
+            state
+                .reload_and_publish(
+                    trigger,
+                    agent_request_id,
+                    broker_request_id,
+                    source,
+                    identity,
+                )
+                .await
+        };
+        match tokio::spawn(
+            Permit::inherit(owner)
+                .in_current_span()
+                .with_current_subscriber(),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                if let Some(store) = self.current().runtime.managed_store() {
+                    store.term().withdraw();
+                }
+                ConfigOperationResponse::signal_result(false)
+            }
+        }
     }
 
     async fn reload_and_publish(
@@ -1429,132 +1657,131 @@ impl ReloadableState {
                         )
                         .await;
                 }
-                if let Err(error) = new_snapshot
-                    .reconcile_microsoft_oidc_provider_with_fallback(Some(&active.runtime))
-                {
-                    self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
-                        .await;
-                    let failure = ReloadFailure::new(
-                        AdminDecision::Error,
-                        ReasonCode::ConfigAdmissionFailed,
-                        vec![format!(
-                            "Microsoft OIDC state reconciliation failed: {error}"
-                        )],
-                        Some(candidate_hash),
-                    );
-                    return self
-                        .reload_failure_response(
-                            ReloadFailureContext {
-                                active: active.clone(),
-                                trigger,
-                                attempted_at: &attempted_at,
-                                started,
-                                agent_request_id: &agent_request_id,
-                                broker_request_id: &broker_request_id,
-                                source: &source,
-                                identity: identity.as_ref(),
-                            },
-                            failure,
-                        )
-                        .await;
-                }
-                #[cfg(test)]
-                {
-                    let barrier = self.before_oauth_activation.lock().unwrap().take();
-                    if let Some(barrier) = barrier {
-                        tokio::task::spawn_blocking(move || barrier.wait())
-                            .await
-                            .expect("activation barrier");
+                let reconcile = async {
+                    new_snapshot
+                        .reconcile_microsoft_oidc_provider_with_fallback(Some(&active.runtime))
+                        .await
+                        .map_err(|_| "Microsoft OIDC reconciliation failed")?;
+                    #[cfg(test)]
+                    {
+                        let barrier = self.before_oauth_activation.lock().unwrap().take();
+                        if let Some(barrier) = barrier {
+                            tokio::task::spawn_blocking(move || barrier.wait())
+                                .await
+                                .map_err(|_| "activation failed")?;
+                        }
                     }
-                }
-                // Ordered reads can be pinned on SQLite workers. Await their
-                // publication fence before entering the final synchronous swap.
-                let publication = self.caller_security_publication.write().await;
-                if let Err(error) = new_snapshot.runtime.activate_oauth() {
-                    drop(publication);
-                    self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
-                        .await;
-                    let failure = ReloadFailure::new(
-                        AdminDecision::Error,
-                        ReasonCode::ConfigAdmissionFailed,
-                        vec![format!("OAuth state reconciliation failed: {error}")],
-                        Some(candidate_hash),
-                    );
-                    return self
-                        .reload_failure_response(
-                            ReloadFailureContext {
-                                active: active.clone(),
-                                trigger,
-                                attempted_at: &attempted_at,
-                                started,
-                                agent_request_id: &agent_request_id,
-                                broker_request_id: &broker_request_id,
-                                source: &source,
-                                identity: identity.as_ref(),
-                            },
-                            failure,
-                        )
-                        .await;
-                }
-                active.runtime.deactivate_oauth();
-                active
-                    .runtime
-                    .retire_superseded_import_dispatch(&new_snapshot.runtime);
-                let new_snapshot = self.publish_snapshot_locked(new_snapshot, publication);
-                self.directory_refresh.reloaded(&active, &new_snapshot);
-                new_snapshot.runtime.warn_aggregate_mcp_names();
-                self.active_lock_set
-                    .store(Arc::clone(&new_snapshot.state_locks));
-                self.track_state_lock_set(&new_snapshot.state_locks);
-                // The generation is published and nothing below can reject
-                // it, so only now are the tokens it no longer mints ended. No
-                // await separates publication from this owner, which keeps
-                // the fence and the request's capacity through the store work
-                // and its audit even when this reload's waiter is cancelled.
-                let finalization = tokio::spawn(
-                    finalize_application_tokens(ApplicationTokenFinalization {
-                        snapshot: new_snapshot.clone(),
-                        agent_request_id: agent_request_id.clone(),
-                        broker_request_id: broker_request_id.clone(),
-                        identity: match trigger {
-                            ReloadTrigger::AdminHttp => identity.clone(),
-                            ReloadTrigger::Signal => None,
-                        },
-                        source: source.clone(),
-                        fence: mutation_guard,
-                        permit: matches!(trigger, ReloadTrigger::AdminHttp)
-                            .then(|| {
-                                self.shared_ingress
-                                    .try_global_concurrency(
-                                        new_snapshot.runtime.limits().max_concurrent_requests,
-                                    )
-                                    .ok()
-                            })
-                            .flatten(),
-                        lease: self.application_owners.register(),
-                        #[cfg(test)]
-                        barrier: self
+                    new_snapshot
+                        .runtime
+                        .activate_oauth()
+                        .await
+                        .map_err(|_| "OAuth reconciliation failed")?;
+                    #[cfg(test)]
+                    {
+                        let barrier = self
                             .application_reconciliation_barrier
                             .lock()
                             .unwrap()
-                            .take(),
-                    })
-                    .in_current_span()
-                    .with_current_subscriber(),
-                );
-                // The people who follow their email and hold no name are
-                // named under this generation's settings, in an owner of its
-                // own that takes the fence one bounded batch at a time once
-                // this reload has let it go.
-                crate::handlers::management::account_usernames::fill_missing_after_publication(
-                    self,
-                    new_snapshot.clone(),
-                    "reload",
-                );
-                let (_mutation_guard, application_tokens) = match finalization.await {
-                    Ok((fence, outcome)) => (Some(fence), outcome),
-                    Err(_) => (None, ApplicationTokenOutcome::Failed),
+                            .take();
+                        if let Some(barrier) = barrier {
+                            tokio::task::spawn_blocking(move || barrier.wait())
+                                .await
+                                .map_err(|_| "application reconciliation interrupted")?;
+                        }
+                    }
+                    let application_tokens = reconcile_application_tokens(
+                        &new_snapshot,
+                        ApplicationReconciliationAudit {
+                            agent_request_id: &agent_request_id,
+                            broker_request_id: &broker_request_id,
+                            trigger: "reload",
+                            identity: identity.as_ref(),
+                            source: &source,
+                        },
+                    )
+                    .await;
+                    if matches!(application_tokens, ApplicationTokenOutcome::Failed) {
+                        return Err("application token reconciliation failed");
+                    }
+                    if new_snapshot.runtime.managed_store().is_some() {
+                        new_snapshot
+                            .runtime
+                            .managed_integrity()
+                            .await
+                            .map_err(|_| "managed integrity verification failed")?;
+                    }
+                    let publication = self.caller_security_publication.write().await;
+                    Ok((publication, application_tokens))
                 };
+                let mut published = None;
+                let publish = |(publication, tokens)| {
+                    active.runtime.deactivate_oauth();
+                    active
+                        .runtime
+                        .retire_superseded_import_dispatch(&new_snapshot.runtime);
+                    let next = self.publish_snapshot_locked(new_snapshot.clone(), publication);
+                    self.directory_refresh.reloaded(&active, &next);
+                    next.runtime.warn_aggregate_mcp_names();
+                    self.active_lock_set.store(Arc::clone(&next.state_locks));
+                    self.track_state_lock_set(&next.state_locks);
+                    published = Some((next, tokens));
+                    Ok(())
+                };
+                let result = match (active.runtime.managed_store(), candidate.target) {
+                    (Some(store), Some(target)) => store
+                        .term()
+                        .apply_reload(store.driver(), target, reconcile, publish)
+                        .await
+                        .map_err(|error| match error {
+                            ReloadError::Refused(_) => "deployment approval refused this revision",
+                            ReloadError::Pending(_) => "deployment approval outcome pending",
+                            ReloadError::Reconciliation(_) | ReloadError::Publication(_) => {
+                                "deployment reconciliation pending"
+                            }
+                        }),
+                    (None, None) => reconcile.await.and_then(publish).map(|()| None),
+                    _ => Err("changing managed storage requires a restart"),
+                };
+                if let Err(message) = result {
+                    self.shutdown_candidate_audit(&new_snapshot, self.reload_timeout)
+                        .await;
+                    return self
+                        .reload_failure_response(
+                            ReloadFailureContext {
+                                active: active.clone(),
+                                trigger,
+                                attempted_at: &attempted_at,
+                                started,
+                                agent_request_id: &agent_request_id,
+                                broker_request_id: &broker_request_id,
+                                source: &source,
+                                identity: identity.as_ref(),
+                            },
+                            ReloadFailure::new(
+                                AdminDecision::Error,
+                                ReasonCode::ConfigAdmissionFailed,
+                                vec![message.to_owned()],
+                                Some(candidate_hash),
+                            ),
+                        )
+                        .await;
+                }
+                let (new_snapshot, application_tokens) =
+                    published.expect("a successful change is published");
+                drop(mutation_guard);
+                let background = async {
+                    crate::handlers::management::account_usernames::fill_missing_after_publication(
+                        self,
+                        new_snapshot.clone(),
+                        "reload",
+                    );
+                    new_snapshot.warn_if_no_active_administrator("reload").await;
+                };
+                match result {
+                    Ok(Some(permission)) => permission.scope(background).await,
+                    Ok(None) if new_snapshot.runtime.managed_store().is_none() => background.await,
+                    _ => {}
+                }
                 let previous_audit_error = if changed_audit_file {
                     append_admin_audit_best_effort(
                         active.clone(),
@@ -1587,15 +1814,8 @@ impl ReloadableState {
                     candidate_config_hash: Some(candidate_hash.clone()),
                     previous_generation,
                     active_generation: new_snapshot.generation,
-                    message: match (
-                        previous_audit_error
-                            .map(|error| format!("previous audit append failed: {error}")),
-                        matches!(application_tokens, ApplicationTokenOutcome::Failed)
-                            .then(|| APPLICATION_TOKEN_RECONCILIATION_FAILED.to_string()),
-                    ) {
-                        (Some(audit), Some(tokens)) => Some(format!("{audit}; {tokens}")),
-                        (audit, tokens) => audit.or(tokens),
-                    },
+                    message: previous_audit_error
+                        .map(|error| format!("previous audit append failed: {error}")),
                 };
                 self.set_last_reload_attempt(summary);
                 observability::record_decision(AdminDecision::Allow.as_str());
@@ -1674,6 +1894,7 @@ impl ReloadableState {
         let local_socket_override = self.local_socket_override.clone();
         // The build reports to the dispatcher the reload runs under.
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+        let previous = previous_runtime.clone();
         let mut build = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 let admission = admit_candidate_config(
@@ -1686,18 +1907,20 @@ impl ReloadableState {
                     local_socket_override.as_deref(),
                     &build_deadline,
                 )?;
-                build_candidate_runtime(
+                candidate_files(
                     admission,
-                    generation,
-                    previous_runtime,
+                    &previous_runtime,
                     &listener_tls_files,
-                    build_deadline,
+                    &build_status,
+                    &build_deadline,
                 )
             })
         });
         match tokio::time::timeout(self.reload_timeout, &mut build).await {
             Ok(Ok(result)) => {
-                let candidate = result?;
+                let files = result?;
+                let candidate =
+                    build_candidate_runtime(files, generation, &previous, &deadline).await?;
                 if let Err(failure) = deadline.check_with_hash(Some(candidate.config_hash.clone()))
                 {
                     self.shutdown_candidate_audit(&candidate.snapshot, Duration::from_millis(100))
@@ -1753,6 +1976,7 @@ impl ReloadableState {
                                 Ok(CandidateRuntime {
                                     config_hash: candidate.config_hash,
                                     snapshot,
+                                    target: candidate.target,
                                 })
                             }
                             Ok(Err(error)) => {
@@ -1934,8 +2158,8 @@ impl ReloadableState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn each_local_socket_setting_requires_restart_even_without_a_listener() {
+    #[tokio::test]
+    async fn each_local_socket_setting_requires_restart_even_without_a_listener() {
         let temp = tempfile::tempdir().unwrap();
         let registry = Arc::new(agent_access_core::BackendRegistry::new([]).unwrap());
         let config = agent_access_core::parse_broker_config_raw(
@@ -1956,7 +2180,7 @@ upload_spool_dir = "{}"
             &registry,
         )
         .unwrap();
-        let previous = BrokerRuntime::new(config.clone()).unwrap();
+        let previous = BrokerRuntime::new(config.clone()).await.unwrap();
         assert!(admit_restart_only_settings(&previous, &config).is_ok());
         let mut path = config.clone();
         path.local_socket.path = Some("local.sock".into());

@@ -14,9 +14,15 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 pub(crate) struct OwnerDrain {
-    owners: Mutex<usize>,
+    owners: Mutex<Owners>,
     changed: Notify,
     shutting_down: AtomicBool,
+}
+
+#[derive(Default)]
+struct Owners {
+    active: usize,
+    sealed: bool,
 }
 
 /// One owner's place in the drain, released when the owner has finished.
@@ -24,7 +30,7 @@ pub(crate) struct OwnerLease(Arc<OwnerDrain>);
 
 impl Drop for OwnerLease {
     fn drop(&mut self) {
-        *self.0.owners.lock().unwrap() -= 1;
+        self.0.owners.lock().unwrap().active -= 1;
         self.0.changed.notify_waiters();
     }
 }
@@ -42,14 +48,31 @@ impl OwnerDrain {
 
     #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
-        *self.owners.lock().unwrap()
+        self.owners.lock().unwrap().active
     }
 
-    /// Counts an owner. Registration never closes: an owner that starts
-    /// while shutdown is under way is still waited for.
+    /// The caller is already tracked by its request, worker or parent
+    /// owner. Its registration must precede release of that parent.
     pub(crate) fn register(self: &Arc<Self>) -> OwnerLease {
-        *self.owners.lock().unwrap() += 1;
-        OwnerLease(self.clone())
+        self.try_register()
+            .expect("an admitted parent must still own its drain slot")
+    }
+
+    pub(crate) fn try_register(self: &Arc<Self>) -> Option<OwnerLease> {
+        let mut owners = self.owners.lock().unwrap();
+        if owners.sealed {
+            return None;
+        }
+        owners.active += 1;
+        Some(OwnerLease(self.clone()))
+    }
+
+    fn seal_if_drained(&self) -> usize {
+        let mut owners = self.owners.lock().unwrap();
+        if owners.active == 0 && self.is_shutting_down() {
+            owners.sealed = true;
+        }
+        owners.active
     }
 
     /// Waits up to `budget` for every owner to finish and returns how many
@@ -60,14 +83,14 @@ impl OwnerDrain {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                if *self.owners.lock().unwrap() == 0 {
+                if self.seal_if_drained() == 0 {
                     return;
                 }
                 changed.await;
             }
         };
         let _ = tokio::time::timeout(budget, empty).await;
-        let unfinished = *self.owners.lock().unwrap();
+        let unfinished = self.seal_if_drained();
         if unfinished != 0 {
             tracing::error!(
                 event = "application_owner_shutdown_unfinalized",
@@ -108,5 +131,7 @@ mod tests {
         let late = drain.register();
         assert_eq!(drain.drain(Duration::from_millis(10)).await, 1);
         drop(late);
+        assert_eq!(drain.drain(Duration::from_millis(10)).await, 0);
+        assert!(drain.try_register().is_none());
     }
 }

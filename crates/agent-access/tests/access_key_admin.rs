@@ -6,11 +6,15 @@
 //! account and for a person, from issue to revocation, resolved as a
 //! trusted caller would resolve it.
 
+#[path = "common/managed_fixture.rs"]
+mod managed_fixture;
+
+use crate::managed_fixture::{ManagedBroker, ManagedFixture};
+
 use agent_access_broker_host::test_support::{FixtureDir, IsolatedBroker};
 use agent_access_core::{
     BrokerTokenClass, BrokerTokenHasher, BrokerTokenIssueRequest, BrokerTokensConfig,
-    ConfiguredExecutionContexts, ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode,
-    PrincipalRole, PrincipalWriteRequest,
+    ConfiguredExecutionContexts, PrincipalRole, PrincipalWriteRequest,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -45,9 +49,7 @@ execution_context = "default"
 allow_access_key_resolution = true
 
 [managed_store]
-type = "sqlite"
-path = {store}
-auto_migrate = true
+type = "postgresql"
 
 [broker_tokens]
 hash_key_ref = {hash_key}
@@ -92,7 +94,6 @@ reserved_names = ["root"]
 existing_usernames = ["carol"]
 "#,
         caller = toml_string(format_args!("file:{}", caller.display())),
-        store = toml_string(directory.join("store.sqlite").display()),
         hash_key = toml_string(format_args!("file:{}", key.display())),
         key = toml_string(key.display()),
         audit = toml_string(directory.join("audit.jsonl").display()),
@@ -103,19 +104,9 @@ existing_usernames = ["carol"]
 /// An administrator with a token, and three people who hold no username:
 /// the store they are written to here has no username settings, as a store
 /// that predates them has none.
-fn seed(directory: &FixtureDir, key: &Path) -> String {
+async fn seed(pg: &ManagedFixture, key: &Path) -> String {
     let contexts = ConfiguredExecutionContexts::from_config(None).unwrap();
-    let store = ManagedStore::open(
-        &ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: directory.join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        },
-        &contexts,
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = pg.store();
     for (id, role, email) in [
         ("admin", PrincipalRole::Admin, None),
         ("usr-ann", PrincipalRole::User, Some("Ann@example.com")),
@@ -137,6 +128,7 @@ fn seed(directory: &FixtureDir, key: &Path) -> String {
                 },
                 &contexts,
             )
+            .await
             .unwrap();
     }
     let hasher = BrokerTokenHasher::load(&BrokerTokensConfig {
@@ -156,6 +148,7 @@ fn seed(directory: &FixtureDir, key: &Path) -> String {
                 created_by: "test".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -305,13 +298,14 @@ async fn administrator_commands_name_existing_accounts_and_issue_tokens_for_acco
         .secret_file("key", URL_SAFE_NO_PAD.encode([41_u8; 32]))
         .unwrap();
     let caller = directory.secret_file("caller", CALLER_CREDENTIAL).unwrap();
-    let token = seed(&directory, &key);
+    let pg = ManagedFixture::new().await;
+    let token = seed(&pg, &key).await;
     let cli = Cli {
         token_path: directory.secret_file("admin.token", token).unwrap(),
         url: String::new(),
     };
     let broker = application
-        .config_document(document(&directory, &key, &caller))
+        .managed_document(&pg, document(&directory, &key, &caller))
         .start()
         .await
         .unwrap();

@@ -3,7 +3,6 @@ use super::*;
 use crate::tests::mcp;
 use agent_access_core::{TrustedCallerConfig, TrustedCallerContextMode};
 use axum::http::{HeaderMap, HeaderValue};
-use rusqlite::params;
 
 const MCP_ORIGIN: &str = "https://broker.example.test";
 const ISSUER: &str = "http://localhost";
@@ -80,26 +79,28 @@ async fn rejection(
     )
 }
 
-fn expire_and_revoke_fixture_tokens(apps: &Apps) {
+async fn expire_and_revoke_fixture_tokens(apps: &Apps) {
     let snapshot = apps.fixture.state.current();
     let hasher = snapshot.runtime.broker_token_hasher().unwrap();
     let expired = hasher.hash(&apps.fixture.agent_tokens[0]).unwrap();
     let revoked = hasher.hash(&apps.fixture.agent_tokens[1]).unwrap();
-    let conn = rusqlite::Connection::open(&apps.fixture.store_path).unwrap();
+    let conn = apps.fixture.database.store().pg_client().await;
     let earlier = "2000-01-01T00:00:00Z";
     assert_eq!(
         conn.execute(
-            "UPDATE broker_tokens SET expires_at = ?2 WHERE token_hash = ?1",
-            params![expired, earlier]
+            "UPDATE broker_tokens SET expires_at = $2 WHERE token_hash = $1",
+            &[&expired, &earlier]
         )
+        .await
         .unwrap(),
         1
     );
     assert_eq!(
         conn.execute(
-            "UPDATE broker_tokens SET revoked_at = ?2, revoked_by = 'test' WHERE token_hash = ?1",
-            params![revoked, earlier],
+            "UPDATE broker_tokens SET revoked_at = $2, revoked_by = 'test' WHERE token_hash = $1",
+            &[&revoked, &earlier]
         )
+        .await
         .unwrap(),
         1
     );
@@ -108,7 +109,7 @@ fn expire_and_revoke_fixture_tokens(apps: &Apps) {
 #[tokio::test]
 async fn mcp_401_discovery_changes_only_the_challenge_for_every_method_and_token_state() {
     let apps = discovery_fixture().await;
-    expire_and_revoke_fixture_tokens(&apps);
+    expire_and_revoke_fixture_tokens(&apps).await;
     let expired = apps.fixture.agent_tokens[0].as_str();
     let revoked = apps.fixture.agent_tokens[1].as_str();
     let credentials = [None, Some(UNKNOWN_TOKEN), Some(expired), Some(revoked)];

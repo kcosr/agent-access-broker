@@ -98,6 +98,18 @@ impl DeploymentApproval {
             )
             .await?
             .ok_or(DeploymentError::Invalid)?;
+        Self::decode(&row)
+    }
+
+    pub(in crate::postgresql) fn decode_authority(
+        row: Option<tokio_postgres::Row>,
+    ) -> Result<(Self, bool)> {
+        let row = row.ok_or(DeploymentError::Invalid)?;
+        let owned = row.try_get("owned").map_err(|_| DeploymentError::Invalid)?;
+        Ok((Self::decode(&row)?, owned))
+    }
+
+    fn decode(row: &tokio_postgres::Row) -> Result<Self> {
         let invalid = |_| DeploymentError::Invalid;
         let settings: &[u8] = row.try_get("settings_digest").map_err(invalid)?;
         let allowed: serde_json::Value = row.try_get("allowed_builds").map_err(invalid)?;

@@ -87,63 +87,70 @@ fn golden_hex(value: &str) -> Vec<u8> {
         .collect()
 }
 
-fn store_with_golden_stored_credentials() -> (TempDir, ManagedStore) {
+async fn store_with_golden_stored_credentials() -> (TempDir, ManagedStore) {
     let temp = TempDir::new().unwrap();
-    let store = ManagedStore::open(
-        &store_config(&temp.path().join("store.sqlite")), &test_execution_contexts(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
-    create_alice(&store);
+    let store = crate::postgresql::test_support::ManagedFixture::new()
+        .await
+        .store();
+    create_alice(&store).await;
     {
-        let conn = store.connection.lock().unwrap();
+        let conn = store.pg_client().await;
         for golden in &GOLDEN_STORED_CREDENTIALS {
             conn.execute(
                 "INSERT INTO credentials
                  (credential_id, owner_principal_id, owner_kind, service, name, profile,
                   credential_kind, metadata_json, secret_backend, secret_ref, material_version,
                   status, created_at, updated_at, created_by, updated_by, verification_status)
-                 VALUES (?1, 'alice', 'user', ?2, 'default', ?3, ?4, ?5, 'sqlite_encrypted', ?6, ?7,
+                 VALUES ($1, 'alice', 'user', $2, 'default', $3, $4, $5, 'sqlite_encrypted', $6, $7,
                          'active', '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', 'admin', 'admin',
                          'not_verified')",
-                params![
-                    golden.credential_id,
-                    golden.service,
-                    golden.profile,
-                    golden.credential_kind,
-                    golden.metadata_json,
-                    golden.secret_ref,
-                    golden.material_version,
+                &[
+                    &golden.credential_id,
+                    &golden.service,
+                    &golden.profile,
+                    &golden.credential_kind,
+                    &golden.metadata_json,
+                    &golden.secret_ref,
+                    &golden.material_version,
                 ],
             )
+            .await
             .unwrap();
             conn.execute(
                 "INSERT INTO credential_secret_material
                  (secret_ref, credential_id, backend, secret_ciphertext, secret_nonce, key_id,
                   created_at, updated_at)
-                 VALUES (?1, ?2, 'sqlite_encrypted', ?3, ?4, 'k1', '2026-10-13T00:00:00Z',
+                 VALUES ($1, $2, 'sqlite_encrypted', $3, $4, 'k1', '2026-10-13T00:00:00Z',
                          '2026-10-13T00:00:00Z')",
-                params![
-                    golden.secret_ref,
-                    golden.credential_id,
-                    golden_hex(golden.ciphertext_hex),
-                    golden_hex(golden.nonce_hex),
+                &[
+                    &golden.secret_ref,
+                    &golden.credential_id,
+                    &golden_hex(golden.ciphertext_hex),
+                    &golden_hex(golden.nonce_hex),
                 ],
             )
+            .await
             .unwrap();
         }
     }
     (temp, store)
 }
 
-#[test]
-fn stored_credential_rows_from_baseline_resolve_without_reentry() {
-    let (_temp, store) = store_with_golden_stored_credentials();
+#[tokio::test]
+async fn stored_credential_rows_from_baseline_resolve_without_reentry() {
+    let (_temp, store) = store_with_golden_stored_credentials().await;
     let ring = key_ring("k1");
-    store.check_ready(Some(&ring)).unwrap();
+    store.check_ready(Some(&ring)).await.unwrap();
     for golden in &GOLDEN_STORED_CREDENTIALS {
         let credential = store
-            .resolve_user_credential(&ring, "alice", golden.service, "default", &[golden.profile.to_string()])
+            .resolve_user_credential(
+                &ring,
+                "alice",
+                golden.service,
+                "default",
+                &[golden.profile.to_string()],
+            )
+            .await
             .unwrap();
         assert_eq!(
             credential.kind().as_str(),
@@ -163,12 +170,19 @@ fn stored_credential_rows_from_baseline_resolve_without_reentry() {
     }
 }
 
-#[test]
-fn imported_username_token_row_from_baseline_resolves_for_a_command() {
-    let (_temp, store) = store_with_golden_stored_credentials();
+#[tokio::test]
+async fn imported_username_token_row_from_baseline_resolves_for_a_command() {
+    let (_temp, store) = store_with_golden_stored_credentials().await;
     let ring = key_ring("k1");
     let credential = store
-        .resolve_user_command_credential(&ring, "alice", "ticketing", "default", &["username-token".to_string()])
+        .resolve_user_command_credential(
+            &ring,
+            "alice",
+            "ticketing",
+            "default",
+            &["username-token".to_string()],
+        )
+        .await
         .unwrap();
     assert_eq!(
         credential.kind(),
@@ -176,11 +190,12 @@ fn imported_username_token_row_from_baseline_resolves_for_a_command() {
     );
 }
 
-#[test]
-fn stored_credential_aad_is_derived_from_frozen_row_fields() {
-    let (_temp, store) = store_with_golden_stored_credentials();
-    let conn = store.connection.lock().unwrap();
-    let row = encrypted_credential_by_tuple(&conn, "alice", "jira", "default").unwrap();
+#[tokio::test]
+async fn stored_credential_aad_is_derived_from_frozen_row_fields() {
+    let (_temp, store) = store_with_golden_stored_credentials().await;
+    let row = encrypted_credential_by_tuple(&store.test_writer().await, "alice", "jira", "default")
+        .await
+        .unwrap();
     assert_eq!(
         credential_aad(&row).bytes(),
         "schema_version=002_credential_secret_material;\
@@ -190,7 +205,10 @@ fn stored_credential_aad_is_derived_from_frozen_row_fields() {
          secret_backend=sqlite_encrypted;secret_ref=sqlite:804ab3da-42ba-4b0b-8144-16289ad01822;\
          material_version=04bd9663-c38d-4ed3-8af0-3ad5cdd521b8;key_id=k1"
     );
-    let row = encrypted_credential_by_tuple(&conn, "alice", "ticketing", "default").unwrap();
+    let row =
+        encrypted_credential_by_tuple(&store.test_writer().await, "alice", "ticketing", "default")
+            .await
+            .unwrap();
     assert_eq!(
         credential_aad(&row).bytes(),
         "schema_version=002_credential_secret_material;\
@@ -241,43 +259,45 @@ const GOLDEN_ATLASSIAN_STORED_CREDENTIALS: [GoldenStoredCredential; 2] = [
 
 /// The baseline store with the vendor-level Atlassian rows added beside the
 /// rows above, inserted with the same columns.
-fn store_with_golden_atlassian_stored_credentials() -> (TempDir, ManagedStore) {
-    let (temp, store) = store_with_golden_stored_credentials();
+async fn store_with_golden_atlassian_stored_credentials() -> (TempDir, ManagedStore) {
+    let (temp, store) = store_with_golden_stored_credentials().await;
     {
-        let conn = store.connection.lock().unwrap();
+        let conn = store.pg_client().await;
         for golden in &GOLDEN_ATLASSIAN_STORED_CREDENTIALS {
             conn.execute(
                 "INSERT INTO credentials
                  (credential_id, owner_principal_id, owner_kind, service, name, profile,
                   credential_kind, metadata_json, secret_backend, secret_ref, material_version,
                   status, created_at, updated_at, created_by, updated_by, verification_status)
-                 VALUES (?1, 'alice', 'user', ?2, 'default', ?3, ?4, ?5, 'sqlite_encrypted', ?6, ?7,
+                 VALUES ($1, 'alice', 'user', $2, 'default', $3, $4, $5, 'sqlite_encrypted', $6, $7,
                          'active', '2026-10-16T00:00:00Z', '2026-10-16T00:00:00Z', 'admin', 'admin',
                          'not_verified')",
-                params![
-                    golden.credential_id,
-                    golden.service,
-                    golden.profile,
-                    golden.credential_kind,
-                    golden.metadata_json,
-                    golden.secret_ref,
-                    golden.material_version,
+                &[
+                    &golden.credential_id,
+                    &golden.service,
+                    &golden.profile,
+                    &golden.credential_kind,
+                    &golden.metadata_json,
+                    &golden.secret_ref,
+                    &golden.material_version,
                 ],
             )
+            .await
             .unwrap();
             conn.execute(
                 "INSERT INTO credential_secret_material
                  (secret_ref, credential_id, backend, secret_ciphertext, secret_nonce, key_id,
                   created_at, updated_at)
-                 VALUES (?1, ?2, 'sqlite_encrypted', ?3, ?4, 'k1', '2026-10-16T00:00:00Z',
+                 VALUES ($1, $2, 'sqlite_encrypted', $3, $4, 'k1', '2026-10-16T00:00:00Z',
                          '2026-10-16T00:00:00Z')",
-                params![
-                    golden.secret_ref,
-                    golden.credential_id,
-                    golden_hex(golden.ciphertext_hex),
-                    golden_hex(golden.nonce_hex),
+                &[
+                    &golden.secret_ref,
+                    &golden.credential_id,
+                    &golden_hex(golden.ciphertext_hex),
+                    &golden_hex(golden.nonce_hex),
                 ],
             )
+            .await
             .unwrap();
         }
     }
@@ -294,14 +314,21 @@ fn expected_golden_credential(golden: &GoldenStoredCredential) -> ExecutionCrede
     )
 }
 
-#[test]
-fn vendor_atlassian_rows_resolve_beside_the_product_profile_row() {
-    let (_temp, store) = store_with_golden_atlassian_stored_credentials();
+#[tokio::test]
+async fn vendor_atlassian_rows_resolve_beside_the_product_profile_row() {
+    let (_temp, store) = store_with_golden_atlassian_stored_credentials().await;
     let ring = key_ring("k1");
-    store.check_ready(Some(&ring)).unwrap();
+    store.check_ready(Some(&ring)).await.unwrap();
     for golden in &GOLDEN_ATLASSIAN_STORED_CREDENTIALS {
         let credential = store
-            .resolve_user_credential(&ring, "alice", golden.service, "default", &[golden.profile.to_string()])
+            .resolve_user_credential(
+                &ring,
+                "alice",
+                golden.service,
+                "default",
+                &[golden.profile.to_string()],
+            )
+            .await
             .unwrap();
         assert_eq!(
             credential.kind().as_str(),
@@ -321,13 +348,21 @@ fn vendor_atlassian_rows_resolve_beside_the_product_profile_row() {
     let product = &GOLDEN_STORED_CREDENTIALS[0];
     assert_eq!(
         store
-            .resolve_user_credential(&ring, "alice", "jira", "default", &[product.profile.to_string()])
+            .resolve_user_credential(
+                &ring,
+                "alice",
+                "jira",
+                "default",
+                &[product.profile.to_string()]
+            )
+            .await
             .unwrap(),
         expected_golden_credential(product)
     );
     for profile in ["atlassian-api-token", "atlassian-bearer-token"] {
         let error = store
             .resolve_user_credential(&ring, "alice", "jira", "default", &[profile.to_string()])
+            .await
             .unwrap_err();
         assert!(
             matches!(error, ManagedStoreError::CredentialInvalid(_)),
@@ -336,11 +371,13 @@ fn vendor_atlassian_rows_resolve_beside_the_product_profile_row() {
     }
 }
 
-#[test]
-fn vendor_atlassian_aad_is_derived_from_frozen_row_fields() {
-    let (_temp, store) = store_with_golden_atlassian_stored_credentials();
-    let conn = store.connection.lock().unwrap();
-    let row = encrypted_credential_by_tuple(&conn, "alice", "atlassian", "default").unwrap();
+#[tokio::test]
+async fn vendor_atlassian_aad_is_derived_from_frozen_row_fields() {
+    let (_temp, store) = store_with_golden_atlassian_stored_credentials().await;
+    let row =
+        encrypted_credential_by_tuple(&store.test_writer().await, "alice", "atlassian", "default")
+            .await
+            .unwrap();
     assert_eq!(
         credential_aad(&row).bytes(),
         "schema_version=002_credential_secret_material;\
@@ -350,7 +387,10 @@ fn vendor_atlassian_aad_is_derived_from_frozen_row_fields() {
          secret_backend=sqlite_encrypted;secret_ref=sqlite:8679ed83-4294-4985-87fe-ced8638c90a8;\
          material_version=efc08149-29b8-4cd5-8262-d2acf02ce6a1;key_id=k1"
     );
-    let row = encrypted_credential_by_tuple(&conn, "alice", "confluence", "default").unwrap();
+    let row =
+        encrypted_credential_by_tuple(&store.test_writer().await, "alice", "confluence", "default")
+            .await
+            .unwrap();
     assert_eq!(
         credential_aad(&row).bytes(),
         "schema_version=002_credential_secret_material;\
@@ -364,12 +404,13 @@ fn vendor_atlassian_aad_is_derived_from_frozen_row_fields() {
 
 /// Rewrap re-encrypts every stored row, including product-profile rows no
 /// connection selects, and each still resolves under its own profile.
-#[test]
-fn rewrap_covers_product_and_vendor_atlassian_rows() {
-    let (_temp, store) = store_with_golden_atlassian_stored_credentials();
+#[tokio::test]
+async fn rewrap_covers_product_and_vendor_atlassian_rows() {
+    let (_temp, store) = store_with_golden_atlassian_stored_credentials().await;
     let ring = key_ring_with_keys("k2", &[("k1", 7), ("k2", 8)]);
     let summary = store
         .rewrap_credentials(&ring, "k1", "k2", "admin")
+        .await
         .unwrap();
     let rows = GOLDEN_STORED_CREDENTIALS
         .iter()
@@ -377,7 +418,7 @@ fn rewrap_covers_product_and_vendor_atlassian_rows() {
         .collect::<Vec<_>>();
     assert_eq!(summary.rewrapped, rows.len() as u64);
     assert_eq!(summary.conflicts, 0);
-    assert_eq!(store.active_credential_key_ids().unwrap(), vec!["k2"]);
+    assert_eq!(store.active_credential_key_ids().await.unwrap(), vec!["k2"]);
     let rewrapped = key_ring_with_keys("k2", &[("k2", 8)]);
     for golden in rows {
         assert_eq!(
@@ -389,6 +430,7 @@ fn rewrap_covers_product_and_vendor_atlassian_rows() {
                     "default",
                     &[golden.profile.to_string()]
                 )
+                .await
                 .unwrap(),
             expected_golden_credential(golden),
             "{}",
@@ -396,7 +438,6 @@ fn rewrap_covers_product_and_vendor_atlassian_rows() {
         );
     }
 }
-
 
 // The scoped API token row. `upsert_user_credential` wrote it for `alice`
 // with key `k1` at de99fcc: an `atlassian-scoped-api-token`/`basic_api_token`
@@ -419,43 +460,45 @@ const GOLDEN_SCOPED_ATLASSIAN_STORED_CREDENTIAL: GoldenStoredCredential = Golden
 
 /// The baseline and vendor-level stores with the scoped API token row
 /// added, inserted with the same columns.
-fn store_with_golden_scoped_atlassian_stored_credential() -> (TempDir, ManagedStore) {
-    let (temp, store) = store_with_golden_atlassian_stored_credentials();
+async fn store_with_golden_scoped_atlassian_stored_credential() -> (TempDir, ManagedStore) {
+    let (temp, store) = store_with_golden_atlassian_stored_credentials().await;
     {
         let golden = &GOLDEN_SCOPED_ATLASSIAN_STORED_CREDENTIAL;
-        let conn = store.connection.lock().unwrap();
+        let conn = store.pg_client().await;
         conn.execute(
             "INSERT INTO credentials
              (credential_id, owner_principal_id, owner_kind, service, name, profile,
               credential_kind, metadata_json, secret_backend, secret_ref, material_version,
               status, created_at, updated_at, created_by, updated_by, verification_status)
-             VALUES (?1, 'alice', 'user', ?2, 'default', ?3, ?4, ?5, 'sqlite_encrypted', ?6, ?7,
+             VALUES ($1, 'alice', 'user', $2, 'default', $3, $4, $5, 'sqlite_encrypted', $6, $7,
                      'active', '2026-10-21T00:00:00Z', '2026-10-21T00:00:00Z', 'admin', 'admin',
                      'not_verified')",
-            params![
-                golden.credential_id,
-                golden.service,
-                golden.profile,
-                golden.credential_kind,
-                golden.metadata_json,
-                golden.secret_ref,
-                golden.material_version,
+            &[
+                &golden.credential_id,
+                &golden.service,
+                &golden.profile,
+                &golden.credential_kind,
+                &golden.metadata_json,
+                &golden.secret_ref,
+                &golden.material_version,
             ],
         )
+        .await
         .unwrap();
         conn.execute(
             "INSERT INTO credential_secret_material
              (secret_ref, credential_id, backend, secret_ciphertext, secret_nonce, key_id,
               created_at, updated_at)
-             VALUES (?1, ?2, 'sqlite_encrypted', ?3, ?4, 'k1', '2026-10-21T00:00:00Z',
+             VALUES ($1, $2, 'sqlite_encrypted', $3, $4, 'k1', '2026-10-21T00:00:00Z',
                      '2026-10-21T00:00:00Z')",
-            params![
-                golden.secret_ref,
-                golden.credential_id,
-                golden_hex(golden.ciphertext_hex),
-                golden_hex(golden.nonce_hex),
+            &[
+                &golden.secret_ref,
+                &golden.credential_id,
+                &golden_hex(golden.ciphertext_hex),
+                &golden_hex(golden.nonce_hex),
             ],
         )
+        .await
         .unwrap();
     }
     (temp, store)
@@ -464,12 +507,12 @@ fn store_with_golden_scoped_atlassian_stored_credential() -> (TempDir, ManagedSt
 /// The scoped API token row decrypts as a Basic credential lent as its own
 /// profile, is never read under the classic profile of the same kind, has
 /// frozen AAD bytes and survives rewrap like every other row.
-#[test]
-fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
+#[tokio::test]
+async fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
     let golden = &GOLDEN_SCOPED_ATLASSIAN_STORED_CREDENTIAL;
-    let (_temp, store) = store_with_golden_scoped_atlassian_stored_credential();
+    let (_temp, store) = store_with_golden_scoped_atlassian_stored_credential().await;
     let ring = key_ring("k1");
-    store.check_ready(Some(&ring)).unwrap();
+    store.check_ready(Some(&ring)).await.unwrap();
     let credential = store
         .resolve_user_credential(
             &ring,
@@ -478,6 +521,7 @@ fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
             "default",
             &[golden.profile.to_string()],
         )
+        .await
         .unwrap();
     assert_eq!(credential.kind().as_str(), "basic_api_token");
     assert_eq!(credential.profile(), Some("atlassian-scoped-api-token"));
@@ -495,12 +539,20 @@ fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
                     golden.profile.to_string()
                 ],
             )
+            .await
             .unwrap(),
         expected_golden_credential(golden)
     );
     for profile in ["atlassian-api-token", "atlassian-bearer-token"] {
         let error = store
-            .resolve_user_credential(&ring, "alice", golden.service, "default", &[profile.to_string()])
+            .resolve_user_credential(
+                &ring,
+                "alice",
+                golden.service,
+                "default",
+                &[profile.to_string()],
+            )
+            .await
             .unwrap_err();
         assert!(
             matches!(error, ManagedStoreError::CredentialInvalid(_)),
@@ -508,8 +560,14 @@ fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
         );
     }
     {
-        let conn = store.connection.lock().unwrap();
-        let row = encrypted_credential_by_tuple(&conn, "alice", golden.service, "default").unwrap();
+        let row = encrypted_credential_by_tuple(
+            &store.test_writer().await,
+            "alice",
+            golden.service,
+            "default",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             credential_aad(&row).bytes(),
             "schema_version=002_credential_secret_material;\
@@ -523,6 +581,7 @@ fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
     let rewrap_ring = key_ring_with_keys("k2", &[("k1", 7), ("k2", 8)]);
     let summary = store
         .rewrap_credentials(&rewrap_ring, "k1", "k2", "admin")
+        .await
         .unwrap();
     assert_eq!(
         summary.rewrapped,
@@ -537,6 +596,7 @@ fn scoped_atlassian_row_resolves_under_its_own_profile_only() {
                 "default",
                 &[golden.profile.to_string()],
             )
+            .await
             .unwrap(),
         expected_golden_credential(golden)
     );

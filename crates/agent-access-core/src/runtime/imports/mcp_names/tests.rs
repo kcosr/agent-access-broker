@@ -53,8 +53,10 @@ fn record(service: &str, names: &[&str]) -> ImportedServiceRecord {
     }
 }
 
-fn runtime(catalog: ImportedCatalog) -> BrokerRuntime {
-    let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config()).unwrap();
+async fn runtime(catalog: ImportedCatalog) -> BrokerRuntime {
+    let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config())
+        .await
+        .unwrap();
     runtime.imported_catalog = Arc::new(catalog);
     runtime
 }
@@ -66,12 +68,12 @@ fn catalog(services: Vec<ImportedServiceRecord>) -> ImportedCatalog {
     }
 }
 
-#[test]
-fn admission_includes_disabled_and_quarantined_but_releases_retired_names() {
+#[tokio::test]
+async fn admission_includes_disabled_and_quarantined_but_releases_retired_names() {
     let mut previous = record("search", &["find-record"]);
     previous.status = ImportedServiceStatus::Disabled;
     previous.actions[0].status = ImportedActionStatus::Quarantined;
-    let runtime = runtime(catalog(vec![previous.clone()]));
+    let runtime = runtime(catalog(vec![previous.clone()])).await;
     let mut proposed = previous;
     proposed
         .actions
@@ -88,9 +90,9 @@ fn admission_includes_disabled_and_quarantined_but_releases_retired_names() {
     runtime.validate_import_mcp_names(&candidate).unwrap();
 }
 
-#[test]
-fn admission_checks_helpers_builtin_boundaries_and_exact_length() {
-    let mut runtime = runtime(ImportedCatalog::default());
+#[tokio::test]
+async fn admission_checks_helpers_builtin_boundaries_and_exact_length() {
+    let mut runtime = runtime(ImportedCatalog::default()).await;
     let fake = Arc::make_mut(&mut runtime.services)
         .get_mut("fake")
         .unwrap();
@@ -126,10 +128,10 @@ fn admission_checks_helpers_builtin_boundaries_and_exact_length() {
     assert!(error.contains("name_too_long"), "{error}");
 }
 
-#[test]
-fn retained_issues_allow_maintenance_and_recovery_but_not_new_colliders() {
+#[tokio::test]
+async fn retained_issues_allow_maintenance_and_recovery_but_not_new_colliders() {
     let previous = record("search", &["find-record", "find_record"]);
-    let runtime = runtime(catalog(vec![previous.clone()]));
+    let runtime = runtime(catalog(vec![previous.clone()])).await;
     let mut candidate = catalog(vec![previous]);
     candidate.services[0].definition.display_name = "New label".into();
     candidate.services[0]
@@ -148,11 +150,11 @@ fn retained_issues_allow_maintenance_and_recovery_but_not_new_colliders() {
     runtime.validate_import_mcp_names(&candidate).unwrap();
 }
 
-#[test]
-fn legacy_incompatible_service_and_action_cannot_be_reactivated() {
+#[tokio::test]
+async fn legacy_incompatible_service_and_action_cannot_be_reactivated() {
     let mut previous = record("search", &["find-record", "find_record"]);
     previous.status = ImportedServiceStatus::Disabled;
-    let disabled_runtime = runtime(catalog(vec![previous.clone()]));
+    let disabled_runtime = runtime(catalog(vec![previous.clone()])).await;
     previous.status = ImportedServiceStatus::Enabled;
     let error = disabled_runtime
         .validate_import_mcp_names(&catalog(vec![previous.clone()]))
@@ -160,7 +162,7 @@ fn legacy_incompatible_service_and_action_cannot_be_reactivated() {
         .to_string();
     assert!(error.contains("enable unavailable"), "{error}");
     previous.actions[0].status = ImportedActionStatus::Disabled;
-    let enabled_runtime = runtime(catalog(vec![previous.clone()]));
+    let enabled_runtime = runtime(catalog(vec![previous.clone()])).await;
     previous.actions[0].status = ImportedActionStatus::Enabled;
     assert!(
         enabled_runtime
@@ -169,9 +171,9 @@ fn legacy_incompatible_service_and_action_cannot_be_reactivated() {
     );
 }
 
-#[test]
-fn malformed_catalog_does_not_masquerade_as_budget_failure() {
-    let mut runtime = runtime(catalog(vec![record("search", &[])]));
+#[tokio::test]
+async fn malformed_catalog_does_not_masquerade_as_budget_failure() {
+    let mut runtime = runtime(catalog(vec![record("search", &[])])).await;
     let fake = Arc::make_mut(&mut runtime.services)
         .get_mut("fake")
         .unwrap();

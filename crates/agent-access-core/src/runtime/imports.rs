@@ -909,8 +909,8 @@ impl BrokerRuntime {
                     let prior = previous
                         .filter(|old| {
                             old.imported_catalog.service(name) == Some(record)
-                                && old.managed_store.as_ref().map(ManagedStore::path)
-                                    == self.managed_store.as_ref().map(ManagedStore::path)
+                                && old.managed_store.as_ref().map(|store| store.term().id())
+                                    == self.managed_store.as_ref().map(|store| store.term().id())
                                 && old
                                     .config
                                     .identity
@@ -1278,7 +1278,7 @@ pub(super) struct BuiltImportedProviders {
 
 /// Build a host-controlled adapter without contacting upstream. Call outside a
 /// managed transaction; token material resolution must not reenter its DB lock.
-pub(super) fn build_providers(
+pub(super) async fn build_providers(
     config: &BrokerConfig,
     catalog: &ImportedCatalog,
     contracts: &ImportedCredentialContracts,
@@ -1376,6 +1376,7 @@ pub(super) fn build_providers(
                                     message: "import transport contract unavailable".into(),
                                 })?,
                         )
+                        .await
                         .map_err(runtime_managed_store_error)?,
                 ),
                 None => continue,
@@ -1555,7 +1556,7 @@ impl BrokerRuntime {
     /// A replacement is the token plaintext the store will write; its digest
     /// binds the store's write proof, and the adapter receives it only as an
     /// opaque credential.
-    pub fn prepare_imported_service_change(
+    pub async fn prepare_imported_service_change(
         &self,
         record: &ImportedServiceRecord,
         transport_override: Option<Option<String>>,
@@ -1693,7 +1694,8 @@ impl BrokerRuntime {
                                 contract
                                     .requirement(ImportedCredentialPurpose::Transport)
                                     .ok_or(ManagedStoreError::CredentialNotFound)?,
-                            )?,
+                            )
+                            .await?,
                     ),
                     None => None,
                 },
@@ -1823,15 +1825,17 @@ impl BrokerRuntime {
             .cloned()
             .ok_or_else(import_credential_unavailable)?;
         let service = service.to_string();
-        managed_store_blocking(move || {
-            store.resolve_imported_secret(
-                &service,
-                ImportedCredentialPurpose::Execution,
-                &version,
-                &ring,
-                &requirement,
-            )
-        })
+        async move {
+            store
+                .resolve_imported_secret(
+                    &service,
+                    ImportedCredentialPurpose::Execution,
+                    &version,
+                    &ring,
+                    &requirement,
+                )
+                .await
+        }
         .await
         .map_err(provider_error_from_managed_store)
     }

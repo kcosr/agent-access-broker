@@ -929,6 +929,8 @@ pub enum ConfluenceBackendError {
     /// reconnect required, or an operation that already recovered), access
     /// for another site, or access Confluence rejected again. Nothing was
     /// sent, or Confluence's 401 applied nothing. Reported unchanged.
+    /// Also carries the host's refusal before a send on either route.
+    /// The failure origin distinguishes that refusal from a lease error.
     #[error("Confluence credential could not be presented")]
     Credential(ProviderError),
     /// The selected static credential or delegated access has no route on
@@ -1059,7 +1061,10 @@ pub(crate) fn confluence_backend_reason_code(error: &ConfluenceBackendError) -> 
         | ConfluenceBackendError::Protocol(_) => ReasonCode::UpstreamProtocolFailed,
         // Never the outcome of reading a response; only presenting a
         // credential reports them.
-        ConfluenceBackendError::Credential(_) => ReasonCode::CredentialInvalid,
+        ConfluenceBackendError::Credential(failure) => failure
+            .reason_code()
+            .standard()
+            .unwrap_or(ReasonCode::CredentialInvalid),
         ConfluenceBackendError::Unroutable(_) => ReasonCode::CredentialNotProvisioned,
     }
 }
@@ -3432,8 +3437,9 @@ pub(crate) async fn send_confluence_request_with_budget(
 
 pub(crate) fn confluence_upstream_error(error: UpstreamError) -> ConfluenceBackendError {
     match error {
-        // Only the SDK's own not-sent classification proves Confluence never
-        // received the request; every other failure may have reached it.
+        // Keep the host's reason and origin. The current hop was refused
+        // before any bytes could reach Confluence.
+        UpstreamError::Authorization(failure) => ConfluenceBackendError::Credential(*failure),
         UpstreamError::NotSent { timed_out, .. } => ConfluenceBackendError::NotSent { timed_out },
         UpstreamError::Timeout => ConfluenceBackendError::NoResponse { timed_out: true },
         UpstreamError::Transport(_) => ConfluenceBackendError::NoResponse { timed_out: false },

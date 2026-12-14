@@ -58,7 +58,7 @@ impl RevocationWorkerSlot {
         worker.stop.cancel();
         let mut task = worker.task;
         match tokio::time::timeout(timeout, &mut task).await {
-            Ok(_) => true,
+            Ok(result) => result.is_ok(),
             Err(_) => {
                 task.abort();
                 false
@@ -84,13 +84,14 @@ async fn run(state: Weak<ReloadableState>, stop: CancellationToken) {
             Some(manager) => {
                 let pass = tokio::select! {
                     () = stop.cancelled() => return,
-                    pass = manager.revoke_due() => pass,
+                    pass = snapshot.worker_pass(manager.revoke_due()) => pass,
                 };
                 match pass {
-                    Ok(next) => next.unwrap_or(MAX_IDLE).clamp(MIN_IDLE, MAX_IDLE),
+                    None => MIN_IDLE,
+                    Some(Ok(next)) => next.unwrap_or(MAX_IDLE).clamp(MIN_IDLE, MAX_IDLE),
                     // A generation a reload has replaced, or an unavailable
                     // store: try again with the current one shortly.
-                    Err(error) => {
+                    Some(Err(error)) => {
                         tracing::debug!(
                             event = "oauth_revocation_pass_deferred",
                             reason = error.code()

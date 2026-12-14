@@ -139,17 +139,17 @@ pub(super) enum RefreshClassification {
     Reuse(InstalledGrant),
 }
 
-fn owned_grant(
-    conn: &Connection,
+async fn owned_grant(
+    conn: &Session,
     registration: &ApplicationRegistration,
     handle_hash: &str,
 ) -> Result<Option<InstalledGrant>, ManagedStoreError> {
-    conn.query_row(
+    conn.fetch_optional(
         "SELECT g.grant_id, g.access_id, a.principal_id, g.last_used_at, g.refresh_token_hash
              FROM application_grants g JOIN application_access a ON a.access_id = g.access_id
-             WHERE g.refresh_handle_hash = ?1 AND g.rotates = 1 AND a.application_id = ?2
-               AND g.client_id IS ?3",
-        params![
+             WHERE g.refresh_handle_hash = $1 AND g.rotates = 1 AND a.application_id = $2
+               AND g.client_id IS NOT DISTINCT FROM $3",
+        bind![
             handle_hash,
             registration.application_id,
             registration.client_id
@@ -164,12 +164,12 @@ fn owned_grant(
             })
         },
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)
 }
 
-pub(super) fn classify_refresh(
-    conn: &Connection,
+pub(super) async fn classify_refresh(
+    conn: &Session,
     hasher: &BrokerTokenHasher,
     registration: &ApplicationRegistration,
     token: &str,
@@ -179,12 +179,13 @@ pub(super) fn classify_refresh(
     let Some(presented) = InstalledRefreshToken::parse(token) else {
         return Ok(RefreshClassification::Unknown);
     };
-    let Some(grant) = owned_grant(conn, registration, &presented.handle_hash(hasher)?)? else {
+    let Some(grant) = owned_grant(conn, registration, &presented.handle_hash(hasher)?).await?
+    else {
         return Ok(RefreshClassification::Unknown);
     };
     if let Some(idle_ttl) = idle_ttl
         && rotating_grant_lapsed(&grant.last_used_at, now, idle_ttl)?
-        && !grant_has_live_broker_token(conn, &grant.grant_id, &normalized_timestamp(now))?
+        && !grant_has_live_broker_token(conn, &grant.grant_id, now).await?
     {
         return Ok(RefreshClassification::Unknown);
     }
@@ -197,19 +198,19 @@ pub(super) fn classify_refresh(
         }));
     }
     let retired = conn
-        .query_row(
+        .fetch_optional(
             "SELECT retired_at, retry_secret_nonce, retry_secret_ciphertext
-             FROM application_grant_retired_tokens WHERE grant_id = ?1 AND refresh_token_hash = ?2",
-            params![grant.grant_id, presented_hash],
+             FROM application_grant_retired_tokens WHERE grant_id = $1 AND refresh_token_hash = $2",
+            bind![grant.grant_id, presented_hash],
             |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<Vec<u8>>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<String>(0)?,
+                    row.get::<Option<Vec<u8>>>(1)?,
+                    row.get::<Option<Vec<u8>>>(2)?,
                 ))
             },
         )
-        .optional()
+        .await
         .map_err(sql_unavailable)?;
     if let Some((retired_at, nonce, ciphertext)) = retired {
         let retired_at = DateTime::parse_from_rfc3339(&retired_at)
@@ -240,14 +241,19 @@ fn retry_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
     now - Duration::seconds(REFRESH_RETRY_SECONDS)
 }
 
-pub(super) fn purge_retired_tokens(
-    conn: &Connection,
+pub(super) async fn purge_retired_tokens(
+    conn: &Session,
     now: DateTime<Utc>,
 ) -> Result<(), ManagedStoreError> {
     conn.execute(
-        "DELETE FROM application_grant_retired_tokens WHERE retired_at < ?1",
-        [retry_cutoff(now).to_rfc3339_opts(SecondsFormat::Nanos, true)],
+        &format!(
+            "DELETE FROM application_grant_retired_tokens WHERE {} < {}",
+            instant_sql("retired_at"),
+            instant_sql("$1")
+        ),
+        bind![retry_cutoff(now).to_rfc3339_opts(SecondsFormat::Nanos, true)],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
@@ -255,8 +261,8 @@ pub(super) fn purge_retired_tokens(
 /// Updates refresh state for a classified current token or retry. The caller
 /// has already checked that the grant can mint and will issue the Broker token
 /// in this same transaction.
-pub(super) fn refresh_for_mint(
-    conn: &Connection,
+pub(super) async fn refresh_for_mint(
+    conn: &Session,
     hasher: &BrokerTokenHasher,
     refresh: InstalledRefresh,
     retry: Option<SealedSecret>,
@@ -281,15 +287,16 @@ pub(super) fn refresh_for_mint(
         conn.execute(
             "UPDATE application_grant_retired_tokens
              SET retry_secret_nonce = NULL, retry_secret_ciphertext = NULL
-             WHERE grant_id = ?1 AND retry_secret_ciphertext IS NOT NULL",
-            [&grant.grant_id],
+             WHERE grant_id = $1 AND retry_secret_ciphertext IS NOT NULL",
+            bind![&grant.grant_id],
         )
+        .await
         .map_err(sql_unavailable)?;
         conn.execute(
             "INSERT INTO application_grant_retired_tokens
              (grant_id, refresh_token_hash, retired_at, retry_secret_nonce, retry_secret_ciphertext)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
+             VALUES ($1, $2, $3, $4, $5)",
+            bind![
                 grant.grant_id,
                 presented_hash,
                 grant_time,
@@ -297,11 +304,13 @@ pub(super) fn refresh_for_mint(
                 sealed.ciphertext
             ],
         )
+        .await
         .map_err(sql_unavailable)?;
         conn.execute(
-            "UPDATE application_grants SET refresh_token_hash = ?2 WHERE grant_id = ?1",
-            params![grant.grant_id, next_hash],
+            "UPDATE application_grants SET refresh_token_hash = $2 WHERE grant_id = $1",
+            bind![grant.grant_id, next_hash],
         )
+        .await
         .map_err(sql_unavailable)?;
         raw_next
     };
@@ -311,8 +320,9 @@ pub(super) fn refresh_for_mint(
         &grant.access_id,
         &grant_time,
         &current,
-    )?;
-    let ended_oldest_broker_token = evict_oldest_live_token(conn, &grant.grant_id, &current)?;
+    )
+    .await?;
+    let ended_oldest_broker_token = evict_oldest_live_token(conn, &grant.grant_id, now).await?;
     Ok(MintedGrant {
         grant_id: grant.grant_id,
         refresh_token: Some(refresh_token),
@@ -322,22 +332,40 @@ pub(super) fn refresh_for_mint(
     })
 }
 
-fn evict_oldest_live_token(
-    conn: &Connection,
+async fn evict_oldest_live_token(
+    conn: &Session,
     grant_id: &str,
-    now: &str,
+    now: DateTime<Utc>,
 ) -> Result<bool, ManagedStoreError> {
+    let rows = conn
+        .records(
+            &format!(
+                "SELECT token_id, created_at FROM broker_tokens WHERE application_grant_id = $1
+          AND {}",
+                live_sql("", "$2")
+            ),
+            bind![grant_id, now.to_rfc3339()],
+        )
+        .await?;
+    if rows.len() < INSTALLED_GRANT_MAX_LIVE_BROKER_TOKENS as usize {
+        return Ok(false);
+    }
+    let mut oldest = None;
+    for row in rows {
+        let order = (
+            stored_instant(&row.get::<String>(1)?)?,
+            row.get::<String>(0)?,
+        );
+        if oldest.as_ref().is_none_or(|previous| order < *previous) {
+            oldest = Some(order);
+        }
+    }
+    let (_, token_id) = oldest.ok_or_else(invalid_refresh_state)?;
     conn.execute(
-        "UPDATE broker_tokens SET revoked_at = ?2, revoked_by = 'system:application_grant_token_limit'
-         WHERE token_id = (
-           SELECT token_id FROM broker_tokens WHERE application_grant_id = ?1
-             AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)
-             AND (SELECT COUNT(*) FROM broker_tokens WHERE application_grant_id = ?1
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)) >= ?3
-           ORDER BY RTRIM(REPLACE(created_at, '+00:00', 'Z'), 'Z'), token_id LIMIT 1
-         )",
-        params![grant_id, now, INSTALLED_GRANT_MAX_LIVE_BROKER_TOKENS],
-    )
+        "UPDATE broker_tokens SET revoked_at = $2, revoked_by = 'system:application_grant_token_limit'
+         WHERE token_id = $1 AND revoked_at IS NULL",
+        bind![token_id, normalized_timestamp(now)],
+    ).await
     .map(|count| count != 0)
     .map_err(sql_unavailable)
 }
@@ -357,7 +385,7 @@ impl ManagedStore {
 
     /// An installed client may end a grant by its refresh handle or revoke one
     /// Broker token of a grant that belongs to that same client.
-    pub fn revoke_installed_application_token(
+    pub async fn revoke_installed_application_token(
         &self,
         hasher: &BrokerTokenHasher,
         registration: &ApplicationRegistration,
@@ -367,16 +395,13 @@ impl ManagedStore {
         if registration.client_type != ApplicationClientType::Public {
             return Ok(ApplicationRevocation::Unknown);
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
         let now = Utc::now();
-        let current = normalized_timestamp(now);
         let actor = format!("application:{}", registration.application_id);
         let outcome = if let Some(token) = InstalledRefreshToken::parse(token) {
-            if let Some(grant) = owned_grant(&tx, registration, &token.handle_hash(hasher)?)? {
-                let revoked_tokens = end_grant(&tx, &grant.grant_id, &actor, &current)?;
+            if let Some(grant) = owned_grant(&tx, registration, &token.handle_hash(hasher)?).await?
+            {
+                let revoked_tokens = end_grant(&tx, &grant.grant_id, &actor, now).await?;
                 ApplicationRevocation::InstalledGrant {
                     principal_id: grant.principal_id,
                     access_id: grant.access_id,
@@ -387,41 +412,40 @@ impl ManagedStore {
                 ApplicationRevocation::Unknown
             }
         } else {
-            revoke_installed_broker_token(
-                &tx,
-                registration,
-                &hasher.hash(token)?,
-                &actor,
-                &current,
-            )?
+            revoke_installed_broker_token(&tx, registration, &hasher.hash(token)?, &actor, now)
+                .await?
         };
-        tx.commit().map_err(sql_unavailable)?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(outcome)
     }
 }
 
-fn revoke_installed_broker_token(
-    conn: &Connection,
+async fn revoke_installed_broker_token(
+    conn: &Session,
     registration: &ApplicationRegistration,
     token_hash: &str,
     actor: &str,
-    now: &str,
+    now: DateTime<Utc>,
 ) -> Result<ApplicationRevocation, ManagedStoreError> {
-    conn.query_row(
-        "UPDATE broker_tokens SET revoked_at = ?2, revoked_by = ?3
-         WHERE token_hash = ?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)
+    conn.fetch_optional(
+        &format!(
+            "UPDATE broker_tokens SET revoked_at = $2, revoked_by = $3
+         WHERE token_hash = $1 AND {}
            AND EXISTS (SELECT 1 FROM application_grants g
              JOIN application_access a ON a.access_id = g.access_id
              WHERE g.grant_id = broker_tokens.application_grant_id
                AND g.access_id = broker_tokens.application_access_id
-               AND g.rotates = 1 AND a.application_id = ?4 AND g.client_id IS ?5)
+               AND g.rotates = 1 AND a.application_id = $4 AND g.client_id IS NOT DISTINCT FROM $5)
          RETURNING token_id, principal_id, application_access_id",
-        params![
+            live_sql("", "$6")
+        ),
+        bind![
             token_hash,
-            now,
+            normalized_timestamp(now),
             actor,
             registration.application_id,
-            registration.client_id
+            registration.client_id,
+            now.to_rfc3339(),
         ],
         |row| {
             Ok(ApplicationRevocation::AccessToken {
@@ -431,7 +455,7 @@ fn revoke_installed_broker_token(
             })
         },
     )
-    .optional()
+    .await
     .map(|revocation| revocation.unwrap_or(ApplicationRevocation::Unknown))
     .map_err(sql_unavailable)
 }

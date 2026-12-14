@@ -85,9 +85,9 @@ use crate::fs_permissions;
 use crate::imports::*;
 use crate::microsoft_oidc::{MicrosoftOidcRuntimeConfig, MicrosoftOidcRuntimeConfigError};
 use crate::network::{
-    ClientCaller, EgressProxyEnvironment, HostNetwork, InheritedNetwork, PreparedOutboundTls,
-    preflight_egress_proxy,
+    ClientCaller, HostNetwork, InheritedNetwork, PreparedOutboundTls, preflight_egress_proxy,
 };
+use crate::postgresql::{deployment::RuntimeInputs, ownership::Permit};
 use crate::{
     AgentInvokeTokenCaveats, ApiServiceSpec, AuditDurability, BrokerConfig, BrokerTokenClass,
     BrokerTokenHasher, BrowserCsrfKey, CredentialConfig, CredentialKeyRing,
@@ -96,12 +96,12 @@ use crate::{
     ManagedPolicyGrantRecord, ManagedPolicyGrantStatusRequest, ManagedPolicyGrantSubjectAddRequest,
     ManagedPolicyGrantSubjectRemoveRequest, ManagedPolicyMutationResult,
     ManagedPolicySubjectCatalog, ManagedResourceCatalog, ManagedStore, ManagedStoreError,
-    ManagedStoreOpenMode, NormalizedPolicyGrant, NormalizedPolicyGrantIssueField,
-    NormalizedPolicyGrantValidationIssue, PolicyGrantConfig, PolicyReadScope,
-    PolicyValidationIssue, PolicyWriteScope, ResourceBoundary, ResourceCatalog,
-    ResourceGroupDefinition, ResourceSelection, ResponseEnvelope, api_service_spec,
-    credential_mode_available, gateway_upstream_authorization, is_safe_identifier,
-    is_safe_principal, normalized_policy_grant_validation_issues, validate_broker_config,
+    NormalizedPolicyGrant, NormalizedPolicyGrantIssueField, NormalizedPolicyGrantValidationIssue,
+    PolicyGrantConfig, PolicyReadScope, PolicyValidationIssue, PolicyWriteScope, ResourceBoundary,
+    ResourceCatalog, ResourceGroupDefinition, ResourceSelection, ResponseEnvelope,
+    api_service_spec, credential_mode_available, gateway_upstream_authorization,
+    is_safe_identifier, is_safe_principal, normalized_policy_grant_validation_issues,
+    validate_broker_config,
 };
 use crate::{ConfigError, HostConfigError, load_secret_ref_value};
 use agent_access_provider::host::{ContractViolation, HookContext, with_provider_context};
@@ -1561,12 +1561,12 @@ fn add_upstream_resource_ownership_hint(
 
 /// The caller-facing form of a pre-authorization lookup failure: lookup
 /// concealment keeps only failures that reveal nothing about the resource,
-/// including the delegated lease failures that describe the caller's OAuth
-/// connection.
+/// including host refusals to dispatch and delegated lease failures that
+/// describe the caller's OAuth connection.
 /// A concealed failure keeps its internal diagnostic code, such as a
 /// provider contract failure's, for the Broker's own records.
 fn public_lookup_scope_error(error: ProviderError) -> ProviderError {
-    if lookup_access::is_public_lease_failure(&error) {
+    if lookup_access::is_public_access_failure(&error) {
         return error;
     }
     match error.reason_code().standard() {
@@ -1968,6 +1968,7 @@ enum PolicyGrantRef {
 
 #[derive(Clone)]
 pub struct BrokerRuntime {
+    inputs: Arc<RuntimeInputs>,
     config: Arc<BrokerConfig>,
     execution_context_registry: crate::ConfiguredExecutionContexts,
     providers: Arc<BTreeMap<String, Arc<dyn Provider>>>,
@@ -1992,7 +1993,7 @@ pub struct BrokerRuntime {
     /// This generation's resource types and their owners.
     resource_types: Arc<EffectiveResourceTypes>,
     policy_snapshot: Arc<ArcSwap<PolicySnapshot>>,
-    policy_mutation_lock: Arc<Mutex<()>>,
+    policy_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     identity_sources: Arc<Vec<IdentitySourceResolver>>,
     managed_store: Option<ManagedStore>,
     credential_key_ring: Option<CredentialKeyRing>,
@@ -2022,6 +2023,20 @@ pub struct BrokerRuntime {
     /// Test-fixture provider instances, inherited by reload candidates.
     /// Empty, and zero-sized, outside test-support builds.
     provider_fixtures: ProviderFixtureSlot,
+}
+
+/// Provider construction is complete. Until the caller starts this stage,
+/// no managed data has been read or changed and no audit writer is opened.
+pub struct PreparedRuntime(
+    std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<BrokerRuntime, RuntimeError>> + Send>,
+    >,
+);
+
+impl PreparedRuntime {
+    pub async fn build(self) -> Result<BrokerRuntime, RuntimeError> {
+        self.0.await
+    }
 }
 
 /// The provider fixtures a test-support runtime was constructed with. Each
@@ -2255,161 +2270,310 @@ struct FinalizeContext {
 }
 
 impl BrokerRuntime {
-    pub fn new(config: BrokerConfig) -> Result<Self, RuntimeError> {
-        let environment = Arc::new(EgressProxyEnvironment::from_process_env()?);
-        Self::new_with_identity_reuse(
-            config,
-            None,
-            environment,
-            Arc::new(AuditRuntimeRegistry::new()),
-            ProviderFixtureSlot::default(),
-        )
+    pub fn runtime_inputs(&self) -> &RuntimeInputs {
+        &self.inputs
     }
 
-    pub fn new_with_audit_registry(
+    pub fn admit_managed(&self) -> Result<Option<Permit>, RuntimeError> {
+        self.managed_store
+            .as_ref()
+            .map(|store| {
+                store
+                    .term()
+                    .admit()
+                    .map_err(|err| runtime_managed_store_error(err.into()))
+            })
+            .transpose()
+    }
+
+    /// Obtain authority for one outbound step. No database guard survives
+    /// this call. Callers check the resulting transfer before dispatch and
+    /// keep it alive until the operation or stream has finished.
+    pub async fn start_managed_transfer(
+        &self,
+    ) -> Result<Option<crate::postgresql::ownership::Transfer>, ManagedStoreError> {
+        let Some(store) = self.managed_store() else {
+            return Ok(None);
+        };
+        store.start_transfer().await.map(Some)
+    }
+
+    fn direct_store(config: &BrokerConfig) -> Option<ManagedStore> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(db) = config.postgresql.as_ref().and_then(|p| p.fixture.as_ref()) {
+            return Some(db.store());
+        }
+        let _ = config;
+        None
+    }
+
+    /// Direct construction for static configurations and isolated in-process
+    /// tests. The serving host supplies a confirmed term for a managed store.
+    pub async fn new(config: BrokerConfig) -> Result<Self, RuntimeError> {
+        let inputs = RuntimeInputs::from_process(
+            &config,
+            false,
+            None,
+            config.local_socket.path.is_some(),
+            None,
+        )?;
+        let store = Self::direct_store(&config);
+        Box::pin(Self::new_with_audit_registry(
+            config,
+            Arc::new(AuditRuntimeRegistry::new()),
+            store,
+            &inputs,
+        ))
+        .await
+    }
+
+    pub async fn new_with_audit_registry(
         config: BrokerConfig,
         audit_registry: Arc<AuditRuntimeRegistry>,
+        store: Option<ManagedStore>,
+        inputs: &RuntimeInputs,
     ) -> Result<Self, RuntimeError> {
-        let environment = Arc::new(EgressProxyEnvironment::from_process_env()?);
-        Self::new_with_identity_reuse(
+        Box::pin(Self::new_with_identity_reuse(
             config,
             None,
-            environment,
+            inputs,
             audit_registry,
             ProviderFixtureSlot::default(),
-        )
+            store,
+        ))
+        .await
     }
 
-    /// A startup runtime, as [`Self::new_with_audit_registry`] builds it,
-    /// except that `fixtures` supply the providers of the configured native
-    /// kinds they name, in this generation and every reload candidate built
-    /// from it. Each named kind must be selected and configured here.
+    /// Same host admission, with explicitly supplied native providers that
+    /// are kept in subsequent reload candidates.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn new_with_provider_fixtures(
+    pub async fn new_with_provider_fixtures(
         config: BrokerConfig,
         audit_registry: Arc<AuditRuntimeRegistry>,
         fixtures: crate::test_support::ProviderFixtures,
+        store: Option<ManagedStore>,
+        inputs: &RuntimeInputs,
     ) -> Result<Self, RuntimeError> {
-        let environment = Arc::new(EgressProxyEnvironment::from_process_env()?);
-        Self::new_with_identity_reuse(
+        Box::pin(Self::new_with_identity_reuse(
             config,
             None,
-            environment,
+            inputs,
             audit_registry,
             ProviderFixtureSlot {
                 fixtures: Some(fixtures),
             },
-        )
-    }
-
-    pub fn new_for_reload(config: BrokerConfig, previous: &Self) -> Result<Self, RuntimeError> {
-        Self::new_with_identity_reuse(
-            config,
-            Some(previous),
-            Arc::clone(previous.network.environment()),
-            Arc::clone(&previous.audit_registry),
-            previous.provider_fixtures.clone(),
-        )
+            store,
+        ))
+        .await
     }
 
     #[cfg(test)]
-    fn new_with_egress_environment(
-        config: BrokerConfig,
-        environment: EgressProxyEnvironment,
-    ) -> Result<Self, RuntimeError> {
-        Self::new_with_identity_reuse(
-            config,
-            None,
-            Arc::new(environment),
-            Arc::new(AuditRuntimeRegistry::new()),
-            ProviderFixtureSlot::default(),
-        )
+    async fn reload_for_test(config: BrokerConfig, previous: &Self) -> Result<Self, RuntimeError> {
+        let inputs = previous.runtime_inputs().reload(&config)?;
+        Self::new_for_reload(config, previous, &inputs).await
     }
 
-    fn new_with_identity_reuse(
+    pub async fn new_for_reload(
+        config: BrokerConfig,
+        previous: &Self,
+        inputs: &RuntimeInputs,
+    ) -> Result<Self, RuntimeError> {
+        Self::prepare_for_reload(config, previous, inputs)
+            .await?
+            .build()
+            .await
+    }
+
+    /// Join the blocking provider constructors separately from asynchronous
+    /// store admission. A host whose deadline passes during construction can
+    /// retain its candidate locks through this wait, then discard the result.
+    pub async fn prepare_for_reload(
+        config: BrokerConfig,
+        previous: &Self,
+        inputs: &RuntimeInputs,
+    ) -> Result<PreparedRuntime, RuntimeError> {
+        let store = previous.managed_store().map(ManagedStore::for_reload);
+        Self::prepare_with_identity_reuse(
+            config,
+            Some(previous),
+            inputs,
+            Arc::clone(&previous.audit_registry),
+            previous.provider_fixtures.clone(),
+            store,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    async fn new_with_egress_environment(
+        config: BrokerConfig,
+        environment: crate::network::EgressProxyEnvironment,
+    ) -> Result<Self, RuntimeError> {
+        let mut inputs = RuntimeInputs::from_process(
+            &config,
+            false,
+            None,
+            config.local_socket.path.is_some(),
+            None,
+        )?;
+        inputs.proxies = environment;
+        let store = Self::direct_store(&config);
+        Self::new_with_audit_registry(
+            config,
+            Arc::new(AuditRuntimeRegistry::new()),
+            store,
+            &inputs,
+        )
+        .await
+    }
+
+    async fn new_with_identity_reuse(
         config: BrokerConfig,
         previous: Option<&Self>,
-        egress_proxy_environment: Arc<EgressProxyEnvironment>,
+        inputs: &RuntimeInputs,
         audit_registry: Arc<AuditRuntimeRegistry>,
         provider_fixtures: ProviderFixtureSlot,
+        store: Option<ManagedStore>,
     ) -> Result<Self, RuntimeError> {
-        validate_broker_config(&config)?;
-        #[cfg(any(test, feature = "test-support"))]
-        if previous.is_none() {
-            provider_fixtures.check_startup(&config)?;
-        }
-        preflight_configured_egress_proxies(&config)?;
-        let network = HostNetwork::new(
-            ProviderLimits::from(&config.limits),
-            PreparedOutboundTls::load(&config.network.outbound_tls)?,
-            egress_proxy_environment,
-            config.network.egress_proxy.clone(),
-        );
-        let broker_token_hasher = config
-            .broker_tokens
-            .as_ref()
-            .map(BrokerTokenHasher::load)
-            .transpose()
-            .map_err(runtime_managed_store_error)?;
-        let stable_signing_key = broker_token_hasher
-            .clone()
-            .map(|hasher| Arc::new(hasher) as Arc<dyn StableSigningKey>);
-        let mut providers = Vec::new();
-        for (registration, backend) in config.providers.registered() {
-            let descriptor = backend.descriptor();
-            // The registration selected by the configuration's table name,
-            // not anything the backend reports, decides its client category.
-            let clients =
-                network.client_factory(ClientCaller::native(registration, &config.deployment));
-            let host = agent_access_provider::host::build_context(
-                network.limits(),
-                &clients,
-                config.attribution.for_service(&descriptor),
-                stable_signing_key.clone().map(|key| {
-                    agent_access_provider::host::service_signing_key(key, &descriptor.service)
-                }),
-            );
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(provider) =
-                provider_fixtures.build(registration.kind(), &descriptor, &host, backend)
-            {
-                providers.push(provider?);
-                continue;
-            }
-            providers.push(ServiceProvider::new(descriptor, backend.build(&host)?));
-        }
-        Self::with_providers_and_identity_reuse(
+        Self::prepare_with_identity_reuse(
             config,
-            providers,
             previous,
-            network,
-            broker_token_hasher,
+            inputs,
             audit_registry,
             provider_fixtures,
+            store,
         )
+        .await?
+        .build()
+        .await
+    }
+
+    async fn prepare_with_identity_reuse(
+        config: BrokerConfig,
+        previous: Option<&Self>,
+        inputs: &RuntimeInputs,
+        audit_registry: Arc<AuditRuntimeRegistry>,
+        provider_fixtures: ProviderFixtureSlot,
+        store: Option<ManagedStore>,
+    ) -> Result<PreparedRuntime, RuntimeError> {
+        let previous = previous.cloned();
+        let inputs = inputs.clone();
+        let permit = Permit::current();
+        let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+        tokio::task::spawn_blocking(move || {
+            let prepare = move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    validate_broker_config(&config)?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if previous.is_none() {
+                        provider_fixtures.check_startup(&config)?;
+                    }
+                    preflight_configured_egress_proxies(&config)?;
+                    let network = HostNetwork::new(
+                        ProviderLimits::from(&config.limits),
+                        inputs.outbound_tls.clone(),
+                        Arc::new(inputs.proxies.clone()),
+                        config.network.egress_proxy.clone(),
+                    )
+                    .with_managed_store(store.clone());
+                    let broker_token_hasher = config
+                        .broker_tokens
+                        .as_ref()
+                        .map(BrokerTokenHasher::load)
+                        .transpose()
+                        .map_err(runtime_managed_store_error)?;
+                    let stable_signing_key = broker_token_hasher
+                        .clone()
+                        .map(|hasher| Arc::new(hasher) as Arc<dyn StableSigningKey>);
+                    let mut providers = Vec::new();
+                    for (registration, backend) in config.providers.registered() {
+                        let descriptor = backend.descriptor();
+                        // The registration selected by the configuration's table name,
+                        // not anything the backend reports, decides its client category.
+                        let clients = network
+                            .client_factory(ClientCaller::native(registration, &config.deployment));
+                        let host = agent_access_provider::host::build_context(
+                            network.limits(),
+                            &clients,
+                            config.attribution.for_service(&descriptor),
+                            stable_signing_key.clone().map(|key| {
+                                agent_access_provider::host::service_signing_key(
+                                    key,
+                                    &descriptor.service,
+                                )
+                            }),
+                        );
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(provider) = provider_fixtures.build(
+                            registration.kind(),
+                            &descriptor,
+                            &host,
+                            backend,
+                        ) {
+                            providers.push(provider?);
+                            continue;
+                        }
+                        providers.push(ServiceProvider::new(descriptor, backend.build(&host)?));
+                    }
+                    Ok(PreparedRuntime(Box::pin(async move {
+                        Self::with_providers_and_identity_reuse(
+                            config,
+                            providers,
+                            previous.as_ref(),
+                            network,
+                            broker_token_hasher,
+                            audit_registry,
+                            provider_fixtures,
+                            store,
+                            &inputs,
+                        )
+                        .await
+                    })))
+                })
+            };
+            match permit {
+                Some(permit) => permit.sync_scope(prepare),
+                None => prepare(),
+            }
+        })
+        .await
+        .map_err(|_| {
+            RuntimeError::Config(ConfigError::Invalid {
+                errors: vec!["provider preparation worker failed".into()],
+            })
+        })?
     }
 
     /// A runtime serving `providers` in place of the configured backends'
     /// own, each with the descriptor it is paired with.
-    pub fn with_providers<P: Into<ServiceProvider>>(
+    pub async fn with_providers<P: Into<ServiceProvider>>(
         config: BrokerConfig,
         providers: impl IntoIterator<Item = P>,
     ) -> Result<Self, RuntimeError> {
         let providers = providers.into_iter().map(Into::into).collect::<Vec<_>>();
+        let inputs = RuntimeInputs::from_process(
+            &config,
+            false,
+            None,
+            config.local_socket.path.is_some(),
+            None,
+        )?;
+        let store = Self::direct_store(&config);
         Self::reject_disabled_development_provider_injection(&config, &providers)?;
         let network = HostNetwork::new(
             ProviderLimits::from(&config.limits),
-            PreparedOutboundTls::load(&config.network.outbound_tls)?,
-            Arc::new(EgressProxyEnvironment::from_process_env()?),
+            inputs.outbound_tls.clone(),
+            Arc::new(inputs.proxies.clone()),
             config.network.egress_proxy.clone(),
-        );
+        )
+        .with_managed_store(store.clone());
         let broker_token_hasher = config
             .broker_tokens
             .as_ref()
             .map(BrokerTokenHasher::load)
             .transpose()
             .map_err(runtime_managed_store_error)?;
-        Self::with_providers_and_identity_reuse(
+        Box::pin(Self::with_providers_and_identity_reuse(
             config,
             providers,
             None,
@@ -2417,10 +2581,14 @@ impl BrokerRuntime {
             broker_token_hasher,
             Arc::new(AuditRuntimeRegistry::new()),
             ProviderFixtureSlot::default(),
-        )
+            store,
+            &inputs,
+        ))
+        .await
     }
 
-    fn with_providers_and_identity_reuse(
+    #[allow(clippy::too_many_arguments)]
+    async fn with_providers_and_identity_reuse(
         mut config: BrokerConfig,
         providers: Vec<ServiceProvider>,
         previous: Option<&Self>,
@@ -2428,330 +2596,351 @@ impl BrokerRuntime {
         broker_token_hasher: Option<BrokerTokenHasher>,
         audit_registry: Arc<AuditRuntimeRegistry>,
         provider_fixtures: ProviderFixtureSlot,
+        store: Option<ManagedStore>,
+        inputs: &RuntimeInputs,
     ) -> Result<Self, RuntimeError> {
-        Self::reject_disabled_development_provider_injection(&config, &providers)?;
-        validate_broker_config(&config)?;
-        let execution_context_registry =
-            crate::ConfiguredExecutionContexts::from_config(config.execution_context.as_ref())?;
-        let node_id: Arc<str> = crate::resolve_node_id(&config.deployment)
-            .map_err(|error| RuntimeError::NodeId {
-                message: error.to_string(),
-            })?
-            .into();
-        preflight_configured_egress_proxies(&config)?;
-        prepare_upload_spool(&config.limits)?;
-        let inherited_network =
-            Arc::new(network.export_inherited_network(&config.network.outbound_tls)?);
-        let mut provider_map = BTreeMap::new();
-        for provider in providers {
-            register_service_provider(&mut provider_map, &config, provider)?;
-        }
-        let managed_store =
-            load_managed_store(&config, &execution_context_registry, previous.is_some())?.map(
-                |store| {
+        // Keep the multi-stage future off the calling task’s stack.
+        Box::pin(async move {
+            Self::reject_disabled_development_provider_injection(&config, &providers)?;
+            validate_broker_config(&config)?;
+            let execution_context_registry =
+                crate::ConfiguredExecutionContexts::from_config(config.execution_context.as_ref())?;
+            let node_id: Arc<str> = crate::resolve_node_id(&config.deployment)
+                .map_err(|error| RuntimeError::NodeId {
+                    message: error.to_string(),
+                })?
+                .into();
+            preflight_configured_egress_proxies(&config)?;
+            prepare_upload_spool(&config.limits)?;
+            let inherited_network =
+                Arc::new(network.export_inherited_network(&config.network.outbound_tls)?);
+            let mut provider_map = BTreeMap::new();
+            for provider in providers {
+                register_service_provider(&mut provider_map, &config, provider)?;
+            }
+            let managed_store = load_managed_store(&config, &execution_context_registry, store)
+                .await?
+                .map(|store| {
                     store.with_microsoft_directory(
                         config.browser_auth.oidc.microsoft.enabled
                             && config.browser_auth.oidc.microsoft.directory_enabled,
                     )
-                },
-            );
-        let credential_key_ring = config
-            .credential_encryption
-            .as_ref()
-            .map(CredentialKeyRing::load)
-            .transpose()
-            .map_err(runtime_managed_store_error)?;
-        let access_key_types = Arc::new(crate::AccessKeyTypes::from_config(&config)?);
-        if let Some(store) = &managed_store {
-            store.configure_identity_token_encryption(credential_key_ring.clone());
-            store.configure_account_usernames(crate::AccountUsernamePolicy::from_config(&config)?);
-            // A saved setting never names an access key type this configuration
-            // does not define, at startup and at every reload. The refusal is
-            // the configuration's: it says which type cannot be removed yet
-            // and who still names it.
-            let referenced = store
-                .access_key_types_still_referenced(&access_key_types)
-                .map_err(runtime_managed_store_error)?;
-            if !referenced.is_empty() {
-                return Err(RuntimeError::Config(ConfigError::Invalid {
-                    errors: referenced
-                        .iter()
-                        .take(10)
-                        .map(crate::AccessKeyTypeStillReferenced::message)
-                        .collect(),
-                }));
-            }
-        }
-        let oauth = if config.oauth.registrations.is_empty() {
-            None
-        } else {
-            let store = managed_store
-                .clone()
-                .ok_or_else(|| RuntimeError::ManagedStore {
-                    message: "OAuth requires managed store".into(),
-                })?;
-            let ring = credential_key_ring
-                .clone()
-                .ok_or_else(|| RuntimeError::ManagedStore {
-                    message: "OAuth requires credential encryption".into(),
-                })?;
-            Some(
-                crate::OAuthManager::new_with_host(
-                    store,
-                    ring,
-                    config.oauth.clone(),
-                    config.providers.registry(),
-                    &network,
-                )
-                .map_err(|error| RuntimeError::ManagedStore {
-                    message: error.to_string(),
-                })?,
-            )
-        };
-        let trusted_callers = load_trusted_callers(&config)?;
-        let applications = trusted_callers::load_applications(&config, &trusted_callers)?;
-        let managed_store = managed_store
-            .map(|store| store.with_application_idle_ttls(applications.refresh_idle_ttls()));
-        let local_password_hasher = config
-            .browser_auth
-            .local_password
-            .pepper_ref
-            .as_deref()
-            .filter(|_| config.browser_auth.enabled && config.browser_auth.local_password.enabled)
-            .map(|secret_ref| {
-                LocalPasswordHasher::load("browser_auth.local_password.pepper_ref", secret_ref)
-            })
-            .transpose()
-            .map_err(runtime_managed_store_error)?;
-        let browser_csrf_key = config
-            .browser_auth
-            .csrf_key_ref
-            .as_deref()
-            .filter(|_| config.browser_auth.enabled)
-            .map(|secret_ref| BrowserCsrfKey::load("browser_auth.csrf_key_ref", secret_ref))
-            .transpose()
-            .map_err(runtime_managed_store_error)?;
-        let microsoft_oidc = MicrosoftOidcRuntimeConfig::from_config(
-            &config.browser_auth.oidc.microsoft,
-            config.browser_auth.public_origin.as_deref(),
-        )?;
-        prepare_managed_admin_roles(
-            &config,
-            managed_store.as_ref(),
-            local_password_hasher.as_ref(),
-            previous.is_none(),
-        )?;
-        validate_managed_policy_subjects(&config, managed_store.as_ref())?;
-        let imported_catalog = managed_store
-            .as_ref()
-            .map(ManagedStore::imported_catalog)
-            .transpose()
-            .map_err(runtime_managed_store_error)?
-            .unwrap_or_default();
-        // Stored imported types join the registry before anything validates
-        // the stored resources and descriptors that use them.
-        let resource_types = EffectiveResourceTypes::composition(config.providers.registry())
-            .with_imported(
-                &imported_catalog,
-                previous.map(|previous| &*previous.resource_types),
-            )
-            .map_err(|message| RuntimeError::ManagedStore { message })?;
-        let imported_credential_contracts =
-            imports::resolve_credential_contracts(&config, &imported_catalog);
-        let mut services = build_service_descriptors(&config, &provider_map, &resource_types)?;
-        for record in &imported_catalog.services {
-            let name = &record.definition.service;
-            if let Some(owner) = imported_service_collision(&config, &services, name) {
-                return Err(RuntimeError::ManagedStore {
-                    message: format!("retained imported service {name} collides with {owner}"),
                 });
-            }
-            let descriptor = imports::descriptor_with_contract(
-                record,
-                &config,
-                resource_types.registry(),
-                imported_credential_contracts.get(name),
-            );
-            // Retained metadata survives an adapter becoming unavailable. The
-            // provider builder fails that service closed on semantic validation.
-            services.insert(name.clone(), Arc::new(descriptor));
-        }
-        let mut invocation_limit_errors = Vec::new();
-        crate::invocation_limits::validate_invocation_limit_service_references(
-            &config,
-            &services,
-            &mut invocation_limit_errors,
-        );
-        crate::finish_validation(invocation_limit_errors)?;
-        if config.imports.enabled
-            && let (Some(store), Some(ring)) = (&managed_store, &credential_key_ring)
-        {
-            store
-                .check_active_credential_keys(ring)
+            let credential_key_ring = config
+                .credential_encryption
+                .as_ref()
+                .map(CredentialKeyRing::load)
+                .transpose()
                 .map_err(runtime_managed_store_error)?;
-        }
-        let imports::BuiltImportedProviders {
-            providers: imported_providers,
-            gateway_diagnostics: imported_gateway_diagnostics,
-        } = imports::build_providers(
-            &config,
-            &imported_catalog,
-            &imported_credential_contracts,
-            resource_types.registry(),
-            managed_store.as_ref(),
-            credential_key_ring.as_ref(),
-            &network,
-        )?;
-        let mut command_providers = BTreeMap::new();
-        let mut imported_gateways = BTreeMap::new();
-        for (service, provider) in imported_providers {
-            if let Some(command) = provider.command() {
-                command_providers.insert(service.clone(), command.clone());
+            let access_key_types = Arc::new(crate::AccessKeyTypes::from_config(&config)?);
+            if let Some(store) = &managed_store {
+                store.configure_identity_token_encryption(credential_key_ring.clone());
+                store.configure_account_usernames(crate::AccountUsernamePolicy::from_config(
+                    &config,
+                )?);
+                // A saved setting never names an access key type this configuration
+                // does not define, at startup and at every reload. The refusal is
+                // the configuration's: it says which type cannot be removed yet
+                // and who still names it.
+                let referenced = store
+                    .access_key_types_still_referenced(&access_key_types)
+                    .await
+                    .map_err(runtime_managed_store_error)?;
+                if !referenced.is_empty() {
+                    return Err(RuntimeError::Config(ConfigError::Invalid {
+                        errors: referenced
+                            .iter()
+                            .take(10)
+                            .map(crate::AccessKeyTypeStillReferenced::message)
+                            .collect(),
+                    }));
+                }
             }
-            if let Some(gateway) = provider.gateway() {
-                imported_gateways.insert(service.clone(), gateway.clone());
-            }
-            if let Some(provider) = provider.provider() {
-                provider_map.insert(
-                    service.clone(),
-                    ServiceProvider::new(
-                        (**services.get(&service).expect("retained import descriptor")).clone(),
-                        provider,
-                    ),
+            let oauth = if config.oauth.registrations.is_empty() {
+                None
+            } else {
+                let store = managed_store
+                    .clone()
+                    .ok_or_else(|| RuntimeError::ManagedStore {
+                        message: "OAuth requires managed store".into(),
+                    })?;
+                let ring =
+                    credential_key_ring
+                        .clone()
+                        .ok_or_else(|| RuntimeError::ManagedStore {
+                            message: "OAuth requires credential encryption".into(),
+                        })?;
+                Some(
+                    crate::OAuthManager::new_with_host(
+                        store,
+                        ring,
+                        config.oauth.clone(),
+                        config.providers.registry(),
+                        &network,
+                    )
+                    .map_err(|error| RuntimeError::ManagedStore {
+                        message: error.to_string(),
+                    })?,
+                )
+            };
+            let trusted_callers = load_trusted_callers(&config)?;
+            let applications = trusted_callers::load_applications(&config, &trusted_callers)?;
+            let managed_store = managed_store
+                .map(|store| store.with_application_idle_ttls(applications.refresh_idle_ttls()));
+            let local_password_hasher = config
+                .browser_auth
+                .local_password
+                .pepper_ref
+                .as_deref()
+                .filter(|_| {
+                    config.browser_auth.enabled && config.browser_auth.local_password.enabled
+                })
+                .map(|secret_ref| {
+                    LocalPasswordHasher::load("browser_auth.local_password.pepper_ref", secret_ref)
+                })
+                .transpose()
+                .map_err(runtime_managed_store_error)?;
+            let browser_csrf_key = config
+                .browser_auth
+                .csrf_key_ref
+                .as_deref()
+                .filter(|_| config.browser_auth.enabled)
+                .map(|secret_ref| BrowserCsrfKey::load("browser_auth.csrf_key_ref", secret_ref))
+                .transpose()
+                .map_err(runtime_managed_store_error)?;
+            let microsoft_oidc = MicrosoftOidcRuntimeConfig::from_config(
+                &config.browser_auth.oidc.microsoft,
+                config.browser_auth.public_origin.as_deref(),
+            )?;
+            prepare_managed_admin_roles(
+                &config,
+                managed_store.as_ref(),
+                local_password_hasher.as_ref(),
+                previous.is_none(),
+            )
+            .await?;
+            validate_managed_policy_subjects(&config, managed_store.as_ref()).await?;
+            let imported_catalog = match &managed_store {
+                Some(store) => store
+                    .imported_catalog()
+                    .await
+                    .map_err(runtime_managed_store_error)?,
+                None => Default::default(),
+            };
+            // Stored imported types join the registry before anything validates
+            // the stored resources and descriptors that use them.
+            let resource_types = EffectiveResourceTypes::composition(config.providers.registry())
+                .with_imported(
+                    &imported_catalog,
+                    previous.map(|previous| &*previous.resource_types),
+                )
+                .map_err(|message| RuntimeError::ManagedStore { message })?;
+            let imported_credential_contracts =
+                imports::resolve_credential_contracts(&config, &imported_catalog);
+            let mut services = build_service_descriptors(&config, &provider_map, &resource_types)?;
+            for record in &imported_catalog.services {
+                let name = &record.definition.service;
+                if let Some(owner) = imported_service_collision(&config, &services, name) {
+                    return Err(RuntimeError::ManagedStore {
+                        message: format!("retained imported service {name} collides with {owner}"),
+                    });
+                }
+                let descriptor = imports::descriptor_with_contract(
+                    record,
+                    &config,
+                    resource_types.registry(),
+                    imported_credential_contracts.get(name),
                 );
+                // Retained metadata survives an adapter becoming unavailable. The
+                // provider builder fails that service closed on semantic validation.
+                services.insert(name.clone(), Arc::new(descriptor));
             }
-        }
-        let source_config = config.clone();
-        imports::effective_credentials_with_contracts(
-            &mut config,
-            &imported_catalog,
-            &imported_credential_contracts,
-        );
-        // Imports add connections offline validation cannot see. The
-        // published connections hold their implicit types.
-        let connection_errors = crate::connections::resolve_effective_connections(
-            &mut config.credentials,
-            &services,
-            &config.gateways,
-            &config.oauth,
-            config.providers.registry(),
-        );
-        if !connection_errors.is_empty() {
-            return Err(RuntimeError::Config(ConfigError::Invalid {
-                errors: connection_errors,
-            }));
-        }
-        let policy_snapshot = Arc::new(ArcSwap::from_pointee(load_policy_snapshot(
-            &imports::retention_config_with_contracts(
+            let mut invocation_limit_errors = Vec::new();
+            crate::invocation_limits::validate_invocation_limit_service_references(
+                &config,
+                &services,
+                &mut invocation_limit_errors,
+            );
+            crate::finish_validation(invocation_limit_errors)?;
+            if config.imports.enabled
+                && let (Some(store), Some(ring)) = (&managed_store, &credential_key_ring)
+            {
+                store
+                    .check_active_credential_keys(ring)
+                    .await
+                    .map_err(runtime_managed_store_error)?;
+            }
+            let imports::BuiltImportedProviders {
+                providers: imported_providers,
+                gateway_diagnostics: imported_gateway_diagnostics,
+            } = imports::build_providers(
                 &config,
                 &imported_catalog,
                 &imported_credential_contracts,
-            ),
-            managed_store.as_ref(),
-            &services,
-            &imported_catalog,
-            resource_types.registry(),
-        )?));
-        let audit = AuditSink::new(
-            config.audit.as_ref(),
-            &config.limits,
-            Arc::clone(&audit_registry),
-            &node_id,
+                resource_types.registry(),
+                managed_store.as_ref(),
+                credential_key_ring.as_ref(),
+                &network,
+            )
+            .await?;
+            let mut command_providers = BTreeMap::new();
+            let mut imported_gateways = BTreeMap::new();
+            for (service, provider) in imported_providers {
+                if let Some(command) = provider.command() {
+                    command_providers.insert(service.clone(), command.clone());
+                }
+                if let Some(gateway) = provider.gateway() {
+                    imported_gateways.insert(service.clone(), gateway.clone());
+                }
+                if let Some(provider) = provider.provider() {
+                    provider_map.insert(
+                        service.clone(),
+                        ServiceProvider::new(
+                            (**services.get(&service).expect("retained import descriptor")).clone(),
+                            provider,
+                        ),
+                    );
+                }
+            }
+            let source_config = config.clone();
+            imports::effective_credentials_with_contracts(
+                &mut config,
+                &imported_catalog,
+                &imported_credential_contracts,
+            );
+            // Imports add connections offline validation cannot see. The
+            // published connections hold their implicit types.
+            let connection_errors = crate::connections::resolve_effective_connections(
+                &mut config.credentials,
+                &services,
+                &config.gateways,
+                &config.oauth,
+                config.providers.registry(),
+            );
+            if !connection_errors.is_empty() {
+                return Err(RuntimeError::Config(ConfigError::Invalid {
+                    errors: connection_errors,
+                }));
+            }
+            let policy_snapshot = Arc::new(ArcSwap::from_pointee(
+                load_policy_snapshot(
+                    &imports::retention_config_with_contracts(
+                        &config,
+                        &imported_catalog,
+                        &imported_credential_contracts,
+                    ),
+                    managed_store.as_ref(),
+                    &services,
+                    &imported_catalog,
+                    resource_types.registry(),
+                )
+                .await?,
+            ));
+            let audit = AuditSink::new(
+                config.audit.as_ref(),
+                &config.limits,
+                Arc::clone(&audit_registry),
+                &node_id,
+                if previous.is_none() {
+                    AuditOpenMode::Startup
+                } else {
+                    AuditOpenMode::Reload
+                },
+            )?;
+            let invocation_limits =
+                Arc::new(crate::ConfiguredInvocationLimits::from_config(&config));
+            let identity_sources =
+                load_identity_sources(&config, managed_store.clone(), broker_token_hasher.clone())?;
+            trusted_callers::validate_caller_principal_credentials(
+                &trusted_callers,
+                &identity_sources,
+            )?;
+            let mut gateways = config
+                .gateways
+                .iter()
+                .map(|(service, gateway)| {
+                    let module =
+                        gateway
+                            .module_config(config.providers.registry())
+                            .map_err(|message| {
+                                RuntimeError::Config(ConfigError::Invalid {
+                                    errors: vec![format!("gateways.{service}: {message}")],
+                                })
+                            })?;
+                    let protocol =
+                        module
+                            .build(&gateway.service_context(service))
+                            .map_err(|error| {
+                                RuntimeError::Config(ConfigError::Invalid {
+                                    errors: error.diagnostics().to_vec(),
+                                })
+                            })?;
+                    Ok((service.clone(), protocol))
+                })
+                .collect::<Result<BTreeMap<_, _>, RuntimeError>>()?;
+            gateways.extend(imported_gateways);
+            let mut gateway_configs = config.gateways.clone();
+            gateway_configs.extend(imports::managed_gateway_configs(&config, &imported_catalog));
+            let mut runtime = Self {
+                inputs: Arc::new(inputs.clone()),
+                gateways: Arc::new(gateways),
+                gateway_configs: Arc::new(gateway_configs),
+                identity_sources: Arc::new(identity_sources),
+                audit,
+                effective_credentials: Arc::new(config.credentials.clone()),
+                config: Arc::new(source_config),
+                execution_context_registry,
+                providers: Arc::new(
+                    provider_map
+                        .into_iter()
+                        .map(|(service, provider)| (service, provider.provider))
+                        .collect(),
+                ),
+                command_providers: Arc::new(command_providers),
+                services: Arc::new(services),
+                imported_catalog: Arc::new(imported_catalog),
+                imported_credential_contracts: Arc::new(imported_credential_contracts),
+                imported_gateway_diagnostics: Arc::new(imported_gateway_diagnostics),
+                import_dispatch: Arc::new(BTreeMap::new()),
+                command_registry: previous
+                    .map(|previous| previous.command_registry.clone())
+                    .unwrap_or_default()
+                    .with_store(managed_store.clone()),
+                scoped_mcp: Arc::new(BTreeMap::new()),
+                invocation_limits,
+                resource_types: Arc::new(resource_types),
+                policy_snapshot,
+                policy_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+                managed_store,
+                credential_key_ring,
+                oauth,
+                trusted_callers,
+                applications,
+                access_key_types,
+                broker_token_hasher,
+                local_password_hasher,
+                browser_csrf_key,
+                microsoft_oidc,
+                network,
+                inherited_network,
+                audit_registry,
+                node_id,
+                config_generation: None,
+                resource_cursor_key: Arc::new(discovery::DiscoveryCursorKey::new()),
+                provider_fixtures,
+            };
+            runtime.initialize_import_dispatch(previous);
+            runtime.initialize_scoped_mcp_readiness(None);
+            runtime
+                .check_import_catalog_budgets()
+                .map_err(runtime_managed_store_error)?;
             if previous.is_none() {
-                AuditOpenMode::Startup
-            } else {
-                AuditOpenMode::Reload
-            },
-        )?;
-        let invocation_limits = Arc::new(crate::ConfiguredInvocationLimits::from_config(&config));
-        let identity_sources =
-            load_identity_sources(&config, managed_store.clone(), broker_token_hasher.clone())?;
-        trusted_callers::validate_caller_principal_credentials(
-            &trusted_callers,
-            &identity_sources,
-        )?;
-        let mut gateways = config
-            .gateways
-            .iter()
-            .map(|(service, gateway)| {
-                let module =
-                    gateway
-                        .module_config(config.providers.registry())
-                        .map_err(|message| {
-                            RuntimeError::Config(ConfigError::Invalid {
-                                errors: vec![format!("gateways.{service}: {message}")],
-                            })
-                        })?;
-                let protocol =
-                    module
-                        .build(&gateway.service_context(service))
-                        .map_err(|error| {
-                            RuntimeError::Config(ConfigError::Invalid {
-                                errors: error.diagnostics().to_vec(),
-                            })
-                        })?;
-                Ok((service.clone(), protocol))
-            })
-            .collect::<Result<BTreeMap<_, _>, RuntimeError>>()?;
-        gateways.extend(imported_gateways);
-        let mut gateway_configs = config.gateways.clone();
-        gateway_configs.extend(imports::managed_gateway_configs(&config, &imported_catalog));
-        let mut runtime = Self {
-            gateways: Arc::new(gateways),
-            gateway_configs: Arc::new(gateway_configs),
-            identity_sources: Arc::new(identity_sources),
-            audit,
-            effective_credentials: Arc::new(config.credentials.clone()),
-            config: Arc::new(source_config),
-            execution_context_registry,
-            providers: Arc::new(
-                provider_map
-                    .into_iter()
-                    .map(|(service, provider)| (service, provider.provider))
-                    .collect(),
-            ),
-            command_providers: Arc::new(command_providers),
-            services: Arc::new(services),
-            imported_catalog: Arc::new(imported_catalog),
-            imported_credential_contracts: Arc::new(imported_credential_contracts),
-            imported_gateway_diagnostics: Arc::new(imported_gateway_diagnostics),
-            import_dispatch: Arc::new(BTreeMap::new()),
-            command_registry: previous
-                .map(|previous| previous.command_registry.clone())
-                .unwrap_or_default(),
-            scoped_mcp: Arc::new(BTreeMap::new()),
-            invocation_limits,
-            resource_types: Arc::new(resource_types),
-            policy_snapshot,
-            policy_mutation_lock: Arc::new(Mutex::new(())),
-            managed_store,
-            credential_key_ring,
-            oauth,
-            trusted_callers,
-            applications,
-            access_key_types,
-            broker_token_hasher,
-            local_password_hasher,
-            browser_csrf_key,
-            microsoft_oidc,
-            network,
-            inherited_network,
-            audit_registry,
-            node_id,
-            config_generation: None,
-            resource_cursor_key: Arc::new(discovery::DiscoveryCursorKey::new()),
-            provider_fixtures,
-        };
-        runtime.initialize_import_dispatch(previous);
-        runtime.initialize_scoped_mcp_readiness(None);
-        runtime
-            .check_import_catalog_budgets()
-            .map_err(runtime_managed_store_error)?;
-        if previous.is_none() {
-            runtime.activate_oauth_inner(None)?;
-            runtime.warn_aggregate_mcp_names();
-        }
-        Ok(runtime)
+                runtime.activate_oauth_inner(None).await?;
+                runtime.warn_aggregate_mcp_names();
+            }
+            Ok(runtime)
+        })
+        .await
     }
 
     /// Injected providers must not bypass the deployment gate on
@@ -2799,18 +2988,24 @@ impl BrokerRuntime {
 
     /// Activate only after candidate validation succeeds. Staged reloads must
     /// not change persisted OAuth admission or invalidate a running snapshot.
-    pub fn activate_oauth(&self) -> Result<(), RuntimeError> {
+    pub async fn activate_oauth(&self) -> Result<(), RuntimeError> {
         self.activate_oauth_inner(
             self.managed_store()
                 .map(ManagedStore::microsoft_directory_enabled),
         )
+        .await
     }
 
-    fn activate_oauth_inner(&self, directory_switch: Option<bool>) -> Result<(), RuntimeError> {
+    async fn activate_oauth_inner(
+        &self,
+        directory_switch: Option<bool>,
+    ) -> Result<(), RuntimeError> {
         let result = if let Some(manager) = &self.oauth {
-            manager.activate_with_directory_switch(directory_switch)
+            manager
+                .activate_with_directory_switch(directory_switch)
+                .await
         } else if let Some(store) = &self.managed_store {
-            store.oauth_disable_all(directory_switch)
+            store.oauth_disable_all(directory_switch).await
         } else {
             Ok(())
         };
@@ -2916,9 +3111,11 @@ impl BrokerRuntime {
             Some(store) => {
                 let principal = principal.to_string();
                 let service_name = service.to_string();
-                managed_store_blocking(move || {
-                    store.principal_service_limit(&principal, &service_name)
-                })
+                async move {
+                    store
+                        .principal_service_limit(&principal, &service_name)
+                        .await
+                }
                 .await
                 .and_then(|record| record.map(|record| record.limit()).transpose())
                 .map_err(provider_error_from_managed_store)?
@@ -2941,7 +3138,7 @@ impl BrokerRuntime {
         let overrides = match self.managed_invocation_limit_store(principal) {
             Some(store) => {
                 let principal = principal.to_string();
-                managed_store_blocking(move || store.list_principal_service_limits(&principal))
+                async move { store.list_principal_service_limits(&principal).await }
                     .await
                     .and_then(|records| {
                         records
@@ -3020,228 +3217,244 @@ impl BrokerRuntime {
         self.managed_store.as_ref()
     }
 
-    pub fn create_managed_policy_grant(
+    pub async fn create_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantCreateRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result =
-            store.create_policy_grant(request, |grants, revision, subjects, catalog| {
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .create_policy_grant(request, |grants, revision, subjects, catalog| {
                 self.validate_managed_policy_candidate_for_store(
                     grants, revision, subjects, catalog, &baseline,
                 )
-            })?;
+            })
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn validate_managed_policy_grant_create(
+    pub async fn validate_managed_policy_grant_create(
         &self,
         request: ManagedPolicyGrantCreateRequest,
     ) -> Result<(), ManagedStoreError> {
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        store.validate_policy_grant_create(request, |grants, revision, subjects, catalog| {
-            self.validate_managed_policy_candidate_for_store(
-                grants, revision, subjects, catalog, &baseline,
-            )
-        })
+        let baseline = store.policy_validation_baseline().await?;
+        store
+            .validate_policy_grant_create(request, |grants, revision, subjects, catalog| {
+                self.validate_managed_policy_candidate_for_store(
+                    grants, revision, subjects, catalog, &baseline,
+                )
+            })
+            .await
     }
 
-    pub fn patch_managed_policy_grant(
+    pub async fn patch_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantPatchRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.patch_managed_policy_grant_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn patch_managed_policy_grant_authorized(
+    pub async fn patch_managed_policy_grant_authorized(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.patch_policy_grant_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .patch_policy_grant_authorized(request, scope, |grants, revision, subjects, catalog| {
                 self.validate_managed_policy_candidate_for_store(
                     grants, revision, subjects, catalog, &baseline,
                 )
-            },
-        )?;
+            })
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn add_managed_policy_grant_subject(
+    pub async fn add_managed_policy_grant_subject(
         &self,
         request: ManagedPolicyGrantSubjectAddRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.add_managed_policy_grant_subject_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn add_managed_policy_grant_subject_authorized(
+    pub async fn add_managed_policy_grant_subject_authorized(
         &self,
         request: ManagedPolicyGrantSubjectAddRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.add_policy_grant_subject_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )?;
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .add_policy_grant_subject_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn remove_managed_policy_grant_subject(
+    pub async fn remove_managed_policy_grant_subject(
         &self,
         request: ManagedPolicyGrantSubjectRemoveRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.remove_managed_policy_grant_subject_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn remove_managed_policy_grant_subject_authorized(
+    pub async fn remove_managed_policy_grant_subject_authorized(
         &self,
         request: ManagedPolicyGrantSubjectRemoveRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.remove_policy_grant_subject_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )?;
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .remove_policy_grant_subject_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn validate_managed_policy_grant_patch(
+    pub async fn validate_managed_policy_grant_patch(
         &self,
         request: ManagedPolicyGrantPatchRequest,
     ) -> Result<(), ManagedStoreError> {
         self.validate_managed_policy_grant_patch_authorized(request, &PolicyReadScope::Global)
+            .await
     }
 
-    pub fn validate_managed_policy_grant_patch_authorized(
+    pub async fn validate_managed_policy_grant_patch_authorized(
         &self,
         request: ManagedPolicyGrantPatchRequest,
         scope: &PolicyReadScope,
     ) -> Result<(), ManagedStoreError> {
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        store.validate_policy_grant_patch_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )
+        let baseline = store.policy_validation_baseline().await?;
+        store
+            .validate_policy_grant_patch_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await
     }
 
-    pub fn enable_managed_policy_grant(
+    pub async fn enable_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantStatusRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.enable_managed_policy_grant_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn enable_managed_policy_grant_authorized(
+    pub async fn enable_managed_policy_grant_authorized(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.enable_policy_grant_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )?;
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .enable_policy_grant_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn disable_managed_policy_grant(
+    pub async fn disable_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantStatusRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.disable_managed_policy_grant_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn disable_managed_policy_grant_authorized(
+    pub async fn disable_managed_policy_grant_authorized(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.disable_policy_grant_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )?;
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .disable_policy_grant_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    pub fn delete_managed_policy_grant(
+    pub async fn delete_managed_policy_grant(
         &self,
         request: ManagedPolicyGrantStatusRequest,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
         self.delete_managed_policy_grant_authorized(request, &PolicyWriteScope::Global)
+            .await
     }
 
-    pub fn delete_managed_policy_grant_authorized(
+    pub async fn delete_managed_policy_grant_authorized(
         &self,
         request: ManagedPolicyGrantStatusRequest,
         scope: &PolicyWriteScope,
     ) -> Result<ManagedPolicyMutationResult, ManagedStoreError> {
-        let _guard = self.managed_policy_mutation_guard()?;
+        let _guard = self.managed_policy_mutation_guard().await;
         let store = self.managed_policy_store()?.clone();
-        let baseline = store.policy_validation_baseline()?;
-        let result = store.delete_policy_grant_authorized(
-            request,
-            scope,
-            |grants, revision, subjects, catalog| {
-                self.validate_managed_policy_candidate_for_store(
-                    grants, revision, subjects, catalog, &baseline,
-                )
-            },
-        )?;
+        let baseline = store.policy_validation_baseline().await?;
+        let result = store
+            .delete_policy_grant_authorized(
+                request,
+                scope,
+                |grants, revision, subjects, catalog| {
+                    self.validate_managed_policy_candidate_for_store(
+                        grants, revision, subjects, catalog, &baseline,
+                    )
+                },
+            )
+            .await?;
         self.publish_managed_policy_result(result)
     }
 
-    fn managed_policy_mutation_guard(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, ManagedStoreError> {
-        self.policy_mutation_lock.lock().map_err(|_| {
-            ManagedStoreError::Unavailable("managed policy mutation lock is poisoned".to_string())
-        })
+    async fn managed_policy_mutation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.policy_mutation_lock.lock().await
     }
 
     fn managed_policy_store(&self) -> Result<&ManagedStore, ManagedStoreError> {
@@ -3365,40 +3578,49 @@ impl BrokerRuntime {
     }
 
     pub async fn readiness(&self) -> Result<(), RuntimeError> {
-        self.local_state_readiness().await?;
+        self.check_local_state(true).await?;
+        if let Some(store) = self.managed_store() {
+            store
+                .check_schema_ready()
+                .await
+                .map_err(runtime_managed_store_error)?;
+        }
+        Ok(())
+    }
+
+    pub async fn managed_integrity(&self) -> Result<(), RuntimeError> {
+        if let Some(store) = self.managed_store() {
+            store
+                .check_ready(self.credential_key_ring.as_ref())
+                .await
+                .map_err(runtime_managed_store_error)?;
+        }
+        Ok(())
+    }
+
+    pub async fn local_state_readiness(&self) -> Result<(), RuntimeError> {
+        self.check_local_state(false).await
+    }
+
+    async fn check_local_state(&self, include_credentials: bool) -> Result<(), RuntimeError> {
+        self.audit.check_writable().await?;
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || {
-            for source in runtime.identity_sources.iter() {
-                source.check_ready()?;
+            runtime.non_audit_local_state_readiness()?;
+            if include_credentials {
+                runtime.check_credentials_ready()?;
             }
-            runtime.check_credentials_ready()
+            Ok(())
         })
         .await
         .map_err(|source| RuntimeError::Audit {
-            path: "readiness worker".to_string(),
+            path: "readiness worker".into(),
             source: std::io::Error::other(source),
         })?
     }
 
-    pub async fn local_state_readiness(&self) -> Result<(), RuntimeError> {
-        self.audit.check_writable().await?;
-        let runtime = self.clone();
-        tokio::task::spawn_blocking(move || runtime.non_audit_local_state_readiness())
-            .await
-            .map_err(|source| RuntimeError::Audit {
-                path: "readiness worker".to_string(),
-                source: std::io::Error::other(source),
-            })?
-    }
-
     pub fn non_audit_local_state_readiness(&self) -> Result<(), RuntimeError> {
-        check_upload_spool_writable(&self.config.limits)?;
-        if let Some(store) = &self.managed_store {
-            store
-                .check_ready(self.credential_key_ring.as_ref())
-                .map_err(runtime_managed_store_error)?;
-        }
-        Ok(())
+        check_upload_spool_writable(&self.config.limits)
     }
 
     fn accepts_delegated_credentials(&self, service: &str) -> bool {
@@ -3407,51 +3629,58 @@ impl BrokerRuntime {
             .is_some_and(|descriptor| descriptor.credentials.delegated.is_some())
     }
 
+    /// Validate host-local credentials before offering a standby for election.
+    /// Connections backed by managed state require a published runtime.
+    pub fn check_local_credentials(config: &BrokerConfig) -> Result<(), RuntimeError> {
+        Self::check_credential_sources(&config.credentials, |_, _| Ok(()))
+    }
+
     fn check_credentials_ready(&self) -> Result<(), RuntimeError> {
-        for (service, credential) in &self.effective_credentials.service {
-            check_credential_ready(
-                &format!("credentials.service.{service}"),
-                service,
-                "service",
-                credential,
-            )?;
-        }
-        for (service, credential) in &self.effective_credentials.per_user {
-            let label = format!("credentials.per_user.{service}");
-            if credential.kind == "connection" {
-                self.check_connection_ready(&label, service)?;
-                continue;
+        Self::check_credential_sources(&self.effective_credentials, |label, service| {
+            self.check_connection_ready(label, service)
+        })
+    }
+
+    fn check_credential_sources(
+        sources: &crate::CredentialsConfig,
+        check_connection: impl Fn(&str, &str) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        for (mode, bindings) in [
+            ("service", &sources.service),
+            ("per_user", &sources.per_user),
+            ("lookup", &sources.lookup),
+        ] {
+            for (service, credential) in bindings {
+                let label = format!("credentials.{mode}.{service}");
+                if mode == "per_user" && credential.kind == "connection" {
+                    check_connection(&label, service)?;
+                } else {
+                    check_credential_ready(&label, service, mode, credential)?;
+                }
             }
-            check_credential_ready(&label, service, "per_user", credential)?;
-        }
-        for (service, credential) in &self.effective_credentials.lookup {
-            check_credential_ready(
-                &format!("credentials.lookup.{service}"),
-                service,
-                "lookup",
-                credential,
-            )?;
         }
         Ok(())
     }
 
-    pub fn resolve_identity(
+    pub async fn resolve_identity(
         &self,
         headers: &HeaderMap,
     ) -> Result<IdentityContext, IdentityFailure> {
         let admission = self.admit_ingress(headers)?;
-        self.resolve_admitted_identity(headers, &admission)
+        self.resolve_admitted_identity(headers, &admission).await
     }
 
     /// Resolves the request's identity like [`Self::resolve_identity`],
     /// returning its ingress admission and the attested proof and membership
     /// renewal hint read with it.
-    pub fn resolve_identity_with_admission(
+    pub async fn resolve_identity_with_admission(
         &self,
         headers: &HeaderMap,
     ) -> Result<(IngressAdmission, AdmittedIdentity), IdentityFailure> {
         let admission = self.admit_ingress(headers)?;
-        let admitted = self.resolve_admitted_identity_with_proof(headers, &admission)?;
+        let admitted = self
+            .resolve_admitted_identity_with_proof(headers, &admission)
+            .await?;
         Ok((admission, admitted))
     }
 
@@ -3462,7 +3691,7 @@ impl BrokerRuntime {
         self.audit.check_writable().await
     }
 
-    fn resolve_identity_with_anonymous_fallback(
+    async fn resolve_identity_with_anonymous_fallback(
         &self,
         headers: &HeaderMap,
         admission: &IngressAdmission,
@@ -3480,7 +3709,7 @@ impl BrokerRuntime {
                     token
                 }
             };
-            let resolved = match source.resolve(&token)? {
+            let resolved = match source.resolve(&token).await? {
                 SourceResolution::NoMatch => continue,
                 SourceResolution::Resolved(resolved) => *resolved,
             };
@@ -3502,7 +3731,7 @@ impl BrokerRuntime {
         if seen_identity_header {
             Err(IdentityFailure::Invalid)
         } else if headers.contains_key("x-aw-identity-token-sha256") {
-            self.resolve_forwarded_identity_with_proof(admission)
+            self.resolve_forwarded_identity_with_proof(admission).await
         } else if allow_anonymous_fallback {
             Ok(AdmittedIdentity {
                 identity: IdentityContext::anonymous(),
@@ -3699,28 +3928,29 @@ impl BrokerRuntime {
         .await
     }
 
-    pub fn capabilities(
+    pub async fn capabilities(
         &self,
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
     ) -> CapabilityBundle {
         CapabilityBundle {
             identity: identity.summary(),
-            services: self.visible_services(identity, execution_context),
+            services: self.visible_services(identity, execution_context).await,
         }
     }
 
-    pub fn api_services_for_identity(
+    pub async fn api_services_for_identity(
         &self,
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
     ) -> Vec<ApiServiceSpec> {
         self.api_services_for_mcp_view(identity, execution_context, &crate::mcp::McpView::Aggregate)
+            .await
     }
 
     /// Select a service before cloning schemas and evaluating caller action
     /// visibility. A connection view can only narrow ordinary catalog access.
-    pub fn api_services_for_mcp_view(
+    pub async fn api_services_for_mcp_view(
         &self,
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
@@ -3740,6 +3970,7 @@ impl BrokerRuntime {
             &self.policy_snapshot(),
             view.service(),
         )
+        .await
         .iter()
         .filter_map(|service| {
             let mut spec = api_service_spec(
@@ -3771,7 +4002,7 @@ impl BrokerRuntime {
 
     /// Ordinary agent discovery includes invoke services only. Gateway policy
     /// identities remain available through management and explicit access queries.
-    pub fn visible_services(
+    pub async fn visible_services(
         &self,
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
@@ -3782,6 +4013,7 @@ impl BrokerRuntime {
             &self.policy_snapshot(),
             None,
         )
+        .await
         .iter()
         .filter(|service| matches!(service.descriptor.surface, ServiceSurface::Invoke))
         .map(|service| DiscoveredService {
@@ -4208,9 +4440,9 @@ impl BrokerRuntime {
     /// effective managed group membership come from the same connection as the
     /// OAuth slot update, so withdrawal cannot race between admission and commit.
     /// TOML grants and identity groups come only from the current runtime.
-    pub(crate) fn has_per_user_setup_grant_at_conn(
+    pub(crate) async fn has_per_user_setup_grant_at_conn(
         &self,
-        conn: &rusqlite::Connection,
+        conn: &crate::managed_store::Session,
         owner: &str,
         service: &str,
     ) -> Result<bool, ManagedStoreError> {
@@ -4218,16 +4450,19 @@ impl BrokerRuntime {
             return Ok(false);
         };
         let managed_policy_groups = if self.config.identity.authority == "managed" {
-            Some(crate::managed_store::principal_policy_groups(
-                self.managed_store()
-                    .is_some_and(ManagedStore::microsoft_directory_enabled),
-                conn,
-                owner,
-            )?)
+            Some(
+                crate::managed_store::principal_policy_groups(
+                    self.managed_store()
+                        .is_some_and(ManagedStore::microsoft_directory_enabled),
+                    conn,
+                    owner,
+                )
+                .await?,
+            )
         } else {
             None
         };
-        let principal_kind = crate::managed_store::principal_kind_at_conn(conn, owner)?;
+        let principal_kind = crate::managed_store::principal_kind_at_conn(conn, owner).await?;
         let identity = self.identity_from_principal_groups(
             owner.to_string(),
             principal_kind,
@@ -4242,7 +4477,8 @@ impl BrokerRuntime {
                 has_per_user_setup_grant(&identity, capabilities, &snapshot.grants)
             }
             PolicyAuthority::Managed => {
-                let grants = crate::managed_store::active_policy_grants_at_conn(conn)?
+                let grants = crate::managed_store::active_policy_grants_at_conn(conn)
+                    .await?
                     .into_iter()
                     .flat_map(RuntimePolicyGrant::from_managed)
                     .collect::<Vec<_>>();
@@ -4258,7 +4494,7 @@ impl BrokerRuntime {
 
     /// Ordinary agent service detail; gateways use their protocol surface and
     /// are not advertised through this projection.
-    pub fn service_capabilities(
+    pub async fn service_capabilities(
         &self,
         identity: &IdentityContext,
         execution_context: &ExecutionContext,
@@ -4270,6 +4506,7 @@ impl BrokerRuntime {
             &self.policy_snapshot(),
             Some(service),
         )
+        .await
         .into_iter()
         .find(|service| matches!(service.descriptor.surface, ServiceSurface::Invoke))
         .map(|service| DiscoveredService {
@@ -4280,7 +4517,7 @@ impl BrokerRuntime {
 
     /// The identity of a Git gateway's Basic broker token, with the
     /// membership renewal hint read with it.
-    pub fn resolve_gateway_basic_broker_token(
+    pub async fn resolve_gateway_basic_broker_token(
         &self,
         token: &str,
     ) -> Result<AdmittedIdentity, IdentityFailure> {
@@ -4291,7 +4528,7 @@ impl BrokerRuntime {
             let IdentitySourceResolverKind::BrokerTokens(broker_tokens) = &source.resolver else {
                 continue;
             };
-            let resolved = match broker_tokens.resolve(token)? {
+            let resolved = match broker_tokens.resolve(token).await? {
                 SourceResolution::NoMatch => continue,
                 SourceResolution::Resolved(resolved) => *resolved,
             };
@@ -6081,6 +6318,7 @@ impl BrokerRuntime {
                 let ring = self.credential_key_ring.as_ref().ok_or_else(unavailable)?;
                 let values = store
                     .resolve_resource_attributes(binding, context.as_str(), ring)
+                    .await
                     .map_err(|_| unavailable())?;
                 self.validate_resource_attributes(
                     &binding.resource_type,
@@ -6124,8 +6362,6 @@ impl BrokerRuntime {
                     let invocation = self
                         .command_invocation(permit, deadline, &request, &finalize_context)
                         .await?;
-                    #[cfg(any(test, feature = "test-support"))]
-                    crate::test_support::pause_command_dispatch(&service).await;
                     // Building the request awaited the store; the import must
                     // still dispatch before its credentials reach the command.
                     // Dropping the invocation zeroizes its request and returns
@@ -6640,7 +6876,7 @@ impl BrokerRuntime {
             )
         })?;
         let principal = identity.principal.clone();
-        managed_store_blocking(move || store.active_principal(&principal).map(|_| ()))
+        async move { store.active_principal(&principal).await.map(|_| ()) }
             .await
             .map_err(|error| match error {
                 ManagedStoreError::PrincipalNotFound => ProviderError::deny(
@@ -7593,21 +7829,25 @@ fn prepare_upload_spool(limits: &crate::LimitsConfig) -> Result<(), RuntimeError
     check_upload_spool_writable(limits)
 }
 
-fn load_managed_store(
+async fn load_managed_store(
     config: &BrokerConfig,
     contexts: &crate::ConfiguredExecutionContexts,
-    reload: bool,
+    store: Option<ManagedStore>,
 ) -> Result<Option<ManagedStore>, RuntimeError> {
-    let Some(managed_store) = &config.managed_store else {
-        return Ok(None);
+    let (expected, store) = match (&config.managed_store, store) {
+        (None, None) => return Ok(None),
+        (Some(expected), Some(store)) => (expected, store),
+        _ => {
+            return Err(RuntimeError::ManagedStore {
+                message: "managed operation requires an admitted database owner".into(),
+            });
+        }
     };
-    let mode = if reload {
-        ManagedStoreOpenMode::Reload
-    } else {
-        ManagedStoreOpenMode::Startup
-    };
-    let store =
-        ManagedStore::open(managed_store, contexts, mode).map_err(runtime_managed_store_error)?;
+    if expected.deployment_id != Some(store.term().local().deployment_id) {
+        return Err(RuntimeError::ManagedStore {
+            message: "managed deployment identity differs from the admitted owner".into(),
+        });
+    }
     let environment = crate::AgentTokenIssuanceEnvironment::new(
         config
             .identity
@@ -7618,11 +7858,12 @@ fn load_managed_store(
     );
     store
         .validate_agent_token_issuance_context_references(&environment)
+        .await
         .map_err(runtime_managed_store_error)?;
     Ok(Some(store))
 }
 
-fn prepare_managed_admin_roles(
+async fn prepare_managed_admin_roles(
     config: &BrokerConfig,
     store: Option<&ManagedStore>,
     local_password_hasher: Option<&LocalPasswordHasher>,
@@ -7636,6 +7877,7 @@ fn prepare_managed_admin_roles(
     };
     let principal_count = store
         .principal_count()
+        .await
         .map_err(runtime_managed_store_error)?;
     if config.management.initial_admin.mode == "create_if_empty" && principal_count == 0 {
         if !allow_initial_bootstrap {
@@ -7677,6 +7919,7 @@ fn prepare_managed_admin_roles(
                     min_password_length: config.browser_auth.local_password.min_password_length,
                 },
             )
+            .await
             .map_err(runtime_managed_store_error)?;
         tracing::info!(
             principal_id = %principal_id,
@@ -7687,10 +7930,12 @@ fn prepare_managed_admin_roles(
     if principal_count > 0
         && store
             .active_admin_principal_count()
+            .await
             .map_err(runtime_managed_store_error)?
             == 0
         && !store
             .has_microsoft_blocked_admin()
+            .await
             .map_err(runtime_managed_store_error)?
     {
         if classless_admin_bootstrap_available(config) {
@@ -7706,7 +7951,7 @@ fn prepare_managed_admin_roles(
     Ok(())
 }
 
-fn validate_managed_policy_subjects(
+async fn validate_managed_policy_subjects(
     config: &BrokerConfig,
     store: Option<&ManagedStore>,
 ) -> Result<(), RuntimeError> {
@@ -7727,7 +7972,7 @@ fn validate_managed_policy_subjects(
             }
             let label = format!("policy.grants[{grant_index}].subjects[{subject_index}]");
             if let Some(principal) = subject.strip_prefix("user:") {
-                match store.principal(principal) {
+                match store.principal(principal).await {
                     Ok(_) => {}
                     Err(
                         ManagedStoreError::PrincipalRequired | ManagedStoreError::PrincipalNotFound,
@@ -7739,7 +7984,7 @@ fn validate_managed_policy_subjects(
                     Err(error) => return Err(runtime_managed_store_error(error)),
                 }
             } else if let Some(group) = subject.strip_prefix("group:") {
-                match store.group(group) {
+                match store.group(group).await {
                     Ok(_) => {}
                     Err(ManagedStoreError::GroupNotFound) => {
                         errors.push(format!(
@@ -7758,7 +8003,7 @@ fn validate_managed_policy_subjects(
     }
 }
 
-fn load_policy_snapshot(
+async fn load_policy_snapshot(
     config: &BrokerConfig,
     store: Option<&ManagedStore>,
     services: &BTreeMap<String, Arc<ServiceDescriptor>>,
@@ -7774,11 +8019,9 @@ fn load_policy_snapshot(
             message: "managed policy authority requires managed store".to_string(),
         });
     };
-    let state = store
-        .load_policy_snapshot()
-        .map_err(runtime_managed_store_error)?;
-    let subjects = store
-        .policy_subject_catalog()
+    let (state, subjects) = store
+        .load_policy_for_activation()
+        .await
         .map_err(runtime_managed_store_error)?;
     resource_management::validate_attribute_bindings(resource_types, &state.catalog)
         .map_err(runtime_managed_store_error)?;
@@ -8073,20 +8316,6 @@ fn runtime_managed_store_error(error: ManagedStoreError) -> RuntimeError {
     }
 }
 
-async fn managed_store_blocking<T, F>(operation: F) -> Result<T, ManagedStoreError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, ManagedStoreError> + Send + 'static,
-{
-    // Keep the store work in the caller's span for log correlation.
-    let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(operation))
-        .await
-        .map_err(|error| {
-            ManagedStoreError::Unavailable(format!("managed store task failed: {error}"))
-        })?
-}
-
 fn check_upload_spool_writable(limits: &crate::LimitsConfig) -> Result<(), RuntimeError> {
     let dir = Path::new(&limits.upload_spool_dir);
     fs_permissions::ensure_private_dir(dir).map_err(|source| RuntimeError::UploadSpool {
@@ -8199,17 +8428,10 @@ impl IdentitySourceResolver {
         Ok(TokenExtraction::Token(token))
     }
 
-    fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
+    async fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
         match &self.resolver {
-            IdentitySourceResolverKind::Static(source) => source.resolve(token),
-            IdentitySourceResolverKind::BrokerTokens(source) => source.resolve(token),
-        }
-    }
-
-    fn check_ready(&self) -> Result<(), RuntimeError> {
-        match &self.resolver {
-            IdentitySourceResolverKind::Static(_) => Ok(()),
-            IdentitySourceResolverKind::BrokerTokens(source) => source.check_ready(),
+            IdentitySourceResolverKind::Static(source) => source.resolve(token).await,
+            IdentitySourceResolverKind::BrokerTokens(source) => source.resolve(token).await,
         }
     }
 
@@ -8233,7 +8455,7 @@ impl StaticPrincipalsSource {
     /// A configured static principal carries the kind of the active managed
     /// principal with its ID, as classless management resolves it, and none
     /// without one. A store that cannot answer fails the resolution.
-    fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
+    async fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
         // No static principal is configured with an access key, and none
         // is admitted with one.
         if crate::has_access_key_prefix(token) {
@@ -8245,6 +8467,7 @@ impl StaticPrincipalsSource {
         let principal_kind = match &self.store {
             Some(store) => store
                 .static_principal_kind(&identity.principal)
+                .await
                 .map_err(|_| IdentityFailure::Unavailable)?,
             None => None,
         };
@@ -8276,13 +8499,14 @@ struct BrokerTokensSource {
 }
 
 impl BrokerTokensSource {
-    fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
+    async fn resolve(&self, token: &str) -> Result<SourceResolution, IdentityFailure> {
         if !token.starts_with("aab_") {
             return Ok(SourceResolution::NoMatch);
         }
         let identity = self
             .store
             .resolve_broker_token(&self.hasher, token)
+            .await
             .map_err(|error| match error {
                 ManagedStoreError::BrokerTokenNotFound => IdentityFailure::BrokerTokenNotFound,
                 ManagedStoreError::BrokerTokenExpired => IdentityFailure::BrokerTokenExpired,
@@ -8319,12 +8543,6 @@ impl BrokerTokensSource {
                 membership_renewal: identity.membership_renewal,
             },
         )))
-    }
-
-    fn check_ready(&self) -> Result<(), RuntimeError> {
-        self.store
-            .check_schema_ready()
-            .map_err(runtime_managed_store_error)
     }
 }
 
@@ -9059,6 +9277,8 @@ fn provider_error_from_managed_store(error: ManagedStoreError) -> ProviderError 
     let message = managed_store_failure_message(&error);
     match reason_code {
         ReasonCode::ManagedStoreUnavailable
+        | ReasonCode::OperationFailed
+        | ReasonCode::ManagedStoreOutcomeUnknown
         | ReasonCode::ManagedStoreMigrationRequired
         | ReasonCode::EncryptionKeyMissing
         | ReasonCode::EncryptionKeyInvalid
@@ -9072,6 +9292,9 @@ fn provider_error_from_managed_store(error: ManagedStoreError) -> ProviderError 
 /// never carries the store's internal detail.
 fn managed_store_failure_message(error: &ManagedStoreError) -> &'static str {
     match error {
+        ManagedStoreError::OutcomeUnknown => "managed operation outcome could not be confirmed",
+        ManagedStoreError::StaleOwner => "managed ownership is no longer current",
+        ManagedStoreError::StorageFailure => "managed storage failed",
         ManagedStoreError::CredentialNotFound => "managed per_user credential is not provisioned",
         ManagedStoreError::CredentialExpired => "managed per_user credential is expired",
         ManagedStoreError::CredentialDecryptFailed => "managed per_user credential cannot decrypt",

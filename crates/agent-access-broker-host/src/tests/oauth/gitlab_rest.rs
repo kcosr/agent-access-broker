@@ -98,6 +98,7 @@ async fn gitlab_rest_fixture(gitlab: &MockServer) -> OAuthFixture {
             attributes: Default::default(),
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
         .runtime
@@ -119,6 +120,7 @@ async fn gitlab_rest_fixture(gitlab: &MockServer) -> OAuthFixture {
             description: None,
             created_by: "admin".into(),
         })
+        .await
         .unwrap();
     fixture
 }
@@ -283,11 +285,12 @@ impl OAuthFixture {
         (response.status(), response_json(response).await)
     }
 
-    fn gitlab_connection(&self) -> agent_access_core::OAuthConnection {
+    async fn gitlab_connection(&self) -> agent_access_core::OAuthConnection {
         self.runtime
             .oauth_manager()
             .unwrap()
             .status("alice", "gitlab")
+            .await
             .unwrap()
     }
 }
@@ -412,7 +415,7 @@ async fn a_request_in_flight_across_a_refresh_recovers_once_with_the_successor()
         6,
     ));
     assert_eq!(requests, expected);
-    let connection = fixture.gitlab_connection();
+    let connection = fixture.gitlab_connection().await;
     assert_eq!(
         connection.status,
         agent_access_core::OAuthConnectionStatus::Ready
@@ -469,7 +472,7 @@ async fn a_refresh_response_lost_in_transit_requires_reconnect() {
             .iter()
             .all(|request| !request.contains("/api/v4/projects"))
     );
-    let connection = fixture.gitlab_connection();
+    let connection = fixture.gitlab_connection().await;
     assert_eq!(
         connection.status,
         agent_access_core::OAuthConnectionStatus::ReconnectRequired

@@ -71,7 +71,7 @@ impl InvocationLimiter {
                 return Err(cancelled(AdmissionCancellationReason::OwnerAbandoned));
             }
             let result = resolver().await;
-            // An already-started blocking store read keeps its owner until it
+            // An already-started store read keeps its owner until it
             // returns, but its abandoned result cannot publish settings or
             // start a replacement read after a fence changes.
             if stopped.is_some_and(CancellationToken::is_cancelled) {
@@ -136,7 +136,7 @@ impl InvocationLimiter {
         // admission registration. This worker can only resolve settings;
         // dropping its result can never enqueue or grant an invocation.
         let resolver = request.resolve_limit.clone();
-        let mut read = tokio::spawn(
+        let mut read = crate::state::spawn_with_permit(
             async move {
                 limiter
                     .resolve(
@@ -287,10 +287,10 @@ pub(crate) struct InvocationLimitUpdate {
     pub(super) finished: bool,
 }
 impl InvocationLimitUpdate {
-    pub(crate) fn finish(mut self, success: bool) {
-        self.complete(success);
+    pub(crate) fn finish(mut self, invalidate: bool) {
+        self.complete(invalidate);
     }
-    fn complete(&mut self, success: bool) {
+    fn complete(&mut self, invalidate: bool) {
         if self.finished {
             return;
         }
@@ -302,7 +302,7 @@ impl InvocationLimitUpdate {
             .get_mut(&self.key)
             .expect("write fence exists");
         settings.changing -= 1;
-        if success {
+        if invalidate {
             settings.revision = settings
                 .revision
                 .checked_add(1)
@@ -334,6 +334,8 @@ impl InvocationLimitUpdate {
 }
 impl Drop for InvocationLimitUpdate {
     fn drop(&mut self) {
-        self.complete(false);
+        // A lost owner cannot establish a rollback. Retire the cached
+        // value before queue drivers wake and ask for this key again.
+        self.complete(true);
     }
 }

@@ -469,8 +469,8 @@ fn imported_listing_metadata_maps_the_accepted_type_id_and_preserves_unscoped_ac
     assert!(descriptor.actions[1].resource_scope.is_none());
 }
 
-#[test]
-fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_closed() {
+#[tokio::test]
+async fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_closed() {
     let stated = record(&[], actions());
     let descriptor = imports::descriptor(&stated, &config(), &published_types(&stated));
     descriptor.validate().unwrap();
@@ -506,10 +506,12 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
             .result_schemas
             .is_some()
     );
-    let mut base = BrokerRuntime::new(config()).unwrap();
+    let mut base = BrokerRuntime::new(config()).await.unwrap();
     base.config = Arc::new(import_config());
-    let Some(ManagedStoreError::InputInvalid(message)) =
-        base.prepare_imported_service_change(&unstated, None).err()
+    let Some(ManagedStoreError::InputInvalid(message)) = base
+        .prepare_imported_service_change(&unstated, None)
+        .await
+        .err()
     else {
         panic!("an import with unstated result schemas must not be prepared");
     };
@@ -530,6 +532,7 @@ fn imported_descriptors_carry_the_adapter_result_schemas_and_unstated_ones_fail_
             None,
             &base.network,
         )
+        .await
         .unwrap();
         assert_eq!(built.providers.contains_key(SERVICE), available);
     }
@@ -721,17 +724,17 @@ fn import_config() -> BrokerConfig {
 /// the test marks its credentials present without a managed store, as a
 /// credential-free import's are, so both modes are available to the planner
 /// while each action's modes come from the real mapping.
-fn runtime(grants: Vec<PolicyGrantConfig>, per_user: bool) -> BrokerRuntime {
-    runtime_with_actions(grants, per_user, actions())
+async fn runtime(grants: Vec<PolicyGrantConfig>, per_user: bool) -> BrokerRuntime {
+    runtime_with_actions(grants, per_user, actions()).await
 }
 
 /// [`runtime`] publishing `actions` instead of the usual ones.
-fn runtime_with_actions(
+async fn runtime_with_actions(
     grants: Vec<PolicyGrantConfig>,
     per_user: bool,
     actions: Vec<ImportedActionRecord>,
 ) -> BrokerRuntime {
-    let base = BrokerRuntime::new(config()).unwrap();
+    let base = BrokerRuntime::new(config()).await.unwrap();
     let mut config = import_config();
     let mut base = base.clone();
     base.config = Arc::new(config.clone());
@@ -751,7 +754,10 @@ fn runtime_with_actions(
     } else {
         record(&[], actions)
     };
-    let prepared = base.prepare_imported_service_change(&record, None).unwrap();
+    let prepared = base
+        .prepare_imported_service_change(&record, None)
+        .await
+        .unwrap();
     let mut runtime = base
         .with_imported_catalog(
             ImportedCatalog {
@@ -887,7 +893,7 @@ fn all_except(values: &[&str]) -> CommandSearchScope {
 
 /// The values caller discovery reports for `action`: its catalog presence
 /// and, for a typed action, the probes its effective clauses reach.
-fn discovered(
+async fn discovered(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     action: &str,
@@ -895,6 +901,7 @@ fn discovered(
     let snapshot = runtime.policy_snapshot();
     let service = runtime
         .available_service_descriptors(identity, &context(), &snapshot, Some(SERVICE))
+        .await
         .into_iter()
         .next()?;
     service.descriptor.action(action)?;
@@ -1102,6 +1109,7 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
             })
             .collect(),
     )
+    .await
     .expect("an unreadable command declaration must preserve retained mixed-mode grants");
     assert_eq!(
         runtime.resources_checked_by(SERVICE, "issue.corrupt"),
@@ -1117,7 +1125,7 @@ async fn unreadable_command_authority_retains_mixed_mode_grants_without_admittin
             .reason_code(),
         ReasonCode::ServiceActionDenied
     );
-    assert_eq!(discovered(&runtime, &caller, "issue.corrupt"), None);
+    assert_eq!(discovered(&runtime, &caller, "issue.corrupt").await, None);
 }
 
 #[tokio::test]
@@ -1148,7 +1156,7 @@ async fn command_enforced_calls_pass_the_top_band_with_per_grant_credentials_and
             &[],
         ),
     ];
-    let runtime = runtime(grants, true);
+    let runtime = runtime(grants, true).await;
     let caller = identity(None);
     let prepared = prepare(&runtime, &caller, "issue.search", json!({"query": "open"}))
         .await
@@ -1206,11 +1214,12 @@ async fn command_enforced_calls_pass_the_top_band_with_per_grant_credentials_and
     assert_eq!(audit["grants"][1]["grant"]["subject"], "group:support");
     // Catalog, MCP and resource discovery reach exactly what invocation passes.
     assert_eq!(
-        discovered(&runtime, &caller, "issue.search"),
+        discovered(&runtime, &caller, "issue.search").await,
         Some(reached(&prepared))
     );
     let listed = runtime
         .service_discovery(&caller, &context(), SERVICE)
+        .await
         .unwrap()
         .resource_access(&ResourceAccessQuery::default())
         .unwrap();
@@ -1285,7 +1294,8 @@ async fn unavailable_credentials_are_omitted_without_a_lower_band_fallback() {
             ),
         ],
         false,
-    );
+    )
+    .await;
     let caller = identity(None);
     let prepared = prepare(&mixed, &caller, "issue.search", json!({}))
         .await
@@ -1299,7 +1309,7 @@ async fn unavailable_credentials_are_omitted_without_a_lower_band_fallback() {
         Some("service")
     );
     assert_eq!(
-        discovered(&mixed, &caller, "issue.search"),
+        discovered(&mixed, &caller, "issue.search").await,
         Some(reached(&prepared))
     );
 
@@ -1323,13 +1333,17 @@ async fn unavailable_credentials_are_omitted_without_a_lower_band_fallback() {
             ),
         ],
         false,
-    );
+    )
+    .await;
     let denied = prepare(&personal_only, &caller, "issue.search", json!({}))
         .await
         .err()
         .unwrap();
     assert_eq!(denied.reason_code(), ReasonCode::CredentialNotProvisioned);
-    assert_eq!(discovered(&personal_only, &caller, "issue.search"), None);
+    assert_eq!(
+        discovered(&personal_only, &caller, "issue.search").await,
+        None
+    );
 
     // A selection that resolves to nothing is no candidate, as for native
     // search, so it never hides a lower grant. A token that empties the top
@@ -1362,7 +1376,8 @@ async fn unavailable_credentials_are_omitted_without_a_lower_band_fallback() {
             ),
         ],
         false,
-    );
+    )
+    .await;
     let prepared = prepare(&banded, &caller, "issue.search", json!({}))
         .await
         .unwrap();
@@ -1377,7 +1392,7 @@ async fn unavailable_credentials_are_omitted_without_a_lower_band_fallback() {
         .unwrap();
     assert_eq!(denied.reason_code(), ReasonCode::ServiceActionDenied);
     assert!(denied.audit.is_some(), "the token caused the denial");
-    assert_eq!(discovered(&banded, &eng_only, "issue.search"), None);
+    assert_eq!(discovered(&banded, &eng_only, "issue.search").await, None);
 }
 
 /// The credential modes a scope-free call passes.
@@ -1416,7 +1431,7 @@ async fn a_mixed_band_omits_only_the_mode_whose_credential_is_unavailable() {
         principal_kind: None,
         ..identity(None)
     };
-    let both = runtime(grants.clone(), true);
+    let both = runtime(grants.clone(), true).await;
 
     // A user selects the connection's token: the whole band passes, for a
     // scoped and a scope-free action.
@@ -1435,7 +1450,7 @@ async fn a_mixed_band_omits_only_the_mode_whose_credential_is_unavailable() {
         ]
     );
     assert_eq!(
-        discovered(&both, &user, "issue.search"),
+        discovered(&both, &user, "issue.search").await,
         Some(reached(&prepared))
     );
     let prepared = prepare(&both, &user, "issue.stats", json!({}))
@@ -1456,7 +1471,7 @@ async fn a_mixed_band_omits_only_the_mode_whose_credential_is_unavailable() {
         [("service".into(), finite(&["OPS"]), Some(10))]
     );
     assert_eq!(
-        discovered(&both, &unselected, "issue.search"),
+        discovered(&both, &unselected, "issue.search").await,
         Some(reached(&prepared))
     );
     let prepared = prepare(&both, &unselected, "issue.stats", json!({}))
@@ -1466,7 +1481,11 @@ async fn a_mixed_band_omits_only_the_mode_whose_credential_is_unavailable() {
         passed_modes(&prepared),
         BTreeSet::from(["service".to_owned()])
     );
-    assert!(discovered(&both, &unselected, "issue.stats").is_some());
+    assert!(
+        discovered(&both, &unselected, "issue.stats")
+            .await
+            .is_some()
+    );
 
     // With neither credential nothing passes; the planner never falls back
     // to a lower band. (Hosts test the converse, a service slot missing
@@ -1481,13 +1500,17 @@ async fn a_mixed_band_omits_only_the_mode_whose_credential_is_unavailable() {
             &[],
         )],
         true,
-    );
+    )
+    .await;
     let denied = prepare(&personal_only, &unselected, "issue.stats", json!({}))
         .await
         .err()
         .unwrap();
     assert_eq!(denied.reason_code(), ReasonCode::CredentialNotProvisioned);
-    assert_eq!(discovered(&personal_only, &unselected, "issue.stats"), None);
+    assert_eq!(
+        discovered(&personal_only, &unselected, "issue.stats").await,
+        None
+    );
 }
 
 /// Gives the import's connection an OAuth method and, with `token_only`,
@@ -1545,7 +1568,7 @@ async fn token_only_command_actions_omit_only_personal_oauth_grants() {
         grant("group:support", "issue.stats", "service", 10, &[], &[]),
     ];
     let user = identity(None);
-    let mut oauth = runtime(grants.clone(), true);
+    let mut oauth = runtime(grants.clone(), true).await;
     assert!(
         oauth.services[SERVICE]
             .actions
@@ -1563,7 +1586,7 @@ async fn token_only_command_actions_omit_only_personal_oauth_grants() {
         BTreeSet::from(["per_user".to_owned(), "service".to_owned()])
     );
 
-    let mut token_only = runtime(grants.clone(), true);
+    let mut token_only = runtime(grants.clone(), true).await;
     select_oauth(&mut token_only, true);
     let prepared = prepare(&token_only, &user, "issue.search", json!({}))
         .await
@@ -1573,7 +1596,7 @@ async fn token_only_command_actions_omit_only_personal_oauth_grants() {
         [("service".into(), finite(&["OPS"]), Some(10))]
     );
     assert_eq!(
-        discovered(&token_only, &user, "issue.search"),
+        discovered(&token_only, &user, "issue.search").await,
         Some(reached(&prepared))
     );
     let prepared = prepare(&token_only, &user, "issue.stats", json!({}))
@@ -1583,7 +1606,11 @@ async fn token_only_command_actions_omit_only_personal_oauth_grants() {
         passed_modes(&prepared),
         BTreeSet::from(["service".to_owned()])
     );
-    assert!(discovered(&token_only, &user, "issue.stats").is_some());
+    assert!(
+        discovered(&token_only, &user, "issue.stats")
+            .await
+            .is_some()
+    );
 
     // A principal whose connection selects the stored token keeps the
     // per-user grants.
@@ -1621,14 +1648,18 @@ async fn token_only_command_actions_omit_only_personal_oauth_grants() {
             ),
         ],
         true,
-    );
+    )
+    .await;
     select_oauth(&mut personal_only, true);
     let denied = prepare(&personal_only, &user, "issue.search", json!({}))
         .await
         .err()
         .unwrap();
     assert_eq!(denied.reason_code(), ReasonCode::CredentialNotProvisioned);
-    assert_eq!(discovered(&personal_only, &user, "issue.search"), None);
+    assert_eq!(
+        discovered(&personal_only, &user, "issue.search").await,
+        None
+    );
 }
 
 #[tokio::test]
@@ -1653,7 +1684,8 @@ async fn agent_token_restrictions_intersect_every_passed_grant() {
             ),
         ],
         true,
-    );
+    )
+    .await;
     let narrowed = identity(Some(token(&["issue.search"], &["p-eng", "p-sec"])));
     let prepared = prepare(&runtime, &narrowed, "issue.search", json!({}))
         .await
@@ -1665,7 +1697,7 @@ async fn agent_token_restrictions_intersect_every_passed_grant() {
         [("per_user".into(), finite(&["ENG"]), Some(10))]
     );
     assert_eq!(
-        discovered(&runtime, &narrowed, "issue.search"),
+        discovered(&runtime, &narrowed, "issue.search").await,
         Some(reached(&prepared))
     );
     let preview = runtime
@@ -1708,7 +1740,7 @@ async fn agent_token_restrictions_intersect_every_passed_grant() {
         denied.audit.as_deref().unwrap()["brokerToken"]["tokenId"],
         "tok_agent"
     );
-    assert_eq!(discovered(&runtime, &outside, "issue.search"), None);
+    assert_eq!(discovered(&runtime, &outside, "issue.search").await, None);
 }
 
 #[tokio::test]
@@ -1719,7 +1751,8 @@ async fn untyped_command_actions_pass_action_grants_reaching_any_value() {
             grant("group:support", "issue.stats", "service", 0, &[], &[]),
         ],
         true,
-    );
+    )
+    .await;
     let caller = identity(None);
     let prepared = prepare(&runtime, &caller, "issue.stats", json!({}))
         .await
@@ -1750,6 +1783,7 @@ async fn untyped_command_actions_pass_action_grants_reaching_any_value() {
     let snapshot = runtime.policy_snapshot();
     let available = runtime
         .available_service_descriptors(&caller, &context(), &snapshot, Some(SERVICE))
+        .await
         .into_iter()
         .next()
         .unwrap();
@@ -1773,7 +1807,7 @@ async fn untyped_command_actions_pass_action_grants_reaching_any_value() {
         .err()
         .unwrap();
     assert_eq!(denied.reason_code(), ReasonCode::ServiceActionDenied);
-    assert_eq!(discovered(&runtime, &restricted, "issue.stats"), None);
+    assert_eq!(discovered(&runtime, &restricted, "issue.stats").await, None);
 }
 
 #[tokio::test]
@@ -1798,7 +1832,8 @@ async fn broker_enforced_calls_select_one_grant_covering_the_named_resources() {
             ),
         ],
         true,
-    );
+    )
+    .await;
     let caller = identity(None);
     let prepared = prepare(&runtime, &caller, "issue.view", json!({"project": "ENG"}))
         .await
@@ -1868,7 +1903,7 @@ async fn a_grant_matched_through_several_subjects_is_passed_once() {
         &[],
     );
     shared.subjects.push("group:support".into());
-    let runtime = runtime(vec![shared], false);
+    let runtime = runtime(vec![shared], false).await;
     let prepared = prepare(&runtime, &identity(None), "issue.search", json!({}))
         .await
         .unwrap();
@@ -1958,7 +1993,8 @@ async fn one_subject_may_mix_modes_only_for_command_enforced_actions() {
             grant("group:engineering", "issue.stats", "service", 10, &[], &[]),
         ],
         true,
-    );
+    )
+    .await;
     let (wide, ops, none) = (
         selection(&[], &["wide"]),
         selection(&["p-ops"], &[]),
@@ -2007,7 +2043,7 @@ async fn one_subject_may_mix_modes_only_for_command_enforced_actions() {
         ]
     );
     assert_eq!(
-        discovered(&runtime, &caller, "issue.search"),
+        discovered(&runtime, &caller, "issue.search").await,
         Some(reached(&prepared))
     );
     let prepared = prepare(&runtime, &caller, "issue.stats", json!({}))
@@ -2068,7 +2104,8 @@ async fn grants_in_modes_an_action_no_longer_supports_are_never_passed() {
             ),
         ],
         true,
-    );
+    )
+    .await;
     let caller = identity(None);
     // The planner omits the personal grant as an unavailable credential;
     // the lower band is still never consulted.
@@ -2080,7 +2117,7 @@ async fn grants_in_modes_an_action_no_longer_supports_are_never_passed() {
         [("service".into(), finite(&["OPS"]), Some(10))]
     );
     assert_eq!(
-        discovered(&runtime, &caller, "issue.svc_search"),
+        discovered(&runtime, &caller, "issue.svc_search").await,
         Some(reached(&prepared))
     );
     // Native selection denies the unsupported mode instead of using it.
@@ -2108,7 +2145,7 @@ async fn grants_in_modes_an_action_no_longer_supports_are_never_passed() {
     ));
     // Discovery agrees: only values the service grant wins are reachable.
     assert_eq!(
-        discovered(&runtime, &caller, "issue.svc_view"),
+        discovered(&runtime, &caller, "issue.svc_view").await,
         Some(BTreeSet::from(["SEC", "HR", "FIN"]))
     );
 }
@@ -2135,7 +2172,8 @@ async fn broker_enforced_arrays_need_one_grant_covering_every_value() {
             ),
         ],
         true,
-    );
+    )
+    .await;
     let caller = identity(None);
     for (projects, reason) in [
         // SEC is excluded from the personal grant and outside the service one.
@@ -2192,11 +2230,11 @@ fn credentials_present(runtime: &mut BrokerRuntime) {
 
 /// Publishes the import, binding both modes, with `actions` while `grants`
 /// are already retained, as an acceptance publishes a refreshed import.
-fn publish_retained(
+async fn publish_retained(
     actions: Vec<ImportedActionRecord>,
     grants: Vec<PolicyGrantConfig>,
 ) -> Result<BrokerRuntime, ManagedStoreError> {
-    let mut base = BrokerRuntime::new(config()).unwrap().clone();
+    let mut base = BrokerRuntime::new(config()).await.unwrap().clone();
     let mut config = import_config();
     config.policy.grants = grants;
     base.config = Arc::new(config.clone());
@@ -2213,7 +2251,7 @@ fn publish_retained(
         crate::imports::ImportedCredentialPurpose::Execution,
         "fixture".into(),
     );
-    let prepared = base.prepare_imported_service_change(&record, None)?;
+    let prepared = base.prepare_imported_service_change(&record, None).await?;
     base.with_imported_catalog(
         ImportedCatalog {
             revision: 1,
@@ -2228,10 +2266,10 @@ fn publish_retained(
 /// import's synthesized connection, whose static binding sets
 /// `token_profiles` only. A publication under which a configured connection
 /// could accept several types is refused.
-#[test]
-fn imported_catalog_publication_resolves_configured_implicit_types() {
-    let publish = |profiles: &[&str]| {
-        let mut base = BrokerRuntime::new(config()).unwrap();
+#[tokio::test]
+async fn imported_catalog_publication_resolves_configured_implicit_types() {
+    let publish = async |profiles: &[&str]| {
+        let mut base = BrokerRuntime::new(config()).await.unwrap();
         let mut config = import_config();
         config.credentials.connections.insert(
             "tracker_tokens".into(),
@@ -2278,7 +2316,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
             crate::imports::ImportedCredentialPurpose::Execution,
             "fixture".into(),
         );
-        let prepared = base.prepare_imported_service_change(&record, None)?;
+        let prepared = base.prepare_imported_service_change(&record, None).await?;
         base.with_imported_catalog(
             ImportedCatalog {
                 revision: 1,
@@ -2288,7 +2326,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
         )
     };
 
-    let published = publish(&["tracker-token"]).unwrap();
+    let published = publish(&["tracker-token"]).await.unwrap();
     let connections = &published.effective_credentials().connections;
     assert_eq!(
         connections["tracker_tokens"].token_profiles,
@@ -2308,7 +2346,7 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
         }
     );
 
-    let Err(error) = publish(&["tracker-token", "tracker-deploy-token"]) else {
+    let Err(error) = publish(&["tracker-token", "tracker-deploy-token"]).await else {
         panic!("a configured connection offering several types needs a list");
     };
     assert!(
@@ -2318,8 +2356,8 @@ fn imported_catalog_publication_resolves_configured_implicit_types() {
     );
 }
 
-#[test]
-fn refusals_name_each_retained_grant_once_by_the_reference_clients_resolve() {
+#[tokio::test]
+async fn refusals_name_each_retained_grant_once_by_the_reference_clients_resolve() {
     // A two-subject grant whose credential mode the action does not support
     // fails once per subject; it is listed once, as `toml:0`, with the
     // reasons of both subjects. The second invalid grant is `toml:1`, and the
@@ -2355,6 +2393,7 @@ fn refusals_name_each_retained_grant_once_by_the_reference_clients_resolve() {
             ),
         ],
     )
+    .await
     .err()
     .unwrap();
     let ManagedStoreError::ImportChangeBlocked(blocked) = error else {
@@ -2417,6 +2456,7 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
             ),
         ],
     )
+    .await
     .unwrap();
     credentials_present(&mut runtime);
     let descriptor = &runtime.services[SERVICE];
@@ -2457,11 +2497,11 @@ async fn an_action_naming_a_dropped_type_fails_closed_alone() {
             .reason_code(),
         ReasonCode::InputInvalid
     );
-    assert_eq!(discovered(&runtime, &caller, "issue.legacy"), None);
+    assert_eq!(discovered(&runtime, &caller, "issue.legacy").await, None);
 }
 
-#[test]
-fn publication_refuses_changes_that_would_invalidate_retained_grants() {
+#[tokio::test]
+async fn publication_refuses_changes_that_would_invalidate_retained_grants() {
     // One subject's mixed modes on the command-enforced search load; the
     // same pair on the Broker-enforced view, or a mode an action no longer
     // supports, would fail the next start.
@@ -2486,6 +2526,7 @@ fn publication_refuses_changes_that_would_invalidate_retained_grants() {
             ),
         ],
     )
+    .await
     .unwrap();
     for grants in [
         vec![
@@ -2523,7 +2564,7 @@ fn publication_refuses_changes_that_would_invalidate_retained_grants() {
             &[],
         )],
     ] {
-        let error = publish_retained(actions(), grants).err().unwrap();
+        let error = publish_retained(actions(), grants).await.err().unwrap();
         assert!(
             error.to_string().contains("retained grants invalid"),
             "{error}"
@@ -2562,10 +2603,14 @@ async fn imported_input_denials_keep_the_adapter_message() {
             .map(|action| grant("group:engineering", action, "service", 0, &["p-ops"], &[]))
             .collect(),
         false,
-    );
+    )
+    .await;
     let caller = identity(None);
     for action in ["issue.view", "issue.search"] {
-        assert!(discovered(&runtime, &caller, action).is_some(), "{action}");
+        assert!(
+            discovered(&runtime, &caller, action).await.is_some(),
+            "{action}"
+        );
         let (message, _) = input_denial(&runtime, &caller, action, json!({"project": 7})).await;
         assert_eq!(message, INPUT_DENIAL, "{action}");
     }
@@ -2641,7 +2686,8 @@ async fn crafted_imported_schemas_are_never_evaluated() {
                 expanding,
             ),
         ],
-    );
+    )
+    .await;
     let caller = identity(None);
     for (action, inputs) in [
         (
@@ -2650,7 +2696,10 @@ async fn crafted_imported_schemas_are_never_evaluated() {
         ),
         ("issue.expanding", json!({"project": 7, "value": "x"})),
     ] {
-        assert!(discovered(&runtime, &caller, action).is_some(), "{action}");
+        assert!(
+            discovered(&runtime, &caller, action).await.is_some(),
+            "{action}"
+        );
         let (message, elapsed) = input_denial(&runtime, &caller, action, inputs).await;
         assert_eq!(message, INPUT_DENIAL, "{action}");
         assert!(

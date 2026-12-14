@@ -10,8 +10,8 @@ const REDIRECT: &str = "https://runner.example.test/callback";
 const VERIFIER: &str = "synthetic-verifier-verifier-verifier-0123456789";
 
 pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
-    let secret = PathBuf::from(&config.managed_store.as_ref().unwrap().path)
-        .with_file_name("application-client-secret");
+    let secret =
+        PathBuf::from(&config.limits.upload_spool_dir).with_file_name("application-client-secret");
     std::fs::write(&secret, "synthetic-application-client-secret-0123456789").unwrap();
     let csrf = secret.with_file_name("application-csrf-key");
     let pepper = secret.with_file_name("application-password-pepper");
@@ -71,13 +71,14 @@ pub(super) fn configure(config: &mut BrokerConfig, services: &[&str]) {
     );
 }
 
-pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTokenMint {
+pub(super) async fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTokenMint {
     let store = runtime.managed_store().unwrap();
     store
         .set_account_username(principal, principal, "admin")
+        .await
         .unwrap()
         .unwrap();
-    super::access_key_resolve::allow_access_key_types(store, runtime, principal, &[KEY_TYPE]);
+    super::access_key_resolve::allow_access_key_types(store, runtime, principal, &[KEY_TYPE]).await;
     let hasher = runtime.broker_token_hasher().unwrap();
     let registration = runtime.applications().registration(APP).unwrap();
     let request = store
@@ -91,6 +92,7 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
                 resource: None,
             },
         )
+        .await
         .unwrap();
     let decision = store
         .decide_application_authorization(
@@ -100,6 +102,7 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
             &|id| runtime.applications().registration(id),
             true,
         )
+        .await
         .unwrap();
     let minted = store
         .mint_application_token(
@@ -113,6 +116,7 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
                 code_verifier: VERIFIER,
             },
         )
+        .await
         .unwrap()
         .unwrap();
     match minted {
@@ -121,7 +125,7 @@ pub(super) fn connect(runtime: &BrokerRuntime, principal: &str) -> ApplicationTo
     }
 }
 
-pub(super) fn mint(
+pub(super) async fn mint(
     runtime: &BrokerRuntime,
     connection: &ApplicationTokenMint,
     broker_tools: bool,
@@ -139,6 +143,7 @@ pub(super) fn mint(
                 target: agent_access_core::ApplicationTokenTarget::AccessKey { broker_tools },
             },
         )
+        .await
         .unwrap()
         .unwrap();
     match minted {
@@ -151,7 +156,7 @@ pub(super) fn fingerprint(key: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(key.as_bytes()))
 }
 
-pub(super) fn set_read_only(
+pub(super) async fn set_read_only(
     runtime: &BrokerRuntime,
     connection: &ApplicationTokenMint,
     read_only: bool,
@@ -159,6 +164,7 @@ pub(super) fn set_read_only(
     let store = runtime.managed_store().unwrap();
     let current = store
         .list_application_access(&connection.access.principal_id)
+        .await
         .unwrap()
         .into_iter()
         .find(|access| access.access_id == connection.access.access_id)
@@ -174,6 +180,7 @@ pub(super) fn set_read_only(
             current.version,
             "admin",
         )
+        .await
         .unwrap();
 }
 

@@ -329,7 +329,7 @@ pub(super) struct CredentialList {
 /// whose remote revocation still needs attention, then its retained rows.
 /// `readable` restricts a classless caller to the token connections its
 /// rights cover.
-pub(super) fn credential_list(
+pub(super) async fn credential_list(
     runtime: &BrokerRuntime,
     identity: &IdentityContext,
     rows: Vec<CredentialMetadata>,
@@ -357,12 +357,13 @@ pub(super) fn credential_list(
         };
         // Unknown, and so null, while OAuth is inactive or the store cannot
         // answer.
-        let remote_revocation = registration.as_ref().and_then(|registration| {
-            runtime
-                .oauth_manager()?
+        let remote_revocation = match (registration.as_ref(), runtime.oauth_manager()) {
+            (Some(registration), Some(manager)) => manager
                 .remote_revocation(&identity.principal, registration)
-                .ok()
-        });
+                .await
+                .ok(),
+            _ => None,
+        };
         // An OAuth connection whose remote revocation is unfinished or needs
         // provider-side cleanup stays listed after its owner lost every
         // grant on it.

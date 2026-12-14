@@ -108,7 +108,7 @@ async fn fixture(jira: &str) -> Fixture {
 
 async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture {
     let hash_key_path = temp_path("credential-connections-hash-key");
-    let store_path = temp_path("credential-connections-store.sqlite");
+
     let audit_path = temp_path("credential-connections.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([43_u8; 32])).unwrap();
 
@@ -126,13 +126,8 @@ async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture 
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -211,12 +206,7 @@ async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture 
         ));
     }
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for (principal, kind) in [
         ("alice", "user"),
         ("bob", "user"),
@@ -244,6 +234,7 @@ async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture 
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     for (principal, role) in [
@@ -261,11 +252,12 @@ async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture 
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: BrokerTokenClass| {
         store
             .issue_broker_token(
                 &hasher,
@@ -278,14 +270,15 @@ async fn fixture_with_push_only_gateway(jira: &str, push_only: bool) -> Fixture 
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let alice = issue("alice", BrokerTokenClass::UserManage);
-    let bob = issue("bob", BrokerTokenClass::UserManage);
-    let gitter = issue("gitter", BrokerTokenClass::UserManage);
-    let admin = issue("admin", BrokerTokenClass::Admin);
-    let auditor = issue("auditor", BrokerTokenClass::Admin);
+    let alice = issue("alice", BrokerTokenClass::UserManage).await;
+    let bob = issue("bob", BrokerTokenClass::UserManage).await;
+    let gitter = issue("gitter", BrokerTokenClass::UserManage).await;
+    let admin = issue("admin", BrokerTokenClass::Admin).await;
+    let auditor = issue("auditor", BrokerTokenClass::Admin).await;
     let probe = Arc::new(ProbeJira::default());
     let broker = TestBroker::start_with_providers(&config, vec![Arc::clone(&probe)]).await;
     let store = broker.runtime().managed_store().unwrap().clone();
@@ -333,7 +326,7 @@ impl Fixture {
     }
 
     /// Stores a row directly, as an earlier configuration might have.
-    fn store_row(&self, owner: &str, service: &str, name: &str, profile: &str) -> String {
+    async fn store_row(&self, owner: &str, service: &str, name: &str, profile: &str) -> String {
         let kind = if profile == JIRA_PROFILE {
             "basic_api_token"
         } else {
@@ -359,6 +352,7 @@ impl Fixture {
                 },
                 agent_access_core::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap()
             .credential_id
     }
@@ -459,6 +453,7 @@ async fn native_saves_survive_unrelated_snapshot_publication_without_the_import_
             fixture
                 .store
                 .credential_by_tuple(principal, &fixture.jira, "default")
+                .await
                 .unwrap()
                 .profile,
             JIRA_PROFILE
@@ -533,7 +528,9 @@ async fn reserved_looking_connection_ids_round_trip_without_shadowing_collection
             connection_row(&list, id)["credential"]["credentialId"],
             stored["credentialId"]
         );
-        let retained = fixture.store_row("alice", "jira_legacy", "default", JIRA_PROFILE);
+        let retained = fixture
+            .store_row("alice", "jira_legacy", "default", JIRA_PROFILE)
+            .await;
         let (status, refused) = fixture
             .request(
                 &fixture.alice,
@@ -563,6 +560,7 @@ async fn reserved_looking_connection_ids_round_trip_without_shadowing_collection
             fixture
                 .store
                 .list_credentials(Some("alice"))
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -630,7 +628,7 @@ async fn first_provisioning_lists_entitled_consumers_from_an_empty_store() {
         )
         .await;
     assert_eq!(stored["connection"], "gitlab");
-    let rows = fixture.store.list_credentials(Some("alice")).unwrap();
+    let rows = fixture.store.list_credentials(Some("alice")).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (rows[0].service.as_str(), rows[0].name.as_str()),
@@ -761,6 +759,7 @@ async fn owners_keep_cleanup_after_grant_loss_but_cannot_set_up_or_verify() {
         fixture
             .store
             .list_credentials(Some("bob"))
+            .await
             .unwrap()
             .is_empty()
     );
@@ -786,6 +785,7 @@ async fn owners_keep_cleanup_after_grant_loss_but_cannot_set_up_or_verify() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let (status, denied) = fixture
         .request(&fixture.bob, Method::DELETE, &fixture.connection(), None)
@@ -793,7 +793,12 @@ async fn owners_keep_cleanup_after_grant_loss_but_cannot_set_up_or_verify() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert_eq!(denied["reasonCode"], "self_service_disabled");
     assert_eq!(
-        fixture.store.list_credentials(Some("bob")).unwrap().len(),
+        fixture
+            .store
+            .list_credentials(Some("bob"))
+            .await
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -801,12 +806,20 @@ async fn owners_keep_cleanup_after_grant_loss_but_cannot_set_up_or_verify() {
 #[tokio::test]
 async fn retained_rows_are_listed_read_only_and_deleted_by_id_never_the_active_row() {
     let fixture = fixture("jira").await;
-    let active = fixture.store_row("alice", "jira", "default", JIRA_PROFILE);
+    let active = fixture
+        .store_row("alice", "jira", "default", JIRA_PROFILE)
+        .await;
     // Another name, a service that no longer names its own connection, and
     // a retired profile under the shared connection's ID.
-    let other_name = fixture.store_row("alice", "jira", "secondary", JIRA_PROFILE);
-    let git_only = fixture.store_row("alice", "gitlab_git", "default", "git-bearer-token");
-    let retired = fixture.store_row("alice", "gitlab", "default", "gitlab-retired-token");
+    let other_name = fixture
+        .store_row("alice", "jira", "secondary", JIRA_PROFILE)
+        .await;
+    let git_only = fixture
+        .store_row("alice", "gitlab_git", "default", "git-bearer-token")
+        .await;
+    let retired = fixture
+        .store_row("alice", "gitlab", "default", "gitlab-retired-token")
+        .await;
     let list = fixture
         .ok(&fixture.alice, Method::GET, "/v1/credentials", None)
         .await;
@@ -881,7 +894,7 @@ async fn retained_rows_are_listed_read_only_and_deleted_by_id_never_the_active_r
             )
             .await;
     }
-    let remaining = fixture.store.list_credentials(Some("alice")).unwrap();
+    let remaining = fixture.store.list_credentials(Some("alice")).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].credential_id, active);
     // An administrator may delete any row by ID.
@@ -989,7 +1002,9 @@ async fn administrators_verify_a_service_account_only_through_its_own_grants() {
 #[tokio::test]
 async fn auditors_read_connection_credentials_but_never_change_or_verify_them() {
     let fixture = fixture("jira").await;
-    fixture.store_row("alice", "jira", "default", JIRA_PROFILE);
+    fixture
+        .store_row("alice", "jira", "default", JIRA_PROFILE)
+        .await;
     let read = fixture
         .ok(
             &fixture.auditor,
@@ -1025,7 +1040,12 @@ async fn auditors_read_connection_credentials_but_never_change_or_verify_them() 
     }
     assert!(fixture.probe.verified.lock().unwrap().is_empty());
     assert_eq!(
-        fixture.store.list_credentials(Some("alice")).unwrap().len(),
+        fixture
+            .store
+            .list_credentials(Some("alice"))
+            .await
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -1132,7 +1152,9 @@ async fn administrators_and_auditors_list_a_principals_connections_as_the_princi
     );
 
     // Alice: entitled connections without tokens, and a retained row.
-    let retained = fixture.store_row("alice", "jira", "secondary", JIRA_PROFILE);
+    let retained = fixture
+        .store_row("alice", "jira", "secondary", JIRA_PROFILE)
+        .await;
     let alice = fixture
         .ok(
             &fixture.auditor,
@@ -1224,13 +1246,11 @@ async fn classless_fixture() -> ClasslessFixture {
     let admin_token_path = temp_path("classless-connections-admin-token");
     let ghost_token_path = temp_path("classless-connections-ghost-token");
     let key_path = temp_path("classless-connections-key");
-    let store_path = temp_path("classless-connections-store.sqlite");
     let audit_path = temp_path("classless-connections.audit.jsonl");
     std::fs::write(&admin_token_path, "admin-token").unwrap();
     std::fs::write(&ghost_token_path, "ghost-token").unwrap();
     std::fs::write(&key_path, URL_SAFE_NO_PAD.encode([9_u8; 32])).unwrap();
-    let mut config =
-        managed_jira_verify_config(&admin_token_path, &key_path, &store_path, &audit_path);
+    let mut config = managed_jira_verify_config(&admin_token_path, &key_path, &audit_path).await;
     config.management.allow_classless_user_management = true;
     config.identity.sources[0]
         .principals
@@ -1264,6 +1284,7 @@ async fn classless_fixture() -> ClasslessFixture {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     ClasslessFixture {
         app: broker.app(),
@@ -1295,7 +1316,7 @@ impl ClasslessFixture {
         (response.status(), response_json(response).await)
     }
 
-    fn grant(&self, right: &str, credential_name: &str) {
+    async fn grant(&self, right: &str, credential_name: &str) {
         self.store
             .grant_right(agent_access_core::RightGrantRequest {
                 principal_id: "alice".into(),
@@ -1307,6 +1328,7 @@ impl ClasslessFixture {
                 expires_at: None,
                 reason: None,
             })
+            .await
             .unwrap();
     }
 
@@ -1339,7 +1361,7 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
         .assert_right_missing(Method::PUT, connection, secret())
         .await;
     // A right on another credential name never applies.
-    fixture.grant("credentials:self:write", "secondary");
+    fixture.grant("credentials:self:write", "secondary").await;
     fixture
         .assert_right_missing(Method::PUT, connection, secret())
         .await;
@@ -1347,11 +1369,12 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
         fixture
             .store
             .list_credentials(Some("alice"))
+            .await
             .unwrap()
             .is_empty()
     );
 
-    fixture.grant("credentials:self:write", "default");
+    fixture.grant("credentials:self:write", "default").await;
     let (status, targets) = fixture
         .request("alice-token", Method::GET, "/v1/credentials/targets", None)
         .await;
@@ -1375,7 +1398,9 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
     fixture
         .assert_right_missing(Method::GET, connection, None)
         .await;
-    fixture.grant("credentials:self:read_metadata", "default");
+    fixture
+        .grant("credentials:self:read_metadata", "default")
+        .await;
     let (status, read) = fixture
         .request("alice-token", Method::GET, connection, None)
         .await;
@@ -1397,7 +1422,7 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
     fixture
         .assert_right_missing(Method::POST, &verify, None)
         .await;
-    fixture.grant("credentials:self:verify", "default");
+    fixture.grant("credentials:self:verify", "default").await;
     let (status, verified) = fixture
         .request("alice-token", Method::POST, &verify, None)
         .await;
@@ -1414,7 +1439,7 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
     fixture
         .assert_right_missing(Method::DELETE, connection, None)
         .await;
-    fixture.grant("credentials:self:delete", "default");
+    fixture.grant("credentials:self:delete", "default").await;
     let (status, deleted) = fixture
         .request("alice-token", Method::DELETE, connection, None)
         .await;
@@ -1423,6 +1448,7 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
         fixture
             .store
             .list_credentials(Some("alice"))
+            .await
             .unwrap()
             .is_empty()
     );
@@ -1435,7 +1461,7 @@ async fn classless_rights_on_the_connection_authorize_each_token_operation() {
 #[tokio::test]
 async fn a_classless_static_principal_invokes_with_the_token_it_stored() {
     let fixture = classless_fixture().await;
-    fixture.grant("credentials:self:write", "default");
+    fixture.grant("credentials:self:write", "default").await;
     let (status, stored) = fixture
         .request(
             "alice-token",
@@ -1521,7 +1547,14 @@ async fn classless_identities_without_a_managed_principal_fail_closed() {
         assert!(!status.is_success(), "{method} {uri}: {denied}");
         assert_eq!(denied["ok"], false, "{method} {uri}: {denied}");
     }
-    assert!(fixture.store.list_credentials(None).unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .list_credentials(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -9,10 +9,10 @@ use agent_access_core::microsoft_oidc::{
     MicrosoftOidcProviderMetadata, microsoft_oidc_nonce_sha256,
 };
 use agent_access_core::{
-    BrokerConfig, BrokerRuntime, BrokerTokensConfig, CredentialKeyRing,
-    ExternalGroupBindingCreateRequest, GroupWriteRequest, IdentityConfig, IdentitySourceConfig,
-    ManagedStore, ManagedStoreConfig, ManagedStoreOpenMode, ManagementConfig, MicrosoftOidcConfig,
-    OidcMembershipRenewalEndedReason, OidcMembershipRenewalState, StateLockSet,
+    BrokerConfig, BrokerTokensConfig, CredentialKeyRing, ExternalGroupBindingCreateRequest,
+    GroupWriteRequest, IdentityConfig, IdentitySourceConfig, ManagedStore, ManagementConfig,
+    MicrosoftOidcConfig, OidcMembershipRenewalEndedReason, OidcMembershipRenewalState,
+    StateLockSet,
 };
 use axum::Router;
 use axum::body::Body;
@@ -250,6 +250,7 @@ struct AuthorizationGrant {
 struct FakeProviderState {
     app_token_responses: std::collections::VecDeque<TokenEndpointResponse>,
     graph_responses: std::collections::VecDeque<TokenEndpointResponse>,
+    graph_by_path: std::collections::BTreeMap<String, TokenEndpointResponse>,
     next_graph_gate: Option<Arc<tokio::sync::Semaphore>>,
     graph_requests: Vec<String>,
     app_tokens: usize,
@@ -762,8 +763,9 @@ impl MicrosoftOidcTransport for FakeMicrosoftOidcProvider {
                 state.graph_requests.push(request.uri().to_string());
                 (
                     state
-                        .graph_responses
-                        .pop_front()
+                        .graph_by_path
+                        .remove(path)
+                        .or_else(|| state.graph_responses.pop_front())
                         .expect("unscripted Graph request"),
                     state.next_graph_gate.take(),
                 )
@@ -1137,7 +1139,6 @@ async fn oidc_browser_fixture_custom(
     audit_path: PathBuf,
     configure: impl FnOnce(&mut BrokerConfig),
 ) -> OidcBrowserFixture {
-    let store_path = temp_path("microsoft-oidc-browser.sqlite");
     let broker_hash_key_path = temp_path("microsoft-oidc-broker-hash-key");
     let csrf_key_path = temp_path("microsoft-oidc-csrf-key");
     let password_pepper_path = temp_path("microsoft-oidc-password-pepper");
@@ -1167,12 +1168,8 @@ async fn oidc_browser_fixture_custom(
         }],
         groups: vec![],
     };
-    config.managed_store = Some(ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: true,
-        auto_migrate: true,
-    });
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, true);
     config.management = ManagementConfig {
         enabled: true,
         ..ManagementConfig::default()
@@ -1205,12 +1202,7 @@ async fn oidc_browser_fixture_custom(
     };
 
     configure(&mut config);
-    let store = ManagedStore::open(
-        config.managed_store.as_ref().unwrap(),
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     store
         .create_group(
             GroupWriteRequest {
@@ -1223,6 +1215,7 @@ async fn oidc_browser_fixture_custom(
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     store
         .create_external_group_binding(ExternalGroupBindingCreateRequest {
@@ -1230,6 +1223,7 @@ async fn oidc_browser_fixture_custom(
             group_id: "microsoft-users".to_string(),
             actor: "test".to_string(),
         })
+        .await
         .unwrap();
 
     let clock = TestClock::new(FIXED_NOW);
@@ -1393,7 +1387,7 @@ async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_reje
     .await;
     let pending = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &pending, "oidc-happy-callback").await;
-    super::assert_weeklong_browser_session(&fixture.broker, &response);
+    super::assert_weeklong_browser_session(&fixture.broker, &response).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers().get(LOCATION).unwrap(),
@@ -1404,7 +1398,7 @@ async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_reje
     let browser_session_cookie = session_cookie(&response).expect("browser session cookie");
     assert_eq!(fixture.provider.request_counts(), (1, 1, 1));
 
-    let principals = fixture.store.list_principals().unwrap();
+    let principals = fixture.store.list_principals().await.unwrap();
     assert_eq!(principals.len(), 1);
     let principal = &principals[0];
     assert!(principal.principal_id.starts_with("usr-"));
@@ -1438,6 +1432,7 @@ async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_reje
     let methods = fixture
         .store
         .list_login_methods(&principal.principal_id)
+        .await
         .unwrap();
     assert_eq!(methods.len(), 1);
     assert_eq!(methods[0].method, "oidc");
@@ -1448,6 +1443,7 @@ async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_reje
     let membership = fixture
         .store
         .effective_membership_at(&principal.principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["microsoft-users"]);
     let audit = login_success_audit(&fixture, "oidc-happy-callback");
@@ -1463,6 +1459,7 @@ async fn microsoft_oidc_browser_happy_path_binds_code_pkce_nonce_cookie_and_reje
         fixture
             .store
             .oidc_membership_renewal(&methods[0].login_method_id)
+            .await
             .unwrap()
             .is_none()
     );
@@ -1502,6 +1499,7 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     fixture
@@ -1518,6 +1516,7 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     fixture
         .store
@@ -1533,17 +1532,19 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let pending = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &pending, "oidc-enrollment-new").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(session_cookie(&response).is_some());
-    let principal_id = fixture.store.list_principals().unwrap()[0]
+    let principal_id = fixture.store.list_principals().await.unwrap()[0]
         .principal_id
         .clone();
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["baseline", "microsoft-users"]);
     assert_eq!(
@@ -1578,11 +1579,13 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["baseline", "microsoft-users"]);
     fixture
         .store
         .remove_group(&principal_id, "baseline")
+        .await
         .unwrap();
     fixture
         .store
@@ -1597,6 +1600,7 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     // Authoritative empty Microsoft evidence removes its contribution. New
     // defaults and manually removed local memberships do not reappear.
@@ -1610,6 +1614,7 @@ async fn microsoft_oidc_browser_enrolls_new_users_once_with_persistent_local_mem
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["microsoft-users"]);
     assert_eq!(membership.details[0].source, "local");
@@ -1636,6 +1641,7 @@ async fn microsoft_oidc_browser_audit_failure_does_not_repeat_committed_enrollme
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     connection.execute_batch(&format!(
@@ -1649,15 +1655,19 @@ async fn microsoft_oidc_browser_audit_failure_does_not_repeat_committed_enrollme
         "audit_unavailable",
         "oidc-enrollment-audit-failure",
     );
-    let principals = fixture.store.list_principals().unwrap();
+    let principals = fixture.store.list_principals().await.unwrap();
     assert_eq!(principals.len(), 1);
     let principal_id = &principals[0].principal_id;
-    assert_eq!(fixture.store.group_members("baseline").unwrap().len(), 1);
+    assert_eq!(
+        fixture.store.group_members("baseline").await.unwrap().len(),
+        1
+    );
     // Administrative removal after creation is respected even though the
     // first login never delivered a browser session cookie.
     fixture
         .store
         .remove_group(principal_id, "baseline")
+        .await
         .unwrap();
     connection
         .execute_batch("DROP TRIGGER fail_login_success_audit;")
@@ -1668,8 +1678,15 @@ async fn microsoft_oidc_browser_audit_failure_does_not_repeat_committed_enrollme
         finish_browser_login(&fixture, &returning, "oidc-enrollment-after-failure").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(session_cookie(&response).is_some());
-    assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
-    assert!(fixture.store.group_members("baseline").unwrap().is_empty());
+    assert_eq!(fixture.store.list_principals().await.unwrap().len(), 1);
+    assert!(
+        fixture
+            .store
+            .group_members("baseline")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let audit = login_success_audit(&fixture, "oidc-enrollment-after-failure");
     assert_eq!(audit["jitCreated"], false);
     assert_eq!(audit["autoEnrolledGroupIds"], json!([]));
@@ -1691,6 +1708,7 @@ async fn microsoft_oidc_browser_default_group_does_not_bypass_mapped_group_admis
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let mut claims = FakeTokenClaims::valid(FIXED_NOW);
     claims.groups = FakeGroupClaims::Empty;
@@ -1698,8 +1716,15 @@ async fn microsoft_oidc_browser_default_group_does_not_bypass_mapped_group_admis
     let pending = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &pending, "oidc-enrollment-denied").await;
     assert_callback_error(&response, "oidc_admission_denied", "oidc-enrollment-denied");
-    assert!(fixture.store.list_principals().unwrap().is_empty());
-    assert!(fixture.store.group_members("baseline").unwrap().is_empty());
+    assert!(fixture.store.list_principals().await.unwrap().is_empty());
+    assert!(
+        fixture
+            .store
+            .group_members("baseline")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1750,6 +1775,7 @@ async fn microsoft_oidc_debug_tracing_reports_validated_claims_without_protocol_
     let binding = denied_fixture
         .store
         .list_external_group_bindings(None)
+        .await
         .unwrap()
         .into_iter()
         .next()
@@ -1757,6 +1783,7 @@ async fn microsoft_oidc_debug_tracing_reports_validated_claims_without_protocol_
     denied_fixture
         .store
         .set_external_group_binding_enabled(&binding.binding_id, false, "test")
+        .await
         .unwrap();
     let denied = start_browser_login(&denied_fixture, None).await;
     let response = captured
@@ -1894,7 +1921,7 @@ async fn microsoft_oidc_browser_rejects_nonce_signature_and_duplicate_claim_fail
     );
 
     assert_eq!(fixture.provider.request_counts(), (1, 1, 4));
-    assert!(fixture.store.list_principals().unwrap().is_empty());
+    assert!(fixture.store.list_principals().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1928,11 +1955,12 @@ async fn microsoft_oidc_browser_rejects_disallowed_algorithm_issuer_and_early_to
     }
     // No rejection refreshed the signing keys or created a principal.
     assert_eq!(fixture.provider.request_counts(), (1, 1, 4));
-    assert!(fixture.store.list_principals().unwrap().is_empty());
+    assert!(fixture.store.list_principals().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_directions() {
+async fn microsoft_directory_configuration_starts_with_existing_evidence_and_reloads_in_both_directions()
+ {
     use agent_access_core::{PrincipalRole, PrincipalWriteRequest};
     let fixture = oidc_browser_fixture(false).await;
     let mut config = fixture.config.clone();
@@ -1941,50 +1969,25 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
     drop(fixture.app);
     fixture.broker.stop().await;
     config.audit = None;
-    for previous in [
-        None,
-        Some("043_application_client_ids"),
-        Some("044_access_key_snapshots"),
-        Some("045_microsoft_directory"),
-    ] {
-        let store = config.managed_store.as_mut().unwrap();
-        store.path = temp_path("directory-config-store").display().to_string();
-        if let Some(previous) = previous {
-            ManagedStore::create_directory_upgrade_fixture(
-                store,
-                &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-                previous,
-            )
-            .unwrap();
-            let db = rusqlite::Connection::open(&store.path).unwrap();
-            let version: String = db
-                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            assert_eq!(version, previous);
-            let state = fixture.store.oidc_provider_state().unwrap().unwrap();
+    for existing_evidence in [false, true] {
+        let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+        database.configure(&mut config, true);
+        if existing_evidence {
+            let db = database.store().pg_client().await;
+            let state = fixture.store.oidc_provider_state().await.unwrap().unwrap();
             db.execute("INSERT INTO oidc_provider_state
                         (provider_id,tenant_id,client_id,enabled,config_generation,config_fingerprint,external_membership_ttl_s,updated_at)
-                        VALUES ('microsoft',?1,?2,?3,?4,?5,?6,?7)",
-                       rusqlite::params![
-                           state.tenant_id,
-                           state.client_id,
-                           state.enabled,
-                           i64::try_from(state.config_generation).unwrap(),
-                           state.config_fingerprint,
-                           i64::try_from(state.external_membership_ttl_seconds.unwrap()).unwrap(),
-                           state.updated_at
-                       ]).unwrap();
+                        VALUES ('microsoft',$1,$2,$3,$4,$5,$6,$7)", &[&state.tenant_id, &state.client_id, &i64::from(state.enabled), &i64::try_from(state.config_generation).unwrap(), &state.config_fingerprint, &i64::try_from(state.external_membership_ttl_seconds.unwrap()).unwrap(), &state.updated_at]).await.unwrap();
             let observed = "2000-01-01T00:00:00.000000000Z";
             db.execute(
                 "INSERT INTO groups(group_id,status,created_at,created_by,updated_at,updated_by)
-                        VALUES ('legacy','active',?1,'test',?1,'test')",
-                [observed],
+                        VALUES ('legacy','active',$1,'test',$1,'test')",
+                &[&observed],
             )
+            .await
             .unwrap();
             db.execute("INSERT INTO external_group_bindings(binding_id,external_group_id,group_id,status,created_at,created_by,updated_at,updated_by)
-                        VALUES (?1,?1,'legacy','active',?2,'test',?2,'test')", [GROUP_ID, observed]).unwrap();
+                        VALUES ($1,$1,'legacy','active',$2,'test',$2,'test')", &[&GROUP_ID, &observed]).await.unwrap();
             let now = Utc::now();
             for (id, object, age_minutes) in [
                 ("current", USER_OBJECT_ID, 5),
@@ -1996,18 +1999,16 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 let (observed, until) = (observed.as_str(), until.as_str());
                 db.execute("INSERT INTO principals(principal_id,kind,status,role,created_at,updated_at,created_by)
-                            VALUES (?1,'user','active','admin',?2,?2,'test')", [id, observed]).unwrap();
+                            VALUES ($1,'user','active','admin',$2,$2,'test')", &[&id, &observed]).await.unwrap();
                 let subject = format!("entra:v1:{TENANT_ID}:{object}");
                 db.execute("INSERT INTO principal_login_methods(login_method_id,principal_id,method,external_provider,
                           external_subject,status,created_at,updated_at,created_by,updated_by)
-                          VALUES (?1,?2,'oidc','microsoft',?3,'active',?4,?4,'test','test')",
-                          [object, id, &subject, observed]).unwrap();
+                          VALUES ($1,$2,'oidc','microsoft',$3,'active',$4,$4,'test','test')", &[&object, &id, &&subject, &observed]).await.unwrap();
                 db.execute("INSERT INTO oidc_membership_refresh_state
-                            (login_method_id,observed_at,evidence_at,valid_until,updated_at) VALUES (?1,?2,?2,?3,?2)",
-                            [object, observed, until]).unwrap();
+                            (login_method_id,observed_at,evidence_at,valid_until,updated_at) VALUES ($1,$2,$2,$3,$2)", &[&object, &observed, &until]).await.unwrap();
                 db.execute("INSERT INTO external_principal_groups
                             (login_method_id,binding_id,observed_at,evidence_at,valid_until,updated_at)
-                            VALUES (?1,?2,?3,?3,?4,?3)", [object, GROUP_ID, observed, until]).unwrap();
+                            VALUES ($1,$2,$3,$3,$4,$3)", &[&object, &GROUP_ID, &observed, &until]).await.unwrap();
             }
             // Startup clean-up, independent of the first Graph pass.
             provider
@@ -2034,19 +2035,20 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
         drop(state.policy_mutation_lock.lock().await);
         drop(state);
         let store = broker.runtime().managed_store().unwrap().clone();
-        let db = rusqlite::Connection::open(&config.managed_store.as_ref().unwrap().path).unwrap();
-        let marker = || {
-            db.query_row(
-                "SELECT directory_applied FROM oidc_provider_state",
-                [],
-                |r| r.get::<_, bool>(0),
+        let db = store.pg_client().await;
+        let marker = async || {
+            db.query_one(
+                "SELECT directory_applied=1 FROM main.oidc_provider_state",
+                &[],
             )
+            .await
             .unwrap()
+            .get::<_, bool>(0)
         };
-        assert!(marker() && store.microsoft_directory_enabled());
+        assert!(marker().await && store.microsoft_directory_enabled());
         assert_eq!(
-            store.status().unwrap().schema_version,
-            "046_microsoft_membership_lifetime"
+            store.status().await.unwrap().schema_version,
+            agent_access_core::MANAGED_STORE_SCHEMA_VERSION
         );
         // The operator's local recovery account permits reload of the fresh store.
         store
@@ -2064,15 +2066,19 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
-        if previous.is_some() {
+        if existing_evidence {
             let rows: Vec<String> = db
-                .prepare("SELECT login_method_id FROM external_principal_groups")
+                .query(
+                    "SELECT login_method_id FROM main.external_principal_groups",
+                    &[],
+                )
+                .await
                 .unwrap()
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
             assert_eq!(rows, [USER_OBJECT_ID]);
             config
                 .browser_auth
@@ -2080,7 +2086,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
                 .microsoft
                 .directory_refresh_interval = "15m".into();
             broker.reload_config(&config).await;
-            assert!(marker());
+            assert!(marker().await);
             assert_eq!(
                 broker
                     .state()
@@ -2096,7 +2102,7 @@ async fn microsoft_directory_configuration_starts_upgrades_and_reloads_in_both_d
         for on in [false, true, false] {
             config.browser_auth.oidc.microsoft.directory_enabled = on;
             broker.reload_config(&config).await;
-            assert_eq!(marker(), on);
+            assert_eq!(marker().await, on);
             assert_eq!(
                 broker
                     .runtime()
@@ -2156,13 +2162,14 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
     let initial = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &initial, "oidc-complete-groups").await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    let principal_id = fixture.store.list_principals().unwrap()[0]
+    let principal_id = fixture.store.list_principals().await.unwrap()[0]
         .principal_id
         .clone();
 
     fixture
         .store
         .add_group(&principal_id, "microsoft-users", "test")
+        .await
         .unwrap();
     fixture
         .store
@@ -2176,16 +2183,18 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
             },
             fixture.broker.runtime().execution_context_registry(),
         )
+        .await
         .unwrap();
 
-    let state = || {
+    let state = async || {
         fixture
             .store
             .microsoft_membership(&principal_id)
+            .await
             .unwrap()
             .unwrap()
     };
-    assert!(state().renewal.is_some());
+    assert!(state().await.renewal.is_some());
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
     claims.groups = FakeGroupClaims::Overage;
     fixture.provider.set_next_claims(claims);
@@ -2220,9 +2229,9 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
         response_json(methods).await["result"][0]["oidc"]["groupsReceived"],
         false
     );
-    assert_eq!(state().groups_received, Some(false));
-    assert_eq!(state().valid_until, None);
-    assert!(state().renewal.is_some());
+    assert_eq!(state().await.groups_received, Some(false));
+    assert_eq!(state().await.valid_until, None);
+    assert!(state().await.renewal.is_some());
     assert_eq!(
         login_success_audit(&fixture, "oidc-overage")["membershipEvidence"],
         "groups_not_received"
@@ -2230,6 +2239,7 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["microsoft-users"]);
     assert!(membership.details[0].local.is_some());
@@ -2245,12 +2255,13 @@ async fn microsoft_oidc_browser_distinguishes_overage_from_authoritative_empty_m
     let membership = fixture
         .store
         .effective_membership_at(&principal_id, &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["microsoft-users"]);
     assert!(membership.details[0].local.is_some());
     assert!(membership.details[0].microsoft.is_empty());
-    assert_eq!(state().groups_received, Some(true));
-    assert!(state().renewal.is_some());
+    assert_eq!(state().await.groups_received, Some(true));
+    assert!(state().await.renewal.is_some());
 }
 
 #[tokio::test]
@@ -2456,11 +2467,12 @@ fn fake_microsoft_authorization_and_token_exchange_enforce_pkce() {
     );
 }
 
-fn microsoft_method_id(fixture: &OidcBrowserFixture) -> String {
-    let principal = fixture.store.list_principals().unwrap().remove(0);
+async fn microsoft_method_id(fixture: &OidcBrowserFixture) -> String {
+    let principal = fixture.store.list_principals().await.unwrap().remove(0);
     fixture
         .store
         .list_login_methods(&principal.principal_id)
+        .await
         .unwrap()
         .into_iter()
         .find(|method| method.method == "oidc")
@@ -2508,10 +2520,11 @@ async fn microsoft_oidc_membership_renewal_requests_offline_access_and_records_t
         fixture.provider.requested_scopes(),
         [["openid", "profile", "email", "offline_access"]]
     );
-    let method = microsoft_method_id(&fixture);
+    let method = microsoft_method_id(&fixture).await;
     let row = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(row.state, OidcMembershipRenewalState::Active);
@@ -2523,6 +2536,7 @@ async fn microsoft_oidc_membership_renewal_requests_offline_access_and_records_t
     let material = fixture
         .store
         .oidc_membership_renewal_material(&ring, &method)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(material.refresh_token(), issued[0]);
@@ -2553,6 +2567,7 @@ async fn microsoft_oidc_membership_renewal_requests_offline_access_and_records_t
     let renewed = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_ne!(renewed.token_version, row.token_version);
@@ -2561,6 +2576,7 @@ async fn microsoft_oidc_membership_renewal_requests_offline_access_and_records_t
     let material = fixture
         .store
         .oidc_membership_renewal_material(&ring, &method)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(material.refresh_token(), issued[1]);
@@ -2597,11 +2613,12 @@ async fn microsoft_oidc_membership_renewal_records_missing_or_oversized_refresh_
         ))
         .await;
     assert_signed_in(&response);
-    let method = microsoft_method_id(&fixture);
+    let method = microsoft_method_id(&fixture).await;
     let ring = credential_key_ring(&fixture);
     let ended = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(ended.state, OidcMembershipRenewalState::Ended);
@@ -2613,6 +2630,7 @@ async fn microsoft_oidc_membership_renewal_records_missing_or_oversized_refresh_
         fixture
             .store
             .oidc_membership_renewal_material(&ring, &method)
+            .await
             .unwrap()
             .is_none()
     );
@@ -2635,6 +2653,7 @@ async fn microsoft_oidc_membership_renewal_records_missing_or_oversized_refresh_
     let still_ended = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_ne!(still_ended.token_version, ended.token_version);
@@ -2675,24 +2694,27 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
     )
     .await;
     assert_signed_in(&response);
-    let method = microsoft_method_id(&fixture);
+    let method = microsoft_method_id(&fixture).await;
     let principal = fixture
         .store
         .list_principals()
+        .await
         .unwrap()
         .remove(0)
         .principal_id;
-    let groups = || {
+    let groups = async || {
         fixture
             .store
             .effective_membership_at(&principal, &fixture.clock.now().to_rfc3339())
+            .await
             .unwrap()
             .groups
     };
-    assert_eq!(groups(), ["microsoft-users"]);
+    assert_eq!(groups().await, ["microsoft-users"]);
     let initial = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
 
@@ -2714,6 +2736,7 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
     let raised = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(raised.observation_iat, FIXED_NOW + 20);
@@ -2731,7 +2754,7 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
     )
     .await;
     assert_signed_in(&response);
-    assert_eq!(groups(), ["microsoft-users"]);
+    assert_eq!(groups().await, ["microsoft-users"]);
     assert_eq!(
         login_success_audit(&fixture, "oidc-order-kept")["membershipEvidence"],
         "kept_newer"
@@ -2739,6 +2762,7 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
     let kept = fixture
         .store
         .oidc_membership_renewal(&method)
+        .await
         .unwrap()
         .unwrap();
     assert_ne!(kept.token_version, raised.token_version);
@@ -2755,7 +2779,7 @@ async fn microsoft_oidc_sign_in_keeps_evidence_newer_than_its_token_and_still_si
     )
     .await;
     assert_signed_in(&response);
-    assert!(groups().is_empty());
+    assert!(groups().await.is_empty());
     assert_eq!(
         login_success_audit(&fixture, "oidc-order-replaced")["membershipEvidence"],
         "replaced"
@@ -2773,15 +2797,16 @@ async fn microsoft_oidc_membership_renewal_turned_off_deletes_stored_tokens() {
     )
     .await;
     assert_signed_in(&response);
-    let method = microsoft_method_id(&fixture);
+    let method = microsoft_method_id(&fixture).await;
     assert!(
         fixture
             .store
             .oidc_membership_renewal(&method)
+            .await
             .unwrap()
             .is_some()
     );
-    let before = fixture.store.oidc_provider_state().unwrap().unwrap();
+    let before = fixture.store.oidc_provider_state().await.unwrap().unwrap();
 
     // The reconciliation of a generation that turns renewal off. A reload
     // requires an active administrator once principals exist.
@@ -2801,10 +2826,13 @@ async fn microsoft_oidc_membership_renewal_turned_off_deletes_stored_tokens() {
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let mut config = fixture.config.clone();
     config.browser_auth.oidc.microsoft.membership_renewal = Some(false);
-    let runtime = BrokerRuntime::new_for_reload(config, &fixture.broker.runtime()).unwrap();
+    let runtime = crate::tests::reload_runtime(config, &fixture.broker.runtime())
+        .await
+        .unwrap();
     assert!(!runtime.microsoft_oidc().unwrap().membership_renewal());
     let next = RuntimeSnapshot::new_microsoft_oidc_candidate_with_components(
         2,
@@ -2816,21 +2844,23 @@ async fn microsoft_oidc_membership_renewal_turned_off_deletes_stored_tokens() {
     )
     .await
     .unwrap();
-    next.reconcile_microsoft_oidc_provider().unwrap();
+    next.reconcile_microsoft_oidc_provider().await.unwrap();
     assert!(
         fixture
             .store
             .oidc_membership_renewal(&method)
+            .await
             .unwrap()
             .is_none()
     );
-    let after = fixture.store.oidc_provider_state().unwrap().unwrap();
+    let after = fixture.store.oidc_provider_state().await.unwrap().unwrap();
     assert!(after.config_generation > before.config_generation);
     assert_ne!(after.config_fingerprint, before.config_fingerprint);
     // Evidence is unaffected.
     let principal = fixture
         .store
         .list_principals()
+        .await
         .unwrap()
         .into_iter()
         .find(|principal| principal.principal_id.starts_with("usr-"))
@@ -2840,6 +2870,7 @@ async fn microsoft_oidc_membership_renewal_turned_off_deletes_stored_tokens() {
         fixture
             .store
             .effective_membership_at(&principal, &fixture.clock.now().to_rfc3339())
+            .await
             .unwrap()
             .groups,
         ["microsoft-users"]

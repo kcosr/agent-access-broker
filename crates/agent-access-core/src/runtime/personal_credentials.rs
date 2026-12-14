@@ -213,16 +213,18 @@ impl BrokerRuntime {
             connection.to_owned(),
             profiles.to_vec(),
         );
-        managed_store_blocking(move || {
-            store.resolve_user_credential_with_material_fence(
-                &key_ring,
-                &principal,
-                &connection,
-                CONNECTION_CREDENTIAL_NAME,
-                &profiles,
-                requirement.as_ref(),
-            )
-        })
+        async move {
+            store
+                .resolve_user_credential_with_material_fence(
+                    &key_ring,
+                    &principal,
+                    &connection,
+                    CONNECTION_CREDENTIAL_NAME,
+                    &profiles,
+                    requirement.as_ref(),
+                )
+                .await
+        }
         .await
         .map_err(provider_error_from_managed_store)
     }

@@ -2339,6 +2339,57 @@ fn admin_management_route_specs() -> Vec<HttpRouteSpec> {
     routes.extend(principal_group_admin_routes());
     routes.extend(microsoft_directory_routes());
     routes.extend(right_token_credential_admin_routes());
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/admin/store/status",
+        json!({
+            "type":"object","additionalProperties":false,
+            "required":["location","schemaVersion","schemaChecksum","principals","groups",
+                        "brokerTokens","rights","credentials","keyIdsInUse"],
+            "properties":{
+                "location":{"type":"object","additionalProperties":false,
+                    "required":["type","deploymentId"],"properties":{
+                        "type":{"const":"postgresql"},
+                        "deploymentId":{"type":"string","format":"uuid"}
+                    }},
+                "schemaVersion":{"type":"string"},
+                "schemaChecksum":{"type":"string"},
+                "principals":{"type":"integer","minimum":0},
+                "groups":{"type":"integer","minimum":0},
+                "brokerTokens":{"type":"integer","minimum":0},
+                "rights":{"type":"integer","minimum":0},
+                "credentials":{"type":"integer","minimum":0},
+                "keyIdsInUse":{"type":"array","items":{"type":"string"}}
+            }
+        }),
+    );
+    set_result_schema(
+        &mut routes,
+        "GET",
+        "/v1/admin/config/status",
+        json!({
+            "type":"object","required":["ownership"],
+            "properties":{"ownership":{
+                "description":"Lease snapshot on the serving Broker. Static deployments have no managed lease.",
+                "oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+                    "required":["role","generation","approvedConfigurationRevision",
+                        "appliedConfigurationRevision","keySetRevision","admissionRevision",
+                        "lastRenewalAgeMs","reconciliation"],
+                    "properties":{
+                        "role":{"const":"serving"},
+                        "generation":{"type":"integer","minimum":1},
+                        "approvedConfigurationRevision":{"type":"integer","minimum":1},
+                        "appliedConfigurationRevision":{"type":"integer","minimum":1},
+                        "keySetRevision":{"type":"integer","minimum":1},
+                        "admissionRevision":{"type":"integer","minimum":1},
+                        "lastRenewalAgeMs":{"type":"integer","minimum":0},
+                        "reconciliation":{"enum":["complete","pending"]}
+                    }
+                }]
+            }}
+        }),
+    );
     set_request_body_schema(
         &mut routes,
         "PUT",
@@ -4713,6 +4764,35 @@ mod tests;
 #[cfg(test)]
 mod managed_identity_contract_tests {
     use super::*;
+
+    #[test]
+    fn status_returns_deployment_identity_and_an_optional_lease_snapshot() {
+        let routes = admin_management_route_specs();
+        let validator = |name: &str| {
+            let route = routes.iter().find(|r| r.operation == name).unwrap();
+            assert_eq!(route.access, RouteAccess::AdminRead);
+            jsonschema::validator_for(route.result_schema.as_ref().unwrap()).unwrap()
+        };
+        let store = validator("admin.store.status");
+        let mut example = json!({
+            "location":{"type":"postgresql","deploymentId":uuid::Uuid::new_v4()},
+            "schemaVersion":"1","schemaChecksum":"abc","principals":0,"groups":0,
+            "brokerTokens":0,"rights":0,"credentials":0,"keyIdsInUse":[]
+        });
+        assert!(store.is_valid(&example));
+        example["location"]["path"] = json!("/private");
+        assert!(!store.is_valid(&example));
+        let config = validator("admin.config.status");
+        assert!(config.is_valid(&json!({"ownership":null})));
+        let mut snapshot = json!({"ownership":{
+            "role":"serving","generation":1,"approvedConfigurationRevision":2,
+            "appliedConfigurationRevision":2,"keySetRevision":1,"admissionRevision":3,
+            "lastRenewalAgeMs":0,"reconciliation":"complete"
+        }});
+        assert!(config.is_valid(&snapshot));
+        snapshot["ownership"]["generation"] = json!(0);
+        assert!(!config.is_valid(&snapshot));
+    }
 
     #[test]
     fn identity_management_schemas_require_versions_and_keep_inventory_separate() {

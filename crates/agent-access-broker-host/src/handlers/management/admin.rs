@@ -869,7 +869,7 @@ pub(crate) async fn admin_store_status(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| store.status()).await {
+    match management_store_call(&context, |store| async move { store.status().await }).await {
         Ok(status) => management_success_response(&context, operation, None, json!(status)).await,
         Err(error) => management_store_error_response(&context, operation, None, error).await,
     }
@@ -893,10 +893,11 @@ pub(crate) async fn admin_principals_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| {
-        let blocked = store.microsoft_blocked_principals()?;
+    match management_store_call(&context, |store| async move {
+        let blocked = store.microsoft_blocked_principals().await?;
         let rows = store
-            .list_principals()?
+            .list_principals()
+            .await?
             .into_iter()
             .map(|principal| {
                 let mut row = json!(principal);
@@ -944,11 +945,11 @@ pub(crate) async fn admin_groups_list(
             .collect::<Vec<_>>();
         return management_success_response(&context, operation, None, json!(groups)).await;
     }
-    match management_store_call(&context, |store| {
+    match management_store_call(&context, |store| async move {
         Ok((
-            store.list_groups()?,
-            store.group_access_key_types()?,
-            store.group_directory_summaries(None)?,
+            store.list_groups().await?,
+            store.group_access_key_types().await?,
+            store.group_directory_summaries(None).await?,
         ))
     })
     .await
@@ -1032,16 +1033,17 @@ pub(crate) async fn admin_groups_get(
     }
     let managed_policy = context.snapshot.runtime.config().policy.authority == "managed";
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
-        let record = store.group(&group_for_store)?;
-        let members = store.group_members(&group_for_store)?;
+    match management_store_call(&context, move |store| async move {
+        let record = store.group(&group_for_store).await?;
+        let members = store.group_members(&group_for_store).await?;
         let policy_grants = if managed_policy {
-            store.policy_grants()?
+            store.policy_grants().await?
         } else {
             Vec::new()
         };
         let access = store
-            .group_access_key_types()?
+            .group_access_key_types()
+            .await?
             .remove(&group_for_store)
             .unwrap_or_default();
         Ok((
@@ -1050,7 +1052,8 @@ pub(crate) async fn admin_groups_get(
             policy_grants,
             access,
             store
-                .group_directory_summaries(Some(&group_for_store))?
+                .group_directory_summaries(Some(&group_for_store))
+                .await?
                 .remove(&group_for_store)
                 .unwrap_or_default(),
         ))
@@ -1125,7 +1128,10 @@ pub(crate) async fn admin_group_members_list(
         return management_success_response(&context, operation, target, json!(members)).await;
     }
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| store.group_members(&group_for_store)).await
+    match management_store_call(&context, move |store| async move {
+        store.group_members(&group_for_store).await
+    })
+    .await
     {
         Ok(members) => {
             management_success_response(&context, operation, target, json!(members)).await
@@ -1147,7 +1153,7 @@ fn group_write_audit_target(group: &str, auto_enroll: Option<bool>) -> Value {
 /// The owner holds a shutdown-drain lease from before it is spawned until its
 /// store work and completion audit are done, so shutdown waits for it before
 /// the audit writers close.
-pub(crate) async fn committed_group_mutation<F>(
+pub(crate) async fn committed_group_mutation<F, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -1158,7 +1164,10 @@ where
     F: FnOnce(
             agent_access_core::ManagedStore,
             agent_access_core::AgentTokenIssuanceEnvironment,
-        ) -> Result<agent_access_core::GroupMutationResult, ManagedStoreError>
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: Future<Output = Result<agent_access_core::GroupMutationResult, ManagedStoreError>>
         + Send
         + 'static,
 {
@@ -1166,13 +1175,15 @@ where
     let owner_context = context.clone();
     let owner_target = target.clone();
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
             let context = owner_context;
-            match management_token_store_call(&state, &context, move |store, _, environment| {
-                mutate(store, environment)
-            })
+            match management_token_store_call(
+                &state,
+                &context,
+                move |store, _, environment| async move { mutate(store, environment).await },
+            )
             .await
             {
                 Ok(result) => {
@@ -1216,10 +1227,11 @@ where
                         .await;
                     }
                     let id = result.group.group_id.clone();
-                    let row = management_store_call(&context, move |store| {
-                        let group = store.group(&id)?;
+                    let row = management_store_call(&context, move |store| async move {
+                        let group = store.group(&id).await?;
                         let summary = store
-                            .group_directory_summaries(Some(&id))?
+                            .group_directory_summaries(Some(&id))
+                            .await?
                             .remove(&id)
                             .ok_or(ManagedStoreError::GroupNotFound)?;
                         Ok(group_projection(json!(group), summary))
@@ -1357,7 +1369,7 @@ pub(crate) async fn admin_groups_create(
         context,
         operation,
         target,
-        move |store, environment| {
+        move |store, environment| async move {
             let request = GroupWriteRequest {
                 group_id: body.group_id,
                 display_name: body.display_name,
@@ -1376,16 +1388,23 @@ pub(crate) async fn admin_groups_create(
                     configured: runtime.access_key_types(),
                 });
             match directory_group {
-                None => store.create_group_with_access(request, access, environment.contexts()),
+                None => {
+                    store
+                        .create_group_with_access(request, access, environment.contexts())
+                        .await
+                }
                 Some(group) => {
                     let link = agent_access_core::DirectoryGroupLink {
                         display_name: group.name(),
                         object_id: group.id,
                         sequence: serving
                             .directory_refresh
-                            .next_sequence(&store, generation)?,
+                            .next_sequence(&store, generation)
+                            .await?,
                     };
-                    store.create_directory_group(request, access, environment.contexts(), link)
+                    store
+                        .create_directory_group(request, access, environment.contexts(), link)
+                        .await
                 }
             }
         },
@@ -1444,25 +1463,27 @@ pub(crate) async fn admin_groups_patch(
         context,
         operation,
         target,
-        move |store, environment| {
-            store.patch_group_with_access(
-                GroupPatchRequest {
-                    group_id: group_for_store,
-                    display_name: body.display_name,
-                    description: body.description,
-                    status: body.status,
-                    auto_enroll_new_microsoft_users: body.auto_enroll_new_microsoft_users,
-                    agent_token_issuance: body.agent_token_issuance,
-                    updated_by: actor,
-                },
-                body.access_key_types
-                    .as_ref()
-                    .map(|setting| AccessKeyTypesWrite {
-                        setting,
-                        configured: runtime.access_key_types(),
-                    }),
-                environment.contexts(),
-            )
+        move |store, environment| async move {
+            store
+                .patch_group_with_access(
+                    GroupPatchRequest {
+                        group_id: group_for_store,
+                        display_name: body.display_name,
+                        description: body.description,
+                        status: body.status,
+                        auto_enroll_new_microsoft_users: body.auto_enroll_new_microsoft_users,
+                        agent_token_issuance: body.agent_token_issuance,
+                        updated_by: actor,
+                    },
+                    body.access_key_types
+                        .as_ref()
+                        .map(|setting| AccessKeyTypesWrite {
+                            setting,
+                            configured: runtime.access_key_types(),
+                        }),
+                    environment.contexts(),
+                )
+                .await
         },
     )
     .await
@@ -1516,8 +1537,10 @@ pub(crate) async fn admin_group_member_add(
     let group_for_store = group.clone();
     let principal_for_store = principal.clone();
     let actor = context.identity.principal.clone();
-    match management_token_store_call(&state, &context, move |store, _, _| {
-        store.add_group(&principal_for_store, &group_for_store, &actor)
+    match management_token_store_call(&state, &context, move |store, _, _| async move {
+        store
+            .add_group(&principal_for_store, &group_for_store, &actor)
+            .await
     })
     .await
     {
@@ -1578,8 +1601,10 @@ pub(crate) async fn admin_group_member_delete(
     }
     let group_for_store = group.clone();
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.remove_local_group_with_effect(&principal_for_store, &group_for_store)
+    match management_store_call(&context, move |store| async move {
+        store
+            .remove_local_group_with_effect(&principal_for_store, &group_for_store)
+            .await
     })
     .await
     {
@@ -1620,15 +1645,17 @@ pub(crate) async fn admin_external_group_bindings_list(
     }
     let target = Some(json!({"group": group}));
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
-        store.group(&group_for_store)?;
+    match management_store_call(&context, move |store| async move {
+        store.group(&group_for_store).await?;
         let metadata: std::collections::BTreeMap<_, _> = store
-            .directory_mappings(Some(&group_for_store), false)?
+            .directory_mappings(Some(&group_for_store), false)
+            .await?
             .into_iter()
             .map(|row| (row.binding_id.clone(), row))
             .collect();
         let rows = store
-            .list_external_group_bindings(Some(&group_for_store))?
+            .list_external_group_bindings(Some(&group_for_store))
+            .await?
             .into_iter()
             .map(|binding| binding_projection(&binding, metadata.get(&binding.binding_id)))
             .collect::<Vec<_>>();
@@ -1703,18 +1730,19 @@ pub(crate) async fn admin_external_group_binding_create(
     let serving = state.reloadable.clone();
     let generation = context.snapshot.generation;
     let directory = checked.is_some();
-    committed_binding_mutation(state, context, operation, target, move |store| {
-        let link = checked
-            .map(|g| {
-                Ok::<_, ManagedStoreError>(agent_access_core::DirectoryGroupLink {
-                    display_name: g.name(),
-                    object_id: g.id,
-                    sequence: serving
-                        .directory_refresh
-                        .next_sequence(&store, generation)?,
-                })
+    committed_binding_mutation(state, context, operation, target, move |store| async move {
+        let link = if let Some(g) = checked {
+            Some(agent_access_core::DirectoryGroupLink {
+                display_name: g.name(),
+                object_id: g.id,
+                sequence: serving
+                    .directory_refresh
+                    .next_sequence(&store, generation)
+                    .await?,
             })
-            .transpose()?;
+        } else {
+            None
+        };
         store
             .create_verified_external_binding(
                 ExternalGroupBindingCreateRequest {
@@ -1727,6 +1755,7 @@ pub(crate) async fn admin_external_group_binding_create(
                 },
                 link,
             )
+            .await
             .map(|binding| (binding, directory))
     })
     .await
@@ -1786,18 +1815,27 @@ pub(crate) async fn admin_external_group_binding_patch(
     let group_for_store = group.clone();
     let serving = state.reloadable.clone();
     let generation = context.snapshot.generation;
-    committed_binding_mutation(state, context, operation, target, move |store| {
-        let record = store.external_group_binding(&binding_for_store)?;
+    committed_binding_mutation(state, context, operation, target, move |store| async move {
+        let record = store.external_group_binding(&binding_for_store).await?;
         if record.group_id != group_for_store {
             return Err(ManagedStoreError::ExternalGroupBindingNotFound);
         }
         let reenable =
             store.microsoft_directory_enabled() && enabled && record.status == "disabled";
-        let sequence = reenable
-            .then(|| serving.directory_refresh.next_sequence(&store, generation))
-            .transpose()?;
+        let sequence = if reenable {
+            Some(
+                serving
+                    .directory_refresh
+                    .next_sequence(&store, generation)
+                    .await?,
+            )
+        } else {
+            None
+        };
         Ok((
-            store.set_directory_binding_enabled(&binding_for_store, enabled, &actor, sequence)?,
+            store
+                .set_directory_binding_enabled(&binding_for_store, enabled, &actor, sequence)
+                .await?,
             reenable,
         ))
     })
@@ -1805,7 +1843,7 @@ pub(crate) async fn admin_external_group_binding_patch(
 }
 
 /// Keep the initial refresh attached to a committed link even if its browser disconnects.
-async fn committed_binding_mutation<F>(
+async fn committed_binding_mutation<F, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -1813,24 +1851,27 @@ async fn committed_binding_mutation<F>(
     mutate: F,
 ) -> Response
 where
-    F: FnOnce(
-            agent_access_core::ManagedStore,
-        )
-            -> Result<(agent_access_core::ExternalGroupBindingRecord, bool), ManagedStoreError>
-        + Send
+    F: FnOnce(agent_access_core::ManagedStore) -> Fut + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                (agent_access_core::ExternalGroupBindingRecord, bool),
+                ManagedStoreError,
+            >,
+        > + Send
         + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
-            let (binding, refresh) =
-                management_token_store_call(&state, &owner_context, move |store, _, _| {
-                    mutate(store)
-                })
-                .await?;
+            let (binding, refresh) = management_token_store_call(
+                &state,
+                &owner_context,
+                move |store, _, _| async move { mutate(store).await },
+            )
+            .await?;
             if refresh {
                 super::directory::refresh_link(
                     &state,
@@ -1841,9 +1882,11 @@ where
                 .await;
             }
             let id = binding.binding_id.clone();
-            let row = management_store_call(&owner_context, move |store| {
-                let binding = store.external_group_binding(&id)?;
-                let metadata = store.directory_mappings(Some(&binding.group_id), false)?;
+            let row = management_store_call(&owner_context, move |store| async move {
+                let binding = store.external_group_binding(&id).await?;
+                let metadata = store
+                    .directory_mappings(Some(&binding.group_id), false)
+                    .await?;
                 let current = metadata
                     .iter()
                     .find(|m| m.binding_id == id)
@@ -1904,12 +1947,14 @@ pub(crate) async fn admin_external_group_binding_delete(
     }
     let binding_for_store = binding.clone();
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
-        let record = store.external_group_binding(&binding_for_store)?;
+    match management_store_call(&context, move |store| async move {
+        let record = store.external_group_binding(&binding_for_store).await?;
         if record.group_id != group_for_store {
             return Err(ManagedStoreError::ExternalGroupBindingNotFound);
         }
-        store.delete_external_group_binding(&binding_for_store)
+        store
+            .delete_external_group_binding(&binding_for_store)
+            .await
     })
     .await
     {
@@ -1928,7 +1973,7 @@ pub(crate) async fn admin_external_group_binding_delete(
 /// The owner holds a shutdown-drain lease from before it is spawned until its
 /// store work and completion audit are done, so shutdown waits for it before
 /// the audit writers close.
-pub(crate) async fn committed_principal_mutation<F, R>(
+pub(crate) async fn committed_principal_mutation<F, R, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -1939,22 +1984,25 @@ where
     F: FnOnce(
             agent_access_core::ManagedStore,
             agent_access_core::AgentTokenIssuanceEnvironment,
-        ) -> Result<(R, Value), ManagedStoreError>
+        ) -> Fut
         + Send
         + 'static,
+    Fut: Future<Output = Result<(R, Value), ManagedStoreError>> + Send + 'static,
     R: Serialize + Send + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let owner_target = target.clone();
     let lease = state.reloadable.application_owners.register();
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let _lease = lease;
             let context = owner_context;
-            match management_token_store_call(&state, &context, move |store, _, environment| {
-                mutate(store, environment)
-            })
+            match management_token_store_call(
+                &state,
+                &context,
+                move |store, _, environment| async move { mutate(store, environment).await },
+            )
             .await
             {
                 Ok((principal, completion)) => {
@@ -2127,7 +2175,7 @@ pub(crate) async fn admin_principals_create(
         context,
         operation,
         target,
-        move |store, environment| {
+        move |store, environment| async move {
             let provider_generation = if body.microsoft_enrollment.is_some() {
                 if !managed_identity {
                     return Err(ManagedStoreError::InputInvalid(
@@ -2136,43 +2184,46 @@ pub(crate) async fn admin_principals_create(
                 }
                 Some(
                     store
-                        .oidc_provider_state()?
+                        .oidc_provider_state()
+                        .await?
                         .ok_or(ManagedStoreError::OidcProviderUnavailable)?
                         .config_generation,
                 )
             } else {
                 None
             };
-            let created = store.create_principal_with_effect(
-                PrincipalWriteRequest {
-                    principal_id,
-                    kind: body.kind,
-                    display_name: body.display_name.flatten(),
-                    email: body.email.flatten(),
-                    external_subject: body.external_subject.flatten(),
-                    role: body.role,
-                    self_service_enabled: body.self_service_enabled,
-                    agent_token_issuance: body.agent_token_issuance,
-                    created_by: actor,
-                },
-                if let Some(person) = &person {
-                    let p = provider
-                        .as_ref()
-                        .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
-                    Some(agent_access_core::PrincipalMicrosoftCreation::Directory(
-                        person,
-                        p.provider_generation(),
-                        p.clock(),
-                    ))
-                } else {
-                    body.microsoft_enrollment
-                        .zip(provider_generation)
-                        .map(|(e, g)| {
-                            agent_access_core::PrincipalMicrosoftCreation::Enrollment(e, g)
-                        })
-                },
-                environment.contexts(),
-            )?;
+            let created = store
+                .create_principal_with_effect(
+                    PrincipalWriteRequest {
+                        principal_id,
+                        kind: body.kind,
+                        display_name: body.display_name.flatten(),
+                        email: body.email.flatten(),
+                        external_subject: body.external_subject.flatten(),
+                        role: body.role,
+                        self_service_enabled: body.self_service_enabled,
+                        agent_token_issuance: body.agent_token_issuance,
+                        created_by: actor,
+                    },
+                    if let Some(person) = &person {
+                        let p = provider
+                            .as_ref()
+                            .ok_or(ManagedStoreError::OidcProviderUnavailable)?;
+                        Some(agent_access_core::PrincipalMicrosoftCreation::Directory(
+                            person,
+                            p.provider_generation(),
+                            p.clock(),
+                        ))
+                    } else {
+                        body.microsoft_enrollment
+                            .zip(provider_generation)
+                            .map(|(e, g)| {
+                                agent_access_core::PrincipalMicrosoftCreation::Enrollment(e, g)
+                            })
+                    },
+                    environment.contexts(),
+                )
+                .await?;
             let principal = created.principal;
             let mut completion = json!({
                 "principal": principal.principal_id,
@@ -2232,31 +2283,46 @@ pub(crate) async fn admin_principals_get(
     let resolved_at = Utc::now().to_rfc3339();
     let environment = context.snapshot.runtime.agent_token_issuance_environment();
     let runtime = context.snapshot.runtime.clone();
-    match management_store_call(&context, move |store| {
-        let mut principal = store.principal(&principal_for_store)?;
-        let membership = store.effective_membership_at(&principal_for_store, &resolved_at)?;
+    match management_store_call(&context, move |store| async move {
+        let mut principal = store.principal(&principal_for_store).await?;
+        let membership = store
+            .effective_membership_at(&principal_for_store, &resolved_at)
+            .await?;
         principal.groups.clone_from(&membership.groups);
         let policy_grants = if managed_policy {
-            store.policy_grants()?
+            store.policy_grants().await?
         } else {
             Vec::new()
         };
-        let issuance_policy =
-            store.agent_token_issuance_policy(&principal_for_store, &environment)?;
+        let issuance_policy = store
+            .agent_token_issuance_policy(&principal_for_store, &environment)
+            .await?;
         let access_key_facts = (
-            store.principal_access_key_types(&principal_for_store)?,
-            store.access_key_type_policy(runtime.access_key_types(), &principal_for_store)?,
+            store
+                .principal_access_key_types(&principal_for_store)
+                .await?,
+            store
+                .access_key_type_policy(runtime.access_key_types(), &principal_for_store)
+                .await?,
             // People and service accounts have a username; other kinds
             // have none.
-            matches!(principal.kind.as_str(), "user" | "service_account")
-                .then(|| store.principal_account_username(&principal_for_store))
-                .transpose()?,
+            if matches!(principal.kind.as_str(), "user" | "service_account") {
+                Some(
+                    store
+                        .principal_account_username(&principal_for_store)
+                        .await?,
+                )
+            } else {
+                None
+            },
             // Why no access key of the account can resolve now, when the
             // cause is in the account.
-            store.access_key_account_problem(&principal_for_store)?,
+            store
+                .access_key_account_problem(&principal_for_store)
+                .await?,
         );
         Ok((
-            store.microsoft_block_state(&principal_for_store)?,
+            store.microsoft_block_state(&principal_for_store).await?,
             principal,
             membership,
             policy_grants,
@@ -2354,18 +2420,19 @@ pub(crate) async fn admin_principal_services(
     }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
-    let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
-        let principal = store.principal(&principal_for_store)?;
-        let policy_groups = store.policy_groups(&principal_for_store)?;
-        Ok((principal, policy_groups))
-    })
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
+    let (principal_record, policy_groups) =
+        match management_store_call(&context, move |store| async move {
+            let principal = store.principal(&principal_for_store).await?;
+            let policy_groups = store.policy_groups(&principal_for_store).await?;
+            Ok((principal, policy_groups))
+        })
+        .await
+        {
+            Ok(principal) => principal,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
     let services = context
@@ -2404,10 +2471,10 @@ pub(crate) async fn admin_principal_credentials_list(
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
     let (principal_record, policy_groups, rows) =
-        match management_store_call(&context, move |store| {
-            let principal = store.principal(&principal_for_store)?;
-            let policy_groups = store.policy_groups(&principal_for_store)?;
-            let rows = store.list_credentials(Some(&principal_for_store))?;
+        match management_store_call(&context, move |store| async move {
+            let principal = store.principal(&principal_for_store).await?;
+            let policy_groups = store.policy_groups(&principal_for_store).await?;
+            let rows = store.list_credentials(Some(&principal_for_store)).await?;
             Ok((principal, policy_groups, rows))
         })
         .await
@@ -2419,7 +2486,7 @@ pub(crate) async fn admin_principal_credentials_list(
         };
     let runtime = &context.snapshot.runtime;
     let identity = managed_principal_identity(runtime, principal_record, policy_groups);
-    let result = connections::credential_list(runtime, &identity, rows, None);
+    let result = connections::credential_list(runtime, &identity, rows, None).await;
     management_success_response(&context, operation, target, json!(result)).await
 }
 
@@ -2447,18 +2514,19 @@ pub(crate) async fn admin_principal_credential_targets(
     }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
-    let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
-        let principal = store.principal(&principal_for_store)?;
-        let policy_groups = store.policy_groups(&principal_for_store)?;
-        Ok((principal, policy_groups))
-    })
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
+    let (principal_record, policy_groups) =
+        match management_store_call(&context, move |store| async move {
+            let principal = store.principal(&principal_for_store).await?;
+            let policy_groups = store.policy_groups(&principal_for_store).await?;
+            Ok((principal, policy_groups))
+        })
+        .await
+        {
+            Ok(principal) => principal,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
     let runtime = &context.snapshot.runtime;
     let identity = managed_principal_identity(runtime, principal_record, policy_groups);
     // The principal's setup targets: connections selecting the token method
@@ -2538,16 +2606,18 @@ pub(crate) async fn admin_principals_patch(
         context,
         operation,
         target,
-        move |store| {
-            let patch = store.patch_principal_with_account_username(
-                PrincipalPatchRequest {
-                    principal_id: principal_for_store,
-                    display_name: body.display_name,
-                    email: body.email,
-                    status: body.status,
-                },
-                &actor,
-            )?;
+        move |store| async move {
+            let patch = store
+                .patch_principal_with_account_username(
+                    PrincipalPatchRequest {
+                        principal_id: principal_for_store,
+                        display_name: body.display_name,
+                        email: body.email,
+                        status: body.status,
+                    },
+                    &actor,
+                )
+                .await?;
             let mut completion = json!({"principal": patch.principal.principal_id});
             let mut result = json!(patch.principal);
             // What the email change did to the person's name, also when
@@ -2621,23 +2691,25 @@ pub(crate) async fn admin_principal_access_patch(
         context,
         operation,
         target,
-        move |store, environment| {
-            let change = store.patch_principal_access_with_access_key_types(
-                PrincipalAccessPatchRequest {
-                    principal_id: principal,
-                    role: body.role,
-                    self_service_enabled: body.self_service_enabled,
-                    agent_token_issuance: body.agent_token_issuance,
-                    actor,
-                },
-                body.access_key_types
-                    .as_ref()
-                    .map(|setting| AccessKeyTypesWrite {
-                        setting,
-                        configured: runtime.access_key_types(),
-                    }),
-                environment.contexts(),
-            )?;
+        move |store, environment| async move {
+            let change = store
+                .patch_principal_access_with_access_key_types(
+                    PrincipalAccessPatchRequest {
+                        principal_id: principal,
+                        role: body.role,
+                        self_service_enabled: body.self_service_enabled,
+                        agent_token_issuance: body.agent_token_issuance,
+                        actor,
+                    },
+                    body.access_key_types
+                        .as_ref()
+                        .map(|setting| AccessKeyTypesWrite {
+                            setting,
+                            configured: runtime.access_key_types(),
+                        }),
+                    environment.contexts(),
+                )
+                .await?;
             let access = change
                 .access_key_types
                 .ok_or_else(|| ManagedStoreError::Unavailable("access key types".into()))?;
@@ -2711,8 +2783,10 @@ pub(crate) async fn admin_principal_group_add(
     let principal_for_store = principal.clone();
     let group_for_store = group.clone();
     let actor = context.identity.principal.clone();
-    match management_token_store_call(&state, &context, move |store, _, _| {
-        store.add_group(&principal_for_store, &group_for_store, &actor)
+    match management_token_store_call(&state, &context, move |store, _, _| async move {
+        store
+            .add_group(&principal_for_store, &group_for_store, &actor)
+            .await
     })
     .await
     {
@@ -2773,8 +2847,10 @@ pub(crate) async fn admin_principal_group_delete(
     }
     let principal_for_store = principal.clone();
     let group_for_store = group.clone();
-    match management_store_call(&context, move |store| {
-        store.remove_local_group_with_effect(&principal_for_store, &group_for_store)
+    match management_store_call(&context, move |store| async move {
+        store
+            .remove_local_group_with_effect(&principal_for_store, &group_for_store)
+            .await
     })
     .await
     {
@@ -2815,21 +2891,20 @@ pub(crate) async fn admin_principal_login_methods_list(
     }
     let target = Some(json!({"principal": principal}));
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store
-            .list_login_methods(&principal_for_store)?
-            .into_iter()
-            .map(|method| {
-                let membership = if method.method == "oidc"
-                    && method.external_provider.as_deref() == Some("microsoft")
-                {
-                    store.microsoft_membership(&method.principal_id)?
-                } else {
-                    None
-                };
-                Ok((method, membership))
-            })
-            .collect::<Result<Vec<_>, ManagedStoreError>>()
+    match management_store_call(&context, move |store| async move {
+        let methods = store.list_login_methods(&principal_for_store).await?;
+        let mut result = Vec::with_capacity(methods.len());
+        for method in methods {
+            let membership = if method.method == "oidc"
+                && method.external_provider.as_deref() == Some("microsoft")
+            {
+                store.microsoft_membership(&method.principal_id).await?
+            } else {
+                None
+            };
+            result.push((method, membership));
+        }
+        Ok(result)
     })
     .await
     {
@@ -2925,21 +3000,24 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
         };
         let subject = format!("entra:v1:{}:{}", provider.config().tenant_id(), id);
         let owner = principal.clone();
-        let existing = management_store_call(&context, move |store| {
-            let method = store.list_login_methods(&owner)?.into_iter().find(|m| {
-                m.method == "oidc"
-                    && m.external_provider.as_deref() == Some("microsoft")
-                    && m.status == "active"
-                    && m.external_subject.as_deref() == Some(&subject)
-            });
-            method
-                .map(|method| {
-                    let mut result =
-                        login_method_projection(method, store.microsoft_membership(&owner)?);
-                    result["accountUsernameChange"] = Value::Null;
-                    Ok(result)
-                })
-                .transpose()
+        let existing = management_store_call(&context, move |store| async move {
+            let method = store
+                .list_login_methods(&owner)
+                .await?
+                .into_iter()
+                .find(|m| {
+                    m.method == "oidc"
+                        && m.external_provider.as_deref() == Some("microsoft")
+                        && m.status == "active"
+                        && m.external_subject.as_deref() == Some(&subject)
+                });
+            let Some(method) = method else {
+                return Ok(None);
+            };
+            let mut result =
+                login_method_projection(method, store.microsoft_membership(&owner).await?);
+            result["accountUsernameChange"] = Value::Null;
+            Ok(Some(result))
         })
         .await;
         match existing {
@@ -2969,15 +3047,15 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
             context,
             operation,
             target,
-            move |store| {
+            move |store| async move {
                 let (method, update) = store.link_directory_person(
                     &principal,
                     &person,
                     provider.provider_generation(),
                     &actor,
                     provider.clock(),
-                )?;
-                let membership = store.microsoft_membership(&principal)?;
+                ).await?;
+                let membership = store.microsoft_membership(&principal).await?;
                 let mut result = login_method_projection(method, membership);
                 let mut completion = json!({
                     "principal": principal,
@@ -3011,21 +3089,23 @@ pub(crate) async fn admin_principal_microsoft_oidc_link(
     {
         return *response;
     }
-    match management_token_store_call(&state, &context, move |store, _, _| {
+    match management_token_store_call(&state, &context, move |store, _, _| async move {
         let clock = provider
             .as_ref()
             .map(|p| p.clock())
             .unwrap_or(&agent_access_core::microsoft_oidc::SystemMicrosoftOidcClock);
-        let method = store.link_oidc_login_method_with_clock(
-            OidcLoginMethodLinkRequest {
-                principal_id: principal,
-                user_object_id: body.user_object_id,
-                actor,
-            },
-            clock,
-        )?;
+        let method = store
+            .link_oidc_login_method_with_clock(
+                OidcLoginMethodLinkRequest {
+                    principal_id: principal,
+                    user_object_id: body.user_object_id,
+                    actor,
+                },
+                clock,
+            )
+            .await?;
         // Linking an identity that is already linked keeps its membership row.
-        let membership = store.microsoft_membership(&method.principal_id)?;
+        let membership = store.microsoft_membership(&method.principal_id).await?;
         Ok((method, membership))
     })
     .await
@@ -3069,8 +3149,8 @@ pub(crate) async fn admin_principal_microsoft_oidc_unlink(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.unlink_oidc_login_method(&principal, &actor)
+    match management_store_call(&context, move |store| async move {
+        store.unlink_oidc_login_method(&principal, &actor).await
     })
     .await
     {
@@ -3133,17 +3213,19 @@ pub(crate) async fn admin_principal_local_password_reset(
         .min_password_length;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.reset_local_password(
-            &hasher,
-            LocalPasswordWriteRequest {
-                principal_id: principal_for_store,
-                password: body.password,
-                min_password_length,
-                password_change_required: body.must_change_password,
-                actor,
-            },
-        )
+    match management_store_call(&context, move |store| async move {
+        store
+            .reset_local_password(
+                &hasher,
+                LocalPasswordWriteRequest {
+                    principal_id: principal_for_store,
+                    password: body.password,
+                    min_password_length,
+                    password_change_required: body.must_change_password,
+                    actor,
+                },
+            )
+            .await
     })
     .await
     {
@@ -3214,17 +3296,19 @@ pub(crate) async fn admin_principal_local_password_enable(
         .min_password_length;
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.enable_local_password(
-            &hasher,
-            LocalPasswordWriteRequest {
-                principal_id: principal_for_store,
-                password: body.password,
-                min_password_length,
-                password_change_required: body.must_change_password,
-                actor,
-            },
-        )
+    match management_store_call(&context, move |store| async move {
+        store
+            .enable_local_password(
+                &hasher,
+                LocalPasswordWriteRequest {
+                    principal_id: principal_for_store,
+                    password: body.password,
+                    min_password_length,
+                    password_change_required: body.must_change_password,
+                    actor,
+                },
+            )
+            .await
     })
     .await
     {
@@ -3269,8 +3353,10 @@ pub(crate) async fn admin_principal_local_password_disable(
     }
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.disable_local_password(&principal_for_store, &actor)
+    match management_store_call(&context, move |store| async move {
+        store
+            .disable_local_password(&principal_for_store, &actor)
+            .await
     })
     .await
     {
@@ -3311,8 +3397,10 @@ pub(crate) async fn admin_principal_local_password_unlock(
     }
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.unlock_local_password(&principal_for_store, &actor)
+    match management_store_call(&context, move |store| async move {
+        store
+            .unlock_local_password(&principal_for_store, &actor)
+            .await
     })
     .await
     {
@@ -3341,7 +3429,12 @@ pub(crate) async fn admin_rights_list(
         Ok(context) => context,
         Err(response) => return *response,
     };
-    match management_store_call(&context, |store| store.list_rights(None)).await {
+    match management_store_call(
+        &context,
+        |store| async move { store.list_rights(None).await },
+    )
+    .await
+    {
         Ok(rights) => management_success_response(&context, operation, None, json!(rights)).await,
         Err(error) => management_store_error_response(&context, operation, None, error).await,
     }
@@ -3386,17 +3479,19 @@ pub(crate) async fn admin_rights_grant(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.grant_right(RightGrantRequest {
-            principal_id: body.principal_id,
-            right: body.right,
-            service: body.service,
-            credential_name: body.credential_name,
-            resource_scope_json: body.resource_scope_json,
-            created_by: actor,
-            expires_at: body.expires_at,
-            reason: body.reason,
-        })
+    match management_store_call(&context, move |store| async move {
+        store
+            .grant_right(RightGrantRequest {
+                principal_id: body.principal_id,
+                right: body.right,
+                service: body.service,
+                credential_name: body.credential_name,
+                resource_scope_json: body.resource_scope_json,
+                created_by: actor,
+                expires_at: body.expires_at,
+                reason: body.reason,
+            })
+            .await
     })
     .await
     {
@@ -3434,8 +3529,8 @@ pub(crate) async fn admin_right_revoke(
     }
     let right_id_for_store = right_id.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.revoke_right(&right_id_for_store, &actor)
+    match management_store_call(&context, move |store| async move {
+        store.revoke_right(&right_id_for_store, &actor).await
     })
     .await
     {
@@ -3480,8 +3575,8 @@ pub(crate) async fn admin_principal_token_issue(
     }));
     if body.token_class == BrokerTokenClass::Admin {
         let principal_for_store = principal.clone();
-        let target_principal = match management_store_call(&context, move |store| {
-            store.active_principal(&principal_for_store)
+        let target_principal = match management_store_call(&context, move |store| async move {
+            store.active_principal(&principal_for_store).await
         })
         .await
         {
@@ -3538,9 +3633,9 @@ pub(crate) async fn admin_principal_token_issue(
         };
         let principal_for_store = principal.clone();
         let (principal_record, policy_groups) =
-            match management_store_call(&context, move |store| {
-                let principal = store.principal(&principal_for_store)?;
-                let policy_groups = store.policy_groups(&principal_for_store)?;
+            match management_store_call(&context, move |store| async move {
+                let principal = store.principal(&principal_for_store).await?;
+                let policy_groups = store.policy_groups(&principal_for_store).await?;
                 Ok((principal, policy_groups))
             })
             .await
@@ -3615,7 +3710,7 @@ pub(crate) async fn admin_principal_token_issue(
         operation,
         target,
         false,
-        move |store, catalog, _environment| {
+        move |store, catalog, _environment| async move {
             let issue_request = BrokerTokenIssueRequest {
                 principal_id: principal,
                 name: body.name,
@@ -3624,7 +3719,9 @@ pub(crate) async fn admin_principal_token_issue(
                 expires_at,
                 created_by: actor,
             };
-            store.issue_broker_token_with_catalog(&hasher, issue_request, catalog.as_ref())
+            store
+                .issue_broker_token_with_catalog(&hasher, issue_request, catalog.as_ref())
+                .await
         },
         |token| json!(admin_issued_token(token.token, token.record, false)),
     )
@@ -3670,13 +3767,15 @@ pub(crate) async fn admin_principal_agent_tokens_list(
         }
     };
     let principal_for_store = principal.clone();
-    match management_store_call(&context, move |store| {
-        store.principal(&principal_for_store)?;
-        store.list_self_agent_tokens(
-            &principal_for_store,
-            query.include_revoked,
-            query.include_expired,
-        )
+    match management_store_call(&context, move |store| async move {
+        store.principal(&principal_for_store).await?;
+        store
+            .list_self_agent_tokens(
+                &principal_for_store,
+                query.include_revoked,
+                query.include_expired,
+            )
+            .await
     })
     .await
     {
@@ -3710,18 +3809,19 @@ pub(crate) async fn admin_principal_agent_token_options(
     }
     let target = Some(json!({"principal": principal, "tokenClass": "agent_invoke"}));
     let principal_for_store = principal.clone();
-    let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
-        let principal = store.principal(&principal_for_store)?;
-        let policy_groups = store.policy_groups(&principal_for_store)?;
-        Ok((principal, policy_groups))
-    })
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
+    let (principal_record, policy_groups) =
+        match management_store_call(&context, move |store| async move {
+            let principal = store.principal(&principal_for_store).await?;
+            let policy_groups = store.policy_groups(&principal_for_store).await?;
+            Ok((principal, policy_groups))
+        })
+        .await
+        {
+            Ok(principal) => principal,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
     let mut options = context
@@ -3819,18 +3919,19 @@ pub(crate) async fn admin_principal_agent_token_issue(
         .await;
     };
     let principal_for_store = principal.clone();
-    let (principal_record, policy_groups) = match management_store_call(&context, move |store| {
-        let principal = store.principal(&principal_for_store)?;
-        let policy_groups = store.policy_groups(&principal_for_store)?;
-        Ok((principal, policy_groups))
-    })
-    .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            return management_store_error_response(&context, operation, target, error).await;
-        }
-    };
+    let (principal_record, policy_groups) =
+        match management_store_call(&context, move |store| async move {
+            let principal = store.principal(&principal_for_store).await?;
+            let policy_groups = store.policy_groups(&principal_for_store).await?;
+            Ok((principal, policy_groups))
+        })
+        .await
+        {
+            Ok(principal) => principal,
+            Err(error) => {
+                return management_store_error_response(&context, operation, target, error).await;
+            }
+        };
     let identity =
         managed_principal_identity(&context.snapshot.runtime, principal_record, policy_groups);
     let options = context
@@ -3896,19 +3997,21 @@ pub(crate) async fn admin_principal_agent_token_issue(
         operation,
         target,
         false,
-        move |store, catalog, _environment| {
-            store.issue_broker_token_with_catalog(
-                &hasher,
-                BrokerTokenIssueRequest {
-                    principal_id: principal_for_store,
-                    name: body.name,
-                    token_class: BrokerTokenClass::AgentInvoke,
-                    scopes,
-                    expires_at,
-                    created_by: actor,
-                },
-                catalog.as_ref(),
-            )
+        move |store, catalog, _environment| async move {
+            store
+                .issue_broker_token_with_catalog(
+                    &hasher,
+                    BrokerTokenIssueRequest {
+                        principal_id: principal_for_store,
+                        name: body.name,
+                        token_class: BrokerTokenClass::AgentInvoke,
+                        scopes,
+                        expires_at,
+                        created_by: actor,
+                    },
+                    catalog.as_ref(),
+                )
+                .await
         },
         |token| json!(token),
     )
@@ -3951,8 +4054,10 @@ pub(crate) async fn admin_principal_agent_token_get(
     }));
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
-    match management_store_call(&context, move |store| {
-        store.self_agent_token(&principal_for_store, &token_id_for_store)
+    match management_store_call(&context, move |store| async move {
+        store
+            .self_agent_token(&principal_for_store, &token_id_for_store)
+            .await
     })
     .await
     {
@@ -4002,8 +4107,10 @@ pub(crate) async fn admin_principal_agent_token_revoke(
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
-    match management_store_call(&context, move |store| {
-        store.revoke_self_agent_token(&principal_for_store, &token_id_for_store, &actor)
+    match management_store_call(&context, move |store| async move {
+        store
+            .revoke_self_agent_token(&principal_for_store, &token_id_for_store, &actor)
+            .await
     })
     .await
     {
@@ -4056,13 +4163,15 @@ pub(crate) async fn admin_principal_agent_token_pause(
     let actor = context.identity.principal.clone();
     let principal_for_store = principal.clone();
     let token_id_for_store = token_id.clone();
-    match management_store_call(&context, move |store| {
-        store.pause_principal_agent_token(
-            &principal_for_store,
-            &token_id_for_store,
-            &actor,
-            agent_access_core::AgentTokenManagementPurpose::Administrative,
-        )
+    match management_store_call(&context, move |store| async move {
+        store
+            .pause_principal_agent_token(
+                &principal_for_store,
+                &token_id_for_store,
+                &actor,
+                agent_access_core::AgentTokenManagementPurpose::Administrative,
+            )
+            .await
     })
     .await
     {
@@ -4118,14 +4227,16 @@ pub(crate) async fn admin_principal_agent_token_resume(
     match super::common::management_token_store_call(
         &state,
         &context,
-        move |store, catalog, _environment| {
-            store.resume_principal_agent_token_with_catalog(
-                &principal_for_store,
-                &token_id_for_store,
-                &actor,
-                catalog.as_ref(),
-                agent_access_core::AgentTokenManagementPurpose::Administrative,
-            )
+        move |store, catalog, _environment| async move {
+            store
+                .resume_principal_agent_token_with_catalog(
+                    &principal_for_store,
+                    &token_id_for_store,
+                    &actor,
+                    catalog.as_ref(),
+                    agent_access_core::AgentTokenManagementPurpose::Administrative,
+                )
+                .await
         },
     )
     .await
@@ -4170,18 +4281,19 @@ pub(crate) async fn admin_tokens_list(
             .await;
         }
     };
-    match management_store_call(&context, move |store| {
+    match management_store_call(&context, move |store| async move {
         let tokens = match principal {
-            Some(principal) => store.list_broker_tokens_for_principal(&principal)?,
-            None => store.list_broker_tokens()?,
+            Some(principal) => store.list_broker_tokens_for_principal(&principal).await?,
+            None => store.list_broker_tokens().await?,
         };
-        tokens
-            .into_iter()
-            .map(|token| {
-                let browser_session = store.broker_token_is_browser_session(&token.token_id)?;
-                Ok(admin_token_record(token, browser_session))
-            })
-            .collect::<Result<Vec<_>, _>>()
+        let mut records = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let browser_session = store
+                .broker_token_is_browser_session(&token.token_id)
+                .await?;
+            records.push(admin_token_record(token, browser_session));
+        }
+        Ok(records)
     })
     .await
     {
@@ -4214,9 +4326,11 @@ pub(crate) async fn admin_token_get(
     }
     let target = Some(json!({"tokenId": token_id}));
     let token_id_for_store = token_id.clone();
-    match management_store_call(&context, move |store| {
-        let token = store.broker_token(&token_id_for_store)?;
-        let browser_session = store.broker_token_is_browser_session(&token.token_id)?;
+    match management_store_call(&context, move |store| async move {
+        let token = store.broker_token(&token_id_for_store).await?;
+        let browser_session = store
+            .broker_token_is_browser_session(&token.token_id)
+            .await?;
         Ok(admin_token_record(token, browser_session))
     })
     .await
@@ -4256,9 +4370,13 @@ pub(crate) async fn admin_token_revoke(
     }
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        let token = store.revoke_broker_token(&token_id_for_store, &actor)?;
-        let browser_session = store.broker_token_is_browser_session(&token.token_id)?;
+    match management_store_call(&context, move |store| async move {
+        let token = store
+            .revoke_broker_token(&token_id_for_store, &actor)
+            .await?;
+        let browser_session = store
+            .broker_token_is_browser_session(&token.token_id)
+            .await?;
         Ok(admin_token_record(token, browser_session))
     })
     .await
@@ -4304,9 +4422,13 @@ pub(crate) async fn admin_token_pause(
     }
     let token_id_for_store = token_id.clone();
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        let token = store.pause_broker_token(&token_id_for_store, &actor)?;
-        let browser_session = store.broker_token_is_browser_session(&token.token_id)?;
+    match management_store_call(&context, move |store| async move {
+        let token = store
+            .pause_broker_token(&token_id_for_store, &actor)
+            .await?;
+        let browser_session = store
+            .broker_token_is_browser_session(&token.token_id)
+            .await?;
         Ok(admin_token_record(token, browser_session))
     })
     .await
@@ -4355,13 +4477,13 @@ pub(crate) async fn admin_token_resume(
     match super::common::management_token_store_call(
         &state,
         &context,
-        move |store, catalog, _environment| {
-            let token = store.resume_broker_token_with_catalog(
-                &token_id_for_store,
-                &actor,
-                catalog.as_ref(),
-            )?;
-            let browser_session = store.broker_token_is_browser_session(&token.token_id)?;
+        move |store, catalog, _environment| async move {
+            let token = store
+                .resume_broker_token_with_catalog(&token_id_for_store, &actor, catalog.as_ref())
+                .await?;
+            let browser_session = store
+                .broker_token_is_browser_session(&token.token_id)
+                .await?;
             Ok(admin_token_record(token, browser_session))
         },
     )
@@ -4588,8 +4710,8 @@ pub(crate) async fn admin_credentials_list(
             .await;
         }
     };
-    match management_store_call(&context, move |store| {
-        store.list_credentials(principal.as_deref())
+    match management_store_call(&context, move |store| async move {
+        store.list_credentials(principal.as_deref()).await
     })
     .await
     {
@@ -4621,8 +4743,8 @@ pub(crate) async fn admin_credential_get(
     };
     let target = Some(json!({"credentialId": credential_id}));
     let credential_id_for_store = credential_id.clone();
-    match management_store_call(&context, move |store| {
-        store.credential_by_id(&credential_id_for_store)
+    match management_store_call(&context, move |store| async move {
+        store.credential_by_id(&credential_id_for_store).await
     })
     .await
     {
@@ -4659,11 +4781,13 @@ pub(crate) async fn admin_credential_delete(
         return *response;
     }
     let credential_id_for_store = credential_id.clone();
-    match management_store_call(&context, move |store| {
-        store.delete_user_credential_by_id(
-            &credential_id_for_store,
-            agent_access_core::CredentialManagementPurpose::Administrative,
-        )
+    match management_store_call(&context, move |store| async move {
+        store
+            .delete_user_credential_by_id(
+                &credential_id_for_store,
+                agent_access_core::CredentialManagementPurpose::Administrative,
+            )
+            .await
     })
     .await
     {
@@ -4708,8 +4832,10 @@ pub(crate) async fn admin_credentials_rewrap(
         return *response;
     }
     let actor = context.identity.principal.clone();
-    match management_store_call(&context, move |store| {
-        store.rewrap_credentials(&key_ring, &body.from_key, &body.to_key, &actor)
+    match management_store_call(&context, move |store| async move {
+        store
+            .rewrap_credentials(&key_ring, &body.from_key, &body.to_key, &actor)
+            .await
     })
     .await
     {

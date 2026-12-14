@@ -105,15 +105,24 @@ pub(crate) fn verify(conn: &Connection, keys: Option<&CredentialKeyRing>) -> Res
         },
     )?;
 
-    each(conn,
-        "SELECT owner_principal_id,registration_id,generation,config_fingerprint,key_id,nonce,ciphertext
+    each(
+        conn,
+        "SELECT owner_principal_id,registration_id,generation,config_fingerprint,
+                key_id,nonce,ciphertext
          FROM oauth_slots",
-        |r|{
-            let item=oauth::Row{owner:r.get(0)?, registration:r.get(1)?, generation:r.get(2)?,
-                fingerprint:r.get(3)?, key:r.get(4)?, nonce:r.get(5)?, ciphertext:r.get(6)?};
-            oauth::decrypt(ring()?,&item).map_err(invalid)?;
+        |r| {
+            let item = oauth::Row {
+                owner: r.get(0)?,
+                registration: r.get(1)?,
+                generation: r.get(2)?,
+                fingerprint: r.get(3)?,
+                key: r.get(4)?,
+                nonce: r.get(5)?,
+                ciphertext: r.get(6)?,
+            };
+            oauth::decrypt(ring()?, &item).map_err(invalid)?;
             Ok(())
-        }
+        },
     )?;
     each(
         conn,
@@ -139,17 +148,26 @@ pub(crate) fn verify(conn: &Connection, keys: Option<&CredentialKeyRing>) -> Res
             Ok(())
         },
     )?;
-    each(conn,
-        "SELECT m.resource_id,r.resource_type,m.attribute_name,m.material_version,m.key_id,m.nonce,m.ciphertext
+    each(
+        conn,
+        "SELECT m.resource_id,r.resource_type,m.attribute_name,m.material_version,
+                m.key_id,m.nonce,m.ciphertext
          FROM resource_secret_material m JOIN resources r ON r.resource_id=m.resource_id",
-        |r|{
-            let item=resource_attributes::AttributeRow{
-                resource_id:r.get(0)?,resource_type:r.get(1)?,name:r.get(2)?,material_version:r.get(3)?,
-                key_id:r.get(4)?,nonce:r.get(5)?,ciphertext:r.get(6)?
+        |r| {
+            let item = resource_attributes::AttributeRow {
+                resource_id: r.get(0)?,
+                resource_type: r.get(1)?,
+                name: r.get(2)?,
+                material_version: r.get(3)?,
+                key_id: r.get(4)?,
+                nonce: r.get(5)?,
+                ciphertext: r.get(6)?,
             };
-            resource_attributes::decrypt(ring()?,&item).map_err(invalid)?.zeroize();
+            resource_attributes::decrypt(ring()?, &item)
+                .map_err(invalid)?
+                .zeroize();
             Ok(())
-        }
+        },
     )?;
     each(
         conn,
@@ -182,13 +200,14 @@ fn microsoft(conn: &Connection, keys: Option<&CredentialKeyRing>) -> Result<()> 
          FROM oidc_provider_state WHERE provider_id='microsoft'",
             [],
             |r| {
+                let generation: i64 = r.get(4)?;
                 Ok(OidcProviderStateRecord {
                     provider_id: r.get(0)?,
                     tenant_id: r.get(1)?,
                     client_id: r.get(2)?,
                     enabled: r.get(3)?,
-                    config_generation: u64::try_from(r.get::<_, i64>(4)?)
-                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, -1))?,
+                    config_generation: u64::try_from(generation)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, generation))?,
                     config_fingerprint: r.get(5)?,
                     external_membership_ttl_seconds: r.get::<_, Option<u32>>(6)?.map(u64::from),
                     updated_at: r.get(7)?,
@@ -218,27 +237,48 @@ fn microsoft(conn: &Connection, keys: Option<&CredentialKeyRing>) -> Result<()> 
             Ok(())
         },
     )?;
-    each(conn,
-        "SELECT r.login_method_id,r.token_version,r.state,r.ended_reason,r.payload_version,r.key_id,
-                r.nonce,r.ciphertext,r.recorded_at,r.observation_iat,r.last_renewed_at,r.last_attempt_at,
-                r.failure_count,r.last_failure_code,r.last_failure_at,r.next_attempt_after,r.updated_at,
+    each(
+        conn,
+        "SELECT r.login_method_id,r.token_version,r.state,r.ended_reason,r.payload_version,
+                r.key_id,r.nonce,r.ciphertext,r.recorded_at,r.observation_iat,
+                r.last_renewed_at,r.last_attempt_at,
+                r.failure_count,r.last_failure_code,r.last_failure_at,
+                r.next_attempt_after,r.updated_at,
                 lm.method,lm.external_provider,lm.external_subject
-         FROM oidc_membership_renewals r LEFT JOIN principal_login_methods lm USING(login_method_id)",
-        |r|{
-            let item=oidc_membership_renewal::StoredRow{
-                login_method_id:r.get(0)?,token_version:r.get(1)?,state:r.get(2)?,ended_reason:r.get(3)?,
-                payload_version:r.get(4)?,key_id:r.get(5)?,nonce:r.get(6)?,ciphertext:r.get(7)?,
-                recorded_at:r.get(8)?,observation_iat:r.get(9)?,last_renewed_at:r.get(10)?,
-                last_attempt_at:r.get(11)?,failure_count:r.get(12)?,last_failure_code:r.get(13)?,
-                last_failure_at:r.get(14)?,next_attempt_after:r.get(15)?,updated_at:r.get(16)?,
-                method:r.get(17)?,external_provider:r.get(18)?,external_subject:r.get(19)?
+         FROM oidc_membership_renewals r
+         LEFT JOIN principal_login_methods lm USING(login_method_id)",
+        |r| {
+            let item = oidc_membership_renewal::StoredRow {
+                login_method_id: r.get(0)?,
+                token_version: r.get(1)?,
+                state: r.get(2)?,
+                ended_reason: r.get(3)?,
+                payload_version: r.get(4)?,
+                key_id: r.get(5)?,
+                nonce: r.get(6)?,
+                ciphertext: r.get(7)?,
+                recorded_at: r.get(8)?,
+                observation_iat: r.get(9)?,
+                last_renewed_at: r.get(10)?,
+                last_attempt_at: r.get(11)?,
+                failure_count: r.get(12)?,
+                last_failure_code: r.get(13)?,
+                last_failure_at: r.get(14)?,
+                next_attempt_after: r.get(15)?,
+                updated_at: r.get(16)?,
+                method: r.get(17)?,
+                external_provider: r.get(18)?,
+                external_subject: r.get(19)?,
             };
             item.record().map_err(invalid)?;
-            if item.ciphertext.is_some(){
-                item.material(keys.ok_or(ImportError::Material)?,provider.as_ref().ok_or(ImportError::Material)?)
-                    .map_err(invalid)?;
+            if item.ciphertext.is_some() {
+                item.material(
+                    keys.ok_or(ImportError::Material)?,
+                    provider.as_ref().ok_or(ImportError::Material)?,
+                )
+                .map_err(invalid)?;
             }
             Ok(())
-        }
+        },
     )
 }

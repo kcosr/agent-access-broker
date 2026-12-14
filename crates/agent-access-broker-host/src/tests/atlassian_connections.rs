@@ -98,7 +98,7 @@ struct Fixture {
 /// robot hold per_user grants on both products.
 async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixture {
     let hash_key_path = temp_path("atlassian-connections-hash-key");
-    let store_path = temp_path("atlassian-connections-store.sqlite");
+
     let audit_path = temp_path("atlassian-connections.audit.jsonl");
     std::fs::write(&hash_key_path, URL_SAFE_NO_PAD.encode([47_u8; 32])).unwrap();
 
@@ -116,13 +116,8 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
         }],
         groups: vec![],
     };
-    let managed_store_config = agent_access_core::ManagedStoreConfig {
-        kind: "sqlite".to_string(),
-        path: store_path.display().to_string(),
-        require_registered_principal_for_invocation: false,
-        auto_migrate: true,
-    };
-    config.managed_store = Some(managed_store_config.clone());
+    let database = agent_access_core::postgresql::test_support::ManagedFixture::new().await;
+    database.configure(&mut config, false);
     config.management.enabled = true;
     config.broker_tokens = Some(agent_access_core::BrokerTokensConfig {
         hash_key_ref: format!("file:{}", hash_key_path.display()),
@@ -198,12 +193,7 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
         ));
     }
 
-    let store = agent_access_core::ManagedStore::open(
-        &managed_store_config,
-        &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
-        agent_access_core::ManagedStoreOpenMode::Startup,
-    )
-    .unwrap();
+    let store = database.store();
     for (principal, kind) in [
         ("alice", "user"),
         ("robot", "service_account"),
@@ -224,6 +214,7 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
                 },
                 &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
             )
+            .await
             .unwrap();
     }
     store
@@ -237,10 +228,11 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
             },
             &agent_access_core::ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let hasher =
         agent_access_core::BrokerTokenHasher::load(config.broker_tokens.as_ref().unwrap()).unwrap();
-    let issue = |principal: &str, token_class: BrokerTokenClass| {
+    let issue = async |principal: &str, token_class: BrokerTokenClass| {
         let scopes = match token_class {
             BrokerTokenClass::AgentInvoke => {
                 json!({"readOnly": false, "allowedExecutionContexts": ["default"]})
@@ -259,13 +251,14 @@ async fn fixture(gateway: bool, connections: &[(&str, &str, &[&str])]) -> Fixtur
                     created_by: "test".to_string(),
                 },
             )
+            .await
             .unwrap()
             .token
     };
-    let alice_manage = issue("alice", BrokerTokenClass::UserManage);
-    let alice_invoke = issue("alice", BrokerTokenClass::AgentInvoke);
-    let robot_invoke = issue("robot", BrokerTokenClass::AgentInvoke);
-    let admin = issue("admin", BrokerTokenClass::Admin);
+    let alice_manage = issue("alice", BrokerTokenClass::UserManage).await;
+    let alice_invoke = issue("alice", BrokerTokenClass::AgentInvoke).await;
+    let robot_invoke = issue("robot", BrokerTokenClass::AgentInvoke).await;
+    let admin = issue("admin", BrokerTokenClass::Admin).await;
     let ring =
         agent_access_core::CredentialKeyRing::load(config.credential_encryption.as_ref().unwrap())
             .unwrap();
@@ -337,7 +330,7 @@ impl Fixture {
 
     /// Stores a row under a retired product profile, as the previous
     /// configuration wrote it.
-    fn store_product_row(&self, service: &str, profile: &str, token: &str) -> String {
+    async fn store_product_row(&self, service: &str, profile: &str, token: &str) -> String {
         self.store
             .upsert_user_credential(
                 &self.ring,
@@ -353,6 +346,7 @@ impl Fixture {
                 },
                 agent_access_core::CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap()
             .credential_id
     }
@@ -375,12 +369,16 @@ async fn one_stored_atlassian_token_serves_jira_and_confluence_on_the_site_route
     )
     .await;
     // Rows the product connections stored before the vendor-level profiles.
-    let old_jira = fixture.store_product_row("jira", "jira-cloud-api-token", "old-jira-token");
-    let old_confluence = fixture.store_product_row(
-        "confluence",
-        "confluence-cloud-api-token",
-        "old-confluence-token",
-    );
+    let old_jira = fixture
+        .store_product_row("jira", "jira-cloud-api-token", "old-jira-token")
+        .await;
+    let old_confluence = fixture
+        .store_product_row(
+            "confluence",
+            "confluence-cloud-api-token",
+            "old-confluence-token",
+        )
+        .await;
 
     // One setup target serves both products.
     let targets = fixture
@@ -489,6 +487,7 @@ async fn one_stored_atlassian_token_serves_jira_and_confluence_on_the_site_route
                     "default",
                     &[profile.to_string()],
                 )
+                .await
                 .unwrap(),
             credential_with_profile(basic_credential("alice@example.com", token), profile),
             "{service}"
@@ -519,7 +518,7 @@ async fn one_stored_atlassian_token_serves_jira_and_confluence_on_the_site_route
             .await;
         assert_eq!(deleted["credentialId"], id.as_str());
     }
-    let remaining = fixture.store.list_credentials(Some("alice")).unwrap();
+    let remaining = fixture.store.list_credentials(Some("alice")).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].service, "atlassian");
 }

@@ -143,7 +143,8 @@ pub(super) async fn bootstrap(tx: &Transaction, approval: &DeploymentApproval) -
              AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = n.oid)
              AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = n.oid)
              AND NOT EXISTS (SELECT FROM pg_type WHERE typnamespace = n.oid)
-             AND NOT EXISTS (SELECT FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid = n.oid)
+             AND NOT EXISTS (SELECT FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass AND refobjid = n.oid
+                             AND classid <> 'pg_default_acl'::regclass)
              AND NOT EXISTS (SELECT FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
                              WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner)
          FROM pg_namespace n WHERE n.nspname = 'main'",
@@ -229,6 +230,22 @@ pub(super) async fn integrity(tx: &Transaction) -> Result<()> {
 }
 
 pub(super) async fn seal(tx: &Transaction, digest: [u8; 32]) -> Result<SchemaInfo> {
+    // Imported rows never populate PostgreSQL-only authority or routing state.
+    let clean = tx
+        .query_typed_one(
+            "SELECT NOT EXISTS(SELECT FROM main.broker_mutation)
+                AND NOT EXISTS(SELECT FROM main.broker_route_offer)
+                AND NOT EXISTS(SELECT FROM main.oauth_refresh_permits)
+                AND NOT EXISTS(SELECT FROM main.oauth_refresh_results)",
+            &[],
+        )
+        .await?;
+    if !clean
+        .try_get::<_, bool>(0)
+        .map_err(|_| SchemaError::Integrity)?
+    {
+        return Err(SchemaError::Integrity);
+    }
     let info = SchemaInfo {
         version: VERSION,
         checksum: checksum().to_owned(),
@@ -317,8 +334,9 @@ pub(super) async fn commit(
     expected: &DeploymentApproval,
     generation: i64,
     info: SchemaInfo,
+    permitted: impl FnOnce() -> bool,
 ) -> Result<SchemaInfo> {
-    match tx.commit().await {
+    match tx.commit_if(permitted).await {
         Ok(()) => return Ok(info),
         Err(e) if e.outcome() != Outcome::Unknown => return Err(e.into()),
         Err(_) => (),
@@ -363,7 +381,7 @@ pub async fn initialize(driver: &Driver, approval: &DeploymentApproval) -> Resul
     install_triggers(&tx).await?;
     integrity(&tx).await?;
     let info = seal(&tx, catalog(&tx).await?).await?;
-    commit(tx, driver, approval, 0, info).await
+    commit(tx, driver, approval, 0, info, || true).await
 }
 
 /// Offline structural and relational verification in a single read snapshot.
@@ -378,10 +396,14 @@ pub async fn verify(driver: &Driver) -> Result<SchemaInfo> {
 
 /// The first PostgreSQL release has one supported baseline. Never infer
 /// a migration path from SQLite history or from a partially loaded target.
-pub async fn migrate(driver: &Driver) -> Result<SchemaInfo> {
+pub async fn migrate(driver: &Driver, expected_deployment_id: Uuid) -> Result<SchemaInfo> {
     let tx = driver.begin(Class::Offline).await?;
     let info = admit(&tx).await?;
-    let live=tx.query_typed_opt(
+    let deployment = DeploymentApproval::read(&tx).await?;
+    if deployment.deployment_id != expected_deployment_id || deployment.pending {
+        return Err(SchemaError::Deployment);
+    }
+    let live = tx.query_typed_opt(
         "SELECT 1 FROM main.broker_ownership WHERE singleton AND lease_until > clock_timestamp()", &[]
     ).await?.is_some();
     if live {

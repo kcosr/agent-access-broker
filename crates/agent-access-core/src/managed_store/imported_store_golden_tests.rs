@@ -230,20 +230,21 @@ fn golden_discovery() -> crate::imports::ImportedDiscovery {
     }
 }
 
-#[test]
-fn imported_definitions_actions_and_previews_persist_frozen_json() {
-    let (_temp, _config, store, _) = fixture();
+#[tokio::test]
+async fn imported_definitions_actions_and_previews_persist_frozen_json() {
+    let (_temp, _config, store, _) = fixture().await;
     for definition in golden_definitions() {
         store
             .create_imported_service(definition, "admin", accept)
+            .await
             .unwrap();
     }
-    let catalog = store.imported_catalog().unwrap();
+    let catalog = store.imported_catalog().await.unwrap();
     let record = catalog.service("golden-openapi").unwrap();
     store
         .update_imported_service(
             ImportedServiceUpdateRequest {
-            discovery_source: crate::imports::ImportedDiscoverySource::Remote,
+                discovery_source: crate::imports::ImportedDiscoverySource::Remote,
                 definition: record.definition.clone(),
                 status: ImportedServiceStatus::Disabled,
                 actions: golden_actions(),
@@ -254,8 +255,9 @@ fn imported_definitions_actions_and_previews_persist_frozen_json() {
             },
             accept,
         )
+        .await
         .unwrap();
-    let catalog = store.imported_catalog().unwrap();
+    let catalog = store.imported_catalog().await.unwrap();
     let record = catalog.service("golden-openapi").unwrap();
     store
         .write_imported_preview(
@@ -272,18 +274,20 @@ fn imported_definitions_actions_and_previews_persist_frozen_json() {
             },
             accept,
         )
+        .await
         .unwrap();
 
-    let conn = store.connection.lock().unwrap();
+    let conn = store.pg_client().await;
     let services = conn
-        .prepare("SELECT service, definition_json FROM imported_services ORDER BY service")
+        .query(
+            "SELECT service,definition_json FROM imported_services ORDER BY service",
+            &[],
+        )
+        .await
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .into_iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect::<Vec<_>>();
     let expected = GOLDEN_SERVICE_ROWS
         .iter()
         .map(|(service, json)| (service.to_string(), json.to_string()))
@@ -291,24 +295,25 @@ fn imported_definitions_actions_and_previews_persist_frozen_json() {
     assert_eq!(services, expected);
 
     let actions = conn
-        .prepare(
-            "SELECT action, source_json, definition_json, definition_hash, status, version
-             FROM imported_actions WHERE service = 'golden-openapi' ORDER BY action",
+        .query(
+            "SELECT action,source_json,definition_json,definition_hash,status,version
+         FROM imported_actions WHERE service='golden-openapi' ORDER BY action",
+            &[],
         )
+        .await
         .unwrap()
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<_, String>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+                r.get::<_, String>(3),
+                r.get::<_, String>(4),
+                r.get::<_, i64>(5),
+            )
         })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .collect::<Vec<_>>();
     let expected = GOLDEN_ACTION_ROWS
         .iter()
         .map(|(action, source, definition, hash, status, version)| {
@@ -327,13 +332,16 @@ fn imported_definitions_actions_and_previews_persist_frozen_json() {
         assert_eq!(sha256_hex(definition.as_bytes()), hash);
     }
 
-    let preview: String = conn
-        .query_row(
-            "SELECT preview_json FROM imported_previews WHERE service = 'golden-openapi'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let preview: String = {
+        let row = conn
+            .query_one(
+                "SELECT preview_json FROM imported_previews WHERE service = 'golden-openapi'",
+                &[],
+            )
+            .await
+            .unwrap();
+        row.get(0)
+    };
     let stored: Value = serde_json::from_str(&preview).unwrap();
     let normalized = preview
         .replacen(stored["createdAt"].as_str().unwrap(), "<createdAt>", 1)
@@ -349,49 +357,41 @@ fn imported_definitions_actions_and_previews_persist_frozen_json() {
     );
 }
 
-#[test]
-fn baseline_imported_rows_remain_readable() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn baseline_imported_rows_remain_readable() {
+    let (_temp, _config, store, ring) = fixture().await;
     {
-        let conn = store.connection.lock().unwrap();
+        let conn = store.pg_client().await;
         for (service, json) in GOLDEN_SERVICE_ROWS {
             let status = if service == "golden-openapi" {
                 "disabled"
             } else {
                 "draft"
             };
-            conn.execute(
-                "INSERT INTO imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
-                 VALUES(?1,?2,?3,1,'2026-10-13T00:00:00Z','admin','2026-10-13T00:00:00Z','admin')",
-                params![service, json, status],
-            )
+            conn.execute("INSERT INTO imported_services(service,definition_json,status,version,created_at,created_by,updated_at,updated_by)
+                 VALUES($1,$2,$3,1,'2026-10-13T00:00:00Z','admin','2026-10-13T00:00:00Z','admin')",&[&service, &json, &status]).await
             .unwrap();
         }
         for (action, source, definition, hash, status, version) in GOLDEN_ACTION_ROWS {
-            conn.execute(
-                "INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version)
-                 VALUES('golden-openapi',?1,?2,?3,?4,?5,?6)",
-                params![action, source, definition, hash, status, version],
-            )
+            conn.execute("INSERT INTO imported_actions(service,action,source_json,definition_json,definition_hash,status,version)
+                 VALUES('golden-openapi',$1,$2,$3,$4,$5,$6)",&[&action, &source, &definition, &hash, &status, &version]).await
             .unwrap();
         }
         let preview = GOLDEN_PREVIEW_ROW
             .replace("<createdAt>", "2026-10-13T00:00:00Z")
             .replace("<expiresAt>", "2026-10-13T00:15:00Z");
         conn.execute(
-            "INSERT INTO imported_previews(service,preview_json) VALUES('golden-openapi',?1)",
-            [preview],
+            "INSERT INTO imported_previews(service,preview_json) VALUES('golden-openapi',$1)",
+            &[&preview],
         )
+        .await
         .unwrap();
         let (version, nonce, ciphertext, _) = GOLDEN_IMPORTED_SLOT;
-        conn.execute(
-            "INSERT INTO imported_secret_material(service,purpose,credential_kind,material_version,key_id,nonce,ciphertext)
-             VALUES('observability','execution','bearer_token',?1,'old',?2,?3)",
-            params![version, golden_hex(nonce), golden_hex(ciphertext)],
-        )
+        conn.execute("INSERT INTO imported_secret_material(service,purpose,credential_kind,material_version,key_id,nonce,ciphertext)
+             VALUES('observability','execution','bearer_token',$1,'old',$2,$3)",&[&version, &golden_hex(nonce), &golden_hex(ciphertext)]).await
         .unwrap();
     }
-    let catalog = store.imported_catalog().unwrap();
+    let catalog = store.imported_catalog().await.unwrap();
     for definition in golden_definitions() {
         assert_eq!(
             catalog.service(&definition.service).unwrap().definition,
@@ -422,7 +422,8 @@ fn baseline_imported_rows_remain_readable() {
         serde_json::to_value(golden_actions()).unwrap()
     );
     // Read the stored row directly: the public accessor hides stale previews.
-    let stored = preview(&store.connection.lock().unwrap(), "golden-openapi")
+    let stored = preview(&store.test_writer().await, "golden-openapi")
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -436,25 +437,24 @@ fn baseline_imported_rows_remain_readable() {
             GOLDEN_IMPORTED_SLOT.0.to_string()
         )])
     );
-    store.check_ready(Some(&ring)).unwrap();
+    store.check_ready(Some(&ring)).await.unwrap();
 }
 
-#[test]
-fn imported_secret_rows_from_baseline_decrypt_without_reentry() {
-    let (_temp, _config, store, ring) = fixture();
+#[tokio::test]
+async fn imported_secret_rows_from_baseline_decrypt_without_reentry() {
+    let (_temp, _config, store, ring) = fixture().await;
     store
         .create_imported_service(definition(), "admin", accept)
+        .await
         .unwrap();
     let (version, nonce, ciphertext, token) = GOLDEN_IMPORTED_SLOT;
     {
-        let conn = store.connection.lock().unwrap();
-        conn.execute(
-            "INSERT INTO imported_secret_material(service,purpose,credential_kind,material_version,key_id,nonce,ciphertext)
-             VALUES('observability','execution','bearer_token',?1,'old',?2,?3)",
-            params![version, golden_hex(nonce), golden_hex(ciphertext)],
-        )
+        let conn = store.pg_client().await;
+        conn.execute("INSERT INTO imported_secret_material(service,purpose,credential_kind,material_version,key_id,nonce,ciphertext)
+             VALUES('observability','execution','bearer_token',$1,'old',$2,$3)",&[&version, &golden_hex(nonce), &golden_hex(ciphertext)]).await
         .unwrap();
-        let row = secret_row(&conn, "observability", "execution")
+        let row = secret_row(&store.test_writer().await, "observability", "execution")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -462,7 +462,7 @@ fn imported_secret_rows_from_baseline_decrypt_without_reentry() {
             r#"["aab-imported-service-credential:v1","observability","execution","bearer_token","3e3467b6-f61b-41d4-8b08-8b7a699c7eda","old"]"#
         );
     }
-    store.check_ready(Some(&ring)).unwrap();
+    store.check_ready(Some(&ring)).await.unwrap();
     let credential = store
         .resolve_imported_secret_for_test(
             "observability",
@@ -470,6 +470,7 @@ fn imported_secret_rows_from_baseline_decrypt_without_reentry() {
             version,
             &ring,
         )
+        .await
         .unwrap();
     assert_eq!(credential.kind().as_str(), "bearer_token");
     assert_eq!(credential, bearer_credential(token));

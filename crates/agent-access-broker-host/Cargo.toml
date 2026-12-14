@@ -19,6 +19,7 @@ agent-access-provider = { path = "../agent-access-provider" }
 aes-gcm = "0.10.3"
 anyhow.workspace = true
 arc-swap.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -55,6 +56,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+tokio-postgres.workspace = true
 agent-access-git-http = { path = "../agent-access-git-http" }
 tokio = { workspace = true, features = ["test-util"] }
 # The host's own integration tests use its test support.
@@ -76,7 +78,6 @@ agent-access-openapi-gateway = { path = "../agent-access-openapi-gateway" }
 agent-access-openapi-gateway-import = { path = "../agent-access-openapi-gateway-import" }
 agent-access-provider = { path = "../agent-access-provider", features = ["test-support"] }
 agent-access-teams = { path = "../agent-access-teams" }
-async-trait.workspace = true
 filetime.workspace = true
 jsonschema.workspace = true
 libc.workspace = true

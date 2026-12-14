@@ -116,6 +116,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
         usernames,
         local_socket,
         managed_store,
+        postgresql,
         credential_encryption,
         management,
         broker_tokens,
@@ -159,6 +160,7 @@ pub(super) fn render_config(config: &BrokerConfig) -> Table {
             "managed_store",
             managed_store.as_ref().map(managed_store_value),
         )
+        .opt("postgresql", postgresql.as_ref().map(postgresql_value))
         .opt(
             "credential_encryption",
             credential_encryption
@@ -188,12 +190,25 @@ fn deployment_value(deployment: &DeploymentConfig) -> Value {
         allow_production_anonymous,
         enable_fake_service,
         node_id,
+        route_check,
     } = deployment;
     Fields::default()
         .put("environment", environment.as_str())
         .put("allow_production_anonymous", *allow_production_anonymous)
         .put("enable_fake_service", *enable_fake_service)
         .opt("node_id", node_id.clone())
+        .opt(
+            "route_check",
+            route_check.as_ref().map(|check| {
+                let agent_access_core::postgresql::config::RouteCheckConfig { proxy_peers } = check;
+                Fields::default()
+                    .put(
+                        "proxy_peers",
+                        tables(proxy_peers, |ip| Value::String(ip.to_string())),
+                    )
+                    .value()
+            }),
+        )
         .value()
 }
 
@@ -639,18 +654,59 @@ fn oauth_value(oauth: &OAuthConfig) -> Value {
 fn managed_store_value(store: &ManagedStoreConfig) -> Value {
     let ManagedStoreConfig {
         kind,
-        path,
+        deployment_id,
+        configuration_revision,
+        key_set_revision,
         require_registered_principal_for_invocation,
-        auto_migrate,
     } = store;
     Fields::default()
         .put("type", kind.as_str())
-        .put("path", path.as_str())
+        .opt("deployment_id", deployment_id.map(|id| id.to_string()))
+        .int("configuration_revision", *configuration_revision)
+        .int("key_set_revision", *key_set_revision)
         .put(
             "require_registered_principal_for_invocation",
             *require_registered_principal_for_invocation,
         )
-        .put("auto_migrate", *auto_migrate)
+        .value()
+}
+
+fn postgresql_value(config: &agent_access_core::postgresql::config::PostgresqlConfig) -> Value {
+    use agent_access_core::postgresql::config::{PostgresqlConfig, PostgresqlTls};
+    let PostgresqlConfig {
+        host,
+        port,
+        database,
+        user,
+        tls,
+        ca_file,
+        client_cert_file,
+        client_key_file,
+        password_file,
+        fixture: _,
+    } = config;
+    let path = |p: &std::path::PathBuf| {
+        p.to_str()
+            .expect("test database file path is UTF-8")
+            .to_owned()
+    };
+    Fields::default()
+        .put("host", host.as_str())
+        .int("port", *port)
+        .put("database", database.as_str())
+        .put("user", user.as_str())
+        .put(
+            "tls",
+            match tls {
+                PostgresqlTls::Verify => "verify",
+                PostgresqlTls::On => "on",
+                PostgresqlTls::Off => "off",
+            },
+        )
+        .opt("ca_file", ca_file.as_ref().map(path))
+        .opt("client_cert_file", client_cert_file.as_ref().map(path))
+        .opt("client_key_file", client_key_file.as_ref().map(path))
+        .opt("password_file", password_file.as_ref().map(path))
         .value()
 }
 

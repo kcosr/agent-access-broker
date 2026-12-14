@@ -18,7 +18,7 @@ async fn fixture_without_jit() -> OidcBrowserFixture {
     .await
 }
 
-fn prepare(
+async fn prepare(
     fixture: &OidcBrowserFixture,
     id: &str,
     enrollment: Option<&str>,
@@ -40,20 +40,26 @@ fn prepare(
             enrollment.map(|email| MicrosoftEnrollmentCreate {
                 email: email.into(),
             }),
-            enrollment.map(|_| {
-                fixture
-                    .store
-                    .oidc_provider_state()
-                    .unwrap()
-                    .unwrap()
-                    .config_generation
-            }),
+            if enrollment.is_some() {
+                Some(
+                    fixture
+                        .store
+                        .oidc_provider_state()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .config_generation,
+                )
+            } else {
+                None
+            },
             &ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap()
 }
 
-fn default_group(fixture: &OidcBrowserFixture, id: &str) {
+async fn default_group(fixture: &OidcBrowserFixture, id: &str) {
     fixture
         .store
         .create_group(
@@ -67,10 +73,11 @@ fn default_group(fixture: &OidcBrowserFixture, id: &str) {
             },
             &ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
 }
 
-fn status(fixture: &OidcBrowserFixture, principal: &str, value: &str) {
+async fn status(fixture: &OidcBrowserFixture, principal: &str, value: &str) {
     fixture
         .store
         .patch_principal(PrincipalPatchRequest {
@@ -79,21 +86,27 @@ fn status(fixture: &OidcBrowserFixture, principal: &str, value: &str) {
             email: None,
             status: Some(value.into()),
         })
+        .await
         .unwrap();
 }
 
 #[tokio::test]
 async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inventory() {
     let fixture = fixture_without_jit().await;
-    let principal = prepare(&fixture, "prepared", Some("  ADA@Example.Test  "));
+    let principal = prepare(&fixture, "prepared", Some("  ADA@Example.Test  ")).await;
     let enrollment = principal.microsoft_enrollment.unwrap();
-    let inventory = fixture.store.identity_token_metadata("prepared").unwrap();
-    let identity_gate = fixture.store.identity_access("prepared").unwrap();
-    default_group(&fixture, "prepared-group");
-    default_group(&fixture, "initial-group");
+    let inventory = fixture
+        .store
+        .identity_token_metadata("prepared")
+        .await
+        .unwrap();
+    let identity_gate = fixture.store.identity_access("prepared").await.unwrap();
+    default_group(&fixture, "prepared-group").await;
+    default_group(&fixture, "initial-group").await;
     fixture
         .store
         .add_group("prepared", "prepared-group", "administrator")
+        .await
         .unwrap();
     let mut claims = FakeTokenClaims::valid(FIXED_NOW);
     claims.groups = FakeGroupClaims::Empty;
@@ -101,24 +114,29 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-first").await;
     assert!(session_cookie(&response).is_some());
-    assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
-    let principal = fixture.store.principal("prepared").unwrap();
+    assert_eq!(fixture.store.list_principals().await.unwrap().len(), 1);
+    let principal = fixture.store.principal("prepared").await.unwrap();
     assert_eq!(principal.display_name.as_deref(), Some("Ada Lovelace"));
     assert_eq!(principal.email.as_deref(), Some("ada@example.test"));
     assert!(!principal.self_service_enabled);
     assert_eq!(principal.role, PrincipalRole::User);
     assert!(principal.microsoft_enrollment.is_none());
     assert_eq!(
-        fixture.store.identity_token_metadata("prepared").unwrap(),
+        fixture
+            .store
+            .identity_token_metadata("prepared")
+            .await
+            .unwrap(),
         inventory
     );
     assert_eq!(
-        fixture.store.identity_access("prepared").unwrap(),
+        fixture.store.identity_access("prepared").await.unwrap(),
         identity_gate
     );
     let membership = fixture
         .store
         .effective_membership_at("prepared", &fixture.clock.now().to_rfc3339())
+        .await
         .unwrap();
     assert_eq!(membership.groups, ["initial-group", "prepared-group"]);
     assert_eq!(
@@ -146,6 +164,7 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
     fixture
         .store
         .remove_group("prepared", "initial-group")
+        .await
         .unwrap();
     fixture.clock.advance_seconds(1);
     let mut claims = FakeTokenClaims::valid(fixture.clock.now().timestamp());
@@ -163,6 +182,7 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
         fixture
             .store
             .group_members("initial-group")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -171,7 +191,7 @@ async fn pending_binding_bypasses_jit_and_group_gate_preserves_account_and_inven
 #[tokio::test]
 async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
     let long_name = "a".repeat(257);
     let cases = [
         (
@@ -216,7 +236,7 @@ async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
         let request = format!("precreated-name-{index}");
         let response = finish_browser_login(&fixture, &flow, &request).await;
         assert!(session_cookie(&response).is_some(), "{index}");
-        let principal = fixture.store.principal("prepared").unwrap();
+        let principal = fixture.store.principal("prepared").await.unwrap();
         assert_eq!(principal.display_name.as_deref(), Some(expected));
         let expected_email = email.map(str::trim).unwrap_or("Capital@Example.Test");
         assert_eq!(principal.email.as_deref(), Some(expected_email));
@@ -238,6 +258,7 @@ async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
             email: None,
             status: None,
         })
+        .await
         .unwrap();
     fixture.clock.advance_seconds(1);
     fixture
@@ -250,6 +271,7 @@ async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
         fixture
             .store
             .principal("prepared")
+            .await
             .unwrap()
             .display_name
             .as_deref(),
@@ -264,7 +286,7 @@ async fn sign_in_refreshes_display_name_and_email_from_sanitized_claims() {
 #[tokio::test]
 async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enrollment() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
     for (index, email) in [
         None,
         Some("different@example.test".to_string()),
@@ -286,6 +308,7 @@ async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enroll
             fixture
                 .store
                 .microsoft_enrollment("prepared")
+                .await
                 .unwrap()
                 .is_some()
         );
@@ -293,6 +316,7 @@ async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enroll
     let enrollment = fixture
         .store
         .microsoft_enrollment("prepared")
+        .await
         .unwrap()
         .unwrap();
     fixture
@@ -303,6 +327,7 @@ async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enroll
             expected_revision: enrollment.revision,
             actor: "administrator".into(),
         })
+        .await
         .unwrap();
     let mut claims = FakeTokenClaims::valid(FIXED_NOW);
     claims.email = Some("profile@example.test".into());
@@ -318,6 +343,7 @@ async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enroll
         fixture
             .store
             .list_login_methods("prepared")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -326,15 +352,16 @@ async fn unusable_email_has_no_username_fallback_and_profile_email_is_not_enroll
 #[tokio::test]
 async fn unmatched_email_follows_ordinary_jit_without_consuming_prepared_account() {
     let fixture = oidc_browser_fixture(false).await;
-    prepare(&fixture, "prepared", Some("another@example.test"));
+    prepare(&fixture, "prepared", Some("another@example.test")).await;
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-unmatched-jit").await;
     assert!(session_cookie(&response).is_some());
-    assert_eq!(fixture.store.list_principals().unwrap().len(), 2);
+    assert_eq!(fixture.store.list_principals().await.unwrap().len(), 2);
     assert!(
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -347,12 +374,12 @@ async fn unmatched_email_follows_ordinary_jit_without_consuming_prepared_account
 #[tokio::test]
 async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() {
     let fixture = oidc_browser_fixture(false).await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
-    status(&fixture, "prepared", "disabled");
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
+    status(&fixture, "prepared", "disabled").await;
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-disabled").await;
     assert_callback_error(&response, "oidc_admission_denied", "precreated-disabled");
-    status(&fixture, "prepared", "active");
+    status(&fixture, "prepared", "active").await;
     let mut malformed = FakeTokenClaims::valid(FIXED_NOW);
     malformed.groups = FakeGroupClaims::Malformed;
     fixture.provider.set_next_claims(malformed);
@@ -363,11 +390,12 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
         "oidc_group_claims_incomplete",
         "malformed-pending",
     );
-    assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
+    assert_eq!(fixture.store.list_principals().await.unwrap().len(), 1);
     assert!(
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -375,6 +403,7 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
         fixture
             .store
             .list_login_methods("prepared")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -382,6 +411,7 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
         fixture
             .store
             .principal("prepared")
+            .await
             .unwrap()
             .display_name
             .as_deref(),
@@ -396,6 +426,7 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_none()
     );
@@ -403,6 +434,7 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
         fixture
             .store
             .microsoft_membership("prepared")
+            .await
             .unwrap()
             .unwrap()
             .groups_received,
@@ -413,8 +445,8 @@ async fn disabled_match_and_incomplete_groups_do_not_bind_or_fall_back_to_jit() 
 #[tokio::test]
 async fn immutable_subject_precedes_pending_email_including_disabled_identity_refusal() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
-    prepare(&fixture, "established", None);
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
+    prepare(&fixture, "established", None).await;
     fixture
         .store
         .link_oidc_login_method(OidcLoginMethodLinkRequest {
@@ -422,6 +454,7 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
             user_object_id: USER_OBJECT_ID.into(),
             actor: "administrator".into(),
         })
+        .await
         .unwrap();
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-established").await;
@@ -430,6 +463,7 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -437,12 +471,13 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
         fixture
             .store
             .principal("established")
+            .await
             .unwrap()
             .display_name
             .as_deref(),
         Some("Ada Lovelace")
     );
-    status(&fixture, "established", "disabled");
+    status(&fixture, "established", "disabled").await;
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-established-disabled").await;
     assert_callback_error(
@@ -454,6 +489,7 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -461,6 +497,7 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
         fixture
             .store
             .list_login_methods("prepared")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -469,8 +506,8 @@ async fn immutable_subject_precedes_pending_email_including_disabled_identity_re
 #[tokio::test]
 async fn concurrent_identities_only_bind_one_prepared_account() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
-    default_group(&fixture, "initial-group");
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
+    default_group(&fixture, "initial-group").await;
     let first = start_browser_login(&fixture, None).await;
     let mut claims = FakeTokenClaims::valid(FIXED_NOW);
     claims.user_object_id = "cccccccc-cccc-4ccc-8ccc-ccccccccccc4".into();
@@ -488,18 +525,29 @@ async fn concurrent_identities_only_bind_one_prepared_account() {
         1
     );
     assert_eq!(
-        fixture.store.list_login_methods("prepared").unwrap().len(),
+        fixture
+            .store
+            .list_login_methods("prepared")
+            .await
+            .unwrap()
+            .len(),
         1
     );
-    assert_eq!(fixture.store.list_principals().unwrap().len(), 1);
+    assert_eq!(fixture.store.list_principals().await.unwrap().len(), 1);
     assert_eq!(
-        fixture.store.group_members("initial-group").unwrap().len(),
+        fixture
+            .store
+            .group_members("initial-group")
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert!(
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_none()
     );
@@ -508,8 +556,8 @@ async fn concurrent_identities_only_bind_one_prepared_account() {
 #[tokio::test]
 async fn concurrent_callbacks_for_one_identity_consume_pending_and_defaults_once() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
-    default_group(&fixture, "initial-group");
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
+    default_group(&fixture, "initial-group").await;
     let first = start_browser_login(&fixture, None).await;
     let second = start_browser_login(&fixture, None).await;
     let (first, second) = tokio::join!(
@@ -542,7 +590,12 @@ async fn concurrent_callbacks_for_one_identity_consume_pending_and_defaults_once
         1
     );
     assert_eq!(
-        fixture.store.list_login_methods("prepared").unwrap().len(),
+        fixture
+            .store
+            .list_login_methods("prepared")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 }
@@ -552,6 +605,7 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
     for cancel in [false, true] {
         let fixture = fixture_without_jit().await;
         let enrollment = prepare(&fixture, "prepared", Some("ada@example.test"))
+            .await
             .microsoft_enrollment
             .unwrap();
         let flow = start_browser_login(&fixture, None).await;
@@ -564,6 +618,7 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
                     expected_revision: enrollment.revision,
                     actor: "administrator".into(),
                 })
+                .await
                 .unwrap();
         } else {
             fixture
@@ -576,11 +631,13 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
                     provider_generation: fixture
                         .store
                         .oidc_provider_state()
+                        .await
                         .unwrap()
                         .unwrap()
                         .config_generation,
                     actor: "administrator".into(),
                 })
+                .await
                 .unwrap();
         }
         let response = finish_browser_login(&fixture, &flow, "precreated-edited-flow").await;
@@ -589,6 +646,7 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
             fixture
                 .store
                 .list_login_methods("prepared")
+                .await
                 .unwrap()
                 .is_empty()
         );
@@ -596,6 +654,7 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
             fixture
                 .store
                 .microsoft_enrollment("prepared")
+                .await
                 .unwrap()
                 .is_some(),
             !cancel
@@ -606,11 +665,15 @@ async fn administrator_edit_and_cancel_during_flow_preserve_current_reservation(
 #[tokio::test]
 async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
-    default_group(&fixture, "initial-group");
-    let connection =
-        rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
-    connection.execute_batch("CREATE TRIGGER reject_precreated_session BEFORE INSERT ON browser_sessions BEGIN SELECT RAISE(ABORT, 'injected-session-failure'); END;").unwrap();
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
+    default_group(&fixture, "initial-group").await;
+    let connection = fixture.store.pg_client().await;
+    connection.batch_execute("CREATE FUNCTION main.reject_precreated_session() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            RAISE EXCEPTION 'injected-session-failure' USING ERRCODE = '58000';
+         END $$;
+         CREATE TRIGGER reject_precreated_session BEFORE INSERT ON main.browser_sessions
+         FOR EACH ROW EXECUTE FUNCTION main.reject_precreated_session();").await.unwrap();
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-session-failure").await;
     assert_callback_error(&response, "oidc_unavailable", "precreated-session-failure");
@@ -618,6 +681,7 @@ async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -625,6 +689,7 @@ async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
         fixture
             .store
             .list_login_methods("prepared")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -632,6 +697,7 @@ async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
         fixture
             .store
             .group_members("initial-group")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -639,13 +705,13 @@ async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
         fixture
             .store
             .principal("prepared")
+            .await
             .unwrap()
             .display_name
             .as_deref(),
         Some("Prepared display name")
     );
-    connection
-        .execute_batch("DROP TRIGGER reject_precreated_session;")
+    connection.batch_execute("DROP TRIGGER reject_precreated_session ON main.browser_sessions; DROP FUNCTION main.reject_precreated_session();").await
         .unwrap();
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "precreated-session-retry").await;
@@ -659,7 +725,7 @@ async fn browser_session_failure_rolls_back_binding_name_and_first_groups() {
 #[tokio::test]
 async fn provider_reload_invalidates_pending_flow_without_consuming_enrollment() {
     let fixture = fixture_without_jit().await;
-    prepare(&fixture, "prepared", Some("ada@example.test"));
+    prepare(&fixture, "prepared", Some("ada@example.test")).await;
     fixture
         .store
         .patch_principal_access(
@@ -672,6 +738,7 @@ async fn provider_reload_invalidates_pending_flow_without_consuming_enrollment()
             },
             &ConfiguredExecutionContexts::from_config(None).unwrap(),
         )
+        .await
         .unwrap();
     let flow = start_browser_login(&fixture, None).await;
     let mut config = fixture.config.clone();
@@ -683,6 +750,7 @@ async fn provider_reload_invalidates_pending_flow_without_consuming_enrollment()
         fixture
             .store
             .microsoft_enrollment("prepared")
+            .await
             .unwrap()
             .is_some()
     );
@@ -690,6 +758,7 @@ async fn provider_reload_invalidates_pending_flow_without_consuming_enrollment()
         fixture
             .store
             .list_login_methods("prepared")
+            .await
             .unwrap()
             .is_empty()
     );
@@ -711,10 +780,11 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     let flow = start_browser_login(&fixture, None).await;
     let response = finish_browser_login(&fixture, &flow, "account-username-first-microsoft").await;
     assert!(session_cookie(&response).is_some());
-    let principal = fixture.store.list_principals().unwrap().remove(0);
+    let principal = fixture.store.list_principals().await.unwrap().remove(0);
     let name = fixture
         .store
         .principal_account_username(&principal.principal_id)
+        .await
         .unwrap()
         .name
         .unwrap();
@@ -739,15 +809,14 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     assert!(audit.get("derivedAccountUsername").is_none());
     assert_eq!(audit["emailUpdated"], false);
 
-    let conn =
-        rusqlite::Connection::open(&fixture.config.managed_store.as_ref().unwrap().path).unwrap();
+    let conn = fixture.store.pg_client().await;
     conn.execute("INSERT INTO access_keys(key_id,key_hash,principal_id,name,origin,username_incarnation,created_at,created_by)
-                  VALUES ('ak_old',?1,?2,'personal','portal',?3,'2020-01-01T00:00:00Z',?2)",
-                 rusqlite::params!["h".repeat(43), principal.principal_id, name.incarnation]).unwrap();
+                  VALUES ('ak_old',$1,$2,'personal','portal',$3,'2020-01-01T00:00:00Z',$2)", &[&"h".repeat(43), &principal.principal_id, &name.incarnation]).await.unwrap();
     conn.execute(
         "INSERT INTO access_key_type_links VALUES ('ak_old','inference',0)",
-        [],
+        &[],
     )
+    .await
     .unwrap();
     let mut claims = FakeTokenClaims::valid(FIXED_NOW + 1);
     claims.email = Some("renamed@example.test".into());
@@ -762,6 +831,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
         fixture
             .store
             .principal(&principal.principal_id)
+            .await
             .unwrap()
             .email
             .as_deref(),
@@ -770,6 +840,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
     let view = fixture
         .store
         .principal_account_username(&principal.principal_id)
+        .await
         .unwrap();
     assert_eq!(view.name.as_ref(), Some(&name));
     assert_eq!(view.live_keys, 1);
@@ -796,10 +867,11 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
         Value::Null
     );
 
-    let holder = prepare(&fixture, "other", None);
+    let holder = prepare(&fixture, "other", None).await;
     let held = fixture
         .store
         .set_account_username(&holder.principal_id, "profile", "administrator")
+        .await
         .unwrap()
         .unwrap()
         .after
@@ -816,6 +888,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
         fixture
             .store
             .principal_account_username(&principal.principal_id)
+            .await
             .unwrap()
             .name,
         Some(name)
@@ -824,6 +897,7 @@ async fn first_microsoft_sign_in_records_the_account_username_it_derived() {
         fixture
             .store
             .principal_account_username(&holder.principal_id)
+            .await
             .unwrap()
             .name,
         Some(held)
@@ -841,7 +915,7 @@ async fn microsoft_sign_in_logs_a_committed_initial_assignment_when_the_audit_wr
     .await;
     let first = start_browser_login(&fixture, None).await;
     assert_signed_in(&finish_browser_login(&fixture, &first, "before-assignment").await);
-    let principal = fixture.store.list_principals().unwrap().remove(0);
+    let principal = fixture.store.list_principals().await.unwrap().remove(0);
     let connection = rusqlite::Connection::open(&fixture.audit_path).unwrap();
     connection.execute_batch(&format!(
         "CREATE TRIGGER refuse_login_audit BEFORE INSERT ON audit_events WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
@@ -919,7 +993,7 @@ async fn a_cancelled_microsoft_sign_in_still_audits_the_name_it_allocated() {
     )
     .await
     .expect("the sign-in owner reaches its store completion");
-    assert!(fixture.store.list_principals().unwrap().is_empty());
+    assert!(fixture.store.list_principals().await.unwrap().is_empty());
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     barrier.release();
@@ -931,10 +1005,11 @@ async fn a_cancelled_microsoft_sign_in_still_audits_the_name_it_allocated() {
     .expect("the sign-in owner finishes without its waiter");
     *state.sign_in_completion_barrier.lock().unwrap() = None;
 
-    let principal = fixture.store.list_principals().unwrap().remove(0);
+    let principal = fixture.store.list_principals().await.unwrap().remove(0);
     let name = fixture
         .store
         .principal_account_username(&principal.principal_id)
+        .await
         .unwrap()
         .name
         .unwrap();

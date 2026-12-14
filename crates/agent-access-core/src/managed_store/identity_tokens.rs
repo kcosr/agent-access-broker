@@ -27,9 +27,9 @@ impl ManagedStore {
 
     /// Completes a new human's row, which the creation trigger made: with a
     /// key ring, a generated secret is written into it.
-    pub(super) fn initialize_identity_token(
+    pub(super) async fn initialize_identity_token(
         &self,
-        conn: &Connection,
+        conn: &Session,
         principal: &str,
         kind: &str,
     ) -> Result<(), ManagedStoreError> {
@@ -37,79 +37,78 @@ impl ManagedStore {
             return Ok(());
         }
         // Standalone store consumers opt into encrypted inventory through configuration.
-        match self.identity_key_ring.lock().unwrap().as_ref() {
-            Some(ring) => set_token(conn, ring, principal, &Uuid::new_v4().to_string()),
-            None => require_row(conn, principal),
+        let keys = self.identity_key_ring.lock().unwrap().clone();
+        match keys.as_ref() {
+            Some(ring) => set_token(conn, ring, principal, &Uuid::new_v4().to_string()).await,
+            None => require_row(conn, principal).await,
         }
     }
 
-    pub fn identity_token_metadata(
+    pub async fn identity_token_metadata(
         &self,
         principal: &str,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        metadata(&conn, principal)
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async { metadata(&conn, principal).await }.await;
+        conn.finish(result).await
     }
 
-    pub fn set_identity_token(
+    pub async fn set_identity_token(
         &self,
         principal: &str,
         token: &str,
         ring: &CredentialKeyRing,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
-        identity_access::identity_access_conn(&tx, principal)?;
-        set_token(&tx, ring, principal, token)?;
-        let result = metadata(&tx, principal)?;
-        tx.commit().map_err(sql_unavailable)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+        identity_access::identity_access_conn(&tx, principal).await?;
+        set_token(&tx, ring, principal, token).await?;
+        let result = metadata(&tx, principal).await?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(result)
     }
 
-    pub fn reveal_identity_token(
+    pub async fn reveal_identity_token(
         &self,
         principal: &str,
         ring: &CredentialKeyRing,
     ) -> Result<String, ManagedStoreError> {
-        let conn = self.connection.lock().unwrap();
-        require_interactive_principal(&principal_by_id_without_groups(&conn, principal)?)?;
-        let (key, nonce, ciphertext): (String, Vec<u8>, Vec<u8>) = conn.query_row(
-            "SELECT key_id, nonce, ciphertext FROM principal_identity_tokens WHERE principal_id=?1 AND fingerprint IS NOT NULL", [principal],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
-            .optional().map_err(sql_unavailable)?.ok_or_else(|| input_invalid("identity token is not configured"))?;
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = async {
+        require_interactive_principal(&principal_by_id_without_groups(&conn, principal).await?)?;
+        let (key, nonce, ciphertext): (String, Vec<u8>, Vec<u8>) = conn.fetch_optional(
+            "SELECT key_id, nonce, ciphertext FROM principal_identity_tokens WHERE principal_id=$1 AND fingerprint IS NOT NULL", bind![principal],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).await.map_err(sql_unavailable)?.ok_or_else(|| input_invalid("identity token is not configured"))?;
         decrypt(ring, principal, &key, &nonce, &ciphertext)
+    }.await;
+        conn.finish(result).await
     }
 
-    pub fn remove_identity_token(
+    pub async fn remove_identity_token(
         &self,
         principal: &str,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
-        identity_access::identity_access_conn(&tx, principal)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+        identity_access::identity_access_conn(&tx, principal).await?;
         let changed = tx
             .execute(
                 "UPDATE principal_identity_tokens SET fingerprint=NULL, key_id=NULL, nonce=NULL,
-                 ciphertext=NULL, revision=revision+1, updated_at=?2 WHERE principal_id=?1",
-                params![principal, now_string()],
+                 ciphertext=NULL, revision=revision+1, updated_at=$2 WHERE principal_id=$1",
+                bind![principal, now_string()],
             )
+            .await
             .map_err(sql_unavailable)?;
         require_updated(changed)?;
-        let result = metadata(&tx, principal)?;
-        tx.commit().map_err(sql_unavailable)?;
+        let result = metadata(&tx, principal).await?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok(result)
     }
 
     /// Changes the token's path settings, never its secret. A change advances
     /// the revision once, which ends fingerprint sessions; a no-op writes
     /// nothing. Returns the metadata before and after, read in the transaction.
-    pub fn update_identity_token_settings(
+    pub async fn update_identity_token_settings(
         &self,
         principal: &str,
         update: IdentityTokenSettingsUpdate,
@@ -124,13 +123,10 @@ impl ManagedStore {
         if expected_revision < 1 {
             return Err(input_invalid("expectedRevision must be positive"));
         }
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal)?)?;
-        identity_access::identity_access_conn(&tx, principal)?;
-        let before = metadata(&tx, principal)?;
+        let tx = self.begin(Class::Exclusive).await?;
+        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+        identity_access::identity_access_conn(&tx, principal).await?;
+        let before = metadata(&tx, principal).await?;
         if before.revision != expected_revision {
             return Err(ManagedStoreError::IdentityVersionConflict);
         }
@@ -139,43 +135,42 @@ impl ManagedStore {
         if (enabled, read_only) != (before.enabled, before.read_only) {
             let changed = tx
                 .execute(
-                    "UPDATE principal_identity_tokens SET enabled=?2, read_only=?3,
-                     revision=revision+1, updated_at=?4 WHERE principal_id=?1",
-                    params![principal, enabled, read_only, now_string()],
+                    "UPDATE principal_identity_tokens SET enabled=$2, read_only=$3,
+                     revision=revision+1, updated_at=$4 WHERE principal_id=$1",
+                    bind![principal, enabled, read_only, now_string()],
                 )
+                .await
                 .map_err(sql_unavailable)?;
             require_updated(changed)?;
         }
-        let after = metadata(&tx, principal)?;
-        tx.commit().map_err(sql_unavailable)?;
+        let after = metadata(&tx, principal).await?;
+        tx.commit().await.map_err(sql_unavailable)?;
         Ok((before, after))
     }
 
     #[cfg(test)]
-    pub fn resolve_identity_fingerprint(
+    pub async fn resolve_identity_fingerprint(
         &self,
         fingerprint: &str,
-        registration: &dyn Fn(&str) -> Option<crate::ApplicationRegistration>,
+        registration: &(dyn Fn(&str) -> Option<crate::ApplicationRegistration> + Sync),
         access_key_types: &crate::AccessKeyTypes,
     ) -> Result<(PrincipalRecord, Vec<String>), ManagedStoreError> {
-        let resolved = self.resolve_identity_fingerprint_with_proof(
-            fingerprint,
-            registration,
-            access_key_types,
-        )?;
+        let resolved = self
+            .resolve_identity_fingerprint_with_proof(fingerprint, registration, access_key_types)
+            .await?;
         Ok((resolved.principal, resolved.policy_groups))
     }
 }
 
-fn metadata(
-    conn: &Connection,
+async fn metadata(
+    conn: &Session,
     principal: &str,
 ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
-    require_interactive_principal(&principal_by_id_without_groups(conn, principal)?)?;
-    conn.query_row(
+    require_interactive_principal(&principal_by_id_without_groups(conn, principal).await?)?;
+    conn.fetch_optional(
         "SELECT fingerprint IS NOT NULL, enabled, read_only, revision, updated_at
-         FROM principal_identity_tokens WHERE principal_id=?1",
-        [principal],
+         FROM principal_identity_tokens WHERE principal_id=$1",
+        bind![principal],
         |row| {
             Ok(IdentityTokenMetadata {
                 principal_id: principal.into(),
@@ -187,7 +182,7 @@ fn metadata(
             })
         },
     )
-    .optional()
+    .await
     .map_err(sql_unavailable)?
     .ok_or_else(missing_row)
 }
@@ -196,20 +191,21 @@ fn metadata(
 pub(super) fn missing_row() -> ManagedStoreError {
     ManagedStoreError::SchemaInvalid("human identity token inventory is missing".into())
 }
-fn require_row(conn: &Connection, principal: &str) -> Result<(), ManagedStoreError> {
+async fn require_row(conn: &Session, principal: &str) -> Result<(), ManagedStoreError> {
     let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM principal_identity_tokens WHERE principal_id=?1)",
-            [principal],
+        .fetch_one(
+            "SELECT EXISTS(SELECT 1 FROM principal_identity_tokens WHERE principal_id=$1)",
+            bind![principal],
             |row| row.get(0),
         )
+        .await
         .map_err(sql_unavailable)?;
     if !exists {
         return Err(missing_row());
     }
     Ok(())
 }
-fn require_updated(changed: usize) -> Result<(), ManagedStoreError> {
+fn require_updated(changed: u64) -> Result<(), ManagedStoreError> {
     if changed == 0 {
         return Err(missing_row());
     }
@@ -274,8 +270,8 @@ pub(super) fn decrypt(
         .map_err(|_| ManagedStoreError::CredentialDecryptFailed)?;
     String::from_utf8(value).map_err(|_| ManagedStoreError::CredentialDecryptFailed)
 }
-fn set_token(
-    conn: &Connection,
+async fn set_token(
+    conn: &Session,
     ring: &CredentialKeyRing,
     principal: &str,
     token: &str,
@@ -302,9 +298,9 @@ fn set_token(
     // Only the secret columns change, so the path settings survive rotation.
     let changed = conn
         .execute(
-            "UPDATE principal_identity_tokens SET fingerprint=?2, key_id=?3, nonce=?4,
-             ciphertext=?5, revision=revision+1, updated_at=?6 WHERE principal_id=?1",
-            params![
+            "UPDATE principal_identity_tokens SET fingerprint=$2, key_id=$3, nonce=$4,
+             ciphertext=$5, revision=revision+1, updated_at=$6 WHERE principal_id=$1",
+            bind![
                 principal,
                 fingerprint,
                 encrypted.key_id,
@@ -313,31 +309,31 @@ fn set_token(
                 now_string()
             ],
         )
+        .await
         .map_err(|error| match error {
-            rusqlite::Error::SqliteFailure(ref e, _)
-                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
+            ref e if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => {
                 input_invalid("identity token is already assigned")
             }
             other => sql_unavailable(other),
         })?;
     require_updated(changed)
 }
-pub(super) fn check_ready(
-    conn: &Connection,
+pub(super) async fn check_ready(
+    conn: &Session,
     ring: Option<&CredentialKeyRing>,
 ) -> Result<(), ManagedStoreError> {
-    let mut stmt=conn.prepare("SELECT principal_id,key_id,nonce,ciphertext,fingerprint FROM principal_identity_tokens WHERE fingerprint IS NOT NULL").map_err(sql_unavailable)?;
-    let rows = stmt
-        .query_map([], |r| {
+    let stmt = "SELECT principal_id,key_id,nonce,ciphertext,fingerprint FROM principal_identity_tokens WHERE fingerprint IS NOT NULL";
+    let rows = conn
+        .fetch(stmt, bind![], |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, Vec<u8>>(3)?,
-                r.get::<_, String>(4)?,
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<Vec<u8>>(2)?,
+                r.get::<Vec<u8>>(3)?,
+                r.get::<String>(4)?,
             ))
         })
+        .await
         .map_err(sql_unavailable)?;
     for row in rows {
         let (p, k, n, c, h) = row.map_err(sql_unavailable)?;
@@ -356,23 +352,25 @@ pub(super) fn check_ready(
     }
     Ok(())
 }
-pub(super) fn rewrap(
-    conn: &mut Connection,
+pub(super) async fn rewrap(
+    store: &ManagedStore,
     ring: &CredentialKeyRing,
     from: &str,
     to: &str,
 ) -> Result<u64, ManagedStoreError> {
-    let tx = conn.transaction().map_err(sql_unavailable)?;
+    let tx = store.begin(Class::Exclusive).await?;
     let rows = {
-        let mut stmt=tx.prepare("SELECT principal_id,nonce,ciphertext FROM principal_identity_tokens WHERE key_id=?1").map_err(sql_unavailable)?;
+        let stmt =
+            "SELECT principal_id,nonce,ciphertext FROM principal_identity_tokens WHERE key_id=$1";
         collect_rows(
-            stmt.query_map([from], |r| {
+            tx.fetch(stmt, bind![from], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<String>(0)?,
+                    r.get::<Vec<u8>>(1)?,
+                    r.get::<Vec<u8>>(2)?,
                 ))
             })
+            .await
             .map_err(sql_unavailable)?,
         )?
     };
@@ -380,16 +378,16 @@ pub(super) fn rewrap(
     for (p, n, c) in rows {
         let raw = decrypt(ring, &p, from, &n, &c)?;
         let encrypted = encrypt(ring, &p, to, &raw)?;
-        tx.execute("UPDATE principal_identity_tokens SET key_id=?2,nonce=?3,ciphertext=?4 WHERE principal_id=?1",params![p,to,encrypted.nonce,encrypted.ciphertext]).map_err(sql_unavailable)?;
+        tx.execute("UPDATE principal_identity_tokens SET key_id=$2,nonce=$3,ciphertext=$4 WHERE principal_id=$1",bind![p,to,encrypted.nonce,encrypted.ciphertext]).await.map_err(sql_unavailable)?;
     }
-    tx.commit().map_err(sql_unavailable)?;
+    tx.commit().await.map_err(sql_unavailable)?;
     Ok(count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn store() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
+    async fn store() -> (tempfile::TempDir, ManagedStore, CredentialKeyRing) {
         let dir = tempfile::TempDir::new().unwrap();
         #[cfg(unix)]
         {
@@ -404,21 +402,13 @@ mod tests {
                 ("two".into(), [2; 32]),
             ])),
         };
-        let store = ManagedStore::open(
-            &ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: dir.path().join("store.sqlite").display().to_string(),
-                require_registered_principal_for_invocation: false,
-                auto_migrate: true,
-            },
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         store.configure_identity_token_encryption(Some(ring.clone()));
         (dir, store, ring)
     }
-    fn user(store: &ManagedStore, id: &str) {
+    async fn user(store: &ManagedStore, id: &str) {
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -436,13 +426,14 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
     }
-    #[test]
-    fn inventory_refuses_the_access_key_prefix_on_write_and_at_readiness() {
-        let (_dir, store, ring) = store();
-        user(&store, "alice");
-        let before = store.identity_token_metadata("alice").unwrap();
+    #[tokio::test]
+    async fn inventory_refuses_the_access_key_prefix_on_write_and_at_readiness() {
+        let (_dir, store, ring) = store().await;
+        user(&store, "alice").await;
+        let before = store.identity_token_metadata("alice").await.unwrap();
         // A well-formed access key, and any other value with its prefix.
         for token in [
             "aab_ak_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v".to_string(),
@@ -450,47 +441,50 @@ mod tests {
             format!("aab_ak_{}", "y".repeat(25)),
         ] {
             assert!(matches!(
-                store.set_identity_token("alice", &token, &ring),
+                store.set_identity_token("alice", &token, &ring).await,
                 Err(ManagedStoreError::InputInvalid(message)) if message.contains("access-key prefix")
             ));
         }
-        assert_eq!(store.identity_token_metadata("alice").unwrap(), before);
-        store.check_ready(Some(&ring)).unwrap();
+        assert_eq!(
+            store.identity_token_metadata("alice").await.unwrap(),
+            before
+        );
+        store.check_ready(Some(&ring)).await.unwrap();
 
         // A value stored before the prefix was reserved keeps the store from
         // being ready, so it cannot be accepted by fingerprint.
         let stored = "aab_ak_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v";
         let encrypted = encrypt(&ring, "alice", ring.active_key_id(), stored).unwrap();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE principal_identity_tokens SET fingerprint=?2, key_id=?3, nonce=?4,
-                 ciphertext=?5 WHERE principal_id=?1",
-                params![
-                    "alice",
-                    format!("sha256:{}", sha256_hex(stored.as_bytes())),
-                    encrypted.key_id,
-                    encrypted.nonce,
-                    encrypted.ciphertext
+                "UPDATE principal_identity_tokens SET fingerprint=$2, key_id=$3, nonce=$4,
+                 ciphertext=$5 WHERE principal_id=$1",
+                &[
+                    &"alice",
+                    &format!("sha256:{}", sha256_hex(stored.as_bytes())),
+                    &encrypted.key_id,
+                    &encrypted.nonce,
+                    &encrypted.ciphertext,
                 ],
             )
+            .await
             .unwrap();
         assert!(matches!(
-            store.check_ready(Some(&ring)),
+            store.check_ready(Some(&ring)).await,
             Err(ManagedStoreError::CredentialInvalid(message))
                 if message.contains("alice") && !message.contains(stored)
         ));
-        store.remove_identity_token("alice").unwrap();
-        store.check_ready(Some(&ring)).unwrap();
+        store.remove_identity_token("alice").await.unwrap();
+        store.check_ready(Some(&ring)).await.unwrap();
     }
-    #[test]
-    fn generated_inventory_is_uuid_encrypted_unique_and_pause_survives_rotation() {
-        let (_dir, store, ring) = store();
-        user(&store, "alice");
-        user(&store, "bob");
-        let raw = store.reveal_identity_token("alice", &ring).unwrap();
+    #[tokio::test]
+    async fn generated_inventory_is_uuid_encrypted_unique_and_pause_survives_rotation() {
+        let (_dir, store, ring) = store().await;
+        user(&store, "alice").await;
+        user(&store, "bob").await;
+        let raw = store.reveal_identity_token("alice", &ring).await.unwrap();
         let uuid = Uuid::parse_str(&raw).unwrap();
         assert_eq!(uuid.get_version_num(), 4);
         assert_eq!(uuid.to_string(), raw);
@@ -498,74 +492,89 @@ mod tests {
         assert_eq!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .unwrap()
                 .0
                 .principal_id,
             "alice"
         );
-        assert!(store.set_identity_token("bob", &raw, &ring).is_err());
+        assert!(store.set_identity_token("bob", &raw, &ring).await.is_err());
         assert!(
-            !serde_json::to_string(&store.identity_token_metadata("alice").unwrap())
+            !serde_json::to_string(&store.identity_token_metadata("alice").await.unwrap())
                 .unwrap()
                 .contains(&raw)
         );
         assert!(!format!("{:?}", store).contains(&raw));
-        let version = store.identity_access("alice").unwrap().version;
+        let version = store.identity_access("alice").await.unwrap().version;
         store
             .set_identity_access_paused("alice", true, version, "admin")
+            .await
             .unwrap();
         assert!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .is_err()
         );
-        store.remove_identity_token("alice").unwrap();
-        store.set_identity_token("alice", &raw, &ring).unwrap();
-        assert!(store.identity_access("alice").unwrap().paused);
+        store.remove_identity_token("alice").await.unwrap();
+        store
+            .set_identity_token("alice", &raw, &ring)
+            .await
+            .unwrap();
+        assert!(store.identity_access("alice").await.unwrap().paused);
         assert!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .is_err()
         );
-        let version = store.identity_access("alice").unwrap().version;
+        let version = store.identity_access("alice").await.unwrap().version;
         store
             .set_identity_access_paused("alice", false, version, "admin")
+            .await
             .unwrap();
         assert!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .is_ok()
         );
-        store.set_principal_enabled("alice", false).unwrap();
+        store.set_principal_enabled("alice", false).await.unwrap();
         assert!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .is_err()
         );
-        store.set_principal_enabled("alice", true).unwrap();
+        store.set_principal_enabled("alice", true).await.unwrap();
         assert!(
             store
                 .resolve_identity_fingerprint(&hash, &|_| None, &crate::AccessKeyTypes::default())
+                .await
                 .is_ok()
         );
-        let conn = store.connection.lock().unwrap();
-        let cipher: Vec<u8> = conn
-            .query_row(
-                "SELECT ciphertext FROM principal_identity_tokens WHERE principal_id='alice'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let conn = store.pg_client().await;
+        let cipher: Vec<u8> = {
+            let r = conn
+                .query_one(
+                    "SELECT ciphertext FROM principal_identity_tokens WHERE principal_id='alice'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            r.get(0)
+        };
         assert!(!cipher.windows(raw.len()).any(|w| w == raw.as_bytes()));
     }
-    #[test]
-    fn removal_survives_existing_principal_update_and_rewrap_preserves_lookup() {
-        let (_dir, store, ring) = store();
-        user(&store, "alice");
-        let raw = store.reveal_identity_token("alice", &ring).unwrap();
+    #[tokio::test]
+    async fn removal_survives_existing_principal_update_and_rewrap_preserves_lookup() {
+        let (_dir, store, ring) = store().await;
+        user(&store, "alice").await;
+        let raw = store.reveal_identity_token("alice", &ring).await.unwrap();
         assert_eq!(
             store
                 .rewrap_credentials(&ring, "one", "two", "admin")
+                .await
                 .unwrap()
                 .rewrapped,
             1
@@ -574,17 +583,21 @@ mod tests {
             active_key: "two".into(),
             keys: Arc::new(BTreeMap::from([("two".into(), [2; 32])])),
         };
-        store.check_ready(Some(&ring2)).unwrap();
-        assert_eq!(store.reveal_identity_token("alice", &ring2).unwrap(), raw);
+        store.check_ready(Some(&ring2)).await.unwrap();
+        assert_eq!(
+            store.reveal_identity_token("alice", &ring2).await.unwrap(),
+            raw
+        );
         assert!(
             store
                 .check_ready(Some(&CredentialKeyRing {
                     active_key: "one".into(),
                     keys: Arc::new(BTreeMap::from([("one".into(), [1; 32])]))
                 }))
+                .await
                 .is_err()
         );
-        store.remove_identity_token("alice").unwrap();
+        store.remove_identity_token("alice").await.unwrap();
         store
             .create_or_update_principal(
                 PrincipalWriteRequest {
@@ -602,80 +615,32 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
-        assert!(!store.identity_token_metadata("alice").unwrap().configured);
+        assert!(
+            !store
+                .identity_token_metadata("alice")
+                .await
+                .unwrap()
+                .configured
+        );
     }
-    #[test]
-    fn import_validates_exact_bearer_bytes() {
-        let (_dir, store, ring) = store();
-        user(&store, "alice");
+    #[tokio::test]
+    async fn import_validates_exact_bearer_bytes() {
+        let (_dir, store, ring) = store().await;
+        user(&store, "alice").await;
         for invalid in [
             "short".into(),
             format!("{}\n", Uuid::new_v4()),
             format!("{}=", Uuid::new_v4()),
             "x".repeat(4097),
         ] {
-            assert!(store.set_identity_token("alice", &invalid, &ring).is_err());
+            assert!(
+                store
+                    .set_identity_token("alice", &invalid, &ring)
+                    .await
+                    .is_err()
+            );
         }
-    }
-}
-
-#[cfg(test)]
-mod migration_tests {
-    use super::*;
-    #[test]
-    fn baseline_upgrade_preserves_users_and_does_not_assign_existing_tokens() {
-        let dir = tempfile::TempDir::new().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let path = dir.path().join("store.sqlite");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(MANAGED_STORE_BASELINE_SQL).unwrap();
-        conn.execute(
-            "INSERT INTO schema_migrations(version,checksum,applied_at) VALUES(?1,?2,?3)",
-            params![
-                MANAGED_STORE_BASELINE_SCHEMA_VERSION,
-                MANAGED_STORE_BASELINE_CHECKSUM,
-                now_string()
-            ],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO principals(principal_id,kind,status,created_at,updated_at,created_by) VALUES('legacy','user','active',?1,?1,'admin')",[now_string()]).unwrap();
-        drop(conn);
-        let mut config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: path.display().to_string(),
-            require_registered_principal_for_invocation: false,
-            auto_migrate: false,
-        };
-        assert!(matches!(
-            ManagedStore::open(
-                &config,
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Startup
-            ),
-            Err(ManagedStoreError::MigrationRequired)
-        ));
-        config.auto_migrate = true;
-        assert!(matches!(
-            ManagedStore::open(
-                &config,
-                &test_execution_contexts(),
-                ManagedStoreOpenMode::Reload
-            ),
-            Err(ManagedStoreError::MigrationRequired)
-        ));
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(store.principal_count().unwrap(), 1);
-        assert_eq!(store.principal("legacy").unwrap().kind, "user");
-        assert!(!store.identity_token_metadata("legacy").unwrap().configured);
     }
 }

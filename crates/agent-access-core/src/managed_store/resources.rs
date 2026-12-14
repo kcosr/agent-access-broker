@@ -151,104 +151,127 @@ pub struct ResourceReference {
     pub effect: Option<String>,
 }
 
+async fn policy_state(tx: &Session) -> Result<ManagedPolicyState, ManagedStoreError> {
+    let state = ManagedPolicyState {
+        revision: policy_revision(tx).await?,
+        active_grants: policy_grants(tx, Some("active")).await?,
+        catalog: resource_catalog(tx).await?,
+    };
+    validate_grant_resource_references(&state.active_grants, &state.catalog)?;
+    Ok(state)
+}
+
 impl ManagedStore {
-    pub fn load_policy_snapshot(&self) -> Result<ManagedPolicyState, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let result = ManagedPolicyState {
-            revision: policy_revision(&tx)?,
-            active_grants: policy_grants(&tx, Some("active"))?,
-            catalog: resource_catalog(&tx)?,
-        };
-        validate_grant_resource_references(&result.active_grants, &result.catalog)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(result)
+    pub async fn load_policy_snapshot(&self) -> Result<ManagedPolicyState, ManagedStoreError> {
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = policy_state(&tx).await;
+        tx.finish(result).await
     }
 
-    pub fn load_policy_export(&self) -> Result<ManagedPolicyExport, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let result = ManagedPolicyExport {
-            revision: policy_revision(&tx)?,
-            grants: policy_grants(&tx, None)?,
-            catalog: resource_catalog(&tx)?,
-        };
-        validate_grant_resource_references(&result.grants, &result.catalog)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(result)
+    /// Startup and reload must check grants against the principals and
+    /// groups from the same repeatable-read snapshot as those grants.
+    pub(crate) async fn load_policy_for_activation(
+        &self,
+    ) -> Result<(ManagedPolicyState, ManagedPolicySubjectCatalog), ManagedStoreError> {
+        let tx = self.begin(Class::Snapshot).await?;
+        let result =
+            async { Ok((policy_state(&tx).await?, policy_subject_catalog(&tx).await?)) }.await;
+        tx.finish(result).await
     }
 
-    pub fn resources(&self) -> Result<Vec<ManagedResourceRecord>, ManagedStoreError> {
-        resource_records(&self.connection.lock().unwrap())
+    pub async fn load_policy_export(&self) -> Result<ManagedPolicyExport, ManagedStoreError> {
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            let result = ManagedPolicyExport {
+                revision: policy_revision(&tx).await?,
+                grants: policy_grants(&tx, None).await?,
+                catalog: resource_catalog(&tx).await?,
+            };
+            validate_grant_resource_references(&result.grants, &result.catalog)?;
+            Ok(result)
+        }
+        .await;
+        tx.finish(result).await
     }
 
-    pub fn resource(&self, id: &str) -> Result<ManagedResourceRecord, ManagedStoreError> {
-        resource_by_id(&self.connection.lock().unwrap(), id)
+    pub async fn resources(&self) -> Result<Vec<ManagedResourceRecord>, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = resource_records(&conn).await;
+        conn.finish(result).await
     }
 
-    pub fn resource_groups(&self) -> Result<Vec<ManagedResourceGroupRecord>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let records = resource_group_records(&tx)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(records)
+    pub async fn resource(&self, id: &str) -> Result<ManagedResourceRecord, ManagedStoreError> {
+        let conn = self.begin(Class::Snapshot).await?;
+        let result = resource_by_id(&conn, id).await;
+        conn.finish(result).await
     }
 
-    pub fn resource_group(
+    pub async fn resource_groups(
+        &self,
+    ) -> Result<Vec<ManagedResourceGroupRecord>, ManagedStoreError> {
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = resource_group_records(&tx).await;
+        tx.finish(result).await
+    }
+
+    pub async fn resource_group(
         &self,
         id: &str,
     ) -> Result<ManagedResourceGroupRecord, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let record = resource_group_by_id(&tx, id)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(record)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = resource_group_by_id(&tx, id).await;
+        tx.finish(result).await
     }
 
-    pub fn resource_used_by(&self, id: &str) -> Result<Vec<ResourceReference>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        resource_by_id(&tx, id)?;
-        let references = resource_references(&tx, id, false)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(references)
-    }
-
-    pub fn resource_group_used_by(
+    pub async fn resource_used_by(
         &self,
         id: &str,
     ) -> Result<Vec<ResourceReference>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        resource_group_by_id(&tx, id)?;
-        let references = resource_references(&tx, id, true)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(references)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            resource_by_id(&tx, id).await?;
+            let references = resource_references(&tx, id, false).await?;
+            Ok(references)
+        }
+        .await;
+        tx.finish(result).await
+    }
+
+    pub async fn resource_group_used_by(
+        &self,
+        id: &str,
+    ) -> Result<Vec<ResourceReference>, ManagedStoreError> {
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = async {
+            resource_group_by_id(&tx, id).await?;
+            let references = resource_references(&tx, id, true).await?;
+            Ok(references)
+        }
+        .await;
+        tx.finish(result).await
     }
 
     /// Read live token references using an authoritative catalog captured by the caller.
     /// TOML policy does not mirror its catalog into the managed store.
-    pub fn token_resource_used_by(
+    pub async fn token_resource_used_by(
         &self,
         id: &str,
         is_group: bool,
         catalog: &ManagedResourceCatalog,
     ) -> Result<Vec<ResourceReference>, ManagedStoreError> {
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn.transaction().map_err(sql_unavailable)?;
-        let references = token_resource_references(&tx, id, is_group, catalog)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(references)
+        let tx = self.begin(Class::Snapshot).await?;
+        let result = token_resource_references(&tx, id, is_group, catalog).await;
+        tx.finish(result).await
     }
 
-    fn mutate_resource_catalog<T, M, V>(
+    async fn mutate_resource_catalog<T, M, V>(
         &self,
         actor: &str,
         mutate: M,
         mut validate: V,
     ) -> Result<ManagedCatalogMutationResult<T>, ManagedStoreError>
     where
-        M: FnOnce(&Connection, &str) -> Result<(T, ManagedCatalogAuditChange), ManagedStoreError>,
+        M: AsyncFnOnce(&Session, &str) -> Result<(T, ManagedCatalogAuditChange), ManagedStoreError>,
         V: FnMut(
             &[ManagedPolicyGrantRecord],
             &ManagedPolicyRevision,
@@ -257,36 +280,37 @@ impl ManagedStore {
         ) -> Result<(), ManagedStoreError>,
     {
         validate_actor(actor)?;
-        let mut conn = self.connection.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_unavailable)?;
-        let previous_revision = policy_revision(&tx)?;
-        let now = normalized_now_string();
-        let (record, audit) = mutate(&tx, &now)?;
-        let catalog = resource_catalog(&tx)?;
-        let all_grants = policy_grants(&tx, None)?;
-        validate_grant_resource_references(&all_grants, &catalog)?;
-        let active_grants: Vec<_> = all_grants
-            .into_iter()
-            .filter(|grant| grant.status == "active")
-            .collect();
-        let revision = next_policy_revision(&previous_revision, &now, actor)?;
-        let subjects = policy_subject_catalog(&tx)?;
-        validate(&active_grants, &revision, &subjects, &catalog)?;
-        update_policy_revision(&tx, &revision)?;
-        tx.commit().map_err(sql_unavailable)?;
-        Ok(ManagedCatalogMutationResult {
-            previous_revision,
-            revision,
-            record,
-            audit,
-            catalog,
-            active_grants,
-        })
+        let tx = self.begin(Class::Exclusive).await?;
+        let result = async {
+            let previous_revision = policy_revision(&tx).await?;
+            let now = normalized_now_string();
+            let (record, audit) = mutate(&tx, &now).await?;
+            let catalog = resource_catalog(&tx).await?;
+            let all_grants = policy_grants(&tx, None).await?;
+            validate_grant_resource_references(&all_grants, &catalog)?;
+            let active_grants: Vec<_> = all_grants
+                .into_iter()
+                .filter(|grant| grant.status == "active")
+                .collect();
+            let revision = next_policy_revision(&previous_revision, &now, actor)?;
+            let subjects = policy_subject_catalog(&tx).await?;
+            validate(&active_grants, &revision, &subjects, &catalog)?;
+            update_policy_revision(&tx, &revision).await?;
+
+            Ok(ManagedCatalogMutationResult {
+                previous_revision,
+                revision,
+                record,
+                audit,
+                catalog,
+                active_grants,
+            })
+        }
+        .await;
+        tx.finish_publication(result).await
     }
 
-    pub fn create_resource<V>(
+    pub async fn create_resource<V>(
         &self,
         request: CreateResourceRequest,
         validate: V,
@@ -301,7 +325,7 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.created_by,
-            |conn, now| {
+            async |conn, now| {
                 let mut record = ManagedResourceRecord {
                     definition: ResourceDefinition {
                         id: request
@@ -322,15 +346,13 @@ impl ManagedStore {
                     updated_by: request.created_by.clone(),
                     configured_attributes: Vec::new(),
                 };
-                persist_resource(conn, &record, false)?;
-                resource_attributes::write(
-                    conn,
-                    &record,
-                    &request.attributes,
-                    self.identity_key_ring.lock().unwrap().as_ref(),
-                )?;
+                persist_resource(conn, &record, false).await?;
+                let keys = self.identity_key_ring.lock().unwrap().clone();
+                resource_attributes::write(conn, &record, &request.attributes, keys.as_ref())
+                    .await?;
                 record.configured_attributes =
-                    resource_attributes::versions(conn, &record.definition.id)?
+                    resource_attributes::versions(conn, &record.definition.id)
+                        .await?
                         .into_keys()
                         .collect();
                 let audit =
@@ -339,9 +361,10 @@ impl ManagedStore {
             },
             validate,
         )
+        .await
     }
 
-    pub fn patch_resource<V>(
+    pub async fn patch_resource<V>(
         &self,
         request: PatchResourceRequest,
         validate: V,
@@ -356,8 +379,8 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.updated_by,
-            |conn, now| {
-                let mut record = resource_by_id(conn, &request.id)?;
+            async |conn, now| {
+                let mut record = resource_by_id(conn, &request.id).await?;
                 let before = record.clone();
                 check_catalog_version(record.version, request.expected_version)?;
                 if !record.configured_attributes.is_empty()
@@ -390,17 +413,18 @@ impl ManagedStore {
                     .ok_or(ManagedStoreError::VersionConflict)?;
                 record.updated_at = now.into();
                 record.updated_by = request.updated_by.clone();
-                persist_resource(conn, &record, true)?;
-                resource_attributes::write(conn, &record, &request.attributes, self.identity_key_ring.lock().unwrap().as_ref())?;
-                record.configured_attributes = resource_attributes::versions(conn, &record.definition.id)?.into_keys().collect();
+                persist_resource(conn, &record, true).await?;
+                let keys=self.identity_key_ring.lock().unwrap().clone();
+                resource_attributes::write(conn, &record, &request.attributes, keys.as_ref()).await?;
+                record.configured_attributes = resource_attributes::versions(conn, &record.definition.id).await?.into_keys().collect();
                 let audit = audit::resource_change(Some(&before), Some(&record), !request.attributes.is_empty());
                 Ok((record, audit))
             },
             validate,
-        )
+        ).await
     }
 
-    pub fn delete_resource<V>(
+    pub async fn delete_resource<V>(
         &self,
         request: DeleteResourceRequest,
         validate: V,
@@ -415,16 +439,20 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.updated_by,
-            |conn, _| {
-                let before = resource_by_id(conn, &request.id)?;
+            async |conn, _| {
+                let before = resource_by_id(conn, &request.id).await?;
                 check_catalog_version(before.version, request.expected_version)?;
-                if !resource_references(conn, &request.id, false)?.is_empty() {
+                if !resource_references(conn, &request.id, false)
+                    .await?
+                    .is_empty()
+                {
                     return Err(ManagedStoreError::ResourceInUse);
                 }
                 conn.execute(
-                    "DELETE FROM resources WHERE resource_id = ?1",
-                    [&request.id],
+                    "DELETE FROM resources WHERE resource_id = $1",
+                    bind![&request.id],
                 )
+                .await
                 .map_err(sql_unavailable)?;
                 Ok((
                     (),
@@ -437,9 +465,10 @@ impl ManagedStore {
             },
             validate,
         )
+        .await
     }
 
-    pub fn create_resource_group<V>(
+    pub async fn create_resource_group<V>(
         &self,
         request: CreateResourceGroupRequest,
         validate: V,
@@ -454,7 +483,7 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.created_by,
-            |conn, now| {
+            async |conn, now| {
                 let record = ManagedResourceGroupRecord {
                     definition: ResourceGroupDefinition {
                         id: request
@@ -471,15 +500,16 @@ impl ManagedStore {
                     updated_at: now.into(),
                     updated_by: request.created_by.clone(),
                 };
-                persist_resource_group(conn, &record, false)?;
-                let audit = audit::group_change(conn, None, Some(&record))?;
+                persist_resource_group(conn, &record, false).await?;
+                let audit = audit::group_change(conn, None, Some(&record)).await?;
                 Ok((record, audit))
             },
             validate,
         )
+        .await
     }
 
-    pub fn patch_resource_group<V>(
+    pub async fn patch_resource_group<V>(
         &self,
         request: PatchResourceGroupRequest,
         validate: V,
@@ -494,8 +524,8 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.updated_by,
-            |conn, now| {
-                let mut record = resource_group_by_id(conn, &request.id)?;
+            async |conn, now| {
+                let mut record = resource_group_by_id(conn, &request.id).await?;
                 let before = record.clone();
                 check_catalog_version(record.version, request.expected_version)?;
                 if let Some(value) = request.name.clone() {
@@ -513,15 +543,16 @@ impl ManagedStore {
                     .ok_or(ManagedStoreError::VersionConflict)?;
                 record.updated_at = now.into();
                 record.updated_by = request.updated_by.clone();
-                persist_resource_group(conn, &record, true)?;
-                let audit = audit::group_change(conn, Some(&before), Some(&record))?;
+                persist_resource_group(conn, &record, true).await?;
+                let audit = audit::group_change(conn, Some(&before), Some(&record)).await?;
                 Ok((record, audit))
             },
             validate,
         )
+        .await
     }
 
-    pub fn delete_resource_group<V>(
+    pub async fn delete_resource_group<V>(
         &self,
         request: DeleteResourceRequest,
         validate: V,
@@ -536,26 +567,32 @@ impl ManagedStore {
     {
         self.mutate_resource_catalog(
             &request.updated_by,
-            |conn, _| {
-                let before = resource_group_by_id(conn, &request.id)?;
+            async |conn, _| {
+                let before = resource_group_by_id(conn, &request.id).await?;
                 check_catalog_version(before.version, request.expected_version)?;
-                if !resource_references(conn, &request.id, true)?.is_empty() {
+                if !resource_references(conn, &request.id, true)
+                    .await?
+                    .is_empty()
+                {
                     return Err(ManagedStoreError::ResourceInUse);
                 }
                 conn.execute(
-                    "DELETE FROM resource_group_members WHERE resource_group_id = ?1",
-                    [&request.id],
+                    "DELETE FROM resource_group_members WHERE resource_group_id = $1",
+                    bind![&request.id],
                 )
+                .await
                 .map_err(sql_unavailable)?;
                 conn.execute(
-                    "DELETE FROM resource_groups WHERE resource_group_id = ?1",
-                    [&request.id],
+                    "DELETE FROM resource_groups WHERE resource_group_id = $1",
+                    bind![&request.id],
                 )
+                .await
                 .map_err(sql_unavailable)?;
-                Ok(((), audit::group_change(conn, Some(&before), None)?))
+                Ok(((), audit::group_change(conn, Some(&before), None).await?))
             },
             validate,
         )
+        .await
     }
 }
 
@@ -568,14 +605,15 @@ fn check_catalog_version(actual: i64, expected: i64) -> Result<(), ManagedStoreE
 }
 
 const RESOURCE_RECORD_COLUMNS: &str = "resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url";
-const RESOURCE_BY_ID_SQL: &str = "SELECT resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url FROM resources WHERE resource_id=?1";
+const RESOURCE_BY_ID_SQL: &str = "SELECT resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url FROM resources WHERE resource_id=$1";
 
-pub(super) fn resource_by_id(
-    conn: &Connection,
+pub(super) async fn resource_by_id(
+    conn: &Session,
     id: &str,
 ) -> Result<ManagedResourceRecord, ManagedStoreError> {
-    let mut record = resource_metadata_by_id(conn, id)?;
-    record.configured_attributes = resource_attributes::versions(conn, id)?
+    let mut record = resource_metadata_by_id(conn, id).await?;
+    record.configured_attributes = resource_attributes::versions(conn, id)
+        .await?
         .into_keys()
         .collect();
     Ok(record)
@@ -583,17 +621,17 @@ pub(super) fn resource_by_id(
 
 /// Dispatch reads the admitted resource alone, then loads its encrypted material
 /// once. It has no need to populate the admin record's configured-name list.
-pub(super) fn resource_metadata_by_id(
-    conn: &Connection,
+pub(super) async fn resource_metadata_by_id(
+    conn: &Session,
     id: &str,
 ) -> Result<ManagedResourceRecord, ManagedStoreError> {
-    conn.query_row(RESOURCE_BY_ID_SQL, [id], resource_record_from_row)
-        .optional()
+    conn.fetch_optional(RESOURCE_BY_ID_SQL, bind![id], resource_record_from_row)
+        .await
         .map_err(sql_unavailable)?
         .ok_or(ManagedStoreError::ResourceNotFound)
 }
 
-fn resource_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedResourceRecord> {
+fn resource_record_from_row(row: &Record) -> Decoded<ManagedResourceRecord> {
     let kind: String = row.get(2)?;
     let value: String = row.get(3)?;
     let selector_json = if kind == "all" {
@@ -606,17 +644,13 @@ fn resource_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Managed
     Ok(ManagedResourceRecord {
         definition: ResourceDefinition {
             id: row.get(0)?,
-            resource_type: serde_json::from_value(Value::String(resource_type)).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e))
-            })?,
-            selector: serde_json::from_value(selector_json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e))
-            })?,
+            resource_type: serde_json::from_value(Value::String(resource_type))
+                .map_err(|_| DriverError::failed())?,
+            selector: serde_json::from_value(selector_json).map_err(|_| DriverError::failed())?,
             display_name: row.get(4)?,
             browser_url: row.get(12)?,
-            allowed_execution_contexts: serde_json::from_str(&contexts).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(e))
-            })?,
+            allowed_execution_contexts: serde_json::from_str(&contexts)
+                .map_err(|_| DriverError::failed())?,
             enabled: row.get(6)?,
         },
         version: row.get(7)?,
@@ -628,32 +662,31 @@ fn resource_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Managed
     })
 }
 
-fn resource_group_by_id(
-    conn: &Connection,
+async fn resource_group_by_id(
+    conn: &Session,
     id: &str,
 ) -> Result<ManagedResourceGroupRecord, ManagedStoreError> {
-    resource_group_records(conn)?
+    resource_group_records(conn)
+        .await?
         .into_iter()
         .find(|record| record.definition.id == id)
         .ok_or(ManagedStoreError::ResourceGroupNotFound)
 }
 
-fn resource_records(conn: &Connection) -> Result<Vec<ManagedResourceRecord>, ManagedStoreError> {
-    let attributes = resource_attributes::catalog_versions(conn)?;
-    resource_records_with_attributes(conn, &attributes)
+async fn resource_records(conn: &Session) -> Result<Vec<ManagedResourceRecord>, ManagedStoreError> {
+    let attributes = resource_attributes::catalog_versions(conn).await?;
+    resource_records_with_attributes(conn, &attributes).await
 }
 
-fn resource_records_with_attributes(
-    conn: &Connection,
+async fn resource_records_with_attributes(
+    conn: &Session,
     attributes: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<Vec<ManagedResourceRecord>, ManagedStoreError> {
-    let mut statement = conn
-        .prepare(&format!(
-            "SELECT {RESOURCE_RECORD_COLUMNS} FROM resources ORDER BY resource_id"
-        ))
-        .map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], resource_record_from_row)
+    let statement =
+        &format!("SELECT {RESOURCE_RECORD_COLUMNS} FROM resources ORDER BY resource_id");
+    let rows = conn
+        .fetch(statement, bind![], resource_record_from_row)
+        .await
         .map_err(sql_unavailable)?;
     let mut records = rows
         .collect::<Result<Vec<_>, _>>()
@@ -667,12 +700,12 @@ fn resource_records_with_attributes(
     Ok(records)
 }
 
-fn resource_group_records(
-    conn: &Connection,
+async fn resource_group_records(
+    conn: &Session,
 ) -> Result<Vec<ManagedResourceGroupRecord>, ManagedStoreError> {
-    let mut statement = conn.prepare("SELECT resource_group_id,name,version,created_at,created_by,updated_at,updated_by FROM resource_groups ORDER BY resource_group_id").map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| {
+    let statement = "SELECT resource_group_id,name,version,created_at,created_by,updated_at,updated_by FROM resource_groups ORDER BY resource_group_id";
+    let rows = conn
+        .fetch(statement, bind![], |row| {
             Ok(ManagedResourceGroupRecord {
                 definition: ResourceGroupDefinition {
                     id: row.get(0)?,
@@ -687,16 +720,18 @@ fn resource_group_records(
                 updated_by: row.get(6)?,
             })
         })
+        .await
         .map_err(sql_unavailable)?;
     let mut groups = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_unavailable)?;
     for group in &mut groups {
-        let mut statement = conn.prepare("SELECT resource_id,effect FROM resource_group_members WHERE resource_group_id = ?1 ORDER BY resource_id,effect").map_err(sql_unavailable)?;
-        let members = statement
-            .query_map([&group.definition.id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let statement = "SELECT resource_id,effect FROM resource_group_members WHERE resource_group_id = $1 ORDER BY resource_id,effect";
+        let members = conn
+            .fetch(statement, bind![&group.definition.id], |row| {
+                Ok((row.get::<String>(0)?, row.get::<String>(1)?))
             })
+            .await
             .map_err(sql_unavailable)?;
         for member in members {
             let (id, effect) = member.map_err(sql_unavailable)?;
@@ -710,11 +745,11 @@ fn resource_group_records(
     Ok(groups)
 }
 
-pub(super) fn resource_catalog(
-    conn: &Connection,
+pub(super) async fn resource_catalog(
+    conn: &Session,
 ) -> Result<ManagedResourceCatalog, ManagedStoreError> {
-    let mut attributes = resource_attributes::catalog_versions(conn)?;
-    let records = resource_records_with_attributes(conn, &attributes)?;
+    let mut attributes = resource_attributes::catalog_versions(conn).await?;
+    let records = resource_records_with_attributes(conn, &attributes).await?;
     let attribute_bindings = records
         .iter()
         .filter(|record| !record.configured_attributes.is_empty())
@@ -752,7 +787,8 @@ pub(super) fn resource_catalog(
             .map(|record| record.definition)
             .collect(),
         attribute_bindings,
-        resource_groups: resource_group_records(conn)?
+        resource_groups: resource_group_records(conn)
+            .await?
             .into_iter()
             .map(|record| record.definition)
             .collect(),
@@ -776,13 +812,13 @@ pub(super) fn validate_grant_resource_references(
     Ok(())
 }
 
-fn persist_resource(
-    conn: &Connection,
+async fn persist_resource(
+    conn: &Session,
     record: &ManagedResourceRecord,
     update: bool,
 ) -> Result<(), ManagedStoreError> {
     let definition = &record.definition;
-    let mut catalog = resource_catalog(conn)?;
+    let mut catalog = resource_catalog(conn).await?;
     if update {
         catalog.resources.retain(|r| r.id != definition.id);
     }
@@ -790,7 +826,7 @@ fn persist_resource(
         resource.resource_type == definition.resource_type
             && resource.selector == definition.selector
     }) {
-        let existing = resource_metadata_by_id(conn, &existing.id)?;
+        let existing = resource_metadata_by_id(conn, &existing.id).await?;
         return Err(ManagedStoreError::ResourceConflict(Box::new(
             audit::resource_entity(&existing),
         )));
@@ -805,13 +841,13 @@ fn persist_resource(
     let contexts = serde_json::to_string(&definition.allowed_execution_contexts)
         .map_err(|_| input_invalid("invalid resource contexts"))?;
     let sql = if update {
-        "UPDATE resources SET resource_type=?2,selector_kind=?3,selector_value=?4,display_name=?5,allowed_execution_contexts_json=?6,enabled=?7,version=?8,created_at=?9,created_by=?10,updated_at=?11,updated_by=?12,browser_url=?13 WHERE resource_id=?1"
+        "UPDATE resources SET resource_type=$2,selector_kind=$3,selector_value=$4,display_name=$5,allowed_execution_contexts_json=$6,enabled=$7,version=$8,created_at=$9,created_by=$10,updated_at=$11,updated_by=$12,browser_url=$13 WHERE resource_id=$1"
     } else {
-        "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+        "INSERT INTO resources(resource_id,resource_type,selector_kind,selector_value,display_name,allowed_execution_contexts_json,enabled,version,created_at,created_by,updated_at,updated_by,browser_url) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"
     };
     conn.execute(
         sql,
-        params![
+        bind![
             definition.id,
             resource_type.as_str().unwrap(),
             selector["kind"].as_str().unwrap(),
@@ -827,17 +863,18 @@ fn persist_resource(
             definition.browser_url
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     Ok(())
 }
 
-fn persist_resource_group(
-    conn: &Connection,
+async fn persist_resource_group(
+    conn: &Session,
     record: &ManagedResourceGroupRecord,
     update: bool,
 ) -> Result<(), ManagedStoreError> {
     let definition = &record.definition;
-    let mut catalog = resource_catalog(conn)?;
+    let mut catalog = resource_catalog(conn).await?;
     if update {
         catalog.resource_groups.retain(|g| g.id != definition.id);
     }
@@ -845,13 +882,13 @@ fn persist_resource_group(
     ResourceCatalog::new(&catalog.resources, &catalog.resource_groups)
         .map_err(|errors| input_invalid(errors.join("; ")))?;
     let sql = if update {
-        "UPDATE resource_groups SET name=?2,version=?3,created_at=?4,created_by=?5,updated_at=?6,updated_by=?7 WHERE resource_group_id=?1"
+        "UPDATE resource_groups SET name=$2,version=$3,created_at=$4,created_by=$5,updated_at=$6,updated_by=$7 WHERE resource_group_id=$1"
     } else {
-        "INSERT INTO resource_groups(resource_group_id,name,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7)"
+        "INSERT INTO resource_groups(resource_group_id,name,version,created_at,created_by,updated_at,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7)"
     };
     conn.execute(
         sql,
-        params![
+        bind![
             definition.id,
             definition.name,
             record.version,
@@ -861,18 +898,20 @@ fn persist_resource_group(
             record.updated_by
         ],
     )
+    .await
     .map_err(sql_unavailable)?;
     conn.execute(
-        "DELETE FROM resource_group_members WHERE resource_group_id=?1",
-        [&definition.id],
+        "DELETE FROM resource_group_members WHERE resource_group_id=$1",
+        bind![&definition.id],
     )
+    .await
     .map_err(sql_unavailable)?;
     for (effect, ids) in [
         ("include", &definition.included_resource_ids),
         ("exclude", &definition.excluded_resource_ids),
     ] {
         for id in ids {
-            conn.execute("INSERT INTO resource_group_members(resource_group_id,resource_id,effect) VALUES(?1,?2,?3)", params![definition.id,id,effect]).map_err(sql_unavailable)?;
+            conn.execute("INSERT INTO resource_group_members(resource_group_id,resource_id,effect) VALUES($1,$2,$3)", bind![definition.id,id,effect]).await.map_err(sql_unavailable)?;
         }
     }
     Ok(())
@@ -910,12 +949,12 @@ fn selection_references(
     references
 }
 
-fn resource_references(
-    conn: &Connection,
+async fn resource_references(
+    conn: &Session,
     id: &str,
     is_group: bool,
 ) -> Result<Vec<ResourceReference>, ManagedStoreError> {
-    let catalog = resource_catalog(conn)?;
+    let catalog = resource_catalog(conn).await?;
     let mut result = Vec::new();
     if !is_group {
         for group in &catalog.resource_groups {
@@ -936,7 +975,8 @@ fn resource_references(
             }
         }
     }
-    for grant in policy_grants(conn, None)?
+    for grant in policy_grants(conn, None)
+        .await?
         .into_iter()
         .filter(|grant| grant.status != "deleted")
     {
@@ -953,28 +993,29 @@ fn resource_references(
             });
         }
     }
-    result.extend(token_resource_references(conn, id, is_group, &catalog)?);
+    result.extend(token_resource_references(conn, id, is_group, &catalog).await?);
     Ok(result)
 }
 
-fn token_resource_references(
-    conn: &Connection,
+async fn token_resource_references(
+    conn: &Session,
     id: &str,
     is_group: bool,
     catalog: &ManagedResourceCatalog,
 ) -> Result<Vec<ResourceReference>, ManagedStoreError> {
     let mut result = Vec::new();
     let now = Utc::now();
-    let mut statement = conn.prepare("SELECT token_id,principal_id,scopes_json,expires_at FROM broker_tokens WHERE token_class='agent_invoke' AND revoked_at IS NULL ORDER BY token_id").map_err(sql_unavailable)?;
-    let rows = statement
-        .query_map([], |row| {
+    let statement = "SELECT token_id,principal_id,scopes_json,expires_at FROM broker_tokens WHERE token_class='agent_invoke' AND revoked_at IS NULL ORDER BY token_id";
+    let rows = conn
+        .fetch(statement, bind![], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<String>(2)?,
+                row.get::<Option<String>>(3)?,
             ))
         })
+        .await
         .map_err(sql_unavailable)?;
     for row in rows {
         let (token_id, principal_id, scopes, expires_at) = row.map_err(sql_unavailable)?;
@@ -1009,8 +1050,8 @@ fn token_resource_references(
     Ok(result)
 }
 
-pub(super) fn validate_token_resource_references(
-    conn: &Connection,
+pub(super) async fn validate_token_resource_references(
+    conn: &Session,
     scopes: &Value,
     supplied_catalog: Option<&ManagedResourceCatalog>,
 ) -> Result<(), ManagedStoreError> {
@@ -1020,7 +1061,7 @@ pub(super) fn validate_token_resource_references(
     let catalog = match supplied_catalog {
         Some(catalog) => catalog,
         None => {
-            stored_catalog = resource_catalog(conn)?;
+            stored_catalog = resource_catalog(conn).await?;
             &stored_catalog
         }
     };
@@ -1041,25 +1082,17 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    pub(super) fn store() -> (TempDir, ManagedStore) {
+    pub(super) async fn store() -> (TempDir, ManagedStore) {
         let temp = TempDir::new().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: temp.path().join("store.sqlite").display().to_string(),
-            auto_migrate: true,
-            require_registered_principal_for_invocation: false,
-        };
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         (temp, store)
     }
 
@@ -1119,7 +1152,7 @@ mod tests {
         }
     }
 
-    fn token_setup(store: &ManagedStore) -> BrokerTokenHasher {
+    async fn token_setup(store: &ManagedStore) -> BrokerTokenHasher {
         store
             .create_principal(
                 PrincipalWriteRequest {
@@ -1137,22 +1170,26 @@ mod tests {
                 },
                 &test_execution_contexts(),
             )
+            .await
             .unwrap();
         BrokerTokenHasher {
             key: Arc::new([7; 32]),
         }
     }
 
-    #[test]
-    fn catalog_mutation_validates_full_graph_and_rolls_back_atomically() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn catalog_mutation_validates_full_graph_and_rolls_back_atomically() {
+        let (_temp, store) = store().await;
         let first = store
             .create_resource(create("all", ResourceSelector::All), accept)
+            .await
             .unwrap();
         assert_eq!(first.revision.generation, 1);
-        let duplicate = store.create_resource(create("duplicate", ResourceSelector::All), accept);
+        let duplicate = store
+            .create_resource(create("duplicate", ResourceSelector::All), accept)
+            .await;
         assert!(duplicate.is_err());
-        assert_eq!(store.policy_revision().unwrap().generation, 1);
+        assert_eq!(store.policy_revision().await.unwrap().generation, 1);
         store
             .create_resource_group(
                 group("external", &["all"], &[]),
@@ -1167,18 +1204,32 @@ mod tests {
                     Err(input_invalid("candidate rejected"))
                 },
             )
+            .await
             .unwrap_err();
-        assert!(store.resource_groups().unwrap().is_empty());
-        assert_eq!(store.load_policy_snapshot().unwrap().revision.generation, 1);
+        assert!(store.resource_groups().await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .load_policy_snapshot()
+                .await
+                .unwrap()
+                .revision
+                .generation,
+            1
+        );
         let mut duplicate_disabled = create("disabled-all", ResourceSelector::All);
         duplicate_disabled.enabled = false;
         duplicate_disabled.allowed_execution_contexts = vec!["external".into()];
-        assert!(store.create_resource(duplicate_disabled, accept).is_err());
+        assert!(
+            store
+                .create_resource(duplicate_disabled, accept)
+                .await
+                .is_err()
+        );
     }
 
-    #[test]
-    fn browser_url_changes_are_versioned_private_in_audit_and_preserved_on_reopen() {
-        let (temp, store) = store();
+    #[tokio::test]
+    async fn browser_url_changes_are_versioned_private_in_audit_and_preserved_on_reopen() {
+        let (_temp, store) = store().await;
         let registry = agent_access_provider::ResourceTypeRegistry::new([
             &agent_access_confluence::CONFLUENCE_CONTENT_RESOURCE,
         ])
@@ -1208,7 +1259,10 @@ mod tests {
             .id()
             .clone();
         request.browser_url = Some(original.into());
-        let created = store.create_resource(request.clone(), &validate).unwrap();
+        let created = store
+            .create_resource(request.clone(), &validate)
+            .await
+            .unwrap();
         assert_eq!(
             created.record.definition.browser_url.as_deref(),
             Some(original)
@@ -1221,8 +1275,9 @@ mod tests {
         );
         store
             .create_resource_group(group("readers", &["runbooks"], &[]), &validate)
+            .await
             .unwrap();
-        let group_before = store.resource_group("readers").unwrap();
+        let group_before = store.resource_group("readers").await.unwrap();
         let patch = |version| PatchResourceRequest {
             id: "runbooks".into(),
             expected_version: version,
@@ -1237,14 +1292,14 @@ mod tests {
         };
         let mut renamed = patch(1);
         renamed.display_name = Some(Some("Runbooks".into()));
-        let renamed = store.patch_resource(renamed, &validate).unwrap();
+        let renamed = store.patch_resource(renamed, &validate).await.unwrap();
         assert_eq!(
             renamed.record.definition.browser_url.as_deref(),
             Some(original)
         );
         let mut relinked = patch(2);
         relinked.browser_url = Some(Some(updated.into()));
-        let relinked = store.patch_resource(relinked, &validate).unwrap();
+        let relinked = store.patch_resource(relinked, &validate).await.unwrap();
         assert_eq!(relinked.record.version, 3);
         assert_eq!(relinked.record.definition.selector, selector);
         assert_eq!(relinked.audit.changed_fields, ["browserUrl"]);
@@ -1252,18 +1307,18 @@ mod tests {
         assert!(!audit.contains(original));
         assert!(!audit.contains(updated));
         assert!(!audit.contains("Renamed+Runbooks"));
-        assert_eq!(store.resource_group("readers").unwrap(), group_before);
-        assert_eq!(store.resources().unwrap()[0], relinked.record);
+        assert_eq!(store.resource_group("readers").await.unwrap(), group_before);
+        assert_eq!(store.resources().await.unwrap()[0], relinked.record);
         assert_eq!(
-            store.load_policy_export().unwrap().catalog.resources[0],
+            store.load_policy_export().await.unwrap().catalog.resources[0],
             relinked.record.definition
         );
 
-        let before = store.load_policy_snapshot().unwrap();
+        let before = store.load_policy_snapshot().await.unwrap();
         let mut mismatch = patch(3);
         mismatch.browser_url = Some(Some(updated.replace("/123/", "/456/")));
         assert!(matches!(
-            store.patch_resource(mismatch, &validate),
+            store.patch_resource(mismatch, &validate).await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         let mut changed_target = patch(3);
@@ -1271,44 +1326,35 @@ mod tests {
             value: "https://example.atlassian.net/wiki/content/folder/456".into(),
         });
         assert!(matches!(
-            store.patch_resource(changed_target, &validate),
+            store.patch_resource(changed_target, &validate).await,
             Err(ManagedStoreError::InputInvalid(_))
         ));
         let mut stale = patch(2);
         stale.browser_url = Some(None);
         assert!(matches!(
-            store.patch_resource(stale, &validate),
+            store.patch_resource(stale, &validate).await,
             Err(ManagedStoreError::VersionConflict)
         ));
         request.id = Some("duplicate".into());
         request.browser_url = Some(updated.into());
         assert!(matches!(
-            store.create_resource(request, &validate),
+            store.create_resource(request, &validate).await,
             Err(ManagedStoreError::ResourceConflict(_))
         ));
-        assert_eq!(store.resource("runbooks").unwrap(), relinked.record);
+        assert_eq!(store.resource("runbooks").await.unwrap(), relinked.record);
         assert_eq!(
-            store.load_policy_snapshot().unwrap().revision,
+            store.load_policy_snapshot().await.unwrap().revision,
             before.revision
         );
 
-        drop(store);
-        let config = ManagedStoreConfig {
-            kind: "sqlite".into(),
-            path: temp.path().join("store.sqlite").display().to_string(),
-            auto_migrate: false,
-            require_registered_principal_for_invocation: false,
-        };
-        let reopened = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(reopened.resource("runbooks").unwrap(), relinked.record);
+        let reopened = store.for_reload();
+        assert_eq!(
+            reopened.resource("runbooks").await.unwrap(),
+            relinked.record
+        );
         let mut clear = patch(3);
         clear.browser_url = Some(None);
-        let cleared = reopened.patch_resource(clear, &validate).unwrap();
+        let cleared = reopened.patch_resource(clear, &validate).await.unwrap();
         assert_eq!(cleared.record.version, 4);
         assert!(cleared.record.definition.browser_url.is_none());
         assert_eq!(cleared.record.definition.selector, selector);
@@ -1321,11 +1367,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn disabled_exclusions_stay_referenced_and_used_by_explains_group_paths() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn disabled_exclusions_stay_referenced_and_used_by_explains_group_paths() {
+        let (_temp, store) = store().await;
         store
             .create_resource(create("all", ResourceSelector::All), accept)
+            .await
             .unwrap();
         store
             .create_resource(
@@ -1337,9 +1384,11 @@ mod tests {
                 ),
                 accept,
             )
+            .await
             .unwrap();
         store
             .create_resource_group(group("external", &["all"], &["private"]), accept)
+            .await
             .unwrap();
         let grant = ManagedPolicyGrantCreateRequest {
             grant_id: Some("grant".into()),
@@ -1357,7 +1406,7 @@ mod tests {
             description: None,
             created_by: "admin".into(),
         };
-        store.create_policy_grant(grant, accept).unwrap();
+        store.create_policy_grant(grant, accept).await.unwrap();
         store
             .patch_resource(
                 PatchResourceRequest {
@@ -1374,16 +1423,23 @@ mod tests {
                 },
                 accept,
             )
+            .await
             .unwrap();
-        let usages = store.resource_used_by("private").unwrap();
+        let usages = store.resource_used_by("private").await.unwrap();
         assert_eq!(usages.len(), 2);
         assert!(usages.iter().any(|reference| reference.kind == "grant"
             && reference.via_group_id.as_deref() == Some("external")
             && reference.effect.as_deref() == Some("exclude")));
-        assert!(store.delete_resource(delete("private", 2), accept).is_err());
+        assert!(
+            store
+                .delete_resource(delete("private", 2), accept)
+                .await
+                .is_err()
+        );
         assert!(
             store
                 .delete_resource_group(delete("external", 1), accept)
+                .await
                 .is_err()
         );
         store
@@ -1395,20 +1451,26 @@ mod tests {
                 },
                 accept,
             )
+            .await
             .unwrap();
         store
             .delete_resource_group(delete("external", 1), accept)
+            .await
             .unwrap();
-        store.delete_resource(delete("private", 2), accept).unwrap();
-        assert!(store.resource("private").is_err());
+        store
+            .delete_resource(delete("private", 2), accept)
+            .await
+            .unwrap();
+        assert!(store.resource("private").await.is_err());
     }
 
-    #[test]
-    fn live_token_references_block_delete_until_revoked_or_expired() {
-        let (_temp, store) = store();
-        let hasher = token_setup(&store);
+    #[tokio::test]
+    async fn live_token_references_block_delete_until_revoked_or_expired() {
+        let (_temp, store) = store().await;
+        let hasher = token_setup(&store).await;
         store
             .create_resource(create("all", ResourceSelector::All), accept)
+            .await
             .unwrap();
         let issued = store
             .issue_broker_token(
@@ -1418,16 +1480,24 @@ mod tests {
                     resource_group_ids: vec![],
                 }),
             )
+            .await
             .unwrap();
         store
             .pause_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
-        assert_eq!(store.resource_used_by("all").unwrap().len(), 1);
-        assert!(store.delete_resource(delete("all", 1), accept).is_err());
+        assert_eq!(store.resource_used_by("all").await.unwrap().len(), 1);
+        assert!(
+            store
+                .delete_resource(delete("all", 1), accept)
+                .await
+                .is_err()
+        );
         store
             .revoke_broker_token(&issued.record.token_id, "admin")
+            .await
             .unwrap();
-        assert!(store.resource_used_by("all").unwrap().is_empty());
+        assert!(store.resource_used_by("all").await.unwrap().is_empty());
         let expiring = store
             .issue_broker_token(
                 &hasher,
@@ -1436,20 +1506,25 @@ mod tests {
                     resource_group_ids: vec![],
                 }),
             )
+            .await
             .unwrap();
         store
-            .connection
-            .lock()
-            .unwrap()
+            .pg_client()
+            .await
             .execute(
-                "UPDATE broker_tokens SET expires_at='2000-01-01T00:00:00Z' WHERE token_id=?1",
-                [&expiring.record.token_id],
+                "UPDATE broker_tokens SET expires_at='2000-01-01T00:00:00Z' WHERE token_id=$1",
+                &[&expiring.record.token_id],
             )
+            .await
             .unwrap();
-        store.delete_resource(delete("all", 1), accept).unwrap();
+        store
+            .delete_resource(delete("all", 1), accept)
+            .await
+            .unwrap();
         assert!(
             store
                 .resume_broker_token(&expiring.record.token_id, "admin")
+                .await
                 .is_err()
         );
         assert!(
@@ -1461,16 +1536,18 @@ mod tests {
                         resource_group_ids: vec![]
                     })
                 )
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn token_empty_selection_is_preserved_and_toml_catalog_is_authoritative() {
-        let (_temp, store) = store();
-        let hasher = token_setup(&store);
+    #[tokio::test]
+    async fn token_empty_selection_is_preserved_and_toml_catalog_is_authoritative() {
+        let (_temp, store) = store().await;
+        let hasher = token_setup(&store).await;
         let issued = store
             .issue_broker_token(&hasher, token_request(ResourceSelection::default()))
+            .await
             .unwrap();
         assert_eq!(
             AgentInvokeTokenCaveats::parse_stored(&issued.record.scopes)
@@ -1498,57 +1575,59 @@ mod tests {
             resource_ids: vec!["configured".into()],
             resource_group_ids: vec![],
         });
-        assert!(store.issue_broker_token(&hasher, request.clone()).is_err());
+        assert!(
+            store
+                .issue_broker_token(&hasher, request.clone())
+                .await
+                .is_err()
+        );
         let configured = store
             .issue_broker_token_with_catalog(&hasher, request, Some(&catalog))
+            .await
             .unwrap();
         store
             .pause_broker_token(&configured.record.token_id, "admin")
+            .await
             .unwrap();
         assert!(
             store
                 .resume_broker_token(&configured.record.token_id, "admin")
+                .await
                 .is_err()
         );
         store
             .resume_broker_token_with_catalog(&configured.record.token_id, "admin", Some(&catalog))
+            .await
             .unwrap();
-        assert!(store.resources().unwrap().is_empty());
+        assert!(store.resources().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn token_issuance_and_catalog_deletion_cannot_leave_live_dangling_references() {
-        let (_temp, store) = store();
-        let hasher = token_setup(&store);
+    #[tokio::test]
+    async fn token_issuance_and_catalog_deletion_cannot_leave_live_dangling_references() {
+        let (_temp, store) = store().await;
+        let hasher = token_setup(&store).await;
         store
             .create_resource(create("all", ResourceSelector::All), accept)
+            .await
             .unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let issuer = ManagedStore::open(
-            &ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: store.path.display().to_string(),
-                auto_migrate: false,
-                require_registered_principal_for_invocation: false,
-            },
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Reload,
-        )
-        .unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let issuer = store.for_reload();
         let issuer_barrier = barrier.clone();
-        let worker = std::thread::spawn(move || {
-            issuer_barrier.wait();
-            issuer.issue_broker_token(
-                &hasher,
-                token_request(ResourceSelection {
-                    resource_ids: vec!["all".into()],
-                    resource_group_ids: vec![],
-                }),
-            )
+        let worker = tokio::spawn(async move {
+            issuer_barrier.wait().await;
+            issuer
+                .issue_broker_token(
+                    &hasher,
+                    token_request(ResourceSelection {
+                        resource_ids: vec!["all".into()],
+                        resource_group_ids: vec![],
+                    }),
+                )
+                .await
         });
-        barrier.wait();
-        let deleted = store.delete_resource(delete("all", 1), accept);
-        let issued = worker.join().unwrap();
+        barrier.wait().await;
+        let deleted = store.delete_resource(delete("all", 1), accept).await;
+        let issued = worker.await.unwrap();
         assert_ne!(
             deleted.is_ok(),
             issued.is_ok(),
@@ -1556,11 +1635,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn managed_resource_record_roundtrips_metadata_and_definition() {
-        let (_temp, store) = store();
+    #[tokio::test]
+    async fn managed_resource_record_roundtrips_metadata_and_definition() {
+        let (_temp, store) = store().await;
         let record = store
             .create_resource(create("all", ResourceSelector::All), accept)
+            .await
             .unwrap()
             .record;
         let json = serde_json::to_value(&record).unwrap();
@@ -1572,26 +1652,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resource_by_id_uses_the_resource_primary_key() {
-        let (_temp, store) = store();
-        let conn = store.connection.lock().unwrap();
-        let mut statement = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {RESOURCE_BY_ID_SQL}"))
-            .unwrap();
-        let details = statement
-            .query_map(["resource-id"], |row| row.get::<_, String>(3))
+    #[tokio::test]
+    async fn resource_by_id_uses_the_resource_primary_key() {
+        let (_temp, store) = store().await;
+        let conn = store.pg_client().await;
+        let details: Vec<String> = conn
+            .query(
+                &format!("EXPLAIN (COSTS OFF) {RESOURCE_BY_ID_SQL}"),
+                &[&"resource-id"],
+            )
+            .await
             .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
         assert!(
-            details
-                .iter()
-                .any(|detail| detail.starts_with("SEARCH resources ")),
+            details.iter().any(|line| line.contains("resources_pkey")),
             "{details:?}"
         );
         assert!(
-            details.iter().all(|detail| !detail.starts_with("SCAN ")),
+            details
+                .iter()
+                .all(|line| !line.contains("Seq Scan on resources")),
             "{details:?}"
         );
     }

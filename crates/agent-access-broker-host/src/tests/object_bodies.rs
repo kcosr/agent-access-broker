@@ -78,17 +78,17 @@ async fn every_converted_route_refuses_the_positional_array_form_of_its_body() {
         .managed_store()
         .unwrap()
         .clone();
-    let state = |store: &agent_access_core::ManagedStore| {
+    let state = async |store: &agent_access_core::ManagedStore| {
         json!({
-            "tokens": store.list_broker_tokens_for_principal("alice").unwrap().len(),
-            "rights": store.list_rights(None).unwrap().len(),
-            "bindings": store.list_external_group_bindings(None).unwrap().len(),
-            "credentials": store.list_credentials(None).unwrap().len(),
-            "grants": store.policy_grants().unwrap().len(),
-            "logins": store.list_login_methods("alice").unwrap(),
+            "tokens": store.list_broker_tokens_for_principal("alice").await.unwrap().len(),
+            "rights": store.list_rights(None).await.unwrap().len(),
+            "bindings": store.list_external_group_bindings(None).await.unwrap().len(),
+            "credentials": store.list_credentials(None).await.unwrap().len(),
+            "grants": store.policy_grants().await.unwrap().len(),
+            "logins": store.list_login_methods("alice").await.unwrap(),
         })
     };
-    let before = state(&store);
+    let before = state(&store).await;
     let uuid = "11111111-1111-4111-8111-111111111111";
     let alice = "/v1/admin/principals/alice";
     let token = json!([
@@ -375,7 +375,7 @@ async fn every_converted_route_refuses_the_positional_array_form_of_its_body() {
             }
         }
     }
-    assert_eq!(state(&store), before);
+    assert_eq!(state(&store).await, before);
 }
 
 /// An audit list cursor goes to the client and comes back: it is read from

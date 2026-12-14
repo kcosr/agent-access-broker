@@ -10,7 +10,7 @@ async fn fixture_http() -> Fixture {
     // changed read schema without spuriously quarantining the unchanged write.
     let store = fixture.runtime.managed_store().unwrap();
     for service in ["one", "two"] {
-        let catalog = store.imported_catalog().unwrap();
+        let catalog = store.imported_catalog().await.unwrap();
         let record = catalog.service(service).unwrap();
         let actions = record
             .actions
@@ -38,6 +38,7 @@ async fn fixture_http() -> Fixture {
                 },
                 |_| Ok(()),
             )
+            .await
             .unwrap();
     }
     let mut config = fixture.runtime.config().clone();
@@ -133,7 +134,7 @@ async fn read(fixture: &Fixture, principal: &str, service: &str, session: &str, 
     )
     .await
 }
-fn admin_token(fixture: &Fixture) -> String {
+async fn admin_token(fixture: &Fixture) -> String {
     fixture
         .runtime
         .managed_store()
@@ -150,6 +151,7 @@ fn admin_token(fixture: &Fixture) -> String {
                 created_by: "admin".into(),
             },
         )
+        .await
         .unwrap()
         .token
 }
@@ -394,7 +396,7 @@ async fn scoped_imports_advertise_wrapper_schemas_only_when_selected_with_identi
 #[tokio::test]
 async fn scoped_imports_refresh_quarantine_same_id_review_and_replacement_recheck_grants() {
     let fixture = fixture_http().await;
-    let admin = admin_token(&fixture);
+    let admin = admin_token(&fixture).await;
     let alice = initialize(&fixture, "alice", "one").await;
     let bob = initialize(&fixture, "bob", "one").await;
     assert_eq!(
@@ -530,7 +532,7 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
         .clone();
     let stored_revision = fixture.runtime.import_catalog_revision();
     let store = fixture.runtime.managed_store().unwrap();
-    let grants = serde_json::to_value(store.policy_grants().unwrap()).unwrap();
+    let grants = serde_json::to_value(store.policy_grants().await.unwrap()).unwrap();
 
     for gate in ["endpoint", "kind", "service", "imports"] {
         let mut config = base_config.clone();
@@ -595,7 +597,7 @@ async fn scoped_imports_operator_reload_blocks_existing_sessions_and_preserves_g
             "{gate} must fail before contacting upstream"
         );
         assert_eq!(
-            serde_json::to_value(store.policy_grants().unwrap()).unwrap(),
+            serde_json::to_value(store.policy_grants().await.unwrap()).unwrap(),
             grants
         );
         let current = state.current();

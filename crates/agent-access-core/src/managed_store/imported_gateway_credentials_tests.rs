@@ -1,5 +1,5 @@
-#[test]
-fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap() {
+#[tokio::test]
+async fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap() {
     use agent_access_provider::test_support::{basic_credential, credential_with_profile};
 
     for delivery in [
@@ -9,7 +9,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
             name: "X-Api-Key".into(),
         },
     ] {
-        let (_temp, config, store, ring) = fixture();
+        let (_temp, config, store, ring) = fixture().await;
         let mut definition = gateway_definition();
         definition.adapter_kind = "openapi_gateway".into();
         definition.endpoint = "https://api.example/api".into();
@@ -29,6 +29,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                 "admin",
                 accept,
             )
+            .await
             .unwrap()
             .catalog;
         let mut service_write = slot(&catalog, "synthetic-service-token");
@@ -55,6 +56,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
             };
         let catalog = store
             .write_imported_secret_for_test(service_write, &ring, |catalog, _| accept(catalog))
+            .await
             .unwrap()
             .catalog;
         let personal = store
@@ -72,6 +74,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                 },
                 CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
         let new_only = CredentialKeyRing {
             active_key: "new".into(),
@@ -87,16 +90,20 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
             change.status = status;
             retained = store
                 .update_imported_service(change, accept)
+                .await
                 .unwrap()
                 .catalog;
-            assert_eq!(store.active_credential_key_ids().unwrap(), vec!["old"]);
-            assert_eq!(store.active_credential_count().unwrap(), 1);
-            assert!(store.active_credentials_need_key_ring().unwrap());
+            assert_eq!(
+                store.active_credential_key_ids().await.unwrap(),
+                vec!["old"]
+            );
+            assert_eq!(store.active_credential_count().await.unwrap(), 1);
+            assert!(store.active_credentials_need_key_ring().await.unwrap());
             assert!(matches!(
-                store.check_ready(Some(&new_only)),
+                store.check_ready(Some(&new_only)).await,
                 Err(ManagedStoreError::EncryptionKeyMissing(key)) if key == "old"
             ));
-            store.check_ready(Some(&ring)).unwrap();
+            store.check_ready(Some(&ring)).await.unwrap();
         }
         assert!(
             store
@@ -106,30 +113,33 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                     "admin",
                     accept,
                 )
+                .await
                 .is_err()
         );
-        assert_eq!(store.imported_catalog().unwrap(), retained);
+        assert_eq!(store.imported_catalog().await.unwrap(), retained);
         drop(store);
-        let store = ManagedStore::open(
-            &config,
-            &test_execution_contexts(),
-            ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
-        assert_eq!(store.imported_catalog().unwrap(), retained);
-        assert!(store.check_ready(None).is_err());
+        let store = config.store();
+        assert_eq!(store.imported_catalog().await.unwrap(), retained);
+        assert!(config.store().check_ready(None).await.is_err());
         let summary = store
             .rewrap_credentials(&ring, "old", "new", "admin")
+            .await
             .unwrap();
         assert_eq!(summary.rewrapped, 2);
         assert_eq!(summary.conflicts, 0);
-        assert_eq!(store.active_credential_key_ids().unwrap(), vec!["new"]);
-        store.check_ready(Some(&new_only)).unwrap();
+        assert_eq!(
+            store.active_credential_key_ids().await.unwrap(),
+            vec!["new"]
+        );
+        store.check_ready(Some(&new_only)).await.unwrap();
         // Rewrap changes encryption only: both material identities, catalog
         // versions and the retained route generation/hash remain unchanged.
-        assert_eq!(store.imported_catalog().unwrap(), retained);
+        assert_eq!(store.imported_catalog().await.unwrap(), retained);
         assert_eq!(
-            store.credential_by_id(&personal.credential_id).unwrap(),
+            store
+                .credential_by_id(&personal.credential_id)
+                .await
+                .unwrap(),
             personal
         );
         assert_eq!(
@@ -141,6 +151,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                     &new_only,
                     &requirement,
                 )
+                .await
                 .unwrap(),
             service_expected
         );
@@ -154,6 +165,7 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                     &[profile.into()],
                     Some(&requirement),
                 )
+                .await
                 .unwrap(),
             credential_with_profile(personal_expected, profile)
         );
@@ -168,8 +180,12 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                 },
                 accept,
             )
+            .await
             .unwrap();
-        assert_eq!(store.active_credential_key_ids().unwrap(), vec!["new"]);
+        assert_eq!(
+            store.active_credential_key_ids().await.unwrap(),
+            vec!["new"]
+        );
         store
             .delete_retained_user_credential(
                 &personal.credential_id,
@@ -177,11 +193,12 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                 &BTreeSet::new(),
                 CredentialManagementPurpose::Administrative,
             )
+            .await
             .unwrap();
-        assert!(store.active_credential_key_ids().unwrap().is_empty());
-        assert!(!store.active_credentials_need_key_ring().unwrap());
-        store.check_ready(None).unwrap();
-        let after_delete = store.imported_catalog().unwrap();
+        assert!(store.active_credential_key_ids().await.unwrap().is_empty());
+        assert!(!store.active_credentials_need_key_ring().await.unwrap());
+        config.store().check_ready(None).await.unwrap();
+        let after_delete = store.imported_catalog().await.unwrap();
         definition.endpoint = "https://replacement.example/api".into();
         assert!(matches!(
             store.create_imported_service_with_routes(
@@ -189,13 +206,15 @@ fn gateway_static_service_and_personal_credentials_survive_retirement_and_rewrap
                 Some(gateway_route_candidate("/replacement")),
                 "admin",
                 accept,
-            ),
+            ).await,
             Err(ManagedStoreError::InputInvalid(message))
                 if message == "imported service identity already exists and cannot be recycled"
         ));
-        assert_eq!(store.imported_catalog().unwrap(), after_delete);
+        assert_eq!(store.imported_catalog().await.unwrap(), after_delete);
         assert_eq!(
-            count_table(&store.connection.lock().unwrap(), "principals").unwrap(),
+            count_table(&store.test_writer().await, "principals")
+                .await
+                .unwrap(),
             1
         );
     }

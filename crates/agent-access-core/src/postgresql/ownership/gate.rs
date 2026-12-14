@@ -10,9 +10,7 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Confirmation, LocalDeployment, OwnershipError, Result, TermId, Transaction, approval, check,
-};
+use super::{Confirmation, LocalDeployment, OwnershipError, Result, TermId, Transaction};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -22,6 +20,8 @@ pub(super) enum Phase {
     Reconfirming,
     Suspended,
     Draining,
+    UnconfirmedDrain,
+    Discarding,
     Retired,
 }
 
@@ -43,7 +43,7 @@ impl Gate {
             .checked_add(1)
             .expect("admission counter overflow");
         self.phase = phase;
-        if matches!(phase, Phase::Suspended | Phase::Retired) {
+        if matches!(phase, Phase::Suspended | Phase::Discarding | Phase::Retired) {
             self.transfers.cancel();
         }
     }
@@ -98,7 +98,16 @@ impl Term {
         if Instant::now() >= gate.deadline
             && !matches!(gate.phase, Phase::Suspended | Phase::Retired)
         {
-            gate.close(Phase::Suspended);
+            // A drain or a partially published target is final for this
+            // runtime. Same-term recovery must never revive the old snapshot.
+            let next = match gate.phase {
+                Phase::Reloading
+                | Phase::Draining
+                | Phase::UnconfirmedDrain
+                | Phase::Discarding => Phase::Retired,
+                _ => Phase::Suspended,
+            };
+            gate.close(next);
             self.changed.notify_one();
         }
         gate
@@ -129,6 +138,18 @@ impl Term {
     pub fn withdraw(&self) {
         self.drain();
         self.changed.notify_one();
+    }
+
+    /// The published policy or catalog can no longer be reconciled with a
+    /// possible database commit. Invalidate every capability, including any
+    /// outstanding dispatch or commit. Even a confirmed renewal cannot make
+    /// this runtime safe again. Only a fresh activation may serve.
+    pub fn poison(&self) {
+        let mut gate = self.gate();
+        if !matches!(gate.phase, Phase::Retired | Phase::Discarding) {
+            gate.close(Phase::Discarding);
+            self.changed.notify_one();
+        }
     }
 
     /// An existing request inherits the capability captured at admission.
@@ -166,6 +187,12 @@ impl Term {
         self.register(true)
     }
 
+    pub(super) fn after_reload(self: &Arc<Self>, generation: u64) -> Option<Permit> {
+        self.register(false)
+            .ok()
+            .filter(|permit| permit.generation() == generation)
+    }
+
     pub(super) fn begin_reload(self: &Arc<Self>, target: Arc<LocalDeployment>) -> Result<Permit> {
         let caller = self.admit()?;
         let mut gate = self.gate();
@@ -190,9 +217,10 @@ impl Term {
         if gate.phase != Phase::Reloading || gate.admission != permit.generation() {
             return Err(OwnershipError::Closed);
         }
-        gate.local = gate.staged.clone().ok_or(OwnershipError::Invalid)?;
-        gate.transfers.cancel();
-        gate.transfers = CancellationToken::new();
+        let target = gate.staged.clone().ok_or(OwnershipError::Invalid)?;
+        // Existing transfers retain their original term and access checks.
+        // A settings revision alone is not an ownership displacement.
+        gate.local = target;
         Ok(())
     }
 
@@ -203,7 +231,9 @@ impl Term {
         if gate.phase != Phase::Reloading || gate.admission != generation {
             return false;
         }
-        gate.staged = None;
+        if resume {
+            gate.staged = None;
+        }
         let resume = resume && !self.stop.is_cancelled();
         gate.phase = if resume {
             Phase::Serving
@@ -212,6 +242,20 @@ impl Term {
         };
         self.changed.notify_one();
         resume
+    }
+
+    /// An interrupted change might already be durable. Keep its exact
+    /// identity until a fresh, ordered read can settle it after retirement.
+    pub fn interrupted_reload(&self) -> Option<Arc<LocalDeployment>> {
+        let gate = self.gate();
+        if matches!(
+            gate.phase,
+            Phase::Draining | Phase::UnconfirmedDrain | Phase::Discarding | Phase::Retired
+        ) {
+            gate.staged.clone()
+        } else {
+            None
+        }
     }
 
     pub(super) fn eligible(&self, approved: &super::DeploymentApproval, pending: bool) -> bool {
@@ -247,21 +291,14 @@ impl Term {
         }
     }
 
-    pub(crate) async fn check(self: &Arc<Self>, tx: &Transaction) -> Result<()> {
-        self.admit()?.check(tx).await
-    }
-
     /// Indicates a known failure of authority, e.g. an unavailable control
     /// connection. A normal business rejection does not close admissions.
     pub fn reconfirm(&self) {
         let mut gate = self.gate();
-        if gate.phase == Phase::Reloading {
-            gate.close(Phase::Draining);
+        if matches!(gate.phase, Phase::Reloading | Phase::Draining) {
+            gate.close(Phase::UnconfirmedDrain);
             self.changed.notify_one();
-        } else if matches!(
-            gate.phase,
-            Phase::Activating | Phase::Serving | Phase::Draining
-        ) {
+        } else if matches!(gate.phase, Phase::Activating | Phase::Serving) {
             gate.close(Phase::Reconfirming);
             self.changed.notify_one();
         }
@@ -275,6 +312,10 @@ impl Term {
         self.gate().confirmed
     }
 
+    pub(super) fn cutoff(&self) -> Instant {
+        self.gate().deadline
+    }
+
     pub(super) async fn changed(&self) {
         self.changed.notified().await;
     }
@@ -285,7 +326,10 @@ impl Term {
         let mut gate = self.gate();
         if self.id != renewal.id
             || gate.admission != admission
-            || gate.phase == Phase::Retired
+            || matches!(
+                gate.phase,
+                Phase::UnconfirmedDrain | Phase::Discarding | Phase::Retired
+            )
             || renewal.deadline() <= Instant::now()
         {
             return Err(OwnershipError::Closed);
@@ -305,11 +349,21 @@ impl Term {
     /// Existing request scopes may finish their own managed transactions.
     pub(super) fn drain(&self) {
         let mut gate = self.gate();
-        if matches!(
-            gate.phase,
-            Phase::Activating | Phase::Serving | Phase::Reloading
-        ) {
-            gate.phase = Phase::Draining;
+        gate.phase = match gate.phase {
+            Phase::Activating | Phase::Serving | Phase::Reloading => Phase::Draining,
+            // Keep the grace deadline for already-started transfers even
+            // when a stop races an interrupted renewal. No early release.
+            Phase::Suspended | Phase::Reconfirming => Phase::UnconfirmedDrain,
+            phase => phase,
+        };
+    }
+
+    /// Give network transfers a finite grace period within the overall
+    /// shutdown budget. Cancellation does not release any registrations.
+    pub(super) fn interrupt_draining_transfers(&self) {
+        let gate = self.gate();
+        if matches!(gate.phase, Phase::Draining | Phase::UnconfirmedDrain) {
+            gate.transfers.cancel();
         }
     }
 
@@ -379,6 +433,12 @@ impl Permit {
         CURRENT.scope(self.clone(), future)
     }
 
+    /// Keep the captured identity while polling or dropping a body after
+    /// its handler future has finished. This grants no new admission.
+    pub fn sync_scope<T>(&self, work: impl FnOnce() -> T) -> T {
+        CURRENT.sync_scope(self.clone(), work)
+    }
+
     pub fn term(&self) -> &Arc<Term> {
         &self.0.term
     }
@@ -399,27 +459,40 @@ impl Permit {
     }
 
     pub(crate) async fn check(&self, tx: &Transaction) -> Result<()> {
+        self.checked_approval(tx, self.0.startup).await.map(drop)
+    }
+
+    pub(super) async fn checked_approval(
+        &self,
+        tx: &Transaction,
+        allow_pending: bool,
+    ) -> Result<super::DeploymentApproval> {
+        use crate::postgresql::driver::Class;
+
         if !self.can_commit() {
             return Err(OwnershipError::Closed);
         }
         let term = self.term();
-        let result = async {
-            approval(tx, &term.local(), self.0.startup).await?;
-            check(tx, term.id()).await
-        }
-        .await;
-        if matches!(
-            result,
-            Err(OwnershipError::Replaced | OwnershipError::Ineligible)
-        ) && self.can_commit()
-        {
-            // A read snapshot is not a final expiry decision. Order it
-            // against the in-flight renewal before retiring this term.
+        let id = term.id();
+        let row = tx.authority_snapshot(id.holder_id, id.generation).await?;
+        let result = self.snapshot_approval(row, allow_pending && self.0.startup);
+        let ordered = matches!(
+            tx.class(),
+            Class::Control | Class::Exclusive | Class::Offline
+        );
+        let replaced = matches!(result, Err(OwnershipError::Replaced));
+        let incompatible = matches!(result, Err(OwnershipError::Ineligible));
+        if ordered && (replaced || (incompatible && self.can_commit())) {
+            // Expiry under this guard orders against renewals. Rollback
+            // cannot revive the term, even after an admission change.
+            term.retire();
+        } else if (replaced || incompatible) && self.can_commit() {
+            // An unlocked read may predate a renewal or approval change.
             term.reconfirm();
         }
-        result?;
+        let approved = result?;
         self.can_commit()
-            .then_some(())
+            .then_some(approved)
             .ok_or(OwnershipError::Closed)
     }
 
@@ -458,6 +531,18 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// Last synchronous check immediately before the initial effect, after
+    /// the final asynchronous permission check. Never reuse this for retries.
+    pub fn can_dispatch(&self) -> bool {
+        Permit(self.registration.clone()).can_dispatch() && !self.interrupted.is_cancelled()
+    }
+
+    /// A response may inherit a provider transfer only from this exact
+    /// admitted request, even when another request has the same term.
+    pub fn belongs_to(&self, permit: &Permit) -> bool {
+        Arc::ptr_eq(&self.registration, &permit.0)
+    }
+
     pub fn can_continue(&self) -> bool {
         let gate = self.registration.term.gate();
         !matches!(gate.phase, Phase::Suspended | Phase::Retired) && !self.interrupted.is_cancelled()

@@ -5,7 +5,7 @@ use crate::AccessKeyResolution;
 impl BrokerRuntime {
     /// Resolve a human identity-token fingerprint using only this generation's
     /// managed identity authority. No Broker-token signing key is required.
-    pub fn resolve_identity_token_fingerprint(
+    pub async fn resolve_identity_token_fingerprint(
         &self,
         fingerprint: &str,
     ) -> Result<crate::IdentityTokenResolution, ManagedStoreError> {
@@ -14,46 +14,52 @@ impl BrokerRuntime {
                 "identity-token resolution requires managed_store".into(),
             )
         })?;
-        store.resolve_identity_token_fingerprint(fingerprint)
+        store.resolve_identity_token_fingerprint(fingerprint).await
     }
 
     /// Whose access key `raw_token` is under this generation's access key types
     /// and username settings. See `ManagedStore::resolve_access_key`.
-    pub fn resolve_access_key(
+    pub async fn resolve_access_key(
         &self,
         raw_token: &str,
     ) -> Result<AccessKeyResolution, ManagedStoreError> {
         let (store, hasher) = self.access_key_authority()?;
-        store.resolve_access_key(
-            hasher,
-            &self.access_key_types,
-            &|id| self.applications.registration(id),
-            raw_token,
-        )
+        store
+            .resolve_access_key(
+                hasher,
+                &self.access_key_types,
+                &|id| self.applications.registration(id),
+                raw_token,
+            )
+            .await
     }
 
     /// Resolve the presented bearer and read its ordering stamp from one authority view.
     /// The host authenticates and selects this runtime under its publication guard.
-    pub fn resolve_access_key_ordered(
+    pub async fn resolve_access_key_ordered(
         &self,
         raw_token: &str,
     ) -> Result<(crate::ResolutionStamp, AccessKeyResolution), ManagedStoreError> {
         let (store, hasher) = self.access_key_authority()?;
-        store.resolve_access_key_ordered(
-            hasher,
-            &self.access_key_types,
-            &|id| self.applications.registration(id),
-            raw_token,
-        )
+        store
+            .resolve_access_key_ordered(
+                hasher,
+                &self.access_key_types,
+                &|id| self.applications.registration(id),
+                raw_token,
+            )
+            .await
     }
 
     /// Reserve a consistent export cut. The host may release its caller-security
-    /// publication guard before scanning this cut on a blocking worker.
-    pub fn begin_access_key_resolution_snapshot(
+    /// publication guard before scanning this cut.
+    pub async fn begin_access_key_resolution_snapshot(
         &self,
     ) -> Result<crate::AccessKeySnapshotCut, ManagedStoreError> {
         let (store, _) = self.access_key_authority()?;
-        store.begin_access_key_resolution_snapshot(&self.access_key_types)
+        store
+            .begin_access_key_resolution_snapshot(&self.access_key_types)
+            .await
     }
 
     fn access_key_authority(
@@ -123,30 +129,25 @@ impl BrokerRuntime {
 mod tests {
     use super::*;
 
+    // All four futures can be spawned by the host request executor.
+    const _: fn(&BrokerRuntime) = |runtime| {
+        fn assert_send(_: impl Send) {}
+        assert_send(runtime.resolve_identity_token_fingerprint("sample"));
+        assert_send(runtime.resolve_access_key("sample"));
+        assert_send(runtime.resolve_access_key_ordered("sample"));
+        assert_send(runtime.begin_access_key_resolution_snapshot());
+    };
+
     /// The broker-token identity source claims every `aab_` token, looks it
     /// up in the Broker token table only, and so refuses an access key as
     /// an unknown Broker token. The static source refuses the access-key
     /// namespace even when its token map contains the supplied value.
-    #[test]
-    fn identity_sources_refuse_a_live_access_key() {
-        let temp = tempfile::TempDir::new().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+    #[tokio::test]
+    async fn identity_sources_refuse_a_live_access_key() {
         let registry = crate::ConfiguredExecutionContexts::from_config(None).unwrap();
-        let store = ManagedStore::open(
-            &crate::ManagedStoreConfig {
-                kind: "sqlite".into(),
-                path: temp.path().join("store.sqlite").display().to_string(),
-                auto_migrate: true,
-                require_registered_principal_for_invocation: false,
-            },
-            &registry,
-            crate::ManagedStoreOpenMode::Startup,
-        )
-        .unwrap();
+        let store = crate::postgresql::test_support::ManagedFixture::new()
+            .await
+            .store();
         store
             .create_principal(
                 crate::PrincipalWriteRequest {
@@ -162,6 +163,7 @@ mod tests {
                 },
                 &registry,
             )
+            .await
             .unwrap();
         let hasher = crate::test_token_hasher();
         let access_key_types = crate::AccessKeyTypes::for_test([crate::AccessKeyType {
@@ -172,12 +174,14 @@ mod tests {
             default_lifetime: "1h".into(),
             self_service: false,
         }]);
-        store.set_principal_access_key_types_for_test(
-            "robot",
-            &["inference"],
-            &[],
-            &access_key_types,
-        );
+        store
+            .set_principal_access_key_types_for_test(
+                "robot",
+                &["inference"],
+                &[],
+                &access_key_types,
+            )
+            .await;
         let issued = store
             .mint_administrator_access_key(
                 &hasher,
@@ -190,11 +194,13 @@ mod tests {
                     created_by: "admin".into(),
                 },
             )
+            .await
             .unwrap()
             .unwrap();
         assert!(
             store
                 .resolve_access_key(&hasher, &access_key_types, &|_| None, &issued.key)
+                .await
                 .unwrap()
                 .is_active()
         );
@@ -205,7 +211,7 @@ mod tests {
             execution_context: None,
         };
         assert!(matches!(
-            broker_tokens.resolve(&issued.key),
+            broker_tokens.resolve(&issued.key).await,
             Err(IdentityFailure::BrokerTokenNotFound)
         ));
         let static_principals = StaticPrincipalsSource {
@@ -227,15 +233,15 @@ mod tests {
             store: Some(store),
         };
         assert!(matches!(
-            static_principals.resolve("static-principal-token"),
+            static_principals.resolve("static-principal-token").await,
             Ok(SourceResolution::Resolved(identity)) if identity.principal == "robot"
         ));
         assert!(matches!(
-            static_principals.resolve(&issued.key),
+            static_principals.resolve(&issued.key).await,
             Ok(SourceResolution::NoMatch)
         ));
         assert!(matches!(
-            static_principals.resolve("aab_ak_malformed"),
+            static_principals.resolve("aab_ak_malformed").await,
             Ok(SourceResolution::NoMatch)
         ));
     }

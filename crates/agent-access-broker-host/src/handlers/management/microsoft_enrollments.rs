@@ -69,8 +69,8 @@ pub(crate) async fn inspect(
         return *response;
     }
     let target = Some(json!({"principal": principal, "provider": "microsoft"}));
-    match management_store_call(&context, move |store| {
-        store.microsoft_enrollment(&principal)
+    match management_store_call(&context, move |store| async move {
+        store.microsoft_enrollment(&principal).await
     })
     .await
     {
@@ -242,12 +242,14 @@ async fn write_admitted(
         operation,
         target,
         cancelled,
-        move |runtime| perform_mutation(runtime, principal, actor, mutation, cancelled),
+        move |runtime| async move {
+            perform_mutation(runtime, principal, actor, mutation, cancelled).await
+        },
     )
     .await
 }
 
-fn perform_mutation(
+async fn perform_mutation(
     runtime: agent_access_core::BrokerRuntime,
     principal: String,
     actor: String,
@@ -267,42 +269,49 @@ fn perform_mutation(
         }
         Some(
             store
-                .oidc_provider_state()?
+                .oidc_provider_state()
+                .await?
                 .ok_or(ManagedStoreError::OidcProviderUnavailable)?
                 .config_generation,
         )
     };
     match mutation {
         Mutation::Create(body) => {
-            store.create_microsoft_enrollment(MicrosoftEnrollmentCreateRequest {
-                principal_id: principal,
-                email: body.email,
-                provider_generation: provider_generation.expect("create provider generation"),
-                actor,
-            })
+            store
+                .create_microsoft_enrollment(MicrosoftEnrollmentCreateRequest {
+                    principal_id: principal,
+                    email: body.email,
+                    provider_generation: provider_generation.expect("create provider generation"),
+                    actor,
+                })
+                .await
         }
         Mutation::Update(body) => {
-            store.update_microsoft_enrollment(MicrosoftEnrollmentUpdateRequest {
-                principal_id: principal,
-                enrollment_id: body.enrollment_id,
-                expected_revision: body.expected_revision,
-                email: body.email,
-                provider_generation: provider_generation.expect("update provider generation"),
-                actor,
-            })
+            store
+                .update_microsoft_enrollment(MicrosoftEnrollmentUpdateRequest {
+                    principal_id: principal,
+                    enrollment_id: body.enrollment_id,
+                    expected_revision: body.expected_revision,
+                    email: body.email,
+                    provider_generation: provider_generation.expect("update provider generation"),
+                    actor,
+                })
+                .await
         }
         Mutation::Cancel(body) => {
-            store.cancel_microsoft_enrollment(MicrosoftEnrollmentCancelRequest {
-                principal_id: principal,
-                enrollment_id: body.enrollment_id,
-                expected_revision: body.expected_revision,
-                actor,
-            })
+            store
+                .cancel_microsoft_enrollment(MicrosoftEnrollmentCancelRequest {
+                    principal_id: principal,
+                    enrollment_id: body.enrollment_id,
+                    expected_revision: body.expected_revision,
+                    actor,
+                })
+                .await
         }
     }
 }
 
-pub(crate) async fn committed_mutation<F>(
+pub(crate) async fn committed_mutation<F, Fut>(
     state: AppState,
     context: ManagementContext,
     operation: &'static str,
@@ -311,18 +320,15 @@ pub(crate) async fn committed_mutation<F>(
     mutate: F,
 ) -> Response
 where
-    F: FnOnce(
-            agent_access_core::BrokerRuntime,
-        ) -> Result<MicrosoftEnrollmentRecord, ManagedStoreError>
-        + Send
-        + 'static,
+    F: FnOnce(agent_access_core::BrokerRuntime) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<MicrosoftEnrollmentRecord, ManagedStoreError>> + Send + 'static,
 {
     let context = Arc::new(context);
     let owner_context = context.clone();
     let owner_target = target.clone();
     // Keep the write and its transaction-captured completion audit alive after
     // disconnect; serialize the database commit with configuration publication.
-    let owner = tokio::spawn(
+    let owner = crate::state::spawn_with_permit(
         async move {
             let context = owner_context;
             let result = state

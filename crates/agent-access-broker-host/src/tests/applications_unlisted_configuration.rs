@@ -116,10 +116,11 @@ async fn credential_prefixes_are_never_unlisted_or_recorded() {
                 .all(|marker| !records.contains(marker.as_str()))
         );
         let count: i64 = store_connection(&apps)
-            .query_row("SELECT COUNT(*) FROM application_grants", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+            .await
+            .query_one("SELECT COUNT(*) FROM application_grants", &[])
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(count, 0);
     }
 }
@@ -149,10 +150,6 @@ async fn unlisted_table_validation_checks_startup_and_candidate_reload() {
 
         let mut candidate = apps.config.clone();
         candidate.limits = test_limits();
-        candidate.managed_store.as_mut().unwrap().path =
-            temp_path("invalid-unlisted-startup-store")
-                .display()
-                .to_string();
         candidate.audit = None;
         let document = table_document(&candidate, Some(&table));
         let startup = TestBroker::try_start_with(
@@ -240,10 +237,14 @@ async fn confidential_registration_named_unlisted_keeps_its_registration() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{issued}");
-    let grant = issued_grant(&apps, &issued);
+    let grant = issued_grant(&apps, &issued).await;
     assert!(!grant.rotates);
     assert!(grant.client_id.is_none());
-    assert!(application_grant_ids(&apps, UNLISTED_APPLICATION_ID).is_empty());
+    assert!(
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -287,15 +288,19 @@ async fn unlisted_off_keeps_grants_and_last_use_through_purge_until_a_new_ttl_ap
                 apps.invoke(credential(minted)).await,
                 StatusCode::UNAUTHORIZED
             );
-            age_grant(&apps, &issued_grant(&apps, minted).id);
+            age_grant(&apps, &issued_grant(&apps, minted).await.id).await;
         }
-        let preserved = issued_grant(&apps, &restored);
-        let expired_on_restore = issued_grant(&apps, &lapses);
-        let control_grant = issued_grant(&apps, &control);
-        age_grant(&apps, &control_grant.id);
-        expire_broker_token(&apps, &control, 1);
+        let preserved = issued_grant(&apps, &restored).await;
+        let expired_on_restore = issued_grant(&apps, &lapses).await;
+        let control_grant = issued_grant(&apps, &control).await;
+        age_grant(&apps, &control_grant.id).await;
+        expire_broker_token(&apps, &control, 1).await;
         sign_in(&apps, EDITOR, None).await;
-        assert!(!application_grant_ids(&apps, EDITOR).contains(&control_grant.id));
+        assert!(
+            !application_grant_ids(&apps, EDITOR)
+                .await
+                .contains(&control_grant.id)
+        );
 
         for entries in [personal_access(&apps).await, apps.admin_access().await] {
             let access = shared_access(&entries);
@@ -306,8 +311,8 @@ async fn unlisted_off_keeps_grants_and_last_use_through_purge_until_a_new_ttl_ap
             assert_listed_grant(access, &preserved, false, 0);
             assert_listed_grant(access, &expired_on_restore, false, 0);
         }
-        assert_eq!(issued_grant(&apps, &restored), preserved);
-        assert_eq!(issued_grant(&apps, &lapses), expired_on_restore);
+        assert_eq!(issued_grant(&apps, &restored).await, preserved);
+        assert_eq!(issued_grant(&apps, &lapses).await, expired_on_restore);
         assert_eq!(
             application_audit(&apps, "applications.tokens.reconciled"),
             vec![json!({
@@ -319,18 +324,18 @@ async fn unlisted_off_keeps_grants_and_last_use_through_purge_until_a_new_ttl_ap
         long.unlisted_applications.refresh_idle_ttl = Some("7d".into());
         apps.fixture._broker.reload_config(&long).await;
         let working = renew(&apps, TYPED, refresh_token(&restored)).await;
-        assert_eq!(issued_grant(&apps, &working).id, preserved.id);
+        assert_eq!(issued_grant(&apps, &working).await.id, preserved.id);
         assert_eq!(apps.invoke(credential(&working)).await, StatusCode::OK);
         assert_eq!(
             apps.invoke(credential(&restored)).await,
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(issued_grant(&apps, &lapses), expired_on_restore);
+        assert_eq!(issued_grant(&apps, &lapses).await, expired_on_restore);
 
         let outcome = reload_document(&apps, &table_document(&short, table)).await;
         assert!(outcome.is_success(), "{outcome:?}");
         sign_in(&apps, EDITOR, None).await;
-        assert_eq!(issued_grant(&apps, &lapses), expired_on_restore);
+        assert_eq!(issued_grant(&apps, &lapses).await, expired_on_restore);
         apps.fixture._broker.reload_config(&short).await;
         assert_eq!(
             refresh(&apps, OTHER_TYPED, refresh_token(&lapses), &[]).await,
@@ -345,11 +350,15 @@ async fn unlisted_off_keeps_grants_and_last_use_through_purge_until_a_new_ttl_ap
                 .any(|grant| grant["grantId"] == expired_on_restore.id)
         );
         assert!(
-            application_grant_ids(&apps, UNLISTED_APPLICATION_ID).contains(&expired_on_restore.id)
+            application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+                .await
+                .contains(&expired_on_restore.id)
         );
         sign_in(&apps, EDITOR, None).await;
         assert!(
-            !application_grant_ids(&apps, UNLISTED_APPLICATION_ID).contains(&expired_on_restore.id)
+            !application_grant_ids(&apps, UNLISTED_APPLICATION_ID)
+                .await
+                .contains(&expired_on_restore.id)
         );
     }
 }
@@ -378,7 +387,7 @@ async fn claiming_an_unlisted_client_id_strands_only_its_own_approvals_and_grant
         let code = approve(&apps, id, PORT_RETURN, &[]).await;
         claimed.push((id, still_installed, minted, pending, code));
     }
-    let grants = application_grant_ids(&apps, UNLISTED_APPLICATION_ID);
+    let grants = application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await;
     let mut config = apps.config.clone();
     let confidential = config.applications.remove(APP).unwrap();
     config
@@ -412,14 +421,14 @@ async fn claiming_an_unlisted_client_id_strands_only_its_own_approvals_and_grant
         );
     }
     assert_eq!(
-        application_grant_ids(&apps, UNLISTED_APPLICATION_ID),
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await,
         grants
     );
     assert_eq!(apps.invoke(credential(&survivor)).await, StatusCode::OK);
     let renewed = renew(&apps, TYPED, refresh_token(&survivor)).await;
     assert_eq!(
-        issued_grant(&apps, &renewed).id,
-        issued_grant(&apps, &survivor).id
+        issued_grant(&apps, &renewed).await.id,
+        issued_grant(&apps, &survivor).await.id
     );
     assert_eq!(
         application_audit(&apps, "applications.tokens.reconciled"),
@@ -448,7 +457,7 @@ async fn unlisted_limits_and_person_settings_apply_to_every_client_id() {
     let left = sign_in(&apps, TYPED, None).await;
     let right = sign_in(&apps, OTHER_TYPED, None).await;
     let stale = sign_in(&apps, TYPED, None).await;
-    age_grant(&apps, &issued_grant(&apps, &stale).id);
+    age_grant(&apps, &issued_grant(&apps, &stale).await.id).await;
     assert_eq!(
         refresh(&apps, TYPED, refresh_token(&stale), &[]).await,
         invalid_grant()
@@ -459,17 +468,19 @@ async fn unlisted_limits_and_person_settings_apply_to_every_client_id() {
         assert_eq!(minted["expires_in"], 900);
         assert_eq!(minted["read_only"], false);
         let stored: String = store_connection(&apps)
-            .query_row(
-                "SELECT scopes_json FROM broker_tokens WHERE token_hash = ?1",
-                [token_hash(&apps, credential(minted))],
-                |row| row.get(0),
+            .await
+            .query_one(
+                "SELECT scopes_json FROM broker_tokens WHERE token_hash = $1",
+                &[&token_hash(&apps, credential(minted))],
             )
-            .unwrap();
+            .await
+            .unwrap()
+            .get(0);
         let scopes: Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(scopes["allowedServices"], json!(["fake"]));
         assert_eq!(scopes["allowedExecutionContexts"], json!(["default"]));
     }
-    let access_id = issued_grant(&apps, &left).access_id;
+    let access_id = issued_grant(&apps, &left).await.access_id;
     let route = format!("/v1/admin/principals/alice/application-access/{access_id}");
     let (status, body) = apps
         .bearer(
@@ -534,7 +545,7 @@ async fn narrowing_the_unlisted_table_ends_write_tokens_for_each_client_id() {
     let apps = unlisted_only().await;
     let left = sign_in(&apps, TYPED, None).await;
     let right = sign_in(&apps, OTHER_TYPED, None).await;
-    let before = application_grant_ids(&apps, UNLISTED_APPLICATION_ID);
+    let before = application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await;
     let mut narrowed = apps.config.clone();
     narrowed.unlisted_applications.connect = Some(ApplicationConnectLevel::ReadOnly);
     apps.fixture._broker.reload_config(&narrowed).await;
@@ -548,7 +559,7 @@ async fn narrowing_the_unlisted_table_ends_write_tokens_for_each_client_id() {
         assert_eq!(apps.invoke(credential(&renewed)).await, StatusCode::OK);
     }
     assert_eq!(
-        application_grant_ids(&apps, UNLISTED_APPLICATION_ID),
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await,
         before
     );
     assert_eq!(
@@ -564,22 +575,19 @@ async fn the_65th_unlisted_sign_in_evicts_the_least_recent_grant_across_client_i
     let apps = unlisted_only().await;
     let oldest = sign_in(&apps, TYPED, None).await;
     let unrelated = sign_in(&apps, OTHER_TYPED, None).await;
-    let old_grant = issued_grant(&apps, &oldest);
-    let unrelated_grant = issued_grant(&apps, &unrelated);
+    let old_grant = issued_grant(&apps, &oldest).await;
+    let unrelated_grant = issued_grant(&apps, &unrelated).await;
     assert_eq!(old_grant.access_id, unrelated_grant.access_id);
-    age_grant(&apps, &old_grant.id);
-    seed_recent_grants(&apps, &old_grant.access_id, 62);
-    assert_eq!(store_connection(&apps).execute(
-        "UPDATE application_grants SET client_id = ?2 WHERE access_id = ?1 AND client_id IS NULL",
-        params![old_grant.access_id, OTHER_TYPED],
-    ).unwrap(), 62);
-    let mut expected = application_grant_ids(&apps, UNLISTED_APPLICATION_ID);
+    age_grant(&apps, &old_grant.id).await;
+    seed_recent_grants(&apps, &old_grant.access_id, 62).await;
+    assert_eq!(store_connection(&apps).await.execute("UPDATE application_grants SET client_id = $2 WHERE access_id = $1 AND client_id IS NULL", &[&old_grant.access_id, &OTHER_TYPED]).await.unwrap(), 62);
+    let mut expected = application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await;
     assert_eq!(expected.len(), 64);
     let next = sign_in(&apps, OTHER_TYPED, None).await;
     expected.remove(&old_grant.id);
-    expected.insert(issued_grant(&apps, &next).id);
+    expected.insert(issued_grant(&apps, &next).await.id);
     assert_eq!(
-        application_grant_ids(&apps, UNLISTED_APPLICATION_ID),
+        application_grant_ids(&apps, UNLISTED_APPLICATION_ID).await,
         expected
     );
     assert_eq!(

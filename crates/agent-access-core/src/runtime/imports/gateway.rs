@@ -625,8 +625,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_gateway_diagnostics_are_specific_without_exposing_adapter_errors() {
+    #[tokio::test]
+    async fn retained_gateway_diagnostics_are_specific_without_exposing_adapter_errors() {
         use crate::runtime::tests::{CapturedEvents, EventCaptureLayer};
         use tracing_subscriber::prelude::*;
         for (stage, expected) in [
@@ -642,8 +642,9 @@ mod tests {
             ("adapter", ImportedGatewayDiagnostic::AdapterBuildRejected),
             ("builder", ImportedGatewayDiagnostic::BuilderRejected),
         ] {
-            let mut runtime =
-                BrokerRuntime::new(crate::runtime::tests::base_fake_config()).unwrap();
+            let mut runtime = BrokerRuntime::new(crate::runtime::tests::base_fake_config())
+                .await
+                .unwrap();
             let mut config = config();
             config.providers = crate::ProvidersConfig::new(Arc::new(
                 crate::BackendRegistry::empty()
@@ -701,7 +702,8 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(EventCaptureLayer {
                 events: events.clone(),
             });
-            let built = tracing::subscriber::with_default(subscriber, || {
+            use tracing::instrument::WithSubscriber;
+            let built = async {
                 build_providers(
                     &config,
                     &catalog,
@@ -711,7 +713,10 @@ mod tests {
                     None,
                     &runtime.network,
                 )
-            })
+                .await
+            }
+            .with_subscriber(subscriber)
+            .await
             .unwrap();
             assert!(built.providers.is_empty(), "{stage}");
             assert_eq!(

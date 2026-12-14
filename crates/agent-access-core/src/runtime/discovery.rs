@@ -338,19 +338,20 @@ pub struct ServiceDiscovery<'a> {
 impl BrokerRuntime {
     /// Ordinary service/action discovery excludes gateway protocol services.
     /// Explicit resource-access inspection uses `service_discovery` instead.
-    pub fn agent_service_discovery<'a>(
+    pub async fn agent_service_discovery<'a>(
         &'a self,
         identity: &'a IdentityContext,
         context: &'a ExecutionContext,
         service: &str,
     ) -> Option<ServiceDiscovery<'a>> {
         self.service_discovery(identity, context, service)
+            .await
             .filter(|discovery| matches!(discovery.capabilities.surface, ServiceSurface::Invoke))
     }
 
     /// Caller-authorized service access, including gateways. This is shared by
     /// explicit resource-access inspection and ordinary discovery projections.
-    pub fn service_discovery<'a>(
+    pub async fn service_discovery<'a>(
         &'a self,
         identity: &'a IdentityContext,
         context: &'a ExecutionContext,
@@ -359,6 +360,7 @@ impl BrokerRuntime {
         let snapshot = self.policy_snapshot();
         let service = self
             .available_service_descriptors(identity, context, &snapshot, Some(service))
+            .await
             .into_iter()
             .next()?;
         Some(ServiceDiscovery {
@@ -1039,12 +1041,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn discovery_describes_all_resource_types_and_can_filter_one() {
+    #[tokio::test]
+    async fn discovery_describes_all_resource_types_and_can_filter_one() {
         // The shared fixtures already register `space-ENG` as a Confluence space.
         let mut config = config();
         let runtime =
-            BrokerRuntime::with_providers(config.clone(), vec![Arc::new(TwoTypeProvider)]).unwrap();
+            BrokerRuntime::with_providers(config.clone(), vec![Arc::new(TwoTypeProvider)])
+                .await
+                .unwrap();
         // Configuration validation describes `fake` from its own configuration,
         // which has no `note` action; install the grant for the injected
         // provider directly.
@@ -1059,6 +1063,7 @@ mod tests {
         let context = context();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         let fake_project = agent_access_fake::FAKE_PROJECT_RESOURCE.id().clone();
         let space = agent_access_confluence::CONFLUENCE_SPACE_RESOURCE
@@ -1161,8 +1166,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discovery_broad_access_lists_exact_metadata_and_accepts_unregistered_locators() {
+    #[tokio::test]
+    async fn discovery_broad_access_lists_exact_metadata_and_accepts_unregistered_locators() {
         let mut config = config();
         config.execution_context = Some(crate::ExecutionContextConfig {
             allowed_values: vec!["default".into(), "external".into()],
@@ -1180,11 +1185,12 @@ mod tests {
                 entry.allowed_execution_contexts = vec!["external".into()];
             }
         }
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let identity = IdentityContext::anonymous();
         let context = context();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         let resources = view
             .resource_access(&ResourceAccessQuery::default())
@@ -1225,8 +1231,8 @@ mod tests {
         assert!(view.actions(None, None, Some("")).is_err());
     }
 
-    #[test]
-    fn discovery_group_exclusions_alternate_grants_and_token_intersections() {
+    #[tokio::test]
+    async fn discovery_group_exclusions_alternate_grants_and_token_intersections() {
         let mut config = config();
         config.execution_context = Some(crate::ExecutionContextConfig {
             allowed_values: vec!["default".into(), "external".into()],
@@ -1258,9 +1264,10 @@ mod tests {
         config.policy.grants[0].resources = selection.clone();
         let context = context();
         let identity = IdentityContext::anonymous();
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         for resource in ["TEST", "OPS", "ENG"] {
             assert!(
@@ -1276,9 +1283,10 @@ mod tests {
             resource_group_ids: vec![],
         };
         config.policy.grants.push(alternate);
-        let runtime = BrokerRuntime::new(config).unwrap();
+        let runtime = BrokerRuntime::new(config).await.unwrap();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         assert_eq!(
             view.actions(Some("TEST"), None, None).unwrap().actions,
@@ -1287,6 +1295,7 @@ mod tests {
         let identity = token(selection);
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         assert!(
             view.actions(Some("TEST"), None, None)
@@ -1306,6 +1315,7 @@ mod tests {
         assert!(
             runtime
                 .service_discovery(&token(ResourceSelection::default()), &context, "fake")
+                .await
                 .is_none()
         );
         assert!(
@@ -1315,12 +1325,13 @@ mod tests {
                     &ExecutionContext::new("external").unwrap(),
                     "fake"
                 )
+                .await
                 .is_none()
         );
     }
 
-    #[test]
-    fn discovery_pagination_is_sorted_filtered_bound_and_stale_safe() {
+    #[tokio::test]
+    async fn discovery_pagination_is_sorted_filtered_bound_and_stale_safe() {
         let mut config = config();
         let mut second_project = config
             .policy
@@ -1335,12 +1346,14 @@ mod tests {
         };
         config.policy.resources.push(second_project);
         let runtime = BrokerRuntime::new(config.clone())
+            .await
             .unwrap()
             .with_config_generation(1);
         let identity = IdentityContext::anonymous();
         let context = context();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         let query = ResourceAccessQuery {
             action: None,
@@ -1391,6 +1404,7 @@ mod tests {
         assert!(
             runtime
                 .service_discovery(&foreign, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&continuation)
                 .is_err()
@@ -1408,6 +1422,7 @@ mod tests {
         );
         let token_cursor = runtime
             .service_discovery(&foreign, &context, "fake")
+            .await
             .unwrap()
             .resource_access(&query)
             .unwrap()
@@ -1416,6 +1431,7 @@ mod tests {
         assert!(
             runtime
                 .service_discovery(&restricted, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&ResourceAccessQuery {
                     cursor: token_cursor,
@@ -1432,11 +1448,13 @@ mod tests {
             .display_name = Some("Renamed".into());
         // Equal generations across a restart do not accept changed row metadata.
         let restarted = BrokerRuntime::new(config)
+            .await
             .unwrap()
             .with_config_generation(1);
         assert!(
             restarted
                 .service_discovery(&identity, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&continuation)
                 .is_err()
@@ -1445,6 +1463,7 @@ mod tests {
         assert!(
             changed_generation
                 .service_discovery(&identity, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&continuation)
                 .is_err()
@@ -1461,14 +1480,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discovery_cursors_authenticate_position_metadata_and_runtime_without_public_digest() {
+    #[tokio::test]
+    async fn discovery_cursors_authenticate_position_metadata_and_runtime_without_public_digest() {
         let config = config();
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let identity = IdentityContext::anonymous();
         let context = context();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         let query = ResourceAccessQuery {
             limit: Some(1),
@@ -1528,17 +1548,21 @@ mod tests {
             runtime
                 .clone()
                 .service_discovery(&identity, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&continuation)
                 .is_ok()
         );
         for foreign in [
-            BrokerRuntime::new(config.clone()).unwrap(),
-            BrokerRuntime::new_for_reload(config.clone(), &runtime).unwrap(),
+            BrokerRuntime::new(config.clone()).await.unwrap(),
+            BrokerRuntime::reload_for_test(config.clone(), &runtime)
+                .await
+                .unwrap(),
         ] {
             assert_eq!(
                 foreign
                     .service_discovery(&identity, &context, "fake")
+                    .await
                     .unwrap()
                     .resource_access(&continuation)
                     .unwrap_err(),
@@ -1563,6 +1587,7 @@ mod tests {
         assert_eq!(
             changed
                 .service_discovery(&identity, &context, "fake")
+                .await
                 .unwrap()
                 .resource_access(&continuation)
                 .unwrap_err(),
@@ -1570,13 +1595,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn discovery_scope_applicability_and_pinned_snapshot() {
-        let runtime = BrokerRuntime::new(config()).unwrap();
+    #[tokio::test]
+    async fn discovery_scope_applicability_and_pinned_snapshot() {
+        let runtime = BrokerRuntime::new(config()).await.unwrap();
         let identity = IdentityContext::anonymous();
         let context = context();
         let mut view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         runtime
             .policy_snapshot
@@ -1593,6 +1619,7 @@ mod tests {
         assert!(
             runtime
                 .service_discovery(&identity, &context, "fake")
+                .await
                 .unwrap()
                 .actions(Some("UNREGISTERED"), None, None)
                 .unwrap()
@@ -1636,8 +1663,8 @@ mod tests {
         assert!(view.actions(Some("TEST"), None, None).is_err());
     }
 
-    #[test]
-    fn discovery_singleton_credential_conflicts_do_not_union_authority() {
+    #[tokio::test]
+    async fn discovery_singleton_credential_conflicts_do_not_union_authority() {
         let mut config = config();
         let directory = tempfile::tempdir().unwrap();
         let store = directory.path().join("credentials.json");
@@ -1660,7 +1687,7 @@ mod tests {
                 profile: None,
             },
         );
-        let runtime = BrokerRuntime::new(config.clone()).unwrap();
+        let runtime = BrokerRuntime::new(config.clone()).await.unwrap();
         let mut conflict = config.policy.grants[0].clone();
         conflict.resources.resource_ids = vec!["fake-project-TEST".into()];
         conflict.credential_mode = "per_user".into();
@@ -1674,6 +1701,7 @@ mod tests {
         let context = context();
         let view = runtime
             .service_discovery(&identity, &context, "fake")
+            .await
             .unwrap();
         assert!(
             view.actions(Some("TEST"), None, None)
