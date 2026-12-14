@@ -1917,7 +1917,7 @@ async fn a_key_no_store_holds_costs_one_indexed_read_and_no_write() {
     )
     .await;
     assert_eq!(plan["Index Name"], "access_keys_key_hash_key");
-    assert_eq!(plan["Actual Rows"], 0);
+    assert_eq!(plan_rows(&plan, "Actual Rows"), 0.0);
     assert!(plan["Index Cond"].as_str().unwrap().contains("key_hash ="));
 
     // Nor does a stored key that is not active: only an active answer
@@ -4239,6 +4239,16 @@ async fn insert_history(client: &tokio_postgres::Client, key_id: &str, count: i6
         .unwrap();
 }
 
+// PostgreSQL 18 emits 11.0 where earlier EXPLAIN JSON emitted 11.
+// These plans run once, so compare whole counts exactly, without rounding.
+fn plan_rows(node: &Value, field: &str) -> f64 {
+    let count = node[field]
+        .as_f64()
+        .unwrap_or_else(|| panic!("missing or nonnumeric {field}: {node}"));
+    assert!(count >= 0.0 && count.fract() == 0.0, "{field}: {node}");
+    count
+}
+
 // Explain the production SQL with the same argument types and real data.
 // Check work performed, not planner costs, estimates or wall-clock duration.
 async fn bounded_plan(
@@ -4274,10 +4284,9 @@ async fn bounded_plan(
             ),
             "{node}"
         );
-        assert!(
-            node["Rows Removed by Filter"].as_u64().unwrap_or_default() < 100,
-            "{node}"
-        );
+        if node.get("Filter").is_some() || node.get("Rows Removed by Filter").is_some() {
+            assert!(plan_rows(node, "Rows Removed by Filter") < 100.0, "{node}");
+        }
         for child in node["Plans"].as_array().into_iter().flatten() {
             bounded(child);
         }
@@ -4306,11 +4315,11 @@ async fn key_page_and_live_count_use_bounded_index_seeks_with_large_histories() 
         for position in [None, Some((&after, true)), Some((&after, false))] {
             let (sql, values) = token_candidate_query(&principal, position, 11);
             let plan = bounded_plan(&client, &sql, &values).await;
-            let found = plan["Actual Rows"].as_u64().unwrap();
+            let found = plan_rows(&plan, "Actual Rows");
             let expected = match (principal.as_deref(), position) {
-                (_, Some((_, false))) => 0,
-                (Some("usr-alice"), Some((_, true))) => 10,
-                _ => 11,
+                (_, Some((_, false))) => 0.0,
+                (Some("usr-alice"), Some((_, true))) => 10.0,
+                _ => 11.0,
             };
             assert_eq!(found, expected, "{principal:?}, {position:?}");
         }
