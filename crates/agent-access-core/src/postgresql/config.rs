@@ -18,11 +18,15 @@ pub struct RouteCheckConfig {
 impl RouteCheckConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut seen = std::collections::BTreeSet::new();
-        if self.proxy_peers.is_empty() || self.proxy_peers.iter().any(|peer| {
-            let ip = peer.to_canonical();
-            ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST
-                || !seen.insert(ip)
-        }) {
+        if self.proxy_peers.is_empty()
+            || self.proxy_peers.iter().any(|peer| {
+                let ip = peer.to_canonical();
+                ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip == std::net::Ipv4Addr::BROADCAST
+                    || !seen.insert(ip)
+            })
+        {
             return Err(ConfigError::Invalid { errors: vec![
                 "deployment.route_check.proxy_peers requires distinct unicast proxy IP addresses".into(),
             ] });
@@ -34,9 +38,14 @@ impl RouteCheckConfig {
     /// Forwarded client headers and ordinary probe traffic are irrelevant.
     pub fn accepts(&self, peer: IpAddr, headers: &http::HeaderMap) -> bool {
         let mut values = headers.get_all("x-broker-route-check").iter();
-        values.next().is_some_and(|value| value.as_bytes() == b"confirmed")
+        values
+            .next()
+            .is_some_and(|value| value.as_bytes() == b"confirmed")
             && values.next().is_none()
-            && self.proxy_peers.iter().any(|ip| ip.to_canonical() == peer.to_canonical())
+            && self
+                .proxy_peers
+                .iter()
+                .any(|ip| ip.to_canonical() == peer.to_canonical())
     }
 }
 
@@ -87,7 +96,9 @@ fn valid_host(host: &str) -> bool {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -103,7 +114,9 @@ impl PostgresqlConfig {
         }
         for (field, value) in [("database", &self.database), ("user", &self.user)] {
             if value.trim().is_empty() || value.contains(char::is_control) {
-                errors.push(format!("postgresql.{field} must be a nonempty name without control characters"));
+                errors.push(format!(
+                    "postgresql.{field} must be a nonempty name without control characters"
+                ));
             }
         }
         if production && self.tls != PostgresqlTls::Verify {
@@ -113,11 +126,11 @@ impl PostgresqlConfig {
             errors.push("postgresql.ca_file requires tls = \"verify\"".into());
         }
         match (&self.client_cert_file, &self.client_key_file) {
-            (None, None) => {},
-            (Some(_), Some(_)) if self.tls != PostgresqlTls::Off => {},
-            (Some(_), Some(_)) => errors.push(
-                "postgresql.client_cert_file and client_key_file require TLS".into(),
-            ),
+            (None, None) => {}
+            (Some(_), Some(_)) if self.tls != PostgresqlTls::Off => {}
+            (Some(_), Some(_)) => {
+                errors.push("postgresql.client_cert_file and client_key_file require TLS".into())
+            }
             _ => errors.push(
                 "postgresql.client_cert_file and client_key_file must be specified together".into(),
             ),
@@ -131,7 +144,9 @@ impl PostgresqlConfig {
             if let Some(path) = path
                 && (path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0))
             {
-                errors.push(format!("postgresql.{field} must be a nonempty path without NUL"));
+                errors.push(format!(
+                    "postgresql.{field} must be a nonempty path without NUL"
+                ));
             }
         }
         crate::finish_validation(errors)
@@ -160,8 +175,13 @@ mod tests {
         assert!(check.accepts(peer, &headers));
         headers.append("x-broker-route-check", "confirmed".parse().unwrap());
         assert!(!check.accepts(peer, &headers));
-        for peers in ["[]", "['0.0.0.0']", "['::']", "['224.0.0.1']", 
-                      "['192.0.2.8','::ffff:192.0.2.8']"] {
+        for peers in [
+            "[]",
+            "['0.0.0.0']",
+            "['::']",
+            "['224.0.0.1']",
+            "['192.0.2.8','::ffff:192.0.2.8']",
+        ] {
             let config: RouteCheckConfig = toml::from_str(&format!("proxy_peers={peers}")).unwrap();
             assert!(config.validate().is_err());
         }
@@ -189,20 +209,48 @@ mod tests {
         for host in ["db", "db.example.test.", "192.0.2.4", "2001:db8::5", "::1"] {
             assert!(valid_host(host));
         }
-        for host in ["", ".", "/tmp", "host=foo", "host:123", "postgresql://db", "a,b",
-                    "a..b", "-db", "db-", "db name", "name\0", "user@host"] {
+        for host in [
+            "",
+            ".",
+            "/tmp",
+            "host=foo",
+            "host:123",
+            "postgresql://db",
+            "a,b",
+            "a..b",
+            "-db",
+            "db-",
+            "db name",
+            "name\0",
+            "user@host",
+        ] {
             assert!(!valid_host(host));
         }
-        for extra in ["password='secret'", "options='-c test'", "url='postgresql://db'",
-                      "tls='prefer'", "port=65536", "port=-1"] {
+        for extra in [
+            "password='secret'",
+            "options='-c test'",
+            "url='postgresql://db'",
+            "tls='prefer'",
+            "port=65536",
+            "port=-1",
+        ] {
             assert!(toml::from_str::<PostgresqlConfig>(&format!("{BASE}{extra}")).is_err());
         }
-        for extra in ["port=0", "password_file=''", "ca_file=''", "client_cert_file='c'",
-                      "client_key_file='k'"] {
+        for extra in [
+            "port=0",
+            "password_file=''",
+            "ca_file=''",
+            "client_cert_file='c'",
+            "client_key_file='k'",
+        ] {
             assert!(config(extra).validate(false).is_err());
         }
         for field in ["database", "user", "host"] {
-            let missing = BASE.lines().filter(|line| !line.starts_with(field)).collect::<Vec<_>>().join("\n");
+            let missing = BASE
+                .lines()
+                .filter(|line| !line.starts_with(field))
+                .collect::<Vec<_>>()
+                .join("\n");
             assert!(toml::from_str::<PostgresqlConfig>(&missing).is_err());
         }
     }
@@ -218,8 +266,14 @@ mod tests {
             let plain = config(&mode);
             plain.validate(false).unwrap();
             assert_eq!(plain.validate(true).is_ok(), production);
-            assert_eq!(config(&(mode.clone() + PAIR)).validate(false).is_ok(), client);
-            assert_eq!(config(&(mode + "ca_file='roots'")).validate(false).is_ok(), ca);
+            assert_eq!(
+                config(&(mode.clone() + PAIR)).validate(false).is_ok(),
+                client
+            );
+            assert_eq!(
+                config(&(mode + "ca_file='roots'")).validate(false).is_ok(),
+                ca
+            );
         }
     }
 }

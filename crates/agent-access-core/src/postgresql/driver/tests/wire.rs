@@ -1,0 +1,279 @@
+//! Break one private loopback socket without reading or faking PostgreSQL
+//! messages. TLS is end-to-end. A separate connection checks actual effects.
+use super::{Class, Database, Driver, Outcome, committed, deadline, fixture, insert};
+use std::{
+    future::pending,
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
+};
+
+const REQUESTS: u8 = 1;
+const REPLIES: u8 = 2;
+
+#[derive(Default)]
+struct Pause {
+    direction: AtomicU8,
+    observed: Notify,
+    resume: Notify,
+}
+
+struct Relay {
+    driver: Driver,
+    pause: Arc<Pause>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Relay {
+    async fn new(db: &Database) -> Self {
+        let target = (Ipv4Addr::LOCALHOST, db.config().port);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut config = db.config().clone();
+        config.port = listener.local_addr().unwrap().port();
+        let pause = Arc::new(Pause::default());
+        let task = tokio::spawn({
+            let first = pause.clone();
+            async move {
+                let mut pause = Some(first);
+                let mut tasks = JoinSet::new();
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let intercept = pause.take();
+                    tasks.spawn(async move {
+                        let mut server = TcpStream::connect(target).await?;
+                        client.set_nodelay(true)?;
+                        server.set_nodelay(true)?;
+                        if let Some(stop) = intercept {
+                            relay(client, server, stop).await
+                        } else {
+                            io::copy_bidirectional(&mut client, &mut server)
+                                .await
+                                .map(|_| ())
+                        }
+                    });
+                    while tasks.try_join_next().is_some() {}
+                }
+            }
+        });
+        let driver = Driver::new(&config);
+        driver
+            .begin(Class::Read)
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        Self {
+            driver,
+            pause,
+            task,
+        }
+    }
+
+    fn cut(&self, direction: u8) {
+        assert_eq!(self.pause.direction.swap(direction, SeqCst), 0);
+    }
+
+    async fn observed(&self) {
+        timeout(Duration::from_secs(2), self.pause.observed.notified())
+            .await
+            .unwrap();
+    }
+}
+
+async fn relay(mut source: TcpStream, mut target: TcpStream, pause: Arc<Pause>) -> io::Result<()> {
+    let (mut client, mut to_client) = source.split();
+    let (mut server, mut to_server) = target.split();
+    let requests = async {
+        let mut bytes = [0; 8192];
+        let mut released = false;
+        loop {
+            let n = match client.read(&mut bytes).await {
+                Ok(n) if n > 0 => n,
+                // During a fault, suppress FIN so local eviction alone
+                // cannot clean up the transaction at the server.
+                _ if pause.direction.load(SeqCst) != 0 => return pending::<io::Result<()>>().await,
+                Ok(_) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if pause.direction.load(SeqCst) == REQUESTS && !released {
+                pause.observed.notify_one();
+                pause.resume.notified().await;
+                released = true;
+            }
+            to_server.write_all(&bytes[..n]).await?;
+        }
+    };
+    let replies = async {
+        let mut bytes = [0; 8192];
+        loop {
+            let n = server.read(&mut bytes).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            match pause.direction.load(SeqCst) {
+                REPLIES => pause.observed.notify_one(),
+                0 => to_client.write_all(&bytes[..n]).await?,
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {r=requests=>r,r=replies=>r}
+}
+
+async fn unlocked(driver: &Driver) -> bool {
+    let tx = driver.begin(Class::ControlRead).await.unwrap();
+    let ok = tx
+        .query_typed_one("SELECT pg_try_advisory_xact_lock(1094795856,1)", &[])
+        .await
+        .unwrap()
+        .get(0);
+    tx.rollback().await.unwrap();
+    ok
+}
+
+#[tokio::test]
+async fn silent_idle_socket_does_not_poison_the_next_operation() {
+    let (db, observer) = fixture().await;
+    let route = Relay::new(&db).await;
+    route.cut(REQUESTS);
+    let (failed, ()) = tokio::join!(
+        route.driver.begin_until(Class::Exclusive, deadline(300)),
+        route.observed()
+    );
+    assert_eq!(failed.unwrap_err().outcome(), Outcome::NotApplied);
+    assert_eq!(route.driver.pools.size(Class::Exclusive), 0);
+    assert!(unlocked(&observer).await);
+    let next = route.driver.begin(Class::Exclusive).await.unwrap();
+    insert(&next, 1).await;
+    next.commit_if(|| true).await.unwrap();
+    assert_eq!(committed(&observer).await, 1);
+}
+
+#[tokio::test]
+async fn timeout_before_submit_evicts_locally_but_server_lock_lasts_to_idle_timeout() {
+    let (db, observer) = fixture().await;
+    let route = Relay::new(&db).await;
+    let tx = route
+        .driver
+        .begin_until(Class::Exclusive, deadline(500))
+        .await
+        .unwrap();
+    let witness = tx.commit_witness();
+    route.cut(REPLIES);
+    let (failed, ()) = tokio::join!(
+        tx.execute_typed("INSERT INTO event VALUES(1,'a')", &[]),
+        route.observed()
+    );
+    assert_eq!(failed.unwrap_err().outcome(), Outcome::NotApplied);
+    assert!(!witness.possibly_sent());
+    assert_eq!(route.driver.pools.size(Class::Exclusive), 0);
+    assert!(!unlocked(&observer).await);
+    timeout(Duration::from_secs(4), async {
+        while !unlocked(&observer).await {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(committed(&observer).await, 0);
+}
+
+#[tokio::test]
+async fn lost_commit_reply_is_unknown_and_invalidates_idle_siblings_only() {
+    let (db, observer) = fixture().await;
+    let route = Relay::new(&db).await;
+    let driver = &route.driver;
+    driver
+        .begin(Class::ControlRead)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let active = driver.begin(Class::Integrity).await.unwrap();
+    let tx = driver
+        .begin_until(Class::Exclusive, deadline(600))
+        .await
+        .unwrap();
+    insert(&tx, 1).await;
+    let witness = tx.commit_witness();
+    route.cut(REPLIES);
+    let completion = tokio::spawn(async move { tx.commit_if(|| true).await });
+    route.observed().await;
+    assert!(witness.possibly_sent());
+    assert_eq!(committed(&observer).await, 1);
+    assert_eq!(
+        completion.await.unwrap().unwrap_err().outcome(),
+        Outcome::Unknown
+    );
+    assert_eq!(driver.pools.size(Class::ControlRead), 0);
+    assert_eq!(driver.pools.size(Class::Exclusive), 0);
+    assert_eq!(super::count(&active).await, 1);
+    active.commit().await.unwrap();
+    assert_eq!(driver.pools.size(Class::Integrity), 0);
+    assert_eq!(committed(driver).await, 1);
+}
+
+#[tokio::test]
+async fn cancelled_commit_may_land_after_the_waiter_disappears() {
+    let (db, observer) = fixture().await;
+    let route = Relay::new(&db).await;
+    let tx = route.driver.begin(Class::Exclusive).await.unwrap();
+    insert(&tx, 1).await;
+    let witness = tx.commit_witness();
+    route.cut(REQUESTS);
+    let completion = tokio::spawn(async move { tx.commit_if(|| true).await });
+    route.observed().await;
+    completion.abort();
+    assert!(completion.await.unwrap_err().is_cancelled());
+    assert!(witness.possibly_sent());
+    assert_eq!(route.driver.pools.size(Class::Exclusive), 0);
+    assert_eq!(committed(&observer).await, 0);
+    assert!(!unlocked(&observer).await);
+    let readback = async {
+        let tx = route.driver.begin(Class::Exclusive).await.unwrap();
+        let n = super::count(&tx).await;
+        tx.rollback().await.unwrap();
+        n
+    };
+    let release = async {
+        let inspect = observer.begin(Class::ControlRead).await.unwrap();
+        timeout(Duration::from_millis(800), async {
+            while !inspect
+                .query_typed_one(
+                    "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory'
+                AND classid=1094795856 AND objid=1 AND NOT granted)",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        route.pause.resume.notify_one();
+        inspect.rollback().await.unwrap();
+    };
+    let (count, ()) = tokio::join!(readback, release);
+    assert_eq!(count, 1);
+}

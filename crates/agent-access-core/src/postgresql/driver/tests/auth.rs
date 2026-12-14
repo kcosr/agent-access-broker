@@ -1,0 +1,200 @@
+//! Disposable client identities signed by an issuer trusted only by one test
+//! postmaster. No private keys, passwords, or command output leave its directory.
+use super::{Class, Database, Driver, Outcome, PostgresqlTls, Transaction};
+use crate::postgresql::config::PostgresqlConfig;
+use std::{fs, io::Write, path::Path, process::Command};
+
+fn openssl(root: &Path, args: &[&str]) {
+    let result = Command::new("openssl")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "test identity generation failed");
+}
+
+fn client_identity(root: &Path, name: &str, serial: u8) {
+    openssl(
+        root,
+        &[
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            &format!("/CN={name}"),
+            "-keyout",
+            &format!("{serial}.key"),
+            "-out",
+            "client.csr",
+        ],
+    );
+    openssl(
+        root,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "client.csr",
+            "-CA",
+            "data/issuer.crt",
+            "-CAkey",
+            "issuer.key",
+            "-set_serial",
+            &serial.to_string(),
+            "-days",
+            "2",
+            "-extfile",
+            "client.ext",
+            "-out",
+            &format!("{serial}.crt"),
+        ],
+    );
+}
+
+fn fixture() -> (Database, PostgresqlConfig) {
+    let mut db = Database::new_blocking();
+    db.stop();
+    let mut config = db.config().clone();
+    let root = config.ca_file.as_ref().unwrap().parent().unwrap();
+    openssl(
+        root,
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=Test client issuer",
+            "-days",
+            "2",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-keyout",
+            "issuer.key",
+            "-out",
+            "data/issuer.crt",
+        ],
+    );
+    fs::write(
+        root.join("client.ext"),
+        "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+    client_identity(root, "mapped", 1);
+    client_identity(root, "mapped", 2);
+    client_identity(root, "broker", 3);
+    fs::remove_file(root.join("issuer.key")).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("data/postgresql.conf"))
+        .unwrap();
+    writeln!(file, "\nssl_ca_file='issuer.crt'").unwrap();
+    fs::write(root.join("data/pg_ident.conf"), "app mapped broker\n").unwrap();
+    fs::write(root.join("data/pg_hba.conf"),
+        "hostssl broker_test broker 127.0.0.1/32 cert map=app\nhost all all all reject\nlocal all all reject\n").unwrap();
+    db.start();
+    config.password_file = None;
+    config.client_cert_file = Some(root.join("1.crt"));
+    config.client_key_file = Some(root.join("1.key"));
+    (db, config)
+}
+
+async fn serial(tx: &Transaction) -> i64 {
+    tx.query_typed_one(
+        "SELECT client_serial::bigint FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()",
+        &[],
+    ).await.unwrap().get(0)
+}
+
+#[tokio::test]
+async fn verified_client_certificate_mapping_and_same_path_rotation() {
+    let (mut db, mut config) = tokio::task::spawn_blocking(fixture).await.unwrap();
+    let root = config
+        .ca_file
+        .as_ref()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let driver = Driver::new(&config);
+    driver.probe().await.unwrap();
+    // Neither an absent pair nor a signed certificate without a mapping works.
+    assert!(Driver::new(db.config()).probe().await.is_err());
+    let mut wrong = config.clone();
+    wrong.client_cert_file = Some(root.join("3.crt"));
+    wrong.client_key_file = Some(root.join("3.key"));
+    assert!(Driver::new(&wrong).probe().await.is_err());
+    let mut settings = config.clone();
+    settings.host = "localhost".into(); // server certificate only contains the IP SAN
+    assert!(Driver::new(&settings).probe().await.is_err());
+    settings.tls = PostgresqlTls::On;
+    settings.ca_file = None;
+    Driver::new(&settings).probe().await.unwrap();
+
+    let first = driver.begin(Class::Read).await.unwrap();
+    assert_eq!(serial(&first).await, 1);
+    fs::copy(root.join("2.crt"), root.join("1.crt")).unwrap();
+    assert_eq!(
+        driver.probe().await.unwrap_err().outcome(),
+        Outcome::Unavailable
+    );
+    fs::copy(root.join("2.key"), root.join("1.key")).unwrap();
+    driver.probe().await.unwrap();
+    let second = driver.begin(Class::ControlRead).await.unwrap();
+    assert_eq!(serial(&second).await, 2);
+    second.commit().await.unwrap();
+    assert_eq!(serial(&first).await, 1);
+    first.commit().await.unwrap();
+    drop(driver);
+
+    // Require both SCRAM and a certificate with the exact role name.
+    db.stop();
+    fs::write(root.join("data/pg_hba.conf"),
+        "hostssl broker_test broker 127.0.0.1/32 scram-sha-256 clientcert=verify-full\nhost all all all reject\nlocal all all reject\n").unwrap();
+    db.start();
+    assert!(Driver::new(db.config()).probe().await.is_err());
+    assert!(Driver::new(&wrong).probe().await.is_err());
+    config.password_file.clone_from(&db.config().password_file);
+    assert!(Driver::new(&config).probe().await.is_err());
+    wrong.password_file.clone_from(&db.config().password_file);
+    Driver::new(&wrong).probe().await.unwrap();
+}
+
+#[tokio::test]
+async fn plaintext_authentication_request_respects_the_explicit_transport_mode() {
+    let mut db = Database::new().await;
+    db.stop();
+    let mut config = db.config().clone();
+    let root = config.ca_file.as_ref().unwrap().parent().unwrap();
+    fs::write(root.join("data/pg_hba.conf"),
+        "host broker_test broker 127.0.0.1/32 password\nhost all all all reject\nlocal all all reject\n").unwrap();
+    db.start();
+    // The fixture login is random and private to this loopback postmaster.
+    // A 'password' challenge sends it as-is over the selected transport.
+    for mode in [PostgresqlTls::Verify, PostgresqlTls::On, PostgresqlTls::Off] {
+        config.tls = mode;
+        if mode != PostgresqlTls::Verify {
+            config.ca_file = None;
+            assert!(config.validate(true).is_err());
+        }
+        let connection = Driver::new(&config).begin(Class::Read).await.unwrap();
+        let encrypted = connection
+            .query_typed_one(
+                "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_catalog.pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0);
+        assert_eq!(encrypted, mode != PostgresqlTls::Off);
+        connection.commit().await.unwrap();
+    }
+}

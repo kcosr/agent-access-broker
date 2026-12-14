@@ -1,0 +1,368 @@
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout_at},
+};
+use tokio_postgres::{
+    Row,
+    types::{ToSql, Type},
+};
+
+use super::{Class, DriverError, pool::Lease, sql};
+
+type Result<T> = std::result::Result<T, DriverError>;
+type Params<'a> = &'a [(&'a (dyn ToSql + Sync), Type)];
+
+/// A normal COMMIT in an aborted transaction can acknowledge a ROLLBACK.
+/// The preliminary savepoint must succeed in the same simple-query message
+/// before COMMIT can run. The driver awaits ReadyForQuery for the full batch.
+const FINISH: &str = "SAVEPOINT broker_final; RELEASE SAVEPOINT broker_final; COMMIT";
+
+#[derive(Clone)]
+pub(crate) struct CommitWitness(Arc<AtomicBool>);
+
+impl CommitWitness {
+    /// An abandoned waiter cannot infer rollback once this becomes true.
+    pub(crate) fn possibly_sent(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+struct State {
+    /// Taken while an operation is in flight. Cancelling that operation drops
+    /// the checkout and permanently prevents further SQL on this transaction.
+    socket: Option<Lease>,
+    error: Option<DriverError>,
+    depth: u32,
+    sealed: bool,
+}
+
+pub(crate) struct Transaction {
+    class: Class,
+    deadline: Instant,
+    state: Arc<Mutex<State>>,
+    witness: CommitWitness,
+    watchdog: JoinHandle<()>,
+}
+
+impl fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Transaction")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.watchdog.abort();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Statement,
+    Savepoint,
+    RollbackTo,
+    Release,
+    Commit,
+    Rollback,
+}
+
+impl Transaction {
+    pub(super) async fn begin(lease: Lease, class: Class, deadline: Instant) -> Result<Self> {
+        let abort = lease.abort_handle();
+        let state = Arc::new(Mutex::new(State {
+            socket: Some(lease),
+            error: None,
+            depth: 0,
+            sealed: false,
+        }));
+        let witness = CommitWitness(Arc::new(AtomicBool::new(false)));
+        let watchdog = tokio::spawn({
+            let state = Arc::downgrade(&state);
+            let witness = witness.clone();
+            async move {
+                sleep_until(deadline).await;
+                let Some(state) = state.upgrade() else { return };
+                let idle = {
+                    let mut current = state.lock().expect("transaction state");
+                    if current.sealed {
+                        return;
+                    }
+                    current.sealed = true;
+                    current
+                        .error
+                        .get_or_insert_with(|| DriverError::deadline(witness.possibly_sent()));
+                    abort.abort();
+                    current.socket.take()
+                };
+                drop(idle);
+            }
+        });
+        let tx = Self {
+            class,
+            deadline,
+            state,
+            witness,
+            watchdog,
+        };
+        tx.command(Action::Statement, &sql::begin(class), || true)
+            .await?;
+        Ok(tx)
+    }
+
+    pub(crate) fn class(&self) -> Class {
+        self.class
+    }
+
+    pub(crate) fn commit_witness(&self) -> CommitWitness {
+        self.witness.clone()
+    }
+
+    fn acquire(&self, action: Action, permitted: impl FnOnce() -> bool) -> Result<Lease> {
+        let mut state = self.state.lock().expect("transaction state");
+        if state.sealed {
+            return Err(state.error.clone().unwrap_or_else(DriverError::not_applied));
+        }
+        if let Some(first) = &state.error
+            && !matches!(action, Action::RollbackTo | Action::Rollback)
+        {
+            return Err(first.clone());
+        }
+        if matches!(action, Action::RollbackTo | Action::Release) && state.depth == 0 {
+            return Err(state.error.get_or_insert_with(DriverError::failed).clone());
+        }
+        let Some(socket) = state.socket.take() else {
+            state.sealed = true;
+            return Err(state
+                .error
+                .get_or_insert_with(DriverError::not_applied)
+                .clone());
+        };
+        if Instant::now() >= self.deadline {
+            state.sealed = true;
+            return Err(DriverError::deadline(false));
+        }
+        if action == Action::Commit {
+            // The watchdog takes this same lock. A sealed or expired owner
+            // cannot subsequently hand a COMMIT to the protocol task.
+            if !permitted() || Instant::now() >= self.deadline {
+                state.sealed = true;
+                return Err(DriverError::not_applied());
+            }
+            self.witness.0.store(true, Ordering::Release);
+        }
+        Ok(socket)
+    }
+
+    fn reject_command(&self) -> DriverError {
+        let mut state = self.state.lock().expect("transaction state");
+        state.error.get_or_insert_with(DriverError::failed).clone()
+    }
+
+    fn statement(&self, sql: &str) -> Result<Lease> {
+        if !sql::permitted(sql) {
+            return Err(self.reject_command());
+        }
+        self.acquire(Action::Statement, || true)
+    }
+
+    async fn wait<T>(
+        &self,
+        action: Action,
+        future: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        let deadline = if action == Action::Rollback {
+            self.deadline.min(Instant::now() + Duration::from_secs(1))
+        } else {
+            self.deadline
+        };
+        let committing = action == Action::Commit;
+        match timeout_at(deadline, future).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(DriverError::sql(error, committing)),
+            Err(_) => Err(DriverError::deadline(committing)),
+        }
+    }
+
+    fn complete<T>(&self, lease: Lease, action: Action, result: Result<T>) -> Result<T> {
+        let mut state = self.state.lock().expect("transaction state");
+        if state.sealed {
+            let error = state.error.clone().unwrap_or_else(DriverError::not_applied);
+            drop(state);
+            if error.invalidates_pool() {
+                lease.invalidate()
+            }
+            return Err(error);
+        }
+        let terminal = matches!(action, Action::Commit | Action::Rollback);
+        match result {
+            Err(err) => {
+                if terminal || err.invalidates_pool() {
+                    state.sealed = true;
+                    state.error.get_or_insert(err.clone());
+                    drop(state);
+                    if err.invalidates_pool() {
+                        lease.invalidate()
+                    }
+                } else {
+                    state.error.get_or_insert(err.clone());
+                    state.socket = Some(lease);
+                }
+                Err(err)
+            }
+            Ok(value) if terminal => {
+                state.sealed = true;
+                drop(state);
+                lease.return_idle();
+                Ok(value)
+            }
+            Ok(value) => {
+                match action {
+                    Action::Savepoint => state.depth += 1,
+                    Action::RollbackTo => state.error = None,
+                    Action::Release => state.depth -= 1,
+                    _ => {}
+                }
+                state.socket = Some(lease);
+                Ok(value)
+            }
+        }
+    }
+
+    async fn command(
+        &self,
+        action: Action,
+        sql: &str,
+        permitted: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let lease = self.acquire(action, permitted)?;
+        let result = self.wait(action, lease.client().batch_execute(sql)).await;
+        self.complete(lease, action, result)
+    }
+
+    pub(crate) async fn query_typed(&self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
+        let lease = self.statement(sql)?;
+        let result = self
+            .wait(Action::Statement, lease.client().query_typed(sql, params))
+            .await;
+        self.complete(lease, Action::Statement, result)
+    }
+
+    pub(crate) async fn query_typed_one(&self, sql: &str, params: Params<'_>) -> Result<Row> {
+        let lease = self.statement(sql)?;
+        let result = self
+            .wait(
+                Action::Statement,
+                lease.client().query_typed_one(sql, params),
+            )
+            .await;
+        self.complete(lease, Action::Statement, result)
+    }
+
+    pub(crate) async fn query_typed_opt(
+        &self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<Option<Row>> {
+        let lease = self.statement(sql)?;
+        let result = self
+            .wait(
+                Action::Statement,
+                lease.client().query_typed_opt(sql, params),
+            )
+            .await;
+        self.complete(lease, Action::Statement, result)
+    }
+
+    pub(crate) async fn execute_typed(&self, sql: &str, params: Params<'_>) -> Result<u64> {
+        let lease = self.statement(sql)?;
+        let result = self
+            .wait(Action::Statement, lease.client().execute_typed(sql, params))
+            .await;
+        self.complete(lease, Action::Statement, result)
+    }
+
+    /// For trusted schema SQL. All application values must use typed binds.
+    pub(crate) async fn batch_execute(&self, sql: &str) -> Result<()> {
+        for statement in sql::batch(sql).ok_or_else(|| self.reject_command())? {
+            self.execute_typed(statement, &[]).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn savepoint(&self) -> Result<()> {
+        self.command(Action::Savepoint, "SAVEPOINT broker_nested", || true)
+            .await
+    }
+
+    /// Roll back through the innermost savepoint. Release it explicitly
+    /// after handling the error. PostgreSQL keeps the savepoint active.
+    pub(crate) async fn rollback_to(&self) -> Result<()> {
+        self.command(
+            Action::RollbackTo,
+            "ROLLBACK TO SAVEPOINT broker_nested",
+            || true,
+        )
+        .await
+    }
+
+    pub(crate) async fn release_savepoint(&self) -> Result<()> {
+        self.command(Action::Release, "RELEASE SAVEPOINT broker_nested", || true)
+            .await
+    }
+
+    pub(crate) async fn rollback(self) -> Result<()> {
+        self.command(Action::Rollback, "ROLLBACK", || true).await
+    }
+
+    pub(crate) async fn commit(self) -> Result<()> {
+        let permitted = !self.class.needs_permit();
+        self.commit_if(|| permitted).await
+    }
+
+    pub(crate) async fn commit_if(self, permitted: impl FnOnce() -> bool) -> Result<()> {
+        self.command(Action::Commit, FINISH, permitted).await
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn checked_finish_detects_an_aborted_backend_even_without_the_local_latch() {
+    use super::Driver;
+    use crate::postgresql::test_support::Database;
+    use tokio_postgres::{SimpleQueryMessage, error::SqlState};
+
+    let db = Database::new().await;
+    let driver = Driver::new(db.config());
+    for checked in [false, true] {
+        let tx = driver.begin(Class::Offline).await.unwrap();
+        // Deliberately bypass the local first-error latch to exercise the
+        // backend's response to finishing an already failed transaction.
+        let lease = tx.acquire(Action::Statement, || true).unwrap();
+        let client = lease.client();
+        let err = client.batch_execute("SELECT 1/0").await.unwrap_err();
+        assert_eq!(err.code(), Some(&SqlState::DIVISION_BY_ZERO));
+        if checked {
+            tx.state.lock().unwrap().socket = Some(lease);
+            let failure = tx.commit().await.unwrap_err();
+            assert_eq!(failure.code(), Some(&SqlState::IN_FAILED_SQL_TRANSACTION));
+        } else {
+            // A plain COMMIT returns success despite the implicit rollback.
+            let tags = client.simple_query("COMMIT").await.unwrap();
+            assert!(matches!(
+                tags.as_slice(),
+                [SimpleQueryMessage::CommandComplete(0)]
+            ));
+        }
+    }
+}

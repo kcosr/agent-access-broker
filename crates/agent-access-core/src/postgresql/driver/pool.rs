@@ -1,0 +1,233 @@
+use super::{
+    Class, DriverError, Fault, Outcome, PostgresqlConfig,
+    connection::{CONNECT, Physical},
+};
+use deadpool::{
+    Runtime,
+    managed::{Manager, Metrics, Object, Pool, PoolError, RecycleError, RecycleResult},
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Semaphore,
+    task::AbortHandle,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_postgres::Client;
+
+const CHECKOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+struct Factory {
+    config: Arc<PostgresqlConfig>,
+    epoch: Arc<AtomicU64>,
+    connecting: Arc<Semaphore>,
+}
+
+impl Manager for Factory {
+    type Type = Physical;
+    type Error = DriverError;
+
+    async fn create(&self) -> Result<Physical, DriverError> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        timeout(
+            CONNECT,
+            Physical::connect(self.config.clone(), self.connecting.clone(), epoch),
+        )
+        .await
+        .map_err(|_| DriverError::new(Outcome::Unavailable, Fault::Deadline))?
+    }
+
+    async fn recycle(
+        &self,
+        socket: &mut Physical,
+        metrics: &Metrics,
+    ) -> RecycleResult<DriverError> {
+        if socket.client.is_closed()
+            || socket.epoch != self.epoch.load(Ordering::Acquire)
+            || metrics.age() >= socket.lifetime
+        {
+            return Err(RecycleError::message("retired PostgreSQL connection"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Pools {
+    data: Pool<Factory>,
+    control: Pool<Factory>,
+    export: Pool<Factory>,
+    integrity: Pool<Factory>,
+    offer: Pool<Factory>,
+}
+
+fn build(factory: Factory, size: usize) -> Pool<Factory> {
+    Pool::builder(factory)
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(CHECKOUT))
+        .build()
+        .expect("pool timeouts configured with Tokio runtime")
+}
+
+impl Pools {
+    pub(super) fn new(config: &PostgresqlConfig) -> Self {
+        let shared = Factory {
+            config: Arc::new(config.clone()),
+            epoch: Arc::new(AtomicU64::new(0)),
+            connecting: Arc::new(Semaphore::new(3)),
+        };
+        Self {
+            data: build(shared.clone(), 8),
+            // Keep a connection and a replacement permit out of the data queue.
+            control: build(
+                Factory {
+                    connecting: Arc::new(Semaphore::new(1)),
+                    ..shared.clone()
+                },
+                1,
+            ),
+            export: build(shared.clone(), 1),
+            integrity: build(shared.clone(), 1),
+            offer: build(shared, 1),
+        }
+    }
+
+    pub(super) async fn probe(&self) -> Result<(), DriverError> {
+        let epoch = self.epoch();
+        self.data
+            .manager()
+            .create()
+            .await
+            .map(drop)
+            .inspect_err(|error| {
+                if error.invalidates_pool() {
+                    self.invalidate(epoch);
+                }
+            })
+    }
+
+    fn lane(&self, class: Class) -> &Pool<Factory> {
+        match class {
+            Class::Control | Class::ControlRead | Class::Renewal => &self.control,
+            Class::Offer => &self.offer,
+            Class::Export => &self.export,
+            Class::Integrity => &self.integrity,
+            _ => &self.data,
+        }
+    }
+
+    pub(super) async fn checkout(
+        self: &Arc<Self>,
+        class: Class,
+        deadline: Instant,
+    ) -> Result<Lease, DriverError> {
+        if deadline <= Instant::now() {
+            return Err(DriverError::unavailable());
+        }
+        let epoch = self.epoch();
+        let result = timeout_at(deadline, self.lane(class).get()).await;
+        let socket = match result {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(PoolError::Backend(error))) => {
+                if error.invalidates_pool() {
+                    self.invalidate(epoch)
+                }
+                return Err(error);
+            }
+            _ => return Err(DriverError::unavailable()),
+        };
+        let lease = Lease {
+            socket: Some(socket),
+            pools: self.clone(),
+        };
+        if lease.current() && deadline > Instant::now() {
+            Ok(lease)
+        } else {
+            Err(DriverError::unavailable())
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.data.manager().epoch.load(Ordering::Acquire)
+    }
+
+    fn invalidate(&self, epoch: u64) {
+        // Only the first fault of an epoch purges idle sockets. A late fault
+        // on another old socket cannot tear down its replacements.
+        if self
+            .data
+            .manager()
+            .epoch
+            .compare_exchange(
+                epoch,
+                epoch.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            for pool in [
+                &self.data,
+                &self.control,
+                &self.export,
+                &self.integrity,
+                &self.offer,
+            ] {
+                drop(pool.retain(|client, _| client.epoch != epoch));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn size(&self, class: Class) -> usize {
+        self.lane(class).status().size
+    }
+}
+
+/// Return a connection to the pool only after an acknowledged terminal
+/// command. On cancellation the default path detaches and closes the socket.
+pub(super) struct Lease {
+    socket: Option<Object<Factory>>,
+    pools: Arc<Pools>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            drop(Object::take(socket));
+        }
+    }
+}
+
+impl Lease {
+    fn socket(&self) -> &Physical {
+        self.socket.as_deref().expect("live PostgreSQL lease")
+    }
+
+    fn current(&self) -> bool {
+        !self.socket().client.is_closed() && self.socket().epoch == self.pools.epoch()
+    }
+
+    pub(super) fn client(&self) -> &Client {
+        &self.socket().client
+    }
+    pub(super) fn abort_handle(&self) -> AbortHandle {
+        self.socket().task.abort_handle()
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.pools.invalidate(self.socket().epoch);
+    }
+
+    pub(super) fn return_idle(mut self) {
+        if self.current() {
+            drop(self.socket.take());
+        }
+    }
+}

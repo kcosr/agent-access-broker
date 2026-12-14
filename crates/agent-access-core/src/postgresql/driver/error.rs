@@ -1,0 +1,178 @@
+use std::fmt;
+
+use tokio_postgres::error::{Severity, SqlState};
+
+/// Outcome of the outer database operation. A business refusal may instead
+/// be a successful transaction whose result denies the requested action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Unavailable,
+    NotApplied,
+    Refused,
+    Unknown,
+    Replaced,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    Configuration,
+    CredentialFile,
+    Certificate,
+    Login,
+    Primary,
+    Pool,
+    Transport,
+    Deadline,
+    Statement,
+    Sealed,
+    Authority,
+}
+
+/// Never retain the driver error or attach it as a source. Its nested server
+/// message, constraint detail, file paths or parameters may contain secrets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DriverError {
+    outcome: Outcome,
+    fault: Fault,
+    code: Option<SqlState>,
+}
+
+impl fmt::Debug for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Even a server-defined SQLSTATE should not be copied into logs.
+        f.debug_struct("DriverError")
+            .field("outcome", &self.outcome)
+            .field("fault", &self.fault)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PostgreSQL {:?} ({:?})", self.outcome, self.fault)
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+impl DriverError {
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    pub(crate) fn code(&self) -> Option<&SqlState> {
+        self.code.as_ref()
+    }
+
+    pub(crate) fn replaced() -> Self {
+        Self::new(Outcome::Replaced, Fault::Authority)
+    }
+
+    pub(crate) fn not_applied() -> Self {
+        Self::new(Outcome::NotApplied, Fault::Sealed)
+    }
+
+    pub(crate) fn failed() -> Self {
+        Self::new(Outcome::Failed, Fault::Statement)
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        Self::new(Outcome::Unavailable, Fault::Pool)
+    }
+
+    pub(super) fn new(outcome: Outcome, fault: Fault) -> Self {
+        Self {
+            outcome,
+            fault,
+            code: None,
+        }
+    }
+
+    pub(super) fn deadline(committing: bool) -> Self {
+        Self::new(
+            if committing {
+                Outcome::Unknown
+            } else {
+                Outcome::NotApplied
+            },
+            Fault::Deadline,
+        )
+    }
+
+    pub(super) fn connect(error: tokio_postgres::Error) -> Self {
+        let code = error.code().cloned();
+        let fault = match code.as_ref().map(SqlState::code) {
+            Some(s) if s.starts_with("28") => Fault::Login,
+            Some("25006") => Fault::Primary,
+            _ if tls_failure(&error) => Fault::Certificate,
+            _ => Fault::Transport,
+        };
+        Self {
+            outcome: Outcome::Unavailable,
+            fault,
+            code,
+        }
+    }
+
+    pub(super) fn sql(error: tokio_postgres::Error, committing: bool) -> Self {
+        let code = error.code().cloned();
+        let uncertain = if committing {
+            Outcome::Unknown
+        } else {
+            Outcome::NotApplied
+        };
+        let fatal = error.as_db_error().is_some_and(|db| {
+            matches!(
+                db.parsed_severity(),
+                Some(Severity::Fatal | Severity::Panic)
+            )
+        });
+        let (outcome, fault) = match code.as_ref().map(SqlState::code) {
+            None if !committing && !error.is_closed() && !is_io(&error) => {
+                (Outcome::Failed, Fault::Statement)
+            }
+            None => (uncertain, Fault::Transport),
+            Some(s)
+                if fatal
+                    || s.starts_with("08")
+                    || matches!(s, "40003" | "57P01" | "57P02" | "57P03" | "57P04" | "57P05") =>
+            {
+                (uncertain, Fault::Transport)
+            }
+            Some("25006") => (Outcome::NotApplied, Fault::Primary),
+            Some(s) if s.starts_with("23") => (Outcome::Refused, Fault::Statement),
+            Some("55P03" | "57014" | "40001" | "40P01" | "25P02" | "25P01") => {
+                (Outcome::NotApplied, Fault::Statement)
+            }
+            Some(_) => (Outcome::Failed, Fault::Statement),
+        };
+        Self {
+            outcome,
+            fault,
+            code,
+        }
+    }
+
+    pub(super) fn invalidates_pool(&self) -> bool {
+        matches!(
+            self.fault,
+            Fault::Transport | Fault::Deadline | Fault::Primary
+        )
+    }
+}
+
+fn is_io(error: &tokio_postgres::Error) -> bool {
+    use std::error::Error;
+    error.source().is_some_and(|e| e.is::<std::io::Error>())
+}
+
+fn tls_failure(error: &tokio_postgres::Error) -> bool {
+    use std::error::Error;
+    error.source().is_some_and(|e| {
+        e.is::<rustls::Error>()
+            || e.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+    })
+}

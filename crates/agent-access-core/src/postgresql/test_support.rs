@@ -312,3 +312,49 @@ async fn fixture_restarts_on_the_same_private_address_and_cleans_up() {
     drop(db);
     assert!(!directory.exists());
 }
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_test_servers_can_use_the_same_names_concurrently() {
+    use super::driver::{Class, Driver};
+    use tokio_postgres::types::Type;
+
+    async fn populate(driver: &Driver, tag: &str) {
+        let tx = driver.begin(Class::Offline).await.unwrap();
+        tx.execute_typed("CREATE TABLE public.marker (value text PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+        tx.execute_typed(
+            "INSERT INTO public.marker VALUES ($1)",
+            &[(&tag, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn read(driver: &Driver) -> String {
+        let tx = driver.begin(Class::Read).await.unwrap();
+        let row = tx
+            .query_typed_one("SELECT value FROM public.marker", &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        row.try_get(0).unwrap()
+    }
+
+    let (mut a, b) = tokio::join!(Database::new(), Database::new());
+    assert_ne!(a.root.path(), b.root.path());
+    assert_ne!(a.config().port, b.config().port);
+    let first = Driver::new(a.config());
+    let second = Driver::new(b.config());
+    tokio::join!(populate(&first, "first"), populate(&second, "second"));
+    assert_eq!(read(&first).await, "first");
+    assert_eq!(read(&second).await, "second");
+    let mut mismatched = a.config().clone();
+    mismatched.port = b.config().port;
+    assert!(Driver::new(&mismatched).probe().await.is_err());
+    drop(first);
+    a.stop();
+    assert_eq!(read(&second).await, "second");
+}
