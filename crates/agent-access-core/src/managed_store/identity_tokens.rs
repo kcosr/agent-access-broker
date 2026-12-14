@@ -60,12 +60,15 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
         let tx = self.begin(Class::Exclusive).await?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
-        identity_access::identity_access_conn(&tx, principal).await?;
-        set_token(&tx, ring, principal, token).await?;
-        let result = metadata(&tx, principal).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(result)
+        let staged = async {
+            require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+            identity_access::identity_access_conn(&tx, principal).await?;
+            set_token(&tx, ring, principal, token).await?;
+            let result = metadata(&tx, principal).await?;
+            Ok(result)
+        }
+        .await;
+        tx.finish(staged).await
     }
 
     pub async fn reveal_identity_token(
@@ -89,9 +92,10 @@ impl ManagedStore {
         principal: &str,
     ) -> Result<IdentityTokenMetadata, ManagedStoreError> {
         let tx = self.begin(Class::Exclusive).await?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
-        identity_access::identity_access_conn(&tx, principal).await?;
-        let changed = tx
+        let staged = async {
+            require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+            identity_access::identity_access_conn(&tx, principal).await?;
+            let changed = tx
             .execute(
                 "UPDATE principal_identity_tokens SET fingerprint=NULL, key_id=NULL, nonce=NULL,
                  ciphertext=NULL, revision=revision+1, updated_at=$2 WHERE principal_id=$1",
@@ -99,10 +103,12 @@ impl ManagedStore {
             )
             .await
             .map_err(sql_unavailable)?;
-        require_updated(changed)?;
-        let result = metadata(&tx, principal).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(result)
+            require_updated(changed)?;
+            let result = metadata(&tx, principal).await?;
+            Ok(result)
+        }
+        .await;
+        tx.finish(staged).await
     }
 
     /// Changes the token's path settings, never its secret. A change advances
@@ -124,28 +130,31 @@ impl ManagedStore {
             return Err(input_invalid("expectedRevision must be positive"));
         }
         let tx = self.begin(Class::Exclusive).await?;
-        require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
-        identity_access::identity_access_conn(&tx, principal).await?;
-        let before = metadata(&tx, principal).await?;
-        if before.revision != expected_revision {
-            return Err(ManagedStoreError::IdentityVersionConflict);
-        }
-        let enabled = update.enabled.unwrap_or(before.enabled);
-        let read_only = update.read_only.unwrap_or(before.read_only);
-        if (enabled, read_only) != (before.enabled, before.read_only) {
-            let changed = tx
-                .execute(
-                    "UPDATE principal_identity_tokens SET enabled=$2, read_only=$3,
+        let staged = async {
+            require_interactive_principal(&principal_by_id_without_groups(&tx, principal).await?)?;
+            identity_access::identity_access_conn(&tx, principal).await?;
+            let before = metadata(&tx, principal).await?;
+            if before.revision != expected_revision {
+                return Err(ManagedStoreError::IdentityVersionConflict);
+            }
+            let enabled = update.enabled.unwrap_or(before.enabled);
+            let read_only = update.read_only.unwrap_or(before.read_only);
+            if (enabled, read_only) != (before.enabled, before.read_only) {
+                let changed = tx
+                    .execute(
+                        "UPDATE principal_identity_tokens SET enabled=$2, read_only=$3,
                      revision=revision+1, updated_at=$4 WHERE principal_id=$1",
-                    bind![principal, enabled, read_only, now_string()],
-                )
-                .await
-                .map_err(sql_unavailable)?;
-            require_updated(changed)?;
+                        bind![principal, enabled, read_only, now_string()],
+                    )
+                    .await
+                    .map_err(sql_unavailable)?;
+                require_updated(changed)?;
+            }
+            let after = metadata(&tx, principal).await?;
+            Ok((before, after))
         }
-        let after = metadata(&tx, principal).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok((before, after))
+        .await;
+        tx.finish(staged).await
     }
 
     #[cfg(test)]

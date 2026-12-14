@@ -100,9 +100,8 @@ impl ManagedStore {
             return Err(ManagedStoreError::MicrosoftObjectIdRequired);
         }
         let tx = self.begin(Class::Exclusive).await?;
-        let record = create_tx(&tx, &request).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(record)
+        let staged = create_tx(&tx, &request).await;
+        tx.finish(staged).await
     }
 
     pub async fn update_microsoft_enrollment(
@@ -118,46 +117,48 @@ impl ManagedStore {
             return Err(ManagedStoreError::MicrosoftObjectIdRequired);
         }
         let tx = self.begin(Class::Exclusive).await?;
-        let principal = principal_by_id_without_groups(&tx, &request.principal_id).await?;
-        require_interactive_principal(&principal)?;
-        let current = require_current(
-            &tx,
-            &request.principal_id,
-            &request.enrollment_id,
-            request.expected_revision,
-        )
-        .await?;
-        let provider = require_preparation_provider(&tx, request.provider_generation).await?;
-        if current.tenant_id != provider.tenant_id {
-            return Err(ManagedStoreError::OidcLoginMethodConflict);
-        }
-        if current.match_email == email {
-            tx.commit().await.map_err(sql_unavailable)?;
-            return Ok(current);
-        }
-        let revision = current
-            .revision
-            .checked_add(1)
-            .filter(|revision| *revision <= i64::MAX as u64)
-            .ok_or_else(|| input_invalid("Microsoft enrollment revision is exhausted"))?;
-        tx.execute(
-            "UPDATE pending_microsoft_enrollments SET match_email = $2, revision = $3,
+        let staged = async {
+            let principal = principal_by_id_without_groups(&tx, &request.principal_id).await?;
+            require_interactive_principal(&principal)?;
+            let current = require_current(
+                &tx,
+                &request.principal_id,
+                &request.enrollment_id,
+                request.expected_revision,
+            )
+            .await?;
+            let provider = require_preparation_provider(&tx, request.provider_generation).await?;
+            if current.tenant_id != provider.tenant_id {
+                return Err(ManagedStoreError::OidcLoginMethodConflict);
+            }
+            if current.match_email == email {
+                return Ok(current);
+            }
+            let revision = current
+                .revision
+                .checked_add(1)
+                .filter(|revision| *revision <= i64::MAX as u64)
+                .ok_or_else(|| input_invalid("Microsoft enrollment revision is exhausted"))?;
+            tx.execute(
+                "UPDATE pending_microsoft_enrollments SET match_email = $2, revision = $3,
              updated_at = $4, updated_by = $5 WHERE enrollment_id = $1",
-            bind![
-                current.enrollment_id,
-                email,
-                revision as i64,
-                normalized_now_string(),
-                request.actor
-            ],
-        )
-        .await
-        .map_err(map_oidc_method_insert_error)?;
-        let record = read(&tx, &request.principal_id)
-            .await?
-            .ok_or(ManagedStoreError::OidcLoginMethodConflict)?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(record)
+                bind![
+                    current.enrollment_id,
+                    email,
+                    revision as i64,
+                    normalized_now_string(),
+                    request.actor
+                ],
+            )
+            .await
+            .map_err(map_oidc_method_insert_error)?;
+            let record = read(&tx, &request.principal_id)
+                .await?
+                .ok_or(ManagedStoreError::OidcLoginMethodConflict)?;
+            Ok(record)
+        }
+        .await;
+        tx.finish(staged).await
     }
 
     pub async fn cancel_microsoft_enrollment(
@@ -168,22 +169,25 @@ impl ManagedStore {
         validate_canonical_uuid(&request.enrollment_id, "enrollmentId")?;
         validate_actor(&request.actor)?;
         let tx = self.begin(Class::Exclusive).await?;
-        principal_by_id_without_groups(&tx, &request.principal_id).await?;
-        let current = require_current(
-            &tx,
-            &request.principal_id,
-            &request.enrollment_id,
-            request.expected_revision,
-        )
-        .await?;
-        tx.execute(
-            "DELETE FROM pending_microsoft_enrollments WHERE enrollment_id = $1",
-            bind![&current.enrollment_id],
-        )
-        .await
-        .map_err(sql_unavailable)?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(current)
+        let staged = async {
+            principal_by_id_without_groups(&tx, &request.principal_id).await?;
+            let current = require_current(
+                &tx,
+                &request.principal_id,
+                &request.enrollment_id,
+                request.expected_revision,
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM pending_microsoft_enrollments WHERE enrollment_id = $1",
+                bind![&current.enrollment_id],
+            )
+            .await
+            .map_err(sql_unavailable)?;
+            Ok(current)
+        }
+        .await;
+        tx.finish(staged).await
     }
 }
 

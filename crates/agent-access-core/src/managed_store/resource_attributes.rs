@@ -42,42 +42,45 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
     ) -> Result<ResourceAttributes, ManagedStoreError> {
         let tx = self.begin(Class::Snapshot).await?;
-        let record = resources::resource_metadata_by_id(&tx, &binding.resource_id).await?;
-        let definition = &record.definition;
-        if record.version != binding.resource_version
-            || definition.resource_type != binding.resource_type
-            || definition.selector
-                != (ResourceSelector::Exact {
-                    value: binding.selector_value.clone(),
-                })
-        {
-            return Err(ManagedStoreError::VersionConflict);
-        }
-        if !definition.enabled
-            || !definition
-                .allowed_execution_contexts
+        let staged = async {
+            let record = resources::resource_metadata_by_id(&tx, &binding.resource_id).await?;
+            let definition = &record.definition;
+            if record.version != binding.resource_version
+                || definition.resource_type != binding.resource_type
+                || definition.selector
+                    != (ResourceSelector::Exact {
+                        value: binding.selector_value.clone(),
+                    })
+            {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            if !definition.enabled
+                || !definition
+                    .allowed_execution_contexts
+                    .iter()
+                    .any(|value| value == context)
+                || binding.material_versions.is_empty()
+            {
+                return Err(input_invalid(
+                    "resource private configuration is unavailable",
+                ));
+            }
+            let material = rows(&tx, Some(&binding.resource_id)).await?;
+            let material_versions = material
                 .iter()
-                .any(|value| value == context)
-            || binding.material_versions.is_empty()
-        {
-            return Err(input_invalid(
-                "resource private configuration is unavailable",
-            ));
+                .map(|row| (row.name.clone(), row.material_version.clone()))
+                .collect::<BTreeMap<_, _>>();
+            if material_versions != binding.material_versions {
+                return Err(ManagedStoreError::VersionConflict);
+            }
+            let mut result = BTreeMap::new();
+            for row in material {
+                result.insert(row.name.clone(), decrypt(ring, &row)?);
+            }
+            Ok(ResourceAttributes::from(result))
         }
-        let material = rows(&tx, Some(&binding.resource_id)).await?;
-        let material_versions = material
-            .iter()
-            .map(|row| (row.name.clone(), row.material_version.clone()))
-            .collect::<BTreeMap<_, _>>();
-        if material_versions != binding.material_versions {
-            return Err(ManagedStoreError::VersionConflict);
-        }
-        let mut result = BTreeMap::new();
-        for row in material {
-            result.insert(row.name.clone(), decrypt(ring, &row)?);
-        }
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(ResourceAttributes::from(result))
+        .await;
+        tx.finish(staged).await
     }
 }
 
@@ -118,53 +121,56 @@ impl ManagedStore {
         ring: &CredentialKeyRing,
     ) -> Result<Vec<CommandResourceAttributes>, ManagedStoreError> {
         let tx = self.begin(Class::Snapshot).await?;
-        let mut resolved = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let record = resources::resource_metadata_by_id(&tx, &entry.resource_id).await?;
-            let definition = &record.definition;
-            if record.version != entry.fence.version
-                || record.created_at != entry.fence.created_at
-                || definition.display_name != entry.display_name
-                || definition.resource_type != entry.resource_type
-                || definition.selector
-                    != (ResourceSelector::Exact {
-                        value: entry.selector_value.clone(),
-                    })
-            {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            if !definition.enabled
-                || !definition
-                    .allowed_execution_contexts
+        let staged = async {
+            let mut resolved = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let record = resources::resource_metadata_by_id(&tx, &entry.resource_id).await?;
+                let definition = &record.definition;
+                if record.version != entry.fence.version
+                    || record.created_at != entry.fence.created_at
+                    || definition.display_name != entry.display_name
+                    || definition.resource_type != entry.resource_type
+                    || definition.selector
+                        != (ResourceSelector::Exact {
+                            value: entry.selector_value.clone(),
+                        })
+                {
+                    return Err(ManagedStoreError::VersionConflict);
+                }
+                if !definition.enabled
+                    || !definition
+                        .allowed_execution_contexts
+                        .iter()
+                        .any(|value| value == context)
+                {
+                    return Err(input_invalid("resource is unavailable in this context"));
+                }
+                let material = rows(&tx, Some(&entry.resource_id)).await?;
+                let material_versions = material
                     .iter()
-                    .any(|value| value == context)
-            {
-                return Err(input_invalid("resource is unavailable in this context"));
+                    .map(|row| (row.name.clone(), row.material_version.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                let admitted = entry
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.material_versions.clone())
+                    .unwrap_or_default();
+                if material_versions != admitted {
+                    return Err(ManagedStoreError::VersionConflict);
+                }
+                let mut values = CommandResourceAttributes::new();
+                for row in material {
+                    values.insert(
+                        row.name.clone(),
+                        zeroize::Zeroizing::new(decrypt(ring, &row)?),
+                    );
+                }
+                resolved.push(values);
             }
-            let material = rows(&tx, Some(&entry.resource_id)).await?;
-            let material_versions = material
-                .iter()
-                .map(|row| (row.name.clone(), row.material_version.clone()))
-                .collect::<BTreeMap<_, _>>();
-            let admitted = entry
-                .binding
-                .as_ref()
-                .map(|binding| binding.material_versions.clone())
-                .unwrap_or_default();
-            if material_versions != admitted {
-                return Err(ManagedStoreError::VersionConflict);
-            }
-            let mut values = CommandResourceAttributes::new();
-            for row in material {
-                values.insert(
-                    row.name.clone(),
-                    zeroize::Zeroizing::new(decrypt(ring, &row)?),
-                );
-            }
-            resolved.push(values);
+            Ok(resolved)
         }
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(resolved)
+        .await;
+        tx.finish(staged).await
     }
 }
 

@@ -91,6 +91,49 @@ async fn managed_rejections_reuse_the_guarded_backend() {
 }
 
 #[tokio::test]
+async fn missing_accounts_and_resource_bindings_return_the_backend_to_the_pool() {
+    let (_temp, store, ring, _, _) = material_fence_fixture().await;
+    let writer = managed_backend_id(&store, Class::Exclusive).await;
+    let reader = managed_backend_id(&store, Class::Snapshot).await;
+    let binding = ResourceAttributeBinding {
+        resource_id: "missing".into(),
+        resource_type: ResourceType::from_static("test_destination"),
+        selector_value: "missing".into(),
+        resource_version: 1,
+        material_versions: Default::default(),
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            store.remove_identity_token("missing").await,
+            Err(ManagedStoreError::PrincipalNotFound)
+        ));
+        assert!(matches!(
+            store.add_group("missing", "agents", "admin").await,
+            Err(ManagedStoreError::PrincipalNotFound)
+        ));
+        assert!(matches!(
+            store
+                .cancel_microsoft_enrollment(MicrosoftEnrollmentCancelRequest {
+                    principal_id: "missing".into(),
+                    enrollment_id: Uuid::new_v4().to_string(),
+                    expected_revision: 1,
+                    actor: "admin".into(),
+                })
+                .await,
+            Err(ManagedStoreError::PrincipalNotFound)
+        ));
+        assert!(matches!(
+            store
+                .resolve_resource_attributes(&binding, "local", &ring)
+                .await,
+            Err(ManagedStoreError::ResourceNotFound)
+        ));
+        assert_eq!(managed_backend_id(&store, Class::Exclusive).await, writer);
+        assert_eq!(managed_backend_id(&store, Class::Snapshot).await, reader);
+    }
+}
+
+#[tokio::test]
 async fn policy_grants_fetch_children_in_one_exchange_and_validate_order() {
     let (_temp, store) = identity_test_store().await;
     let client = store.pg_client().await;

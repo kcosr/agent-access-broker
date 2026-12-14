@@ -240,10 +240,8 @@ impl ManagedStore {
     ) -> Result<ManagedManagementAuthority, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         let tx = self.begin(Class::Snapshot).await?;
-        let authority =
-            management_authority_conn(self.microsoft_directory, &tx, principal_id).await?;
-        tx.commit().await.map_err(sql_unavailable)?;
-        Ok(authority)
+        let staged = management_authority_conn(self.microsoft_directory, &tx, principal_id).await;
+        tx.finish(staged).await
     }
     pub async fn effective_service_policy_management_services(
         &self,
@@ -311,6 +309,7 @@ impl ManagedStore {
             write.setting.validate(write.configured)?;
         }
         let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
         let principal =
             principal_by_id(self.microsoft_directory, &tx, &request.principal_id).await?;
         let role = request.role.unwrap_or(principal.role);
@@ -395,8 +394,9 @@ impl ManagedStore {
             removed_services,
             revoked_admin_token_ids,
         };
-        tx.commit().await.map_err(sql_unavailable)?;
         Ok(result)
+        }.await;
+        tx.finish(staged).await
     }
     pub async fn put_service_policy_management_assignment(
         &self,
@@ -406,6 +406,7 @@ impl ManagedStore {
         validate_principal_id(&request.principal_id)?;
         validate_actor(&request.created_by)?;
         let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
         let authority =
             management_authority_conn(self.microsoft_directory, &tx, &request.principal_id).await?;
         if authority.principal.role != PrincipalRole::ServicePolicyManager {
@@ -419,8 +420,9 @@ impl ManagedStore {
             .into_iter()
             .find(|assignment| assignment.principal_id == request.principal_id)
             .ok_or(ManagedStoreError::PrincipalNotFound)?;
-        tx.commit().await.map_err(sql_unavailable)?;
         Ok(assignment)
+        }.await;
+        tx.finish(staged).await
     }
     pub async fn delete_service_policy_management_assignment(
         &self,
@@ -430,9 +432,11 @@ impl ManagedStore {
         validate_policy_grant_service_field(service)?;
         validate_principal_id(principal_id)?;
         let tx = self.begin(Class::Exclusive).await?;
+        let staged = async {
         let changed = tx.execute("DELETE FROM service_policy_management_assignments WHERE service=$1 AND principal_id=$2",bind![service,principal_id]).await.map_err(sql_unavailable)?;
-        tx.commit().await.map_err(sql_unavailable)?;
         Ok(changed != 0)
+        }.await;
+        tx.finish(staged).await
     }
     pub async fn service_policy_management_assignments(
         &self,
