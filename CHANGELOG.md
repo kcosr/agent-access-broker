@@ -267,10 +267,11 @@ All notable changes to this project are documented in this file.
   [attachment media policy](docs/configuration.md#jira-and-confluence-attachment-media-policy).
   ([#95](https://github.com/kcosr/agent-access-broker/pull/95))
 
-- **Comment inclusion extends host and presentation contracts.** Downstream hosts
-  constructing `AdmittedRequestParts` must supply `companion_reads_authorized`.
-  Set it to `false` unless the host proves every declared direct companion read
-  for the admitted resources in the selected credential mode. `ApiActionSpec`
+- **Host and provider changes for optional reads.** Downstream hosts must set
+  `AdmittedRequestParts.authorized_companion_reads` to the direct reads proved
+  for the admitted resources in the selected mode, defaulting to an empty set.
+  Providers check `companion_read_authorized(action)` for each read needed by
+  an inclusion. Test builders use `authorize_companion_read(name)`. `ApiActionSpec`
   literals also require `companion_read_actions`; use an empty vector when the
   declaration is absent. Upgrade the CLI with the Broker for optional included
   comment bodies; their declared presence is now expressed by `bodyFields`.

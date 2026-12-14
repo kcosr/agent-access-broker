@@ -2165,7 +2165,8 @@ selected ADF, text and Markdown, and exercise typed CLI, JSON send and
 stdio MCP. Missing companion grants and a different winning credential mode
 must deny body inclusion before content requests while ordinary reads remain
 usable. Separate core tests cover exact resources, precedence, caller ceilings,
-snapshot use and direct-only companion proofs.
+snapshot use, independent direct companion proofs and their preservation
+across SDK request cloning and reconstruction.
 
 Capability projection tests require `outputContentFormats` and matching
 `bodyFields` for exactly the eight Jira body actions. No-body actions expose no

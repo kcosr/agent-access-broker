@@ -217,6 +217,7 @@ impl BackendConfig for Fixture {
                 action("with.companion", "document_location")
                     .read_only()
                     .companion_read("view")
+                    .companion_read("universal")
                     .lookup(LookupRequirement::ScopeResolution),
             ])
     }
@@ -301,7 +302,11 @@ impl Provider for Fixture {
         } else {
             let authority = request.containment_authorization().unwrap();
             authority.check_same_location(authority.evidence())?;
-            json!({"level":authority.evidence_level(),"universal":request.universal_reach(),"companion":request.companion_reads_authorized()})
+            json!({
+                "level": authority.evidence_level(), "universal": request.universal_reach(),
+                "companion": request.companion_read_authorized("view"),
+                "secondCompanion": request.companion_read_authorized("universal")
+            })
         };
         Ok(ProviderResult::new(result)
             .with_audit(json!({"locationProof":{"finalCheck":"matched"}})))
@@ -512,8 +517,8 @@ fn token(resources: ResourceSelection, action: &str) -> ParsedAgentInvokeTokenCa
         read_only_access: false,
         caveats: AgentInvokeTokenCaveats {
             read_only: false,
-            allowed_services: None,
-            allowed_execution_contexts: None,
+            allowed_services: Some(vec![SERVICE.into()]),
+            allowed_execution_contexts: Some(vec![context()]),
             service_restrictions: Some(BTreeMap::from([(
                 SERVICE.into(),
                 crate::AgentTokenServiceRestriction {
@@ -523,6 +528,27 @@ fn token(resources: ResourceSelection, action: &str) -> ParsedAgentInvokeTokenCa
             )])),
         },
     }
+}
+fn token_operation(
+    action: &str,
+    ceiling: &ParsedAgentInvokeTokenCaveats<'_>,
+) -> GovernedOperationContext {
+    let mut invocation = operation(action);
+    invocation.operation.identity.source = Some(IdentitySourceAudit {
+        application_id: None,
+        key_id: None,
+        name: "broker".into(),
+        kind: "broker_tokens".into(),
+        token_header: "Authorization".into(),
+        token_scheme: "Bearer".into(),
+        token_class: Some(BrokerTokenClass::AgentInvoke),
+        token_id: Some("fixture-token".into()),
+        namespace: None,
+        binding_id: None,
+        read_only_access: None,
+        token_scopes: Some(serde_json::to_value(&ceiling.caveats).unwrap()),
+    });
+    invocation
 }
 fn admit(
     runtime: &BrokerRuntime,
@@ -765,21 +791,7 @@ async fn large_decidable_disjoint_token_collection_denies_before_provider_work()
                 .access
                 .is_empty()
         );
-        let mut invocation = operation("search");
-        invocation.operation.identity.source = Some(IdentitySourceAudit {
-            application_id: None,
-            key_id: None,
-            name: "broker".into(),
-            kind: "broker_tokens".into(),
-            token_header: "Authorization".into(),
-            token_scheme: "Bearer".into(),
-            token_class: Some(BrokerTokenClass::AgentInvoke),
-            token_id: Some("fixture-token".into()),
-            namespace: None,
-            binding_id: None,
-            read_only_access: None,
-            token_scopes: Some(serde_json::to_value(&ceiling.caveats).unwrap()),
-        });
+        let invocation = token_operation("search", &ceiling);
         let denied = runtime
             .invoke(invocation, InvokeRequest::new(json!({})))
             .await;
@@ -2203,7 +2215,28 @@ async fn optional_containment_hints_use_same_mode_and_complete_evidence() {
     let companion = runtime
         .invoke(operation("with.companion"), InvokeRequest::new(json!({})))
         .await;
-    assert_eq!(companion.envelope.result.unwrap()["companion"], true);
+    let result = companion.envelope.result.unwrap();
+    assert_eq!(result["companion"], true);
+    assert_eq!(result["secondCompanion"], true);
+    let mut ceiling = token(selection(&["all"], &[]), "with.companion");
+    ceiling
+        .caveats
+        .service_restrictions
+        .as_mut()
+        .unwrap()
+        .get_mut(SERVICE)
+        .unwrap()
+        .actions
+        .push("view".into());
+    let limited = runtime
+        .invoke(
+            token_operation("with.companion", &ceiling),
+            InvokeRequest::new(json!({})),
+        )
+        .await;
+    let result = limited.envelope.result.unwrap();
+    assert_eq!(result["companion"], true);
+    assert_eq!(result["secondCompanion"], false);
     let universal = runtime
         .invoke(operation("universal"), InvokeRequest::new(json!({})))
         .await;
@@ -2223,7 +2256,9 @@ async fn optional_containment_hints_use_same_mode_and_complete_evidence() {
     let companion = runtime
         .invoke(operation("with.companion"), InvokeRequest::new(json!({})))
         .await;
-    assert_eq!(companion.envelope.result.unwrap()["companion"], false);
+    let result = companion.envelope.result.unwrap();
+    assert_eq!(result["companion"], false);
+    assert_eq!(result["secondCompanion"], true);
     let universal = runtime
         .invoke(operation("universal"), InvokeRequest::new(json!({})))
         .await;

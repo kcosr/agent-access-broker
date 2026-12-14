@@ -1518,7 +1518,7 @@ impl BrokerRuntime {
         source: &ContainmentAuthorization,
         token: Option<&ParsedAgentInvokeTokenCaveats<'_>>,
         selected_mode: &str,
-    ) -> bool {
+    ) -> BTreeSet<String> {
         if action.companion_read_actions.is_empty()
             || !action.read_only
             || action.native_search.is_some()
@@ -1529,41 +1529,47 @@ impl BrokerRuntime {
                 ScopedMcpNameSource::CanonicalAction
             )
         {
-            return false;
+            return BTreeSet::new();
         }
-        action.companion_read_actions.iter().all(|name| {
-            let Some(companion) = self.served_action_descriptor(service, name) else {
-                return false;
-            };
-            if name == &action.action
-                || !companion.read_only
-                || companion.native_search.is_some()
-                || companion.requires_resource_attributes
-                || !matches!(companion.io, ActionIo::Json)
-                || !matches!(
-                    companion.scoped_mcp_name_source,
-                    ScopedMcpNameSource::CanonicalAction
+        action
+            .companion_read_actions
+            .iter()
+            .filter(|&name| {
+                let Some(companion) = self.served_action_descriptor(service, name) else {
+                    return false;
+                };
+                if name == &action.action
+                    || !companion.read_only
+                    || companion.native_search.is_some()
+                    || companion.requires_resource_attributes
+                    || !matches!(companion.io, ActionIo::Json)
+                    || !matches!(
+                        companion.scoped_mcp_name_source,
+                        ScopedMcpNameSource::CanonicalAction
+                    )
+                    || self
+                        .enforce_agent_invoke_token_caveats_with(token, service, name, context)
+                        .is_err()
+                {
+                    return false;
+                }
+                let (level, _) = self.containment_lookup_requirements(
+                    snapshot, identity, context, service, name, token,
+                );
+                self.admit_containment_evidence(
+                    snapshot,
+                    identity,
+                    context,
+                    service,
+                    name,
+                    token,
+                    source.evidence().clone(),
+                    level,
                 )
-                || self
-                    .enforce_agent_invoke_token_caveats_with(token, service, name, context)
-                    .is_err()
-            {
-                return false;
-            }
-            let (level, _) = self
-                .containment_lookup_requirements(snapshot, identity, context, service, name, token);
-            self.admit_containment_evidence(
-                snapshot,
-                identity,
-                context,
-                service,
-                name,
-                token,
-                source.evidence().clone(),
-                level,
-            )
-            .is_ok_and(|admission| admission.policy.credential_mode == selected_mode)
-        })
+                .is_ok_and(|admission| admission.policy.credential_mode == selected_mode)
+            })
+            .cloned()
+            .collect()
     }
 }
 

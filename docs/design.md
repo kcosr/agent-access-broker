@@ -794,9 +794,10 @@ the admitted snapshot and all identity, context, token, resource and read-only
 ceilings. Each ordinary winning grant must select the primary's credential mode;
 there is no fallback to another grant, recursive companion traversal, credential
 acquisition or upstream request for the proof. The immutable
-`companion_reads_authorized()` result defaults to false, and the ordinary source
-operation stays usable when it is false. The provider gates its optional expanded
-read on that proof and reuses the source execution credential and exact scopes.
+`companion_read_authorized(action)` proof defaults to false for each name.
+A provider checks all direct reads needed by the requested expansion and reuses
+the source execution credential and exact scopes. Missing proofs for other
+expansions leave the requested reads and the base operation usable.
 Static `companionReadActions` discovery metadata describes dependencies without
 exposing the proof result. See [the SDK contract](provider-sdk.md#companion-reads).
 

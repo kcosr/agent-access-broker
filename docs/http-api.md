@@ -617,9 +617,9 @@ schema variants expose it as `x-agent-access-documentation`. MCP action details
 return it while initial MCP tool definitions include only concise guidance.
 Native actions with optional companion reads advertise `companionReadActions`
 in capabilities, service detail and the catalog. OpenAPI and send-schema variants
-use `x-agent-access-companion-read-actions`. This static list names required
-same-scope reads; it does not assert that the caller has the same-mode authority
-needed for an optional inclusion. See [companion reads](provider-sdk.md#companion-reads).
+use `x-agent-access-companion-read-actions`. This static list names possible
+same-scope reads. Action documentation identifies which reads each inclusion
+requires. The host proves same-mode access to each read at invocation time. See [companion reads](provider-sdk.md#companion-reads).
 
 Jira JQL and Confluence CQL syntax, unsupported fields/operators/functions, and
 query complexity limits return `input_invalid`. Scope resolution and returned

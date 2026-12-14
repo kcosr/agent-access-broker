@@ -5880,7 +5880,7 @@ impl BrokerRuntime {
             token_caveats.as_ref(),
             &policy.credential_mode,
         );
-        let companion_reads_authorized = match &authority {
+        let authorized_companion_reads = match &authority {
             InvocationAuthority::Containment(source) => self.admitted_containment_companion_reads(
                 &policy_snapshot,
                 &identity,
@@ -5915,7 +5915,7 @@ impl BrokerRuntime {
                 credential_mode,
                 authority,
                 universal_reach,
-                companion_reads_authorized,
+                authorized_companion_reads: authorized_companion_reads.into(),
                 inputs: request.inputs,
                 execution: credentials,
                 lookup_access,

@@ -193,7 +193,9 @@ actions and exposes typed wrappers for supported services.
   properties are absent; an eligible missing/null parent becomes null, meaning
   no parent was returned. Subtasks do not enumerate all epic children.
 - Optional companion reads use a flat native action declaration and a host-issued
-  same-mode proof under the admitted snapshot and every ordinary caller ceiling.
+  same-mode proof per direct action under the admitted snapshot and every
+  ordinary caller ceiling. Check all proofs for the requested inclusions
+  independently. Never require grants for unrelated optional reads.
   Never evaluate policy inside a provider, recurse through companion declarations,
   fall back to lower grants, or widen the source scopes. A false proof leaves the
   primary action usable; gate only the optional body read. Jira issue comments

@@ -2,7 +2,7 @@
 use super::*;
 
 fn body_invocation(action: &str, inputs: Value) -> ProviderInvocation {
-    InvocationBuilder::new("jira", action)
+    let mut builder = InvocationBuilder::new("jira", action)
         .inputs(inputs)
         .resources(BTreeMap::from([(
             "project".to_string(),
@@ -11,8 +11,11 @@ fn body_invocation(action: &str, inputs: Value) -> ProviderInvocation {
         .credential_mode(CredentialMode::PerUser)
         .credential(test_per_user_credential())
         .lookup_credential(test_lookup_credential())
-        .companion_reads_authorized(true)
-        .build()
+        .authorize_companion_read("comment.view");
+    if action == "issue.view" {
+        builder = builder.authorize_companion_read("comment.list");
+    }
+    builder.build()
 }
 
 fn collection_backend(count: u32) -> Arc<StubJiraBackend> {
@@ -173,16 +176,23 @@ async fn body_flags_require_host_proof_before_provider_confirmation() {
     let backend = collection_backend(1);
     let provider =
         JiraProvider::with_backend(jira_config(), ProviderLimits::default(), backend.clone());
-    for (action, flag) in [
-        ("issue.view", "includeComments"),
-        ("comment.list", "includeBodies"),
+    for (action, flag, proof) in [
+        ("issue.view", "includeComments", None),
+        ("issue.view", "includeComments", Some("comment.list")),
+        ("issue.view", "includeComments", Some("comment.view")),
+        ("comment.list", "includeBodies", None),
+        ("comment.list", "includeBodies", Some("comment.list")),
     ] {
+        let mut invocation = InvocationBuilder::from(per_user_invocation(
+            action,
+            json!({"issue":"PROJ-1", flag:true}),
+            vec![],
+        ));
+        if let Some(name) = proof {
+            invocation = invocation.authorize_companion_read(name);
+        }
         let error = provider
-            .invoke_checked(per_user_invocation(
-                action,
-                json!({"issue":"PROJ-1", flag:true}),
-                vec![],
-            ))
+            .invoke_checked(invocation.build())
             .await
             .unwrap_err();
         assert_eq!(error.reason_code(), ReasonCode::ServiceActionDenied);

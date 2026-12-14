@@ -1102,7 +1102,10 @@ impl JiraProvider {
         request: ProviderInvocation,
     ) -> Result<ProviderResult, ProviderError> {
         let (locator, include_comments) = parse_issue_view_inputs(request.inputs(), &self.config)?;
-        if include_comments && !request.companion_reads_authorized() {
+        if include_comments
+            && !(request.companion_read_authorized("comment.list")
+                && request.companion_read_authorized("comment.view"))
+        {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Including Jira comments requires comment.list and comment.view in the same credential mode",
@@ -2398,7 +2401,7 @@ impl JiraProvider {
         request: ProviderInvocation,
     ) -> Result<ProviderResult, ProviderError> {
         let inputs = parse_comment_list_inputs(request.inputs(), &self.config)?;
-        if inputs.include_bodies && !request.companion_reads_authorized() {
+        if inputs.include_bodies && !request.companion_read_authorized("comment.view") {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "Including Jira comment bodies requires comment.view in the same credential mode",

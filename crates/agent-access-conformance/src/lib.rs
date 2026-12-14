@@ -841,7 +841,7 @@ impl ConformanceProvider {
         item: &str,
     ) -> Result<ProviderResult, ProviderError> {
         let include_note = parse::<ViewInputs>(request.inputs())?.include_note;
-        if include_note && !request.companion_reads_authorized() {
+        if include_note && !request.companion_read_authorized("item.note.view") {
             return Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
                 "including a note requires item.note.view authority with the same credential mode",
@@ -1559,17 +1559,17 @@ mod tests {
         }
         for include_note in [false, true] {
             for universal_reach in [false, true] {
+                let mut builder = InvocationBuilder::from(invocation(
+                    "item.view",
+                    json!({"item": "shelf/item", "includeNote": include_note}),
+                    Vec::new(),
+                ))
+                .universal_reach(universal_reach);
+                if include_note {
+                    builder = builder.authorize_companion_read("item.note.view");
+                }
                 let source = provider
-                    .checked_invoke(
-                        InvocationBuilder::from(invocation(
-                            "item.view",
-                            json!({"item": "shelf/item", "includeNote": include_note}),
-                            Vec::new(),
-                        ))
-                        .companion_reads_authorized(include_note)
-                        .universal_reach(universal_reach)
-                        .build(),
-                    )
+                    .checked_invoke(builder.build())
                     .await
                     .unwrap()
                     .result;
