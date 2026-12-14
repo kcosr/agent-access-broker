@@ -137,7 +137,7 @@ async fn check_mcp(broker: &RunningBroker, cases: &[(&str, Value, &Value, &[&str
     let local_listing = local.request("tools/list", json!({})).await;
     let http = HttpMcp::start(broker, "jira", "agent-token", false).await;
     let listing = http.list().await;
-    for &(action, ref inputs, expected, sensitive) in cases {
+    for (index, &(action, ref inputs, expected, sensitive)) in cases.iter().enumerate() {
         let local_tool = tool(&local_listing, action);
         let remote_tool = tool(&listing, action);
         for current in [local_tool, remote_tool] {
@@ -162,9 +162,29 @@ async fn check_mcp(broker: &RunningBroker, cases: &[(&str, Value, &Value, &[&str
                 json!(sensitive)
             );
         }
+        let file = broker.directory().join(format!("mcp-{index}.json"));
+        let saved = local
+            .request(
+                "tools/call",
+                json!({
+                    "name":local_tool["name"],"arguments":{"inputs":inputs,"outputPath":file}
+                }),
+            )
+            .await;
+        assert_eq!(saved["result"]["isError"], false, "{saved}");
+        assert!(saved["result"].get("_meta").is_none());
+        check_saved(&saved["result"]["structuredContent"], &file, expected);
     }
     http.close().await;
     local.finish().await;
+}
+
+fn check_saved(receipt: &Value, file: &std::path::Path, expected: &Value) {
+    assert_eq!(receipt["output"]["sensitive"], true);
+    assert!(receipt.get("result").is_none());
+    assert!(!receipt.to_string().contains(NOTE));
+    let stored: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(&stored["result"], expected);
 }
 
 fn check_audit(broker: &RunningBroker, actions: &[&str]) {
@@ -306,4 +326,189 @@ async fn notes_require_view_in_the_list_credential_mode() {
         check_audit(&broker, &[LIST]);
         stop(broker).await;
     }
+}
+
+const ISSUE: &str = "issue.view";
+const ISSUE_SENSITIVE: &[&str] = &["/result/worklogPage", "/result/timeTracking"];
+
+async fn mount_issue_view(server: &MockServer, tracking: Value) {
+    mount(server).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/PROJ-1")))
+        .and(query_param("expand", "names,schema"))
+        .and(query_param(
+            "fields",
+            "*all,-comment,-attachment,-worklog,-subtasks,-parent,-issuelinks",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"10001","key":"PROJ-1","names":{},"schema":{},
+            "fields":{
+                "project":{"key":"PROJ"},"summary":"Combined read",
+                "issuetype":{"name":"Task"},"status":{"name":"Open"},
+                "description":jira_adf_text("Issue text"),
+                "timetracking":tracking,"worklog":{"worklogs":[entry()]}
+            }
+        })))
+        .mount(server)
+        .await;
+    for locator in ["PROJ-1", "10001"] {
+        Mock::given(method("GET"))
+            .and(path(format!("{API}/issue/{locator}/comment")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt":0,"maxResults":20,"total":1,
+                "comments":[{"id":"88","body":jira_adf_text("Issue comment")}]
+            })))
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_view_has_independent_expansions_and_sensitive_saved_output() {
+    let server = MockServer::start().await;
+    mount_issue_view(
+        &server,
+        json!({"remainingEstimateSeconds":0,"timeSpentSeconds":7200}),
+    )
+    .await;
+    let broker = gateway::start(
+        &server,
+        &[ISSUE, "comment.list", "comment.view", LIST, VIEW],
+        None,
+    )
+    .await;
+    assert_projections(&broker, "jira", ISSUE, true, ISSUE_SENSITIVE);
+    let plain_inputs = json!({"issue":"PROJ-1"});
+    let plain = sensitive_read(&broker, ISSUE, plain_inputs.clone()).await;
+    assert_eq!(
+        plain["timeTracking"],
+        json!({"originalEstimateSeconds":null,"remainingEstimateSeconds":0,"timeSpentSeconds":7200})
+    );
+    assert!(plain.get("worklogPage").is_none());
+    assert!(!plain.to_string().contains(NOTE));
+    let comments = send(
+        &broker,
+        "jira",
+        ISSUE,
+        &json!({"issue":"PROJ-1","includeComments":true}),
+    );
+    let logs = send(
+        &broker,
+        "jira",
+        ISSUE,
+        &json!({"issue":"PROJ-1","includeWorklogs":true}),
+    );
+    assert!(comments["result"].get("worklogPage").is_none());
+    assert!(logs["result"].get("commentPage").is_none());
+    let combined = run(
+        &broker,
+        &[
+            "jira",
+            "issue",
+            "view",
+            "PROJ-1",
+            "--include-comments",
+            "--include-worklogs",
+        ],
+    );
+    let combined = &combined["result"];
+    assert_eq!(combined["commentPage"], comments["result"]["commentPage"]);
+    assert_eq!(combined["worklogPage"], logs["result"]["worklogPage"]);
+    assert_eq!(combined["description"]["value"], "Issue text");
+    assert_eq!(
+        combined["commentPage"]["comments"][0]["body"]["value"],
+        "Issue comment"
+    );
+    let page = &combined["worklogPage"];
+    assert_eq!(
+        page["worklogs"][0]["comment"],
+        json!({"format":"markdown","value":NOTE})
+    );
+    assert_eq!(page["nextStartAt"], 1);
+    assert_eq!(page["maxResults"], 20);
+    let full = "GET /issue/PROJ-1";
+    let requests = server.received_requests().await.unwrap();
+    let mut remaining = requests.as_slice();
+    for expected in [
+        &[LOOKUP, LOOKUP, full][..],
+        &[LOOKUP, LOOKUP, full, "GET /issue/PROJ-1/comment"],
+        &[LOOKUP, LOOKUP, full, PAGE, CONFIRM],
+        &[
+            LOOKUP,
+            LOOKUP,
+            full,
+            "GET /issue/10001/comment",
+            PAGE,
+            CONFIRM,
+        ],
+    ] {
+        let (calls, rest) = remaining.split_at(expected.len());
+        assert_service_read(calls, expected);
+        remaining = rest;
+    }
+    assert!(remaining.is_empty());
+    let file = broker.directory().join("plain.json");
+    let receipt = run(
+        &broker,
+        &[
+            "jira",
+            "issue",
+            "view",
+            "PROJ-1",
+            "--output",
+            file.to_str().unwrap(),
+        ],
+    );
+    check_saved(&receipt, &file, &plain);
+    check_mcp(
+        &broker,
+        &[
+            (ISSUE, plain_inputs, &plain, ISSUE_SENSITIVE),
+            (
+                ISSUE,
+                json!({"issue":"PROJ-1","includeComments":true,"includeWorklogs":true}),
+                combined,
+                ISSUE_SENSITIVE,
+            ),
+        ],
+    )
+    .await;
+    check_audit(&broker, &[ISSUE]);
+    stop(broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_issue_with_null_totals_is_sensitive_and_worklog_denial_withholds_comments() {
+    let server = MockServer::start().await;
+    mount_issue_view(&server, Value::Null).await;
+    let broker = gateway::start(
+        &server,
+        &[ISSUE, "comment.list", "comment.view", LIST],
+        None,
+    )
+    .await;
+    let denied = invoke(
+        &broker,
+        "agent-token",
+        ISSUE,
+        json!({"issue":"PROJ-1","includeWorklogs":true,"includeComments":true}),
+    )
+    .await;
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["reasonCode"],
+        "service_action_denied"
+    );
+    assert_requests(&server.received_requests().await.unwrap(), &[LOOKUP]);
+    let plain = sensitive_read(&broker, ISSUE, json!({"issue":"PROJ-1"})).await;
+    assert_eq!(plain.get("timeTracking"), Some(&Value::Null));
+    let comments = sensitive_read(
+        &broker,
+        ISSUE,
+        json!({"issue":"PROJ-1","includeComments":true}),
+    )
+    .await;
+    assert_eq!(comments["commentPage"]["count"], 1);
+    assert!(!comments.to_string().contains(NOTE));
+    stop(broker).await;
 }

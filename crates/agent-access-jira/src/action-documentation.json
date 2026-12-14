@@ -334,8 +334,10 @@
   },
   "issue.view": {
     "scope": "Authorization is by Jira project. Use the issue key or accepted browser URL, not a policy resource ID; an issue locator does not introduce a separate issue grant.",
-    "presentation": "The description and included comment bodies use selected {format,value} representations. Supported non-null ADF custom fields wrap only value; their type remains adf. Nulls, missing fields, and unsupported or withheld custom values preserve their meaning. An empty customFields array means no custom fields were returned, not that the project defines none.",
-    "discussionPaging": "With includeComments=true, continue commentPage.nextStartAt through jira.comment.list with includeBodies=true. Keep chosen list size/order settings. isLast=true establishes completion of the visible page stream; null means unknown. Pages are independently authorized and are not a snapshot; a reply's parentCommentId may refer to another page. A byte-limited page contains fewer whole comments, never shortened bodies. Omitting includeComments or setting it false needs no comment companions, and selecting a presentation format alone never fetches comments.",
+    "presentation": "The description, included comment bodies and worklog notes use the selected {format,value} representation and share rendering limits. Supported non-null ADF custom fields wrap only value and retain type adf. Nulls, missing fields, and unsupported or withheld custom values preserve their meaning. An empty customFields array means Jira returned no custom fields for this issue.",
+    "timeTracking": "Every view includes timeTracking. Jira's originalEstimateSeconds, remainingEstimateSeconds and timeSpentSeconds can include worklogs you cannot list. Missing totals or members are null. Malformed totals yield a null aggregate. All views are marked sensitive, even with null totals or no worklog page.",
+    "worklogPaging": "includeWorklogs defaults to false. True requires worklog.list and worklog.view on this project in the same credential mode and adds worklogPage with up to 20 visible entries in creation order, including notes. Continue with jira.worklog.list using the same issue, expectedIssueId set to the returned id, includeBodies=true and startAt set to worklogPage.nextStartAt. Each page is authorized independently. Combining both expansions requires both pairs of permissions. If either requested page fails, the whole view fails. Omit includeWorklogs when tracking is disabled.",
+    "discussionPaging": "With includeComments=true, continue commentPage.nextStartAt through jira.comment.list with includeBodies=true and the same maxResults and orderBy. isLast=true establishes completion of the visible page stream. When the total is unknown, isLast is null and nonempty pages still supply nextStartAt. The last page or an empty page has a null nextStartAt. Pages are independently authorized and can change between calls. A reply's parentCommentId may refer to another page. A byte-limited page contains fewer whole comments, never shortened bodies. Omitting includeComments or setting it false needs no comment companions, and selecting a presentation format alone never fetches comments.",
     "resultMetadata": "Issue metadata includes timestamps, small user summaries, priority and labels when Jira returns them. Detailed context, custom fields and eligible embedded references are exclusive to issue.view and are absent from search and mutation readbacks.",
     "inputExamples": [
       {
@@ -355,6 +357,21 @@
         "inputs": {
           "issue": "PROJ-123",
           "includeComments": true
+        }
+      },
+      {
+        "label": "Include a page of worklogs with notes",
+        "inputs": {
+          "issue": "PROJ-123",
+          "includeWorklogs": true
+        }
+      },
+      {
+        "label": "Include both comments and worklogs",
+        "inputs": {
+          "issue": "PROJ-123",
+          "includeComments": true,
+          "includeWorklogs": true
         }
       }
     ],

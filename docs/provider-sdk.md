@@ -1039,7 +1039,9 @@ have occurred. Reuse the primary execution credential and exact admitted source
 resources; the proof does not authorize another resource or credential mode.
 
 Jira `issue.view` declares `comment.list` and `comment.view` to guard
-`includeComments`; `comment.list` declares `comment.view` to guard `includeBodies`.
+`includeComments` and independently declares `worklog.list` and `worklog.view`
+to guard `includeWorklogs`. Each list declares its respective view action
+to guard `includeBodies`.
 Omitted or false flags preserve ordinary issue and metadata-only reads without
 requiring the companions. All pages are independently authorized; matching modes
 within one admission do not make later pages a visibility or policy snapshot.

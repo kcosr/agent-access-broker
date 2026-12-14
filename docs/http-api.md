@@ -669,6 +669,12 @@ Sensitive input metadata applies to provider actions and management routes:
   envelope. These markers also cover private imported data; they are not
   limited to credentials or token issuance.
 
+Jira `issue.view` marks `/result/timeTracking` and `/result/worklogPage`
+sensitive even when a value is null or absent. Worklog list and view mark
+`/result/worklogs` and `/result/worklog` respectively. HTTP responses use
+`Cache-Control: no-store`. These markers also affect MCP metadata and saved
+file receipts. They do not redact data returned to authorized callers.
+
 Clients should use the current caller-filtered metadata to locate sensitive
 fields. Direct HTTP clients supply required secret values in the protected
 request body; the annotations do not replace authentication or authorization.
@@ -2574,9 +2580,9 @@ Jira's ten declared body actions support Markdown, text and ADF. GitLab's 28
 support Markdown and text; Markdown preserves exact source bytes. Confluence's
 26 body action families support Markdown, text and the native source formats
 available for that action and configuration. See the provider guides for exact
-actions and field locations. Jira comment inclusion still requires the existing
-companion permissions and `includeComments`/`includeBodies` inputs; selecting a
-format does not fetch a body or follow pagination. Search snippets, property JSON,
+actions and field locations. Jira checks each requested page's companion
+permissions (`includeComments`, `includeWorklogs` or `includeBodies`). Format
+selection alone never fetches a body or follows pagination. Search snippets, property JSON,
 file contents and binary downloads do not become rich bodies by inference.
 
 For Confluence Markdown/text, valid available ADF takes precedence over storage.

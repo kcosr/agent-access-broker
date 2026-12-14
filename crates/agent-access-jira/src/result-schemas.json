@@ -224,7 +224,7 @@
         "isLast": {"type": ["boolean", "null"], "description": "null when Jira reported no total"},
         "nextStartAt": {
           "type": ["integer", "null"],
-          "description": "Next startAt with the same includeBodies, maxResults and orderBy; null when the last page or the page is empty. Non-empty pages with no total still provide the next offset"
+          "description": "Resume comment.list with the same options."
         },
         "orderBy": {"enum": ["+created", "-created"]},
         "includeBodies": {"type": "boolean"},
@@ -768,9 +768,34 @@
             "description": "Present only with universal same-mode authority and when Jira returned them",
             "items": {"$ref": "#/definitions/issueLink"}
           },
-          "commentPage": {"$ref": "#/definitions/commentPage"}
+          "commentPage": {"$ref": "#/definitions/commentPage"},
+          "timeTracking": {
+            "type": ["object", "null"],
+            "description": "Totals may include worklogs you cannot list.",
+            "properties": {
+              "originalEstimateSeconds": {"type": ["integer", "null"], "minimum": 0},
+              "remainingEstimateSeconds": {"type": ["integer", "null"], "minimum": 0},
+              "timeSpentSeconds": {"type": ["integer", "null"], "minimum": 0}
+            },
+            "required": ["originalEstimateSeconds", "remainingEstimateSeconds", "timeSpentSeconds"]
+          },
+          "worklogPage": {
+            "type": "object",
+            "properties": {
+              "worklogs": {"type": "array", "items": {"$ref": "#/definitions/worklogWithBody"}},
+              "startAt": {"type": "integer"},
+              "maxResults": {"type": "integer"},
+              "count": {"type": "integer"},
+              "total": {"type": ["integer", "null"]},
+              "isLast": {"type": ["boolean", "null"]},
+              "nextStartAt": {"type": ["integer", "null"]},
+              "includeBodies": {"const": true},
+              "limitedBy": {"const": "body_bytes"}
+            },
+            "required": ["worklogs", "startAt", "maxResults", "count", "total", "isLast", "nextStartAt", "includeBodies"]
+          }
         },
-        "required": ["id", "key", "project", "webUrl", "summary", "status", "issueType", "description", "created", "updated", "creator", "reporter", "assignee", "priority", "labels", "customFields", "resolution", "resolutionDate", "dueDate", "components", "fixVersions", "affectedVersions", "statusCategory"]
+        "required": ["id", "key", "project", "webUrl", "summary", "status", "issueType", "description", "created", "updated", "creator", "reporter", "assignee", "priority", "labels", "customFields", "resolution", "resolutionDate", "dueDate", "components", "fixVersions", "affectedVersions", "statusCategory", "timeTracking"]
       }
     },
     "issue.create": {

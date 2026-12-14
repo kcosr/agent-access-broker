@@ -5,6 +5,7 @@ use super::mcp::{Fixture, TOKEN_A, structured};
 use super::*;
 use agent_access_core::ApiCatalog;
 use agent_access_core::mcp::{OutputSchemas, ProjectionMode, project_catalog, tool_name};
+use agent_access_core::output_schema::MAX_OUTPUT_SCHEMA_BYTES;
 use agent_access_provider::ActionIo;
 
 async fn fixture() -> Fixture {
@@ -258,9 +259,67 @@ async fn jira_plain_inputs_project_through_stdio_http_send_and_openapi() {
     ] {
         assert!(list_validator.is_valid(&locator));
     }
-    let view = &catalog_action(&catalog_value, "jira", "issue.view")["inputSchema"];
-    assert_eq!(view["properties"]["includeComments"]["type"], "boolean");
-    assert_eq!(view["properties"]["includeComments"]["default"], false);
+    let view = catalog_action(&catalog_value, "jira", "issue.view");
+    for option in ["includeComments", "includeWorklogs"] {
+        let schema = &view["inputSchema"];
+        assert_eq!(schema["properties"][option]["type"], "boolean");
+        assert_eq!(schema["properties"][option]["default"], false);
+        assert!(!requires(schema, option));
+    }
+    let companions = json!([
+        "comment.list",
+        "comment.view",
+        "worklog.list",
+        "worklog.view"
+    ]);
+    let sensitive = json!(["/result/worklogPage", "/result/timeTracking"]);
+    assert_eq!(view["companionReadActions"], companions);
+    assert_eq!(view["sensitiveOutputPointers"], sensitive);
+    for variant in [
+        &openapi["paths"]["/v1/invoke/jira/issue.view"]["post"],
+        send_action_variant(&send, "jira", "issue.view"),
+    ] {
+        assert_eq!(variant["x-agent-access-companion-read-actions"], companions);
+        assert_eq!(
+            variant["x-agent-access-sensitive-output-pointers"],
+            sensitive
+        );
+    }
+    let schemas = &view["resultSchemas"];
+    let bytes: usize = schemas
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|schema| serde_json::to_vec(schema).unwrap().len())
+        .sum();
+    eprintln!("issue.view inlined provider result schemas: {bytes} bytes");
+    assert!(bytes <= 8192);
+    assert!(requires(&schemas["success"], "timeTracking"));
+    assert!(!requires(&schemas["success"], "worklogPage"));
+    let properties = &schemas["success"]["properties"];
+    assert_eq!(
+        properties["timeTracking"]["description"],
+        "Totals may include worklogs you cannot list."
+    );
+    assert_eq!(
+        properties["commentPage"]["properties"]["nextStartAt"]["description"],
+        "Resume comment.list with the same options."
+    );
+    for (transport, tools) in [("stdio", stdio.as_slice()), ("HTTP", http.as_slice())] {
+        let view = tool(tools, "issue.view");
+        assert_eq!(
+            view["_meta"]["agent-access/sensitive-output-pointers"],
+            sensitive
+        );
+        let output = &view["outputSchema"];
+        let bytes = serde_json::to_vec(output).unwrap().len();
+        eprintln!("issue.view {transport} MCP output schema: {bytes} bytes");
+        assert!(bytes <= MAX_OUTPUT_SCHEMA_BYTES);
+        let result = &output["anyOf"][0]["properties"]["result"]["anyOf"][0];
+        assert!(requires(result, "timeTracking"));
+        let entry = &result["properties"]["worklogPage"]["properties"]["worklogs"]["items"];
+        assert!(requires(entry, "comment"));
+    }
     let comment = &catalog_action(&catalog_value, "jira", "comment.add")["inputSchema"];
     assert!(requires(comment, "content"));
     assert!(requires(comment, "contentFormat"));

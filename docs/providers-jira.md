@@ -635,7 +635,7 @@ string/ADF object paired with its corresponding tag). Metadata remains beside
 the body in the same result structure. These actions declare rich bodies.
 
 - `issue.view`: root `description`, each supported ADF custom-field `value`,
-  and each included `commentPage.comments[].body`;
+  included `commentPage.comments[].body` and `worklogPage.worklogs[].comment`;
 - `issue.create` and `issue.update`: `issue.description`;
 - `worklog.list` with `includeBodies` and `worklog.view` select
   `worklogs[].comment` and `worklog.comment` respectively.
@@ -842,11 +842,34 @@ requests: scope-resolution metadata lookup, invocation-time metadata
 confirmation, and the authorized issue fetch. Existing credential selection
 and OAuth recovery rules still apply.
 
+Every view includes `timeTracking`. When available it reports Jira's
+`originalEstimateSeconds`, `remainingEstimateSeconds` and `timeSpentSeconds`.
+Zero is meaningful. Missing members remain null. If Jira omits the field,
+returns null or supplies malformed values, the entire aggregate is null.
+These totals may include time from entries the caller cannot see. Broker
+never computes them from visible entries. All issue views receive sensitive
+output handling, even when the aggregate is null.
+
+Set `includeWorklogs` to true for the first page of [worklogs](#issue-worklogs)
+with notes. This requires both `worklog.list` and `worklog.view` in the same
+credential mode as `issue.view`. Omit the flag or set it to false to skip
+the collection and omit `worklogPage`. Continue via `worklog.list` with
+`includeBodies=true`, the issue ID guard, the returned `nextStartAt` and the
+default width of 20. There are no worklog date or paging inputs on the view.
+
+The comment and worklog flags are independent. Broker checks all requested
+grants before fetching either page. When worklogs are requested, the Broker
+pins the issue ID, key and project, uses that ID for both collections
+(comments first if requested) and confirms the issue again after the last
+read. Allow five Jira requests with worklogs or six with both pages, before
+recovery. A failed requested page, including unavailable tracking, fails the
+whole call. For size problems request smaller standalone pages.
+
 Set `includeComments: true` to add one page of complete comment and reply bodies
 in `commentPage`. The flag defaults to `false`; there are no page-size or order
 inputs on `issue.view`. The page uses the Broker's body-page defaults and
 chronological order, oldest first. After the issue read, the Broker makes one
-additional request to the dedicated `issue/{key}/comment` collection with the
+additional request to the dedicated comment collection with the
 same execution credential. It does not fetch comments individually or rely on
 the issue response's embedded comments. Continue through `comment.list` with
 `includeBodies: true` and the returned `nextStartAt`. See

@@ -2289,6 +2289,8 @@ enum JiraIssueCommand {
             help = "Include one chronological page of full comment and reply bodies"
         )]
         include_comments: bool,
+        #[arg(long, help = "Include the first page of visible worklogs with notes")]
+        include_worklogs: bool,
         #[arg(long, value_enum)]
         output_content_format: Option<OutputContentFormatArg>,
     },
@@ -15329,6 +15331,7 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 issue,
                 issue_url,
                 include_comments,
+                include_worklogs,
                 output_content_format,
             } => {
                 let mut inputs = match (issue.as_deref(), issue_url.as_deref()) {
@@ -15340,6 +15343,9 @@ async fn run_jira_command(ctx: &CliContext<'_>, command: &JiraCommand) -> Result
                 };
                 if *include_comments {
                     inputs["includeComments"] = serde_json::json!(true);
+                }
+                if *include_worklogs {
+                    inputs["includeWorklogs"] = serde_json::json!(true);
                 }
                 run_typed_invoke_value(ctx, "jira.issue.view", inputs, *output_content_format).await
             }

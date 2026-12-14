@@ -34,6 +34,16 @@ const ISSUE_BODIES: &[EmbeddedBody] = &[
     )
     .optional()
     .nullable(),
+    EmbeddedBody::new(
+        &[
+            BodyPathSegment::OptionalField("worklogPage"),
+            BodyPathSegment::Field("worklogs"),
+            BodyPathSegment::Each,
+        ],
+        "comment",
+        &AdfBody,
+    )
+    .nullable(),
 ];
 
 const NESTED_ISSUE_DESCRIPTION: &[EmbeddedBody] =

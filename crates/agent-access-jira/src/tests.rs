@@ -56,6 +56,9 @@ mod search_continuation_tests;
 #[path = "issue_view_links_tests.rs"]
 mod issue_view_links_tests;
 
+#[path = "issue_view_worklog_tests.rs"]
+mod issue_view_worklog_tests;
+
 #[path = "result_schema_tests.rs"]
 mod result_schema_tests;
 

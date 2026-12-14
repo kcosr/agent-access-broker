@@ -40,6 +40,7 @@ pub fn realistic_issue_view() -> Value {
         "assignee":null,"priority":null,"labels":[],
         "resolution":null,"resolutionDate":null,"dueDate":null,
         "components":null,"fixVersions":null,"affectedVersions":null,"statusCategory":null,
+        "timeTracking":null,
         "customFields":custom_fields,
     })
 }

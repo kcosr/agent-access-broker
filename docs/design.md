@@ -892,6 +892,9 @@ existence, ownership of a particular object, or an authorization outcome.
   use the execution credential with a confirmed numeric issue ID and recheck
   the issue before returning. Listing with `includeBodies` requires
   `worklog.view` in the list's credential mode.
+  `issue.view` exposes aggregate time independently. Its optional first page
+  with notes requires both worklog read grants in the view's winning mode,
+  independently of comments. Identity is rechecked after the collections.
   Jira body actions advertise `outputContentFormats = [markdown, text, adf]`.
   They include `issue.view`, `issue.create`, `issue.update`, `comment.list`, `comment.view`,
   `comment.add`, `comment.reply`, `comment.update`, `worklog.list` and `worklog.view`.

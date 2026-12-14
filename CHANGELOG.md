@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
+- **Review Jira `issue.view` access before upgrading.** Every view now returns
+  nullable time totals that can include restricted worklogs. All views use
+  sensitive delivery, including no-store responses and sensitive file receipts.
+  See the [upgrade guide](docs/operator-guide.md#upgrade-and-rollback).
+
 - **Browser sign-in sessions now require a lifetime from `5m` to `90d` inclusive.**
   With browser sign-in enabled, adjust any out-of-range
   `[browser_auth].session_ttl` before upgrading. The default remains `8h`.
@@ -346,7 +351,8 @@ All notable changes to this project are documented in this file.
 ### Added
 
 - **Jira worklogs.** Grant `worklog.list` for time entries and `worklog.view`
-  for individual entries and notes. Both support personal and service reads.
+  for individual entries and notes. With both grants, request the first page
+  alongside an issue using `includeWorklogs` or `--include-worklogs`.
   See [worklog permissions and paging](docs/providers-jira.md#issue-worklogs).
 - **Optional Microsoft Entra directory integration.** Enable `directory_enabled`
   to pick users and security groups in the portal, verify identities before binding,

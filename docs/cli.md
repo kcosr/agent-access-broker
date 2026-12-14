@@ -1303,8 +1303,8 @@ never trigger another format. Markdown can exceed an output cap even when the
 native source fits. For a read, make a separate explicit native-format request
 if appropriate; never replay a write to recover a response.
 
-Jira issue views and body-enabled comment lists format only comments already
-included under their ordinary companion permissions and pagination. Confluence
+Jira issue views and body-enabled lists format only comments and worklog
+notes included under their ordinary companion permissions and pagination. Confluence
 searches and attachment lists remain body-free. An empty configured page/comment
 source list removes the body field; blog and draft reads retain their documented
 storage support. For Markdown/text conversion, Confluence chooses available ADF
@@ -1855,6 +1855,12 @@ add `--include-bodies` to retrieve bodies in batches and continue with
 and ordering defaults. Optional list overrides use `--max-results` and
 `--order-by`. Included bodies require the existing comment-read permissions in
 the selected credential mode. See [comment reads](providers-jira.md#reading-comment-bodies).
+
+Every issue view returns nullable `timeTracking` totals and uses sensitive
+delivery even without entries. Run
+`agent-access jira issue view OPS-42 --include-worklogs --include-comments`
+for both first pages with notes. Each flag requires its own list and view
+grants in the issue view's credential mode. Omit either independently.
 
 Use `jira issue worklog list` for entry metadata. Add `--include-bodies` for
 notes, or use `view` for one entry. Supply `--issue-url` in place of the key

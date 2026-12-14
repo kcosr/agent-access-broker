@@ -1773,6 +1773,14 @@ assets, configuration, and persisted schema. Use matching clients that consume
 `agent-access.catalog.v3`, including its required `scopedMcpName` and
 `scopedMcpReady` metadata.
 
+Review existing Jira `issue.view` grants and consumers before upgrading.
+They now receive aggregate time, including time from restricted entries,
+without separate worklog grants. Even a null aggregate marks the whole view
+sensitive. Expect HTTP `Cache-Control: no-store`, MCP sensitivity pointers
+and sensitive receipts for saved files. Check downstream caching and file
+access. Grant [worklog actions](providers-jira.md#issue-worklogs) separately.
+A service credential shares that account's visibility with every grantee.
+
 1. Read [breaking changes](../CHANGELOG.md), the
    [schema model](database.md#schema-model), and release validation/limitations.
    Record the old and new binary versions, exact source commits, config, and
