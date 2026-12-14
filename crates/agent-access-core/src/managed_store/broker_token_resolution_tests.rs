@@ -385,7 +385,7 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
             count_token_reads(store.resolve_broker_token_for_request(&hasher, &issued.token)).await;
         let (identity, hash) = resolved.unwrap();
         assert_eq!(reads, 0);
-        let hash = hash.unwrap();
+        let hash = hash.unwrap().hash;
         assert!(hash == issued.record.token_hash);
         assert_eq!(identity.scopes, issued.record.scopes);
         assert!(store.snapshot_token_matches(&hash, &identity));
@@ -394,7 +394,9 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
         assert!(!store.snapshot_token_matches(&hash, &changed));
         let (checked, reads) = count_token_reads(store.recheck_broker_token(&hash)).await;
         assert_eq!(reads, 0);
-        assert_eq!(checked.unwrap(), (identity.clone(), true));
+        let (confirmed, checked_at) = checked.unwrap();
+        assert_eq!(confirmed, identity);
+        assert!(checked_at.is_some());
         let (live, reads) =
             count_token_reads(store.resolve_broker_token(&hasher, &issued.token)).await;
         assert_eq!(reads, 2);
@@ -416,7 +418,7 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
     assert_eq!(reads, 1);
     let (clean, reads) =
         count_token_reads(store.recheck_broker_token(&other.record.token_hash)).await;
-    assert!(clean.unwrap().1);
+    assert!(clean.unwrap().1.is_some());
     assert_eq!(reads, 0);
     store
         .resume_broker_token(&limited.record.token_id, "admin")
@@ -436,7 +438,7 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
             .recheck_broker_token(&limited.record.token_hash)
             .await
             .unwrap()
-            .1
+            .1.is_some()
     );
     store
         .revoke_broker_token(&limited.record.token_id, "admin")
@@ -451,7 +453,7 @@ async fn broker_token_request_snapshot_first_use_and_recheck_match_live_authorit
         .recheck_broker_token(&other.record.token_hash)
         .await
         .unwrap();
-    assert!(!local);
+    assert!(local.is_none());
     assert_eq!(changed.policy_groups, ["third"]);
 }
 

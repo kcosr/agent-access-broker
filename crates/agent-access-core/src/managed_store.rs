@@ -2631,13 +2631,15 @@ impl ManagedStore {
         &self,
         hasher: &BrokerTokenHasher,
         raw_token: &str,
-    ) -> Result<(BrokerTokenIdentity, Option<String>), ManagedStoreError> {
+    ) -> Result<(BrokerTokenIdentity, Option<SnapshotAdmission>), ManagedStoreError> {
         let hash = hasher.lookup_hash(raw_token)?;
-        let (identity, local) = self.recheck_broker_token(&hash).await?;
-        if local {
+        let age = crate::postgresql::ownership::Elapsed::now();
+        let (identity, checked_at) = self.recheck_broker_token(&hash).await?;
+        let admission = checked_at.map(|read_at| {
             self.binding.touches.token(&identity.token_id);
-        }
-        Ok((identity, local.then_some(hash)))
+            SnapshotAdmission { hash, read_at, age }
+        });
+        Ok((identity, admission))
     }
 
     /// Never infer denial from a miss. A paused, expired or revoked token
@@ -2645,11 +2647,11 @@ impl ManagedStore {
     pub(crate) async fn recheck_broker_token(
         &self,
         hash: &str,
-    ) -> Result<(BrokerTokenIdentity, bool), ManagedStoreError> {
-        if let Some(identity) = request_snapshot::identity::lookup(self, hash).transpose()? {
-            return Ok((identity, true));
+    ) -> Result<(BrokerTokenIdentity, Option<DateTime<Utc>>), ManagedStoreError> {
+        if let Some((identity, now)) = request_snapshot::identity::lookup(self, hash).transpose()? {
+            return Ok((identity, Some(now)));
         }
-        Ok((self.resolve_live_broker_token(hash).await?, false))
+        Ok((self.resolve_live_broker_token(hash).await?, None))
     }
 
     async fn resolve_live_broker_token(
@@ -6726,6 +6728,14 @@ pub struct BrokerTokenRecord {
     pub paused_by: Option<String>,
     pub last_used_at: Option<String>,
     pub created_by: String,
+}
+
+/// Preserve the snapshot's time floor even if the wall clock stepped back
+/// before admission. The operation keeps this evidence across later refreshes.
+pub(crate) struct SnapshotAdmission {
+    pub(crate) hash: String,
+    pub(crate) read_at: DateTime<Utc>,
+    pub(crate) age: crate::postgresql::ownership::Elapsed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

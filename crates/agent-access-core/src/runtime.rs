@@ -8547,7 +8547,7 @@ impl BrokerTokensSource {
         if !token.starts_with("aab_") {
             return Ok(SourceResolution::NoMatch);
         }
-        let (identity, hash) = if direct {
+        let (identity, evidence) = if direct {
             self.store
                 .resolve_broker_token_for_request(&self.hasher, token)
                 .await
@@ -8571,7 +8571,8 @@ impl BrokerTokensSource {
             error if error.reason_code().http_status() >= 500 => IdentityFailure::Unavailable,
             _ => IdentityFailure::Invalid,
         })?;
-        let request_token = dispatch::RequestToken::from_snapshot(hash, &identity).map(Box::new);
+        let request_token =
+            dispatch::RequestToken::from_snapshot(evidence, &identity).map(Box::new);
         let token_class = identity.token_class;
         let token_scopes = if token_class == BrokerTokenClass::AgentInvoke {
             normalized_stored_agent_invoke_caveats(

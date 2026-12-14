@@ -88,7 +88,7 @@ async fn loads_only_local_accounts_and_shares_one_membership_per_principal() {
     store.refresh_request_snapshot().await.unwrap();
     for hash in ["external", "bound", "old_binding"] {
         let (identity, local) = store.recheck_broker_token(hash).await.unwrap();
-        assert!(!local);
+        assert!(local.is_none());
         assert_eq!(identity.principal_id, hash);
         assert_eq!(identity.policy_groups.len(), 64);
     }
@@ -168,9 +168,16 @@ async fn clean_hit_checks_original_offset_and_elapsed_expiry_after_loading() {
         .unwrap();
     store.refresh_request_snapshot().await.unwrap();
     let (live, local) = store.recheck_broker_token("local").await.unwrap();
-    assert!(local);
+    assert!(local.is_some());
     assert_eq!(live.expires_at, Some(stored));
     // Model a corrected wall clock. Elapsed time sees expiry first.
+    {
+        let mut state = store.binding.requests.state.lock().unwrap();
+        let records = &mut state.view.as_mut().unwrap().records;
+        Arc::get_mut(records).unwrap().origin = deadline - Duration::seconds(20);
+    }
+    let (_, checked_at) = store.recheck_broker_token("local").await.unwrap();
+    assert!(checked_at.unwrap() >= deadline - Duration::seconds(20));
     {
         let mut state = store.binding.requests.state.lock().unwrap();
         let records = &mut state.view.as_mut().unwrap().records;

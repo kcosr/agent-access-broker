@@ -8,7 +8,7 @@ use crate::managed_store::{
     ManagedStoreError, Record, TokenPrincipal, active_token_principal, constant_time_eq,
     expired_at,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -154,7 +154,7 @@ pub(super) async fn load(
 pub(in crate::managed_store) fn lookup(
     store: &ManagedStore,
     hash: &str,
-) -> Option<Result<BrokerTokenIdentity, ManagedStoreError>> {
+) -> Option<Result<(BrokerTokenIdentity, DateTime<Utc>), ManagedStoreError>> {
     // Called only for a known hash in this particular publication.
     let clean = |view: &super::View| {
         let clean = view.token_clean(hash);
@@ -194,7 +194,7 @@ pub(in crate::managed_store) fn lookup(
     Some(if expired_at(identity.expires_at.as_deref(), now) {
         Err(ManagedStoreError::BrokerTokenExpired)
     } else {
-        Ok(identity)
+        Ok((identity, now))
     })
 }
 
@@ -206,7 +206,7 @@ impl ManagedStore {
         hash: &str,
         identity: &BrokerTokenIdentity,
     ) -> bool {
-        matches!(lookup(self, hash), Some(Ok(current)) if current == *identity)
+        matches!(lookup(self, hash), Some(Ok((current, _))) if current == *identity)
     }
 }
 

@@ -100,9 +100,12 @@ impl ManagedStore {
 
     /// Check the original selection. An operation must never acquire a new
     /// credential as a side effect of checking a redirect or retry.
-    pub(crate) fn snapshot_fence_current(&self, fence: &CredentialMaterialFence) -> bool {
+    pub(crate) fn snapshot_fence_current(
+        &self,
+        fence: &CredentialMaterialFence,
+    ) -> Result<bool, ManagedStoreError> {
         if !self.snapshot_principal(&fence.owner_principal_id) {
-            return false;
+            return Ok(false);
         }
         let key = (
             fence.owner_principal_id.clone(),
@@ -110,13 +113,17 @@ impl ManagedStore {
             fence.name.clone(),
         );
         self.with_request_view(|view| {
-            view.material(&key).is_some_and(|(row, proof)| {
+            let matches = view.material(&key).is_some_and(|(row, proof)| {
                 Arc::ptr_eq(&proof, &fence.current)
                     && row.material_version == fence.material_version
                     && row.credential_id == fence.credential_id
-            })
+            });
+            if matches {
+                fence.validate_current_at(view.now())?;
+            }
+            Ok(matches)
         })
-        .unwrap_or(false)
+        .unwrap_or(Ok(false))
     }
 }
 

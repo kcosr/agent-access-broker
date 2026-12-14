@@ -3,7 +3,7 @@
 //! combine that evidence with its own selected material and transport.
 use super::*;
 use crate::{
-    managed_store::{BrokerTokenIdentity, CredentialMaterialFence},
+    managed_store::{BrokerTokenIdentity, CredentialMaterialFence, SnapshotAdmission},
     postgresql::ownership::{Elapsed, Transfer},
 };
 
@@ -23,10 +23,10 @@ pub(super) struct RequestToken {
 
 impl RequestToken {
     pub(super) fn from_snapshot(
-        hash: Option<String>,
+        admission: Option<SnapshotAdmission>,
         original: &BrokerTokenIdentity,
     ) -> Option<Self> {
-        let hash = hash?;
+        let SnapshotAdmission { hash, age, read_at } = admission?;
         if original.token_class != BrokerTokenClass::AgentInvoke
             || original.membership_renewal.is_some()
         {
@@ -43,8 +43,8 @@ impl RequestToken {
             hash,
             original: original.clone(),
             expires,
-            age: Elapsed::now(),
-            read_at: Utc::now(),
+            age,
+            read_at,
         })
     }
 
@@ -318,7 +318,9 @@ impl RequestDispatch {
         }
         self.check_selected()?;
         if let Some(material) = &self.material
-            && !store.snapshot_fence_current(material)
+            && !store
+                .snapshot_fence_current(material)
+                .map_err(dispatch_error)?
         {
             // Only a guarded confirmation of the SAME material can proceed.
             store
@@ -387,13 +389,13 @@ impl ManagedStore {
     pub(crate) async fn test_snapshot_credential_selection<F: Future>(
         &self,
         identity: &BrokerTokenIdentity,
-        hash: String,
+        admission: SnapshotAdmission,
         future: F,
     ) -> F::Output {
         let permit = Permit::current().expect("request permit");
         assert!(Arc::ptr_eq(permit.term(), self.term()));
         let token =
-            RequestToken::from_snapshot(Some(hash), identity).expect("eligible agent token");
+            RequestToken::from_snapshot(Some(admission), identity).expect("eligible agent token");
         let agent = Arc::new(RequestAgent {
             token,
             identity: IdentityContext {
@@ -429,11 +431,18 @@ mod tests {
             expires_at: Some((Utc::now() + chrono::Duration::seconds(30)).to_rfc3339()),
         };
         assert!(RequestToken::from_snapshot(None, &identity).is_none());
-        let token = RequestToken::from_snapshot(Some("hash".into()), &identity).unwrap();
+        // Simulate a correction before admission. The source snapshot is
+        // already twenty seconds ahead of the new wall-clock reading.
+        let admission = || SnapshotAdmission {
+            hash: "hash".into(),
+            age: Elapsed::now(),
+            read_at: Utc::now() + chrono::Duration::seconds(20),
+        };
+        let token = RequestToken::from_snapshot(Some(admission()), &identity).unwrap();
         identity.token_class = BrokerTokenClass::Admin;
-        assert!(RequestToken::from_snapshot(Some("hash".into()), &identity).is_none());
+        assert!(RequestToken::from_snapshot(Some(admission()), &identity).is_none());
         token.check_time().unwrap();
-        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::advance(Duration::from_secs(11)).await;
         assert_eq!(
             token.check_time().unwrap_err().reason_code(),
             ReasonCode::BrokerTokenExpired

@@ -198,7 +198,7 @@ async fn cached_first_use_is_asynchronous_and_writes_no_authority_revision() {
         let permit = f.store.term().admit().unwrap();
         permit
             .scope(async {
-                let (identity, hash) = f
+                let (identity, admission) = f
                     .store
                     .resolve_broker_token_for_request(&f.hasher, &f.token.token)
                     .await
@@ -208,7 +208,7 @@ async fn cached_first_use_is_asynchronous_and_writes_no_authority_revision() {
                 f.store
                     .test_snapshot_credential_selection(
                         &identity,
-                        hash.expect("cached identity"),
+                        admission.expect("cached identity"),
                         f.store.resolve_user_credential(
                             &f.ring, "alice", "jira", "default", &profiles,
                         ),
@@ -481,4 +481,54 @@ async fn flush_is_bounded_and_writes_only_matching_rows_in_a_mixed_batch() {
     assert_eq!(row.get::<_, i64>(1), 0);
     assert!(row.get::<_, bool>(2));
     assert_eq!(f.revision().await, before);
+}
+
+#[tokio::test]
+async fn selected_material_checks_snapshot_time_when_wall_time_still_allows_it() {
+    let f = Fixture::new().await;
+    let deadline = Utc::now() + chrono::Duration::minutes(1);
+    f.db.execute(
+        "UPDATE credentials SET metadata_json=$1",
+        &[&json!({"expiresAt": deadline}).to_string()],
+    )
+    .await
+    .unwrap();
+    f.store.refresh_request_snapshot().await.unwrap();
+    let permit = f.store.term().admit().unwrap();
+    permit
+        .scope(async {
+            let (identity, admission) = f
+                .store
+                .resolve_broker_token_for_request(&f.hasher, &f.token.token)
+                .await
+                .unwrap();
+            f.store
+                .test_snapshot_credential_selection(&identity, admission.unwrap(), async {
+                    let (_, fence) = f
+                        .store
+                        .resolve_user_credential_with_material_fence(
+                            &f.ring,
+                            "alice",
+                            "jira",
+                            "default",
+                            &["jira-cloud-api-token".to_owned()],
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(f.store.snapshot_fence_current(&fence).unwrap());
+                    {
+                        let mut state = f.store.binding.requests.state.lock().unwrap();
+                        let records = &mut state.view.as_mut().unwrap().records;
+                        Arc::get_mut(records).unwrap().origin = deadline;
+                    }
+                    assert!(fence.validate_current().is_ok());
+                    assert!(matches!(
+                        f.store.snapshot_fence_current(&fence),
+                        Err(ManagedStoreError::CredentialExpired)
+                    ));
+                })
+                .await;
+        })
+        .await;
 }
