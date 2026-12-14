@@ -32,7 +32,7 @@ fn entry() -> Value {
     })
 }
 
-async fn mount(server: &MockServer) {
+async fn mount_metadata(server: &MockServer) {
     for locator in ["PROJ-1", "10001"] {
         Mock::given(method("GET"))
             .and(path(format!("{API}/issue/{locator}")))
@@ -43,6 +43,9 @@ async fn mount(server: &MockServer) {
             .mount(server)
             .await;
     }
+}
+async fn mount(server: &MockServer) {
+    mount_metadata(server).await;
     Mock::given(method("GET"))
         .and(path(format!("{API}/issue/10001/worklog")))
         .respond_with(|request: &Request| {
@@ -518,5 +521,52 @@ async fn plain_issue_with_null_totals_is_sensitive_and_worklog_denial_withholds_
     stop(broker).await;
 }
 
+#[path = "worklogs/search.rs"]
+mod search;
 #[path = "worklogs/writes.rs"]
 mod writes;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worklog_notes_fit_inline_until_the_mcp_text_copy_exceeds_the_cap() {
+    let server = MockServer::start().await;
+    mount_metadata(&server).await;
+    let mut row = entry();
+    let note = NOTE.repeat(2000);
+    row["comment"] = jira_adf_text(&note);
+    Mock::given(method("GET"))
+        .and(path(format!("{API}/issue/10001/worklog/351")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(row))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (broker, ()) = gateway::start_with(&server, &[VIEW], None, |_, doc| {
+        doc["mcp"]
+            .as_table_mut()
+            .unwrap()
+            .insert("max_response_bytes".into(), (64_i64 * 1024).into());
+    })
+    .await;
+    for copy in [false, true] {
+        let client = HttpMcp::start(&broker, "jira", "agent-token", copy).await;
+        let tools = client.list().await;
+        let reply = client
+            .call(
+                tool(&tools, VIEW),
+                json!({"inputs":{"issue":"PROJ-1","worklogId":"351"}}),
+            )
+            .await;
+        let delivered = &reply["structuredContent"];
+        assert_eq!(reply["isError"], copy);
+        if copy {
+            assert_eq!(delivered["error"]["code"], "mcp_response_too_large");
+            assert_eq!(delivered["resultAvailable"], false);
+            assert_eq!(delivered["retrySafe"], false);
+            assert_eq!(delivered["execution"]["completion"], "completed");
+            assert!(!reply.to_string().contains(NOTE));
+        } else {
+            assert_eq!(delivered["result"]["worklog"]["comment"]["value"], note);
+        }
+        client.close().await;
+    }
+    stop(broker).await;
+}

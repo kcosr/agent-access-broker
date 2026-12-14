@@ -526,8 +526,16 @@ pub struct JiraSearchPage {
     pub is_last: Option<bool>,
 }
 
+/// Selects the grammar and the fixed field projection for an admitted search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JiraSearchKind {
+    Issues,
+    WorklogCandidates,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JiraSearchRequest {
+    pub kind: JiraSearchKind,
     pub jql: String,
     pub projects: Vec<String>,
     pub max_results: u32,
@@ -2017,7 +2025,10 @@ impl JiraBackend for HttpJiraBackend {
                 .append_pair("maxResults", &request.max_results.to_string())
                 .append_pair(
                     "fields",
-                    "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels",
+                    match request.kind {
+                        JiraSearchKind::Issues => "project,summary,status,issuetype,created,updated,creator,reporter,assignee,priority,labels",
+                        JiraSearchKind::WorklogCandidates => "project",
+                    },
                 );
             if let Some(token) = &request.next_page_token {
                 query.append_pair("nextPageToken", token);
@@ -2031,7 +2042,10 @@ impl JiraBackend for HttpJiraBackend {
             client
                 .request(Method::GET, url.clone())
                 .header("Accept", "application/json"),
-            UpstreamCall::new("search"),
+            UpstreamCall::new(match request.kind {
+                JiraSearchKind::Issues => "search",
+                JiraSearchKind::WorklogCandidates => worklog_search::ACTION,
+            }),
         )
         .await?;
         let status = response.status().as_u16();

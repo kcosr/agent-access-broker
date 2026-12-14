@@ -1781,6 +1781,11 @@ and sensitive receipts for saved files. Check downstream caching and file
 access. Grant [worklog actions](providers-jira.md#issue-worklogs) separately.
 A service credential shares that account's visibility with every grantee.
 
+Consider what callers can infer from `worklog.search` matches before granting
+it. Use that action for worklog queries. Ordinary search records raw inputs,
+including rejected queries. Grant worklog writes only to personal connections.
+Check Jira's own versus all permissions, particularly for deletion.
+
 1. Read [breaking changes](../CHANGELOG.md), the
    [schema model](database.md#schema-model), and release validation/limitations.
    Record the old and new binary versions, exact source commits, config, and

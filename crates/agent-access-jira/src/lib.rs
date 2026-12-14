@@ -29,6 +29,7 @@ mod transitions;
 mod update_fields;
 mod validation;
 mod watchers;
+mod worklog_search;
 mod worklog_writes;
 mod worklogs;
 
@@ -404,6 +405,7 @@ pub fn jira_descriptor(config: &JiraProviderConfig) -> ServiceDescriptor {
         .documentation(jql_documentation())
         .audit_input("query", "Query")
         .audit_input("projects", "Projects"),
+        worklog_search::descriptor(),
         jira_read_action(
             "comment.list",
             "List Jira comment metadata or an authorized page of full comment bodies",
@@ -844,8 +846,12 @@ impl JiraProvider {
                 scopes.insert("project".to_string(), vec![inputs.project]);
                 Ok(scopes)
             }
-            "search" => {
-                let inputs = parse_search_inputs(inputs)?;
+            "search" | worklog_search::ACTION => {
+                let inputs = if action == worklog_search::ACTION {
+                    worklog_search::parse_inputs(inputs)?
+                } else {
+                    parse_search_inputs(inputs)?
+                };
                 let requested = requested_projects(&inputs)?;
                 let mut scopes = ResourceScopes::new();
                 scopes.insert("project".to_string(), requested.into_iter().collect());
@@ -930,6 +936,7 @@ impl JiraProvider {
             | "issue_type.list"
             | "issue.create"
             | "search"
+            | worklog_search::ACTION
             | create_fields::LIST => self.local_scopes(action, inputs),
             _ => Err(ProviderError::deny(
                 ReasonCode::ServiceActionDenied,
@@ -1036,7 +1043,11 @@ impl Provider for JiraProvider {
             action if watchers::is_watcher_action(action) => watchers::invoke(self, request).await,
             "issue.parent.set" => self.invoke_issue_parent_set(request).await,
             "issue.dependency.add" => self.invoke_issue_dependency_add(request).await,
-            "search" => self.invoke_search(request).await,
+            "search" => self.invoke_search(request, JiraSearchKind::Issues).await,
+            worklog_search::ACTION => {
+                self.invoke_search(request, JiraSearchKind::WorklogCandidates)
+                    .await
+            }
             "comment.list" => self.invoke_comment_list(request).await,
             "comment.view" => self.invoke_comment_view(request).await,
             "comment.add" => self.invoke_comment_add(request).await,
@@ -2361,19 +2372,30 @@ impl JiraProvider {
     async fn invoke_search(
         &self,
         request: ProviderInvocation,
+        kind: JiraSearchKind,
     ) -> Result<ProviderResult, ProviderError> {
         let credential = &self.execution_credential(request.admitted())?;
-        let inputs = parse_search_inputs(request.inputs())?;
+        let inputs = match kind {
+            JiraSearchKind::Issues => parse_search_inputs(request.inputs())?,
+            JiraSearchKind::WorklogCandidates => worklog_search::parse_inputs(request.inputs())?,
+        };
         let requested = requested_projects(&inputs)?;
         let authorization = search_authorization(&request)?;
         let authorized_scope = authorized_search_scope(&authorization)?;
         let effective_scope = effective_search_scope(&authorization, &requested)?;
-        let query = build_jira_search_query(
-            &inputs.query,
-            &effective_scope,
-            &self.config.search,
-            request.credential_mode(),
-        )?;
+        let query = match kind {
+            JiraSearchKind::Issues => build_jira_search_query(
+                &inputs.query,
+                &effective_scope,
+                &self.config.search,
+                request.credential_mode(),
+            )?,
+            JiraSearchKind::WorklogCandidates => build_worklog_search_query(
+                &inputs.query,
+                &effective_scope,
+                request.credential_mode(),
+            )?,
+        };
         let max_results = capped_max_results(inputs.max_results, &self.config.search)?;
         let pages = SearchPageRequest {
             request: &request,
@@ -2392,6 +2414,7 @@ impl JiraProvider {
             .backend
             .search(
                 JiraSearchRequest {
+                    kind,
                     jql: query.jql.clone(),
                     projects: effective_scope.values_for_backend(),
                     max_results,
@@ -2408,36 +2431,51 @@ impl JiraProvider {
                 "Jira search returned more issues than requested",
             ));
         }
+        let worklog_audit = || {
+            worklog_search::audit(
+                &query,
+                &effective_scope,
+                request.credential_mode(),
+                max_results,
+                response.value.issues.len(),
+            )
+        };
         for (issue_index, issue) in response.value.issues.iter().enumerate() {
+            if kind == JiraSearchKind::WorklogCandidates && !worklogs::valid_id(&issue.id) {
+                return Err(ProviderError::error(
+                    ReasonCode::UpstreamProtocolFailed,
+                    "Jira worklog search returned an invalid issue ID",
+                )
+                .with_upstream(Some(response.status), Some(response.duration_ms))
+                .with_audit(worklog_audit()));
+            }
             if let Some((diagnostic_code, validation)) =
-                search_diagnostics::rejected_issue(issue, &authorized_scope, issue_index)
+                search_diagnostics::rejected_issue(issue, &authorized_scope, issue_index, kind)
             {
+                let mut audit = match kind {
+                    JiraSearchKind::WorklogCandidates => worklog_audit(),
+                    JiraSearchKind::Issues => json!({
+                        "provider": "jira",
+                        "operation": "search",
+                        "effectiveSearchScope": effective_scope.audit_value("project"),
+                        "injectedScopePredicate": query.injected_scope_predicate,
+                        "canonicalCallerJqlHash": query.canonical_caller_jql_hash,
+                        "queryType": query.kind,
+                        "pageTokenPresent": inputs.next_page_token.is_some(),
+                        "maxResults": max_results,
+                        "resultCount": response.value.issues.len(),
+                    }),
+                };
+                audit["searchResultValidation"] = validation;
                 return Err(ProviderError::deny(
                     ReasonCode::ScopeUnresolved,
                     "Jira search returned an issue outside the authorized project scope",
                 )
                 .with_internal_diagnostic_code(diagnostic_code)
                 .with_upstream(Some(response.status), Some(response.duration_ms))
-                .with_audit(json!({
-                    "provider": "jira",
-                    "operation": "search",
-                    "effectiveSearchScope": effective_scope.audit_value("project"),
-                    "injectedScopePredicate": query.injected_scope_predicate,
-                    "canonicalCallerJqlHash": query.canonical_caller_jql_hash,
-                    "queryType": query.kind,
-                    "pageTokenPresent": inputs.next_page_token.is_some(),
-                    "maxResults": max_results,
-                    "resultCount": response.value.issues.len(),
-                    "searchResultValidation": validation,
-                })));
+                .with_audit(audit));
             }
         }
-        let observed_projects = response
-            .value
-            .issues
-            .iter()
-            .map(|issue| issue.project.clone())
-            .collect::<BTreeSet<_>>();
         let next_page_token = response
             .value
             .next_page_token
@@ -2451,8 +2489,24 @@ impl JiraProvider {
             })
             .transpose()?;
 
-        let result = search_result(&response.value, next_page_token.as_deref(), &self.config);
+        let result = search_result(
+            &response.value,
+            next_page_token.as_deref(),
+            &self.config,
+            kind,
+        );
         enforce_result_size(&result, self.limits.max_upstream_response_bytes)?;
+        if kind == JiraSearchKind::WorklogCandidates {
+            return Ok(ProviderResult::new(result)
+                .with_audit(worklog_audit())
+                .with_upstream(Some(response.status), Some(response.duration_ms)));
+        }
+        let observed_projects = response
+            .value
+            .issues
+            .iter()
+            .map(|issue| issue.project.clone())
+            .collect::<BTreeSet<_>>();
         Ok(ProviderResult::new(result)
             .with_audit(json!({
                 "provider": "jira",
@@ -6033,11 +6087,20 @@ fn validate_download_content(
 }
 
 fn issue_metadata_result(issue: &JiraIssueMetadata, config: &JiraProviderConfig) -> Value {
+    issue_reference_result(&issue.id, &issue.key, &issue.project, config)
+}
+
+fn issue_reference_result(
+    id: &str,
+    key: &str,
+    project: &str,
+    config: &JiraProviderConfig,
+) -> Value {
     json!({
-        "id": issue.id,
-        "key": issue.key,
-        "project": issue.project,
-        "webUrl": jira_issue_browser_url(&issue.key, config),
+        "id": id,
+        "key": key,
+        "project": project,
+        "webUrl": jira_issue_browser_url(key, config),
     })
 }
 
@@ -6687,9 +6750,13 @@ fn search_result(
     page: &JiraSearchPage,
     next_page_token: Option<&str>,
     config: &JiraProviderConfig,
+    kind: JiraSearchKind,
 ) -> Value {
     json!({
-        "issues": page.issues.iter().map(|issue| issue_search_result(issue, config)).collect::<Vec<_>>(),
+        "issues": page.issues.iter().map(|issue| match kind {
+            JiraSearchKind::Issues => issue_search_result(issue, config),
+            JiraSearchKind::WorklogCandidates => issue_reference_result(&issue.id, &issue.key, &issue.project, config),
+        }).collect::<Vec<_>>(),
         "maxResults": page.max_results,
         "startAt": page.start_at,
         "total": page.total,

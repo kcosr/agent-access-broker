@@ -2363,7 +2363,7 @@ enum JiraIssueCommand {
         #[command(subcommand)]
         command: JiraIssueTransitionCommand,
     },
-    /// Read logged work for an existing issue.
+    /// Find issues by worklog and read entries. Writes require personal access.
     Worklog {
         #[command(subcommand)]
         command: jira_worklogs::WorklogCommand,

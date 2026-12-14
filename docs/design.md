@@ -838,7 +838,7 @@ existence, ownership of a particular object, or an authorization outcome.
   `issue.transition.list`, `issue.transition.apply`, `issue.parent.set`,
   `issue.dependency.add`, `issue.watcher.candidate.search`, `issue.watcher.list`,
   `issue.watcher.add`, `issue.watcher.remove`, `search`,
-  `worklog.list`, `worklog.view`, `worklog.add`, `worklog.update`, `worklog.delete`,
+  `worklog.search`, `worklog.list`, `worklog.view`, `worklog.add`, `worklog.update`, `worklog.delete`,
   `comment.list`, `comment.view`, `comment.add`, `comment.reply`, `comment.update`,
   `comment.delete`, `comment.property.list`, `comment.property.get`,
   `comment.property.set`, `comment.property.delete`, `attachment.add`,
@@ -895,6 +895,9 @@ existence, ownership of a particular object, or an authorization outcome.
   `issue.view` exposes aggregate time independently. Its optional first page
   with notes requires both worklog read grants in the view's winning mode,
   independently of comments. Identity is rechecked after the collections.
+  `worklog.search` selects candidate issue references through native project
+  search. It has a separate grammar, grant and audit projection. The caller
+  pages through entries under independent list authority.
   Jira body actions advertise `outputContentFormats = [markdown, text, adf]`.
   They include `issue.view`, `issue.create`, `issue.update`, `comment.list`, `comment.view`,
   `comment.add`, `comment.reply`, `comment.update`, `worklog.list` and `worklog.view`.

@@ -92,6 +92,10 @@ default audience, role and group round trips, note preservation on a
 duration-only edit, time precision and both estimate modes on all three
 writes. Reconcile any uncertain result before continuing.
 
+Worklog search fixtures check the separate grammar and grant, project
+exclusions, returned keys, token binding and value-free diagnostics. Verify
+query indexing and date interpretation separately on an authorized tenant.
+
 Jira watcher provider tests cover issue identity, project checks before
 each write, deadline handling and per-account receipts. The `jira_smoke`
 watcher and comment-body tests share the local Atlassian gateway fixture in

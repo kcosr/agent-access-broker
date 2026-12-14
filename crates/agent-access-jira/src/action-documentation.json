@@ -537,6 +537,7 @@
     "typedCommand": "Typed CLI wrapper: agent-access jira project view [OPTIONS] <PROJECT>; run agent-access jira project view --help for flags and input alternatives."
   },
   "search": {
+    "worklogs": "Use the separate jira.worklog.search action for worklog predicates. Ordinary jira.search records submitted queries in audit logs, including rejected queries.",
     "parentFilters": "Use parent = PROJ-100 for direct children, or parent IN (PROJ-100, 10001) for keys and positive decimal IDs. Also supports != and NOT IN. Projects narrow children; parent references may name inaccessible projects and reveal relationships without parent lookups or parent metadata. Search permission suffices. Embedded issue.view hierarchy remains gated by effective all-project access. No parentEpic, recursion, EMPTY, functions or parent sorting. Negative parent filters alone require finite projects or an additional filter.",
     "resultMetadata": "Search results contain issue timestamps, small user summaries, priority and labels when supplied. They omit description bodies, detailed issue context, customFields, parent, subtasks and issueLinks. The Broker does not fetch those fields; use a separately authorized issue.view when needed.",
     "fieldDiscovery": "Use jira.project.view to discover a project's searchable fields and supported operators. Exclusions and text negation are advertised only when Jira reports the operator and Broker supports it. Insert the returned jqlReference such as cf[12345]; do not use the display name or customfield_12345. Text ~ and !~ use Jira text-search semantics rather than whole-value comparisons. Jira validates each custom field's configured type and searcher when searching; discovery is not a prerequisite. Field/operator combinations rejected by Jira return the existing generic upstream_failed response.",
@@ -640,6 +641,62 @@
       }
     ],
     "typedCommand": "Typed CLI wrapper: agent-access jira issue search [OPTIONS]; run agent-access jira issue search --help for flags and input alternatives."
+  },
+  "worklog.search": {
+    "scope": "This read requires a separate jira.worklog.search grant. Use projects to narrow effective access. Omit projects to apply all authorized projects and exclusions. Jira resolves former project keys, and the Broker checks current keys against your authorization. Results reflect the execution credential, which may be a shared service identity.",
+    "privacy": "Submit worklog predicates here. Ordinary jira.search records submitted queries even if rejected. Comment operands use Jira text-search semantics.",
+    "coverage": "Only the most recent 1,000 worklogs per issue are indexed. Different entries may satisfy different predicates. To report time, page through separately authorized jira.worklog.list using expectedIssueId, verify each author.accountId and exact start instant, and deduplicate by issue ID and worklog ID. Allow for time zones and flag incomplete coverage. No worklog entries are fetched here.",
+    "pagination": "Pass nextPageToken back unchanged with the same query, projects and maxResults. The Broker binds tokens to this action, caller, credentials and configuration. Repeat the search without a token after expiry, reload or a scope change.",
+    "inputExamples": [
+      {
+        "label": "Find candidates for a known account and date range",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = \"abc:123\" AND worklogDate >= startOfWeek()"
+          },
+          "projects": [
+            "PROJ"
+          ],
+          "maxResults": 10
+        }
+      },
+      {
+        "label": "Find issues where you logged time using personal access (per_user)",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = currentUser()"
+          }
+        }
+      },
+      {
+        "label": "Find candidate issues by account list and comment text",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor IN (\"abc:123\", \"def-456\") AND worklogComment ~ \"rollout\""
+          }
+        }
+      }
+    ],
+    "inputTemplates": [
+      {
+        "label": "Continue a page using its returned nextPageToken",
+        "inputs": {
+          "query": {
+            "type": "jql",
+            "value": "worklogAuthor = \"abc:123\" AND worklogDate >= startOfWeek()"
+          },
+          "projects": [
+            "PROJ"
+          ],
+          "maxResults": 10,
+          "nextPageToken": "<nextPageToken>"
+        }
+      }
+    ],
+    "typedCommand": "Typed CLI wrapper: agent-access jira issue worklog search [OPTIONS] --jql <JQL>; run agent-access jira issue worklog search --help for flags and input alternatives."
   },
   "verify": {
     "scope": "Authorization is by Jira project. Use the issue key, not a policy resource ID; an issue locator does not introduce a separate issue grant.",

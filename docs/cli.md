@@ -1873,6 +1873,13 @@ agent-access jira issue worklog list OPS-42 --max-results 20 --include-bodies
 agent-access jira issue worklog view OPS-42 --expected-issue-id 10042 --worklog-id 351
 ```
 
+Find candidate issues with
+`agent-access jira issue worklog search --project OPS --jql 'worklogDate >= startOfWeek()'`.
+Repeat `--project` to narrow scope and pass `--next-page-token` to continue.
+Use this command for worklog queries because ordinary issue search audits
+submitted queries. Check author and start on every entry before adding time.
+See [reporting across issues](providers-jira.md#reporting-time-across-issues).
+
 Writes use a personal connection. A new worklog uses the default issue-visible
 audience. Use `--adjust-estimate auto` to let Jira recalculate the remaining
 estimate. The default is `leave`. For each edit or deletion, read the current

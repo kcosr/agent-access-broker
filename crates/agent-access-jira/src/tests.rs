@@ -4294,7 +4294,7 @@ fn jira_search_documentation_advertises_parser_supported_grammar() {
         .unwrap();
     let documentation = search.documentation.as_ref().unwrap();
     let fields = documentation["jql"]["fields"].as_array().unwrap();
-    assert_eq!(fields.len(), JqlField::ALL.len());
+    assert_eq!(fields.len(), JiraSearchKind::Issues.fields().count());
     for field in fields {
         let parsed = JqlField::from_input(field["name"].as_str().unwrap()).unwrap();
         assert_eq!(field["operators"], json!(parsed.operator_names()));
@@ -7708,6 +7708,7 @@ async fn http_backend_search_requests_bounded_output_fields() {
         crate::CorrelationContext::for_tests(),
         backend.search(
             JiraSearchRequest {
+                kind: JiraSearchKind::Issues,
                 jql: "summary ~ \"secret\"".to_string(),
                 projects: vec![],
                 max_results: 1,

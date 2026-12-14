@@ -671,7 +671,8 @@ Sensitive input metadata applies to provider actions and management routes:
 
 Jira `issue.view` marks `/result/timeTracking` and `/result/worklogPage`
 sensitive even when a value is null or absent. Worklog list and view mark
-`/result/worklogs` and `/result/worklog` respectively. HTTP responses use
+`/result/worklogs` and `/result/worklog` respectively. Candidate search
+(`worklog.search`) marks `/result/issues` sensitive. HTTP responses use
 `Cache-Control: no-store`. These markers also affect MCP metadata and saved
 file receipts. They do not redact data returned to authorized callers.
 

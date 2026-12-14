@@ -975,6 +975,23 @@
         "required": ["issues", "maxResults", "startAt", "total", "nextPageToken", "isLast"]
       }
     },
+    "worklog.search": {
+      "success": {
+        "type": "object",
+        "properties": {
+          "issues": {"type": "array", "items": {"$ref": "#/definitions/issueRef"}},
+          "maxResults": {"type": "integer"},
+          "startAt": {"type": "integer"},
+          "total": {"type": ["integer", "null"], "description": "null when Jira reports no total"},
+          "nextPageToken": {
+            "type": ["string", "null"],
+            "description": "Opaque Broker continuation: pass back unchanged with the same query, projects and maxResults; null when no more pages"
+          },
+          "isLast": {"type": ["boolean", "null"], "description": "null when unknown"}
+        },
+        "required": ["issues", "maxResults", "startAt", "total", "nextPageToken", "isLast"]
+      }
+    },
     "comment.list": {
       "success": {
         "type": "object",

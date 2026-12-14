@@ -206,7 +206,7 @@ The following table lists the classic Atlassian OAuth scopes.
 | Actions | Scopes |
 | --- | --- |
 | `issue.watcher.candidate.search` | `read:jira-work`, `read:jira-user` |
-| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
+| `project.list`, `project.view`, `issue_type.list`, `issue_type.fields.list`, `issue.view`, `issue.transition.list`, `worklog.search`, `worklog.list`, `worklog.view`, `issue.watcher.list`, `search`, `comment.list`, `comment.view`, `comment.property.list`, `comment.property.get`, `attachment.list`, `attachment.download`, `verify` | `read:jira-work` |
 | `issue.create`, `issue.child.create`, `issue.update`, `issue.transition.apply`, `issue.watcher.add`, `worklog.add`, `worklog.update`, `worklog.delete`, `issue.watcher.remove`, `issue.parent.set`, `issue.dependency.add`, `comment.add`, `comment.reply`, `comment.update`, `comment.delete`, `comment.property.set`, `comment.property.delete`, `attachment.add` | `read:jira-work`, `write:jira-work` |
 
 For delegated candidate search, enable the user-search scope in both the
@@ -527,6 +527,7 @@ The provider exposes these actions.
 | `issue.parent.set` | `project` | yes |
 | `issue.dependency.add` | `project` | yes |
 | `search` | `project` | no |
+| `worklog.search` | `project` | no |
 | `worklog.list` | `project` | yes |
 | `worklog.view` | `project` | yes |
 | `worklog.add` | `project` | yes |
@@ -1548,6 +1549,68 @@ If the response is lost, including after a disconnect, size limit or terminal
 audit failure, reconcile before repeating. Check for duplicate adds by
 author, start, duration and note. For updates and deletes check the ID and
 visibility. An invisible entry alone does not establish deletion.
+
+### Finding issues by worklog
+
+Grant `worklog.search` separately. Matching an issue can reveal information
+about notes or people visible to the execution account. Prefer per-user
+access. **Use this action for worklog predicates.** Ordinary `search` rejects
+them and records the submitted query in audit even on rejection. Worklog
+search records query structure, scope and counts without operands, operand
+hashes or continuation tokens. It marks `/result/issues` sensitive.
+
+Supply `query.type` equal to `jql`. Combine only the following predicates
+with AND, OR and parentheses. Use `projects` to narrow the authorized projects.
+No sort or plain-text query mode is available.
+
+| Field | Supported predicates |
+| --- | --- |
+| `worklogDate` | `=`, `!=`, `<`, `<=`, `>`, `>=` with the supported date literals or date functions |
+| `worklogAuthor` | `=` with a quoted Jira account ID, or with `currentUser()` in per-user mode. `IN` takes 1–100 quoted IDs. |
+| `worklogComment` | `~` with quoted text using Jira text search semantics |
+
+For all-project or all-except access, include a positive condition in each
+alternative. A date inequality using `!=` alone needs a finite project set.
+Broker validates every returned project, including current keys after a rename.
+Each page costs one Jira request before recovery and returns issue references
+only. Follow `nextPageToken` with the same action, query, projects and page
+size. Never reuse tokens from ordinary search. See
+[search pagination](#search-pagination) for the continuation contract. Granular
+OAuth credentials need the scopes for
+[enhanced GET search](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-search/#api-rest-api-3-search-jql-get).
+
+### Reporting time across issues
+
+To total one person's time from 7 December through 13 December 2026 UTC,
+start with a wider calendar window in a personal connection.
+
+```json
+{"query":{"type":"jql","value":"worklogAuthor = currentUser() AND worklogDate >= 2026-12-06 AND worklogDate < 2026-12-15"},"projects":["OPS"],"maxResults":25}
+```
+
+For each candidate, call `worklog.list` with its own grant and the returned
+issue ID. Use a millisecond of padding on each side where representable.
+For local dates compute both endpoints in the user's time zone separately.
+
+```json
+{"issue":"OPS-42","expectedIssueId":"10042","startedAfter":1796601599999,"startedBefore":1797206400001,"maxResults":50}
+```
+
+1. Page through both actions. Confirm the person's Jira account ID independently.
+   Never infer it from a display name, Broker username or shared account.
+2. Check every row for that exact `author.accountId` and a start instant at or
+   after 7 December 00:00 UTC and before 14 December 00:00 UTC. Different
+   entries can satisfy different issue predicates.
+3. Deduplicate by issue ID and worklog ID and sum seconds with checked
+   arithmetic. Report scope, subtotal and gaps. Missing authors, conflicting
+   duplicates, access changes, unclear completion, throttling or an exhausted
+   request budget leave the report incomplete.
+
+Even a fully paged candidate report may miss entries. Jira indexes only the
+[most recent 1,000 worklogs per issue](https://jira.atlassian.com/browse/JRACLOUD-99587).
+For historical reporting, independently enumerate a finite authorized issue set
+and walk the unfiltered worklog pages. This still covers only visible entries
+and can change during the scan.
 
 ## Issue watchers
 

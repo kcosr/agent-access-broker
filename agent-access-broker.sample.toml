@@ -622,6 +622,9 @@ credential_mode = "service"
 # execution_contexts = ["external"]
 # credential_mode = "per_user"
 #
+# To find candidate issues, grant worklog.search separately. Even without
+# list or view, matching issues can reveal details of the account's worklogs.
+#
 # Grant writes only to personal connections. Jira's edit/delete all permissions
 # can affect other authors. Withhold worklog.delete unless deletion is intended.
 #

@@ -1,3 +1,5 @@
+mod search;
+
 use super::{
     CliContext, JiraContentFormatArg, NORMALIZED_CONTENT_FILE_HELP, OutputContentFormatArg,
     insert_jira_content_inputs, run_typed_invoke_value,
@@ -10,6 +12,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub(super) enum WorklogCommand {
+    /// Find candidate issues only. Use separately authorized list to verify entries.
+    Search(search::Search),
     /// List one page of worklogs in creation order.
     List(WorklogPage),
     /// Read a worklog and its note.
@@ -184,6 +188,7 @@ impl WorklogCommand {
                 None,
             ),
             Self::Delete(delete) => ("jira.worklog.delete", serde_json::to_value(delete)?, None),
+            Self::Search(args) => ("jira.worklog.search", args.inputs(), None),
             Self::List(page) => (
                 "jira.worklog.list",
                 serde_json::to_value(page)?,
@@ -307,6 +312,50 @@ mod tests {
         }
         assert!(parse(&["delete", "PROJ-1", "--worklog-id", "701"]).is_err());
         assert!(parse(&["add", "PROJ-1", "--started", time]).is_err());
+    }
+
+    #[test]
+    fn worklog_search_sends_jql_and_explicit_page_options() {
+        let query = "worklogDate >= startOfWeek()";
+        assert_eq!(
+            parse(&["search", "--jql", query])
+                .unwrap()
+                .invocation()
+                .unwrap(),
+            (
+                "jira.worklog.search",
+                json!({"query":{"type":"jql","value":query}}),
+                None
+            )
+        );
+        let page = parse(&[
+            "search",
+            "--jql",
+            query,
+            "--project",
+            "OPS",
+            "--project",
+            "PROJ",
+            "--max-results",
+            "7",
+            "--next-page-token",
+            "opaque",
+        ])
+        .unwrap();
+        assert_eq!(
+            page.invocation().unwrap(),
+            (
+                "jira.worklog.search",
+                json!({
+                    "query":{"type":"jql","value":query},
+                    "projects":["OPS","PROJ"], "maxResults":7, "nextPageToken":"opaque"
+                }),
+                None
+            )
+        );
+        assert!(parse(&["search"]).is_err());
+        assert!(parse(&["search", "--text", "example"]).is_err());
+        assert!(parse(&["search", "--jql", query, "--fields", "summary"]).is_err());
     }
 
     #[test]

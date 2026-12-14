@@ -1,12 +1,15 @@
 //! Operator-only diagnostics for rejected search results. Never retain raw
 //! upstream identifiers or query/page-token values in these diagnostics.
-use super::{EffectiveSearchScope, JiraIssue, is_issue_key, issue_key_project, sha256_hex};
+use super::{
+    EffectiveSearchScope, JiraIssue, JiraSearchKind, is_issue_key, issue_key_project, sha256_hex,
+};
 use serde_json::{Value, json};
 
 pub(super) fn rejected_issue(
     issue: &JiraIssue,
     scope: &EffectiveSearchScope,
     issue_index: usize,
+    kind: JiraSearchKind,
 ) -> Option<(&'static str, Value)> {
     let key_valid = is_issue_key(&issue.key);
     let project_matches = issue_key_project(&issue.key) == issue.project;
@@ -22,17 +25,17 @@ pub(super) fn rejected_issue(
     } else {
         return None;
     };
-    Some((
-        code,
-        json!({
-            "issueIndex": issue_index,
-            "issueKeyValid": key_valid,
-            "keyProjectMatches": project_matches,
-            "projectAuthorized": project_authorized,
-            "issueKey": identifier_shape(&issue.key),
-            "reportedProject": identifier_shape(&issue.project),
-        }),
-    ))
+    let mut validation = json!({
+        "issueIndex": issue_index,
+        "issueKeyValid": key_valid,
+        "keyProjectMatches": project_matches,
+        "projectAuthorized": project_authorized,
+    });
+    if kind == JiraSearchKind::Issues {
+        validation["issueKey"] = identifier_shape(&issue.key);
+        validation["reportedProject"] = identifier_shape(&issue.project);
+    }
+    Some((code, validation))
 }
 
 fn identifier_shape(value: &str) -> Value {
