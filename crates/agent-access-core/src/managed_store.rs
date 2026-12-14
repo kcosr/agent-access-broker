@@ -98,7 +98,7 @@ mod query;
 pub(super) mod rewrap;
 mod storage;
 use crate::postgresql::{
-    driver::{Class, Driver, DriverError, Outcome},
+    driver::{Class, Driver, DriverError, Outcome, UsageLookup},
     ownership::Term,
     schema,
 };
@@ -2606,39 +2606,28 @@ impl ManagedStore {
         let token_hash = hasher.lookup_hash(raw_token)?;
         // A successful check records use. Wait for the writer before reading
         // revocation and expiring membership, including across store reloads.
-        let tx = self.begin(Class::Usage).await?;
-        let result = self.resolve_locked_token(&tx, &token_hash).await;
+        let (tx, locked) = self
+            .begin_usage(UsageLookup::BrokerToken(&token_hash))
+            .await?;
+        let result = self.resolve_locked_token(&tx, locked, &token_hash).await;
         tx.finish(result).await
     }
 
     async fn resolve_locked_token(
         &self,
         tx: &Session,
+        locked: Option<Record>,
         token_hash: &str,
     ) -> Result<BrokerTokenIdentity, ManagedStoreError> {
         // The shared guard excludes principal, token and membership edits.
         // Another concurrent use can only advance last_used_at. FOR UPDATE
         // returns that most recent row before we sample the application clock.
-        let (record, kind, status, role, self_service) = tx
-            .fetch_optional(
-                "SELECT t.token_id,t.token_hash,t.principal_id,t.name,t.token_class,t.scopes_json,
-                    t.created_at,t.expires_at,t.revoked_at,t.revoked_by,t.paused_at,t.paused_by,
-                    t.last_used_at,t.created_by,p.kind,p.status,p.role,p.self_service_enabled
-               FROM broker_tokens t JOIN principals p ON t.principal_id=p.principal_id
-              WHERE t.token_hash=$1 FOR UPDATE OF t",
-                bind![token_hash],
-                |row| {
-                    Ok((
-                        broker_token_from_row(row)?,
-                        row.get::<String>(14)?,
-                        row.get::<String>(15)?,
-                        row.get::<String>(16)?,
-                        row.get::<i64>(17)?,
-                    ))
-                },
-            )
-            .await?
-            .ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+        let row = locked.ok_or(ManagedStoreError::BrokerTokenNotFound)?;
+        let record = broker_token_from_row(&row)?;
+        let kind = row.get::<String>(14)?;
+        let status = row.get::<String>(15)?;
+        let role = row.get::<String>(16)?;
+        let self_service = row.get::<i64>(17)?;
         if !constant_time_eq(record.token_hash.as_bytes(), token_hash.as_bytes()) {
             return Err(ManagedStoreError::BrokerTokenNotFound);
         }
@@ -4329,9 +4318,11 @@ impl ManagedStore {
         // Keep the usage update provisional until the browser session and
         // its login method pass the same guarded check. An ordinary bearer
         // presented as a cookie must not acquire a last-used timestamp.
-        let tx = self.begin(Class::Usage).await?;
+        let (tx, locked) = self
+            .begin_usage(UsageLookup::BrokerToken(&token_hash))
+            .await?;
         let result = async {
-            let identity = self.resolve_locked_token(&tx, &token_hash).await?;
+            let identity = self.resolve_locked_token(&tx, locked, &token_hash).await?;
             if identity.token_class != BrokerTokenClass::UserManage {
                 return Err(ManagedStoreError::BrokerTokenClassDenied);
             }
@@ -5223,33 +5214,40 @@ impl ManagedStore {
         validate_principal_id(owner_principal_id)?;
         validate_service_and_name(service, name)?;
         validate_profiles(accepted_profiles)?;
-        let conn = self.begin(Class::Usage).await?;
+        let (conn, locked) = self
+            .begin_usage(UsageLookup::PersonalCredential {
+                principal: owner_principal_id,
+                service,
+                name,
+            })
+            .await?;
         let result = async {
             // Rotation, replacement and imported-contract changes all need
             // the exclusive guard. Only another touch of this tuple can
             // race us under the shared guard. Sample time after its row lock.
-            let (row, previous, imported) = conn.fetch_optional(
-                "SELECT c.credential_id,c.owner_principal_id,c.owner_kind,c.service,c.name,
-                        c.profile,c.credential_kind,c.metadata_json,c.secret_backend,c.secret_ref,
-                        c.material_version,c.status,m.secret_ciphertext,m.secret_nonce,m.key_id,
-                        c.last_used_at,EXISTS(SELECT FROM imported_services WHERE service=$2)
-                   FROM credentials c JOIN credential_secret_material m
-                     ON m.secret_ref=c.secret_ref AND m.credential_id=c.credential_id
-                  WHERE c.owner_kind='user' AND c.owner_principal_id=$1 AND c.service=$2 AND c.name=$3
-                  FOR UPDATE OF c",
-                bind![owner_principal_id,service,name],
-                |record| Ok((encrypted_credential_from_row(record)?,record.get::<Option<String>>(15)?,record.get::<bool>(16)?)),
-            ).await?.ok_or(ManagedStoreError::CredentialNotFound)?;
+            let record = locked.ok_or(ManagedStoreError::CredentialNotFound)?;
+            let row = encrypted_credential_from_row(&record)?;
+            let previous = record.get::<Option<String>>(15)?;
+            let imported = record.get::<bool>(16)?;
             let credential = decrypt(&row, imported)?;
             let term = self.term().id();
-            if conn.execute(
-                "UPDATE credentials SET last_used_at=$2
+            if conn
+                .execute(
+                    "UPDATE credentials SET last_used_at=$2
                   WHERE credential_id=$1 AND material_version=$3 AND status='active'
                     AND EXISTS (SELECT FROM main.broker_ownership WHERE singleton
                         AND holder_id=$4 AND generation=$5 AND lease_until>clock_timestamp())",
-                bind![row.credential_id,usage_timestamp(previous.as_deref(),Utc::now())?,
-                      row.material_version,term.holder_id,term.generation],
-            ).await? != 1 {
+                    bind![
+                        row.credential_id,
+                        usage_timestamp(previous.as_deref(), Utc::now())?,
+                        row.material_version,
+                        term.holder_id,
+                        term.generation
+                    ],
+                )
+                .await?
+                != 1
+            {
                 conn.recheck().await?;
                 return Err(ManagedStoreError::CredentialInvalid(
                     "selected credential material is no longer available".into(),

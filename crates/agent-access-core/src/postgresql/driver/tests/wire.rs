@@ -221,6 +221,126 @@ async fn dispatch_reaches_rollback_before_any_reply_and_cancellation_discards_th
 }
 
 #[tokio::test]
+async fn fixed_reads_reach_their_last_query_without_a_reply_and_discard_cancelled_sockets() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let observer = store.pg_client().await;
+    for lookup in [
+        Some(super::usage::TOKEN),
+        Some(super::usage::PERSONAL),
+        None,
+    ] {
+        let route = Relay::for_config(&fixture.config()).await;
+        // The shared guard is always acknowledged before starting the pair.
+        let tx = route.driver.begin(Class::Usage).await.unwrap();
+        let pid: i32 = tx
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let tx = if lookup.is_some() {
+            Some(tx)
+        } else {
+            tx.rollback().await.unwrap();
+            None
+        };
+        let permit = store.term().admit().unwrap();
+        route.cut(REPLIES);
+        let request = tokio::spawn({
+            let driver = route.driver.clone();
+            async move {
+                match lookup {
+                    Some(lookup) => permit.checked_usage(tx.as_ref().unwrap(), lookup).await,
+                    None => permit.service_limit(&driver, "example", "sample").await,
+                }
+            }
+        });
+        route.observed().await;
+        // A sequential implementation would still be waiting for the
+        // authority reply (or BEGIN for the standalone limit read).
+        let last = lookup.map_or("ROLLBACK", |lookup| lookup.sql());
+        let expected = if lookup.is_some() {
+            "idle in transaction"
+        } else {
+            "idle"
+        };
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let reached: bool = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity
+                       WHERE pid=$1 AND query=$2 AND state=$3)",
+                        &[&pid, &last, &expected],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if reached {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the final query depended on an earlier reply");
+        assert!(!request.is_finished());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(route.driver.pools.size(Class::Usage), 0);
+        let next = route.driver.begin(Class::Read).await.unwrap();
+        let fresh: i32 = next
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_ne!(fresh, pid);
+        next.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn admission_loss_while_fixed_reads_are_in_flight_withholds_both_projections() {
+    for usage in [true, false] {
+        let fixture = ManagedFixture::new().await;
+        let store = fixture.store();
+        store
+            .pg_client()
+            .await
+            .batch_execute(super::usage::SEED)
+            .await
+            .unwrap();
+        let route = Relay::for_config(&fixture.config()).await;
+        let tx = if usage {
+            Some(route.driver.begin(Class::Usage).await.unwrap())
+        } else {
+            None
+        };
+        let permit = store.term().admit().unwrap();
+        route.cut(REQUESTS);
+        let request = tokio::spawn({
+            let driver = route.driver.clone();
+            async move {
+                if let Some(tx) = tx {
+                    let result = permit.checked_usage(&tx, super::usage::TOKEN).await;
+                    tx.rollback().await.unwrap();
+                    result
+                } else {
+                    permit.service_limit(&driver, "example", "sample").await
+                }
+            }
+        });
+        route.observed().await;
+        store.term().reconfirm();
+        route.pause.direction.store(0, SeqCst);
+        route.pause.resume.notify_one();
+        assert!(matches!(
+            request.await.unwrap(),
+            Err(OwnershipError::Closed)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn stalled_new_handshake_does_not_retire_a_live_connection() {
     let db = Database::new().await;
     let mut config = db.config().clone();

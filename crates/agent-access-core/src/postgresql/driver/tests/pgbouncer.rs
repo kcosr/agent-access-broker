@@ -132,6 +132,61 @@ async fn switches_postgresql_backends_on_the_same_connection() {
 
 #[tokio::test]
 #[ignore = "requires a local PgBouncer executable"]
+async fn projected_reads_remain_scoped_to_the_current_transaction_after_a_backend_swap() {
+    let fixture = ManagedFixture::new().await;
+    let store = fixture.store();
+    let observer = store.pg_client().await;
+    observer.batch_execute(super::usage::SEED).await.unwrap();
+    let permit = store.term().admit().unwrap();
+    let config = fixture.config();
+    let (_pooler, driver) = ready(&config).await;
+    let tx = driver.begin(Class::Usage).await.unwrap();
+    let first = pid(&tx).await;
+    assert!(
+        permit
+            .checked_usage(&tx, super::usage::TOKEN)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tx.rollback().await.unwrap();
+    let pinned = driver.begin(Class::Integrity).await.unwrap();
+    assert_eq!(pid(&pinned).await, first);
+    fs::remove_file(config.password_file.unwrap()).unwrap();
+    // One frontend, now on the second backend. The limit read must end
+    // its snapshot so both of these later changes are visible.
+    let limit = async || {
+        permit
+            .service_limit(&driver, "example", "sample")
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<_, i64>("requests")
+    };
+    assert_eq!(limit().await, 42);
+    observer
+        .batch_execute(
+            "UPDATE main.principal_service_limits SET requests=17;
+         UPDATE main.broker_tokens SET last_used_at='later'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(limit().await, 17);
+    let tx = driver.begin(Class::Usage).await.unwrap();
+    assert_ne!(pid(&tx).await, first);
+    let row = permit
+        .checked_usage(&tx, super::usage::TOKEN)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<_, String>("last_used_at"), "later");
+    tx.rollback().await.unwrap();
+    pinned.rollback().await.unwrap();
+    assert_eq!(driver.pools.size(Class::Usage), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a local PgBouncer executable"]
 async fn dispatch_observes_the_next_committed_term_across_a_backend_swap() {
     let fixture = ManagedFixture::new().await;
     let store = fixture.store();

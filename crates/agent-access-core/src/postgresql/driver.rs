@@ -29,6 +29,7 @@ use tokio::time::Instant;
 use super::config::PostgresqlConfig;
 #[cfg(any(test, feature = "test-support"))]
 pub(super) use connection::test_client;
+pub(crate) use dispatch::{SERVICE_LIMIT_SQL, UsageLookup};
 use error::Fault;
 pub use error::{DriverError, Outcome};
 use pool::Pools;

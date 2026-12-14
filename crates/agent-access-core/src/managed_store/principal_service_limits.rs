@@ -51,9 +51,12 @@ impl ManagedStore {
     ) -> Result<Option<PrincipalServiceLimitRecord>, ManagedStoreError> {
         validate_principal_id(principal_id)?;
         validate_limit_service(service)?;
-        let conn = self.begin(Class::Snapshot).await?;
-        let result = select_one(&conn, principal_id, service).await;
-        conn.finish(result).await
+        self.service_limit_row(principal_id, service)
+            .await?
+            .as_ref()
+            .map(record_from_row)
+            .transpose()
+            .map_err(sql_unavailable)
     }
 
     /// Every override stored for a principal, ordered by service, including
@@ -156,10 +159,7 @@ async fn select_one(
     service: &str,
 ) -> Result<Option<PrincipalServiceLimitRecord>, ManagedStoreError> {
     conn.fetch_optional(
-        &format!(
-            "SELECT {SELECT_COLUMNS} FROM principal_service_limits
-             WHERE principal_id = $1 AND service = $2"
-        ),
+        crate::postgresql::driver::SERVICE_LIMIT_SQL,
         bind![principal_id, service],
         record_from_row,
     )

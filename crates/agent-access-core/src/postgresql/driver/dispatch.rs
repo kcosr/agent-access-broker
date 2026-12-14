@@ -1,13 +1,10 @@
 //! Sample deployment approval and ownership at one statement snapshot.
-//! Dispatch uses a separate read-only exchange. Writes sample only after
+//! Dispatch and limit checks use read-only exchanges. Writers sample only after
 //! their transaction has acquired the appropriate guard.
 //! Never pipeline a mutation or a guarded read with its lock acquisition.
 use super::{Class, Driver, DriverError, Fault, Outcome, Transaction, sql};
 use tokio::time::{Instant, timeout_at};
-use tokio_postgres::{
-    Row,
-    types::{ToSql, Type},
-};
+use tokio_postgres::{Client, Row, types::Type};
 use uuid::Uuid;
 
 // A missing or expired ownership row must be distinguishable from a missing
@@ -22,7 +19,93 @@ const AUTHORITY: &str = "SELECT d.deployment_id, d.configuration_revision, d.key
         AND o.lease_until > pg_catalog.clock_timestamp()
       WHERE d.singleton";
 
-fn primary(row: Option<Row>) -> Result<Option<Row>, DriverError> {
+pub(crate) const SERVICE_LIMIT_SQL: &str =
+    "SELECT principal_id,service,requests,window_seconds,created_at,created_by,updated_at,updated_by
+       FROM main.principal_service_limits WHERE principal_id=$1 AND service=$2";
+
+/// Only these two known locking reads may accompany the authority read.
+/// No arbitrary SQL, updates, or transaction control can enter this pipeline.
+#[derive(Clone, Copy)]
+pub(crate) enum UsageLookup<'a> {
+    BrokerToken(&'a str),
+    PersonalCredential {
+        principal: &'a str,
+        service: &'a str,
+        name: &'a str,
+    },
+}
+
+impl UsageLookup<'_> {
+    pub(crate) fn sql(&self) -> &'static str {
+        match self {
+            Self::BrokerToken(_) => {
+                "SELECT t.token_id,t.token_hash,t.principal_id,t.name,t.token_class,t.scopes_json,
+                        t.created_at,t.expires_at,t.revoked_at,t.revoked_by,t.paused_at,t.paused_by,
+                        t.last_used_at,t.created_by,p.kind,p.status,p.role,p.self_service_enabled
+                   FROM main.broker_tokens t JOIN main.principals p ON t.principal_id=p.principal_id
+                  WHERE t.token_hash=$1 FOR UPDATE OF t"
+            }
+            Self::PersonalCredential { .. } => {
+                "SELECT c.credential_id,c.owner_principal_id,c.owner_kind,c.service,c.name,
+                        c.profile,c.credential_kind,c.metadata_json,c.secret_backend,c.secret_ref,
+                        c.material_version,c.status,m.secret_ciphertext,m.secret_nonce,m.key_id,
+                        c.last_used_at,EXISTS(SELECT FROM main.imported_services WHERE service=$2)
+                   FROM main.credentials c JOIN main.credential_secret_material m
+                     ON m.secret_ref=c.secret_ref AND m.credential_id=c.credential_id
+                  WHERE c.owner_kind='user' AND c.owner_principal_id=$1 AND c.service=$2 AND c.name=$3
+                  FOR UPDATE OF c"
+            }
+        }
+    }
+
+    pub(super) async fn lock(self, client: &Client) -> Result<Option<Row>, tokio_postgres::Error> {
+        match self {
+            Self::BrokerToken(hash) => {
+                client
+                    .query_typed_opt(self.sql(), &[(&hash, Type::TEXT)])
+                    .await
+            }
+            Self::PersonalCredential {
+                principal,
+                service,
+                name,
+            } => {
+                client
+                    .query_typed_opt(
+                        self.sql(),
+                        &[
+                            (&principal, Type::TEXT),
+                            (&service, Type::TEXT),
+                            (&name, Type::TEXT),
+                        ],
+                    )
+                    .await
+            }
+        }
+    }
+}
+
+/// Keep the approval visible to the local gate even if a later read failed.
+/// Only the gate may release the selected row to managed business logic.
+pub(in crate::postgresql) struct ReadPair {
+    pub(in crate::postgresql) authority: Option<Row>,
+    pub(in crate::postgresql) lookup: Result<Option<Row>, DriverError>,
+}
+
+pub(super) async fn authority(
+    client: &Client,
+    holder: Uuid,
+    generation: i64,
+) -> Result<Option<Row>, tokio_postgres::Error> {
+    client
+        .query_typed_opt(
+            AUTHORITY,
+            &[(&holder, Type::UUID), (&generation, Type::INT8)],
+        )
+        .await
+}
+
+pub(super) fn primary(row: Option<Row>) -> Result<Option<Row>, DriverError> {
     if let Some(value) = &row
         && !value
             .try_get::<_, bool>("on_primary")
@@ -64,12 +147,10 @@ impl Driver {
         let exchange = Box::pin(async {
             let client = lease.client();
             let begin = sql::begin(Class::Read);
-            let params: &[(&(dyn ToSql + Sync), Type)] =
-                &[(&holder, Type::UUID), (&generation, Type::INT8)];
             let (_, row, _) = tokio::try_join!(
                 biased;
                 client.batch_execute(&begin),
-                client.query_typed_opt(AUTHORITY, params),
+                authority(client, holder, generation),
                 client.batch_execute("ROLLBACK"),
             )
             .map_err(|error| DriverError::sql(error, false))?;
@@ -89,5 +170,52 @@ impl Driver {
             lease.invalidate();
         }
         Err(error)
+    }
+
+    /// A limit read shares its repeatable-read snapshot with the approval.
+    /// The query never records a use. Acknowledged rollback ends the snapshot.
+    pub(in crate::postgresql) async fn service_limit_snapshot(
+        &self,
+        holder: Uuid,
+        generation: i64,
+        principal: &str,
+        service: &str,
+    ) -> Result<ReadPair, DriverError> {
+        let deadline = Instant::now() + Class::Snapshot.budget();
+        let lease = self.pools.checkout(Class::Snapshot, deadline).await?;
+        let exchange = Box::pin(async {
+            let client = lease.client();
+            let begin = sql::begin(Class::Snapshot);
+            let params = [
+                (
+                    &principal as &(dyn tokio_postgres::types::ToSql + Sync),
+                    Type::TEXT,
+                ),
+                (&service, Type::TEXT),
+            ];
+            let (opened, approval, limit, closed) = tokio::join!(
+                biased;
+                client.batch_execute(&begin),
+                authority(client, holder, generation),
+                client.query_typed_opt(SERVICE_LIMIT_SQL, &params),
+                client.batch_execute("ROLLBACK"),
+            );
+            opened.map_err(|error| DriverError::sql(error, false))?;
+            let authority = primary(approval.map_err(|error| DriverError::sql(error, false))?)?;
+            let lookup = closed
+                .and(limit)
+                .map_err(|error| DriverError::sql(error, false));
+            Ok(ReadPair { authority, lookup })
+        });
+        let result = match timeout_at(deadline, exchange).await {
+            Ok(answer) if Instant::now() < deadline => answer,
+            _ => Err(DriverError::deadline(false)),
+        };
+        match result.as_ref().and_then(|pair| pair.lookup.as_ref()) {
+            Ok(_) => lease.return_idle(),
+            Err(error) if error.invalidates_pool() => lease.invalidate(),
+            Err(_) => {}
+        }
+        result
     }
 }

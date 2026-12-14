@@ -9,6 +9,7 @@ use crate::postgresql::{config::PostgresqlTls, test_support::Database};
 mod auth;
 mod dispatch;
 mod pgbouncer;
+mod usage;
 pub(crate) mod wire;
 
 const SCHEMA: &str = "

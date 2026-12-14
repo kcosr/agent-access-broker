@@ -11,6 +11,7 @@ use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{Confirmation, LocalDeployment, OwnershipError, Result, TermId, Transaction};
+use crate::postgresql::driver::{Class, Driver, UsageLookup};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -467,19 +468,58 @@ impl Permit {
         tx: &Transaction,
         allow_pending: bool,
     ) -> Result<super::DeploymentApproval> {
-        use crate::postgresql::driver::Class;
-
         if !self.can_commit() {
             return Err(OwnershipError::Closed);
         }
-        let term = self.term();
-        let id = term.id();
+        let id = self.term().id();
         let row = tx.authority_snapshot(id.holder_id, id.generation).await?;
+        self.validate_approval(tx.class(), row, allow_pending)
+    }
+
+    /// The caller must roll the already guarded transaction back on error.
+    /// Do not release even a missing-row result before checking authority.
+    pub(crate) async fn checked_usage(
+        &self,
+        tx: &Transaction,
+        lookup: UsageLookup<'_>,
+    ) -> Result<Option<tokio_postgres::Row>> {
+        if !self.can_commit() {
+            return Err(OwnershipError::Closed);
+        }
+        let id = self.term().id();
+        let pair = tx
+            .usage_snapshot(id.holder_id, id.generation, lookup)
+            .await?;
+        self.validate_approval(tx.class(), pair.authority, self.0.startup)?;
+        Ok(pair.lookup?)
+    }
+
+    pub(crate) async fn service_limit(
+        &self,
+        driver: &Driver,
+        principal: &str,
+        service: &str,
+    ) -> Result<Option<tokio_postgres::Row>> {
+        if !self.can_commit() {
+            return Err(OwnershipError::Closed);
+        }
+        let id = self.term().id();
+        let pair = driver
+            .service_limit_snapshot(id.holder_id, id.generation, principal, service)
+            .await?;
+        self.validate_approval(Class::Snapshot, pair.authority, self.0.startup)?;
+        Ok(pair.lookup?)
+    }
+
+    fn validate_approval(
+        &self,
+        class: Class,
+        row: Option<tokio_postgres::Row>,
+        allow_pending: bool,
+    ) -> Result<super::DeploymentApproval> {
+        let term = self.term();
         let result = self.snapshot_approval(row, allow_pending && self.0.startup);
-        let ordered = matches!(
-            tx.class(),
-            Class::Control | Class::Exclusive | Class::Offline
-        );
+        let ordered = matches!(class, Class::Control | Class::Exclusive | Class::Offline);
         let replaced = matches!(result, Err(OwnershipError::Replaced));
         let incompatible = matches!(result, Err(OwnershipError::Ineligible));
         if ordered && (replaced || (incompatible && self.can_commit())) {

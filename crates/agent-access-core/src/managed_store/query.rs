@@ -4,7 +4,7 @@
 
 use super::{ManagedStore, ManagedStoreError, sql_unavailable};
 use crate::postgresql::{
-    driver::{Class, Driver, DriverError, Outcome, Transaction},
+    driver::{Class, Driver, DriverError, Outcome, Transaction, UsageLookup},
     ownership::{OwnershipError, Permit},
 };
 use std::sync::{
@@ -329,6 +329,50 @@ impl ManagedStore {
         let permit = self.term().admit()?;
         let tx = Box::pin(self.driver().begin(class)).await?;
         self.attach(tx, permit).await
+    }
+
+    /// Wait for a confirmed shared guard, then combine the authority and
+    /// row-locking reads in one exchange. The driver consumes both replies,
+    /// and no application row is decoded without a validated approval.
+    pub(super) async fn begin_usage(
+        &self,
+        lookup: UsageLookup<'_>,
+    ) -> Result<(Session, Option<Record>), ManagedStoreError> {
+        let permit = self.term().admit()?;
+        let tx = Box::pin(self.driver().begin(Class::Usage)).await?;
+        #[cfg(test)]
+        let _ = BUSINESS_READS.try_with(|trace| trace.borrow_mut().push(lookup.sql().to_owned()));
+        let row = match Box::pin(permit.checked_usage(&tx, lookup)).await {
+            Ok(row) => row.map(Record),
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        };
+        let session = Session {
+            tx,
+            owner: Some((self.clone(), permit)),
+        };
+        Ok((session, row))
+    }
+
+    pub(super) async fn service_limit_row(
+        &self,
+        principal: &str,
+        service: &str,
+    ) -> Result<Option<Record>, ManagedStoreError> {
+        let permit = self.term().admit()?;
+        #[cfg(test)]
+        let _ = BUSINESS_READS.try_with(|trace| {
+            trace
+                .borrow_mut()
+                .push(crate::postgresql::driver::SERVICE_LIMIT_SQL.to_owned());
+        });
+        Ok(
+            Box::pin(permit.service_limit(self.driver(), principal, service))
+                .await?
+                .map(Record),
+        )
     }
 
     pub(super) async fn attach(

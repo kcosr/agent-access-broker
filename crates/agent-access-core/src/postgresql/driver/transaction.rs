@@ -16,7 +16,7 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
-use super::{Class, DriverError, pool::Lease, sql};
+use super::{Class, DriverError, UsageLookup, dispatch, pool::Lease, sql};
 
 type Result<T> = std::result::Result<T, DriverError>;
 type Params<'a> = &'a [(&'a (dyn ToSql + Sync), Type)];
@@ -252,6 +252,49 @@ impl Transaction {
                 }
                 state.socket = Some(lease);
                 Ok(value)
+            }
+        }
+    }
+
+    /// BEGIN and its shared advisory guard have already succeeded. Queue
+    /// the authority read before the fixed row lock, in the same order as
+    /// separate calls. Never queue usage writes or COMMIT behind either.
+    pub(in crate::postgresql) async fn usage_snapshot(
+        &self,
+        holder: uuid::Uuid,
+        generation: i64,
+        lookup: UsageLookup<'_>,
+    ) -> Result<dispatch::ReadPair> {
+        if self.class() != Class::Usage {
+            return Err(self.reject_command());
+        }
+        let lease = self.acquire(Action::Statement, || true)?;
+        let exchange = Box::pin(async {
+            let client = lease.client();
+            let (authority, selection) = tokio::join!(
+                biased;
+                dispatch::authority(client, holder, generation),
+                lookup.lock(client),
+            );
+            Ok((authority?, selection))
+        });
+        let result = self
+            .wait(Action::Statement, exchange)
+            .await
+            .and_then(|(row, selection)| {
+                Ok((
+                    dispatch::primary(row)?,
+                    selection.map_err(|error| DriverError::sql(error, false)),
+                ))
+            });
+        match result {
+            Err(error) => self.complete(lease, Action::Statement, Err(error)),
+            Ok((authority, selection)) => {
+                // Latch the second error like any other statement error.
+                // A known authority mismatch still takes precedence when
+                // the local gate examines this pair.
+                let lookup = self.complete(lease, Action::Statement, selection);
+                Ok(dispatch::ReadPair { authority, lookup })
             }
         }
     }
