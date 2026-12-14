@@ -2921,6 +2921,43 @@ fn failed_renewals_retry_block_or_end_without_extending_evidence() {
     }
 }
 
+#[test]
+fn same_token_later_attempt_and_repeated_outcome_are_superseded() {
+    let fixture = fixture(true);
+    let method = renewable_alice(&fixture, -2800);
+    let first = fixture.start(&method, 0);
+    let current = fixture.start(&method, 60);
+    assert_eq!(first.fence.token_version, current.fence.token_version);
+    let before = fixture.renewal(&method).unwrap();
+    assert!(matches!(
+        fixture.commit(
+            &first.fence,
+            61,
+            renewed(fixture.now + 61, &[GROUP_B]),
+            Some("late-refresh")
+        ),
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert_eq!(fixture.renewal(&method).unwrap(), before);
+    assert_eq!(fixture.groups_at("alice", 61), ["team-a"]);
+    let failure = failed(
+        OidcMembershipRenewalFailureCode::Unavailable,
+        None,
+        at(&fixture, 120),
+    );
+    let done = committed(fixture.commit(&current.fence, 62, failure.clone(), None));
+    assert_eq!(done.record.failure_count, 1);
+    assert!(matches!(
+        fixture.commit(&current.fence, 63, failure, None),
+        OidcMembershipRenewalCommit::Superseded
+    ));
+    assert_eq!(fixture.renewal(&method).unwrap(), done.record);
+    assert_eq!(
+        fixture.material(&method).unwrap().refresh_token(),
+        "refresh-1"
+    );
+}
+
 /// Every outcome write runs under the full fence: a provider at another
 /// generation, tenant or client, a disabled or relinked method, a disabled
 /// principal and a token version replaced by a sign-in each discard it.

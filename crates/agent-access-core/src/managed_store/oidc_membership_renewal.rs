@@ -269,6 +269,8 @@ pub struct OidcMembershipRenewalAttemptRequest {
 /// What an attempt's outcome write must still find (design §8.8): the same
 /// provider generation, tenant and client, the method active with the same
 /// principal and subject, and the same token version and sign-in flow.
+/// A second start can reuse the same token. Bind the persisted start and
+/// prior outcome to reject both superseded and already-consumed fences.
 /// A login started in directory mode can finish with renewal active
 /// without replacing a previously stored token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +283,9 @@ pub struct OidcMembershipRenewalFence {
     pub client_id: String,
     pub token_version: String,
     last_flow_sequence: Option<i64>,
+    started_at: String,
+    prior_failure_count: u32,
+    prior_renewed_at: Option<String>,
 }
 
 /// A started attempt: its fence, the decrypted payload to redeem and the
@@ -340,6 +345,7 @@ pub enum OidcMembershipRenewalAttempt {
 /// never shows the token.
 #[derive(Clone)]
 pub struct OidcMembershipRenewalRotation {
+    token_version: String,
     key_ring: CredentialKeyRing,
     payload: Box<RenewalPayload>,
 }
@@ -367,6 +373,7 @@ impl OidcMembershipRenewalRotation {
             ));
         }
         Ok(Self {
+            token_version: Uuid::new_v4().to_string(),
             key_ring,
             payload: Box::new(RenewalPayload::new(refresh_token, reference)),
         })
@@ -1085,7 +1092,15 @@ pub(super) fn record_sign_in(
             retained = RenewalPayload::new(material.refresh_token, material.reference);
             &retained
         };
-        return rotate(conn, &held, provider, &sign_in.key_ring, payload, now);
+        return rotate(
+            conn,
+            &held,
+            provider,
+            &sign_in.key_ring,
+            payload,
+            &Uuid::new_v4().to_string(),
+            now,
+        );
     }
     let token_version = Uuid::new_v4().to_string();
     let encrypted = sign_in
@@ -1344,7 +1359,13 @@ fn fence_holds(
     let Some(row) = row(conn, &fence.login_method_id)? else {
         return Ok(None);
     };
-    Ok((row.token_version == fence.token_version).then_some(provider))
+    let record = row.record()?;
+    Ok((record.state != OidcMembershipRenewalState::Ended
+        && record.token_version == fence.token_version
+        && record.last_attempt_at.as_deref() == Some(&fence.started_at)
+        && record.failure_count == fence.prior_failure_count
+        && record.last_renewed_at == fence.prior_renewed_at)
+        .then_some(provider))
 }
 
 /// Stores `payload` in `row`'s place under a new token version.
@@ -1354,9 +1375,9 @@ fn rotate(
     provider: &OidcProviderStateRecord,
     key_ring: &CredentialKeyRing,
     payload: &RenewalPayload,
+    token_version: &str,
     now: &str,
 ) -> Result<(), ManagedStoreError> {
-    let token_version = Uuid::new_v4().to_string();
     let encrypted = encrypt(
         key_ring,
         &Binding {
@@ -1364,7 +1385,7 @@ fn rotate(
             external_subject: row.external_subject.as_deref().unwrap_or_default(),
             tenant_id: &provider.tenant_id,
             client_id: &provider.client_id,
-            token_version: &token_version,
+            token_version,
         },
         key_ring.active_key_id(),
         payload,
@@ -1475,6 +1496,9 @@ impl ManagedStore {
                 tenant_id: provider.tenant_id.clone(),
                 client_id: provider.client_id.clone(),
                 token_version: record.token_version,
+                started_at: now,
+                prior_failure_count: record.failure_count,
+                prior_renewed_at: record.last_renewed_at,
             },
             material,
             failure_count: record.failure_count,
@@ -1599,6 +1623,7 @@ impl ManagedStore {
                 &provider,
                 &rotation.key_ring,
                 &rotation.payload,
+                &rotation.token_version,
                 &now,
             )?;
         }
