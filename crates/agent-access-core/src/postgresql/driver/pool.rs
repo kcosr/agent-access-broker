@@ -43,9 +43,11 @@ impl Manager for Factory {
             self.connecting.clone(),
             epoch,
         ));
+        // This budget also covers waiting for a dial permit and local file
+        // reads. Exhausting it cannot establish loss of existing sessions.
         timeout(CONNECT, connect)
             .await
-            .map_err(|_| DriverError::new(Outcome::Unavailable, Fault::Deadline))?
+            .map_err(|_| DriverError::new(Outcome::Unavailable, Fault::Connect))?
     }
 
     async fn recycle(

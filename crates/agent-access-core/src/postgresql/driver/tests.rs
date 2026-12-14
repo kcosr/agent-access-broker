@@ -243,7 +243,8 @@ async fn resource_and_system_faults_discard_sockets_and_preserve_commit_uncertai
         .await
         .unwrap();
     setup.commit().await.unwrap();
-    for code in ["53100", "58030"] {
+    for code in ["53100", "53300", "58030"] {
+        let epoch = driver.pool_epoch();
         let tx = driver.begin(Class::Read).await.unwrap();
         let error = tx
             .query_typed_one("SELECT main.deny_write($1)", &[(&code, Type::TEXT)])
@@ -251,13 +252,18 @@ async fn resource_and_system_faults_discard_sockets_and_preserve_commit_uncertai
             .unwrap_err();
         assert_eq!(error.outcome(), Outcome::Unavailable);
         assert_eq!(error.code().unwrap().code(), code);
+        assert!(!error.is_connection_limit());
+        assert_ne!(driver.pool_epoch(), epoch);
         assert_eq!(driver.pools.size(Class::Read), 0);
+        let epoch = driver.pool_epoch();
         let tx = driver.begin(Class::Exclusive).await.unwrap();
         tx.execute_typed("INSERT INTO event VALUES (1, $1)", &[(&code, Type::TEXT)])
             .await
             .unwrap();
         let error = tx.commit_if(|| true).await.unwrap_err();
         assert_eq!(error.outcome(), Outcome::Unknown);
+        assert!(!error.is_connection_limit());
+        assert_ne!(driver.pool_epoch(), epoch);
         assert_eq!(error.code().unwrap().code(), code);
         assert!(!format!("{error:?} {error}").contains("sensitive"));
         assert_eq!(driver.pools.size(Class::Exclusive), 0);
@@ -351,14 +357,89 @@ async fn cancelled_query_or_expired_idle_owner_releases_local_capacity() {
 }
 
 #[tokio::test]
+async fn new_connection_refusals_preserve_established_control_and_data_sessions() {
+    let (db, driver) = fixture().await;
+    let admin = crate::postgresql::test_support::test_client(db.config()).await;
+    let pid = async |class| {
+        let tx = driver.begin(class).await.unwrap();
+        let id: i32 = tx
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        tx.rollback().await.unwrap();
+        id
+    };
+    let data = pid(Class::Read).await;
+    let control = pid(Class::ControlRead).await;
+    assert_ne!(data, control);
+    let epoch = driver.pool_epoch();
+    // The disposable database owner is not a superuser. PostgreSQL refuses
+    // all new sessions while existing ones may still do useful work.
+    admin
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT 0")
+        .await
+        .unwrap();
+    for probe in [true, false] {
+        let error = if probe {
+            driver.probe().await.unwrap_err()
+        } else {
+            driver.begin(Class::Integrity).await.unwrap_err()
+        };
+        assert_eq!(error.code(), Some(&SqlState::TOO_MANY_CONNECTIONS));
+        assert_eq!(error.outcome(), Outcome::Unavailable);
+        assert!(error.is_connection_limit());
+        assert!(error.transient_connection_failure());
+        assert_eq!(driver.pool_epoch(), epoch);
+        assert_eq!(pid(Class::Renewal).await, control);
+        assert_eq!(pid(Class::Read).await, data);
+    }
+    admin
+        .batch_execute("ALTER DATABASE broker_test CONNECTION LIMIT -1")
+        .await
+        .unwrap();
+    driver.probe().await.unwrap();
+    assert_ne!(pid(Class::Integrity).await, data);
+    assert_eq!(driver.pool_epoch(), epoch);
+}
+
+#[tokio::test]
+async fn insufficient_database_privileges_are_not_a_transient_connection_failure() {
+    let (db, _) = fixture().await;
+    let admin = crate::postgresql::test_support::test_client(db.config()).await;
+    let mut config = db.config().clone();
+    config.user = "broker_service".to_owned();
+    let driver = Driver::new(&config);
+    driver.probe().await.unwrap();
+    admin
+        .batch_execute("REVOKE CONNECT ON DATABASE broker_test FROM PUBLIC")
+        .await
+        .unwrap();
+    let denied = driver.probe().await.unwrap_err();
+    assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+    assert!(!denied.transient_connection_failure());
+    assert!(!denied.is_connection_limit());
+}
+
+#[tokio::test]
 async fn probe_reloads_files_and_reconnects_to_the_same_primary() {
     let (mut db, driver) = fixture().await;
     let mut config = db.config().clone();
     let path = config.password_file.clone().unwrap();
     let password = fs::read(&path).unwrap();
+    let epoch = driver.pool_epoch();
+    let mut missing = config.clone();
+    missing.password_file = None;
+    let absent = Driver::new(&missing).probe().await.unwrap_err();
+    assert_eq!(absent.code(), None);
+    assert!(!absent.transient_connection_failure());
+    assert!(!absent.is_connection_limit());
     fs::write(&path, b"synthetic-wrong-password\n").unwrap();
     let bad = driver.probe().await.unwrap_err();
     assert_eq!(bad.code(), Some(&SqlState::INVALID_PASSWORD));
+    assert!(!bad.transient_connection_failure());
+    assert!(!bad.is_connection_limit());
+    assert_eq!(driver.pool_epoch(), epoch);
     assert_eq!(bad.outcome(), Outcome::Unavailable);
     assert!(!format!("{bad:?} {bad} {driver:?}").contains("synthetic-wrong-password"));
     fs::write(&path, [password.as_slice(), b"\r\n"].concat()).unwrap();
@@ -369,7 +450,10 @@ async fn probe_reloads_files_and_reconnects_to_the_same_primary() {
     config.tls = PostgresqlTls::Off;
     assert!(Driver::new(&config).probe().await.is_err());
     db.stop();
-    assert!(driver.probe().await.is_err());
+    let disconnected = driver.probe().await.unwrap_err();
+    assert!(disconnected.transient_connection_failure());
+    assert!(!disconnected.is_connection_limit());
+    assert_eq!(driver.pool_epoch(), epoch);
     db.start();
     driver.probe().await.unwrap();
     assert_eq!(committed(&driver).await, 0);
@@ -380,6 +464,7 @@ async fn read_only_errors_evict_the_connection_and_a_read_only_endpoint_fails_ad
     use std::io::Write;
 
     let (mut db, driver) = fixture().await;
+    let epoch = driver.pool_epoch();
     let tx = driver.begin(Class::Read).await.unwrap();
     let denied = tx
         .execute_typed("INSERT INTO event VALUES(1,'a')", &[])
@@ -387,6 +472,8 @@ async fn read_only_errors_evict_the_connection_and_a_read_only_endpoint_fails_ad
         .unwrap_err();
     assert_eq!(denied.code(), Some(&SqlState::READ_ONLY_SQL_TRANSACTION));
     assert_eq!(denied.outcome(), Outcome::NotApplied);
+    assert!(!denied.transient_connection_failure());
+    assert_ne!(driver.pool_epoch(), epoch);
     assert_eq!(driver.pools.size(Class::Read), 0);
     assert_eq!(committed(&driver).await, 0);
 
@@ -398,10 +485,12 @@ async fn read_only_errors_evict_the_connection_and_a_read_only_endpoint_fails_ad
         .unwrap();
     writeln!(file, "\ndefault_transaction_read_only=on").unwrap();
     db.start();
-    assert_eq!(
-        driver.probe().await.unwrap_err().outcome(),
-        Outcome::Unavailable
-    );
+    let epoch = driver.pool_epoch();
+    let denied = driver.probe().await.unwrap_err();
+    assert_eq!(denied.outcome(), Outcome::Unavailable);
+    assert!(!denied.transient_connection_failure());
+    assert!(!denied.is_connection_limit());
+    assert_ne!(driver.pool_epoch(), epoch);
     assert_eq!(driver.pools.size(Class::Read), 0);
     assert_eq!(
         driver.begin(Class::Read).await.unwrap_err().outcome(),

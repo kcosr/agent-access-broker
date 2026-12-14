@@ -31,24 +31,24 @@ impl ManagedStore {
     ) -> Result<LocalIdentityToken, ManagedStoreError> {
         let policy = self.account_username_policy();
         let tx = self.begin(Class::Snapshot).await?;
-        let principal: Option<String> = tx
-            .fetch_optional(
-                "SELECT n.principal_id FROM account_usernames n
-             JOIN principals p ON p.principal_id = n.principal_id
-             WHERE n.account_username = $1 COLLATE \"C\" AND p.kind = 'user'",
-                bind![account_name],
-                |row| row.get(0),
-            )
-            .await
-            .map_err(sql_unavailable)?;
-        let Some(principal_id) = principal else {
-            return Ok(LocalIdentityToken::Refused {
-                principal_id: None,
-                reason: "no_matching_account",
-            });
-        };
-        let known_principal = principal_id.clone();
-        let result: Result<LocalIdentityToken, ManagedStoreError> = async {
+        let mut known_principal = None;
+        let result = async {
+            let principal: Option<String> = tx
+                .fetch_optional(
+                    "SELECT n.principal_id FROM account_usernames n
+                     JOIN principals p ON p.principal_id = n.principal_id
+                     WHERE n.account_username = $1 COLLATE \"C\" AND p.kind = 'user'",
+                    bind![account_name],
+                    |row| row.get(0),
+                )
+                .await?;
+            let Some(principal_id) = principal else {
+                return Ok(LocalIdentityToken::Refused {
+                    principal_id: None,
+                    reason: "no_matching_account",
+                });
+            };
+            known_principal = Some(principal_id.clone());
             match identity_resolution::identity_token_standing(
                 self.microsoft_directory,
                 &tx,
@@ -90,19 +90,21 @@ impl ManagedStore {
                 &nonce,
                 &ciphertext,
             )?);
-            tx.commit().await.map_err(sql_unavailable)?;
             Ok(LocalIdentityToken::Found {
                 principal_id,
                 token,
             })
         }
         .await;
-        Ok(
-            result.unwrap_or_else(|error| LocalIdentityToken::Unavailable {
-                principal_id: known_principal,
+        // Complete every lookup, including ordinary refusals. Preserve the
+        // person for audit if decryption or snapshot completion failed.
+        match (tx.finish(result).await, known_principal) {
+            (Err(error), Some(principal_id)) => Ok(LocalIdentityToken::Unavailable {
+                principal_id,
                 error,
             }),
-        )
+            (outcome, _) => outcome,
+        }
     }
 }
 

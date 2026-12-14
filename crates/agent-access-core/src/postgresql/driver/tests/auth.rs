@@ -222,6 +222,11 @@ async fn verified_client_certificate_mapping_and_same_path_rotation() {
     wrong.client_key_file = Some(root.join("3.key"));
     assert!(Driver::new(&wrong).probe().await.is_err());
     let mut settings = config.clone();
+    settings.ca_file = Some(root.join("1.crt"));
+    let untrusted = Driver::new(&settings).probe().await.unwrap_err();
+    assert!(!untrusted.transient_connection_failure());
+    assert!(!untrusted.is_connection_limit());
+    settings.ca_file.clone_from(&config.ca_file);
     settings.host = "localhost".into(); // server certificate only contains the IP SAN
     assert!(Driver::new(&settings).probe().await.is_err());
     settings.tls = PostgresqlTls::On;

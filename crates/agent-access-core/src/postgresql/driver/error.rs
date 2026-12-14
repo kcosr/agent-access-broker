@@ -22,6 +22,7 @@ pub(super) enum Fault {
     Login,
     Primary,
     Pool,
+    Connect,
     Transport,
     Deadline,
     Statement,
@@ -64,6 +65,23 @@ impl DriverError {
 
     pub fn outcome(&self) -> Outcome {
         self.outcome
+    }
+
+    /// A new physical connection was refused because PostgreSQL reported
+    /// its connection limit. Existing sessions may still be usable. The
+    /// same SQLSTATE on an established session never qualifies.
+    pub fn is_connection_limit(&self) -> bool {
+        self.fault == Fault::Connect && self.code() == Some(&SqlState::TOO_MANY_CONNECTIONS)
+    }
+
+    /// The control lane may perform a bounded, newly authorized renewal
+    /// after a disrupted connection. This never establishes the outcome
+    /// of the earlier transaction or permits replaying business writes.
+    pub(crate) fn transient_connection_failure(&self) -> bool {
+        matches!(
+            self.fault,
+            Fault::Connect | Fault::Pool | Fault::Transport | Fault::Deadline
+        )
     }
 
     pub(crate) fn code(&self) -> Option<&SqlState> {
@@ -110,8 +128,15 @@ impl DriverError {
         let fault = match code.as_ref().map(SqlState::code) {
             Some(s) if s.starts_with("28") => Fault::Login,
             Some("25006") => Fault::Primary,
+            Some("3D000" | "42501") => Fault::Configuration,
             _ if tls_failure(&error) => Fault::Certificate,
-            _ => Fault::Transport,
+            // A missing password or unsupported authentication method
+            // can fail locally without any server SQLSTATE. Keep such
+            // failures out of the control lane's transient retry.
+            None if !error.is_closed() && !is_io(&error) => Fault::Configuration,
+            // A rejected or interrupted new connection is not evidence
+            // of a fault on already authenticated data or control sockets.
+            _ => Fault::Connect,
         };
         Self {
             outcome: Outcome::Unavailable,

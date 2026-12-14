@@ -221,6 +221,40 @@ async fn dispatch_reaches_rollback_before_any_reply_and_cancellation_discards_th
 }
 
 #[tokio::test]
+async fn stalled_new_handshake_does_not_retire_a_live_connection() {
+    let db = Database::new().await;
+    let mut config = db.config().clone();
+    let target = (Ipv4Addr::LOCALHOST, config.port);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    config.port = listener.local_addr().unwrap().port();
+    let driver = Driver::new(&config);
+    // Forward just the first socket. Later handshakes have a TCP listener
+    // but no PostgreSQL replies, even to the initial SSLRequest.
+    let warm = async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut server = TcpStream::connect(target).await.unwrap();
+        tokio::spawn(async move { io::copy_bidirectional(&mut client, &mut server).await })
+    };
+    let (task, tx) = tokio::join!(warm, driver.begin(Class::Read));
+    tx.unwrap().rollback().await.unwrap();
+    let epoch = driver.pool_epoch();
+    let error = driver.probe().await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Unavailable);
+    assert!(error.transient_connection_failure());
+    assert!(!error.is_connection_limit());
+    assert_eq!(driver.pool_epoch(), epoch);
+    assert_eq!(driver.pools.size(Class::Read), 1);
+    driver
+        .begin(Class::Read)
+        .await
+        .unwrap()
+        .rollback()
+        .await
+        .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
 async fn broken_dispatch_connection_rejects_the_send_without_revoking_a_valid_term() {
     let fixture = ManagedFixture::new().await;
     let store = fixture.store();

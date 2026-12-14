@@ -87,6 +87,44 @@ async fn reason(
 }
 
 #[tokio::test]
+async fn local_lookup_completes_the_same_snapshot_connection_on_success_and_refusal() {
+    let (_dir, store, ring) = fixture().await;
+    let pid = async || {
+        let tx = store.driver().begin(Class::Snapshot).await.unwrap();
+        let id: i32 = tx
+            .query_typed_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        tx.rollback().await.unwrap();
+        id
+    };
+    let original = pid().await;
+    assert!(matches!(
+        store.local_identity_token("alice", &ring).await.unwrap(),
+        LocalIdentityToken::Found { .. }
+    ));
+    assert_eq!(pid().await, original);
+    assert_eq!(
+        reason(&store, &ring, "unknown").await.0,
+        "no_matching_account"
+    );
+    assert_eq!(pid().await, original);
+    store.remove_identity_token(PERSON).await.unwrap();
+    assert_eq!(
+        reason(&store, &ring, "alice").await.0,
+        "identity_token_unavailable"
+    );
+    assert_eq!(pid().await, original);
+    pause(&store).await;
+    assert_eq!(
+        reason(&store, &ring, "alice").await.0,
+        "identity_access_paused"
+    );
+    assert_eq!(pid().await, original);
+}
+
+#[tokio::test]
 async fn local_human_lookup_matches_exact_bytes_and_ignores_tool_settings() {
     let (_dir, store, ring) = fixture().await;
     for name in ["Alice", " alice", "alice ", "unknown"] {
