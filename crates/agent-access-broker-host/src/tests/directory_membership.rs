@@ -585,13 +585,15 @@ async fn microsoft_directory_timer_retries_total_account_outages_without_mapping
 
     // A definitive missing user and a successful read both end the outage.
     link_test_account(&f, "b", CLIENT_ID).await;
-    queue(&f, 503, None, json!({}));
-    queue(&f, 404, None, resource_not_found());
+    queue_user(&f, USER_OBJECT_ID, 503, json!({}));
+    queue_user(&f, CLIENT_ID, 404, resource_not_found());
     assert_eq!(run().await, RefreshOutcome::Normal);
     assert!(f.store.microsoft_blocked_at("b").await.unwrap().is_some());
-    queue(&f, 200, None, user());
-    queue(&f, 503, None, json!({}));
+    assert!(f.store.microsoft_blocked_at("a").await.unwrap().is_none());
+    queue_user(&f, USER_OBJECT_ID, 200, user());
+    queue_user(&f, CLIENT_ID, 503, json!({}));
     assert_eq!(run().await, RefreshOutcome::Normal);
+    assert!(f.provider.state.lock().unwrap().graph_by_path.is_empty());
     assert_eq!(f.provider.state.lock().unwrap().graph_requests.len(), 5);
 }
 
@@ -630,8 +632,8 @@ async fn microsoft_directory_worker_checks_accounts_when_all_mappings_are_refuse
     restored["accountEnabled"] = json!(true);
     restored["displayName"] = json!("Restored Person");
     restored["mail"] = json!("restored@example.test");
-    queue(&f, 200, None, disabled);
-    queue(&f, 200, None, restored);
+    queue_user(&f, CLIENT_ID, 200, restored);
+    queue_user(&f, USER_OBJECT_ID, 200, disabled);
     f.broker
         .state()
         .directory_refresh
@@ -665,7 +667,9 @@ async fn microsoft_directory_worker_checks_accounts_when_all_mappings_are_refuse
             .iter()
             .all(|m| m.directory_error.as_deref() == Some("directory_unavailable"))
     );
-    assert!(f.provider.state.lock().unwrap().graph_responses.is_empty());
+    let provider = f.provider.state.lock().unwrap();
+    assert!(provider.graph_responses.is_empty());
+    assert!(provider.graph_by_path.is_empty());
 }
 
 #[tokio::test]

@@ -25,6 +25,17 @@ fn queue(f: &OidcBrowserFixture, status: u16, retry: Option<&str>, value: Value)
         .graph_responses
         .push_back(fake_response(status, retry, FakeBody::Json(value)));
 }
+
+// Account reads check database authority independently before sending.
+// Concurrent requests can reach Graph in either order.
+fn queue_user(f: &OidcBrowserFixture, object: &str, status: u16, body: Value) {
+    let previous = f.provider.state.lock().unwrap().graph_by_path.insert(
+        format!("/v1.0/users/{object}"),
+        fake_response(status, None, FakeBody::Json(body)),
+    );
+    assert!(previous.is_none(), "unconsumed Graph response for {object}");
+}
+
 fn directory(f: &OidcBrowserFixture) -> Arc<crate::state::MicrosoftOidcProviderRuntime> {
     f.broker.state().current().microsoft_oidc.clone().unwrap()
 }
@@ -1544,8 +1555,6 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
         link_test_account(&f, id, object).await;
     }
     enable_directory(&f).await;
-    // Each account checks database authority independently. Requests can
-    // reach Graph in any order, so script the answer for each user URL.
     for (object, status, body) in [
         (USER_OBJECT_ID, 503, json!({})),
         (
@@ -1555,12 +1564,10 @@ async fn microsoft_directory_skips_failed_accounts_and_checks_active_methods_at_
         ),
         (GROUP_ID, 404, resource_not_found()),
     ] {
-        f.provider.state.lock().unwrap().graph_by_path.insert(
-            format!("/v1.0/users/{object}"),
-            fake_response(status, None, FakeBody::Json(body)),
-        );
+        queue_user(&f, object, status, body);
     }
     pass(&f).await;
+    assert!(f.provider.state.lock().unwrap().graph_by_path.is_empty());
     assert!(f.store.microsoft_blocked_at("a").await.unwrap().is_none());
     for id in ["b", "c"] {
         assert!(f.store.microsoft_blocked_at(id).await.unwrap().is_some());
